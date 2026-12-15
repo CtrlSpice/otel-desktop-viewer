@@ -1,6 +1,13 @@
 <script lang="ts">
   import type { EvalStep } from '@/types/eval-types'
-  import { buildBarcodeSlots, type EvalBarcodeSlot } from './eval-steps'
+  import {
+    buildBarcodeSlots,
+    buildPhaseCapsules,
+    resolveClickedErrorTickIndex,
+    type EvalBarcodeSlot,
+    type EvalPhaseCapsule,
+    type StepsErrorTick,
+  } from './eval-steps'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
 
@@ -10,10 +17,18 @@
     maxSteps: number
     steps: readonly EvalStep[]
     runColor: string
+    turnCount?: number
+    turnMask?: string
     selectedIndex?: number | null
     matchedStepIDs?: ReadonlySet<string> | null
+    unhydratedErrorOrders?: readonly number[]
+    matchedUnhydratedErrorOrders?: ReadonlySet<number> | null
+    hasErrorFallback?: boolean
     groupLabel?: string
-    onSelectSlot?: (slot: EvalBarcodeSlot) => void
+    onSelectSlot?: (
+      slot: EvalBarcodeSlot | EvalPhaseCapsule,
+      errorTick?: StepsErrorTick
+    ) => void
   }
 
   let {
@@ -22,8 +37,13 @@
     maxSteps,
     steps,
     runColor,
+    turnCount,
+    turnMask,
     selectedIndex = null,
     matchedStepIDs = null,
+    unhydratedErrorOrders = [],
+    matchedUnhydratedErrorOrders = null,
+    hasErrorFallback = false,
     groupLabel = 'Step timeline',
     onSelectSlot,
   }: Props = $props()
@@ -31,22 +51,49 @@
   let trackEl = $state<HTMLDivElement | null>(null)
   let focusedSlotIndex = $state<number>(0)
 
-  let barcode = $derived(
-    buildBarcodeSlots(
-      stepCount,
-      maxSteps,
-      steps,
-      variant,
-      selectedIndex,
-      matchedStepIDs
-    )
+  let phaseCapsules = $derived(
+    variant === 'left'
+      ? buildPhaseCapsules({
+          turnCount,
+          turnMask,
+          stepCount,
+          steps,
+          selectedIndex,
+          matchedStepIDs,
+          unhydratedErrorOrders,
+          matchedErrorOrders: matchedUnhydratedErrorOrders,
+          hasErrorFallback,
+        })
+      : []
+  )
+
+  let rightBarcode = $derived(
+    variant === 'right'
+      ? buildBarcodeSlots(
+          stepCount,
+          maxSteps,
+          steps,
+          'right',
+          selectedIndex,
+          matchedStepIDs,
+          {
+            unhydratedErrorOrders,
+            matchedErrorOrders: matchedUnhydratedErrorOrders,
+            hasErrorFallback,
+          }
+        )
+      : { gridCols: 40, slots: [] }
+  )
+
+  let activeItems = $derived(
+    variant === 'left' ? phaseCapsules : rightBarcode.slots
   )
 
   let activeTabSlotIndex = $derived.by(() => {
-    if (barcode.slots.length === 0) return 0
-    const selectedIdx = barcode.slots.findIndex(slot => slot.selected)
+    if (activeItems.length === 0) return 0
+    const selectedIdx = activeItems.findIndex(item => item.selected)
     if (selectedIdx >= 0) return selectedIdx
-    if (focusedSlotIndex >= 0 && focusedSlotIndex < barcode.slots.length) {
+    if (focusedSlotIndex >= 0 && focusedSlotIndex < activeItems.length) {
       return focusedSlotIndex
     }
     return 0
@@ -56,7 +103,7 @@
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
       return
     }
-    const total = barcode.slots.length
+    const total = activeItems.length
     if (total === 0) return
     event.preventDefault()
     event.stopPropagation()
@@ -75,7 +122,7 @@
   }
 </script>
 
-{#if barcode.slots.length > 0}
+{#if activeItems.length > 0}
   <div
     bind:this={trackEl}
     class="seg-track"
@@ -86,15 +133,23 @@
     style:--run-color={runColor}
   >
     {#if variant === 'left'}
-      {#each barcode.slots as slot, idx (slot.slotIndex)}
+      {#each phaseCapsules as capsule, idx (capsule.slotIndex)}
+        {@const isMixedError =
+          capsule.kind === 'error' &&
+          Boolean(capsule.errorTicks && capsule.errorTicks.length > 0)}
         <button
           type="button"
-          class="seg-pill seg-pill--left seg-pill--clickable"
-          class:seg-pill--err={slot.hasError}
-          class:seg-pill--err-muted={Boolean(slot.dimError)}
+          class="seg-pill seg-pill--left seg-pill--clickable phase-capsule"
+          class:phase-capsule--tool={capsule.kind === 'tool'}
+          class:phase-capsule--error={capsule.kind === 'error'}
+          class:phase-capsule--mixed-error={isMixedError}
+          class:seg-pill--err={capsule.hasError}
+          class:seg-pill--err-muted={Boolean(capsule.dimError)}
+          class:seg-pill--selected={capsule.selected}
+          style:flex={`${Math.max(1, capsule.turnCount)} 1 0%`}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
-          aria-label={slot.tooltip}
-          use:floatingTooltip={slot.tooltip}
+          aria-label={capsule.tooltip}
+          use:floatingTooltip={capsule.tooltip}
           onfocus={() => {
             focusedSlotIndex = idx
           }}
@@ -102,13 +157,36 @@
           onclick={event => {
             event.stopPropagation()
             focusedSlotIndex = idx
-            onSelectSlot?.(slot)
+            const tickIdx = resolveClickedErrorTickIndex(
+              event,
+              event.currentTarget
+            )
+            const clickedTick =
+              Number.isInteger(tickIdx) && capsule.errorTicks
+                ? capsule.errorTicks[tickIdx]
+                : undefined
+            if (clickedTick) onSelectSlot?.(capsule, clickedTick)
+            else onSelectSlot?.(capsule)
           }}
-        ></button>
+        >
+          {#if isMixedError}
+            <span class="eval-steps-bar__ticks" aria-hidden="true">
+              {#each capsule.errorTicks! as tick, tickIdx}
+                <span
+                  class="eval-steps-bar__tick"
+                  class:eval-steps-bar__tick--dimmed={Boolean(tick.dimmed)}
+                  data-error-tick-index={tickIdx}
+                  style:--tick-left={`${tick.offsetPercent}%`}
+                  style:--tick-width={`${tick.widthPercent}%`}
+                ></span>
+              {/each}
+            </span>
+          {/if}
+        </button>
       {/each}
     {:else}
-      <div class="seg-span--right" style:--seg-cols={barcode.gridCols}>
-        {#each barcode.slots as slot, idx (slot.slotIndex)}
+      <div class="seg-span--right" style:--seg-cols={rightBarcode.gridCols}>
+        {#each rightBarcode.slots as slot, idx (slot.slotIndex)}
           <button
             type="button"
             class="seg-pill seg-pill--right"
@@ -148,12 +226,18 @@
   }
 
   .seg-track--left {
-    width: 120px;
-    flex: 0 0 120px;
+    position: relative;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
     margin-left: 0;
-    height: 10px;
-    padding: 1px 2px;
-    gap: 1.5px;
+    height: 8px;
+    padding: 0;
+    border-radius: 9999px;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    gap: 0;
     overflow: visible;
   }
 
@@ -178,11 +262,7 @@
     display: block;
     border: 0;
     padding: 0;
-    background: color-mix(
-      in oklab,
-      var(--run-color, var(--color-primary)) 82%,
-      var(--color-base-200)
-    );
+    background-color: var(--run-color, var(--color-primary));
   }
 
   .seg-pill--clickable::before {
@@ -193,10 +273,45 @@
   }
 
   .seg-pill--left {
-    width: 5px;
-    flex: 0 0 5px;
     height: 8px;
-    border-radius: 2px;
+  }
+
+  .phase-capsule {
+    position: relative;
+    z-index: 1;
+    box-sizing: border-box;
+    min-width: 1px;
+    height: 8px;
+    border-radius: 0;
+  }
+
+  .seg-track--left .phase-capsule:first-child {
+    border-top-left-radius: 9999px;
+    border-bottom-left-radius: 9999px;
+  }
+
+  .seg-track--left .phase-capsule:last-child {
+    border-top-right-radius: 9999px;
+    border-bottom-right-radius: 9999px;
+  }
+
+  .phase-capsule::before {
+    inset-block: -6px;
+    inset-inline: -2px;
+  }
+
+  .phase-capsule--tool {
+    background-color: var(--run-color, var(--color-primary));
+  }
+
+  .phase-capsule--error {
+    z-index: 2;
+    min-width: var(--eval-error-tick-min-w, 3px);
+    background-color: var(--color-error);
+  }
+
+  .seg-track--left .phase-capsule:focus-visible {
+    outline-offset: 1px;
   }
 
   .seg-pill--right {
@@ -206,11 +321,16 @@
   }
 
   .seg-pill--err {
-    background: var(--color-error);
+    background-color: var(--color-error);
   }
 
   .seg-pill--err-muted {
     opacity: 0.45;
+  }
+
+  .phase-capsule.phase-capsule--mixed-error {
+    background-color: var(--run-color, var(--color-primary));
+    opacity: 1;
   }
 
   .seg-pill:focus {
@@ -218,7 +338,8 @@
   }
 
   .seg-pill:focus-visible {
-    outline: 1.5px solid var(--color-base-content);
+    z-index: 3;
+    outline: 2px solid var(--color-primary);
     outline-offset: 1px;
   }
 
@@ -236,6 +357,20 @@
       0 0 0 2.75px var(--color-base-content);
     border-radius: 2.5px;
     position: relative;
-    z-index: 2;
+    z-index: 3;
+  }
+
+  .seg-track--left .phase-capsule.seg-pill--selected {
+    border-radius: 0;
+  }
+
+  .seg-track--left .phase-capsule.seg-pill--selected:first-child {
+    border-top-left-radius: 9999px;
+    border-bottom-left-radius: 9999px;
+  }
+
+  .seg-track--left .phase-capsule.seg-pill--selected:last-child {
+    border-top-right-radius: 9999px;
+    border-bottom-right-radius: 9999px;
   }
 </style>

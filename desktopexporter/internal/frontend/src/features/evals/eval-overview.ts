@@ -1,4 +1,5 @@
 import { scaleLinear, scaleSymlog } from 'd3-scale'
+import type { AttributeValue } from '@/types/api-types'
 import type {
   EvalOverviewCase,
   EvalOverviewSummary,
@@ -17,7 +18,12 @@ import {
   type EvalSemanticDot,
   type EvalSortDirection,
 } from './eval-format'
-import { defaultEvalRunColor } from './eval-compare'
+import {
+  defaultEvalRunColor,
+  evalFamilyColor,
+  evalFamilyColorIdentity,
+  resolveEvalModelFamily,
+} from './eval-compare'
 
 export type EvalOverviewYMetric = EvalMetricKey
 export type EvalOverviewXMetric = 'cost' | 'tokens' | 'duration'
@@ -283,6 +289,7 @@ export type ParetoPoint = {
   readonly passAt1: number | null
   readonly passAtK: number | null
   readonly repeatBadge: string
+  readonly reasoningEffort: string | null
   readonly isFrontier: boolean
 }
 
@@ -414,7 +421,8 @@ export function buildParetoScatterData(options: {
       run,
       label,
       modelLabel: evalRunModelQualifier(run),
-      color: colorMap?.get(run.id) ?? defaultEvalRunColor(run.id, theme),
+      color:
+        colorMap?.get(run.id) ?? defaultEvalRunColor(run.id, theme, run.model),
       x: xValue,
       y: yRatio * 100,
       yRatio,
@@ -426,6 +434,7 @@ export function buildParetoScatterData(options: {
       passAt1: runYMetricValue(run, 'passAt1'),
       passAtK: runYMetricValue(run, 'passAtK'),
       repeatBadge: formatRunRepeatBadge(run),
+      reasoningEffort: extractEvalRunReasoningEffort(run),
     })
   }
 
@@ -1111,7 +1120,8 @@ export function formatOutcomeVerdict(outcome: {
 export type EvalOverviewXScaleMode = 'linear' | 'log'
 
 const PARETO_LOG_SPREAD_THRESHOLD = 5
-export const MAX_COMPARE_RUNS = 6
+/** Maximum compared runs, matching MAX_VISIBLE_TIMESERIES. */
+export const MAX_COMPARE_RUNS = 22
 
 export function computePositiveMedian(
   values: readonly number[]
@@ -1207,14 +1217,13 @@ export function computeParetoXDomain(
     return [0, 1]
   }
 
-  const shouldTrimZero = minX > 0 && minX > maxX * 0.15
-  if (!shouldTrimZero) {
-    const multiplier = scaleMode === 'log' ? 1.15 : 1.08
-    return [0, maxX * multiplier]
+  if (scaleMode === 'log') {
+    return minX > 0 ? [minX * 0.8, maxX * 1.15] : [0, maxX * 1.15]
   }
 
-  if (scaleMode === 'log') {
-    return [Math.max(0, minX * 0.8), maxX * 1.15]
+  const shouldTrimZero = minX > 0 && minX > maxX * 0.1
+  if (!shouldTrimZero) {
+    return [0, maxX * 1.08]
   }
 
   const span = maxX - minX
@@ -1334,8 +1343,8 @@ export function computeParetoLogTicks(
   }
 
   let candidates: number[]
-  if (primary.length >= 3) {
-    candidates = lo <= 0 ? [0, ...primary] : primary
+  if (lo <= 0 && primary.length >= 3) {
+    candidates = [0, ...primary]
   } else {
     const dense = new Set<number>(lo <= 0 ? [0, ...primary] : primary)
     const minExp = Math.floor(
@@ -1382,6 +1391,96 @@ export function computeParetoLogTicks(
   )
 }
 
+export type ParetoNearestPointCandidate = {
+  readonly runID: string
+  readonly pxX: number
+  readonly pxY: number
+  readonly y: number
+  readonly isFrontier: boolean
+  readonly isCompared: boolean
+}
+
+export type ResolveNearestParetoPointOptions = {
+  readonly pointerX: number
+  readonly pointerY: number
+  readonly radiusPx: number
+  readonly candidates: readonly ParetoNearestPointCandidate[]
+  readonly preferredRunID?: string | null
+}
+
+const NEAREST_POINT_TIE_EPSILON_PX = 0.5
+
+/** Resolves the nearest plotted Pareto dot within snap radius using deterministic tie-breaking. */
+export function resolveNearestParetoPointID(
+  options: ResolveNearestParetoPointOptions
+): string | null {
+  const {
+    pointerX,
+    pointerY,
+    radiusPx,
+    candidates,
+    preferredRunID = null,
+  } = options
+  if (!Number.isFinite(pointerX) || !Number.isFinite(pointerY)) return null
+
+  let best: ParetoNearestPointCandidate | null = null
+  let bestDistance = radiusPx
+
+  for (const candidate of candidates) {
+    if (!Number.isFinite(candidate.pxX) || !Number.isFinite(candidate.pxY)) {
+      continue
+    }
+    const distance = Math.hypot(
+      candidate.pxX - pointerX,
+      candidate.pxY - pointerY
+    )
+    if (distance > radiusPx) continue
+    if (!best) {
+      best = candidate
+      bestDistance = distance
+      continue
+    }
+    if (distance < bestDistance - NEAREST_POINT_TIE_EPSILON_PX) {
+      best = candidate
+      bestDistance = distance
+      continue
+    }
+    if (distance <= bestDistance + NEAREST_POINT_TIE_EPSILON_PX) {
+      const candidatePreferred =
+        preferredRunID !== null && candidate.runID === preferredRunID
+      const bestPreferred =
+        preferredRunID !== null && best.runID === preferredRunID
+      if (candidatePreferred !== bestPreferred) {
+        if (candidatePreferred) {
+          best = candidate
+          bestDistance = distance
+        }
+        continue
+      }
+      if (candidate.isCompared !== best.isCompared) {
+        if (candidate.isCompared) {
+          best = candidate
+          bestDistance = distance
+        }
+        continue
+      }
+      if (candidate.isFrontier !== best.isFrontier) {
+        if (candidate.isFrontier) {
+          best = candidate
+          bestDistance = distance
+        }
+        continue
+      }
+      if (candidate.y > best.y) {
+        best = candidate
+        bestDistance = distance
+      }
+    }
+  }
+
+  return best?.runID ?? null
+}
+
 export type BrushedCompareSelectionParams = {
   readonly brushedRunIDs: readonly string[]
   readonly runs: readonly EvalRunSummary[]
@@ -1391,10 +1490,13 @@ export type BrushedCompareSelectionParams = {
   readonly comparableRunIDs: readonly string[]
   readonly enforceComparableList: boolean
   readonly activeRunID: string | null
+  readonly additive?: boolean
+  readonly yMetric?: EvalOverviewYMetric
 }
 
 export type BrushedCompareSelectionResult =
   | { readonly kind: 'none' }
+  | { readonly kind: 'select-single'; readonly runID: string }
   | {
       readonly kind: 'launch'
       readonly baseRunID: string
@@ -1409,9 +1511,38 @@ function normalizeDatasetKey(dataset: string | null | undefined): string {
   return (dataset ?? '').trim()
 }
 
+function pickDeterministicCompareBase(
+  compatible: readonly EvalRunSummary[],
+  preferredID: string | null,
+  yMetric: EvalOverviewYMetric
+): EvalRunSummary {
+  if (preferredID !== null) {
+    const preferred = compatible.find(run => run.id === preferredID)
+    if (preferred) return preferred
+  }
+  let chosen = compatible[0]!
+  let bestScore = chosen.hasPassRule ? runYMetricValue(chosen, yMetric) : null
+  for (let idx = 1; idx < compatible.length; idx += 1) {
+    const candidate = compatible[idx]!
+    const candidateScore = candidate.hasPassRule
+      ? runYMetricValue(candidate, yMetric)
+      : null
+    if (
+      candidateScore !== null &&
+      (bestScore === null || candidateScore > bestScore)
+    ) {
+      chosen = candidate
+      bestScore = candidateScore
+    }
+  }
+  return chosen
+}
+
 export function resolveBrushedCompareSelection(
   params: BrushedCompareSelectionParams
 ): BrushedCompareSelectionResult {
+  const additive = params.additive ?? false
+  const yMetric = params.yMetric ?? 'passPowK'
   const byID = new Map<string, EvalRunSummary>()
   for (const run of params.runs) {
     byID.set(run.id, run)
@@ -1425,6 +1556,44 @@ export function resolveBrushedCompareSelection(
     brushed.push(id)
   }
   if (brushed.length === 0) return { kind: 'none' }
+
+  if (!additive) {
+    if (brushed.length === 1) {
+      return { kind: 'select-single', runID: brushed[0]! }
+    }
+    const anchorRun = byID.get(brushed[0]!)
+    if (!anchorRun) return { kind: 'none' }
+    const anchorDataset = normalizeDatasetKey(anchorRun.dataset)
+    const compatible: EvalRunSummary[] = []
+    for (const id of brushed) {
+      const run = byID.get(id)
+      if (!run) continue
+      if (normalizeDatasetKey(run.dataset) !== anchorDataset) continue
+      compatible.push(run)
+    }
+    if (compatible.length < 2) return { kind: 'none' }
+
+    const currentAnchorID = params.compareMode
+      ? (params.baseRunID ?? params.activeRunID)
+      : (params.activeRunID ?? params.baseRunID)
+    const chosenBase = pickDeterministicCompareBase(
+      compatible,
+      currentAnchorID,
+      yMetric
+    )
+    const targetRunIDs: string[] = []
+    for (const run of compatible) {
+      if (run.id === chosenBase.id) continue
+      targetRunIDs.push(run.id)
+      if (targetRunIDs.length >= MAX_COMPARE_RUNS - 1) break
+    }
+    if (targetRunIDs.length === 0) return { kind: 'none' }
+    return {
+      kind: 'launch',
+      baseRunID: chosenBase.id,
+      targetRunIDs,
+    }
+  }
 
   if (params.compareMode && params.baseRunID) {
     const existingTargets = new Set(params.targetRunIDs)
@@ -1459,19 +1628,21 @@ export function resolveBrushedCompareSelection(
       : { kind: 'none' }
   }
 
-  let candidates: string[]
-  if (brushed.length === 1) {
-    const otherID = brushed[0]
-    if (!params.activeRunID || params.activeRunID === otherID) {
-      return { kind: 'none' }
-    }
-    if (!byID.has(params.activeRunID)) return { kind: 'none' }
-    candidates = [params.activeRunID, otherID]
-  } else {
-    candidates = brushed
+  const firstBrushed = byID.get(brushed[0]!)
+  if (!firstBrushed) return { kind: 'none' }
+  const firstDataset = normalizeDatasetKey(firstBrushed.dataset)
+  const activeRun =
+    params.activeRunID !== null ? byID.get(params.activeRunID) : undefined
+  const includeActive =
+    activeRun !== undefined &&
+    normalizeDatasetKey(activeRun.dataset) === firstDataset
+
+  const candidates: string[] = includeActive ? [activeRun.id] : []
+  for (const id of brushed) {
+    if (!candidates.includes(id)) candidates.push(id)
   }
 
-  const anchorRun = byID.get(candidates[0])
+  const anchorRun = byID.get(candidates[0]!)
   if (!anchorRun) return { kind: 'none' }
   const anchorDataset = normalizeDatasetKey(anchorRun.dataset)
 
@@ -1487,7 +1658,415 @@ export function resolveBrushedCompareSelection(
 
   return {
     kind: 'launch',
-    baseRunID: filtered[0],
+    baseRunID: filtered[0]!,
     targetRunIDs: filtered.slice(1),
   }
+}
+
+export const UNKNOWN_MODEL_FAMILY_LABEL = 'Other'
+
+export type EvalOverviewFamilyLegendRow = {
+  readonly key: string
+  readonly label: string
+  readonly color: string
+  readonly runCount: number
+  readonly totalRunCount: number
+  readonly disabled: boolean
+  readonly bestScore: number | null
+  readonly bestScoreText: string
+}
+
+export type EvalOverviewSliceFilter = {
+  readonly reasoningLevels?: ReadonlySet<string>
+  readonly promptVariants?: ReadonlySet<string>
+}
+
+export type EvalOverviewLegendModel = {
+  readonly families: readonly EvalOverviewFamilyLegendRow[]
+  readonly reasoningLevels: readonly string[]
+  readonly reasoningCounts: ReadonlyMap<string, number>
+  readonly promptLevels: readonly string[]
+  readonly promptCounts: ReadonlyMap<string, number>
+}
+
+export type EvalOverviewLegendFilterState = {
+  readonly hiddenFamilies: ReadonlySet<string>
+  readonly reasoningLevels: ReadonlySet<string>
+  readonly promptVariants: ReadonlySet<string>
+}
+
+export type EvalOverviewRunSliceFields = Pick<
+  EvalRunSummary,
+  'model' | 'promptVariant' | 'reasoningEffort'
+> & {
+  readonly metadata?: AttributeValue | null
+  readonly config?: AttributeValue | null
+}
+
+const REASONING_EFFORT_ORDER = new Map<string, number>([
+  ['none', 0],
+  ['minimal', 1],
+  ['low', 2],
+  ['medium', 3],
+  ['med', 3],
+  ['high', 4],
+  ['xhigh', 5],
+  ['max', 6],
+])
+
+function readAttributeScalarText(
+  value: AttributeValue | undefined
+): string | null {
+  if (!value) return null
+  switch (value.kind) {
+    case 'string':
+    case 'bytes': {
+      const trimmed = value.value.trim()
+      return trimmed.length > 0 ? trimmed : null
+    }
+    case 'int64':
+      return value.value.toString()
+    case 'double':
+      return Number.isFinite(value.value) ? String(value.value) : null
+    case 'bool':
+      return value.value ? 'true' : 'false'
+    default:
+      return null
+  }
+}
+
+function isArrayIndexSegment(segment: string | number): segment is number {
+  return typeof segment === 'number'
+}
+
+function readAttributePathText(
+  root: AttributeValue | null | undefined,
+  path: readonly (string | number)[]
+): string | null {
+  let current: AttributeValue | undefined = root ?? undefined
+  for (const segment of path) {
+    if (isArrayIndexSegment(segment)) {
+      if (!current || current.kind !== 'array') return null
+      current = current.value[segment] ?? current.childAt?.(segment)
+      continue
+    }
+    if (!current || current.kind !== 'map') return null
+    const matched =
+      current.value.find(entry => entry.key === segment) ??
+      current.previewChildren?.find(entry => entry.key === segment)
+    if (!matched) return null
+    current = matched.value
+  }
+  return readAttributeScalarText(current)
+}
+
+/** Extracts stored reasoning_effort from summary fields or config/metadata maps. */
+export function extractEvalRunReasoningEffort(
+  run: Pick<EvalRunSummary, 'reasoningEffort'> & {
+    readonly metadata?: AttributeValue | null
+    readonly config?: AttributeValue | null
+  }
+): string | null {
+  const direct = run.reasoningEffort?.trim()
+  if (direct) return direct
+  const paths: readonly {
+    readonly source: AttributeValue | null | undefined
+    readonly path: readonly (string | number)[]
+  }[] = [
+    { source: run.metadata, path: ['reasoning_effort'] },
+    {
+      source: run.metadata,
+      path: ['model_generate_config', 'reasoning_effort'],
+    },
+    { source: run.metadata, path: ['metadata', 'reasoning_effort'] },
+    { source: run.config, path: ['model_generate_config', 'reasoning_effort'] },
+    { source: run.config, path: ['reasoning_effort'] },
+    { source: run.config, path: ['config', 'reasoning_effort'] },
+    {
+      source: run.config,
+      path: ['agents', 0, 'kwargs', 'reasoning_effort'],
+    },
+    { source: run.config, path: ['agents', 0, 'reasoning_effort'] },
+    { source: run.config, path: ['agent', 'kwargs', 'reasoning_effort'] },
+    { source: run.config, path: ['agent', 'reasoning_effort'] },
+  ]
+  for (const candidate of paths) {
+    const text = readAttributePathText(candidate.source, candidate.path)
+    if (text) return text
+  }
+  return null
+}
+
+export type EvalOverviewRunFamily = {
+  readonly key: string
+  readonly label: string
+}
+
+/** Resolves a stable family key and label for a run in the overview legend. */
+export function resolveOverviewRunFamily(
+  run: Pick<EvalRunSummary, 'model'>
+): EvalOverviewRunFamily {
+  const family = resolveEvalModelFamily(run.model)
+  if (!family) {
+    return {
+      key: 'family:__other__',
+      label: UNKNOWN_MODEL_FAMILY_LABEL,
+    }
+  }
+  return {
+    key: evalFamilyColorIdentity(family),
+    label: family,
+  }
+}
+
+export function compareReasoningLevels(left: string, right: string): number {
+  const leftOrder = REASONING_EFFORT_ORDER.get(left.toLowerCase())
+  const rightOrder = REASONING_EFFORT_ORDER.get(right.toLowerCase())
+  if (leftOrder !== undefined && rightOrder !== undefined) {
+    return leftOrder - rightOrder
+  }
+  if (leftOrder !== undefined) return -1
+  if (rightOrder !== undefined) return 1
+  return left.localeCompare(right, undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  })
+}
+
+function runMatchesOverviewSlice(
+  run: EvalOverviewRunSliceFields,
+  sliceFilter: EvalOverviewSliceFilter | undefined
+): boolean {
+  if (!sliceFilter) return true
+  const reasoningLevels = sliceFilter.reasoningLevels
+  if (reasoningLevels && reasoningLevels.size > 0) {
+    const effort = extractEvalRunReasoningEffort(run)
+    if (!effort || !reasoningLevels.has(effort)) return false
+  }
+  const promptVariants = sliceFilter.promptVariants
+  if (promptVariants && promptVariants.size > 0) {
+    const prompt = run.promptVariant?.trim() || null
+    if (!prompt || !promptVariants.has(prompt)) return false
+  }
+  return true
+}
+
+/** Builds clickable model-family rows and conditional slice levels for the overview legend. */
+export function buildOverviewLegendModel(options: {
+  readonly runs: readonly (EvalRunSummary & {
+    readonly metadata?: AttributeValue | null
+    readonly config?: AttributeValue | null
+  })[]
+  readonly yMetric: EvalOverviewYMetric
+  readonly sliceFilter?: EvalOverviewSliceFilter
+  readonly theme?: string
+}): EvalOverviewLegendModel {
+  const { runs, yMetric, sliceFilter, theme = '' } = options
+  const sliceActive = Boolean(
+    (sliceFilter?.reasoningLevels?.size ?? 0) > 0 ||
+    (sliceFilter?.promptVariants?.size ?? 0) > 0
+  )
+  const familyBuckets = new Map<
+    string,
+    {
+      readonly key: string
+      readonly label: string
+      totalRunCount: number
+      matchingRunCount: number
+      overallBestScore: number | null
+      matchingBestScore: number | null
+    }
+  >()
+  const reasoningCounts = new Map<string, number>()
+  const promptCounts = new Map<string, number>()
+
+  for (const run of runs) {
+    const { key, label } = resolveOverviewRunFamily(run)
+    let bucket = familyBuckets.get(key)
+    if (!bucket) {
+      bucket = {
+        key,
+        label,
+        totalRunCount: 0,
+        matchingRunCount: 0,
+        overallBestScore: null,
+        matchingBestScore: null,
+      }
+      familyBuckets.set(key, bucket)
+    }
+    bucket.totalRunCount += 1
+
+    const score = run.hasPassRule ? runYMetricValue(run, yMetric) : null
+    if (
+      score !== null &&
+      (bucket.overallBestScore === null || score > bucket.overallBestScore)
+    ) {
+      bucket.overallBestScore = score
+    }
+
+    if (runMatchesOverviewSlice(run, sliceFilter)) {
+      bucket.matchingRunCount += 1
+      if (
+        score !== null &&
+        (bucket.matchingBestScore === null || score > bucket.matchingBestScore)
+      ) {
+        bucket.matchingBestScore = score
+      }
+    }
+
+    const effort = extractEvalRunReasoningEffort(run)
+    if (effort) {
+      reasoningCounts.set(effort, (reasoningCounts.get(effort) ?? 0) + 1)
+    }
+
+    const prompt = run.promptVariant?.trim()
+    if (prompt) {
+      promptCounts.set(prompt, (promptCounts.get(prompt) ?? 0) + 1)
+    }
+  }
+
+  const families: EvalOverviewFamilyLegendRow[] = []
+  for (const bucket of familyBuckets.values()) {
+    const color = evalFamilyColor(bucket.label, theme)
+    const runCount = sliceActive
+      ? bucket.matchingRunCount
+      : bucket.totalRunCount
+    const disabled = sliceActive && bucket.matchingRunCount === 0
+    const bestScore = disabled
+      ? bucket.overallBestScore
+      : sliceActive
+        ? bucket.matchingBestScore
+        : bucket.overallBestScore
+    families.push({
+      key: bucket.key,
+      label: bucket.label,
+      color,
+      runCount,
+      totalRunCount: bucket.totalRunCount,
+      disabled,
+      bestScore,
+      bestScoreText: bestScore !== null ? formatOverviewPercent(bestScore) : '',
+    })
+  }
+
+  families.sort((left, right) =>
+    left.label.localeCompare(right.label, undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    })
+  )
+
+  const reasoningLevels =
+    reasoningCounts.size > 1
+      ? [...reasoningCounts.keys()].sort(compareReasoningLevels)
+      : []
+  const promptLevels =
+    promptCounts.size > 1
+      ? [...promptCounts.keys()].sort((a, b) =>
+          a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+        )
+      : []
+
+  return {
+    families,
+    reasoningLevels,
+    reasoningCounts,
+    promptLevels,
+    promptCounts,
+  }
+}
+
+/** Filters overview runs by toggled model families and active Reasoning or Prompt slices. */
+export function filterOverviewRunsByLegend<
+  T extends EvalOverviewRunSliceFields,
+>(runs: readonly T[], filter: EvalOverviewLegendFilterState): T[] {
+  const { hiddenFamilies, reasoningLevels, promptVariants } = filter
+  if (
+    hiddenFamilies.size === 0 &&
+    reasoningLevels.size === 0 &&
+    promptVariants.size === 0
+  ) {
+    return [...runs]
+  }
+  return runs.filter(run => {
+    if (hiddenFamilies.size > 0) {
+      const { key } = resolveOverviewRunFamily(run)
+      if (hiddenFamilies.has(key)) return false
+    }
+    if (reasoningLevels.size > 0) {
+      const effort = extractEvalRunReasoningEffort(run)
+      if (!effort || !reasoningLevels.has(effort)) return false
+    }
+    if (promptVariants.size > 0) {
+      const prompt = run.promptVariant?.trim() || null
+      if (!prompt || !promptVariants.has(prompt)) return false
+    }
+    return true
+  })
+}
+
+/**
+ * Updates hidden legend families with direct per-family ON/OFF toggling: clicking a visible family
+ * turns it off; clicking a hidden family turns it back on. Unknown keys are ignored.
+ */
+export function resolveLegendFamilyClick(
+  familyKeys: readonly string[],
+  hiddenFamilies: ReadonlySet<string>,
+  clickedKey: string
+): Set<string> {
+  if (!familyKeys.includes(clickedKey)) return new Set(hiddenFamilies)
+  const next = new Set(hiddenFamilies)
+  if (next.has(clickedKey)) {
+    next.delete(clickedKey)
+  } else {
+    next.add(clickedKey)
+  }
+  return next
+}
+
+/** Summarizes selected slice levels (Reasoning or Prompt) for compact dropdown triggers. */
+export function formatOverviewSliceValueSummary(
+  availableLevels: readonly string[],
+  selectedLevels: ReadonlySet<string>,
+  options?: {
+    readonly totalRunCount?: number
+    readonly levelCounts?: ReadonlyMap<string, number>
+  }
+): string {
+  const ordered = availableLevels.filter(level => selectedLevels.has(level))
+  const [first, second] = ordered
+  if (first === undefined) return 'All'
+  const totalRunCount = options?.totalRunCount
+  const levelCounts = options?.levelCounts
+  if (
+    ordered.length === availableLevels.length &&
+    totalRunCount !== undefined &&
+    levelCounts !== undefined
+  ) {
+    const covered = availableLevels.reduce(
+      (sum, level) => sum + (levelCounts.get(level) ?? 0),
+      0
+    )
+    if (covered === totalRunCount) return 'All'
+  }
+  if (second === undefined) return first
+  if (ordered.length === 2) return `${first}, ${second}`
+  return `${first}, ${second} +${ordered.length - 2}`
+}
+
+/** Formats the compact run and case count line at the bottom of the legend. */
+export function formatOverviewLegendFooter(
+  visibleRunCount: number,
+  totalRunCount: number,
+  caseCount: number | null | undefined
+): string {
+  const isFiltered = visibleRunCount !== totalRunCount
+  const runsText = isFiltered
+    ? `${visibleRunCount.toLocaleString('en-US')} / ${totalRunCount.toLocaleString('en-US')} runs`
+    : `${totalRunCount.toLocaleString('en-US')} ${totalRunCount === 1 ? 'run' : 'runs'}`
+  if (caseCount !== null && caseCount !== undefined && caseCount > 0) {
+    const casesText = `${caseCount.toLocaleString('en-US')} ${caseCount === 1 ? 'case' : 'cases'}`
+    return `${runsText} · ${casesText}`
+  }
+  return runsText
 }

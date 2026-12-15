@@ -13,6 +13,8 @@
     busy = false,
     unit = 'err',
     noun = 'error',
+    showDot = true,
+    positionAriaLabel,
   }: {
     count: number
     /** One-based position when the selection is an error. */
@@ -24,11 +26,15 @@
     busy?: boolean
     unit?: string
     noun?: string
+    showDot?: boolean
+    positionAriaLabel?: string
   } = $props()
   const groupLabel = $derived(
     `${noun.slice(0, 1).toUpperCase()}${noun.slice(1)} navigation`
   )
   let controls = $state<HTMLElement>()
+  let prevButton = $state<HTMLButtonElement>()
+  let nextButton = $state<HTMLButtonElement>()
   $effect.pre(() => {
     if (!busy) return
     const button = document.activeElement
@@ -45,10 +51,60 @@
         if (
           !moved &&
           button.isConnected &&
-          !button.disabled &&
-          document.activeElement === document.body
-        )
-          button.focus({ preventScroll: true })
+          (document.activeElement === document.body ||
+            document.activeElement === button)
+        ) {
+          if (!button.disabled) {
+            button.focus({ preventScroll: true })
+          } else {
+            const opposite =
+              button === prevButton
+                ? nextButton
+                : button === nextButton
+                  ? prevButton
+                  : undefined
+            if (opposite && !opposite.disabled) {
+              opposite.focus({ preventScroll: true })
+            }
+          }
+        }
+      })
+    }
+  })
+
+  $effect.pre(() => {
+    if (busy) return
+    if (
+      !previous &&
+      prevButton &&
+      document.activeElement === prevButton &&
+      next
+    ) {
+      void tick().then(() => {
+        if (
+          nextButton?.isConnected &&
+          !nextButton.disabled &&
+          (document.activeElement === document.body ||
+            document.activeElement === prevButton)
+        ) {
+          nextButton.focus({ preventScroll: true })
+        }
+      })
+    } else if (
+      !next &&
+      nextButton &&
+      document.activeElement === nextButton &&
+      previous
+    ) {
+      void tick().then(() => {
+        if (
+          prevButton?.isConnected &&
+          !prevButton.disabled &&
+          (document.activeElement === document.body ||
+            document.activeElement === nextButton)
+        ) {
+          prevButton.focus({ preventScroll: true })
+        }
       })
     }
   })
@@ -62,6 +118,7 @@
     aria-label={groupLabel}
   >
     <button
+      bind:this={prevButton}
       type="button"
       class="error-nav__button"
       disabled={busy || !previous}
@@ -76,12 +133,19 @@
         aria-hidden="true"
       />
     </button>
-    <span class="error-nav__dot" aria-hidden="true"></span>
-    <span aria-live="polite" class="error-nav__position">
+    {#if showDot}
+      <span class="error-nav__dot" aria-hidden="true"></span>
+    {/if}
+    <span
+      aria-live="polite"
+      aria-label={positionAriaLabel}
+      class="error-nav__position"
+    >
       [{index === null ? count : `${index}/${count}`}
       {unit}]
     </span>
     <button
+      bind:this={nextButton}
       type="button"
       class="error-nav__button"
       disabled={busy || !next}
@@ -111,8 +175,13 @@
     color: var(--color-subtle);
   }
   .error-nav__button {
-    @apply inline-flex size-8 cursor-pointer items-center justify-center border-0 bg-transparent p-0;
+    @apply inline-flex size-8 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0;
     color: inherit;
+  }
+  @media (hover: hover) {
+    .error-nav__button:hover:not(:disabled) {
+      background-color: var(--item-hover-bg);
+    }
   }
   .error-nav__button:disabled {
     @apply cursor-default;

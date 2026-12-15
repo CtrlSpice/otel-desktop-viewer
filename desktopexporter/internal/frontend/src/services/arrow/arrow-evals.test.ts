@@ -53,6 +53,7 @@ describe('arrow-evals decoders', () => {
         model: 'claude-sonnet-4-6',
         agent: 'claude-code',
         promptVariant: 'v2',
+        reasoningEffort: 'high',
         observedTimestamp: 18_446_744_073_709_551_615n,
         startTime: 1_700_000_100_000_000_000n,
         endTime: 1_700_000_300_000_000_000n,
@@ -118,6 +119,7 @@ describe('arrow-evals decoders', () => {
       model: 'claude-sonnet-4-6',
       agent: 'claude-code',
       promptVariant: 'v2',
+      reasoningEffort: 'high',
       observedTimestamp: 18_446_744_073_709_551_615n,
       duration: 200_000_000_000n,
       totalTokens: 100_000n,
@@ -203,6 +205,8 @@ describe('arrow-evals decoders', () => {
           stepCount: 1,
           toolCallCount: 1,
           hasToolError: false,
+          turnCount: 1,
+          turnMask: 't',
         },
       ],
       grades: [
@@ -222,6 +226,7 @@ describe('arrow-evals decoders', () => {
           caseID: 'case-1',
           ordinal: 0,
           parentStepID: 'parent-0',
+          turnStepID: 'turn-0',
           depth: 1,
           childCount: 2,
           kind: 'tool',
@@ -262,6 +267,8 @@ describe('arrow-evals decoders', () => {
       cacheTokens: 20n,
       reasoningTokens: 10n,
       stepCount: 1,
+      turnCount: 1,
+      turnMask: 't',
       output: null,
     })
     expect(detail.cases[0]!.results[0]!.grades[0]).toMatchObject({
@@ -274,6 +281,7 @@ describe('arrow-evals decoders', () => {
     expect(detail.cases[0]!.results[0]!.steps[0]).toMatchObject({
       id: 'step-1',
       parentStepID: 'parent-0',
+      turnStepID: 'turn-0',
       depth: 1,
       childCount: 2,
       name: 'search_traces',
@@ -334,6 +342,8 @@ describe('arrow-evals decoders', () => {
           },
           toolCallCount: 1,
           hasToolError: false,
+          turnCount: 1,
+          turnMask: 'E',
         },
       ],
       grades: [
@@ -355,7 +365,8 @@ describe('arrow-evals decoders', () => {
           resultID: 'res-a',
           caseID: 'case-1',
           ordinal: 0,
-          parentStepID: null,
+          parentStepID: 'sub-0',
+          turnStepID: null,
           kind: 'model',
           name: 'claude-sonnet',
           status: 'ok',
@@ -368,7 +379,8 @@ describe('arrow-evals decoders', () => {
           resultID: 'res-a',
           caseID: 'case-1',
           ordinal: 1,
-          parentStepID: 'st-0',
+          parentStepID: 'sub-0',
+          turnStepID: 'st-0',
           kind: 'tool',
           name: 'query_logs',
           status: 'error',
@@ -400,16 +412,22 @@ describe('arrow-evals decoders', () => {
     expect(runACase.results[0]!.grades[0]!.explanation).toBe(
       'Identified DB pool exhaustion.'
     )
+    expect(runACase.results[0]).toMatchObject({
+      turnCount: 1,
+      turnMask: 'E',
+    })
     expect(runACase.results[0]!.steps[0]).toMatchObject({
       id: 'st-0',
-      parentStepID: null,
+      parentStepID: 'sub-0',
+      turnStepID: null,
       depth: 0,
-      childCount: 1,
+      childCount: 0,
     })
     expect(runACase.results[0]!.steps[1]).toMatchObject({
       id: 'st-a',
-      parentStepID: 'st-0',
-      depth: 1,
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
+      depth: 0,
       childCount: 0,
       errorMessage: 'log query timed out',
     })
@@ -420,7 +438,8 @@ describe('arrow-evals decoders', () => {
       caseID: 'case-1',
       resultID: 'res-a',
       ordinal: 1,
-      parentStepID: 'st-0',
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
       depth: 1,
       childCount: 0,
       kind: 'tool',
@@ -445,7 +464,8 @@ describe('arrow-evals decoders', () => {
     expect(decodedStep.resultID).toBe('res-a')
     expect(decodedStep.step).toMatchObject({
       id: 'st-a',
-      parentStepID: 'st-0',
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
       depth: 1,
       childCount: 0,
       errorMessage: 'log query timed out',
@@ -917,6 +937,18 @@ describe('arrow-evals decoders', () => {
           steps: [
             {
               runID: 'run-1',
+              id: 'step-1',
+              resultID: 'res-1',
+              caseID: 'case-1',
+              ordinal: 1,
+              kind: 'model',
+              name: 'gpt-5',
+              hasError: false,
+              inputPreview: null,
+              toolCallCount: 0,
+            },
+            {
+              runID: 'run-1',
               id: 'step-2',
               resultID: 'res-1',
               caseID: 'case-1',
@@ -926,6 +958,7 @@ describe('arrow-evals decoders', () => {
               hasError: true,
               errorMessage: 'timeout after 5000ms',
               errorPatternKey: 'timeout after <n>ms',
+              inputPreview: '{query: "rate(http_requests_total[5m])"}',
               toolCallCount: 1,
             },
           ],
@@ -933,9 +966,15 @@ describe('arrow-evals decoders', () => {
       )
     )
     expect(
-      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[0]!
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[0]!.inputPreview
+    ).toBeNull()
+    expect(
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[1]!
         .errorPatternKey
     ).toBe('timeout after <n>ms')
+    expect(
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[1]!.inputPreview
+    ).toBe('{query: "rate(http_requests_total[5m])"}')
   })
 
   it('decodes local annotations, compareKey, and stored/local facets across summaries, run view, and case detail', () => {

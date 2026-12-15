@@ -16,6 +16,7 @@ create table if not exists eval_step_rows (
     case_id uuid not null,
     source_step_id varchar,
     parent_step_id varchar,
+    turn_step_id varchar,
     ordinal ubigint,
     step_order uinteger not null,
     kind varchar,

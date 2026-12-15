@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack, type Snippet } from 'svelte'
+  import type { Snippet } from 'svelte'
   import type { AttributeValue } from '@/types/api-types'
   import ExpandableValue from './ExpandableValue.svelte'
   import Identifier from '../Identifier.svelte'
@@ -14,11 +14,8 @@
     valuePresentationKey,
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import {
-    HelpCircleIcon,
-    UnfoldLessIcon,
-    UnfoldMoreIcon,
-  } from '@hugeicons/core-free-icons'
+  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import { QuestionMarkIcon } from '@/icons'
   import { floatingTooltip } from '../utils/floating-tooltip'
   import {
     attributeValueCopy,
@@ -47,12 +44,16 @@
     hidden = false,
     nested = false,
     showType = true,
-    clampStructured = false,
+    showCopy = true,
+    interactive = true,
+    clampValue = true,
     defectLabel,
     colspan = 1,
     identifier = false,
     fieldKind = 'field',
     fieldSource,
+    markdown = false,
+    preformatted = false,
   }: {
     fieldName: string
     fieldType: string
@@ -77,12 +78,16 @@
     hidden?: boolean
     nested?: boolean
     showType?: boolean
-    clampStructured?: boolean
+    showCopy?: boolean
+    interactive?: boolean
+    clampValue?: boolean
     defectLabel?: string
     colspan?: number
     identifier?: boolean
     fieldKind?: 'field' | 'attribute'
     fieldSource?: string
+    markdown?: boolean
+    preformatted?: boolean
   } = $props()
 
   const copyLoader = $derived.by(() => {
@@ -143,49 +148,15 @@
       hasFoldableJsonChildren(nativeContainer ?? typedValue, structuredText)
   )
 
-  const structuredContentID = $props.id()
-  const structuredResetKey = $derived(
-    sourceKey ?? typedValue ?? jsonText ?? fieldValue
+  const useBlockClamp = $derived(
+    (markdown || preformatted) &&
+      !value &&
+      !valueLabel &&
+      timestampLabel === undefined &&
+      !identifier &&
+      ((typedValue?.kind === 'string' && typedValue.value.length > 0) ||
+        (!typedValue && fieldType === 'string' && fieldValue.length > 0))
   )
-  let structuredExpanded = $state(false)
-  let structuredClipped = $state(false)
-  let structuredWrapEl = $state<HTMLElement | null>(null)
-
-  $effect(() => {
-    void structuredResetKey
-    structuredExpanded = false
-  })
-
-  $effect(() => {
-    void structuredResetKey
-    const active =
-      clampStructured &&
-      !showShell &&
-      (nativeContainer !== undefined || structuredText !== undefined)
-    if (!active) {
-      structuredClipped = false
-      return
-    }
-    const node = structuredWrapEl
-    if (!node) return
-    const measure = () => {
-      if (untrack(() => structuredExpanded)) return
-      structuredClipped = node.scrollHeight > 84
-    }
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(node)
-    const mutations = new MutationObserver(measure)
-    mutations.observe(node, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    })
-    return () => {
-      ro.disconnect()
-      mutations.disconnect()
-    }
-  })
 </script>
 
 {#snippet header()}
@@ -213,7 +184,7 @@
           aria-label={`Explain ${fieldName}`}
           use:floatingTooltip={labelTooltip}
         >
-          <HugeiconsIcon icon={HelpCircleIcon} size={12} strokeWidth={1.6} />
+          <QuestionMarkIcon class="size-3.5 shrink-0" aria-hidden="true" />
         </button>
       {/if}
     </div>
@@ -242,10 +213,7 @@
           class="header-icon-button tooltip tooltip-left"
           aria-label={`Expand all ${fieldName} JSON`}
           data-tip="Expand all"
-          onclick={() => {
-            if (clampStructured) structuredExpanded = true
-            editor?.expandAll()
-          }}
+          onclick={() => editor?.expandAll()}
         >
           <HugeiconsIcon
             icon={UnfoldMoreIcon}
@@ -256,12 +224,14 @@
         </button>
       </div>
     {/if}
-    <ValueCopyButton
-      loadText={copyLoader}
-      sourceKey={sourceKey ?? typedValue ?? copyValue ?? fieldValue}
-      label={origin ? `${fieldName} (${origin})` : fieldName}
-      contextual
-    />
+    {#if showCopy}
+      <ValueCopyButton
+        loadText={copyLoader}
+        sourceKey={sourceKey ?? typedValue ?? copyValue ?? fieldValue}
+        label={origin ? `${fieldName} (${origin})` : fieldName}
+        contextual
+      />
+    {/if}
   </div>
 {/snippet}
 
@@ -278,6 +248,46 @@
   {/if}
 {/snippet}
 
+{#snippet valueBody()}
+  {#if timestampLabel !== undefined}
+    <div class="detail-property__value" title={fieldValue}>
+      {#if value}{@render value()}{:else}{timestampLabel}{/if}
+    </div>
+    {#if /^[+-]?\d+(?:\.\d+)?$/.test(fieldValue.trim()) && fieldValue !== timestampLabel}
+      <div class="detail-property__raw-timestamp">{fieldValue}</div>
+    {/if}
+  {:else if identifier && !value}
+    <div class="detail-property__value">
+      <Identifier value={fieldValue} />
+    </div>
+  {:else if !value && !valueLabel && !typedValue && fieldType === 'string'}
+    <AttributeValueView
+      value={{ kind: 'string', value: fieldValue }}
+      path={fieldName}
+      {markdown}
+      {preformatted}
+    />
+  {:else if value || typedValue || multiline || valueLabel}
+    <div class="detail-property__value">
+      {#if value}{@render value()}
+      {:else if typedValue}<AttributeValueView
+          value={typedValue}
+          path={fieldName}
+          {markdown}
+          {preformatted}
+        />
+      {:else}{fieldValue}{#if valueLabel}<span
+            class="detail-property__annotation"
+            class:detail-property__annotation--enum={fieldType === 'enum'}
+          >
+            {fieldType === 'enum' ? ` (${valueLabel})` : valueLabel}
+          </span>{/if}{/if}
+    </div>
+  {:else}
+    <div class="detail-property__value">{fieldValue}</div>
+  {/if}
+{/snippet}
+
 {#if !hidden}
   <tr
     class="detail-property"
@@ -290,7 +300,8 @@
   >
     <td class="detail-property__cell" {colspan}>
       <div
-        class="detail-property__card item-state"
+        class="detail-property__card"
+        class:item-state={interactive}
         role="group"
         aria-label={fieldName}
       >
@@ -302,73 +313,17 @@
           {#if showShell && shellText !== undefined}
             <ShellValue text={shellText} label={fieldName} />
           {:else if nativeContainer || structuredText !== undefined}
-            {#if clampStructured}
-              <div class="detail-pair">
-                <div
-                  id={structuredContentID}
-                  bind:this={structuredWrapEl}
-                  class:detail-property__structured--clamped={!structuredExpanded &&
-                    structuredClipped}
-                >
-                  {@render structuredBody()}
-                </div>
-                {#if structuredClipped}
-                  <div class="detail-pair__disclosure">
-                    <button
-                      type="button"
-                      class="detail-pair__toggle"
-                      onclick={() => (structuredExpanded = !structuredExpanded)}
-                      aria-controls={structuredContentID}
-                      aria-expanded={structuredExpanded}
-                    >
-                      {structuredExpanded ? 'Show less' : 'Show more'}
-                    </button>
-                  </div>
-                {/if}
-              </div>
-            {:else}
-              {@render structuredBody()}
-            {/if}
-          {:else}
+            {@render structuredBody()}
+          {:else if clampValue}
             <ExpandableValue
               value={fieldValue}
               identity={typedValue ?? copyValue ?? fieldValue}
+              blockClamp={useBlockClamp}
             >
-              {#if timestampLabel !== undefined}
-                <div class="detail-property__value" title={fieldValue}>
-                  {#if value}{@render value()}{:else}{timestampLabel}{/if}
-                </div>
-                {#if /^[+-]?\d+(?:\.\d+)?$/.test(fieldValue.trim()) && fieldValue !== timestampLabel}
-                  <div class="detail-property__raw-timestamp">{fieldValue}</div>
-                {/if}
-              {:else if identifier && !value}
-                <div class="detail-property__value">
-                  <Identifier value={fieldValue} />
-                </div>
-              {:else if !value && !valueLabel && !typedValue && fieldType === 'string'}
-                <AttributeValueView
-                  value={{ kind: 'string', value: fieldValue }}
-                  path={fieldName}
-                />
-              {:else if value || typedValue || multiline || valueLabel}
-                <div class="detail-property__value">
-                  {#if value}{@render value()}
-                  {:else if typedValue}<AttributeValueView
-                      value={typedValue}
-                      path={fieldName}
-                    />
-                  {:else}{fieldValue}{#if valueLabel}<span
-                        class="detail-property__annotation"
-                        class:detail-property__annotation--enum={fieldType ===
-                          'enum'}
-                      >
-                        {fieldType === 'enum' ? ` (${valueLabel})` : valueLabel}
-                      </span>{/if}{/if}
-                </div>
-              {:else}
-                <div class="detail-property__value">{fieldValue}</div>
-              {/if}
+              {@render valueBody()}
             </ExpandableValue>
+          {:else}
+            {@render valueBody()}
           {/if}
         </div>
       </div>
@@ -478,29 +433,5 @@
     @apply min-w-0 font-sans text-xs;
     color: var(--color-base-content);
     overflow-wrap: anywhere;
-  }
-
-  .detail-pair {
-    @apply flex min-w-0 flex-col items-stretch gap-0.5;
-  }
-
-  .detail-property__structured--clamped {
-    max-height: 4.25rem;
-    overflow: hidden;
-  }
-
-  .detail-pair__disclosure {
-    @apply flex items-baseline gap-1;
-    white-space: normal;
-    color: var(--color-subtle);
-  }
-
-  .detail-pair__toggle {
-    @apply shrink-0 cursor-pointer text-xs underline decoration-dotted underline-offset-2;
-    color: var(--color-subtle);
-  }
-
-  .detail-pair__toggle:hover {
-    @apply text-base-content;
   }
 </style>

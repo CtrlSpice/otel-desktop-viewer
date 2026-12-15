@@ -311,6 +311,9 @@
   qualifier={tagQualifier}
   fieldType="string[]"
   showType={false}
+  showCopy={tags.length > 0}
+  interactive={!onAddTag && !onRemoveTag}
+  clampValue={false}
   fieldValue={tags.join(', ')}
   copyValue={tags.join(', ')}
   sourceKey={targetKey}
@@ -350,27 +353,29 @@
               bind:this={composerEl}
               onfocusout={handleTagComposerFocusOut}
             >
-              <input
-                bind:this={tagInputEl}
-                type="text"
-                class="eval-tag-input"
-                aria-label="Add local tag"
-                aria-invalid={activeTagError ? 'true' : undefined}
-                aria-describedby={activeTagError ? tagErrorID : undefined}
-                aria-controls={filteredSuggestions.length > 0
-                  ? suggestionListID
-                  : undefined}
-                placeholder="tag name"
-                maxlength={MAX_EVAL_TAG_RUNES}
-                value={tagDraft}
-                disabled={tagPending}
-                oninput={e => {
-                  tagDraft = e.currentTarget.value
-                  localTagError = null
-                  highlightedSuggestion = -1
-                }}
-                onkeydown={handleTagInputKeydown}
-              />
+              <div class="input-surface eval-tag-input-surface">
+                <input
+                  bind:this={tagInputEl}
+                  type="text"
+                  class="input-surface__input eval-tag-input"
+                  aria-label="Add local tag"
+                  aria-invalid={activeTagError ? 'true' : undefined}
+                  aria-describedby={activeTagError ? tagErrorID : undefined}
+                  aria-controls={filteredSuggestions.length > 0
+                    ? suggestionListID
+                    : undefined}
+                  placeholder="tag name"
+                  maxlength={MAX_EVAL_TAG_RUNES}
+                  value={tagDraft}
+                  disabled={tagPending}
+                  oninput={e => {
+                    tagDraft = e.currentTarget.value
+                    localTagError = null
+                    highlightedSuggestion = -1
+                  }}
+                  onkeydown={handleTagInputKeydown}
+                />
+              </div>
               {#if filteredSuggestions.length > 0}
                 <div
                   id={suggestionListID}
@@ -432,6 +437,9 @@
   qualifier={noteQualifier}
   fieldType="string"
   showType={false}
+  showCopy={noteDisplayText.length > 0}
+  interactive={!onSaveNote}
+  clampValue={false}
   fieldValue={noteDisplayText}
   copyValue={noteDisplayText}
   sourceKey={targetKey}
@@ -440,37 +448,42 @@
   {#snippet value()}
     <div class="eval-annotation-note">
       {#if onSaveNote}
-        <textarea
-          bind:this={noteInputEl}
-          class="eval-note-input"
-          aria-label="Local triage note"
-          aria-invalid={activeNoteError ? 'true' : undefined}
-          aria-describedby={activeNoteError ? noteErrorID : undefined}
-          placeholder="Add short triage note..."
-          rows={noteDraft.includes('\n') ? 2 : 1}
-          maxlength={MAX_EVAL_NOTE_RUNES}
-          value={noteDraft}
-          disabled={notePending}
-          onfocus={() => {
-            skipNextNoteBlur = false
-          }}
-          oninput={e => {
-            skipNextNoteBlur = false
-            noteDraft = e.currentTarget.value
-            noteDraftDirty = true
-            localNoteError = null
-            onClearErrors?.(target)
-          }}
-          onkeydown={handleNoteKeydown}
-          onblur={() => {
-            if (skipNextNoteBlur) {
+        <div
+          class="input-surface eval-note-surface"
+          class:eval-note-surface--multiline={noteDraft.includes('\n')}
+        >
+          <textarea
+            bind:this={noteInputEl}
+            class="input-surface__input eval-note-input min-w-0 w-full"
+            aria-label="Local triage note"
+            aria-invalid={activeNoteError ? 'true' : undefined}
+            aria-describedby={activeNoteError ? noteErrorID : undefined}
+            placeholder="Add a note..."
+            rows={noteDraft.includes('\n') ? 2 : 1}
+            maxlength={MAX_EVAL_NOTE_RUNES}
+            value={noteDraft}
+            disabled={notePending}
+            onfocus={() => {
               skipNextNoteBlur = false
-              return
-            }
-            if (noteDraftDirty && !notePending && !noteCommitInFlight) {
-              void commitNote()
-            }
-          }}></textarea>
+            }}
+            oninput={e => {
+              skipNextNoteBlur = false
+              noteDraft = e.currentTarget.value
+              noteDraftDirty = true
+              localNoteError = null
+              onClearErrors?.(target)
+            }}
+            onkeydown={handleNoteKeydown}
+            onblur={() => {
+              if (skipNextNoteBlur) {
+                skipNextNoteBlur = false
+                return
+              }
+              if (noteDraftDirty && !notePending && !noteCommitInFlight) {
+                void commitNote()
+              }
+            }}></textarea>
+        </div>
         {#if noteSaved && !noteDraftDirty && !notePending && !activeNoteError}
           <span class="eval-note-saved" role="status">saved</span>
         {/if}
@@ -491,17 +504,21 @@
 
   .eval-annotation-tags {
     @apply flex min-w-0 flex-col gap-1;
+    overflow: visible;
+    padding-top: 0.25rem;
   }
 
   .eval-annotation-tags__row {
     @apply flex min-w-0 flex-wrap items-center gap-1.5;
+    overflow: visible;
   }
 
   .eval-tag-token {
-    @apply inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 font-normal;
+    @apply inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-0.5 font-normal;
+    height: 1.625rem;
     font-size: var(--text-sm);
-    line-height: 1.35;
-    color: var(--color-text);
+    line-height: 1.25;
+    color: var(--color-base-content);
     background: color-mix(
       in oklab,
       var(--color-highlight-low) 38%,
@@ -514,14 +531,14 @@
   }
 
   .eval-tag-token__remove {
-    @apply inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm transition-opacity;
+    @apply inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full transition-opacity;
     color: var(--color-subtle);
     opacity: 0.72;
   }
 
   .eval-tag-token__remove:hover,
   .eval-tag-token__remove:focus-visible {
-    color: var(--color-text);
+    color: var(--color-base-content);
     opacity: 1;
   }
 
@@ -531,21 +548,29 @@
 
   .eval-annotation-tags__composer {
     @apply relative inline-flex min-w-0 flex-col;
+    overflow: visible;
+  }
+
+  .eval-tag-input-surface {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 9999px;
+    height: 2rem;
+    min-height: 2rem;
+    padding: 0 0.75rem;
   }
 
   .eval-tag-input {
-    @apply min-w-28 bg-transparent px-0 py-0.5 font-normal;
-    font-size: var(--text-sm);
-    line-height: 1.4;
-    color: var(--color-text);
-    border: none;
-    border-bottom: 1px solid var(--color-primary);
-    border-radius: 0;
-    outline: none;
+    height: 100%;
+    width: 10rem;
+    max-width: 100%;
+    line-height: var(--text-base--line-height);
   }
 
-  .eval-tag-input::placeholder {
-    color: var(--color-subtle);
+  .eval-tag-input:focus,
+  .eval-tag-input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .eval-tag-suggestions {
@@ -558,7 +583,7 @@
   .eval-tag-suggestions__item {
     @apply flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1 text-left font-normal;
     font-size: var(--text-sm);
-    color: var(--color-text);
+    color: var(--color-base-content);
   }
 
   .eval-tag-suggestions__item--active {
@@ -572,10 +597,16 @@
   }
 
   .eval-add-tag-btn {
-    @apply inline-flex cursor-pointer items-center gap-1 bg-transparent px-0.5 py-0.5 font-normal transition-colors;
+    @apply inline-flex cursor-pointer items-center gap-1 rounded-full bg-transparent py-0.5 font-normal transition-colors;
+    height: 1.625rem;
+    padding-inline: 0.375rem;
     font-size: var(--text-sm);
-    line-height: 1.4;
+    line-height: 1.25;
     color: var(--color-subtle);
+  }
+
+  .eval-add-tag-btn:first-child {
+    margin-left: -0.375rem;
   }
 
   .eval-add-tag-btn:hover,
@@ -585,30 +616,37 @@
 
   .eval-annotation-note {
     @apply flex min-w-0 flex-col gap-1;
+    overflow: visible;
+    padding-top: 0.25rem;
+  }
+
+  .eval-note-surface {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    border-radius: 9999px;
+    padding: 0.375rem 0.875rem;
+    min-height: calc(var(--control-target-size) + 2px);
+  }
+
+  .eval-note-surface--multiline {
+    align-items: flex-start;
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.75rem;
   }
 
   .eval-note-input {
-    @apply w-full resize-none bg-transparent px-0 py-0.5 font-normal;
-    font-size: var(--text-sm);
-    line-height: 1.5;
-    color: var(--color-text);
-    border: none;
-    border-bottom: 1px solid transparent;
-    border-radius: 0;
-    outline: none;
+    height: auto;
+    min-height: 1.3125rem;
+    line-height: var(--text-base--line-height);
+    resize: none;
     field-sizing: content;
   }
 
-  .eval-note-input::placeholder {
-    color: var(--color-subtle);
-  }
-
-  .eval-note-input:focus {
-    border-bottom-color: color-mix(
-      in oklab,
-      var(--color-primary) 55%,
-      transparent
-    );
+  .eval-note-input:focus,
+  .eval-note-input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .eval-note-saved {

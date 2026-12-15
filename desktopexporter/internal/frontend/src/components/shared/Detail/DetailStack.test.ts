@@ -263,3 +263,64 @@ it('keeps fixed section order across disclosure changes, retaining nodes and one
   await view.rerender({ assessments: false, unavailable: true })
   expect(details.open).toBe(true)
 })
+
+it('allows dragging or keyboard-resizing a lower section flush up to the upper header when minBodyRem is 0', async () => {
+  const view = render(DetailStackHarness, {
+    storageKey: 'zero-body-layout',
+    label: 'Results',
+    minBodyRem: 0,
+  })
+  const stack = view.container.querySelector('.detail-stack')!
+  const sections = [
+    ...stack.querySelectorAll<HTMLElement>('.detail-bubble--resizable'),
+  ]
+  for (const section of sections) {
+    section.style.minHeight = '40px'
+    section.getBoundingClientRect = () =>
+      ({ height: section.querySelector('details')!.open ? 240 : 40 }) as DOMRect
+    section.querySelector('summary')!.getBoundingClientRect = () =>
+      ({ height: 40 }) as DOMRect
+  }
+
+  const lowerSummary = sections[1]!.querySelector('summary')!
+  await fireEvent.keyDown(lowerSummary, { key: 'Home' })
+  expect(JSON.parse(localStorage.getItem('zero-body-layout')!)).toEqual({
+    Results: 0,
+    Telemetry: 1,
+  })
+  expect(sections[0]!.style.flex).toBe('0 1 var(--detail-header-h)')
+  expect(sections[1]!.style.flex).toBe('100 1 var(--detail-header-h)')
+  const upperContent = sections[0]!.querySelector<HTMLElement>(
+    '.detail-bubble__content'
+  )!
+  const lowerContent = sections[1]!.querySelector<HTMLElement>(
+    '.detail-bubble__content'
+  )!
+  expect(upperContent.inert).toBe(true)
+  expect(Boolean(lowerContent.inert)).toBe(false)
+
+  // First click on a zero-sized open section immediately restores non-zero weight and clears inert without closing it first.
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[0]!.style.flex)).toBeCloseTo(50)
+  expect(Boolean(upperContent.inert)).toBe(false)
+
+  // A subsequent click on the now non-zero section collapses it normally, and clicking again reopens it.
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(false)
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[0]!.style.flex)).toBeCloseTo(50)
+
+  // Shrinking the lower section to 0 via End marks it inert and restores it on the first click.
+  await fireEvent.keyDown(lowerSummary, { key: 'End' })
+  expect(JSON.parse(localStorage.getItem('zero-body-layout')!)).toEqual({
+    Results: 1,
+    Telemetry: 0,
+  })
+  expect(lowerContent.inert).toBe(true)
+  await userEvent.click(lowerSummary)
+  expect(sections[1]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[1]!.style.flex)).toBeCloseTo(50)
+  expect(Boolean(lowerContent.inert)).toBe(false)
+})

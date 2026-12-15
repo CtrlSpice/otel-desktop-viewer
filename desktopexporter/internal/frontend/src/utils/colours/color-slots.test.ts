@@ -171,4 +171,33 @@ describe('saved colour slots', () => {
       )
     }
   })
+
+  it('allocates collision-free bright slots for eval-families and eval-runs across resets', async () => {
+    const { identityColorSlot, colorSlotReuses } = await import('./color-slots')
+    const { AUTOMATIC_COLOR_SLOTS } = await import('@/themes/service-ink-slots')
+    const families = [
+      'family:claude',
+      'family:gpt',
+      'family:gemini',
+      'family:deepseek',
+      'family:qwen',
+      'family:minimax',
+      'family:glm',
+      'family:other',
+    ]
+    const familySlots = families.map(f => identityColorSlot(f, 'eval-families'))
+    expect(new Set(familySlots).size).toBe(families.length)
+    for (const slot of familySlots) {
+      expect(AUTOMATIC_COLOR_SLOTS).toContain(slot)
+    }
+    expect(colorSlotReuses('eval-families')).toEqual([])
+
+    const runIDs = ['run-a', 'run-b', 'run-c', 'run-d']
+    const runSlots = runIDs.map(id => identityColorSlot(id, 'eval-runs'))
+    expect(new Set(runSlots).size).toBe(runIDs.length)
+    for (const slot of runSlots) {
+      expect(AUTOMATIC_COLOR_SLOTS).toContain(slot)
+    }
+    expect(colorSlotReuses('eval-runs')).toEqual([])
+  })
 })

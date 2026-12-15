@@ -15,6 +15,13 @@ export type JsonStats = {
     dataPointCount: number
     lastReceived: string | null
   }
+  evals?: {
+    runCount: number
+    caseCount: number
+    resultCount: number
+    errorCount: number
+    lastReceived: string | null
+  }
   rejections: {
     signal: 'traces' | 'logs' | 'metrics' | 'evals'
     kind: string

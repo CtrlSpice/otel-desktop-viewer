@@ -310,7 +310,7 @@
   }
 
   .step-trace-link--icon {
-    @apply inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md;
+    @apply inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full;
     color: var(--color-subtle);
   }
 

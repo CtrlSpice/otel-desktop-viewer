@@ -6,6 +6,7 @@ import {
   collectMatchedStepIDs,
   collectMatchingCompareKeys,
   collectMatchingSingleRunCaseIDs,
+  collectUnhydratedStepErrorInfo,
   evalStepToolKey,
   formatErrorPatternFacetTitle,
   formatToolErrorFacetTitle,
@@ -202,6 +203,76 @@ describe('eval-step-error-filters', () => {
       selectedPatternKeys: new Set<string>(),
     }
     expect(collectMatchedStepIDs(steps, noMatchSelection)).toEqual(new Set())
+  })
+
+  it('scopes fallback per-trial step IDs (1, 2, 3) to matching run, case/compareKey, and result without leaking across cases', () => {
+    const selection = {
+      selectedToolKeys: new Set([
+        evalStepToolKey('tool', 'grafana_query_prometheus'),
+      ]),
+      selectedPatternKeys: new Set(['pat-timeout']),
+    }
+    const matches: EvalStepErrorMatch[] = [
+      testMatch({
+        runID: 'run-target',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-a1',
+        firstStepID: '2',
+      }),
+    ]
+    const caseASteps = [
+      testStep({ id: '1', hasError: false, errorPatternKey: null }),
+      testStep({ id: '2', errorPatternKey: null }),
+      testStep({ id: '3', hasError: false, errorPatternKey: null }),
+    ]
+    const caseBSteps = [
+      testStep({ id: '1', hasError: false, errorPatternKey: null }),
+      testStep({ id: '2', hasError: false, errorPatternKey: null }),
+      testStep({ id: '3', hasError: false, errorPatternKey: null }),
+    ]
+
+    // Case A matches step "2" (both single-run caseID scope and compareKey scope).
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        resultID: 'res-a1',
+      })
+    ).toEqual(new Set(['2']))
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-a1',
+      })
+    ).toEqual(new Set(['2']))
+
+    // Case B, other repeats of Case A, and other runs share numeric step ID "2" yet never highlight.
+    expect(
+      collectMatchedStepIDs(caseBSteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-b',
+        compareKey: 'cmp-b',
+        resultID: 'res-b1',
+      })
+    ).toEqual(new Set())
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        resultID: 'res-a2',
+      })
+    ).toEqual(new Set())
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-base',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-base-a1',
+      })
+    ).toEqual(new Set())
   })
 
   it('resolves earliest single-run repeat and step focus cleanly', () => {
@@ -456,5 +527,69 @@ describe('eval-step-error-filters', () => {
     ).toBe(
       "(step.name = 'tool_a') AND (step.kind = 'model') AND step.hasError = true AND step.errorPattern = 'rate limit'"
     )
+  })
+
+  it('collects scoped unhydrated error ordinals and active filter matches per row', () => {
+    const matches: EvalStepErrorMatch[] = [
+      testMatch({
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+        stepKind: 'tool',
+        stepName: 'bash',
+        patternKey: 'pat-exit',
+        firstStepOrder: 3,
+      }),
+      testMatch({
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+        stepKind: 'model',
+        stepName: 'model',
+        patternKey: 'pat-rate',
+        firstStepOrder: 1,
+      }),
+      testMatch({
+        runID: 'run-2',
+        caseID: 'case-a-r2',
+        compareKey: 'cmp-a',
+        resultID: 'res-2',
+        stepKind: 'tool',
+        stepName: 'bash',
+        patternKey: 'pat-exit',
+        firstStepOrder: 0,
+      }),
+    ]
+
+    const unscopedFilter = collectUnhydratedStepErrorInfo(
+      matches,
+      EMPTY_STEP_ERROR_SELECTION,
+      {
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+      }
+    )
+    expect(unscopedFilter.errorOrders).toEqual([1, 3])
+    expect(unscopedFilter.matchedErrorOrders).toBeNull()
+
+    const activeFilter = collectUnhydratedStepErrorInfo(
+      matches,
+      {
+        selectedToolKeys: new Set([evalStepToolKey('tool', 'bash')]),
+        selectedPatternKeys: new Set(),
+      },
+      {
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+      }
+    )
+    expect(activeFilter.errorOrders).toEqual([1, 3])
+    expect(activeFilter.matchedErrorOrders).toEqual(new Set([3]))
   })
 })

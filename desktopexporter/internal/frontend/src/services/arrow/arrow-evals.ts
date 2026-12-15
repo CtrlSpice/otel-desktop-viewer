@@ -237,6 +237,11 @@ function readStep(
         ? nullableText(frame.cell('parentStepID', row))
         : null
     },
+    get turnStepID() {
+      return frame.has('turnStepID')
+        ? nullableText(frame.cell('turnStepID', row))
+        : null
+    },
     get depth() {
       return frame.has('depth')
         ? (nullableNumber(frame.cell('depth', row)) ?? 0)
@@ -267,6 +272,11 @@ function readStep(
     get errorPatternKey() {
       return frame.has('errorPatternKey')
         ? nullableText(frame.cell('errorPatternKey', row))
+        : null
+    },
+    get inputPreview() {
+      return frame.has('inputPreview')
+        ? nullableText(frame.cell('inputPreview', row))
         : null
     },
     get input() {
@@ -419,6 +429,16 @@ function readResult(
     get hasToolError() {
       return boolean(frame.cell('hasToolError', row))
     },
+    get turnCount() {
+      return frame.has('turnCount')
+        ? (nullableNumber(frame.cell('turnCount', row)) ?? 0)
+        : undefined
+    },
+    get turnMask() {
+      return frame.has('turnMask')
+        ? (nullableText(frame.cell('turnMask', row)) ?? '')
+        : undefined
+    },
     stepCount: stepCount ?? steps.length,
     grades,
     steps,
@@ -484,6 +504,11 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     },
     get promptVariant() {
       return nullableText(frame.cell('promptVariant', row))
+    },
+    get reasoningEffort() {
+      return frame.has('reasoningEffort')
+        ? nullableText(frame.cell('reasoningEffort', row))
+        : null
     },
     get observedTimestamp() {
       return frame.cell('observedTimestamp', row).integer()
@@ -772,6 +797,7 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
     model: summary.model,
     agent: summary.agent,
     promptVariant: summary.promptVariant,
+    reasoningEffort: summary.reasoningEffort,
     observedTimestamp: summary.observedTimestamp,
     startTime: summary.startTime,
     endTime: summary.endTime,

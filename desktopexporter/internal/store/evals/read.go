@@ -56,6 +56,7 @@ type StepDetail struct {
 	ID                string          `json:"id"`
 	SourceStepID      *string         `json:"sourceStepID,omitempty"`
 	ParentStepID      *string         `json:"parentStepID,omitempty"`
+	TurnStepID        *string         `json:"turnStepID,omitempty"`
 	Depth             int             `json:"depth"`
 	ChildCount        int             `json:"childCount"`
 	Ordinal           *uint64         `json:"ordinal"`
@@ -134,6 +135,7 @@ type RunSummary struct {
 	Model               *string        `json:"model"`
 	Agent               *string        `json:"agent"`
 	PromptVariant       *string        `json:"promptVariant"`
+	ReasoningEffort     *string        `json:"reasoningEffort"`
 	ObservedTimestamp   string         `json:"observedTimestamp"`
 	StartTime           *string        `json:"startTime"`
 	EndTime             *string        `json:"endTime"`
@@ -358,7 +360,7 @@ func combineSearchQuery(opts ListRunsOptions) *search.QueryNode {
 	}
 }
 
-const listRunsRollupSQL = `with target_experiments as (
+var listRunsRollupSQL = `with target_experiments as (
     select e.id,
            e.evaluation,
            e.name,
@@ -367,6 +369,7 @@ const listRunsRollupSQL = `with target_experiments as (
            e.model,
            e.agent,
            e.prompt_variant,
+           ` + reasoningEffortExprSQL("e") + ` as reasoning_effort,
            e.observed_timestamp,
            e.start_time,
            e.end_time,
@@ -556,6 +559,7 @@ assembled as (
            te.model,
            te.agent,
            te.prompt_variant,
+           te.reasoning_effort,
            te.observed_timestamp,
            coalesce(te.start_time, rt.min_start_time) as start_time,
            coalesce(te.end_time, rt.max_end_time) as end_time,
@@ -658,6 +662,7 @@ select id::varchar,
        model,
        agent,
        prompt_variant,
+       reasoning_effort,
        observed_timestamp::varchar,
        start_time::varchar,
        end_time::varchar,
@@ -1167,6 +1172,7 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 		model             sql.NullString
 		agent             sql.NullString
 		promptVariant     sql.NullString
+		reasoningEffort   sql.NullString
 		startTime         sql.NullString
 		endTime           sql.NullString
 		duration          sql.NullString
@@ -1198,6 +1204,7 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 		&model,
 		&agent,
 		&promptVariant,
+		&reasoningEffort,
 		&item.ObservedTimestamp,
 		&startTime,
 		&endTime,
@@ -1245,6 +1252,7 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 	item.Model = nullStringPtr(model)
 	item.Agent = nullStringPtr(agent)
 	item.PromptVariant = nullStringPtr(promptVariant)
+	item.ReasoningEffort = nullStringPtr(reasoningEffort)
 	item.StartTime = nullStringPtr(startTime)
 	item.EndTime = nullStringPtr(endTime)
 	item.Duration = nullStringPtr(duration)
@@ -1595,6 +1603,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 		       s.id,
 		       s.source_step_id,
 		       s.parent_step_id,
+		       s.turn_step_id,
 		       s.ordinal,
 		       s.step_order,
 		       s.kind,
@@ -1620,6 +1629,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 	       s.id::varchar,
 	       s.source_step_id,
 	       w.resolved_parent_step_id,
+	       w.resolved_turn_step_id,
 	       w.depth::uinteger,
 	       cc.child_count::bigint,
 	       s.ordinal,
@@ -1674,6 +1684,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 			st           StepDetail
 			sourceStepID sql.NullString
 			parentStepID sql.NullString
+			turnStepID   sql.NullString
 			ordinal      sql.NullInt64
 			kind         sql.NullString
 			name         sql.NullString
@@ -1699,6 +1710,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 			&st.ID,
 			&sourceStepID,
 			&parentStepID,
+			&turnStepID,
 			&st.Depth,
 			&st.ChildCount,
 			&ordinal,
@@ -1726,6 +1738,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 		}
 		st.SourceStepID = nullStringPtr(sourceStepID)
 		st.ParentStepID = nullStringPtr(parentStepID)
+		st.TurnStepID = nullStringPtr(turnStepID)
 		st.Ordinal = nullUint64Ptr(ordinal)
 		st.Kind = nullStringPtr(kind)
 		st.Name = nullStringPtr(name)

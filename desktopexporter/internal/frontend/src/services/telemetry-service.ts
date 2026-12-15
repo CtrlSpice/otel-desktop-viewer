@@ -44,7 +44,7 @@ function nullableBigintFromWire(value: unknown): bigint | null {
 }
 
 function statsFromJSON(json: JsonStats): Stats {
-  return {
+  const stats: Stats = {
     storage: json.storage,
     traces: {
       ...json.traces,
@@ -65,6 +65,13 @@ function statsFromJSON(json: JsonStats): Stats {
       lastSeen: nullableBigintFromWire(r.lastSeen),
     })),
   }
+  if (json.evals) {
+    stats.evals = {
+      ...json.evals,
+      lastReceived: nullableBigintFromWire(json.evals.lastReceived),
+    }
+  }
+  return stats
 }
 
 const SETTING_FIELDS: SettingField[] = [

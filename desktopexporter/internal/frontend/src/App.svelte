@@ -218,7 +218,7 @@
 <main
   bind:this={mainElement}
   tabindex="-1"
-  class="flex h-screen min-w-0 flex-col overflow-hidden bg-base-100 transition-colors duration-300"
+  class="flex h-screen min-w-0 flex-col overflow-clip bg-base-100 transition-colors duration-300"
 >
   {#key changes.sessionKey}
     {#if Page === HomePage}

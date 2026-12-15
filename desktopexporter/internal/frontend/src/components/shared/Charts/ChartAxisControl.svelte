@@ -67,10 +67,9 @@
   generics="V extends string = string, S extends string = string"
 >
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { ArrowDown01Icon, HelpCircleIcon } from '@hugeicons/core-free-icons'
+  import { ArrowDown01Icon } from '@hugeicons/core-free-icons'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
-  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
   import type { PopoverAnchor } from '@/components/shared/utils/anchor-popover'
 
   type Props<V extends string = string, S extends string = string> = {
@@ -113,6 +112,7 @@
     showHeader={false}
     focusSelected={true}
     triggerClass={`chart-axis-control__trigger ${className}`.trim()}
+    popoverClass="chart-axis-control__menu"
   >
     {#snippet indicator(open)}
       <HugeiconsIcon
@@ -144,20 +144,6 @@
           <span class="chart-axis-control__option-stack">
             <span class="chart-axis-control__option-main">
               <span>{option.label}</span>
-              {#if option.helpText}
-                <span
-                  class="chart-axis-control__help-icon"
-                  use:floatingTooltip={option.helpText}
-                  aria-hidden="true"
-                >
-                  <HugeiconsIcon
-                    icon={HelpCircleIcon}
-                    size={13}
-                    strokeWidth={1.6}
-                    aria-hidden="true"
-                  />
-                </span>
-              {/if}
             </span>
             {#if option.hint}
               <span class="chart-axis-control__hint">{option.hint}</span>
@@ -179,7 +165,7 @@
 
         {#if secondaryGroup && secondaryGroup.options.length > 0}
           {#if hasPrimaryChoices}
-            <div class="separator my-1.5" role="separator"></div>
+            <div class="separator my-1" role="separator"></div>
           {/if}
           <div class="chart-axis-control__group-label">
             {secondaryGroup.label}
@@ -239,17 +225,31 @@
     color: var(--color-base-content);
   }
 
+  :global(.anchor-popover.chart-axis-control__menu) {
+    width: max-content;
+    min-width: 11.5rem;
+    max-width: min(17rem, calc(100vw - 1.5rem));
+    padding: 0.375rem;
+  }
+
+  :global(.chart-axis-control__menu .filter-option) {
+    padding: 0.375rem 0.625rem;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
   .chart-axis-control__popover {
-    @apply grid min-w-0 gap-0.5;
+    @apply grid min-w-0;
+    gap: 0.125rem;
   }
 
   .chart-axis-control__options {
     @apply min-w-0;
+    gap: 0.125rem;
   }
 
   .chart-axis-control__group-label {
-    @apply px-2 py-0.5 font-normal select-none;
-    font-size: 0.75rem;
+    @apply px-2.5 pt-0.5 pb-0.5 text-xs font-normal select-none;
     line-height: 1rem;
     color: var(--color-subtle);
   }
@@ -259,29 +259,11 @@
   }
 
   .chart-axis-control__option-main {
-    @apply inline-flex items-center gap-1.5 leading-snug;
-  }
-
-  .chart-axis-control__help-icon {
-    @apply inline-flex shrink-0 items-center;
-    color: var(--color-subtle);
-    opacity: 0;
-    transition: opacity 120ms ease;
-  }
-
-  :global(.filter-option:hover) .chart-axis-control__help-icon,
-  :global(.filter-option:focus-visible) .chart-axis-control__help-icon {
-    opacity: 1;
+    @apply inline-flex items-center leading-snug;
   }
 
   .chart-axis-control__hint {
     @apply text-xs leading-tight;
     color: var(--color-subtle);
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .chart-axis-control__help-icon {
-      transition: none;
-    }
   }
 </style>

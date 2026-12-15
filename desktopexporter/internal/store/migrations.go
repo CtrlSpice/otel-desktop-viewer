@@ -86,6 +86,11 @@ func applySchema(ctx context.Context, db *sql.DB, current, target int, pending [
 			return applyChainWithMigration030(ctx, rawConn, current, target, pending, ddl)
 		}
 		return ingest.InTransaction(ctx, rawConn, func() error {
+			if current > 0 {
+				if err := ensureEvalStepTurnColumn030(ctx, rawConn); err != nil {
+					return err
+				}
+			}
 			for _, migration := range pending {
 				if err := rawExec(ctx, rawConn, migration.SQL); err != nil {
 					return fmt.Errorf("migration %s (schema %d to %d): %w", migration.Name, migration.Version-1, migration.Version, err)

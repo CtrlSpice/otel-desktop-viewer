@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { WaterfallAxis } from './WaterfallTimeAxisHeader.svelte'
+  import type { TimeAxisTick } from './WaterfallTimeAxisHeader.svelte'
 
-  let { axis }: { axis: WaterfallAxis } = $props()
+  let { axis }: { axis: { ticks: readonly TimeAxisTick[] } } = $props()
 </script>
 
 <div class="waterfall-time-guides" aria-hidden="true">

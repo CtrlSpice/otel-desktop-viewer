@@ -197,6 +197,9 @@ func applyMigration030(ctx context.Context, conn driver.Conn, ddlSQL string, tar
 		if err := rawExec(ctx, conn, `alter table eval_records drop column if exists steps`); err != nil {
 			return err
 		}
+		if err := ensureEvalStepTurnColumn030(ctx, conn); err != nil {
+			return err
+		}
 		if err := rawExec(ctx, conn, evalViewsDDL030); err != nil {
 			return err
 		}
@@ -226,6 +229,7 @@ func cleanupPartialMigration030(ctx context.Context, conn driver.Conn) error {
 		drop view if exists eval_cases;
 		drop view if exists eval_experiments;
 		drop table if exists _mig30_rec_steps;
+		drop table if exists _mig30_eval_step_rows_new;
 		drop table if exists _mig30_latest_results;
 		drop table if exists _mig30_tok_cand;
 		drop table if exists _mig30_bvt;
@@ -303,6 +307,11 @@ func migrateEvalRecordSteps030(ctx context.Context, conn driver.Conn, recordID s
 					then try_cast(u.s.extras['parent_step_id'] as varchar)
 				else null::varchar
 			end as parent_step_id,
+			case
+				when variant_type(u.s.extras) = 'OBJECT' and variant_type(u.s.extras['turn_step_id']) = 'VARCHAR'
+					then nullif(trim(try_cast(u.s.extras['turn_step_id'] as varchar)), '')
+				else null::varchar
+			end as turn_step_id,
 			u.s.ordinal,
 			(u.step_idx - 1)::uinteger as step_order,
 			u.s.kind,
@@ -343,14 +352,17 @@ func migrateEvalRecordSteps030(ctx context.Context, conn driver.Conn, recordID s
 		  on win.record_id = s_rows.record_id and win.result_id = u.s.result_id`, recordID); err != nil {
 		return err
 	}
+	if err := normalizeEvalStepTurnLinks(ctx, conn, `_mig30_rec_steps`); err != nil {
+		return err
+	}
 	if err := rawExec(ctx, conn, `insert into eval_step_rows (
-			id, experiment_id, result_id, case_id, source_step_id, parent_step_id,
+			id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id,
 			ordinal, step_order, kind, name, status, error_message, observed_timestamp,
 			start_time, end_time, duration, input_tokens, output_tokens,
 			cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency,
 			trace_id, span_id
 		)
-		select id, experiment_id, result_id, case_id, source_step_id, parent_step_id,
+		select id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id,
 			ordinal, step_order, kind, name, status, error_message, observed_timestamp,
 			start_time, end_time, duration, input_tokens, output_tokens,
 			cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency,
@@ -365,6 +377,147 @@ func migrateEvalRecordSteps030(ctx context.Context, conn driver.Conn, recordID s
 		return err
 	}
 	return rawExec(ctx, conn, `drop table if exists _mig30_rec_steps`)
+}
+
+func normalizeEvalStepTurnLinks(ctx context.Context, conn driver.Conn, tableName string) error {
+	return rawExec(ctx, conn, fmt.Sprintf(`update %s as s
+		set turn_step_id = normalized.next_turn_step_id,
+		    parent_step_id = normalized.next_parent_step_id
+		from (
+			select
+				child.experiment_id,
+				child.result_id,
+				child.id as step_id,
+				model_row.id::varchar as next_turn_step_id,
+				model_row.parent_step_id as next_parent_step_id
+			from %s child
+			join %s model_row
+			  on model_row.experiment_id = child.experiment_id
+			 and model_row.result_id = child.result_id
+			 and model_row.id <> child.id
+			 and lower(coalesce(model_row.kind, '')) = 'model'
+			 and (
+			     lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id))
+			     or (model_row.source_step_id is not null and trim(model_row.source_step_id) <> '' and trim(model_row.source_step_id) = trim(child.parent_step_id))
+			 )
+			where lower(coalesce(child.kind, '')) in ('tool', 'observation')
+			  and nullif(trim(child.turn_step_id), '') is null
+			  and nullif(trim(child.parent_step_id), '') is not null
+			qualify row_number() over (
+				partition by child.experiment_id, child.result_id, child.id
+				order by case when lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id)) then 0 else 1 end,
+				         model_row.step_order asc,
+				         model_row.id asc
+			) = 1
+		) normalized
+		where s.experiment_id = normalized.experiment_id
+		  and s.result_id = normalized.result_id
+		  and s.id = normalized.step_id`, tableName, tableName, tableName))
+}
+
+func ensureEvalStepTurnColumn030(ctx context.Context, conn driver.Conn) error {
+	needsTurnColumn, err := rawQueryBool(ctx, conn, `select exists(
+		select 1 from duckdb_tables()
+		where database_name = current_database()
+		  and schema_name = current_schema()
+		  and table_name = 'eval_step_rows'
+	) and not exists(
+		select 1 from duckdb_columns()
+		where database_name = current_database()
+		  and schema_name = current_schema()
+		  and table_name = 'eval_step_rows'
+		  and column_name = 'turn_step_id'
+	)`)
+	if err != nil || !needsTurnColumn {
+		return err
+	}
+
+	hasPayloads, err := rawQueryBool(ctx, conn, `select exists(
+		select 1 from duckdb_tables()
+		where database_name = current_database()
+		  and schema_name = current_schema()
+		  and table_name = 'eval_step_payloads'
+	)`)
+	if err != nil {
+		return err
+	}
+
+	if err := rawExec(ctx, conn, `
+		drop view if exists eval_steps;
+		drop table if exists _mig30_eval_step_rows_new;
+		create table _mig30_eval_step_rows_new (
+			id uuid not null,
+			experiment_id uuid not null,
+			result_id uuid not null,
+			case_id uuid not null,
+			source_step_id varchar,
+			parent_step_id varchar,
+			turn_step_id varchar,
+			ordinal ubigint,
+			step_order uinteger not null,
+			kind varchar,
+			name varchar,
+			status varchar,
+			error_message varchar,
+			observed_timestamp ubigint,
+			start_time ubigint,
+			end_time ubigint,
+			duration ubigint,
+			input_tokens ubigint,
+			output_tokens ubigint,
+			cache_tokens ubigint,
+			reasoning_tokens ubigint,
+			total_tokens ubigint,
+			cost double,
+			cost_currency varchar,
+			trace_id uuid,
+			span_id ubigint
+		);
+	`); err != nil {
+		return err
+	}
+
+	turnExpr := `null::varchar`
+	fromClause := `from eval_step_rows s`
+	if hasPayloads {
+		turnExpr = `case
+			when p.extras is not null and variant_type(p.extras) = 'OBJECT' then coalesce(
+				case when variant_type(p.extras['turn_step_id']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['turn_step_id'] as varchar)), '') else null end,
+				case when variant_type(p.extras['turnStepID']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['turnStepID'] as varchar)), '') else null end,
+				case when variant_type(p.extras['model_step_id']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['model_step_id'] as varchar)), '') else null end,
+				case when variant_type(p.extras['modelStepID']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['modelStepID'] as varchar)), '') else null end
+			)
+			else null::varchar
+		end`
+		fromClause = `from eval_step_rows s
+		left join eval_step_payloads p
+		  on p.experiment_id = s.experiment_id and p.step_id = s.id`
+	}
+
+	if err := rawExec(ctx, conn, fmt.Sprintf(`insert into _mig30_eval_step_rows_new (
+			id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id,
+			ordinal, step_order, kind, name, status, error_message, observed_timestamp,
+			start_time, end_time, duration, input_tokens, output_tokens,
+			cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency,
+			trace_id, span_id
+		)
+		select s.id, s.experiment_id, s.result_id, s.case_id, s.source_step_id, s.parent_step_id, %s,
+			s.ordinal, s.step_order, s.kind, s.name, s.status, s.error_message, s.observed_timestamp,
+			s.start_time, s.end_time, s.duration, s.input_tokens, s.output_tokens,
+			s.cache_tokens, s.reasoning_tokens, s.total_tokens, s.cost, s.cost_currency,
+			s.trace_id, s.span_id
+		%s`, turnExpr, fromClause)); err != nil {
+		return err
+	}
+
+	if err := normalizeEvalStepTurnLinks(ctx, conn, `_mig30_eval_step_rows_new`); err != nil {
+		return err
+	}
+
+	return rawExec(ctx, conn, `
+		drop table eval_step_rows;
+		alter table _mig30_eval_step_rows_new rename to eval_step_rows;
+	`)
 }
 
 const evalViewsDDL030 = `
@@ -446,6 +599,7 @@ select s.experiment_id,
        s.id,
        s.source_step_id,
        s.parent_step_id,
+       s.turn_step_id,
        s.ordinal,
        s.step_order,
        s.kind,

@@ -17,6 +17,7 @@
   let previousSection = $derived(stack?.previous(stackID))
   let suppressClick = false
   let pointerFocus = $state(false)
+  let prefixWidth = $state(0)
   let actionWidth = $state(0)
   let headingHeight = $state(0)
   let scrollTop = 0
@@ -98,6 +99,7 @@
     label,
     layoutKey,
     labelSuffix,
+    titleAction,
     icon,
     count,
     countLabel = label.toLowerCase(),
@@ -115,6 +117,7 @@
     /** Preserve stored section sizing when its visible heading changes. */
     layoutKey?: string
     labelSuffix?: Snippet
+    titleAction?: Snippet
     icon?: Snippet
     count?: number
     countLabel?: string
@@ -137,6 +140,7 @@
     if (!pending) unavailable = disabled || count === 0
   })
   let expanded = $state(untrack(() => initialOpen))
+  let zeroSized = $derived(stack?.isZeroSized(stackID) ?? false)
   let resizable = $derived(
     !unavailable &&
       expanded &&
@@ -151,21 +155,39 @@
     const dragged =
       suppressClick && event instanceof MouseEvent && event.detail > 0
     suppressClick = false
-    if (dragged || (expanded && !stack.canClose(stackID)))
+    if (dragged) {
       event.preventDefault()
+      return
+    }
+    if (stack.isZeroSized(stackID)) {
+      event.preventDefault()
+      stack.setOpen(stackID, true)
+      return
+    }
+    if (expanded && !stack.canClose(stackID)) event.preventDefault()
   }
 </script>
 
+{#snippet titlePrefixContent()}
+  {@render icon?.()}
+  <span
+    class={hideLabel ? 'sr-only' : 'truncate'}
+    title={hideLabel ? undefined : label}
+  >
+    {label}
+  </span>
+  {@render labelSuffix?.()}
+{/snippet}
+
 {#snippet heading()}
   <span class="detail-bubble__title-row">
-    {@render icon?.()}
-    <span
-      class={hideLabel ? 'sr-only' : 'truncate'}
-      title={hideLabel ? undefined : label}
-    >
-      {label}
-    </span>
-    {@render labelSuffix?.()}
+    {#if titleAction}
+      <span class="detail-bubble__title-prefix" bind:clientWidth={prefixWidth}>
+        {@render titlePrefixContent()}
+      </span>
+    {:else}
+      {@render titlePrefixContent()}
+    {/if}
     {#if count !== undefined}
       <span
         class="badge-count ml-auto shrink-0"
@@ -215,6 +237,11 @@
         // Native disclosure owns clicks, keyboard activation and field reveals.
         // Ignore already-synchronized programmatic disclosure changes.
         if (event.currentTarget.open === expanded) return
+        if (!event.currentTarget.open && stack?.isZeroSized(stackID)) {
+          event.currentTarget.open = true
+          stack.setOpen(stackID, true)
+          return
+        }
         if (stack) stack.setOpen(stackID, event.currentTarget.open)
         else setExpanded(event.currentTarget.open)
       }}
@@ -240,18 +267,22 @@
       >
         {@render heading()}
       </summary>
-      <div class="collapse-content detail-bubble__content">
+      <div
+        class="collapse-content detail-bubble__content"
+        inert={zeroSized || undefined}
+      >
         {@render children()}
       </div>
     </details>
   {/if}
 {/snippet}
 
-{#if action || stack}
+{#if action || titleAction || stack}
   <div
     id={sectionID}
     class="detail-bubble"
     class:detail-bubble--hidden-label={hideLabel}
+    class:detail-bubble--has-title-action={Boolean(titleAction && !unavailable)}
     class:detail-bubble--resizable={Boolean(stack)}
     class:detail-bubble--unavailable={unavailable}
     class:detail-bubble--contained={contained && expanded && !unavailable}
@@ -273,6 +304,17 @@
         the step. Home and End shrink either side to its minimum. Resizing keeps
         sections open. Press 0 to reset sizes.
       </span>{/if}
+    {#if titleAction && !unavailable}<div
+        class="detail-bubble__title-action"
+        style:left={hideLabel
+          ? 'var(--header-padding-inline)'
+          : `calc(var(--header-padding-inline) + ${prefixWidth}px + 0.5rem)`}
+        style:max-width={hideLabel
+          ? `calc(100% - var(--header-padding-inline) * 2 - ${actionWidth}px - ${action ? '0.5rem' : '0px'})`
+          : `calc(100% - var(--header-padding-inline) * 2 - ${prefixWidth}px - ${actionWidth}px - 1rem)`}
+      >
+        {@render titleAction()}
+      </div>{/if}
     {#if action && !unavailable}<div
         class="detail-bubble__action"
         bind:clientWidth={actionWidth}
@@ -301,6 +343,10 @@
   .detail-bubble__title-row {
     @apply flex min-w-0 items-center gap-2;
     height: var(--pane-header-row-h);
+  }
+
+  .detail-bubble__title-prefix {
+    @apply inline-flex min-w-0 items-center gap-2;
   }
 
   .detail-bubble__heading:focus:not(:focus-visible) {
@@ -354,6 +400,11 @@
         var(--header-gap)
     );
   }
+  .detail-bubble__title-action {
+    @apply absolute z-20 flex min-w-0 items-center;
+    top: var(--header-padding);
+    height: var(--pane-header-row-h);
+  }
   .detail-bubble__action {
     @apply absolute z-20 flex items-center;
     top: var(--header-padding);
@@ -364,10 +415,12 @@
   .detail-bubble__content {
     @apply px-0;
   }
-  .detail-bubble--hidden-label .detail-bubble__action {
+  .detail-bubble--hidden-label:not(.detail-bubble--has-title-action)
+    .detail-bubble__action {
     left: var(--header-padding-inline);
   }
-  .detail-bubble--hidden-label .detail-bubble__heading--action {
+  .detail-bubble--hidden-label:not(.detail-bubble--has-title-action)
+    .detail-bubble__heading--action {
     padding-inline-end: var(--header-padding-inline);
   }
 

@@ -17,6 +17,7 @@ import {
 import {
   compareEvalRuns,
   costColumnHeaderLabel,
+  evalCardBadgeIsError,
   evalCardBadgeText,
   evalCardBadgeTitle,
   evalCardDatasetLine,
@@ -33,34 +34,56 @@ import {
 } from './eval-format'
 import {
   buildBarcodeSlots,
+  buildCombinedErrorTicks,
+  buildPhaseCapsules,
+  buildPhaseErrorTicks,
+  findFirstFailedResultAndTurn,
+  resolvePrimaryFailedChildStepID,
+  computeStepsRulerAxis,
   findClosestVisibleStepID,
+  formatAttributeValueBodyPreview,
+  formatEvalTurnRowLabel,
   formatStepRangeCell,
+  resolveAncestorTurnIDs,
   resolveEvalStepTree,
+  resolveToolStepInputPreview,
+  resolveTurnGroupForStep,
+  resolveTurnRowInputPreview,
   stepIconLabel,
+  summarizeEvalTurnMetrics,
+  toolStepPreviewDescription,
 } from './eval-steps'
 import {
   EMPTY_GRADER_CELL,
   MAX_EXPAND_ALL_STEPS,
   buildEvalColumnCatalog,
   buildEvalTreeRows,
+  buildRowColumnSpans,
   buildTreeConnectorMeta,
   caseOutcomeDot,
   columnOptionsForPicker,
   computeCaseGraderCell,
+  computeCasePassPowKCell,
   computeEvalRunFooterTotals,
   computeResultGraderCell,
   computeTreeAriaPositions,
   countCasesSteps,
   defaultEvalTreeSort,
+  evalColumnOverrideToken,
   evalTreeRowDotColor,
   expandableTreeKeys,
   filterEvalRunCases,
   graderHasPassRule,
+  hasEvalRunRepeats,
   isFailedTestCase,
   parseEvalToggleKey,
+  parseStoredEvalTableColumns,
+  readStoredEvalTableColumns,
   resultOutcomeDot,
+  resultTurnCount,
   resolveTreeRowKeyAction,
   sortEvalCases,
+  writeStoredEvalTableColumns,
 } from './eval-tree'
 import {
   collectLocalAnnotationFacets,
@@ -219,6 +242,7 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(allPass)).toBe('pass')
+    expect(evalCardBadgeIsError(allPass)).toBe(false)
     expect(evalCardBadgeText(allPass)).toBe('[100% · 20/20]')
     expect(evalCardBadgeTitle(allPass)).toBeUndefined()
 
@@ -230,6 +254,7 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(mixedRepeats)).toBe('fail')
+    expect(evalCardBadgeIsError(mixedRepeats)).toBe(false)
     expect(evalCardBadgeText(mixedRepeats)).toBe('[40% · 2/5]')
     expect(evalCardBadgeTitle(mixedRepeats)).toBe('2/5 passed · 3 repeats')
 
@@ -240,7 +265,19 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(zeroPass)).toBe('fail')
+    expect(evalCardBadgeIsError(zeroPass)).toBe(true)
     expect(evalCardBadgeText(zeroPass)).toBe('[0% · 0/5]')
+
+    const emptyFail = makeSummary({
+      caseCount: 0,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: true,
+      hasError: true,
+      primaryMetric: null,
+    })
+    expect(evalCardBadgeIsError(emptyFail)).toBe(true)
+    expect(evalCardBadgeText(emptyFail)).toBe('[Fail]')
 
     const crashedUnscored = makeSummary({
       caseCount: 5,
@@ -251,7 +288,18 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: null,
     })
     expect(evalCardDot(crashedUnscored)).toBe('fail')
+    expect(evalCardBadgeIsError(crashedUnscored)).toBe(false)
     expect(evalCardBadgeText(crashedUnscored)).toBe('[5 cases]')
+
+    const summaryOnlyCrash = makeSummary({
+      caseCount: 0,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: false,
+      hasError: true,
+      primaryMetric: null,
+    })
+    expect(evalCardBadgeIsError(summaryOnlyCrash)).toBe(true)
 
     const numericLeaderboard = makeSummary({
       caseCount: 50,
@@ -262,6 +310,7 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: { name: 'acc', meanScore: 0.74 },
     })
     expect(evalCardDot(numericLeaderboard)).toBe('none')
+    expect(evalCardBadgeIsError(numericLeaderboard)).toBe(false)
     expect(evalCardBadgeText(numericLeaderboard)).toBe('[0.74 acc | 50 cases]')
 
     const plannedRepeated = makeSummary({
@@ -274,6 +323,7 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: null,
     })
     expect(evalCardDot(plannedRepeated)).toBe('none')
+    expect(evalCardBadgeIsError(plannedRepeated)).toBe(false)
     expect(evalCardBadgeText(plannedRepeated)).toBe('[5 cases]')
     expect(evalCardBadgeTitle(plannedRepeated)).toBe('5 cases · 3 repeats')
   })
@@ -820,14 +870,14 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(obsStep.durationCell.text).toBe('')
     expect(obsStep.tree.isLastChild).toBe(true)
 
-    // Repeated case expands #1, #2, #3 at depth 1 and #1's tool step at depth 2.
+    // Repeated case expands Trial 1, Trial 2, Trial 3 at depth 1 and Trial 1's tool step at depth 2.
     const repCaseRow = byId.get('case:c-rep')!
-    expect(repCaseRow.qualifier).toBe('×3')
+    expect(repCaseRow.qualifier).toBe('')
     expect(repCaseRow.tree.childrenCount).toBe(3)
 
     const rep1Row = byId.get('case:c-rep:rep:r-rep-1')!
     expect(rep1Row.depth).toBe(1)
-    expect(rep1Row.label).toBe('#1')
+    expect(rep1Row.label).toBe('Trial 1')
     expect(rep1Row.dot).toBe('pass')
     expect(evalTreeRowDotColor(rep1Row)).toBe('var(--eval-pass-color)')
     expect(evalTreeRowDotColor(rep1Row, '#68a5d5')).toBe(
@@ -836,7 +886,7 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(rep1Row.tree.childrenCount).toBe(1)
 
     const rep2Row = byId.get('case:c-rep:rep:r-rep-2')!
-    expect(rep2Row.label).toBe('#2')
+    expect(rep2Row.label).toBe('Trial 2')
     expect(rep2Row.dot).toBe('warn')
     expect(evalTreeRowDotColor(rep2Row)).toBe('var(--color-warning)')
     expect(evalTreeRowDotColor(rep2Row, '#68a5d5')).toBe('var(--color-warning)')
@@ -860,6 +910,7 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(catalog.map(c => c.id)).toEqual([
       'steps',
       'grader:reward',
+      'passPowK',
       'duration',
       'tools',
       'tokens',
@@ -867,11 +918,30 @@ describe('eval-tree unified outline tree calculations', () => {
       'meta:service',
       'meta:severity',
     ])
-    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
-      numeric: false,
-      minWidth: 112,
-      defaultWidth: 136,
+    expect(catalog.find(c => c.id === 'passPowK')).toMatchObject({
+      kind: 'passPowK',
+      label: 'Pass^k',
+      group: 'graders',
+      numeric: true,
+      minWidth: 96,
+      defaultWidth: 108,
     })
+    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
+      numeric: true,
+      minWidth: 220,
+      defaultWidth: 260,
+    })
+
+    // k=1 runs without repeats omit Pass^k cleanly from the catalog.
+    const k1Run: EvalRunDetail = {
+      ...runDetail,
+      repeatCount: 1,
+      cases: runDetail.cases.filter(tc => tc.results.length <= 1),
+    }
+    expect(hasEvalRunRepeats(k1Run)).toBe(false)
+    expect(buildEvalColumnCatalog(k1Run, mode).map(c => c.id)).not.toContain(
+      'passPowK'
+    )
 
     // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIds.
     const tracedRun: EvalRunDetail = {
@@ -959,7 +1029,7 @@ describe('eval-tree unified outline tree calculations', () => {
     )
     expect(
       sparseRows.filter(r => r.kind === 'repeat').map(r => r.label)
-    ).toEqual(['#2', '#4'])
+    ).toEqual(['Trial 2', 'Trial 4'])
 
     // Summary-only Pass/Fail drops parentheses when score is null.
     const summaryOnlyFail = computeEvalRunFooterTotals(
@@ -1262,23 +1332,67 @@ describe('eval-tree unified outline tree calculations', () => {
       { id: 'c-1', depth: 1, childCount: 0 },
     ])
 
-    // Repeat case Depth 0 uses hyphenated step range without st suffix, and Depth 1 gets barcode.
+    // Repeat case Depth 0 builds multi-trial aggregate segments against shared rulerMax.
     const multiRepeatCase = makeCase({
       id: 'c-mr',
       results: [
-        makeResult({ id: 'mr-1', stepCount: 61, steps: [] }),
-        makeResult({ id: 'mr-2', stepCount: 190, steps: [] }),
+        makeResult({ id: 'mr-1', repeatIndex: 0, stepCount: 61, steps: [] }),
+        makeResult({
+          id: 'mr-2',
+          repeatIndex: 1,
+          stepCount: 190,
+          hasError: true,
+          steps: [],
+        }),
       ],
     })
     const mrRows = buildEvalTreeRows(
       { ...runDetail, cases: [multiRepeatCase] },
       [multiRepeatCase],
-      new Set()
+      new Set(),
+      undefined,
+      '#68a5d5'
     )
-    expect(mrRows[0]?.stepsCell.text).toBe('61 - 190')
-    expect(mrRows[0]?.stepsBar).toBeNull()
+    expect(mrRows[0]?.stepsCell.text).toBe('')
+    expect(mrRows[0]?.stepsBar).toMatchObject({
+      stepCount: 251,
+      totalSteps: 251,
+      maxSteps: 251,
+      rulerMax: 251,
+      hasError: true,
+    })
+    expect(mrRows[0]?.stepsBar?.segments).toEqual([
+      {
+        id: 'mr-1',
+        stepCount: 61,
+        color: '#68a5d5',
+        hasError: false,
+        errorTicks: [],
+        tooltip: 'Trial 1 · 61 steps',
+      },
+      {
+        id: 'mr-2',
+        stepCount: 190,
+        color: '#68a5d5',
+        hasError: true,
+        errorTicks: [
+          {
+            offsetPercent: (189 / 190) * 100,
+            widthPercent: (1 / 190) * 100,
+            dimmed: false,
+            turnIndex: 189,
+            resultID: 'mr-2',
+          },
+        ],
+        tooltip: 'Trial 2 · 190 steps (error)',
+      },
+    ])
     expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
+    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(251)
+    expect(mrRows[1]?.stepsBar?.rulerMax).toBe(251)
     expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
+    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(251)
+    expect(mrRows[2]?.stepsBar?.rulerMax).toBe(251)
 
     expect(formatStepRangeCell([61, 190])).toBe('61 - 190')
     expect(formatStepRangeCell([45, 45])).toBe('45')
@@ -1290,8 +1404,58 @@ describe('eval-tree unified outline tree calculations', () => {
       hierarchicalSteps,
       'left'
     )
-    expect(leftBarcode.gridCols).toBe(18)
+    expect(leftBarcode.gridCols).toBe(14)
+    expect(leftBarcode.slots).toHaveLength(hierarchicalSteps.length)
+    expect(leftBarcode.slots.map(s => s.kind)).toEqual([
+      'model',
+      'tool',
+      'tool',
+      'tool',
+      'model',
+    ])
+    const unknownStep = makeStep({ id: 'u-1', kind: 'custom', name: 'audit' })
+    expect(buildBarcodeSlots(1, 5, [unknownStep], 'left').slots[0]?.kind).toBe(
+      'unknown'
+    )
     expect(leftBarcode.slots.some(s => s.hasError)).toBe(true)
+    const denseLeftBarcode = buildBarcodeSlots(20, 40, [], 'left')
+    expect(denseLeftBarcode.gridCols).toBe(17)
+    expect(denseLeftBarcode.slots).toHaveLength(9)
+    const wideLeftBarcode = buildBarcodeSlots(20, 40, [], 'left', null, null, {
+      maxVisualSlots: 36,
+    })
+    expect(wideLeftBarcode.gridCols).toBe(36)
+    expect(wideLeftBarcode.slots).toHaveLength(18)
+
+    // Unhydrated collapsed rows surface error bins from stepErrorFacets orders and dim non-matching errors, or fall back to the end slot when only result error is known.
+    const unhydratedBarcode = buildBarcodeSlots(5, 5, [], 'left', null, null, {
+      unhydratedErrorOrders: [1, 3],
+      matchedErrorOrders: new Set([3]),
+    })
+    expect(unhydratedBarcode.slots.map(s => s.hasError)).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+    ])
+    expect(unhydratedBarcode.slots.map(s => s.dimError)).toEqual([
+      false,
+      true,
+      false,
+      false,
+      false,
+    ])
+    const fallbackBarcode = buildBarcodeSlots(4, 4, [], 'left', null, null, {
+      hasErrorFallback: true,
+    })
+    expect(fallbackBarcode.slots.map(s => s.hasError)).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ])
+
     const rightBarcode = buildBarcodeSlots(
       hierarchicalSteps.length,
       5,
@@ -2310,6 +2474,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'gpt-5',
       agent: 'codex-cli',
       source: 'harbor',
+      reasoningEffort: 'high',
+      promptVariant: 'concise',
       localTags: ['baseline', 'verified'],
       localNote: 'Primary run',
     })
@@ -2319,6 +2485,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'claude-sonnet',
       agent: 'codex-cli',
       source: 'harbor',
+      reasoningEffort: 'low',
+      promptVariant: 'guided',
       localTags: ['flaky'],
       localNote: '   ',
     })
@@ -2328,6 +2496,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'claude-sonnet',
       agent: 'claude-code',
       source: 'parquet',
+      reasoningEffort: 'high',
+      promptVariant: 'guided',
       localTags: [],
       localNote: 'Missing tool spans',
     })
@@ -2354,6 +2524,14 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(facets.sources).toEqual([
       { value: 'harbor', count: 2 },
       { value: 'parquet', count: 2 },
+    ])
+    expect(facets.reasoningEfforts).toEqual([
+      { value: 'low', count: 1 },
+      { value: 'high', count: 2 },
+    ])
+    expect(facets.promptVariants).toEqual([
+      { value: 'guided', count: 2 },
+      { value: 'concise', count: 1 },
     ])
     expect(facets.localTags.hasAnyAnnotations).toBe(true)
     expect(facets.localTags.hasNoteCount).toBe(2)
@@ -2403,5 +2581,1133 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         hasNote: true,
       }).map(r => r.id)
     ).toEqual(['r-c'])
+
+    // AND across Reasoning (high) and Prompt (guided) -> runC only
+    expect(
+      filterEvalRunSummaries([runA, runB, runC, runD], {
+        models: new Set(),
+        agents: new Set(),
+        sources: new Set(),
+        reasoningLevels: new Set(['high']),
+        promptVariants: new Set(['guided']),
+        localTags: new Set(),
+        hasNote: false,
+      }).map(r => r.id)
+    ).toEqual(['r-c'])
+  })
+
+  it('computes k>1 Pass^k case cells, sorts Pass^k with nulls last, and maps/parses eval-table-columns safely', () => {
+    const allPassRepeat = makeCase({
+      id: 'c-all-pass',
+      results: [
+        makeResult({
+          id: 'ap-1',
+          repeatIndex: 0,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+        makeResult({
+          id: 'ap-2',
+          repeatIndex: 1,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+      ],
+    })
+    const flakyRepeat = makeCase({
+      id: 'c-flaky',
+      results: [
+        makeResult({
+          id: 'fl-1',
+          repeatIndex: 0,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+        makeResult({
+          id: 'fl-2',
+          repeatIndex: 1,
+          grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+        }),
+      ],
+    })
+    const scoreOnlyRepeat = makeCase({
+      id: 'c-ungraded',
+      results: [
+        makeResult({
+          id: 'so-1',
+          repeatIndex: 0,
+          status: 'completed',
+          grades: [makeGrade({ name: 'reward', passed: null, score: 0.7 })],
+        }),
+        makeResult({
+          id: 'so-2',
+          repeatIndex: 1,
+          status: 'completed',
+          grades: [makeGrade({ name: 'reward', passed: null, score: 0.8 })],
+        }),
+      ],
+    })
+
+    expect(computeCasePassPowKCell(allPassRepeat, 'reward')).toMatchObject({
+      dot: 'none',
+      valueText: '100%',
+      sortScore: 1,
+    })
+    expect(computeCasePassPowKCell(flakyRepeat, 'reward')).toMatchObject({
+      dot: 'fail',
+      valueText: '0%',
+      sortScore: 0,
+    })
+    expect(computeCasePassPowKCell(scoreOnlyRepeat, 'reward')).toEqual(
+      EMPTY_GRADER_CELL
+    )
+
+    const repeatedRun: EvalRunDetail = {
+      ...makeSummary({ repeatCount: 2 }),
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [allPassRepeat, scoreOnlyRepeat, flakyRepeat],
+    }
+    const builtRows = buildEvalTreeRows(
+      repeatedRun,
+      repeatedRun.cases,
+      new Set()
+    )
+    expect(
+      builtRows.find(r => r.id === 'case:c-all-pass')?.passPowKCell
+    ).toMatchObject({
+      valueText: '100%',
+    })
+    expect(
+      builtRows.find(r => r.id === 'case:c-all-pass:rep:ap-1')?.passPowKCell
+    ).toEqual(EMPTY_GRADER_CELL)
+
+    expect(
+      sortEvalCases(
+        repeatedRun.cases,
+        { key: 'passPowK', direction: 'asc' },
+        'reward'
+      ).map(c => c.id)
+    ).toEqual(['c-flaky', 'c-all-pass', 'c-ungraded'])
+    expect(
+      sortEvalCases(
+        repeatedRun.cases,
+        { key: 'passPowK', direction: 'desc' },
+        'reward'
+      ).map(c => c.id)
+    ).toEqual(['c-all-pass', 'c-flaky', 'c-ungraded'])
+
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'grader', id: 'grader:reward', key: 'reward' },
+        'reward'
+      )
+    ).toBe('grader:primary')
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'grader', id: 'grader:accuracy', key: 'accuracy' },
+        'reward'
+      )
+    ).toBe('grader:accuracy')
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'passPowK', id: 'passPowK', key: 'passPowK' },
+        'reward'
+      )
+    ).toBe('passPowK')
+
+    expect(parseStoredEvalTableColumns('not-json')).toEqual({
+      disabled: [],
+      enabled: [],
+    })
+    expect(parseStoredEvalTableColumns('[1, 2]')).toEqual({
+      disabled: [],
+      enabled: [],
+    })
+    expect(
+      parseStoredEvalTableColumns(
+        JSON.stringify({
+          disabled: ['grader:primary', 42],
+          enabled: ['duration', null],
+        })
+      )
+    ).toEqual({
+      disabled: ['grader:primary'],
+      enabled: ['duration'],
+    })
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.clear()
+      writeStoredEvalTableColumns({
+        disabled: ['grader:primary'],
+        enabled: ['duration'],
+      })
+      expect(readStoredEvalTableColumns()).toEqual({
+        disabled: ['grader:primary'],
+        enabled: ['duration'],
+      })
+      localStorage.clear()
+    }
+  })
+
+  it('groups turnStepID steps into unified turns, resolves subagent containment across attached tools, builds Phase capsules <= 6, and rolls up turn rows', () => {
+    const turnStepsFixture: EvalStep[] = [
+      makeStep({
+        id: 'm-1',
+        ordinal: 0,
+        depth: 0,
+        childCount: 2,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 500_000_000n,
+        totalTokens: 1200n,
+        cost: 0.01,
+        costCurrency: 'USD',
+        traceId: '11111111111111111111111111111111',
+        spanId: '1111111111111111',
+      }),
+      makeStep({
+        id: 't-1b',
+        ordinal: 2,
+        turnStepID: 'm-1',
+        parentStepID: 'm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 250_000_000n,
+      }),
+      makeStep({
+        id: 't-1a',
+        ordinal: 1,
+        turnStepID: 'm-1',
+        parentStepID: 'm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'skill',
+        duration: 150_000_000n,
+      }),
+      makeStep({
+        id: 'm-2',
+        ordinal: 3,
+        depth: 0,
+        childCount: 2,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 400_000_000n,
+        totalTokens: 800n,
+        cost: 0.005,
+        costCurrency: 'USD',
+      }),
+      makeStep({
+        id: 't-2a',
+        ordinal: 4,
+        turnStepID: 'm-2',
+        parentStepID: 'm-2',
+        depth: 1,
+        childCount: 1,
+        kind: 'tool',
+        name: 'task',
+        hasError: true,
+        errorMessage: 'invalid',
+        duration: 100_000_000n,
+      }),
+      makeStep({
+        id: 'm-sub',
+        ordinal: 5,
+        parentStepID: 't-2a',
+        depth: 2,
+        childCount: 1,
+        kind: 'model',
+        name: 'claude-haiku',
+        duration: 200_000_000n,
+      }),
+      makeStep({
+        id: 't-sub-1',
+        ordinal: 6,
+        turnStepID: 'm-sub',
+        parentStepID: 'm-sub',
+        depth: 3,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 50_000_000n,
+      }),
+      makeStep({
+        id: 't-sub-2',
+        ordinal: 7,
+        turnStepID: 'm-sub',
+        parentStepID: 'm-sub',
+        depth: 3,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 50_000_000n,
+      }),
+      makeStep({
+        id: 'm-final',
+        ordinal: 8,
+        depth: 0,
+        childCount: 0,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 300_000_000n,
+      }),
+      makeStep({
+        id: 't-orphan',
+        ordinal: 9,
+        turnStepID: 'missing-turn-id',
+        kind: 'tool',
+        name: 'read_file',
+        duration: 20_000_000n,
+      }),
+    ]
+
+    const treeNodes = resolveEvalStepTree(turnStepsFixture)
+    expect(
+      treeNodes.map(n => ({
+        id: n.step.id,
+        attached: n.turnSteps.map(s => s.id),
+        depth: n.depth,
+        childCount: n.childCount,
+      }))
+    ).toEqual([
+      { id: 'm-1', attached: ['t-1a', 't-1b'], depth: 0, childCount: 0 },
+      { id: 'm-2', attached: ['t-2a'], depth: 0, childCount: 1 },
+      {
+        id: 'm-sub',
+        attached: ['t-sub-1', 't-sub-2'],
+        depth: 1,
+        childCount: 0,
+      },
+      { id: 'm-final', attached: [], depth: 0, childCount: 0 },
+      { id: 't-orphan', attached: [], depth: 0, childCount: 0 },
+    ])
+
+    expect(resolveTurnGroupForStep(turnStepsFixture, 't-1b')).toEqual({
+      rootStep: turnStepsFixture[0],
+      turnSteps: [turnStepsFixture[2], turnStepsFixture[1]],
+    })
+    expect(resolveAncestorTurnIDs(turnStepsFixture, 't-sub-2')).toEqual(['m-2'])
+    expect(
+      findClosestVisibleStepID(
+        turnStepsFixture,
+        't-sub-2',
+        id => id === 'm-2' || id === 'm-1'
+      )
+    ).toBe('m-2')
+
+    expect(
+      formatEvalTurnRowLabel(treeNodes[0]!.step, treeNodes[0]!.turnSteps)
+    ).toEqual({
+      label: 'skill · bash',
+      qualifier: '',
+      iconKind: 'tool',
+    })
+    expect(
+      formatEvalTurnRowLabel(treeNodes[2]!.step, treeNodes[2]!.turnSteps)
+    ).toEqual({
+      label: 'bash',
+      qualifier: '[2]',
+      iconKind: 'tool',
+    })
+    expect(
+      formatEvalTurnRowLabel(treeNodes[1]!.step, [
+        treeNodes[1]!.turnSteps[0]!,
+        makeStep({ id: 't-extra-1', kind: 'tool', name: 'task' }),
+        makeStep({ id: 't-extra-2', kind: 'tool', name: 'bash' }),
+      ])
+    ).toEqual({
+      label: 'task [2] · bash',
+      qualifier: '',
+      iconKind: 'tool',
+    })
+    expect(formatEvalTurnRowLabel(treeNodes[3]!.step, [])).toEqual({
+      label: 'claude-sonnet',
+      qualifier: '',
+      iconKind: 'model',
+    })
+
+    const turn1Metrics = summarizeEvalTurnMetrics(
+      treeNodes[0]!.step,
+      treeNodes[0]!.turnSteps
+    )
+    expect(turn1Metrics).toMatchObject({
+      hasError: false,
+      hasToolError: false,
+      toolCallCount: 2,
+      duration: 900_000_000n,
+      totalTokens: 1200n,
+      cost: 0.01,
+      costCurrency: 'USD',
+    })
+
+    const unhydratedResult = makeResult({
+      id: 'res-unhydrated',
+      turnCount: 15,
+      stepCount: 42,
+      turnMask: 'tttttEtttttttta',
+      steps: [],
+    })
+    expect(resultTurnCount(unhydratedResult)).toBe(15)
+
+    const maskCapsules = buildPhaseCapsules({
+      turnCount: unhydratedResult.turnCount,
+      turnMask: unhydratedResult.turnMask,
+      stepCount: unhydratedResult.stepCount,
+    })
+    expect(maskCapsules).toEqual([
+      expect.objectContaining({
+        slotIndex: 0,
+        kind: 'tool',
+        startIndex: 0,
+        endIndex: 5,
+        turnCount: 5,
+        hasError: false,
+        tooltip: 'Turns 1 to 5 · 5 turns',
+      }),
+      expect.objectContaining({
+        slotIndex: 1,
+        kind: 'error',
+        startIndex: 5,
+        endIndex: 6,
+        turnCount: 1,
+        errorIndices: [5],
+        hasError: true,
+        tooltip: 'Turn 6 · Failed turn',
+      }),
+      expect.objectContaining({
+        slotIndex: 2,
+        kind: 'tool',
+        startIndex: 6,
+        endIndex: 15,
+        turnCount: 9,
+        hasError: false,
+        tooltip: 'Turns 7 to 15 · 9 turns',
+      }),
+    ])
+    for (const c of maskCapsules) {
+      expect(c.tooltip).not.toMatch(/[—–]/)
+    }
+
+    // Hydrated capsules with >6 stretches coalesce down cleanly to <= 6 and filter-dim mismatched errors.
+    const denseHydratedCapsules = buildPhaseCapsules({
+      steps: [
+        makeStep({ id: 'h-1', kind: 'model' }),
+        makeStep({
+          id: 'h-1t',
+          turnStepID: 'h-1',
+          kind: 'tool',
+          name: 'skill',
+        }),
+        makeStep({ id: 'h-2', kind: 'model' }),
+        makeStep({
+          id: 'h-2t',
+          turnStepID: 'h-2',
+          kind: 'tool',
+          name: 'bash',
+        }),
+        makeStep({ id: 'h-3', kind: 'model' }), // 'a'
+        makeStep({ id: 'h-4', kind: 'model' }),
+        makeStep({
+          id: 'h-4t',
+          turnStepID: 'h-4',
+          kind: 'tool',
+          name: 'bash',
+          hasError: true,
+          errorMessage: 'invalid',
+        }),
+        makeStep({ id: 'h-5', kind: 'model' }),
+        makeStep({
+          id: 'h-5t',
+          turnStepID: 'h-5',
+          kind: 'tool',
+          name: 'bash',
+        }),
+        makeStep({ id: 'h-6', kind: 'model' }), // 'a'
+        makeStep({ id: 'h-7', kind: 'model' }),
+        makeStep({
+          id: 'h-7t',
+          turnStepID: 'h-7',
+          kind: 'tool',
+          name: 'bash',
+          hasError: true,
+          errorMessage: 'timeout',
+        }),
+        makeStep({ id: 'h-8', kind: 'model' }),
+        makeStep({
+          id: 'h-8t',
+          turnStepID: 'h-8',
+          kind: 'tool',
+          name: 'grep',
+        }),
+        makeStep({ id: 'h-9', kind: 'model' }), // final 'a'
+      ],
+      matchedStepIDs: new Set(['h-7t']),
+    })
+    expect(denseHydratedCapsules.length).toBeLessThanOrEqual(6)
+    const errCapsules = denseHydratedCapsules.filter(c => c.kind === 'error')
+    expect(errCapsules).toHaveLength(2)
+    expect(errCapsules[0]?.dimError).toBe(true)
+    expect(errCapsules[0]?.tooltip).toBe('Turn 4 · Failed bash (invalid)')
+    expect(errCapsules[1]?.dimError).toBe(false)
+    expect(errCapsules[1]?.tooltip).toBe('Turn 7 · Failed bash (timeout)')
+    expect(denseHydratedCapsules.at(-1)?.kind).toBe('tool')
+    expect(denseHydratedCapsules.at(-1)?.tooltip).toBe(
+      'Turns 8 to 9 · 2 turns (1 grep)'
+    )
+
+    // Rolled-up single-run tree uses turn counts and emits 1 leaf row per model+tool turn.
+    const turnCase = makeCase({
+      id: 'c-turns',
+      toolCallCount: 5,
+      hasToolError: true,
+      results: [
+        makeResult({
+          id: 'r-turns',
+          caseID: 'c-turns',
+          turnCount: 5,
+          stepCount: turnStepsFixture.length,
+          turnMask: 'ssmma',
+          steps: turnStepsFixture,
+        }),
+      ],
+    })
+    const turnRunDetail: EvalRunDetail = {
+      id: 'run-turns',
+      dataset: 'orca-bench',
+      name: 'claude-sonnet + harbor',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'claude-sonnet',
+      agent: 'harbor',
+      promptVariant: null,
+      observedTimestamp: 1_700_000_000_000_000_000n,
+      startTime: null,
+      endTime: null,
+      duration: null,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cost: null,
+      costCurrency: 'USD',
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 1,
+      repeatCount: null,
+      passedCount: 0,
+      failedCount: 1,
+      hasPassRule: true,
+      hasError: true,
+      toolCallCount: 5,
+      hasToolError: true,
+      primaryMetric: null,
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [turnCase],
+    }
+    const turnRows = buildEvalTreeRows(turnRunDetail, [turnCase], new Set())
+    expect(turnRows[0]?.tree.childrenCount).toBe(5)
+    expect(turnRows[0]?.stepsBar?.turnCount).toBe(5)
+    const turnRow1 = turnRows.find(r => r.stepID === 'm-1')!
+    expect(turnRow1.label).toBe('skill · bash')
+    expect(turnRow1.stepKind).toBe('tool')
+    expect(turnRow1.toggleKey).toBeNull()
+    expect(turnRow1.tree.childrenCount).toBe(0)
+    expect(turnRow1.toolsCell.text).toBe('2')
+    expect(turnRow1.durationCell.text).toBe('900.0 ms')
+    expect(turnRow1.tokensCell.text).toBe('1.2k')
+
+    const turnRow2 = turnRows.find(r => r.stepID === 'm-2')!
+    expect(turnRow2.label).toBe('task')
+    expect(turnRow2.hasError).toBe(true)
+    expect(turnRow2.tree.childrenCount).toBe(1)
+    expect(turnRow2.toggleKey).not.toBeNull()
+
+    const subTurnRow = turnRows.find(r => r.stepID === 'm-sub')!
+    expect(subTurnRow.depth).toBe(2)
+    expect(subTurnRow.label).toBe('bash')
+    expect(subTurnRow.qualifier).toBe('[2]')
+    expect(subTurnRow.tree.childrenCount).toBe(0)
+
+    expect(computeStepsRulerAxis(0)).toEqual({
+      layoutDurationNs: 0n,
+      unit: '',
+      intervalNs: 1n,
+      ticks: [],
+    })
+    expect(computeStepsRulerAxis(1)).toEqual({
+      layoutDurationNs: 1n,
+      unit: '',
+      intervalNs: 1n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 1, offsetPercent: 100, label: '1' },
+      ],
+    })
+    expect(computeStepsRulerAxis(10, 2)).toEqual({
+      layoutDurationNs: 10n,
+      unit: '',
+      intervalNs: 5n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 5, offsetPercent: 50, label: '5' },
+        { value: 10, offsetPercent: 100, label: '10' },
+      ],
+    })
+    expect(computeStepsRulerAxis(243, 2)).toEqual({
+      layoutDurationNs: 243n,
+      unit: '',
+      intervalNs: 100n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 100, offsetPercent: 41.15, label: '100' },
+        { value: 200, offsetPercent: 82.3, label: '200' },
+      ],
+    })
+    expect(computeStepsRulerAxis(243, 4)).toEqual({
+      layoutDurationNs: 243n,
+      unit: '',
+      intervalNs: 50n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 50, offsetPercent: 20.57, label: '50' },
+        { value: 100, offsetPercent: 41.15, label: '100' },
+        { value: 150, offsetPercent: 61.72, label: '150' },
+        { value: 200, offsetPercent: 82.3, label: '200' },
+      ],
+    })
+    expect(computeStepsRulerAxis(1000, 2)).toEqual({
+      layoutDurationNs: 1000n,
+      unit: '',
+      intervalNs: 500n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 500, offsetPercent: 50, label: '500' },
+        { value: 1000, offsetPercent: 100, label: '1,000' },
+      ],
+    })
+  })
+
+  it('sorts cases by total displayed case steps and applies hydrated trial error fallback', () => {
+    const stepCases: EvalCase[] = [
+      makeCase({
+        id: 'c-single-high-max',
+        name: 'Single 6',
+        results: [
+          makeResult({
+            id: 'r-s6',
+            caseID: 'c-single-high-max',
+            turnCount: 6,
+            stepCount: 6,
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-multi-higher-total',
+        name: 'Multi 4+4',
+        results: [
+          makeResult({
+            id: 'r-m1',
+            caseID: 'c-multi-higher-total',
+            repeatIndex: 0,
+            turnCount: 4,
+            stepCount: 4,
+          }),
+          makeResult({
+            id: 'r-m2',
+            caseID: 'c-multi-higher-total',
+            repeatIndex: 1,
+            turnCount: 4,
+            stepCount: 4,
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-zero',
+        name: 'Zero',
+        results: [makeResult({ id: 'r-z', caseID: 'c-zero', stepCount: 0 })],
+      }),
+    ]
+
+    expect(
+      sortEvalCases(stepCases, { key: 'steps', direction: 'asc' }, null).map(
+        c => c.id
+      )
+    ).toEqual(['c-single-high-max', 'c-multi-higher-total', 'c-zero'])
+    expect(
+      sortEvalCases(stepCases, { key: 'steps', direction: 'desc' }, null).map(
+        c => c.id
+      )
+    ).toEqual(['c-multi-higher-total', 'c-single-high-max', 'c-zero'])
+
+    const healthySteps = [
+      makeStep({ id: 'st-1', kind: 'model', name: 'claude-sonnet' }),
+      makeStep({
+        id: 'st-1t',
+        turnStepID: 'st-1',
+        kind: 'tool',
+        name: 'bash',
+      }),
+      makeStep({ id: 'st-2', kind: 'model', name: 'claude-sonnet' }),
+    ]
+    const hydratedTrialErrCapsules = buildPhaseCapsules({
+      steps: healthySteps,
+      hasErrorFallback: true,
+    })
+    expect(hydratedTrialErrCapsules).toEqual([
+      expect.objectContaining({
+        kind: 'tool',
+        startIndex: 0,
+        endIndex: 1,
+        hasError: false,
+      }),
+      expect.objectContaining({
+        kind: 'error',
+        startIndex: 1,
+        endIndex: 2,
+        errorIndices: [1],
+        hasError: true,
+        dimError: false,
+        tooltip: 'Turn 2 · Failed turn',
+      }),
+    ])
+
+    const dimmedHydratedCapsules = buildPhaseCapsules({
+      steps: healthySteps,
+      hasErrorFallback: true,
+      matchedStepIDs: new Set(['unrelated-step']),
+    })
+    expect(dimmedHydratedCapsules[1]).toMatchObject({
+      kind: 'error',
+      hasError: true,
+      dimError: true,
+    })
+  })
+
+  it('formats bounded tool input previews across body types and propagates them to unified turn rows', () => {
+    expect(formatAttributeValueBodyPreview(null)).toBeNull()
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'string',
+        value: `line1\n  ${'x'.repeat(305)}`,
+      })
+    ).toBe(`line1 ${'x'.repeat(293)}…`)
+
+    const longKey = 'k'.repeat(40)
+    const longNested = 'y'.repeat(55)
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'map',
+        value: [
+          { key: 'command', value: { kind: 'string', value: 'ls\n-la' } },
+          { key: 'count', value: { kind: 'int64', value: 4n } },
+          { key: longKey, value: { kind: 'string', value: longNested } },
+          { key: 'extra', value: { kind: 'bool', value: true } },
+        ],
+      })
+    ).toBe(
+      `{command: "ls -la", count: 4, ${'k'.repeat(32)}…: "${'y'.repeat(48)}…", … (+1 fields)}`
+    )
+
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'array',
+        value: [
+          {
+            kind: 'map',
+            value: [{ key: 'a', value: { kind: 'bool', value: true } }],
+          },
+          { kind: 'array', value: [{ kind: 'empty', value: null }] },
+          { kind: 'bytes', value: 'YWJj' },
+          { kind: 'double', value: -0 },
+        ],
+      })
+    ).toBe(
+      '[object (1 fields), array (1 items), bytes (base64): YWJj, … (+1 items)]'
+    )
+
+    const toolWithServerPreview = makeStep({
+      id: 't-preview',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: '{command: "otel-desktop-viewer stats"}',
+      input: null,
+    })
+    expect(resolveToolStepInputPreview(toolWithServerPreview)).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+    expect(toolStepPreviewDescription(toolWithServerPreview)).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+
+    const toolWithErrorFallback = makeStep({
+      id: 't-fallback',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: 'empty',
+      input: { kind: 'empty', value: null },
+      errorMessage: 'exit status 2',
+      hasError: true,
+    })
+    expect(resolveToolStepInputPreview(toolWithErrorFallback)).toBeUndefined()
+    expect(toolStepPreviewDescription(toolWithErrorFallback)).toBe(
+      'exit status 2'
+    )
+
+    const turnModel = makeStep({
+      id: 'm-1',
+      kind: 'model',
+      name: 'gpt-5',
+      input: { kind: 'string', value: 'full prompt should not show' },
+    })
+    const turnTool = makeStep({
+      id: 't-1',
+      turnStepID: 'm-1',
+      parentStepID: 'm-1',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: '{command: "pwd"}',
+      input: null,
+    })
+    const soloModel = makeStep({
+      id: 'm-2',
+      kind: 'model',
+      name: 'gpt-5',
+      input: { kind: 'string', value: 'summarize findings' },
+    })
+
+    expect(resolveTurnRowInputPreview(turnModel, [turnTool])).toBe(
+      '{command: "pwd"}'
+    )
+    expect(resolveTurnRowInputPreview(soloModel, [])).toBeNull()
+    expect(resolveTurnRowInputPreview(toolWithServerPreview, [])).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+
+    const run: EvalRunDetail = {
+      ...makeSummary({
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+      }),
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [
+        makeCase({
+          id: 'c-1',
+          results: [
+            makeResult({
+              id: 'r-1',
+              steps: [turnModel, turnTool, soloModel],
+            }),
+          ],
+        }),
+      ],
+    }
+    const rows = buildEvalTreeRows(run, run.cases, new Set())
+    expect(rows[0]!.inputPreview).toBeNull()
+    expect(rows[1]!.id).toBe('case:c-1:step:m-1')
+    expect(rows[1]!.inputPreview).toBe('{command: "pwd"}')
+    expect(rows[2]!.id).toBe('case:c-1:step:m-2')
+    expect(rows[2]!.inputPreview).toBeNull()
+  })
+
+  it('merges consecutive empty columns after Steps only for preview rows', () => {
+    const cols = ['steps', 'reward', 'passPowK', 'cost', 'duration']
+    const nonEmpty = new Set(['steps', 'cost'])
+    expect(
+      buildRowColumnSpans(
+        cols,
+        true,
+        c => c === 'steps',
+        c => !nonEmpty.has(c)
+      )
+    ).toEqual([
+      { col: 'steps', colspan: 3 },
+      { col: 'cost', colspan: 1 },
+      { col: 'duration', colspan: 1 },
+    ])
+
+    expect(
+      buildRowColumnSpans(
+        cols,
+        true,
+        c => c === 'steps',
+        c => c !== 'steps'
+      )
+    ).toEqual([{ col: 'steps', colspan: 5 }])
+
+    expect(
+      buildRowColumnSpans(
+        cols,
+        false,
+        c => c === 'steps',
+        c => !nonEmpty.has(c)
+      )
+    ).toEqual(cols.map(col => ({ col, colspan: 1 })))
+  })
+
+  it('builds coalesced phase errorTicks, combined cross-trial ticks, and mixed coalesced capsule errorTicks', () => {
+    expect(buildPhaseErrorTicks({ turnCount: 0, steps: [] })).toEqual([])
+    expect(
+      buildPhaseErrorTicks({ turnCount: 4, turnMask: 'ttta', steps: [] })
+    ).toEqual([])
+
+    // Consecutive errors with matching isMatchedError coalesce; differing match states stay separate.
+    const matchedTicks = buildPhaseErrorTicks({
+      turnCount: 6,
+      turnMask: 'tEEEtE',
+      unhydratedErrorOrders: [1, 2, 3, 5],
+      matchedErrorOrders: new Set([1, 2]),
+      steps: [],
+    })
+    expect(matchedTicks).toEqual([
+      {
+        offsetPercent: (1 / 6) * 100,
+        widthPercent: (2 / 6) * 100,
+        dimmed: false,
+        turnIndex: 1,
+      },
+      {
+        offsetPercent: (3 / 6) * 100,
+        widthPercent: (1 / 6) * 100,
+        dimmed: true,
+        turnIndex: 3,
+      },
+      {
+        offsetPercent: (5 / 6) * 100,
+        widthPercent: (1 / 6) * 100,
+        dimmed: true,
+        turnIndex: 5,
+      },
+    ])
+
+    // Combined ticks skip weight <= 0 and scale each part cleanly against the single denominator.
+    const combined = buildCombinedErrorTicks([
+      { weight: 0, options: { turnCount: 0, hasErrorFallback: true } },
+      {
+        weight: 2,
+        resultID: 'res-a',
+        options: { turnCount: 2, turnMask: 'tE', steps: [] },
+      },
+      {
+        weight: 6,
+        resultID: 'res-b',
+        options: {
+          turnCount: 6,
+          turnMask: 'EEtttt',
+          unhydratedErrorOrders: [0, 1],
+          matchedErrorOrders: new Set([0]),
+          steps: [],
+        },
+      },
+    ])
+    expect(combined).toEqual([
+      {
+        offsetPercent: (1 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: false,
+        turnIndex: 1,
+        resultID: 'res-a',
+      },
+      {
+        offsetPercent: (2 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: false,
+        turnIndex: 0,
+        resultID: 'res-b',
+      },
+      {
+        offsetPercent: (3 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: true,
+        turnIndex: 1,
+        resultID: 'res-b',
+      },
+    ])
+
+    // Dense alternating error/clean turns (> MAX_PHASE_CAPSULES) emit relative errorTicks only on mixed coalesced capsules.
+    const mixedCapsules = buildPhaseCapsules({
+      turnCount: 10,
+      turnMask: 'tEtEtEtEtE',
+      unhydratedErrorOrders: [1, 3, 5, 7, 9],
+      matchedErrorOrders: new Set([3]),
+      steps: [],
+    })
+    expect(mixedCapsules.length).toBeLessThanOrEqual(6)
+    const mixed = mixedCapsules.filter(
+      c => c.errorTicks !== undefined && c.errorTicks.length > 0
+    )
+    expect(mixed.length).toBeGreaterThan(0)
+    for (const capsule of mixed) {
+      expect(capsule.kind).toBe('error')
+      expect(capsule.errorIndices.length).toBeLessThan(capsule.turnCount)
+      for (const tick of capsule.errorTicks!) {
+        expect(tick.offsetPercent).toBeGreaterThanOrEqual(0)
+        expect(tick.offsetPercent + tick.widthPercent).toBeLessThanOrEqual(
+          100.0001
+        )
+      }
+    }
+    const pureErrorCapsules = mixedCapsules.filter(
+      c => c.kind === 'error' && c.errorIndices.length === c.turnCount
+    )
+    for (const pure of pureErrorCapsules) {
+      expect(pure.errorTicks).toBeUndefined()
+    }
+  })
+
+  it('resolves primary failed child step IDs and first failed result/turn across hydrated and unhydrated trials', () => {
+    const steps: EvalStep[] = [
+      makeStep({ id: 'm-1', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+      makeStep({
+        id: 'obs-err',
+        ordinal: 1,
+        kind: 'observation',
+        name: 'obs',
+        turnStepID: 'm-1',
+        hasError: true,
+      }),
+      makeStep({
+        id: 'tool-err',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'bash',
+        turnStepID: 'm-1',
+        hasError: true,
+        errorMessage: 'exit 1',
+      }),
+      makeStep({
+        id: 'm-2',
+        ordinal: 3,
+        kind: 'model',
+        name: 'gpt-5',
+        hasError: true,
+      }),
+    ]
+    // Prefers failed tool child over failed non-tool child on the same turn.
+    expect(resolvePrimaryFailedChildStepID(steps, 'm-1')).toBe('tool-err')
+    // Returns null when the turn has no failed child steps.
+    expect(resolvePrimaryFailedChildStepID(steps, 'm-2')).toBeNull()
+    expect(resolvePrimaryFailedChildStepID(steps, 'missing')).toBeNull()
+
+    // Hydrated results find first failing turn index.
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({
+          id: 'res-ok',
+          steps: [
+            makeStep({ id: 'ok-1', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+          ],
+        }),
+        makeResult({
+          id: 'res-fail',
+          steps: [
+            makeStep({ id: 'f-0', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+            ...steps,
+          ],
+        }),
+      ])
+    ).toEqual({ resultID: 'res-fail', turnIndex: 1 })
+
+    // Unhydrated results inspect turnMask first, then fallback to hasError/hasToolError.
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-1', turnMask: 'ttt', steps: [] }),
+        makeResult({ id: 'u-2', turnMask: 'ttEt', steps: [] }),
+      ])
+    ).toEqual({ resultID: 'u-2', turnIndex: 2 })
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-fb', hasToolError: true, steps: [] }),
+      ])
+    ).toEqual({ resultID: 'u-fb', turnIndex: 0 })
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-none', turnMask: 'tt', steps: [] }),
+      ])
+    ).toBeNull()
+  })
+
+  it('resolves 2-node and 3-node turnStepID cycles plus tails without dropping steps', () => {
+    const twoNodeCycle = [
+      makeStep({
+        id: 'tail-2',
+        ordinal: 0,
+        kind: 'tool',
+        name: 'tail_tool',
+        turnStepID: 'cyc2-b',
+      }),
+      makeStep({
+        id: 'cyc2-a',
+        ordinal: 1,
+        kind: 'model',
+        name: 'gpt-5',
+        turnStepID: 'cyc2-b',
+      }),
+      makeStep({
+        id: 'cyc2-b',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'bash',
+        turnStepID: 'cyc2-a',
+      }),
+    ]
+    const tree2 = resolveEvalStepTree(twoNodeCycle)
+    expect(tree2).toHaveLength(1)
+    expect(tree2[0]!.step.id).toBe('cyc2-a')
+    expect(tree2[0]!.turnSteps.map(s => s.id)).toEqual(['tail-2', 'cyc2-b'])
+
+    const threeNodeCycle = [
+      makeStep({
+        id: 'tail-3',
+        ordinal: 0,
+        kind: 'tool',
+        name: 'tail_3',
+        turnStepID: 'cyc3-b',
+      }),
+      makeStep({
+        id: 'cyc3-a',
+        ordinal: 1,
+        kind: 'model',
+        name: 'gpt-5',
+        turnStepID: 'cyc3-b',
+      }),
+      makeStep({
+        id: 'cyc3-b',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'read',
+        turnStepID: 'cyc3-c',
+      }),
+      makeStep({
+        id: 'cyc3-c',
+        ordinal: 3,
+        kind: 'observation',
+        name: 'env',
+        hasError: true,
+        turnStepID: 'cyc3-a',
+      }),
+    ]
+    const tree3 = resolveEvalStepTree(threeNodeCycle)
+    expect(tree3).toHaveLength(1)
+    expect(tree3[0]!.step.id).toBe('cyc3-a')
+    expect(tree3[0]!.turnSteps.map(s => s.id)).toEqual([
+      'tail-3',
+      'cyc3-b',
+      'cyc3-c',
+    ])
   })
 })

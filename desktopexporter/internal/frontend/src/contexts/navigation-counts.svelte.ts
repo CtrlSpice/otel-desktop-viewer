@@ -43,11 +43,15 @@ export function createNavigationCounts() {
       statsRead.load(
         signal => telemetryAPI.getStats(signal),
         stats => {
-          publish({
+          const nextCounts: NavigationCounts = {
             traces: stats.traces.traceCount,
             metrics: stats.metrics.metricCount,
             logs: stats.logs.logCount,
-          })
+          }
+          if (stats.evals !== undefined) {
+            nextCounts.evals = stats.evals.runCount
+          }
+          publish(nextCounts)
           const latestNs = maxTimestampNs([
             stats.traces.lastReceived,
             stats.logs.lastReceived,

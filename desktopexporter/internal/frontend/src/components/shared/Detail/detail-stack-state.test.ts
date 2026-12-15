@@ -152,4 +152,46 @@ describe('detail heading collapse handoff', () => {
     expect(open()).toEqual(['Span'])
     expect(parseFloat(stack.flex('Span'))).toBe(100)
   })
+
+  it('allows zero-weight persistence when minBodyRem is 0 and rejects all-zero stored weights', () => {
+    localStorage.setItem(
+      'zero-body-state',
+      JSON.stringify({ Results: 0, Comparison: 1 })
+    )
+    const zeroAllowed = createDetailStackState(
+      'zero-body-state',
+      { Results: 0.44, Comparison: 0.56 },
+      0
+    )
+    const secA = {
+      id: 'results',
+      label: 'Results',
+      element: document.createElement('div'),
+      available: () => true,
+      expanded: () => true,
+      setExpanded: () => {},
+    }
+    const secB = {
+      id: 'comparison',
+      label: 'Comparison',
+      element: document.createElement('div'),
+      available: () => true,
+      expanded: () => true,
+      setExpanded: () => {},
+    }
+    zeroAllowed.setOrder(['results', 'comparison'])
+    zeroAllowed.register(secA)
+    zeroAllowed.register(secB)
+    expect(zeroAllowed.flex('results')).toBe('0 1 var(--detail-header-h)')
+    expect(zeroAllowed.flex('comparison')).toBe('100 1 var(--detail-header-h)')
+
+    localStorage.setItem(
+      'zero-body-state',
+      JSON.stringify({ Results: 0, Comparison: 0 })
+    )
+    zeroAllowed.setStorageKey('zero-body-state-2')
+    zeroAllowed.setStorageKey('zero-body-state')
+    expect(parseFloat(zeroAllowed.flex('results'))).toBeCloseTo(44)
+    expect(parseFloat(zeroAllowed.flex('comparison'))).toBeCloseTo(56)
+  })
 })

@@ -37,5 +37,8 @@ export const editorHighlightStyle = HighlightStyle.define([
   { tag: tags.annotation, color: c.annotation },
   { tag: tags.labelName, color: c.label },
   { tag: tags.comment, color: c.comment, fontStyle: 'italic' },
+  { tag: tags.inserted, color: 'var(--color-success)' },
+  { tag: tags.deleted, color: c.error },
+  { tag: tags.meta, color: c.subtle },
   { tag: tags.invalid, color: c.error },
 ])

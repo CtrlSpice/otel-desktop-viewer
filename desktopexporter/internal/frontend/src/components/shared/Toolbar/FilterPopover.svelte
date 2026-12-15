@@ -21,6 +21,7 @@
     focusSelected = false,
     showHeader = true,
     showCount = false,
+    valueSummary,
     icon,
     indicator,
     onClear,
@@ -41,6 +42,7 @@
     focusSelected?: boolean
     showHeader?: boolean
     showCount?: boolean
+    valueSummary?: string
     icon?: Snippet
     indicator?: Snippet<[open: boolean]>
     onClear?: () => void
@@ -92,22 +94,32 @@
     ? showCount && count > 0
       ? `${label} [${count}]`
       : label
-    : `${label} filter`}
+    : valueSummary !== undefined
+      ? `${label}: ${valueSummary}`
+      : `${label} filter`}
   data-tip={compact ? (tooltip ?? label) : undefined}
   aria-expanded={open}
   aria-haspopup={role === 'dialog' ? 'dialog' : undefined}
   aria-controls={id}
   popovertarget={id}
 >
-  {#if compact}{@render icon?.()}{:else}{label}{/if}{#if count > 0}<span
-      class={compact && !showCount
-        ? 'sr-only'
-        : showCount
-          ? 'tabular-nums text-subtle'
-          : 'tabular-nums'}
+  {#if compact}{@render icon?.()}{:else if valueSummary !== undefined}<span
+      class="shrink-0 text-subtle"
     >
-      {showCount ? `[${count}]` : `(${count})`}
-    </span>{:else if custom}<span class="sr-only">: custom query</span>{/if}
+      {label}:
+    </span>{' '}<span class="min-w-0 truncate">
+      {valueSummary}
+    </span>{:else}{label}{/if}{#if !(!compact && valueSummary !== undefined)}{#if count > 0}<span
+        class={compact && !showCount
+          ? 'sr-only'
+          : showCount
+            ? 'tabular-nums text-subtle'
+            : 'tabular-nums'}
+      >
+        {showCount ? `[${count}]` : `(${count})`}
+      </span>{:else if custom}<span class="sr-only">
+        : custom query
+      </span>{/if}{/if}
   {#if !compact}{#if indicator}{@render indicator(open)}{:else}<svg
         class="popover-indicator size-3"
         class:popover-indicator--open={open}

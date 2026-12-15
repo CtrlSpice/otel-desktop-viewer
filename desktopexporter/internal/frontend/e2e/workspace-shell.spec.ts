@@ -193,7 +193,7 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
           await route.continue()
         }
       )
-      await nav.getByRole('link', { name: /^Evals \[experimental\]/ }).click()
+      await nav.getByRole('link', { name: /^Evals(?: \[|$)/ }).click()
       await expect(page.getByText('Opening Evals…')).toBeVisible()
       await assertShell()
       await expect
@@ -219,7 +219,7 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
       ).toBe('true')
     } else {
       await expect(
-        nav.getByRole('link', { name: /^Evals \[experimental\]/ })
+        nav.getByRole('link', { name: /^Evals(?: \[|$)/ })
       ).toHaveCount(0)
     }
 

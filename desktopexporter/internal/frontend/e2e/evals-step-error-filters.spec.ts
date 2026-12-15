@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright'
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 
@@ -455,6 +456,34 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
         },
       })
     }
+    if (req.method === 'getEvalDatasetOverview') {
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 1,
+              modelCount: 1,
+              distinctCaseCount: 2,
+              totalResultCount: 3,
+              partialRepeatRunCount: 1,
+              ungradedResultCount: 0,
+              errorResultCount: 2,
+              storedCostRunCount: 0,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 1,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.5,
+              meanPassPowK: 0,
+              meanPassAtK: 0.5,
+              medianRunCost: null,
+              costCurrency: 'USD',
+              medianRunDuration: 198_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
     if (req.method === 'getEvalStep') {
       const requestedStepID = String(req.params?.stepID ?? 'st-fail')
       return route.fulfill({
@@ -581,11 +610,19 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   await expect(
     grid.locator(`tr[data-eval-row-id="case:${case2ID}"]`)
   ).toHaveCount(0)
+  await expect(grid.locator('tfoot')).toHaveCount(0)
   await expect(
-    grid.getByRole('row', { name: 'Totals for shown test cases' })
-  ).toContainText('[1]')
+    page
+      .getByRole('region', { name: 'Evaluation results' })
+      .getByLabel(/test cases/i)
+  ).toHaveCount(0)
   await expect(
     grid.locator(`tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}"]`)
+  ).toHaveAttribute('aria-expanded', 'true')
+  await expect(
+    grid.locator(
+      `tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}:step:st-fail"]`
+    )
   ).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByText('rate(http_requests_total[5m])')).toBeVisible()
 
@@ -598,4 +635,1071 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   await expect(
     grid.locator(`tr[data-eval-row-id="case:${case2ID}"]`)
   ).toBeVisible()
+})
+
+test('renders Evals Markdown output un-clamped without Show more, monospace tool CLI tables, JSON folding, and two-section detail layout', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const baseRunID = '0195c000-0000-7000-8000-000000000001'
+  const candRunID = '0195c000-0000-7000-8000-000000000002'
+  const baseCaseID = '0195c000-0000-7000-8000-000000000101'
+  const candCaseID = '0195c000-0000-7000-8000-000000000201'
+
+  const baseMdOutput = [
+    '# Checkout 500 Diagnosis',
+    '',
+    'The root cause was **connection pool exhaustion** in `checkout-api`.',
+    '',
+    '- Active connections hit max `32` limit across worker pods',
+    '- Upstream payment gateway calls waited over `5000ms`',
+    '- Restarting idle workers cleared transient locks briefly',
+    '',
+    '| Service | Status | Replicas |',
+    '| --- | --- | --- |',
+    '| checkout-api | degraded | 3/3 |',
+    '| worker-pool | saturated | 2/2 |',
+  ].join('\n')
+
+  const candMdOutput = [
+    '# Checkout 500 Diagnosis',
+    '',
+    'The root cause was **connection pool exhaustion** and `DNS timeout` in `checkout-api`.',
+    '',
+    '- Active connections hit max `32` limit across worker pods',
+    '- CoreDNS retries amplified tail latency beyond `5000ms`',
+    '- Scaling replicas resolved queue saturation cleanly',
+  ].join('\n')
+
+  const nestedJsonInput =
+    '{"incident":{"service":"checkout-api","window":{"minutes":15}},"thresholds":{"p99Ms":2500}}'
+  const modelStepMd = [
+    '## Model Reasoning Summary',
+    '',
+    'Inspected pod table from `kubectl_get_pods`:',
+    '',
+    '- Pod `checkout-7d9b` is **running cleanly**',
+    '- Pod `checkout-8a1c` hit `CrashLoopBackOff` with 4 restarts',
+  ].join('\n')
+  const toolCliTableBase = [
+    'NAMESPACE     NAME                                  READY   STATUS             RESTARTS   AGE',
+    'prod          checkout-api-7d9b5f8c9b-xk42p         1/1     Running            0          14d',
+    'prod          checkout-worker-8a1c3d2e4f-m9p1q      0/1     CrashLoopBackOff   4          12m',
+    'prod          payment-gateway-5f4e3d2c1b-z8n7w      1/1     Running            1          6d',
+  ].join('\n')
+  const toolCliTableCand = [
+    'NAMESPACE     NAME                                  READY   STATUS             RESTARTS   AGE',
+    'prod          checkout-api-7d9b5f8c9b-xk42p         1/1     Running            0          14d',
+    'prod          checkout-worker-8a1c3d2e4f-m9p1q      1/1     Running            5          15m',
+  ].join('\n')
+
+  const makeSummary = (
+    id: string,
+    name: string,
+    model: string,
+    passed: boolean
+  ) => ({
+    id,
+    evaluation: 'orca-bench-rca',
+    name,
+    source: 'harbor',
+    model,
+    agent: 'codex-cli',
+    observedTimestamp: 1_700_000_200_000_000_000n,
+    startTime: 1_700_000_100_000_000_000n,
+    endTime: 1_700_000_220_000_000_000n,
+    duration: 120_000_000_000n,
+    caseCount: 1,
+    resultCount: 1,
+    repeatCount: 1,
+    minRepeats: 1,
+    maxRepeats: 1,
+    repeatScope: 'uniform' as const,
+    passedCount: passed ? 1 : 0,
+    failedCount: passed ? 0 : 1,
+    hasPassRule: true,
+    hasError: !passed,
+    passAt1: passed ? 1 : 0,
+    passPowK: passed ? 1 : 0,
+    passAtK: passed ? 1 : 0,
+    primaryMetricName: 'reward',
+    primaryMetricMean: passed ? 1 : 0,
+    toolCallCount: 1,
+    hasToolError: false,
+  })
+
+  const summaries = [
+    makeSummary(baseRunID, 'gpt-5-run', 'gpt-5', true),
+    makeSummary(candRunID, 'claude-sonnet-run', 'claude-sonnet', false),
+  ]
+
+  const buildRunView = (runID: string) => {
+    const isBase = runID === baseRunID
+    const caseID = isBase ? baseCaseID : candCaseID
+    const resID = isBase ? 'res-base' : 'res-cand'
+    return {
+      run: summaries[isBase ? 0 : 1]!,
+      comparableRunIDs: [isBase ? candRunID : baseRunID],
+      graders: ['reward'],
+      cases: [
+        {
+          id: caseID,
+          sourceCaseID: 'case-cli-md',
+          compareKey: 'case-cli-md',
+          ordinal: 0,
+          name: 'checkout-500-diagnosis',
+          matched: true,
+          hasInput: true,
+          inputPreview: 'checkout-api incident',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: resID,
+          caseID,
+          ordinal: 0,
+          status: isBase ? 'passed' : 'failed',
+          hasError: false,
+          stepCount: 2,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: `${resID}-g1`,
+          resultID: resID,
+          caseID,
+          name: 'reward',
+          score: isBase ? 1 : 0,
+          passed: isBase,
+        },
+      ],
+      steps: [
+        {
+          id: `${resID}-s0`,
+          resultID: resID,
+          caseID,
+          ordinal: 0,
+          kind: 'model',
+          name: summaries[isBase ? 0 : 1]!.model,
+          status: 'ok',
+          hasError: false,
+          toolCallCount: 0,
+        },
+        {
+          id: `${resID}-s1`,
+          resultID: resID,
+          caseID,
+          ordinal: 1,
+          kind: 'tool',
+          name: 'kubectl_get_pods',
+          status: 'ok',
+          hasError: false,
+          toolCallCount: 1,
+        },
+      ],
+    }
+  }
+
+  const buildStepsForRun = (runID: string) => {
+    const isBase = runID === baseRunID
+    const caseID = isBase ? baseCaseID : candCaseID
+    const resID = isBase ? 'res-base' : 'res-cand'
+    return [
+      {
+        runID,
+        id: `${resID}-s0`,
+        resultID: resID,
+        caseID,
+        ordinal: 0,
+        kind: 'model',
+        name: summaries[isBase ? 0 : 1]!.model,
+        status: 'ok',
+        hasError: false,
+        input: { kind: 'string' as const, value: 'Check failing pods in prod' },
+        output: { kind: 'string' as const, value: modelStepMd },
+        toolCallCount: 0,
+      },
+      {
+        runID,
+        id: `${resID}-s1`,
+        resultID: resID,
+        caseID,
+        ordinal: 1,
+        kind: 'tool',
+        name: 'kubectl_get_pods',
+        status: 'ok',
+        hasError: false,
+        input: { kind: 'string' as const, value: 'kubectl get pods -n prod' },
+        output: {
+          kind: 'string' as const,
+          value: isBase ? toolCliTableBase : toolCliTableCand,
+        },
+        toolCallCount: 1,
+      },
+    ]
+  }
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const id = String(req.params?.runID ?? baseRunID)
+      return route.fulfill({ json: { result: buildRunView(id) } })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const requestedIDs: string[] = Array.isArray(req.params?.runIDs)
+        ? req.params.runIDs.map((v: unknown) => String(v))
+        : [String(req.params?.runID ?? baseRunID)]
+      const primaryRunID = requestedIDs[0] ?? baseRunID
+      const isCompare = requestedIDs.length > 1
+      const resultsPayload = requestedIDs.map(runID => {
+        const isBase = runID === baseRunID
+        const caseID = isBase ? baseCaseID : candCaseID
+        return {
+          runID,
+          id: isBase ? 'res-base' : 'res-cand',
+          caseID,
+          ordinal: 0,
+          status: isBase ? 'passed' : 'failed',
+          hasError: false,
+          output: {
+            kind: 'string' as const,
+            value: isBase ? baseMdOutput : candMdOutput,
+          },
+          toolCallCount: 1,
+          hasToolError: false,
+        }
+      })
+      const gradesPayload = requestedIDs.map(runID => {
+        const isBase = runID === baseRunID
+        return {
+          runID,
+          id: `${isBase ? 'res-base' : 'res-cand'}-g1`,
+          resultID: isBase ? 'res-base' : 'res-cand',
+          caseID: isBase ? baseCaseID : candCaseID,
+          name: 'reward',
+          score: isBase ? 1 : 0,
+          passed: isBase,
+        }
+      })
+      const stepsPayload = requestedIDs.flatMap(runID =>
+        buildStepsForRun(runID)
+      )
+      return route.fulfill({
+        json: {
+          result: {
+            case: {
+              id: primaryRunID === baseRunID ? baseCaseID : candCaseID,
+              sourceCaseID: 'case-cli-md',
+              compareKey: 'case-cli-md',
+              ordinal: 0,
+              name: 'checkout-500-diagnosis',
+              input: { kind: 'string' as const, value: nestedJsonInput },
+              target: {
+                kind: 'string' as const,
+                value:
+                  '**Expected**: identify checkout connection pool saturation',
+              },
+              metadata: {
+                kind: 'map' as const,
+                value: [
+                  {
+                    key: 'service',
+                    value: { kind: 'string' as const, value: 'checkout-api' },
+                  },
+                ],
+              },
+            },
+            runs: requestedIDs.map(runID => {
+              const s = summaries[runID === baseRunID ? 0 : 1]!
+              const cID = runID === baseRunID ? baseCaseID : candCaseID
+              return {
+                runID,
+                evaluation: s.evaluation,
+                name: s.name,
+                source: s.source,
+                model: s.model,
+                agent: s.agent,
+                observedTimestamp: s.observedTimestamp,
+                caseFound: true,
+                caseID: cID,
+                caseOrdinal: 0,
+                caseName: 'checkout-500-diagnosis',
+                hasError: false,
+                toolCallCount: 1,
+                hasToolError: false,
+              }
+            }),
+            results: resultsPayload,
+            grades: gradesPayload,
+            steps: isCompare ? stepsPayload : buildStepsForRun(primaryRunID),
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalDatasetOverview') {
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 2,
+              modelCount: 2,
+              distinctCaseCount: 1,
+              totalResultCount: 2,
+              partialRepeatRunCount: 0,
+              ungradedResultCount: 0,
+              errorResultCount: 0,
+              storedCostRunCount: 0,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 2,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.5,
+              meanPassPowK: 0.5,
+              meanPassAtK: 0.5,
+              medianRunCost: null,
+              costCurrency: 'USD',
+              medianRunDuration: 120_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalStep') {
+      const requestedRunID = String(req.params?.runID ?? baseRunID)
+      const requestedStepID = String(req.params?.stepID ?? '')
+      const allSteps = [
+        ...buildStepsForRun(baseRunID),
+        ...buildStepsForRun(candRunID),
+      ]
+      const matched =
+        allSteps.find(
+          s => s.runID === requestedRunID && s.id === requestedStepID
+        ) ??
+        allSteps.find(s => s.id === requestedStepID) ??
+        allSteps[0]!
+      return route.fulfill({
+        json: { jsonrpc: '2.0', id: req.id, result: matched },
+      })
+    }
+    return route.fulfill({ json: { jsonrpc: '2.0', id: req.id, result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`/evals/${baseRunID}?time=all`)
+
+  const detailsRegion = page.getByRole('region', { name: 'Evaluation details' })
+  await expect(detailsRegion).toBeVisible()
+
+  // Verify 1-to-1 single-run DetailBubble layout ("Result", zero tabs or step chart).
+  await expect(detailsRegion.getByRole('tab')).toHaveCount(0)
+  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(detailsRegion.locator('.eval-step-chart')).toHaveCount(0)
+
+  // Verify inline JSON input retains JsonEditor Collapse/Expand folding and inline metadata renders cleanly.
+  const caseFields = detailsRegion.getByRole('table', {
+    name: 'Test case fields',
+  })
+  const inputGroup = caseFields.getByRole('group', { name: 'input' })
+  await expect(inputGroup.locator('.cm-editor')).toBeVisible()
+  await inputGroup
+    .getByRole('button', { name: 'Expand all input JSON' })
+    .click()
+  await expect(inputGroup.locator('.cm-editor')).toContainText('"p99Ms": 2500')
+  await inputGroup
+    .getByRole('button', { name: 'Collapse all input JSON' })
+    .click()
+  await expect(
+    detailsRegion.getByRole('table', { name: 'Test case metadata' })
+  ).toContainText('checkout-api')
+
+  // Verify Markdown output renders HTML prose and table directly without Show more clamping.
+  const outputGroup = caseFields.getByRole('group', { name: 'output' })
+  await expect(
+    outputGroup.locator('.markdown-text [role="heading"]')
+  ).toHaveText('Checkout 500 Diagnosis')
+  await expect(
+    outputGroup.locator('.detail-pair__value--clamped-block')
+  ).toHaveCount(0)
+  await expect(outputGroup.locator('.detail-pair__value--clamped')).toHaveCount(
+    0
+  )
+  await expect(
+    outputGroup.getByRole('button', { name: 'Show more' })
+  ).toHaveCount(0)
+  await expect(outputGroup.locator('.markdown-text table')).toContainText(
+    'checkout-api'
+  )
+
+  // Expand the case in Single-Run tree and select Step 1 & Step 2 1-to-1: model renders Markdown, tool renders aligned pre block.
+  const singleTree = page.getByRole('treegrid', {
+    name: 'gpt-5-run test cases',
+  })
+  const singleCaseRow = singleTree.locator(
+    `tr[data-eval-row-id="case:${baseCaseID}"]`
+  )
+  await singleCaseRow.getByRole('button', { name: /Expand/ }).click()
+  await singleTree
+    .locator(`tr[data-eval-row-id="case:${baseCaseID}:step:res-base-s0"]`)
+    .click()
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Step 1')
+  await expect(
+    detailsRegion.locator('.markdown-text [role="heading"]')
+  ).toHaveText('Model Reasoning Summary')
+
+  await singleTree
+    .locator(`tr[data-eval-row-id="case:${baseCaseID}:step:res-base-s1"]`)
+    .click()
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Step 2')
+  const toolPre = detailsRegion.locator('pre.attribute-value__pre')
+  await expect(toolPre).toBeVisible()
+  const preMetrics = await toolPre.evaluate(el => {
+    const cs = getComputedStyle(el)
+    return {
+      whiteSpace: cs.whiteSpace,
+      overflowX: cs.overflowX,
+      fontFamily: cs.fontFamily,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+      lines: (el.textContent ?? '').split('\n').length,
+      scrollHeight: el.scrollHeight,
+      lineHeight: Number.parseFloat(cs.lineHeight) || 21,
+    }
+  })
+  expect(preMetrics.whiteSpace).toBe('pre')
+  expect(preMetrics.overflowX).toBe('auto')
+  expect(preMetrics.fontFamily.toLowerCase()).toMatch(
+    /mono|ibm plex|ui-monospace/
+  )
+  // Aligned 4-line table should not wrap onto extra lines regardless of horizontal overflow.
+  expect(preMetrics.scrollHeight).toBeLessThanOrEqual(
+    preMetrics.lines * preMetrics.lineHeight + 8
+  )
+
+  // Enter Compare mode -> DetailBubble "Results", non-diffed Markdown output, and 1-to-1 child Step inspection.
+  const candCard = page.locator(`[data-run-id="${candRunID}"]`)
+  await candCard.hover()
+  await candCard
+    .getByRole('checkbox', { name: 'Compare claude-sonnet-run' })
+    .click()
+
+  const compareRegion = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+  await expect(compareRegion).toBeVisible()
+  await expect(compareRegion.getByRole('tab')).toHaveCount(0)
+  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(1)
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Results')
+  await expect(
+    compareRegion
+      .getByRole('table', { name: 'Test case input' })
+      .locator('.cm-editor')
+  ).toBeVisible()
+
+  // Compare header carries Read | Unified diff | Split diff switcher defaulting to Read and PaintBucket backdrop toggle (no per-field switchers).
+  await expect(
+    compareRegion.getByRole('button', { name: 'Hide run colour backdrops' })
+  ).toBeVisible()
+  await expect(
+    compareRegion.getByRole('radiogroup', { name: 'output diff view' })
+  ).toHaveCount(0)
+  await expect(compareRegion.getByRole('radiogroup')).toHaveCount(1)
+  const headerSwitcher = compareRegion.getByRole('radiogroup', {
+    name: 'Comparison diff view',
+  })
+  await expect(headerSwitcher).toBeVisible()
+  await expect(
+    headerSwitcher.getByRole('radio', { name: 'Read' })
+  ).toHaveAttribute('aria-checked', 'true')
+  const headerControlGeom = await compareRegion.evaluate(region => {
+    const radios = [...region.querySelectorAll('.diff-mode-switcher__option')]
+    const tabs = [...region.querySelectorAll('.btn.header-tab')]
+    return {
+      radioMetrics: radios.map(el => {
+        const rect = el.getBoundingClientRect()
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
+        }
+      }),
+      tabCount: tabs.length,
+    }
+  })
+  expect(headerControlGeom.radioMetrics).toHaveLength(3)
+  for (const metric of headerControlGeom.radioMetrics) {
+    expect(metric.width).toBe(32)
+    expect(metric.height).toBe(32)
+    expect(metric.radius).toBeGreaterThan(100)
+  }
+  expect(headerControlGeom.tabCount).toBe(0)
+  await expect(
+    compareRegion.locator(
+      '.stacked-output-card .markdown-text [role="heading"]'
+    )
+  ).toHaveCount(2)
+
+  // Selecting Split diff at default 28rem width (< 560px) stays in Unified fallback without crushing columns.
+  await headerSwitcher.getByRole('radio', { name: 'Split diff' }).click()
+  const outputDiffEl = compareRegion
+    .getByRole('group', { name: 'output comparison' })
+    .locator('.eval-diff')
+  await expect(outputDiffEl).toHaveAttribute(
+    'data-requested-diff-mode',
+    'split'
+  )
+  await expect(outputDiffEl).toHaveAttribute('data-diff-mode', 'unified')
+
+  // Collapse the left sidebar and widen the Detail panel >= 560px so Split renders two columns cleanly.
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click()
+  const panelDivider = page.getByRole('separator', {
+    name: 'Resize the panels',
+  })
+  const divBox = (await panelDivider.boundingBox())!
+  await page.mouse.move(
+    divBox.x + divBox.width / 2,
+    divBox.y + divBox.height / 2
+  )
+  await page.mouse.down()
+  await page.mouse.move(divBox.x - 260, divBox.y + divBox.height / 2, {
+    steps: 6,
+  })
+  await page.mouse.up()
+
+  await expect(outputDiffEl).toHaveAttribute('data-diff-mode', 'split')
+  const splitRegion = compareRegion.getByRole('region', { name: 'Split diff' })
+  await expect(splitRegion).toBeVisible()
+  const splitCols = await splitRegion.evaluate(el => {
+    const heads = [...el.querySelectorAll('.eval-diff__col-head')].map(node =>
+      node.getBoundingClientRect()
+    )
+    return {
+      width: el.getBoundingClientRect().width,
+      leftCol: heads[0] ?? null,
+      rightCol: heads[1] ?? null,
+    }
+  })
+  expect(splitCols.width).toBeGreaterThanOrEqual(560)
+  expect(splitCols.leftCol).not.toBeNull()
+  expect(splitCols.rightCol).not.toBeNull()
+  expect(splitCols.leftCol!.right).toBeLessThanOrEqual(
+    splitCols.rightCol!.left + 1
+  )
+
+  const axeDiffResult = await new AxeBuilder({ page }).include('#app').analyze()
+  expect(axeDiffResult.violations).toEqual([])
+
+  // Wide Read mode places Base and Target side-by-side in 2 columns when >= 560px.
+  await headerSwitcher.getByRole('radio', { name: 'Read' }).click()
+  const wideReadRects = await compareRegion
+    .locator('.stacked-outputs .stacked-output-card')
+    .evaluateAll(els => els.map(el => el.getBoundingClientRect()))
+  expect(wideReadRects).toHaveLength(2)
+  expect(wideReadRects[0]!.right).toBeLessThanOrEqual(
+    wideReadRects[1]!.left + 1
+  )
+  expect(Math.abs(wideReadRects[0]!.top - wideReadRects[1]!.top)).toBeLessThan(
+    4
+  )
+
+  // Re-open sidebar and inspect Compare Tree Depth 1 Run & Depth 2 Step rows 1-to-1, then return to Case Results.
+  await page.getByRole('button', { name: 'Open sidebar' }).click()
+  const compareTree = page.getByRole('treegrid', {
+    name: 'Evaluation run comparison',
+  })
+  const compareRunRow = compareTree
+    .locator(
+      `tr[data-eval-compare-row-id^="run:"][data-eval-compare-row-id$=":${baseRunID}"]`
+    )
+    .first()
+  await compareRunRow.locator('td').first().click()
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(
+    compareRegion.getByRole('button', { name: 'Selected model gpt-5-run' })
+  ).toBeVisible()
+
+  await compareRunRow.getByRole('button', { name: /Expand/i }).click()
+  const firstStepRow = compareTree
+    .locator('tr[data-eval-compare-row-id$=":step:res-base-s0"]')
+    .first()
+  await firstStepRow.click()
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Step 1')
+  await expect(
+    compareRegion.getByRole('button', { name: 'Selected model gpt-5-run' })
+  ).toBeVisible()
+  await expect(
+    compareRegion.locator('.markdown-text [role="heading"]')
+  ).toHaveText('Model Reasoning Summary')
+
+  const secondStepRow = compareTree
+    .locator('tr[data-eval-compare-row-id$=":step:res-base-s1"]')
+    .first()
+  await secondStepRow.click()
+  const compareToolPre = compareRegion.locator('pre.attribute-value__pre')
+  await expect(compareToolPre).toBeVisible()
+  const comparePreMetrics = await compareToolPre.evaluate(el => {
+    const cs = getComputedStyle(el)
+    return {
+      overflowX: cs.overflowX,
+      whiteSpace: cs.whiteSpace,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      lines: (el.textContent ?? '').split('\n').length,
+      scrollHeight: el.scrollHeight,
+      lineHeight: Number.parseFloat(cs.lineHeight) || 21,
+    }
+  })
+  expect(comparePreMetrics.whiteSpace).toBe('pre')
+  expect(comparePreMetrics.overflowX).toBe('auto')
+  expect(comparePreMetrics.scrollWidth).toBeGreaterThan(
+    comparePreMetrics.clientWidth
+  )
+  expect(comparePreMetrics.scrollHeight).toBeLessThanOrEqual(
+    comparePreMetrics.lines * comparePreMetrics.lineHeight + 8
+  )
+
+  const compareCaseRow = compareTree
+    .locator('tr[data-eval-compare-row-id^="case:"]')
+    .first()
+  await compareCaseRow.locator('td').first().click()
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading').first()
+  ).toContainText('Results')
+  await expect(
+    compareRegion.getByRole('radiogroup', { name: 'Comparison diff view' })
+  ).toBeVisible()
+
+  const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
+  expect(axeResult.violations).toEqual([])
+})
+
+test('pairs differing k=3 repeat extras metadata by repeat index under the Results header switcher', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const baseRunID = '0195d000-0000-7000-8000-000000000001'
+  const candRunID = '0195d000-0000-7000-8000-000000000002'
+  const baseCaseID = '0195d000-0000-7000-8000-000000000101'
+  const candCaseID = '0195d000-0000-7000-8000-000000000201'
+
+  const makeSummary = (
+    id: string,
+    name: string,
+    model: string,
+    passed: number
+  ) => ({
+    id,
+    evaluation: 'repeat-extras-suite',
+    name,
+    source: 'harbor',
+    model,
+    agent: 'codex-cli',
+    observedTimestamp: 1_700_000_200_000_000_000n,
+    startTime: 1_700_000_100_000_000_000n,
+    endTime: 1_700_000_220_000_000_000n,
+    duration: 120_000_000_000n,
+    caseCount: 1,
+    resultCount: 3,
+    repeatCount: 3,
+    minRepeats: 3,
+    maxRepeats: 3,
+    repeatScope: 'uniform' as const,
+    passedCount: passed,
+    failedCount: 3 - passed,
+    hasPassRule: true,
+    hasError: passed < 3,
+    passAt1: passed / 3,
+    passPowK: passed === 3 ? 1 : 0,
+    passAtK: passed > 0 ? 1 : 0,
+    primaryMetricName: 'reward',
+    primaryMetricMean: passed / 3,
+    toolCallCount: 0,
+    hasToolError: false,
+  })
+
+  const summaries = [
+    makeSummary(baseRunID, 'gpt-repeat-run', 'gpt-5', 3),
+    makeSummary(candRunID, 'claude-repeat-run', 'claude-sonnet', 2),
+  ]
+
+  const buildRepeatResults = (runID: string) => {
+    const isBase = runID === baseRunID
+    const caseID = isBase ? baseCaseID : candCaseID
+    return [0, 1, 2].map(repeatIndex => ({
+      runID,
+      id: `${runID}-r${repeatIndex}`,
+      caseID,
+      repeatIndex,
+      ordinal: repeatIndex,
+      status: !isBase && repeatIndex === 2 ? 'failed' : 'passed',
+      hasError: false,
+      extras: {
+        kind: 'map' as const,
+        value: [
+          {
+            key: 'agent_execution',
+            value: {
+              kind: 'map' as const,
+              value: [
+                {
+                  key: 'sandbox',
+                  value: {
+                    kind: 'string' as const,
+                    value: isBase
+                      ? `base-worker-${repeatIndex + 1}`
+                      : `cand-worker-${repeatIndex + 1}`,
+                  },
+                },
+                {
+                  key: 'attempt',
+                  value: {
+                    kind: 'int64' as const,
+                    value: BigInt(repeatIndex + 1),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      toolCallCount: 0,
+      hasToolError: false,
+    }))
+  }
+
+  const buildRunView = (runID: string) => {
+    const isBase = runID === baseRunID
+    const caseID = isBase ? baseCaseID : candCaseID
+    const results = buildRepeatResults(runID)
+    return {
+      run: summaries[isBase ? 0 : 1]!,
+      comparableRunIDs: [isBase ? candRunID : baseRunID],
+      graders: ['reward'],
+      cases: [
+        {
+          id: caseID,
+          sourceCaseID: 'case-k3-extras',
+          compareKey: 'case-k3-extras',
+          ordinal: 0,
+          name: 'repeat-extras-case',
+          matched: true,
+          hasInput: true,
+          inputPreview: 'Inspect k=3 extras',
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+      ],
+      results,
+      grades: results.map((r, idx) => ({
+        id: `${r.id}-g`,
+        resultID: r.id,
+        caseID,
+        name: 'reward',
+        score: !isBase && idx === 2 ? 0 : 1,
+        passed: isBase || idx !== 2,
+      })),
+      steps: [],
+    }
+  }
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const id = String(req.params?.runID ?? baseRunID)
+      return route.fulfill({ json: { result: buildRunView(id) } })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalDatasetOverview') {
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 2,
+              modelCount: 2,
+              distinctCaseCount: 1,
+              totalResultCount: 6,
+              partialRepeatRunCount: 0,
+              ungradedResultCount: 0,
+              errorResultCount: 1,
+              storedCostRunCount: 0,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 2,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.833,
+              meanPassPowK: 0.5,
+              meanPassAtK: 1,
+              medianRunCost: null,
+              costCurrency: 'USD',
+              medianRunDuration: 120_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const requestedIDs: string[] = Array.isArray(req.params?.runIDs)
+        ? req.params.runIDs.map((v: unknown) => String(v))
+        : [String(req.params?.runID ?? baseRunID)]
+      const primaryRunID = requestedIDs[0] ?? baseRunID
+      return route.fulfill({
+        json: {
+          result: {
+            case: {
+              id: primaryRunID === baseRunID ? baseCaseID : candCaseID,
+              sourceCaseID: 'case-k3-extras',
+              compareKey: 'case-k3-extras',
+              ordinal: 0,
+              name: 'repeat-extras-case',
+              input: { kind: 'string' as const, value: 'Check repeat extras' },
+            },
+            runs: requestedIDs.map(runID => {
+              const s = summaries[runID === baseRunID ? 0 : 1]!
+              return {
+                runID,
+                evaluation: s.evaluation,
+                name: s.name,
+                source: s.source,
+                model: s.model,
+                agent: s.agent,
+                observedTimestamp: s.observedTimestamp,
+                caseFound: true,
+                caseID: runID === baseRunID ? baseCaseID : candCaseID,
+                caseOrdinal: 0,
+                caseName: 'repeat-extras-case',
+                hasError: false,
+                toolCallCount: 0,
+                hasToolError: false,
+              }
+            }),
+            results: requestedIDs.flatMap(runID => buildRepeatResults(runID)),
+            grades: requestedIDs.flatMap(runID => {
+              const isBase = runID === baseRunID
+              const cID = isBase ? baseCaseID : candCaseID
+              return [0, 1, 2].map(idx => ({
+                runID,
+                id: `${runID}-r${idx}-g`,
+                resultID: `${runID}-r${idx}`,
+                caseID: cID,
+                name: 'reward',
+                score: !isBase && idx === 2 ? 0 : 1,
+                passed: isBase || idx !== 2,
+              }))
+            }),
+            steps: [],
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1520, height: 920 })
+  await page.goto(`/evals/${baseRunID}?time=all`)
+
+  const candCard = page.locator(`[data-run-id="${candRunID}"]`)
+  await candCard.hover()
+  await candCard
+    .getByRole('checkbox', { name: 'Compare claude-repeat-run' })
+    .click()
+
+  const compareGrid = page.getByRole('treegrid', {
+    name: 'Evaluation run comparison',
+  })
+  const compareRegion = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+
+  const caseRow = compareGrid.locator(
+    `tr[data-eval-compare-row-id="case:${baseCaseID}"]`
+  )
+
+  // Case level defaults immediately to Trial 1 inside the Trial stepper and steps cleanly to Trial 2.
+  const trialPos = compareRegion.getByLabel('Trial 1 of 3')
+  await expect(trialPos).toContainText('[1/3 trials]')
+  const extrasGroup = compareRegion.getByRole('group', {
+    name: 'agent_execution',
+  })
+  await expect(extrasGroup).toBeVisible()
+  await expect(extrasGroup).toContainText('base-worker-1')
+  await expect(extrasGroup).toContainText('cand-worker-1')
+
+  await compareRegion.getByRole('button', { name: 'Next trial' }).click()
+  const trial2Pos = compareRegion.getByLabel('Trial 2 of 3')
+  await expect(trial2Pos).toContainText('[2/3 trials]')
+  await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(2)
+  await expect(extrasGroup.locator('.eval-diff')).toHaveCount(0)
+  await expect(extrasGroup).not.toContainText('(base)')
+  await expect(extrasGroup).toContainText('base-worker-2')
+  await expect(extrasGroup).toContainText('cand-worker-2')
+
+  const headerSwitcher = compareRegion.getByRole('radiogroup', {
+    name: 'Comparison diff view',
+  })
+  await expect(
+    headerSwitcher.getByRole('radio', { name: 'Read' })
+  ).toHaveAttribute('aria-checked', 'true')
+  const headerControlGeom = await compareRegion.evaluate(region => {
+    const radios = [...region.querySelectorAll('.diff-mode-switcher__option')]
+    const tabs = [...region.querySelectorAll('.btn.header-tab')]
+    return {
+      radioMetrics: radios.map(el => {
+        const rect = el.getBoundingClientRect()
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
+        }
+      }),
+      tabCount: tabs.length,
+    }
+  })
+  expect(headerControlGeom.radioMetrics).toHaveLength(3)
+  for (const metric of headerControlGeom.radioMetrics) {
+    expect(metric.width).toBe(32)
+    expect(metric.height).toBe(32)
+    expect(metric.radius).toBeGreaterThan(100)
+  }
+  expect(headerControlGeom.tabCount).toBe(0)
+
+  // Switching Comparison header to Unified diff shows Trial 2's clean monospace diff with no noisy header bar.
+  await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()
+  await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(0)
+  await expect(extrasGroup.locator('.eval-diff__unified-head')).toHaveCount(0)
+  await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(1)
+  await expect(trial2Pos).toContainText('[2/3 trials]')
+  await expect(extrasGroup).toContainText('base-worker-2')
+  await expect(extrasGroup).toContainText('cand-worker-2')
+
+  // Switching back to Read and clicking Base tinted card jumps solo to Base Trial 2 without pairing Candidate Trial 2.
+  await headerSwitcher.getByRole('radio', { name: 'Read' }).click()
+  await extrasGroup
+    .locator('.compare-step-tinted-card[data-is-base="true"]')
+    .click()
+  const baseTrial2Row = compareGrid.locator(
+    `tr[data-eval-compare-row-id="run:${baseCaseID}:${baseRunID}:res:${baseRunID}-r1"]`
+  )
+  await expect(baseTrial2Row).toBeVisible()
+  await expect(baseTrial2Row).toHaveAttribute('aria-selected', 'true')
+  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
+    'Trial 2'
+  )
+
+  // Clicking the Test case row returns to Compare Results.
+  await caseRow.locator('td').first().click()
+  await expect(
+    compareRegion.locator('.detail-bubble__heading').first()
+  ).toContainText('Results')
+
+  const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
+  expect(axeResult.violations).toEqual([])
 })

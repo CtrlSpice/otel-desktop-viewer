@@ -24,10 +24,12 @@
     formatOverviewCostAxisLabel,
     formatOverviewDuration,
     formatOverviewPercent,
+    resolveNearestParetoPointID,
     resolveSymlogConstant,
     type EvalOverviewXMetric,
     type EvalOverviewXScaleMode,
     type EvalOverviewYMetric,
+    type ParetoNearestPointCandidate,
     type ParetoPoint,
     type ParetoScatterModel,
   } from './eval-overview'
@@ -40,8 +42,12 @@
     readonly ctrlKey: boolean
   }
 
-  type PendingDotPress = DotModifiers & {
-    readonly runID: string
+  type PendingPlotTap = {
+    readonly pointerId: number | null
+    readonly startX: number
+    readonly startY: number
+    readonly modifiers: DotModifiers
+    readonly fallbackRunID: string | null
   }
 
   type Props = {
@@ -51,23 +57,27 @@
     xScaleMode?: EvalOverviewXScaleMode | null
     compareMode?: boolean
     activeRunID?: string | null
+    compareBaseRunID?: string | null
     comparedRunIDs?: readonly string[]
     hoveredRunID?: string | null
+    filteredByLegend?: boolean
     legend?: Snippet
     onChangeYMetric: (next: EvalOverviewYMetric) => void
     onChangeXMetric: (next: EvalOverviewXMetric) => void
     onChangeXScaleMode?: (next: EvalOverviewXScaleMode) => void
     onSelectRun: (runID: string) => void
+    onFocusCompareRun?: (runID: string) => void
     onStartCompareRun?: (runID: string) => void
     onToggleCompareRun?: (runID: string) => void
-    onAddCompareRuns?: (runIDs: readonly string[]) => void
+    onAddCompareRuns?: (runIDs: readonly string[], additive: boolean) => void
     onHoverRunChange?: (runID: string | null) => void
   }
 
-  const PLOT_HEIGHT = 190
+  const PLOT_HEIGHT = 122
   const DEFAULT_PLOT_WIDTH = 640
-  const PLOT_PADDING = { top: 30, bottom: 24, left: 48, right: 12 }
+  const PLOT_PADDING = { top: 8, bottom: 20, left: 40, right: 12 }
   const PLOT_LEFT_INSET_PX = 10
+  const PLOT_TOP_INSET_PX = 5
   const HOVER_SNAP_RADIUS_PX = 26
   const MIN_BRUSH_DRAG_PX = 4
   const Y_DOMAIN: [number, number] = [0, 100]
@@ -84,13 +94,16 @@
     xScaleMode = null,
     compareMode = false,
     activeRunID = null,
+    compareBaseRunID = null,
     comparedRunIDs = [],
     hoveredRunID: externalHoveredRunID = null,
+    filteredByLegend = false,
     legend,
     onChangeYMetric,
     onChangeXMetric,
     onChangeXScaleMode,
     onSelectRun,
+    onFocusCompareRun,
     onStartCompareRun,
     onToggleCompareRun,
     onAddCompareRuns,
@@ -104,12 +117,19 @@
   let localHoveredRunID = $state<string | null>(null)
   let isBrushing = $state(false)
 
-  let pendingDotPress: PendingDotPress | null = null
+  let pendingPlotTap: PendingPlotTap | null = null
+  let gestureModifiers: DotModifiers = {
+    shiftKey: false,
+    metaKey: false,
+    ctrlKey: false,
+  }
   let pointerMovedBeyondTap = false
-  let brushGestureStarted = false
-  let lastPointerActivated: { runID: string; at: number } | null = null
+  let lastPointerActivated: { readonly at: number } | null = null
 
   let comparedSet = $derived(new Set(comparedRunIDs))
+  let resolvedCompareBaseRunID = $derived(
+    compareMode ? (compareBaseRunID ?? comparedRunIDs[0] ?? activeRunID) : null
+  )
   let plotWidth = $derived(
     parentWidth > 0 ? Math.max(200, parentWidth) : DEFAULT_PLOT_WIDTH
   )
@@ -126,7 +146,7 @@
     Math.max(80, plotWidth - PLOT_PADDING.left - PLOT_PADDING.right)
   )
   let innerHeight = $derived(
-    Math.max(80, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
+    Math.max(40, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
   )
 
   let maxPlotX = $derived.by(() => {
@@ -225,6 +245,17 @@
     return prevXRange
   })
 
+  let prevYRange: [number, number] | null = null
+  let yRange = $derived.by((): [number, number] => {
+    const bottom = innerHeight
+    const top = Math.min(PLOT_TOP_INSET_PX, Math.max(0, bottom - 1))
+    if (prevYRange && prevYRange[0] === bottom && prevYRange[1] === top) {
+      return prevYRange
+    }
+    prevYRange = [bottom, top]
+    return prevYRange
+  })
+
   let tickSpanWidth = $derived(Math.max(80, innerWidth - PLOT_LEFT_INSET_PX))
 
   let logXTicks = $derived(
@@ -309,53 +340,99 @@
     }
   })
 
+  function readDotModifiers(event: {
+    readonly shiftKey: boolean
+    readonly metaKey: boolean
+    readonly ctrlKey: boolean
+  }): DotModifiers {
+    return {
+      shiftKey: event.shiftKey,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+    }
+  }
+
+  function mergeModifiers(
+    left: DotModifiers,
+    right: DotModifiers
+  ): DotModifiers {
+    return {
+      shiftKey: left.shiftKey || right.shiftKey,
+      metaKey: left.metaKey || right.metaKey,
+      ctrlKey: left.ctrlKey || right.ctrlKey,
+    }
+  }
+
+  function readHitRunID(target: EventTarget | null): string | null {
+    if (!(target instanceof Element)) return null
+    return (
+      target
+        .closest('[data-scatter-run-id]')
+        ?.getAttribute('data-scatter-run-id') ?? null
+    )
+  }
+
+  function resolveNearestPointAtClient(
+    clientX: number,
+    clientY: number,
+    fallbackRunID: string | null
+  ): string | null {
+    const fallback =
+      fallbackRunID && tooltipPointByID.has(fallbackRunID)
+        ? fallbackRunID
+        : null
+    const xScale = chartContext?.xScale
+    const yScale = chartContext?.yScale
+    if (!plotHostEl || !xScale || !yScale) {
+      return fallback
+    }
+    const rect = plotHostEl.getBoundingClientRect()
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      (clientX === 0 && clientY === 0 && rect.left === 0 && rect.top === 0)
+    ) {
+      return fallback
+    }
+    const pointerX = clientX - rect.left - PLOT_PADDING.left
+    const pointerY = clientY - rect.top - PLOT_PADDING.top
+    const candidates: ParetoNearestPointCandidate[] = []
+    for (const pt of scatter.points) {
+      candidates.push({
+        runID: pt.runID,
+        pxX: Number(xScale(pt.x)),
+        pxY: Number(yScale(pt.y)),
+        y: pt.y,
+        isFrontier: pt.isFrontier,
+        isCompared: compareMode && comparedSet.has(pt.runID),
+      })
+    }
+    return resolveNearestParetoPointID({
+      pointerX,
+      pointerY,
+      radiusPx: HOVER_SNAP_RADIUS_PX,
+      candidates,
+      preferredRunID: localHoveredRunID ?? externalHoveredRunID,
+    })
+  }
+
   function handlePlotPointerMove(event: PointerEvent) {
     if (
       isBrushing ||
-      brushGestureStarted ||
+      pointerMovedBeyondTap ||
       chartContext?.brushState?.active ||
       (event.buttons & 1) !== 0
     ) {
       setLocalHoveredRunID(null)
       return
     }
-    const xScale = chartContext?.xScale
-    const yScale = chartContext?.yScale
-    if (!plotHostEl || !xScale || !yScale) {
-      setLocalHoveredRunID(null)
-      return
-    }
-    const rect = plotHostEl.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) {
-      const target = event.target
-      if (target instanceof Element) {
-        const hitEl = target.closest('[data-scatter-run-id]')
-        if (hitEl instanceof SVGElement) {
-          const hitRunID = hitEl.dataset.scatterRunId ?? null
-          if (hitRunID && tooltipPointByID.has(hitRunID)) {
-            setLocalHoveredRunID(hitRunID)
-            return
-          }
-        }
-      }
-      setLocalHoveredRunID(null)
-      return
-    }
-    const pointerX = event.clientX - rect.left - PLOT_PADDING.left
-    const pointerY = event.clientY - rect.top - PLOT_PADDING.top
-    let bestRunID: string | null = null
-    let bestDistance = HOVER_SNAP_RADIUS_PX
-    for (const pt of scatter.points) {
-      const pxX = Number(xScale(pt.x))
-      const pxY = Number(yScale(pt.y))
-      if (!Number.isFinite(pxX) || !Number.isFinite(pxY)) continue
-      const distance = Math.hypot(pxX - pointerX, pxY - pointerY)
-      if (distance <= bestDistance) {
-        bestDistance = distance
-        bestRunID = pt.runID
-      }
-    }
-    setLocalHoveredRunID(bestRunID)
+    setLocalHoveredRunID(
+      resolveNearestPointAtClient(
+        event.clientX,
+        event.clientY,
+        readHitRunID(event.target)
+      )
+    )
   }
 
   function handlePlotPointerLeave() {
@@ -367,7 +444,10 @@
     rule: false as const,
     tickLength: 0,
     ticks: [0, 50, 100],
-    tickLabelProps: { dx: -8, textAnchor: 'end' as const },
+    tickLabelProps: {
+      dx: -(PLOT_LEFT_INSET_PX + 4),
+      textAnchor: 'end' as const,
+    },
     format: (value: number) => `${value}%`,
   }
 
@@ -376,7 +456,7 @@
       rule: false as const,
       tickLength: 0,
       ticks: visibleXTicks,
-      tickLabelProps: { dy: 13, textAnchor: 'middle' as const },
+      tickLabelProps: { dy: 11, textAnchor: 'middle' as const },
       format: (value: number) =>
         formatOverviewAxisTick(
           value,
@@ -437,11 +517,21 @@
   ]
 
   function activatePointByID(runID: string, modifiers: DotModifiers) {
+    const isAdditive =
+      modifiers.shiftKey || modifiers.metaKey || modifiers.ctrlKey
     if (compareMode) {
-      onToggleCompareRun?.(runID)
+      if (isAdditive) {
+        onToggleCompareRun?.(runID)
+        return
+      }
+      if (comparedSet.has(runID)) {
+        onFocusCompareRun?.(runID)
+        return
+      }
+      onSelectRun(runID)
       return
     }
-    if (modifiers.shiftKey || modifiers.metaKey || modifiers.ctrlKey) {
+    if (isAdditive) {
       if (runID !== activeRunID) {
         onStartCompareRun?.(runID)
       }
@@ -461,78 +551,25 @@
     if (isChartActivationKey(event.key) && keyboardPoint) {
       event.preventDefault()
       event.stopPropagation()
-      activatePointByID(keyboardPoint.runID, {
-        shiftKey: event.shiftKey,
-        metaKey: event.metaKey,
-        ctrlKey: event.ctrlKey,
-      })
+      activatePointByID(keyboardPoint.runID, readDotModifiers(event))
     }
   }
 
-  const DOT_CLICK_MAX_DRAG_PX = 5
-
-  function dotPointer(node: SVGCircleElement, runID: string) {
-    let currentRunID = runID
-    const onPointerDown = (event: PointerEvent) => {
-      handlePointPointerDown(currentRunID, event)
-    }
-    node.addEventListener('pointerdown', onPointerDown)
-    return {
-      update(nextRunID: string) {
-        currentRunID = nextRunID
-      },
-      destroy() {
-        node.removeEventListener('pointerdown', onPointerDown)
-      },
-    }
-  }
-
-  function clampNumber(value: number, min: number, max: number): number {
-    return Math.min(max, Math.max(min, value))
-  }
-
-  function plotValueAtClient(
-    clientX: number,
-    clientY: number
-  ): { readonly x: number; readonly y: number } | null {
-    const xScale = chartContext?.xScale
-    const yScale = chartContext?.yScale
-    if (!plotHostEl || !xScale?.invert || !yScale?.invert) return null
-    const rect = plotHostEl.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return null
-    const localX = clampNumber(
-      clientX - rect.left - PLOT_PADDING.left,
-      0,
-      innerWidth
-    )
-    const localY = clampNumber(
-      clientY - rect.top - PLOT_PADDING.top,
-      0,
-      innerHeight
-    )
-    const xVal = Number(xScale.invert(localX))
-    const yVal = Number(yScale.invert(localY))
-    if (!Number.isFinite(xVal) || !Number.isFinite(yVal)) return null
-    return { x: xVal, y: yVal }
-  }
-
-  function handlePointPointerDown(runID: string, event: PointerEvent) {
+  function handlePlotPointerDownCapture(event: PointerEvent) {
     if (event.button !== 0) {
       return
     }
-    brushGestureStarted = false
-    let edgeBrushActive = false
-    const press = {
-      runID,
-      shiftKey: event.shiftKey,
-      metaKey: event.metaKey,
-      ctrlKey: event.ctrlKey,
+    pointerMovedBeyondTap = false
+    const startMods = readDotModifiers(event)
+    gestureModifiers = startMods
+    const tap: PendingPlotTap = {
+      pointerId: Number.isFinite(event.pointerId) ? event.pointerId : null,
+      startX: event.clientX,
+      startY: event.clientY,
+      modifiers: startMods,
+      fallbackRunID: readHitRunID(event.target),
     }
-    pendingDotPress = press
-    const startX = event.clientX
-    const startY = event.clientY
-    const startPlotValue = plotValueAtClient(startX, startY)
-    const pointerId = event.pointerId
+    pendingPlotTap = tap
     const targetWindow = event.view ?? window
 
     const cleanup = () => {
@@ -547,77 +584,81 @@
     activePointerDragCleanup = cleanup
 
     const onWindowPointerMove = (moveEvent: PointerEvent) => {
-      if (moveEvent.pointerId !== pointerId || brushGestureStarted) {
+      if (tap.pointerId !== null && moveEvent.pointerId !== tap.pointerId) {
         return
       }
+      gestureModifiers = mergeModifiers(
+        gestureModifiers,
+        readDotModifiers(moveEvent)
+      )
       const movedPx = Math.hypot(
-        moveEvent.clientX - startX,
-        moveEvent.clientY - startY
+        moveEvent.clientX - tap.startX,
+        moveEvent.clientY - tap.startY
       )
-      if (movedPx < MIN_BRUSH_DRAG_PX) {
-        return
+      if (movedPx >= MIN_BRUSH_DRAG_PX) {
+        pointerMovedBeyondTap = true
+        pendingPlotTap = null
       }
-      const brush = chartContext?.brushState
-      const curPlotValue = plotValueAtClient(
-        moveEvent.clientX,
-        moveEvent.clientY
-      )
-      if (!brush || !startPlotValue || !curPlotValue) {
-        return
-      }
-      edgeBrushActive = true
-      isBrushing = true
-      setLocalHoveredRunID(null)
-      brush.setRange(startPlotValue, curPlotValue)
-      handleBrushChange(brush)
     }
 
     const onWindowPointerUp = (upEvent: PointerEvent) => {
-      if (upEvent.pointerId !== pointerId) {
+      if (tap.pointerId !== null && upEvent.pointerId !== tap.pointerId) {
         return
       }
       cleanup()
-      if (edgeBrushActive) {
-        edgeBrushActive = false
-        isBrushing = false
-        const brush = chartContext?.brushState
-        if (brush) {
-          handleBrushEnd(brush)
-        }
-        return
-      }
-      const movedPx = Math.hypot(
-        upEvent.clientX - startX,
-        upEvent.clientY - startY
+      const finalModifiers = mergeModifiers(
+        gestureModifiers,
+        readDotModifiers(upEvent)
       )
-      if (movedPx >= DOT_CLICK_MAX_DRAG_PX || pointerMovedBeyondTap) {
+      gestureModifiers = finalModifiers
+      const movedPx = Math.hypot(
+        upEvent.clientX - tap.startX,
+        upEvent.clientY - tap.startY
+      )
+      const brushActiveDrag = Boolean(
+        chartContext?.brushState &&
+        isMeaningfulBrushDrag(chartContext.brushState)
+      )
+      if (
+        movedPx >= MIN_BRUSH_DRAG_PX ||
+        pointerMovedBeyondTap ||
+        brushActiveDrag
+      ) {
+        pendingPlotTap = null
+        lastPointerActivated = { at: Date.now() }
         return
       }
-      if (pendingDotPress?.runID !== press.runID) {
+      if (pendingPlotTap !== tap) {
         return
       }
-      pendingDotPress = null
+      pendingPlotTap = null
       brushedRunIDs = new Set()
       pointerMovedBeyondTap = false
-      lastPointerActivated = { runID: press.runID, at: Date.now() }
-      activatePointByID(press.runID, press)
+      const targetRunID = resolveNearestPointAtClient(
+        upEvent.clientX,
+        upEvent.clientY,
+        tap.fallbackRunID
+      )
+      lastPointerActivated = { at: Date.now() }
+      if (targetRunID) {
+        activatePointByID(
+          targetRunID,
+          mergeModifiers(tap.modifiers, readDotModifiers(upEvent))
+        )
+      }
     }
 
     const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
-      if (cancelEvent.pointerId !== pointerId) {
+      if (tap.pointerId !== null && cancelEvent.pointerId !== tap.pointerId) {
         return
       }
       cleanup()
-      if (edgeBrushActive) {
-        edgeBrushActive = false
-        isBrushing = false
-        brushedRunIDs = new Set()
-        pointerMovedBeyondTap = false
-        chartContext?.brushState?.reset()
-      }
-      if (pendingDotPress?.runID === press.runID) {
-        pendingDotPress = null
-      }
+      pendingPlotTap = null
+      pointerMovedBeyondTap = false
+      isBrushing = false
+      brushedRunIDs = new Set()
+      gestureModifiers = { shiftKey: false, metaKey: false, ctrlKey: false }
+      chartContext?.brushState?.reset()
     }
 
     targetWindow.addEventListener('pointermove', onWindowPointerMove)
@@ -625,23 +666,23 @@
     targetWindow.addEventListener('pointercancel', onWindowPointerCancel)
   }
 
-  function handlePointClick(runID: string, event: MouseEvent) {
-    event.stopPropagation()
+  function handlePlotClick(event: MouseEvent) {
     if (
       lastPointerActivated !== null &&
-      (lastPointerActivated.runID === '*' ||
-        lastPointerActivated.runID === runID) &&
       Date.now() - lastPointerActivated.at < 250
     ) {
       lastPointerActivated = null
       return
     }
     lastPointerActivated = null
-    activatePointByID(runID, {
-      shiftKey: event.shiftKey,
-      metaKey: event.metaKey,
-      ctrlKey: event.ctrlKey,
-    })
+    const targetRunID = resolveNearestPointAtClient(
+      event.clientX,
+      event.clientY,
+      readHitRunID(event.target)
+    )
+    if (targetRunID) {
+      activatePointByID(targetRunID, readDotModifiers(event))
+    }
   }
 
   function isMeaningfulBrushDrag(brush: ParetoBrushState): boolean {
@@ -674,7 +715,7 @@
           const pxX = Number(xScale(pt.x))
           const pxY = Number(yScale(pt.y))
           if (!Number.isFinite(pxX) || !Number.isFinite(pxY)) continue
-          const radius = pt.isFrontier ? 5.5 : 4.5
+          const radius = 5
           const dx = Math.max(minPxX - pxX, 0, pxX - maxPxX)
           const dy = Math.max(minPxY - pxY, 0, pxY - maxPxY)
           if (Math.hypot(dx, dy) <= radius) {
@@ -695,7 +736,6 @@
   }
 
   function handleBrushStart() {
-    brushGestureStarted = true
     isBrushing = true
     setLocalHoveredRunID(null)
     pointerMovedBeyondTap = false
@@ -705,6 +745,7 @@
   function handleBrushChange(brush: ParetoBrushState) {
     if (isMeaningfulBrushDrag(brush)) {
       pointerMovedBeyondTap = true
+      pendingPlotTap = null
       brushedRunIDs = new Set(collectBrushedRunIDs(brush))
       return
     }
@@ -714,20 +755,22 @@
   }
 
   function handleBrushEnd(brush: ParetoBrushState) {
-    const tapPress = pendingDotPress
-    pendingDotPress = null
-    const wasDragGesture = pointerMovedBeyondTap
-    brushGestureStarted = false
+    const additive =
+      gestureModifiers.shiftKey ||
+      gestureModifiers.metaKey ||
+      gestureModifiers.ctrlKey
+    gestureModifiers = { shiftKey: false, metaKey: false, ctrlKey: false }
+    pendingPlotTap = null
     isBrushing = false
 
     if (isMeaningfulBrushDrag(brush)) {
       const matched = collectBrushedRunIDs(brush)
       brushedRunIDs = new Set()
       pointerMovedBeyondTap = false
-      lastPointerActivated = { runID: '*', at: Date.now() }
+      lastPointerActivated = { at: Date.now() }
       brush.reset()
       if (matched.length > 0) {
-        onAddCompareRuns?.(matched)
+        onAddCompareRuns?.(matched, additive)
       }
       return
     }
@@ -736,10 +779,6 @@
     pointerMovedBeyondTap = false
     if (brush.active) {
       brush.reset()
-    }
-    if (tapPress && !wasDragGesture) {
-      lastPointerActivated = { runID: tapPress.runID, at: Date.now() }
-      activatePointByID(tapPress.runID, tapPress)
     }
   }
 
@@ -767,37 +806,64 @@
 </script>
 
 <section class="eval-pareto-chart" aria-label="Pareto scatter overview">
-  <div class="eval-pareto-chart__layout">
-    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
-      <div
-        class="eval-pareto-chart__y-control"
-        style:top="{PLOT_PADDING.top - 24 - 6}px"
-        style:left="{scatter.hasRepeats
-          ? Math.max(0, PLOT_PADDING.left - 8)
-          : PLOT_PADDING.left}px"
-      >
-        <ChartAxisControl
-          label={scatter.yAxisLabel}
-          value={yMetric}
-          options={yAxisOptions}
-          anchor="inward"
-          menuMinWidth="12rem"
-          onChange={onChangeYMetric}
-        />
+  <div class="eval-pareto-chart__header">
+    {#if legend}
+      <div class="eval-pareto-chart__legend">
+        {@render legend()}
       </div>
+    {/if}
 
+    <div class="eval-pareto-chart__controls">
       {#if omittedSummaryText}
         <div class="eval-pareto-chart__status text-xs text-subtle">
           <span>{omittedSummaryText}</span>
         </div>
       {/if}
 
+      <div class="eval-pareto-chart__axis-group">
+        <div class="eval-pareto-chart__y-control">
+          <ChartAxisControl
+            label={scatter.yAxisLabel}
+            value={yMetric}
+            options={yAxisOptions}
+            anchor="inward"
+            menuMinWidth="12rem"
+            onChange={onChangeYMetric}
+          />
+        </div>
+        <span
+          class="eval-pareto-chart__axis-sep text-xs text-subtle select-none"
+          aria-hidden="true"
+        >
+          vs
+        </span>
+        <div class="eval-pareto-chart__x-control">
+          <ChartAxisControl
+            label={xAxisControlLabel}
+            value={xMetric}
+            options={xAxisOptions}
+            secondaryGroup={xAxisScaleGroup}
+            anchor="inward"
+            menuMinWidth="12rem"
+            onChange={onChangeXMetric}
+          />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="eval-pareto-chart__plot-row">
+    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
       {#if scatter.points.length === 0}
         <div class="eval-pareto-chart__empty">
           {#if scatter.hasMixedCurrencies && xMetric === 'cost'}
             <p class="text-sm text-subtle">
               Runs use mixed cost currencies. Switch the X axis to Duration to
               compare timing across currencies.
+            </p>
+          {:else if filteredByLegend}
+            <p class="text-sm text-subtle">
+              No runs match the active legend filters.
             </p>
           {:else}
             <p class="text-sm text-subtle">
@@ -812,14 +878,17 @@
       {:else}
         <div class="eval-pareto-chart__host chart-keyboard-surface-host">
           <!-- Pointer snap complements ChartKeyboardSurface focus/arrow navigation -->
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             bind:this={plotHostEl}
             class="eval-pareto-chart__plot-host"
             style:height="{PLOT_HEIGHT}px"
             style:width="{plotWidth}px"
+            onpointerdowncapture={handlePlotPointerDownCapture}
             onpointermove={handlePlotPointerMove}
             onpointerleave={handlePlotPointerLeave}
+            onclick={handlePlotClick}
           >
             <MetricChartPlot
               class="eval-pareto-plot"
@@ -839,6 +908,7 @@
                 {xDomain}
                 yDomain={Y_DOMAIN}
                 {xRange}
+                {yRange}
                 padding={PLOT_PADDING}
                 tooltipContext={TOOLTIP_CONTEXT_CONFIG}
                 highlight={false}
@@ -882,6 +952,7 @@
 
                 {#snippet points({ context })}
                   {@const hasHoverFocus = activeHoverPoint !== null}
+                  {@const hasBrushPreview = brushedRunIDs.size > 0}
                   {#if crosshairPoint}
                     {@const cx = context.xScale(crosshairPoint.x)}
                     {@const cy = context.yScale(crosshairPoint.y)}
@@ -923,77 +994,40 @@
                       {@const isActive =
                         isHovered ||
                         (keyboardFocused && keyboardPoint?.runID === pt.runID)}
-                      {@const isDimmed =
-                        hasHoverFocus &&
-                        activeHoverPoint?.runID !== pt.runID &&
-                        !isCompared}
-                      {@const radius = pt.isFrontier ? 5.5 : 4.5}
-                      {#if pt.isFrontier}
+                      {@const isDimmed = hasBrushPreview
+                        ? !isBrushed
+                        : compareMode
+                          ? !isCompared && !isHovered
+                          : hasHoverFocus && !isHovered}
+                      {@const isEmphasized =
+                        isHighlighted || isActive || isBrushed}
+                      {@const showActiveRing = compareMode
+                        ? resolvedCompareBaseRunID === pt.runID
+                        : activeRunID === pt.runID}
+                      {#if showActiveRing}
                         <circle
                           cx={xPx}
                           cy={yPx}
-                          r={radius + 2.5}
+                          r={7.5}
                           fill="none"
                           stroke={pt.color}
                           stroke-width="1.25"
-                          stroke-opacity={isBrushed || isActive || isHighlighted
-                            ? 0.28
-                            : 0.36}
-                          class="eval-pareto-dot__halo"
-                          data-dimmed={isDimmed ? 'true' : undefined}
-                        />
-                      {/if}
-                      {#if isBrushed}
-                        <circle
-                          cx={xPx}
-                          cy={yPx}
-                          r={radius + 4}
-                          fill="none"
-                          stroke="var(--color-primary)"
-                          stroke-width="2"
-                          stroke-opacity="0.95"
-                          class="eval-pareto-dot__ring"
-                          data-dimmed={isDimmed ? 'true' : undefined}
-                        />
-                      {:else if isActive}
-                        <circle
-                          cx={xPx}
-                          cy={yPx}
-                          r={radius + 4.25}
-                          fill="none"
-                          stroke={pt.color}
-                          stroke-width="1.75"
-                          stroke-opacity="0.92"
-                          class="eval-pareto-dot__ring"
-                          data-dimmed={isDimmed ? 'true' : undefined}
-                        />
-                      {:else if isHighlighted}
-                        <circle
-                          cx={xPx}
-                          cy={yPx}
-                          r={radius + 4.25}
-                          fill="none"
-                          stroke={pt.color}
-                          stroke-width="1.5"
-                          stroke-opacity="0.88"
-                          class="eval-pareto-dot__ring"
-                          data-dimmed={isDimmed ? 'true' : undefined}
+                          pointer-events="none"
+                          class="eval-pareto-dot__active-ring"
+                          data-scatter-active-ring-run-id={pt.runID}
                         />
                       {/if}
                       <circle
                         cx={xPx}
                         cy={yPx}
-                        r={isActive || isBrushed ? radius + 1 : radius}
+                        r={isEmphasized ? 5 : 4}
                         fill={pt.color}
-                        stroke="var(--color-base-100)"
+                        stroke="var(--color-base-200)"
                         stroke-width="1.5"
                         class="eval-pareto-dot"
                         data-hovered={isHovered ? 'true' : undefined}
                         data-dimmed={isDimmed ? 'true' : undefined}
                       />
-                      <!-- Pointer hit target complements ChartKeyboardSurface navigation -->
-                      <!-- svelte-ignore a11y_click_events_have_key_events -->
-                      <!-- svelte-ignore a11y_no_static_element_interactions -->
                       <circle
                         cx={xPx}
                         cy={yPx}
@@ -1007,8 +1041,6 @@
                         data-dimmed={isDimmed ? 'true' : undefined}
                         data-brushed={isBrushed ? 'true' : undefined}
                         data-pareto={pt.isFrontier ? 'true' : undefined}
-                        use:dotPointer={pt.runID}
-                        onclick={event => handlePointClick(pt.runID, event)}
                       />
                     {/each}
                   </g>
@@ -1028,7 +1060,13 @@
                   >
                     {#snippet children()}
                       {#if pt}
-                        <Tooltip.Header value={pt.label} />
+                        <Tooltip.Header>
+                          {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
+                            <span class="font-normal text-subtle">
+                              · base
+                            </span>
+                          {/if}
+                        </Tooltip.Header>
                         <Tooltip.List>
                           {#if scatter.hasRepeats}
                             <Tooltip.Item
@@ -1079,6 +1117,13 @@
                               valueAlign="right"
                             />
                           {/if}
+                          {#if pt.reasoningEffort}
+                            <Tooltip.Item
+                              label="Reasoning"
+                              value={pt.reasoningEffort}
+                              valueAlign="right"
+                            />
+                          {/if}
                         </Tooltip.List>
                       {/if}
                     {/snippet}
@@ -1099,28 +1144,6 @@
         </div>
       {/if}
     </div>
-
-    <div class="eval-pareto-chart__aside">
-      {#if legend}
-        <div class="eval-pareto-chart__legend">
-          {@render legend()}
-        </div>
-      {:else}
-        <div class="eval-pareto-chart__legend-spacer" aria-hidden="true"></div>
-      {/if}
-
-      <div class="eval-pareto-chart__x-control">
-        <ChartAxisControl
-          label={xAxisControlLabel}
-          value={xMetric}
-          options={xAxisOptions}
-          secondaryGroup={xAxisScaleGroup}
-          anchor="inward"
-          menuMinWidth="12rem"
-          onChange={onChangeXMetric}
-        />
-      </div>
-    </div>
   </div>
 </section>
 
@@ -1128,43 +1151,50 @@
   @reference "../../app.css";
 
   .eval-pareto-chart {
-    @apply relative w-full px-0 pt-0 pb-0;
+    @apply relative flex w-full flex-col rounded-xl bg-base-200;
+    padding: var(--header-padding) var(--header-padding-inline);
   }
 
-  .eval-pareto-chart__layout {
-    @apply flex items-stretch gap-4 rounded-xl bg-base-100;
+  .eval-pareto-chart__header {
+    @apply flex min-w-0 flex-wrap items-center justify-between;
+    min-height: var(--pane-header-row-h);
+    gap: 0.5rem 1.25rem;
+  }
+
+  .eval-pareto-chart__legend {
+    @apply flex min-w-0 items-center;
+  }
+
+  .eval-pareto-chart__controls {
+    @apply ml-auto flex min-w-0 flex-wrap items-center;
+    gap: 0.5rem;
+  }
+
+  .eval-pareto-chart__axis-group {
+    @apply inline-flex items-center;
+    gap: 0.375rem;
+    margin-left: 0.375rem;
+  }
+
+  .eval-pareto-chart__plot-row {
+    @apply flex w-full min-w-0 items-stretch;
+    margin-top: var(--header-padding);
   }
 
   .eval-pareto-chart__main {
     @apply relative min-w-0 flex-1;
   }
 
-  .eval-pareto-chart__aside {
-    @apply flex shrink-0 flex-col justify-between gap-2;
-    width: 14rem;
-    padding-bottom: 0.75rem;
-  }
-
-  .eval-pareto-chart__legend {
-    @apply w-full min-w-0;
-  }
-
-  .eval-pareto-chart__legend-spacer {
-    @apply flex-1;
-  }
-
   .eval-pareto-chart__y-control {
-    @apply absolute z-[2];
+    @apply relative z-[2] shrink-0;
   }
 
   .eval-pareto-chart__status {
-    @apply pointer-events-none absolute z-[2] max-w-[45%] truncate;
-    top: 4px;
-    right: 12px;
+    @apply pointer-events-none min-w-0 truncate;
   }
 
   .eval-pareto-chart__x-control {
-    @apply relative z-[2] shrink-0 self-start;
+    @apply relative z-[2] shrink-0;
   }
 
   .eval-pareto-chart__host {
@@ -1176,19 +1206,8 @@
   }
 
   .eval-pareto-chart__empty {
-    @apply flex items-center justify-center px-6 py-6 text-center;
-    min-height: 190px;
-  }
-
-  @media (max-width: 48rem) {
-    .eval-pareto-chart__layout {
-      @apply flex-col gap-3;
-    }
-
-    .eval-pareto-chart__aside {
-      width: 100%;
-      padding-bottom: 0;
-    }
+    @apply flex items-center justify-center px-4 py-3 text-center;
+    min-height: 122px;
   }
 
   .eval-pareto-chart__plot-host :global(.lc-grid-y-rule),
@@ -1209,7 +1228,7 @@
 
   :global(.eval-pareto-frontier-halo) {
     fill: none;
-    stroke: var(--color-base-100);
+    stroke: var(--color-base-200);
     stroke-opacity: 0.72;
     stroke-width: 4;
     stroke-linecap: round;
@@ -1243,16 +1262,8 @@
       opacity 120ms ease;
   }
 
-  .eval-pareto-dot__halo,
-  .eval-pareto-dot__ring {
-    pointer-events: none;
-    transition: opacity 120ms ease;
-  }
-
-  .eval-pareto-dot[data-dimmed='true'],
-  .eval-pareto-dot__halo[data-dimmed='true'],
-  .eval-pareto-dot__ring[data-dimmed='true'] {
-    opacity: 0.35;
+  .eval-pareto-dot[data-dimmed='true'] {
+    opacity: 0.32;
   }
 
   .eval-pareto-dot__hit {

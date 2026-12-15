@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { scaleSymlog } from 'd3-scale'
 import type {
   EvalOverviewCase,
   EvalOverviewSummary,
@@ -9,7 +10,9 @@ import {
   EVAL_OVERVIEW_METRIC_HELP,
   EVAL_OVERVIEW_Y_OPTIONS,
   MAX_COMPARE_RUNS,
+  UNKNOWN_MODEL_FAMILY_LABEL,
   buildEvalOverviewSummaryRows,
+  buildOverviewLegendModel,
   buildParetoScatterData,
   computeParetoFrontier,
   computeParetoLabelLayout,
@@ -20,13 +23,19 @@ import {
   computePositiveMedian,
   defaultParetoXMetric,
   defaultParetoXScaleMode,
+  extractEvalRunReasoningEffort,
   filterHardestCases,
+  filterOverviewRunsByLegend,
   formatOutcomeVerdict,
   formatOverviewAxisTick,
+  formatOverviewLegendFooter,
+  formatOverviewSliceValueSummary,
   overviewCaseDisplayTitle,
   overviewCaseDot,
   resolveBrushedCompareSelection,
   resolveDurationAxisUnit,
+  resolveLegendFamilyClick,
+  resolveNearestParetoPointID,
   resolveOverviewCurrencyMode,
   resolveOverviewDatasetScope,
   resolveSymlogConstant,
@@ -34,6 +43,13 @@ import {
   summarizeFilteredOverviewRuns,
   validateCompareLaunchFromOverview,
 } from './eval-overview'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+import {
+  EVAL_FAMILY_COLOR_SCOPE,
+  defaultEvalRunColor,
+  evalFamilyColor,
+  evalFamilyColorIdentity,
+} from './eval-compare'
 
 function makeRun(overrides: Partial<EvalRunSummary> = {}): EvalRunSummary {
   return {
@@ -588,11 +604,12 @@ describe('eval-overview', () => {
     }
   })
 
-  it('resolves 2D brushed compare selections across Single-Run and Compare modes cleanly', () => {
+  it('resolves 2D brushed compare selections for replacement and additive drags cleanly', () => {
     const sameDatasetRuns = Array.from({ length: 70 }, (_, idx) =>
       makeRun({
         id: `run-${idx + 1}`,
         dataset: 'orca-bench-rca',
+        passPowK: idx === 1 ? 0.6 : idx === 2 ? 0.92 : 0.8,
       })
     )
     const crossDatasetRun = makeRun({
@@ -601,7 +618,39 @@ describe('eval-overview', () => {
     })
     const allRuns = [...sameDatasetRuns, crossDatasetRun]
 
-    // Single-Run: 2+ brushed comparable runs enter Compare directly.
+    // Plain drag (additive = false): 0 dots -> none, 1 dot -> select-single (even when in Compare).
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: [],
+        runs: allRuns,
+        compareMode: false,
+        baseRunID: 'run-1',
+        targetRunIDs: [],
+        comparableRunIDs: [],
+        enforceComparableList: false,
+        activeRunID: 'run-1',
+        additive: false,
+      })
+    ).toEqual({ kind: 'none' })
+
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-4'],
+        runs: allRuns,
+        compareMode: true,
+        baseRunID: 'run-1',
+        targetRunIDs: ['run-2'],
+        comparableRunIDs: ['run-2', 'run-4'],
+        enforceComparableList: true,
+        activeRunID: 'run-1',
+        additive: false,
+      })
+    ).toEqual({
+      kind: 'select-single',
+      runID: 'run-4',
+    })
+
+    // Plain drag across 2+ runs replaces selection; keeps active/base inside box if included, else picks highest-scoring run deterministically.
     expect(
       resolveBrushedCompareSelection({
         brushedRunIDs: ['run-2', 'run-other-ds', 'run-3', 'run-2'],
@@ -612,17 +661,56 @@ describe('eval-overview', () => {
         comparableRunIDs: [],
         enforceComparableList: false,
         activeRunID: 'run-1',
+        additive: false,
+        yMetric: 'passPowK',
       })
     ).toEqual({
       kind: 'launch',
-      baseRunID: 'run-2',
-      targetRunIDs: ['run-3'],
+      baseRunID: 'run-3',
+      targetRunIDs: ['run-2'],
     })
 
-    // Single-Run: 1 other brushed run pairs [activeRunID, brushedRunID].
     expect(
       resolveBrushedCompareSelection({
-        brushedRunIDs: ['run-4'],
+        brushedRunIDs: ['run-2', 'run-1', 'run-3'],
+        runs: allRuns,
+        compareMode: true,
+        baseRunID: 'run-1',
+        targetRunIDs: ['run-4'],
+        comparableRunIDs: ['run-2', 'run-3', 'run-4'],
+        enforceComparableList: true,
+        activeRunID: 'run-1',
+        additive: false,
+        yMetric: 'passPowK',
+      })
+    ).toEqual({
+      kind: 'launch',
+      baseRunID: 'run-1',
+      targetRunIDs: ['run-2', 'run-3'],
+    })
+
+    // Plain drag caps selected runs at MAX_COMPARE_RUNS (22 total = 1 base + 21 targets).
+    expect(MAX_COMPARE_RUNS).toBe(22)
+    const cappedLaunch = resolveBrushedCompareSelection({
+      brushedRunIDs: sameDatasetRuns.map(r => r.id),
+      runs: allRuns,
+      compareMode: false,
+      baseRunID: 'run-1',
+      targetRunIDs: [],
+      comparableRunIDs: [],
+      enforceComparableList: false,
+      activeRunID: 'run-1',
+      additive: false,
+    })
+    expect(cappedLaunch.kind).toBe('launch')
+    if (cappedLaunch.kind === 'launch') {
+      expect(1 + cappedLaunch.targetRunIDs.length).toBe(22)
+    }
+
+    // Additive drag (Shift/Cmd/Ctrl): 1 or more brushed runs in Single-Run pairs with activeRunID.
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-4', 'run-5'],
         runs: allRuns,
         compareMode: false,
         baseRunID: 'run-1',
@@ -630,14 +718,14 @@ describe('eval-overview', () => {
         comparableRunIDs: [],
         enforceComparableList: false,
         activeRunID: 'run-1',
+        additive: true,
       })
     ).toEqual({
       kind: 'launch',
       baseRunID: 'run-1',
-      targetRunIDs: ['run-4'],
+      targetRunIDs: ['run-4', 'run-5'],
     })
 
-    // Single-Run: brushing only the already-active run does nothing.
     expect(
       resolveBrushedCompareSelection({
         brushedRunIDs: ['run-1'],
@@ -648,27 +736,11 @@ describe('eval-overview', () => {
         comparableRunIDs: [],
         enforceComparableList: false,
         activeRunID: 'run-1',
+        additive: true,
       })
     ).toEqual({ kind: 'none' })
 
-    // Single-Run: caps selected runs at MAX_COMPARE_RUNS (6 total = 1 base + 5 targets).
-    expect(MAX_COMPARE_RUNS).toBe(6)
-    const cappedLaunch = resolveBrushedCompareSelection({
-      brushedRunIDs: sameDatasetRuns.map(r => r.id),
-      runs: allRuns,
-      compareMode: false,
-      baseRunID: 'run-1',
-      targetRunIDs: [],
-      comparableRunIDs: [],
-      enforceComparableList: false,
-      activeRunID: 'run-1',
-    })
-    expect(cappedLaunch.kind).toBe('launch')
-    if (cappedLaunch.kind === 'launch') {
-      expect(1 + cappedLaunch.targetRunIDs.length).toBe(6)
-    }
-
-    // Compare mode: adds comparable targets while skipping duplicates, uncomparable runs, and respecting 6 cap.
+    // Additive drag in Compare mode appends comparable targets while skipping duplicates, uncomparable runs, and respecting 22 cap.
     const added = resolveBrushedCompareSelection({
       brushedRunIDs: ['run-1', 'run-2', 'run-3', 'run-4'],
       runs: allRuns,
@@ -678,55 +750,177 @@ describe('eval-overview', () => {
       comparableRunIDs: ['run-2', 'run-3'],
       enforceComparableList: true,
       activeRunID: 'run-1',
+      additive: true,
     })
     expect(added).toEqual({
       kind: 'add-targets',
       addedRunIDs: ['run-3'],
     })
 
-    // Compare mode: brushing more runs when already at 5 runs adds only 1 to cap at 6, and brushing at 6 is a no-op.
+    const twentyExistingTargets = Array.from(
+      { length: 20 },
+      (_, idx) => `run-${idx + 2}`
+    )
+    const twentyTwoComparable = Array.from(
+      { length: 23 },
+      (_, idx) => `run-${idx + 2}`
+    )
+    // Compare mode: additive drag when already at 21 runs adds only 1 to cap at 22, and at 22 is a no-op.
     const partialCap = resolveBrushedCompareSelection({
-      brushedRunIDs: ['run-6', 'run-7', 'run-8'],
+      brushedRunIDs: ['run-22', 'run-23', 'run-24'],
       runs: allRuns,
       compareMode: true,
       baseRunID: 'run-1',
-      targetRunIDs: ['run-2', 'run-3', 'run-4', 'run-5'],
-      comparableRunIDs: [
-        'run-2',
-        'run-3',
-        'run-4',
-        'run-5',
-        'run-6',
-        'run-7',
-        'run-8',
-      ],
+      targetRunIDs: twentyExistingTargets,
+      comparableRunIDs: twentyTwoComparable,
       enforceComparableList: true,
       activeRunID: 'run-1',
+      additive: true,
     })
     expect(partialCap).toEqual({
       kind: 'add-targets',
-      addedRunIDs: ['run-6'],
+      addedRunIDs: ['run-22'],
     })
 
+    const twentyOneExistingTargets = Array.from(
+      { length: 21 },
+      (_, idx) => `run-${idx + 2}`
+    )
     expect(
       resolveBrushedCompareSelection({
-        brushedRunIDs: ['run-7', 'run-8'],
+        brushedRunIDs: ['run-23', 'run-24'],
         runs: allRuns,
         compareMode: true,
         baseRunID: 'run-1',
-        targetRunIDs: ['run-2', 'run-3', 'run-4', 'run-5', 'run-6'],
-        comparableRunIDs: [
-          'run-2',
-          'run-3',
-          'run-4',
-          'run-5',
-          'run-6',
-          'run-7',
-        ],
+        targetRunIDs: twentyOneExistingTargets,
+        comparableRunIDs: twentyTwoComparable,
         enforceComparableList: true,
         activeRunID: 'run-1',
+        additive: true,
       })
     ).toEqual({ kind: 'none' })
+  })
+
+  it('implements direct per-family ON/OFF legend clicks and unified nearest-dot snapping with deterministic tie-breaking', () => {
+    const familyKeys = ['family:gpt', 'family:claude', 'family:gemini']
+
+    // Clicking a visible family turns it OFF; clicking again turns it ON; turning all OFF stays empty.
+    const gptOff = resolveLegendFamilyClick(familyKeys, new Set(), 'family:gpt')
+    expect([...gptOff]).toEqual(['family:gpt'])
+
+    const gptAndGeminiOff = resolveLegendFamilyClick(
+      familyKeys,
+      gptOff,
+      'family:gemini'
+    )
+    expect([...gptAndGeminiOff]).toEqual(['family:gpt', 'family:gemini'])
+
+    const allOff = resolveLegendFamilyClick(
+      familyKeys,
+      gptAndGeminiOff,
+      'family:claude'
+    )
+    expect([...allOff]).toEqual([
+      'family:gpt',
+      'family:gemini',
+      'family:claude',
+    ])
+
+    const claudeBackOn = resolveLegendFamilyClick(
+      familyKeys,
+      allOff,
+      'family:claude'
+    )
+    expect([...claudeBackOn]).toEqual(['family:gpt', 'family:gemini'])
+
+    const unchangedUnknown = resolveLegendFamilyClick(
+      familyKeys,
+      claudeBackOn,
+      'family:unknown'
+    )
+    expect([...unchangedUnknown]).toEqual(['family:gpt', 'family:gemini'])
+
+    // Unified nearest-dot snap honors 26px radius, prefers active hovered dot on distance ties,
+    // and breaks remaining ties cleanly by compared > frontier > highest Y.
+    const overlapCandidates = [
+      {
+        runID: 'plain-low',
+        pxX: 100,
+        pxY: 50,
+        y: 40,
+        isFrontier: false,
+        isCompared: false,
+      },
+      {
+        runID: 'frontier-mid',
+        pxX: 100,
+        pxY: 50,
+        y: 65,
+        isFrontier: true,
+        isCompared: false,
+      },
+      {
+        runID: 'compared-run',
+        pxX: 100,
+        pxY: 50,
+        y: 50,
+        isFrontier: false,
+        isCompared: true,
+      },
+    ] as const
+    expect(
+      resolveNearestParetoPointID({
+        pointerX: 112,
+        pointerY: 50,
+        radiusPx: 26,
+        candidates: overlapCandidates,
+      })
+    ).toBe('compared-run')
+
+    expect(
+      resolveNearestParetoPointID({
+        pointerX: 112,
+        pointerY: 50,
+        radiusPx: 26,
+        candidates: overlapCandidates,
+        preferredRunID: 'frontier-mid',
+      })
+    ).toBe('frontier-mid')
+
+    expect(
+      resolveNearestParetoPointID({
+        pointerX: 112,
+        pointerY: 50,
+        radiusPx: 26,
+        candidates: [
+          {
+            runID: 'low-frontier',
+            pxX: 100,
+            pxY: 50,
+            y: 40,
+            isFrontier: true,
+            isCompared: false,
+          },
+          {
+            runID: 'high-frontier',
+            pxX: 100,
+            pxY: 50,
+            y: 80,
+            isFrontier: true,
+            isCompared: false,
+          },
+        ],
+      })
+    ).toBe('high-frontier')
+
+    expect(
+      resolveNearestParetoPointID({
+        pointerX: 140,
+        pointerY: 50,
+        radiusPx: 26,
+        candidates: overlapCandidates,
+      })
+    ).toBeNull()
   })
 
   it('trims dead zero gaps on linear and log Pareto X domains when points stay far above zero', () => {
@@ -781,9 +975,54 @@ describe('eval-overview', () => {
     expect(flatDurationDomain[1]).toBeGreaterThan(52)
     expect(flatDurationDomain[1]).toBeLessThanOrEqual(65)
 
-    // Anchor to 0 whenever a plotted run sits at 0 or spreads across minX <= maxX * 0.15.
+    // Anchor to 0 only when a run sits at 0 (or minX <= maxX * 0.1 in linear mode);
+    // positive log datasets always trim near minX * 0.8 instead of wasting the symlog 0..minX ramp.
     expect(computeParetoXDomain([0, 0.08], 'linear')[0]).toBe(0)
-    expect(computeParetoXDomain([0.02, 0.5], 'log')[0]).toBe(0)
+    expect(computeParetoXDomain([0, 0.5], 'log')[0]).toBe(0)
+    expect(computeParetoXDomain([0.02, 0.5], 'log')).toEqual([
+      0.02 * 0.8,
+      0.5 * 1.15,
+    ])
+    expect(computeParetoXDomain([0.09, 1], 'linear')[0]).toBe(0)
+    expect(computeParetoXDomain([0.3, 1], 'linear')[0]).toBeGreaterThan(0)
+
+    // Wide positive log cost spread ($0.65..$45) eliminates dead left gap and generates clean 1-2-5 ticks.
+    const widePositiveCosts = [0.65, 0.95, 1.4, 4.2, 12.5, 45]
+    const wideLogDomain = computeParetoXDomain(widePositiveCosts, 'log')
+    expect(wideLogDomain).toEqual([0.65 * 0.8, 45 * 1.15])
+    const wideCostConstant = resolveSymlogConstant(
+      widePositiveCosts,
+      'cost',
+      unit
+    )
+    const wideScale = scaleSymlog()
+      .domain(wideLogDomain)
+      .range([0, 640])
+      .constant(wideCostConstant)
+    expect(wideScale(0.65)).toBeLessThan(640 * 0.1)
+    const wideTicks = computeParetoLogTicks(
+      45,
+      wideLogDomain[1],
+      wideCostConstant,
+      'cost',
+      { kind: 'single', currency: 'USD' },
+      unit,
+      640,
+      wideLogDomain[0]
+    )
+    expect(wideTicks).not.toContain(0)
+    expect(wideTicks.length).toBeGreaterThanOrEqual(3)
+    expect(wideTicks.every(t => t >= wideLogDomain[0])).toBe(true)
+    expect(
+      wideTicks.map(t =>
+        formatOverviewAxisTick(
+          t,
+          'cost',
+          { kind: 'single', currency: 'USD' },
+          unit
+        )
+      )
+    ).toEqual(expect.arrayContaining(['$1', '$5', '$20']))
   })
 
   it('builds grounded unbordered summary rows and includes concise Y-option hints', () => {
@@ -944,5 +1183,370 @@ describe('eval-overview', () => {
     ])
     expect(mixedCurrency.medianRunCost).toBeNull()
     expect(mixedCurrency.costCurrency).toBeNull()
+  })
+
+  it('builds sorted model-family legend rows, conditional Reasoning and Prompt slices, filters runs cleanly, and formats compact footer', () => {
+    const runs = [
+      makeRun({
+        id: 'r-claude-low',
+        name: 'claude low',
+        model: 'claude-sonnet-4-6',
+        reasoningEffort: 'low',
+        promptVariant: 'concise',
+        passPowK: 0.7,
+        passAt1: 0.85,
+        cost: 0.2,
+      }),
+      makeRun({
+        id: 'r-claude-high',
+        name: 'claude high',
+        model: 'claude-opus-4-6',
+        reasoningEffort: 'high',
+        promptVariant: 'detailed',
+        passPowK: 0.9,
+        passAt1: 0.94,
+        cost: 0.9,
+      }),
+      makeRun({
+        id: 'r-gpt-high',
+        name: 'gpt high',
+        model: 'openai/gpt-5',
+        reasoningEffort: 'high',
+        promptVariant: 'detailed',
+        passPowK: 0.978,
+        passAt1: 0.985,
+        cost: 0.6,
+      }),
+      makeRun({
+        id: 'r-untyped',
+        name: 'custom-untyped',
+        model: null,
+        reasoningEffort: null,
+        promptVariant: null,
+        passPowK: 0.4,
+        passAt1: 0.5,
+        cost: 0.1,
+      }),
+    ]
+
+    const model = buildOverviewLegendModel({
+      runs,
+      yMetric: 'passPowK',
+      theme: 'madoromi-aki-yoru',
+    })
+    expect(model.families).toEqual([
+      {
+        key: 'family:claude',
+        label: 'Claude',
+        color: defaultEvalRunColor(
+          'r-claude-low',
+          'madoromi-aki-yoru',
+          'claude-sonnet-4-6'
+        ),
+        runCount: 2,
+        totalRunCount: 2,
+        disabled: false,
+        bestScore: 0.9,
+        bestScoreText: '90.0%',
+      },
+      {
+        key: 'family:gpt',
+        label: 'GPT',
+        color: defaultEvalRunColor(
+          'r-gpt-high',
+          'madoromi-aki-yoru',
+          'openai/gpt-5'
+        ),
+        runCount: 1,
+        totalRunCount: 1,
+        disabled: false,
+        bestScore: 0.978,
+        bestScoreText: '97.8%',
+      },
+      {
+        key: 'family:__other__',
+        label: UNKNOWN_MODEL_FAMILY_LABEL,
+        color: evalFamilyColor(UNKNOWN_MODEL_FAMILY_LABEL, 'madoromi-aki-yoru'),
+        runCount: 1,
+        totalRunCount: 1,
+        disabled: false,
+        bestScore: 0.4,
+        bestScoreText: '40.0%',
+      },
+    ])
+
+    // Active sliceFilter keeps all families in alphabetical order, updates active runCount/bestScore, and disables 0-match families.
+    const lowSliceModel = buildOverviewLegendModel({
+      runs,
+      yMetric: 'passPowK',
+      sliceFilter: {
+        reasoningLevels: new Set(['low']),
+      },
+      theme: 'madoromi-aki-yoru',
+    })
+    expect(lowSliceModel.families).toEqual([
+      {
+        key: 'family:claude',
+        label: 'Claude',
+        color: defaultEvalRunColor(
+          'r-claude-low',
+          'madoromi-aki-yoru',
+          'claude-sonnet-4-6'
+        ),
+        runCount: 1,
+        totalRunCount: 2,
+        disabled: false,
+        bestScore: 0.7,
+        bestScoreText: '70.0%',
+      },
+      {
+        key: 'family:gpt',
+        label: 'GPT',
+        color: defaultEvalRunColor(
+          'r-gpt-high',
+          'madoromi-aki-yoru',
+          'openai/gpt-5'
+        ),
+        runCount: 0,
+        totalRunCount: 1,
+        disabled: true,
+        bestScore: 0.978,
+        bestScoreText: '97.8%',
+      },
+      {
+        key: 'family:__other__',
+        label: UNKNOWN_MODEL_FAMILY_LABEL,
+        color: evalFamilyColor(UNKNOWN_MODEL_FAMILY_LABEL, 'madoromi-aki-yoru'),
+        runCount: 0,
+        totalRunCount: 1,
+        disabled: true,
+        bestScore: 0.4,
+        bestScoreText: '40.0%',
+      },
+    ])
+    expect(model.reasoningLevels).toEqual(['low', 'high'])
+    expect(model.reasoningCounts).toEqual(
+      new Map([
+        ['low', 1],
+        ['high', 2],
+      ])
+    )
+    expect(model.promptLevels).toEqual(['concise', 'detailed'])
+    expect(model.promptCounts).toEqual(
+      new Map([
+        ['concise', 1],
+        ['detailed', 2],
+      ])
+    )
+
+    // Family override updates buildOverviewLegendModel colours live and Reset restores automatic colour.
+    const originalClaudeColor = evalFamilyColor('Claude', 'madoromi-aki-yoru')
+    try {
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        '#4b7535'
+      )
+      const overriddenModel = buildOverviewLegendModel({
+        runs,
+        yMetric: 'passPowK',
+        theme: 'madoromi-aki-yoru',
+      })
+      expect(
+        overriddenModel.families.find(f => f.label === 'Claude')?.color
+      ).toBe('#4b7535')
+    } finally {
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        null
+      )
+    }
+    expect(
+      buildOverviewLegendModel({
+        runs,
+        yMetric: 'passPowK',
+        theme: 'madoromi-aki-yoru',
+      }).families.find(f => f.label === 'Claude')?.color
+    ).toBe(originalClaudeColor)
+
+    // Single or absent Reasoning / Prompt levels stay hidden.
+    const noSlices = buildOverviewLegendModel({
+      runs: [
+        makeRun({
+          id: 'only-one',
+          reasoningEffort: 'medium',
+          promptVariant: 'v1',
+        }),
+        makeRun({
+          id: 'same-one',
+          reasoningEffort: 'medium',
+          promptVariant: 'v1',
+        }),
+      ],
+      yMetric: 'passPowK',
+    })
+    expect(noSlices.reasoningLevels).toEqual([])
+    expect(noSlices.reasoningCounts).toEqual(new Map([['medium', 2]]))
+    expect(noSlices.promptLevels).toEqual([])
+    expect(noSlices.promptCounts).toEqual(new Map([['v1', 2]]))
+
+    // Reads reasoning_effort from nested metadata/config attributes (including Harbor agents[0]/agent paths) as fallback.
+    expect(
+      extractEvalRunReasoningEffort({
+        reasoningEffort: null,
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'model_generate_config',
+              value: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'reasoning_effort',
+                    value: { kind: 'string', value: 'xhigh' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      })
+    ).toBe('xhigh')
+    expect(
+      extractEvalRunReasoningEffort({
+        reasoningEffort: null,
+        config: {
+          kind: 'map',
+          value: [
+            {
+              key: 'agents',
+              value: {
+                kind: 'array',
+                value: [
+                  {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'kwargs',
+                        value: {
+                          kind: 'map',
+                          value: [
+                            {
+                              key: 'reasoning_effort',
+                              value: { kind: 'string', value: 'medium' },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      })
+    ).toBe('medium')
+    expect(
+      extractEvalRunReasoningEffort({
+        reasoningEffort: null,
+        config: {
+          kind: 'map',
+          value: [
+            {
+              key: 'agent',
+              value: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'kwargs',
+                    value: {
+                      kind: 'map',
+                      value: [
+                        {
+                          key: 'reasoning_effort',
+                          value: { kind: 'string', value: 'low' },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      })
+    ).toBe('low')
+    const harborScatter = buildParetoScatterData({
+      runs: [
+        makeRun({
+          id: 'r-harbor-med',
+          cost: 0.4,
+          reasoningEffort: 'medium',
+        }),
+      ],
+      yMetric: 'passPowK',
+      xMetric: 'cost',
+    })
+    expect(harborScatter.points[0]?.reasoningEffort).toBe('medium')
+
+    // Family toggle + Reasoning / Prompt filtering updates visible scatter points and recomputes Pareto frontier live.
+    const highOnly = filterOverviewRunsByLegend(runs, {
+      hiddenFamilies: new Set(['family:gpt']),
+      reasoningLevels: new Set(['high']),
+      promptVariants: new Set(),
+    })
+    expect(highOnly.map(r => r.id)).toEqual(['r-claude-high'])
+    const filteredScatter = buildParetoScatterData({
+      runs: highOnly,
+      yMetric: 'passPowK',
+      xMetric: 'cost',
+      theme: 'madoromi-aki-yoru',
+    })
+    expect(filteredScatter.frontier.map(p => p.runID)).toEqual([
+      'r-claude-high',
+    ])
+
+    expect(formatOverviewLegendFooter(10, 10, 51)).toBe('10 runs · 51 cases')
+    expect(formatOverviewLegendFooter(4, 10, 51)).toBe('4 / 10 runs · 51 cases')
+    expect(formatOverviewLegendFooter(1, 1, 1)).toBe('1 run · 1 case')
+  })
+
+  it('formats compact Reasoning and Prompt slice summaries truthfully', () => {
+    const levels = ['low', 'medium', 'high', 'xhigh']
+    const counts = new Map([
+      ['low', 2],
+      ['medium', 4],
+      ['high', 3],
+      ['xhigh', 1],
+    ])
+    expect(formatOverviewSliceValueSummary(levels, new Set())).toBe('All')
+    expect(formatOverviewSliceValueSummary([], new Set(['high']))).toBe('All')
+    expect(formatOverviewSliceValueSummary(levels, new Set(['high']))).toBe(
+      'high'
+    )
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(['high', 'low']))
+    ).toBe('low, high')
+    expect(
+      formatOverviewSliceValueSummary(
+        levels,
+        new Set(['high', 'low', 'medium'])
+      )
+    ).toBe('low, medium +1')
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(levels), {
+        totalRunCount: 10,
+        levelCounts: counts,
+      })
+    ).toBe('All')
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(levels), {
+        totalRunCount: 12,
+        levelCounts: counts,
+      })
+    ).toBe('low, medium +2')
   })
 })

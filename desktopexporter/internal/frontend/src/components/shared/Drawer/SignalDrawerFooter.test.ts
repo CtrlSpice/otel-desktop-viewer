@@ -6,7 +6,7 @@ import SignalDrawerFooter from './SignalDrawerFooter.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 function renderFooter(props: {
-  label: 'trace' | 'log' | 'metric'
+  label: 'trace' | 'log' | 'metric' | 'eval'
   onDeleteAll?: () => void
 }) {
   setTestUrl('/logs')
@@ -23,6 +23,14 @@ describe('SignalDrawerFooter', () => {
     const onDeleteAll = renderFooter({ label: 'log' })
     await userEvent.click(
       screen.getByRole('button', { name: 'Delete all logs' })
+    )
+    expect(onDeleteAll).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses Delete all eval runs label when label is eval', async () => {
+    const onDeleteAll = renderFooter({ label: 'eval' })
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Delete all eval runs' })
     )
     expect(onDeleteAll).toHaveBeenCalledTimes(1)
   })

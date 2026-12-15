@@ -89,23 +89,23 @@ describe('WaterfallTreeGutter dots', () => {
       {
         count: 23,
         wide: true,
-        targetSize: '28px',
-        extraRoot: 8,
-        extraChild: 5,
+        targetSize: '23px',
+        extraRoot: 3,
+        extraChild: 1,
       },
       {
         count: 239,
         wide: true,
-        targetSize: '35px',
-        extraRoot: 15,
-        extraChild: 9,
+        targetSize: '30px',
+        extraRoot: 10,
+        extraChild: 4,
       },
       {
         count: 1239,
         wide: true,
-        targetSize: '42px',
-        extraRoot: 22,
-        extraChild: 12,
+        targetSize: '36px',
+        extraRoot: 16,
+        extraChild: 7,
       },
     ]
 

@@ -44,9 +44,11 @@ type preparedStep struct {
 	id                duckdb.UUID
 	sourceStepID      *string
 	parentStepID      *string
+	turnStepID        *string
 	sourceKey         string
 	localKey          string
 	parentLocalKey    string
+	turnLocalKey      string
 	ordinal           *uint64
 	kind              *string
 	name              *string
@@ -934,7 +936,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		rawSteps = append(rawSteps, ps)
 	}
 	steps := dedupByID(rawSteps, func(s preparedStep) duckdb.UUID { return s.id })
-	resolveStepParents(steps)
+	resolveStepLinks(steps)
 
 	pr := preparedResult{
 		id:                resID,
@@ -1291,34 +1293,40 @@ func extractOptU64FromMap(entries map[string]Value, keys ...string) *uint64 {
 	return nil
 }
 
-func extractStepScalarExtras(extras Value) (*string, *uint64, *uint64) {
-	if extras.kind != KindMap || len(extras.obj) == 0 {
-		return nil, nil, nil
-	}
-	var parentStepID *string
-	for _, key := range []string{"parent_step_id", "parentStepID", "parent_id", "parentId"} {
-		if v, ok := extras.obj[key]; ok && v.kind == KindString {
+func extractStringFieldFromMap(entries map[string]Value, keys ...string) *string {
+	for _, key := range keys {
+		if v, ok := entries[key]; ok && v.kind == KindString {
 			if cleaned := CleanOptionalID(&v.str); cleaned != nil {
-				parentStepID = cleaned
-				break
+				return cleaned
 			}
 		}
 	}
-	cacheTokens := extractOptU64FromMap(extras.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
-	reasoningTokens := extractOptU64FromMap(extras.obj, "reasoning_tokens")
-	return parentStepID, cacheTokens, reasoningTokens
+	return nil
 }
 
-func resolveStepParents(steps []preparedStep) {
+func extractStepScalarExtras(extras Value) (*string, *string, *uint64, *uint64) {
+	if extras.kind != KindMap || len(extras.obj) == 0 {
+		return nil, nil, nil, nil
+	}
+	parentStepID := extractStringFieldFromMap(extras.obj, "parent_step_id", "parentStepID", "parent_id", "parentId")
+	turnStepID := extractStringFieldFromMap(extras.obj, "turn_step_id", "turnStepID", "model_step_id", "modelStepID")
+	cacheTokens := extractOptU64FromMap(extras.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
+	reasoningTokens := extractOptU64FromMap(extras.obj, "reasoning_tokens")
+	return parentStepID, turnStepID, cacheTokens, reasoningTokens
+}
+
+func resolveStepLinks(steps []preparedStep) {
 	if len(steps) == 0 {
 		return
 	}
 	byUUID := make(map[string]string, len(steps))
+	idxByUUID := make(map[string]int, len(steps))
 	bySource := make(map[string]string, len(steps))
 	byLocal := make(map[string]string, len(steps))
-	for _, st := range steps {
+	for i, st := range steps {
 		canon := ingest.FormatUUID(st.id)
 		byUUID[canon] = canon
+		idxByUUID[canon] = i
 		if st.sourceKey != "" {
 			if _, exists := bySource[st.sourceKey]; !exists {
 				bySource[st.sourceKey] = canon
@@ -1330,11 +1338,10 @@ func resolveStepParents(steps []preparedStep) {
 			}
 		}
 	}
-	for i := range steps {
-		selfID := ingest.FormatUUID(steps[i].id)
+	resolveRef := func(explicit *string, localKey, selfID, sourceKey string) *string {
 		var resolved *string
-		if steps[i].parentStepID != nil {
-			raw := strings.TrimSpace(*steps[i].parentStepID)
+		if explicit != nil {
+			raw := strings.TrimSpace(*explicit)
 			if raw != "" {
 				if parsed, err := uuid.Parse(raw); err == nil {
 					cand := ingest.FormatUUID(duckdb.UUID(parsed))
@@ -1356,19 +1363,89 @@ func resolveStepParents(steps []preparedStep) {
 					resolved = &kept
 				}
 			}
-		} else if steps[i].parentLocalKey != "" {
-			if target, ok := byLocal[steps[i].parentLocalKey]; ok {
+		} else if localKey != "" {
+			if target, ok := byLocal[localKey]; ok {
 				t := target
 				resolved = &t
 			}
 		}
-		if resolved != nil && *resolved == selfID {
+		if resolved != nil && (*resolved == selfID || (sourceKey != "" && *resolved == sourceKey)) {
 			resolved = nil
 		}
-		if resolved != nil && steps[i].sourceKey != "" && *resolved == steps[i].sourceKey {
-			resolved = nil
+		return resolved
+	}
+
+	// Pass 1: resolve explicit or mapper-local parent and turn references to canonical UUIDs.
+	for i := range steps {
+		selfID := ingest.FormatUUID(steps[i].id)
+		steps[i].parentStepID = resolveRef(steps[i].parentStepID, steps[i].parentLocalKey, selfID, steps[i].sourceKey)
+		steps[i].turnStepID = resolveRef(steps[i].turnStepID, steps[i].turnLocalKey, selfID, steps[i].sourceKey)
+	}
+
+	// Pass 2: normalize external or legacy tool/observation steps whose parent_step_id points to a model step.
+	for i := range steps {
+		if steps[i].turnStepID != nil || steps[i].parentStepID == nil {
+			continue
 		}
-		steps[i].parentStepID = resolved
+		stepKind := strings.ToLower(derefTrim(steps[i].kind))
+		if stepKind != "tool" && stepKind != "observation" {
+			continue
+		}
+		targetIdx, ok := idxByUUID[*steps[i].parentStepID]
+		if !ok || targetIdx == i {
+			continue
+		}
+		if strings.ToLower(derefTrim(steps[targetIdx].kind)) != "model" {
+			continue
+		}
+		modelUUID := ingest.FormatUUID(steps[targetIdx].id)
+		steps[i].turnStepID = &modelUUID
+		lifted := cloneOpt(steps[targetIdx].parentStepID)
+		if lifted != nil && *lifted == ingest.FormatUUID(steps[i].id) {
+			lifted = nil
+		}
+		steps[i].parentStepID = lifted
+	}
+
+	// Pass 3: break any 2+ node turnStepID cycles by promoting the earliest-index cycle member to a root.
+	visitState := make([]uint8, len(steps))
+	posInPath := make([]int, len(steps))
+	for i := range steps {
+		if visitState[i] != 0 {
+			continue
+		}
+		var path []int
+		cursor := i
+		for {
+			if visitState[cursor] == 2 {
+				break
+			}
+			if visitState[cursor] == 1 {
+				cycleStart := posInPath[cursor]
+				minIdx := path[cycleStart]
+				for _, idx := range path[cycleStart+1:] {
+					if idx < minIdx {
+						minIdx = idx
+					}
+				}
+				steps[minIdx].turnStepID = nil
+				break
+			}
+			visitState[cursor] = 1
+			posInPath[cursor] = len(path)
+			path = append(path, cursor)
+			if steps[cursor].turnStepID == nil {
+				break
+			}
+			nextIdx, ok := idxByUUID[*steps[cursor].turnStepID]
+			if !ok || nextIdx == cursor {
+				break
+			}
+			cursor = nextIdx
+		}
+		for _, idx := range path {
+			visitState[idx] = 2
+		}
 	}
 }
 
@@ -1411,10 +1488,14 @@ func prepareStep(
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
 	}
-	extraParentStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
+	extraParentStepID, extraTurnStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
 	parentStepID := CleanOptionalID(redactOptStr(r, s.ParentStepID))
 	if parentStepID == nil {
 		parentStepID = extraParentStepID
+	}
+	turnStepID := CleanOptionalID(redactOptStr(r, s.TurnStepID))
+	if turnStepID == nil {
+		turnStepID = extraTurnStepID
 	}
 	var sourceKey string
 	if cleanedSrc := CleanOptionalID(src); cleanedSrc != nil {
@@ -1467,9 +1548,11 @@ func prepareStep(
 		id:                id,
 		sourceStepID:      src,
 		parentStepID:      parentStepID,
+		turnStepID:        turnStepID,
 		sourceKey:         sourceKey,
 		localKey:          s.localKey,
 		parentLocalKey:    s.parentLocalKey,
+		turnLocalKey:      s.turnLocalKey,
 		ordinal:           cloneOpt(s.Ordinal),
 		kind:              kind,
 		name:              name,

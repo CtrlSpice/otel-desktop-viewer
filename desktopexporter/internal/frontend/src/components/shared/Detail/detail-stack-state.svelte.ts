@@ -24,18 +24,23 @@ function isStoredWeights(value: unknown): value is object {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isPositiveWeight(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
+function isValidWeight(value: unknown, allowZero: boolean): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    (allowZero ? value >= 0 : value > 0)
+  )
 }
 
-function loadWeights(key: string): Map<string, number> {
+function loadWeights(key: string, allowZero = false): Map<string, number> {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(key) ?? 'null')
     if (!isStoredWeights(value)) return new Map()
     const entries = Object.entries(value).flatMap(
       ([name, weight]): [string, number][] =>
-        isPositiveWeight(weight) ? [[name, weight]] : []
+        isValidWeight(weight, allowZero) ? [[name, weight]] : []
     )
+    if (!entries.some(([, weight]) => weight > 0)) return new Map()
     // Preserve ordinary weights and ratios of oversized saved weights
     // without allowing their sums or percentage scaling to overflow.
     const largest = entries.reduce(
@@ -46,7 +51,7 @@ function loadWeights(key: string): Map<string, number> {
     return new Map(
       entries
         .map(([name, weight]): [string, number] => [name, weight / scale])
-        .filter(([, weight]) => weight > 0)
+        .filter(([, weight]) => (allowZero ? weight >= 0 : weight > 0))
     )
   } catch {
     return new Map()
@@ -58,15 +63,19 @@ function loadWeights(key: string): Map<string, number> {
  * changing disclosure. */
 export function createDetailStackState(
   storageKey: string,
-  defaultWeights: Readonly<Record<string, number>> = {}
+  defaultWeights: Readonly<Record<string, number>> = {},
+  minBodyRem = 3.5
 ) {
+  const effectiveMinBodyRem =
+    Number.isFinite(minBodyRem) && minBodyRem >= 0 ? minBodyRem : 3.5
+  const allowZeroWeight = effectiveMinBodyRem === 0
   const defaults = new Map(
     Object.entries(defaultWeights).filter(([, value]) =>
-      isPositiveWeight(value)
+      isValidWeight(value, false)
     )
   )
   let sections = $state<Section[]>([])
-  let weights = $state(loadWeights(storageKey))
+  let weights = $state(loadWeights(storageKey, allowZeroWeight))
   let dragging = $state<string | null>(null)
   let previewSizes = $state<Map<string, number> | null>(null)
   let drag: DragHandle | undefined
@@ -119,6 +128,25 @@ export function createDetailStackState(
     return Boolean(previous(id) ?? next(id))
   }
 
+  function isZeroSized(id: string): boolean {
+    if (!allowZeroWeight) return false
+    const section = sections.find(candidate => candidate.id === id)
+    if (!section?.available() || !section.expanded()) return false
+    const openSections = opened()
+    if (openSections.length <= 1) return false
+    const preview = previewSizes?.get(id)
+    if (preview !== undefined) {
+      const headerHeight =
+        section.element
+          .querySelector('.detail-bubble__heading')
+          ?.getBoundingClientRect().height ?? 0
+      return preview <= headerHeight
+    }
+    if (previewSizes) return false
+    const total = openSections.reduce((sum, item) => sum + weight(item), 0)
+    return total > 0 && weight(section) <= 0
+  }
+
   function setOpen(id: string, open: boolean) {
     const section = sections.find(candidate => candidate.id === id)
     if (!section?.available()) return
@@ -127,14 +155,16 @@ export function createDetailStackState(
       section.setExpanded(true)
       return
     }
-    if (section.expanded() === open) {
+    const restoringZeroSized = open && section.expanded() && isZeroSized(id)
+    if (section.expanded() === open && !restoringZeroSized) {
       section.setExpanded(open)
       return
     }
     preserveFocus()
     if (open) {
-      const current = opened()
+      const current = opened().filter(item => item.id !== section.id)
       const total = current.reduce((sum, item) => sum + weight(item), 0)
+      const safeTotal = total > 0 ? total : current.length
       const contentHeight = current.reduce(
         (sum, item) =>
           sum +
@@ -149,19 +179,27 @@ export function createDetailStackState(
       )
       const minimum =
         contentHeight > 0
-          ? Math.min(1 / (current.length + 1), remToPx(3.5) / contentHeight)
+          ? Math.min(
+              1 / (current.length + 1),
+              remToPx(effectiveMinBodyRem) / contentHeight
+            )
           : 0
+      const saved = weights.get(section.layoutKey ?? section.label)
       const remembered =
-        weights.get(section.layoutKey ?? section.label) ??
-        defaults.get(section.layoutKey ?? section.label) ??
-        1 / (current.length + 1)
+        saved !== undefined && saved > 0
+          ? saved
+          : (defaults.get(section.layoutKey ?? section.label) ??
+            1 / (current.length + 1))
       const desired = Math.min(
         1 - minimum * current.length,
-        remembered > 1 ? remembered / (total + remembered) : remembered
+        remembered > 1 ? remembered / (safeTotal + remembered) : remembered
       )
       const updated = new Map(weights)
       for (const item of current)
-        updated.set(item.layoutKey ?? item.label, weight(item) / total)
+        updated.set(
+          item.layoutKey ?? item.label,
+          total > 0 ? weight(item) / total : 1 / current.length
+        )
       let remaining = desired
       const index = sections.indexOf(section)
       const donors = [
@@ -191,10 +229,14 @@ export function createDetailStackState(
       section.setExpanded(true)
       return
     }
-    const total = opened().reduce((sum, item) => sum + weight(item), 0)
+    const openSections = opened()
+    const total = openSections.reduce((sum, item) => sum + weight(item), 0)
     const updated = new Map(weights)
-    for (const item of opened())
-      updated.set(item.layoutKey ?? item.label, weight(item) / total)
+    for (const item of openSections)
+      updated.set(
+        item.layoutKey ?? item.label,
+        total > 0 ? weight(item) / total : 1 / openSections.length
+      )
     const receiverKey = receiver.layoutKey ?? receiver.label
     updated.set(
       receiverKey,
@@ -254,14 +296,13 @@ export function createDetailStackState(
     )
     const total = [...initial.values()].reduce((sum, height) => sum + height, 0)
     const minimums = new Map(
-      sections.map(section => [
-        section.id,
-        Math.max(
-          remToPx(3.5),
-          parseFloat(getComputedStyle(section.element).minHeight) -
-            headers.get(section.id)!
-        ),
-      ])
+      sections.map(section => {
+        const cssMin = parseFloat(getComputedStyle(section.element).minHeight)
+        const minBody = Number.isFinite(cssMin)
+          ? cssMin - headers.get(section.id)!
+          : 0
+        return [section.id, Math.max(remToPx(effectiveMinBodyRem), minBody, 0)]
+      })
     )
     if (total <= 0) return
     let lastDelta = 0
@@ -290,8 +331,9 @@ export function createDetailStackState(
       for (const section of sections) {
         if (!section.available() || !section.expanded()) continue
         const height = sizes.get(section.id) ?? 0
-        // Keep the last useful size for reopening with the heading.
-        if (height > 0) updated.set(layoutKeys.get(section.id)!, height / total)
+        // Keep the last useful size for reopening unless zero-body collapse is allowed.
+        if (height > 0 || allowZeroWeight)
+          updated.set(layoutKeys.get(section.id)!, height / total)
       }
       if (settle) {
         weights = updated
@@ -339,7 +381,7 @@ export function createDetailStackState(
       drag?.cancel()
       previewSizes = null
       storageKey = key
-      weights = loadWeights(key)
+      weights = loadWeights(key, allowZeroWeight)
     },
     get dragging() {
       return dragging
@@ -356,6 +398,7 @@ export function createDetailStackState(
     },
     previous,
     canClose,
+    isZeroSized,
     setOpen,
     ensureOpen() {
       const first = primary()
@@ -388,6 +431,9 @@ export function createDetailStackState(
       const total = sections
         .filter(candidate => candidate.available() && candidate.expanded())
         .reduce((sum, candidate) => sum + weight(candidate), 0)
+      if (total <= 0) {
+        return `${100 / Math.max(1, opened().length)} 1 ${section.headerless ? '0px' : 'var(--detail-header-h)'}`
+      }
       return `${(100 * weight(section)) / total} 1 ${section.headerless ? '0px' : 'var(--detail-header-h)'}`
     },
     start(id: string, event: PointerEvent, onDrag: () => void) {

@@ -26,6 +26,7 @@ export type EvalStep = {
   readonly sourceStepID: string | null
   readonly ordinal: number | null
   readonly parentStepID?: string | null
+  readonly turnStepID?: string | null
   readonly depth?: number
   readonly childCount?: number
   readonly kind: string | null
@@ -34,6 +35,7 @@ export type EvalStep = {
   readonly errorMessage: string | null
   readonly hasError: boolean
   readonly errorPatternKey?: string | null
+  readonly inputPreview?: string | null
   readonly input: AttributeValue | null
   readonly output: AttributeValue | null
   readonly observedTimestamp: bigint | null
@@ -79,6 +81,8 @@ export type EvalResult = {
   readonly extras: AttributeValue | null
   readonly toolCallCount: number
   readonly hasToolError: boolean
+  readonly turnCount?: number
+  readonly turnMask?: string
   readonly stepCount?: number
   readonly grades: readonly EvalGrade[]
   readonly steps: readonly EvalStep[]
@@ -119,6 +123,7 @@ export type EvalRunSummary = {
   readonly model: string | null
   readonly agent: string | null
   readonly promptVariant: string | null
+  readonly reasoningEffort?: string | null
   readonly observedTimestamp: bigint
   readonly startTime: bigint | null
   readonly endTime: bigint | null
@@ -269,6 +274,7 @@ export type EvalCaseRunInfo = {
   readonly model: string | null
   readonly agent: string | null
   readonly promptVariant: string | null
+  readonly reasoningEffort?: string | null
   readonly observedTimestamp: bigint
   readonly startTime: bigint | null
   readonly endTime: bigint | null

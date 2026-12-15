@@ -12,14 +12,16 @@
     sections,
     storageKey,
     defaultWeights = {},
+    minBodyRem = 3.5,
   }: {
     label: string
     sections: { id: string; content: Snippet }[]
     storageKey: string
     defaultWeights?: Readonly<Record<string, number>>
+    minBodyRem?: number
   } = $props()
   const stack = untrack(() =>
-    createDetailStackState(storageKey, defaultWeights)
+    createDetailStackState(storageKey, defaultWeights, minBodyRem)
   )
   setContext(DETAIL_STACK, stack)
   $effect(() => {

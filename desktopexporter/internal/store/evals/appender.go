@@ -127,6 +127,7 @@ var (
 		arrowField("case_id", arrowText),
 		arrowField("source_step_id", arrowText),
 		arrowField("parent_step_id", arrowText),
+		arrowField("turn_step_id", arrowText),
 		arrowField("ordinal", arrowU64),
 		arrowField("step_order", arrowU32),
 		arrowField("kind", arrowText),
@@ -435,25 +436,26 @@ func insertEvalSteps(ctx context.Context, conn driver.Conn, expID duckdb.UUID, r
 			rowBuilder.Field(3).(*array.StringBuilder).Append(caseStr)
 			appendOptStr(rowBuilder.Field(4).(*array.StringBuilder), s.sourceStepID)
 			appendOptStr(rowBuilder.Field(5).(*array.StringBuilder), s.parentStepID)
-			appendOptU64(rowBuilder.Field(6).(*array.Uint64Builder), s.ordinal)
-			rowBuilder.Field(7).(*array.Uint32Builder).Append(uint32(stepOrder))
-			appendOptStr(rowBuilder.Field(8).(*array.StringBuilder), s.kind)
-			appendOptStr(rowBuilder.Field(9).(*array.StringBuilder), s.name)
-			appendOptStr(rowBuilder.Field(10).(*array.StringBuilder), s.status)
-			appendOptStr(rowBuilder.Field(11).(*array.StringBuilder), s.errorMessage)
-			appendOptU64(rowBuilder.Field(12).(*array.Uint64Builder), s.observedTimestamp)
-			appendOptU64(rowBuilder.Field(13).(*array.Uint64Builder), s.startTime)
-			appendOptU64(rowBuilder.Field(14).(*array.Uint64Builder), s.endTime)
-			appendOptU64(rowBuilder.Field(15).(*array.Uint64Builder), s.duration)
-			appendOptU64(rowBuilder.Field(16).(*array.Uint64Builder), s.inputTokens)
-			appendOptU64(rowBuilder.Field(17).(*array.Uint64Builder), s.outputTokens)
-			appendOptU64(rowBuilder.Field(18).(*array.Uint64Builder), s.cacheTokens)
-			appendOptU64(rowBuilder.Field(19).(*array.Uint64Builder), s.reasoningTokens)
-			appendOptU64(rowBuilder.Field(20).(*array.Uint64Builder), s.totalTokens)
-			appendOptF64(rowBuilder.Field(21).(*array.Float64Builder), s.cost)
-			appendOptStr(rowBuilder.Field(22).(*array.StringBuilder), s.costCurrency)
-			appendOptUUID(rowBuilder.Field(23).(*array.StringBuilder), s.traceID)
-			appendOptU64(rowBuilder.Field(24).(*array.Uint64Builder), s.spanID)
+			appendOptStr(rowBuilder.Field(6).(*array.StringBuilder), s.turnStepID)
+			appendOptU64(rowBuilder.Field(7).(*array.Uint64Builder), s.ordinal)
+			rowBuilder.Field(8).(*array.Uint32Builder).Append(uint32(stepOrder))
+			appendOptStr(rowBuilder.Field(9).(*array.StringBuilder), s.kind)
+			appendOptStr(rowBuilder.Field(10).(*array.StringBuilder), s.name)
+			appendOptStr(rowBuilder.Field(11).(*array.StringBuilder), s.status)
+			appendOptStr(rowBuilder.Field(12).(*array.StringBuilder), s.errorMessage)
+			appendOptU64(rowBuilder.Field(13).(*array.Uint64Builder), s.observedTimestamp)
+			appendOptU64(rowBuilder.Field(14).(*array.Uint64Builder), s.startTime)
+			appendOptU64(rowBuilder.Field(15).(*array.Uint64Builder), s.endTime)
+			appendOptU64(rowBuilder.Field(16).(*array.Uint64Builder), s.duration)
+			appendOptU64(rowBuilder.Field(17).(*array.Uint64Builder), s.inputTokens)
+			appendOptU64(rowBuilder.Field(18).(*array.Uint64Builder), s.outputTokens)
+			appendOptU64(rowBuilder.Field(19).(*array.Uint64Builder), s.cacheTokens)
+			appendOptU64(rowBuilder.Field(20).(*array.Uint64Builder), s.reasoningTokens)
+			appendOptU64(rowBuilder.Field(21).(*array.Uint64Builder), s.totalTokens)
+			appendOptF64(rowBuilder.Field(22).(*array.Float64Builder), s.cost)
+			appendOptStr(rowBuilder.Field(23).(*array.StringBuilder), s.costCurrency)
+			appendOptUUID(rowBuilder.Field(24).(*array.StringBuilder), s.traceID)
+			appendOptU64(rowBuilder.Field(25).(*array.Uint64Builder), s.spanID)
 			rowCount++
 			if rowCount >= stepInsertChunkSize {
 				if err := flushRows(); err != nil {

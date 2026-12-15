@@ -70,4 +70,69 @@ describe('stacked detail bubbles', () => {
     expect(first.container.querySelector('input')).toBe(input)
     expect(input.value).toBe('kept')
   })
+
+  it('renders titleAction as a sibling outside summary so interactive controls stay enabled', async () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<p>Body content</p>',
+    }))
+    const titleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Pick run</button>',
+    }))
+    const { container } = render(DetailBubble, {
+      label: 'Results',
+      titleAction,
+      children,
+    })
+
+    const button = screen.getByRole('button', { name: 'Pick run' })
+    const summary = container.querySelector('summary')
+    expect(summary).not.toBeNull()
+    expect(button.closest('summary')).toBeNull()
+    expect(button.closest('details')).toBeNull()
+    expect(
+      container.querySelector('.detail-bubble__title-action')
+    ).toContainElement(button)
+    expect(
+      container.querySelector('.detail-bubble__title-prefix')
+    ).toHaveTextContent('Results')
+    expect(button).toBeEnabled()
+  })
+
+  it('aligns titleAction flush-left and keeps action right-aligned when hideLabel is set with titleAction', () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<p>Body content</p>',
+    }))
+    const titleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Trial 1</button>',
+    }))
+    const action = createRawSnippet(() => ({
+      render: () => '<button type="button">Diff mode</button>',
+    }))
+    const { container } = render(DetailBubble, {
+      label: 'Comparison',
+      hideLabel: true,
+      titleAction,
+      action,
+      children,
+    })
+
+    const bubble = container.querySelector('.detail-bubble')!
+    expect(bubble).toHaveClass('detail-bubble--hidden-label')
+    expect(bubble).toHaveClass('detail-bubble--has-title-action')
+
+    const titleActionWrap = container.querySelector<HTMLElement>(
+      '.detail-bubble__title-action'
+    )!
+    expect(titleActionWrap.style.left).toBe('var(--header-padding-inline)')
+    expect(titleActionWrap).toContainElement(
+      screen.getByRole('button', { name: 'Trial 1' })
+    )
+    expect(container.querySelector('.detail-bubble__action')).toContainElement(
+      screen.getByRole('button', { name: 'Diff mode' })
+    )
+    expect(
+      container.querySelector('.detail-bubble__heading--action')
+    ).not.toBeNull()
+    expect(screen.getByText('Comparison')).toHaveClass('sr-only')
+  })
 })

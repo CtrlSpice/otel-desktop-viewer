@@ -725,7 +725,7 @@
   }
 
   .signal-drawer {
-    @apply min-h-0 flex-1 overflow-hidden;
+    @apply min-h-0 flex-1 overflow-clip;
     padding-top: var(--layout-gap);
   }
 

@@ -63,7 +63,7 @@
       <div class="pagination__summary">
         {#if onDeleteAll && !selectionMode}<button
             type="button"
-            class="btn btn-ghost btn-sm btn-square text-error tooltip tooltip-right"
+            class="btn btn-ghost btn-sm btn-circle text-error tooltip tooltip-right"
             aria-label="Delete all logs"
             data-tip="Delete all logs"
             onclick={onDeleteAll}
@@ -87,7 +87,7 @@
       <nav aria-label="Log pages" class="pagination__pages">
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square tooltip tooltip-top"
+          class="btn btn-ghost btn-sm btn-circle tooltip tooltip-top"
           data-tip="First page"
           aria-label="First page"
           disabled={total === null || page <= 1}
@@ -103,7 +103,7 @@
         </button>
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square tooltip tooltip-top"
+          class="btn btn-ghost btn-sm btn-circle tooltip tooltip-top"
           data-tip="Previous page"
           aria-label="Previous page"
           disabled={total === null || page <= 1}
@@ -125,7 +125,7 @@
             </span>{/if}
           <button
             type="button"
-            class="btn btn-ghost btn-sm btn-square text-sm font-normal tabular-nums"
+            class="btn btn-ghost btn-sm min-w-8 rounded-full px-2 text-sm font-normal tabular-nums"
             class:btn-active={number === page}
             aria-label={`Page ${number}`}
             aria-current={number === page ? 'page' : undefined}
@@ -137,7 +137,7 @@
         {/each}
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square tooltip tooltip-top"
+          class="btn btn-ghost btn-sm btn-circle tooltip tooltip-top"
           data-tip="Next page"
           aria-label="Next page"
           disabled={total === null || page >= pages}
@@ -153,7 +153,7 @@
         </button>
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square tooltip tooltip-top"
+          class="btn btn-ghost btn-sm btn-circle tooltip tooltip-top"
           data-tip="Last page"
           aria-label="Last page"
           disabled={total === null || page >= pages}

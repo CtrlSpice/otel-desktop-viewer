@@ -11,16 +11,20 @@ import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsP
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import {
   atomicTraceRef,
+  buildPhaseErrorTicks,
   collectVisibleEvalStepNodes,
-  formatStepRangeCell,
+  formatEvalTurnRowLabel,
   isEvalStepFailed,
-  isToolStepKind,
-  stepDisplayName,
+  resolveEvalStepTree,
+  resolveTurnRowInputPreview,
+  summarizeEvalTurnMetrics,
   type EvalTraceRef,
+  type StepsAggregateSegment,
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
   costColumnHeaderLabel,
+  EVAL_METRIC_HELP,
   formatEvalCompactDuration,
   formatEvalCost,
   formatEvalScore,
@@ -53,7 +57,14 @@ export type EvalTextCell = {
 }
 
 export type EvalTreeColumnKind =
-  'metadata' | 'grader' | 'steps' | 'duration' | 'tools' | 'tokens' | 'cost'
+  | 'metadata'
+  | 'grader'
+  | 'passPowK'
+  | 'steps'
+  | 'duration'
+  | 'tools'
+  | 'tokens'
+  | 'cost'
 
 export type EvalTreeColumnDef = {
   readonly id: string
@@ -62,6 +73,7 @@ export type EvalTreeColumnDef = {
   readonly label: string
   readonly pickerLabel: string
   readonly group: 'graders' | 'run fields' | 'test case metadata'
+  readonly helpText?: string
   readonly numeric: boolean
   readonly minWidth: number
   readonly defaultWidth: number
@@ -72,10 +84,16 @@ export type EvalTreeRowKind = 'case' | 'repeat' | 'step'
 
 export type EvalStepsBar = {
   readonly stepCount: number
+  readonly totalSteps?: number
   readonly maxSteps: number
+  readonly rulerMax?: number
+  readonly segments?: readonly StepsAggregateSegment[]
   readonly steps: readonly EvalStep[]
+  readonly turnCount?: number
+  readonly turnMask?: string
   readonly caseID: string
   readonly resultID: string | null
+  readonly hasError?: boolean
 }
 
 export type EvalTreeRow = {
@@ -90,6 +108,7 @@ export type EvalTreeRow = {
   readonly depth: number
   readonly label: string
   readonly qualifier: string
+  readonly inputPreview?: string | null
   readonly dot: EvalSemanticDot
   readonly customDotColor?: string
   readonly localTags?: readonly string[]
@@ -98,6 +117,7 @@ export type EvalTreeRow = {
   readonly subtreeCollapsed: boolean
   readonly tree: TreeConnectorMeta
   readonly graderCells: Readonly<Record<string, EvalGraderCell>>
+  readonly passPowKCell: EvalGraderCell
   readonly metaCells: Readonly<Record<string, EvalTextCell>>
   readonly stepsCell: EvalTextCell
   readonly stepsBar: EvalStepsBar | null
@@ -134,6 +154,150 @@ export const EMPTY_GRADER_CELL: EvalGraderCell = {
   qualifier: '',
   sortRank: null,
   sortScore: null,
+}
+
+export const EVAL_TABLE_COLUMNS_STORAGE_KEY = 'eval-table-columns:v2'
+export const EVAL_PRIMARY_GRADER_OVERRIDE_TOKEN = 'grader:primary'
+
+export type EvalTableColumnOverrides = {
+  readonly disabled: readonly string[]
+  readonly enabled: readonly string[]
+}
+
+export function evalColumnOverrideToken(
+  col: { readonly kind: string; readonly id: string; readonly key: string },
+  primaryGraderName: string | null
+): string {
+  if (
+    col.kind === 'grader' &&
+    primaryGraderName !== null &&
+    col.key === primaryGraderName
+  ) {
+    return EVAL_PRIMARY_GRADER_OVERRIDE_TOKEN
+  }
+  return col.id
+}
+
+function isStoredColumnMap(
+  value: unknown
+): value is { disabled?: unknown; enabled?: unknown } {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isStringToken(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+export function parseStoredEvalTableColumns(
+  raw: string | null
+): EvalTableColumnOverrides {
+  if (!raw) return { disabled: [], enabled: [] }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isStoredColumnMap(parsed)) return { disabled: [], enabled: [] }
+    return {
+      disabled: Array.isArray(parsed.disabled)
+        ? parsed.disabled.filter(isStringToken)
+        : [],
+      enabled: Array.isArray(parsed.enabled)
+        ? parsed.enabled.filter(isStringToken)
+        : [],
+    }
+  } catch {
+    return { disabled: [], enabled: [] }
+  }
+}
+
+export function readStoredEvalTableColumns(): EvalTableColumnOverrides {
+  if (typeof localStorage === 'undefined') {
+    return { disabled: [], enabled: [] }
+  }
+  try {
+    return parseStoredEvalTableColumns(
+      localStorage.getItem(EVAL_TABLE_COLUMNS_STORAGE_KEY)
+    )
+  } catch {
+    return { disabled: [], enabled: [] }
+  }
+}
+
+export function writeStoredEvalTableColumns(
+  overrides: EvalTableColumnOverrides
+): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(
+      EVAL_TABLE_COLUMNS_STORAGE_KEY,
+      JSON.stringify({
+        disabled: overrides.disabled,
+        enabled: overrides.enabled,
+      })
+    )
+  } catch {
+    // A full or blocked store costs persistence, not table interaction.
+  }
+}
+
+export function hasEvalRunRepeats(
+  run: Pick<EvalRunDetail, 'repeatCount' | 'cases'>
+): boolean {
+  return (
+    (run.repeatCount ?? 0) > 1 || run.cases.some(tc => tc.results.length > 1)
+  )
+}
+
+export function computeCasePassPowKCell(
+  tc: EvalCase,
+  primaryGraderName: string | null
+): EvalGraderCell {
+  if (tc.results.length === 0) return EMPTY_GRADER_CELL
+  let passedTrials = 0
+  let failedTrials = 0
+  let errorTrials = 0
+
+  for (const result of tc.results) {
+    const statusLower = (result.status ?? '').trim().toLowerCase()
+    const resultError =
+      result.hasError ||
+      Boolean(result.errorMessage?.trim()) ||
+      statusLower === 'error' ||
+      statusLower === 'errored' ||
+      statusLower === 'crashed' ||
+      statusLower === 'timeout'
+
+    if (resultError) {
+      errorTrials++
+      continue
+    }
+
+    const matchedGrade = primaryGraderName
+      ? findGradeByName(result.grades, primaryGraderName)
+      : result.grades[0]
+
+    if (matchedGrade?.passed === true) {
+      passedTrials++
+    } else if (matchedGrade?.passed === false) {
+      failedTrials++
+    } else if (statusLower === 'pass' || statusLower === 'passed') {
+      passedTrials++
+    } else if (statusLower === 'fail' || statusLower === 'failed') {
+      failedTrials++
+    }
+  }
+
+  if (passedTrials + failedTrials + errorTrials === 0) {
+    return EMPTY_GRADER_CELL
+  }
+
+  const passedAll =
+    !tc.hasError && passedTrials === tc.results.length && errorTrials === 0
+  return {
+    dot: passedAll ? 'none' : 'fail',
+    valueText: passedAll ? '100%' : '0%',
+    qualifier: '',
+    sortRank: passedAll ? 1 : 0,
+    sortScore: passedAll ? 1 : 0,
+  }
 }
 
 export function isFiniteEvalNumber(
@@ -209,6 +373,67 @@ export function resultStepCount(
   res: Pick<EvalResult, 'steps' | 'stepCount'>
 ): number {
   return res.steps.length > 0 ? res.steps.length : (res.stepCount ?? 0)
+}
+
+export function resultTurnCount(
+  res: Pick<EvalResult, 'steps' | 'stepCount' | 'turnCount'>
+): number {
+  if (res.steps.length > 0) {
+    return resolveEvalStepTree(res.steps).length
+  }
+  if (res.turnCount !== undefined) {
+    return Math.max(0, res.turnCount)
+  }
+  return res.stepCount ?? 0
+}
+
+export function caseTopLevelStepCount(tc: EvalCase): number {
+  let total = 0
+  for (const res of tc.results) {
+    total += resultTurnCount(res)
+  }
+  return total
+}
+
+export function resultHasStepError(
+  res: Pick<EvalResult, 'hasToolError' | 'hasError' | 'turnMask' | 'steps'>
+): boolean {
+  return Boolean(
+    res.hasToolError ||
+    res.hasError ||
+    res.turnMask?.includes('E') ||
+    res.steps.some(isEvalStepFailed)
+  )
+}
+
+export function buildTrialStepSegments(
+  results: readonly EvalResult[],
+  runColor: string
+): StepsAggregateSegment[] {
+  const segments: StepsAggregateSegment[] = []
+  for (let rIdx = 0; rIdx < results.length; rIdx++) {
+    const res = results[rIdx]!
+    const trialSteps = resultTurnCount(res)
+    if (trialSteps <= 0) continue
+    const ordinal = (res.repeatIndex ?? rIdx) + 1
+    const hasError = resultHasStepError(res)
+    segments.push({
+      id: res.id,
+      stepCount: trialSteps,
+      color: runColor,
+      hasError,
+      errorTicks: buildPhaseErrorTicks({
+        turnCount: trialSteps,
+        turnMask: res.turnMask,
+        stepCount: res.stepCount,
+        steps: res.steps,
+        hasErrorFallback: hasError,
+        resultID: res.id,
+      }),
+      tooltip: `Trial ${ordinal} · ${trialSteps} ${trialSteps === 1 ? 'step' : 'steps'}${hasError ? ' (error)' : ''}`,
+    })
+  }
+  return segments
 }
 
 export function countCasesSteps(cases: readonly EvalCase[]): number {
@@ -310,6 +535,20 @@ export function computeResultGraderCell(
     graderName,
     hasPassRuleForGrader,
     false
+  )
+}
+
+export function computeResultGraderCellWithDot(
+  result: EvalResult,
+  graderName: string,
+  _isPrimary = false,
+  hasPassRuleForGrader = false
+): EvalGraderCell {
+  return computeSingleResultGraderCell(
+    result,
+    graderName,
+    hasPassRuleForGrader,
+    true
   )
 }
 
@@ -657,13 +896,39 @@ export function buildEvalColumnCatalog(
     }
   })
 
+  const hasRepeats = hasEvalRunRepeats(run)
+  const primaryGrader = run.graders[0] ?? null
+  let passPowKCount = 0
+  if (hasRepeats) {
+    for (const tc of run.cases) {
+      const cell = computeCasePassPowKCell(tc, primaryGrader)
+      if (cell.valueText || cell.qualifier) passPowKCount++
+    }
+  }
+
+  const passPowKDef: EvalTreeColumnDef | null = hasRepeats
+    ? {
+        id: 'passPowK',
+        kind: 'passPowK',
+        key: 'passPowK',
+        label: 'Pass^k',
+        pickerLabel: 'Pass^k',
+        group: 'graders',
+        helpText: EVAL_METRIC_HELP.passPowK,
+        numeric: true,
+        minWidth: 96,
+        defaultWidth: 108,
+        count: passPowKCount,
+      }
+    : null
+
   let stepsCount = 0
   let durationCount = 0
   let toolsCount = 0
   let tokensCount = 0
   let costCount = 0
   for (const tc of run.cases) {
-    if (tc.results.some(res => resultStepCount(res) > 0)) stepsCount++
+    if (tc.results.some(res => resultTurnCount(res) > 0)) stepsCount++
     if (sumCaseDuration(tc) !== null) durationCount++
     if (tc.toolCallCount > 0 || tc.hasToolError) toolsCount++
     if (sumCaseTokens(tc) !== null) tokensCount++
@@ -677,9 +942,9 @@ export function buildEvalColumnCatalog(
     label: 'Steps',
     pickerLabel: 'Steps',
     group: 'run fields',
-    numeric: false,
-    minWidth: 112,
-    defaultWidth: 136,
+    numeric: true,
+    minWidth: 220,
+    defaultWidth: 260,
     count: stepsCount,
   }
 
@@ -734,7 +999,13 @@ export function buildEvalColumnCatalog(
     },
   ]
 
-  return [stepsDef, ...graderDefs, ...otherRunFieldDefs, ...metaDefs]
+  return [
+    stepsDef,
+    ...graderDefs,
+    ...(passPowKDef ? [passPowKDef] : []),
+    ...otherRunFieldDefs,
+    ...metaDefs,
+  ]
 }
 
 export function columnOptionsForPicker(
@@ -795,12 +1066,8 @@ function compareBigIntNullable(
 }
 
 function caseSortStepCount(tc: EvalCase): number | null {
-  let maxSteps = 0
-  for (const res of tc.results) {
-    const count = resultStepCount(res)
-    if (count > maxSteps) maxSteps = count
-  }
-  return maxSteps > 0 ? maxSteps : null
+  const total = caseTopLevelStepCount(tc)
+  return total > 0 ? total : null
 }
 
 export function sortEvalCases(
@@ -874,6 +1141,18 @@ export function sortEvalCases(
       return caseOrdinalTieBreak(left, a.idx, right, b.idx)
     }
 
+    if (sort.key === 'passPowK') {
+      const lc = computeCasePassPowKCell(left, primaryGraderName)
+      const rc = computeCasePassPowKCell(right, primaryGraderName)
+      if (lc.sortScore === null && rc.sortScore === null) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lc.sortScore === null) return 1
+      if (rc.sortScore === null) return -1
+      const cmp = (lc.sortScore - rc.sortScore) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
     if (sort.key === 'steps') {
       const ls = caseSortStepCount(left)
       const rs = caseSortStepCount(right)
@@ -944,11 +1223,20 @@ function buildStepDraftRow(
   caseID: string,
   resultID: string,
   baseDepth: number,
+  fallbackCostCurrency: string | null,
   currencyMode: EvalCurrencyMode
 ): DraftTreeRow {
-  const { step, depth: stepDepth, childCount, subtreeCollapsed } = node
+  const {
+    step,
+    turnSteps,
+    depth: stepDepth,
+    childCount,
+    subtreeCollapsed,
+  } = node
   const rowID = evalStepRowID(parentKey, step.id)
-  const failed = isEvalStepFailed(step)
+  const rowLabel = formatEvalTurnRowLabel(step, turnSteps)
+  const metrics = summarizeEvalTurnMetrics(step, turnSteps)
+  const failed = metrics.hasError
 
   return {
     id: rowID,
@@ -956,12 +1244,13 @@ function buildStepDraftRow(
     caseID,
     resultID,
     stepID: step.id,
-    stepKind: step.kind,
+    stepKind: rowLabel.iconKind,
     tooltip: null,
     qualifierTone: 'default',
     depth: baseDepth + stepDepth,
-    label: stepDisplayName(step),
-    qualifier: '',
+    label: rowLabel.label,
+    qualifier: rowLabel.qualifier,
+    inputPreview: resolveTurnRowInputPreview(step, turnSteps),
     dot: failed ? 'fail' : 'none',
     customDotColor: undefined,
     hasError: failed,
@@ -969,30 +1258,38 @@ function buildStepDraftRow(
     subtreeCollapsed,
     directChildCount: childCount,
     graderCells: {},
+    passPowKCell: EMPTY_GRADER_CELL,
     metaCells: {},
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
-    traceRef: atomicTraceRef(step),
+    traceRef: metrics.traceRef,
     durationCell: {
       text:
-        step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
+        metrics.duration !== null
+          ? formatEvalCompactDuration(metrics.duration)
+          : '',
       hasError: false,
       subtle: true,
     },
-    toolsCell: isToolStepKind(step.kind)
-      ? {
-          text: '1',
-          hasError: failed,
-          subtle: true,
-        }
-      : EMPTY_TEXT_CELL,
+    toolsCell:
+      metrics.toolCallCount > 0 || metrics.hasToolError
+        ? {
+            text: String(metrics.toolCallCount),
+            hasError: metrics.hasToolError,
+            subtle: true,
+          }
+        : EMPTY_TEXT_CELL,
     tokensCell: {
-      text: formatEvalTokens(step.totalTokens),
+      text: formatEvalTokens(metrics.totalTokens),
       hasError: false,
       subtle: true,
     },
     costCell: {
-      text: formatEvalCost(step.cost, step.costCurrency, currencyMode),
+      text: formatEvalCost(
+        metrics.cost,
+        metrics.costCurrency ?? fallbackCostCurrency,
+        currencyMode
+      ),
       hasError: false,
       subtle: true,
     },
@@ -1007,6 +1304,7 @@ function pushStepDraftRows(
   resultID: string,
   baseDepth: number,
   collapsedKeys: ReadonlySet<string>,
+  fallbackCostCurrency: string | null,
   currencyMode: EvalCurrencyMode
 ) {
   const visible = collectVisibleEvalStepNodes(steps, step =>
@@ -1020,6 +1318,7 @@ function pushStepDraftRows(
         caseID,
         resultID,
         baseDepth,
+        fallbackCostCurrency,
         currencyMode
       )
     )
@@ -1203,8 +1502,10 @@ export function buildEvalTreeRows(
   run: EvalRunDetail,
   sortedCases: readonly EvalCase[],
   collapsedKeys: ReadonlySet<string>,
-  currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run)
+  currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run),
+  runColor: string = 'var(--color-primary)'
 ): EvalTreeRow[] {
+  const hasRunRepeats = hasEvalRunRepeats(run)
   const primaryGrader = run.graders[0] ?? null
   const passRuleByGrader = new Map<string, boolean>(
     run.graders.map(name => [
@@ -1215,13 +1516,12 @@ export function buildEvalTreeRows(
   const primaryHasPassRule =
     primaryGrader !== null && (passRuleByGrader.get(primaryGrader) ?? false)
 
-  let maxVisibleSteps = 1
+  let maxTopLevelSteps = 0
   for (const tc of sortedCases) {
-    for (const res of tc.results) {
-      const sc = resultStepCount(res)
-      if (sc > maxVisibleSteps) maxVisibleSteps = sc
-    }
+    const count = caseTopLevelStepCount(tc)
+    if (count > maxTopLevelSteps) maxTopLevelSteps = count
   }
+  const rulerMax = maxTopLevelSteps
 
   const drafts: DraftTreeRow[] = []
 
@@ -1232,7 +1532,7 @@ export function buildEvalTreeRows(
     const singleResult =
       !hasRepeats && tc.results.length === 1 ? tc.results[0] : null
     const singleSteps = singleResult ? singleResult.steps : []
-    const singleStepCount = singleResult ? resultStepCount(singleResult) : 0
+    const singleStepCount = singleResult ? resultTurnCount(singleResult) : 0
     const directChildCount = hasRepeats ? tc.results.length : singleStepCount
     const isCollapsed = directChildCount > 0 && collapsedKeys.has(caseKey)
 
@@ -1260,7 +1560,15 @@ export function buildEvalTreeRows(
     const caseTokens = sumCaseTokens(tc)
     const caseCost = sumCaseCost(tc)
     const dot = caseOutcomeDot(tc, primaryGrader, primaryHasPassRule)
-    const caseStepCounts = hasRepeats ? tc.results.map(resultStepCount) : []
+    const caseStepCounts = hasRepeats ? tc.results.map(resultTurnCount) : []
+    let totalCaseSteps = 0
+    for (const sc of caseStepCounts) totalCaseSteps += sc
+    const caseHasStepError =
+      tc.hasError || tc.hasToolError || tc.results.some(resultHasStepError)
+    const repeatSegments =
+      hasRepeats && totalCaseSteps > 0
+        ? buildTrialStepSegments(tc.results, runColor)
+        : []
 
     drafts.push({
       id: caseKey,
@@ -1273,7 +1581,8 @@ export function buildEvalTreeRows(
       qualifierTone: 'default',
       depth: 0,
       label: caseDisplayName(tc, cIdx),
-      qualifier: hasRepeats ? `×${tc.results.length}` : '',
+      qualifier: '',
+      inputPreview: null,
       dot,
       customDotColor: undefined,
       localTags: tc.localTags ?? [],
@@ -1282,22 +1591,37 @@ export function buildEvalTreeRows(
       subtreeCollapsed: isCollapsed,
       directChildCount,
       graderCells,
+      passPowKCell: hasRunRepeats
+        ? computeCasePassPowKCell(tc, primaryGrader)
+        : EMPTY_GRADER_CELL,
       metaCells,
-      stepsCell: hasRepeats
-        ? {
-            text: formatStepRangeCell(caseStepCounts),
-            hasError: false,
-            subtle: true,
-          }
-        : EMPTY_TEXT_CELL,
-      stepsBar:
-        !hasRepeats && singleResult && singleStepCount > 0
+      stepsCell: EMPTY_TEXT_CELL,
+      stepsBar: hasRepeats
+        ? totalCaseSteps > 0 && repeatSegments.length > 0
+          ? {
+              stepCount: totalCaseSteps,
+              totalSteps: totalCaseSteps,
+              maxSteps: rulerMax,
+              rulerMax,
+              segments: repeatSegments,
+              steps: [],
+              caseID: tc.id,
+              resultID: null,
+              hasError: caseHasStepError,
+            }
+          : null
+        : singleResult && singleStepCount > 0
           ? {
               stepCount: singleStepCount,
-              maxSteps: maxVisibleSteps,
+              totalSteps: singleStepCount,
+              maxSteps: rulerMax,
+              rulerMax,
               steps: singleSteps,
+              turnCount: singleStepCount,
+              turnMask: singleResult.turnMask,
               caseID: tc.id,
               resultID: singleResult.id,
+              hasError: singleResult.hasToolError || singleResult.hasError,
             }
           : null,
       traceRef: singleResult ? atomicTraceRef(singleResult) : null,
@@ -1329,11 +1653,10 @@ export function buildEvalTreeRows(
     if (directChildCount === 0 || isCollapsed) continue
 
     if (hasRepeats) {
-      const repeatMaxSteps = Math.max(1, ...caseStepCounts)
       for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
         const res = tc.results[rIdx]
         const repKey = evalRepeatRowID(tc.id, res.id)
-        const stepCount = resultStepCount(res)
+        const stepCount = resultTurnCount(res)
         const repCollapsed = stepCount > 0 && collapsedKeys.has(repKey)
 
         const repGraders: Record<string, EvalGraderCell> = {}
@@ -1357,8 +1680,9 @@ export function buildEvalTreeRows(
           tooltip: null,
           qualifierTone: 'default',
           depth: 1,
-          label: `#${(res.repeatIndex ?? rIdx) + 1}`,
+          label: `Trial ${(res.repeatIndex ?? rIdx) + 1}`,
           qualifier: '',
+          inputPreview: null,
           dot: repDot,
           customDotColor: undefined,
           hasError: repDot === 'fail' || res.hasError,
@@ -1366,16 +1690,22 @@ export function buildEvalTreeRows(
           subtreeCollapsed: repCollapsed,
           directChildCount: stepCount,
           graderCells: repGraders,
+          passPowKCell: EMPTY_GRADER_CELL,
           metaCells: {},
           stepsCell: EMPTY_TEXT_CELL,
           stepsBar:
             stepCount > 0
               ? {
                   stepCount,
-                  maxSteps: repeatMaxSteps,
+                  totalSteps: stepCount,
+                  maxSteps: rulerMax,
+                  rulerMax,
                   steps: res.steps,
+                  turnCount: stepCount,
+                  turnMask: res.turnMask,
                   caseID: tc.id,
                   resultID: res.id,
+                  hasError: res.hasToolError || res.hasError,
                 }
               : null,
           traceRef: atomicTraceRef(res),
@@ -1416,6 +1746,7 @@ export function buildEvalTreeRows(
             res.id,
             2,
             collapsedKeys,
+            res.costCurrency ?? run.costCurrency,
             currencyMode
           )
         }
@@ -1429,6 +1760,7 @@ export function buildEvalTreeRows(
         singleResult.id,
         1,
         collapsedKeys,
+        singleResult.costCurrency ?? run.costCurrency,
         currencyMode
       )
     }
@@ -1451,11 +1783,11 @@ export function expandableTreeKeys(run: EvalRunDetail): string[] {
     if (tc.results.length > 1) {
       keys.push(caseKey)
       for (const res of tc.results) {
-        if (resultStepCount(res) > 0) {
+        if (resultTurnCount(res) > 0) {
           keys.push(evalRepeatRowID(tc.id, res.id))
         }
       }
-    } else if (tc.results.length === 1 && resultStepCount(tc.results[0]) > 0) {
+    } else if (tc.results.length === 1 && resultTurnCount(tc.results[0]) > 0) {
       keys.push(caseKey)
     }
   }
@@ -1645,4 +1977,37 @@ export function computeEvalRunFooterTotals(
           )
         : '',
   }
+}
+
+export type SpannedColumn<T> = {
+  readonly col: T
+  readonly colspan: number
+}
+
+/** Merge consecutive empty columns right after the Steps preview cell into one spanned cell. */
+export function buildRowColumnSpans<T>(
+  visibleColumns: readonly T[],
+  canSpanSteps: boolean,
+  isStepsColumn: (col: T) => boolean,
+  isEmptyColumn: (col: T) => boolean
+): SpannedColumn<T>[] {
+  const out: SpannedColumn<T>[] = []
+  for (let i = 0; i < visibleColumns.length;) {
+    const col = visibleColumns[i]!
+    if (canSpanSteps && isStepsColumn(col)) {
+      let colspan = 1
+      while (
+        i + colspan < visibleColumns.length &&
+        isEmptyColumn(visibleColumns[i + colspan]!)
+      ) {
+        colspan++
+      }
+      out.push({ col, colspan })
+      i += colspan
+      continue
+    }
+    out.push({ col, colspan: 1 })
+    i += 1
+  }
+  return out
 }

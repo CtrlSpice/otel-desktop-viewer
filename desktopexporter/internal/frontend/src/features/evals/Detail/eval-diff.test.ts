@@ -1,12 +1,22 @@
 import { describe, expect, it } from 'vitest'
 import type { AttributeValue } from '@/types/api-types'
 import {
+  DEFAULT_DIFF_CONTEXT_LINES,
   MAX_DIFF_TOKENS,
+  MAX_LINE_DIFF_LINES,
+  MIN_COLLAPSED_CONTEXT_LINES,
   MIN_DIFF_OVERLAP_RATIO,
+  buildLineDiff,
+  buildValueLineDiff,
+  defaultDiffModeFor,
   diffOutputText,
   diffOutputValues,
   findMatchingBaseOutput,
   normalizeOutputValue,
+  pairCompareMetadataRows,
+  pairCompareOutputs,
+  pairCompareStepItems,
+  parseAttemptOrdinal,
   tokenizeOutputText,
 } from './eval-diff'
 
@@ -246,5 +256,365 @@ describe('eval-diff', () => {
         value: { kind: 'string', value: 'target' },
       })?.id
     ).toBe('b-1')
+  })
+
+  it('builds line-diff hunks with collapsed long context blocks, intra-line highlights, and aligned split rows', () => {
+    expect(buildLineDiff('alpha\r\nbeta', 'alpha\nbeta')).toMatchObject({
+      kind: 'identical',
+      overlapRatio: 1,
+      addedCount: 0,
+      removedCount: 0,
+    })
+
+    const numbered = Array.from({ length: 16 }, (_, idx) => `line ${idx + 1}`)
+    const edited = [...numbered]
+    edited[7] = 'line 8 updated'
+    edited.splice(11, 0, 'inserted line 12')
+
+    const res = buildLineDiff(numbered.join('\n'), edited.join('\n'))
+    expect(res.kind).toBe('diff')
+    expect(defaultDiffModeFor(res)).toBe('unified')
+    expect(res.removedCount).toBe(1)
+    expect(res.addedCount).toBe(2)
+
+    expect(res.items[0]).toMatchObject({ kind: 'collapsed' })
+    if (res.items[0]?.kind === 'collapsed') {
+      expect(res.items[0].hiddenLines.length).toBeGreaterThanOrEqual(
+        MIN_COLLAPSED_CONTEXT_LINES
+      )
+      expect(res.items[0].hiddenLines[0]?.text).toBe('line 1')
+    }
+
+    const removedItem = res.items.find(
+      item => item.kind === 'line' && item.line.kind === 'removed'
+    )
+    const addedUpdated = res.items.find(
+      item =>
+        item.kind === 'line' &&
+        item.line.kind === 'added' &&
+        item.line.text === 'line 8 updated'
+    )
+    expect(
+      removedItem?.kind === 'line' ? removedItem.line.baseLineNumber : null
+    ).toBe(8)
+    expect(
+      addedUpdated?.kind === 'line' ? addedUpdated.line.targetLineNumber : null
+    ).toBe(8)
+    expect(
+      addedUpdated?.kind === 'line' ? addedUpdated.line.segments : []
+    ).toContainEqual({ kind: 'added', text: ' updated' })
+
+    // Split rows keep collapsed blocks full-width and pair edits with null placeholders when unmatched.
+    expect(res.splitRows[0]).toMatchObject({ kind: 'collapsed' })
+    const insertedSplitRow = res.splitRows.find(
+      row => row.kind === 'pair' && row.right?.text === 'inserted line 12'
+    )
+    expect(insertedSplitRow).toMatchObject({
+      kind: 'pair',
+      left: null,
+    })
+
+    // Small <3 line gaps stay inline rather than collapsing behind a button.
+    const smallGapBase = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].join('\n')
+    const smallGapTarget = ['a-edit', 'b', 'c', 'd', 'e', 'f', 'g-edit'].join(
+      '\n'
+    )
+    const smallGap = buildLineDiff(
+      smallGapBase,
+      smallGapTarget,
+      DEFAULT_DIFF_CONTEXT_LINES
+    )
+    expect(smallGap.items.some(item => item.kind === 'collapsed')).toBe(false)
+  })
+
+  it('handles low-overlap line diffs, key-sorted JSON line diffs, and line-budget cutoffs', () => {
+    const low = buildLineDiff(
+      'First document discusses memory profiling.\nSecond sentence describes heap snapshots.',
+      'Completely distinct report on DNS latency.\nAnother sentence covering upstream retries.'
+    )
+    expect(low.kind).toBe('low-overlap')
+    expect(defaultDiffModeFor(low)).toBe('read')
+    expect(low.removedCount).toBe(2)
+    expect(low.addedCount).toBe(2)
+    expect(
+      low.items.every(
+        item => item.kind !== 'line' || item.line.segments.length === 0
+      )
+    ).toBe(true)
+
+    const jsonDiff = buildValueLineDiff(
+      { kind: 'string', value: '{"z":1,"status":500}' },
+      { kind: 'string', value: '{"status":503,"z":1}' }
+    )
+    expect(jsonDiff.kind).toBe('diff')
+    expect(jsonDiff.isStructured).toBe(true)
+    expect(jsonDiff.removedCount).toBe(1)
+    expect(jsonDiff.addedCount).toBe(1)
+
+    const tooManyLinesBase = Array.from(
+      { length: MAX_LINE_DIFF_LINES + 5 },
+      (_, idx) => `row-${idx}`
+    ).join('\n')
+    const tooManyLinesTarget = Array.from(
+      { length: MAX_LINE_DIFF_LINES + 5 },
+      (_, idx) => (idx === 0 ? 'row-0-changed' : `row-${idx}`)
+    ).join('\n')
+    const tooLarge = buildLineDiff(tooManyLinesBase, tooManyLinesTarget)
+    expect(tooLarge.kind).toBe('too-large')
+    expect(defaultDiffModeFor(tooLarge)).toBe('read')
+  })
+
+  it('pairs repeat outputs and metadata rows row-by-row in attempt order while keeping single attempts clean', () => {
+    const single = pairCompareOutputs(
+      [
+        {
+          id: 'b-1',
+          qualifier: null,
+          value: { kind: 'string', value: 'base' },
+        },
+      ],
+      [
+        {
+          id: 't-1',
+          qualifier: null,
+          value: { kind: 'string', value: 'target' },
+        },
+      ]
+    )
+    expect(single.hasAttempts).toBe(false)
+    expect(single.rows).toHaveLength(1)
+    expect(single.rows[0]?.attemptLabel).toBeNull()
+    expect(single.rows[0]?.baseItem?.id).toBe('b-1')
+    expect(single.rows[0]?.targetItem?.id).toBe('t-1')
+
+    const sparse = pairCompareOutputs(
+      [
+        {
+          id: 'b-1',
+          qualifier: '#1',
+          value: { kind: 'string', value: 'base 1' },
+        },
+        {
+          id: 'b-3',
+          qualifier: '#3',
+          value: { kind: 'string', value: 'base 3' },
+        },
+      ],
+      [
+        {
+          id: 't-1',
+          qualifier: '#1',
+          value: { kind: 'string', value: 'target 1' },
+        },
+        {
+          id: 't-2',
+          qualifier: '#2',
+          value: { kind: 'string', value: 'target 2' },
+        },
+        {
+          id: 't-3',
+          qualifier: '#3',
+          value: { kind: 'string', value: 'target 3' },
+        },
+      ]
+    )
+    expect(sparse.hasAttempts).toBe(true)
+    expect(
+      sparse.rows.map(row => [
+        row.attemptLabel,
+        row.baseItem?.id ?? null,
+        row.targetItem?.id ?? null,
+      ])
+    ).toEqual([
+      ['#1', 'b-1', 't-1'],
+      ['#2', null, 't-2'],
+      ['#3', 'b-3', 't-3'],
+    ])
+
+    expect(parseAttemptOrdinal('Trial 1')).toBe(1)
+    expect(parseAttemptOrdinal('trial 12')).toBe(12)
+    expect(parseAttemptOrdinal('#2')).toBe(2)
+    expect(parseAttemptOrdinal('Trial 0')).toBeNull()
+
+    const singleBaseMultiTarget = pairCompareOutputs(
+      [
+        {
+          id: 'b-single',
+          qualifier: null,
+          value: { kind: 'string', value: 'base' },
+        },
+      ],
+      [
+        {
+          id: 't-1',
+          qualifier: 'Trial 1',
+          value: { kind: 'string', value: 'target 1' },
+        },
+        {
+          id: 't-2',
+          qualifier: 'Trial 2',
+          value: { kind: 'string', value: 'target 2' },
+        },
+      ]
+    )
+    expect(singleBaseMultiTarget.hasAttempts).toBe(true)
+    expect(
+      singleBaseMultiTarget.rows.map(row => [
+        row.attemptLabel,
+        row.baseItem?.id ?? null,
+        row.targetItem?.id ?? null,
+      ])
+    ).toEqual([
+      ['Trial 1', 'b-single', 't-1'],
+      ['Trial 2', null, 't-2'],
+    ])
+
+    const metaPairing = pairCompareMetadataRows({
+      id: 'extras:agent_execution',
+      key: 'agent_execution',
+      sharedValue: null,
+      rows: [
+        {
+          id: 'b-r1',
+          runID: 'run-base',
+          label: 'gpt-5',
+          isBase: true,
+          qualifier: '#1',
+          value: { kind: 'string', value: 'w1' },
+        },
+        {
+          id: 'b-r3',
+          runID: 'run-base',
+          label: 'gpt-5',
+          isBase: true,
+          qualifier: '#3',
+          value: { kind: 'string', value: 'w3' },
+        },
+        {
+          id: 't-r1',
+          runID: 'run-target',
+          label: 'claude-sonnet',
+          isBase: false,
+          qualifier: '#1',
+          value: { kind: 'string', value: 'c1' },
+        },
+        {
+          id: 't-r2',
+          runID: 'run-target',
+          label: 'claude-sonnet',
+          isBase: false,
+          qualifier: '#2',
+          value: { kind: 'string', value: 'c2' },
+        },
+        {
+          id: 't-r3',
+          runID: 'run-target',
+          label: 'claude-sonnet',
+          isBase: false,
+          qualifier: '#3',
+          value: { kind: 'string', value: 'c3' },
+        },
+      ],
+    })
+    expect(
+      metaPairing.entries.map(entry =>
+        entry.kind === 'pair'
+          ? [entry.qualifier, entry.baseRow.id, entry.targetRow.id]
+          : [entry.row.qualifier ?? null, null, entry.row.id]
+      )
+    ).toEqual([
+      ['#1', 'b-r1', 't-r1'],
+      ['#2', null, 't-r2'],
+      ['#3', 'b-r3', 't-r3'],
+    ])
+  })
+
+  it('pairs Compare step items by repeat attempt and reports diffable status cleanly', () => {
+    const paired = pairCompareStepItems(
+      [
+        {
+          id: 'b1',
+          runID: 'run-base',
+          isBase: true,
+          trialLabel: '#1',
+          value: { kind: 'string', value: 'step out 1' },
+        },
+        {
+          id: 'b3',
+          runID: 'run-base',
+          isBase: true,
+          trialLabel: '#3',
+          value: { kind: 'string', value: 'step out 3' },
+        },
+        {
+          id: 't1',
+          runID: 'run-target',
+          isBase: false,
+          trialLabel: '#1',
+          value: { kind: 'string', value: 'step out 1 target' },
+        },
+        {
+          id: 't2',
+          runID: 'run-target',
+          isBase: false,
+          trialLabel: '#2',
+          value: { kind: 'string', value: 'step out 2 target' },
+        },
+        {
+          id: 't3',
+          runID: 'run-target',
+          isBase: false,
+          trialLabel: '#3',
+          value: { kind: 'string', value: 'step out 3' },
+        },
+      ],
+      'output'
+    )
+
+    expect(paired.hasAttempts).toBe(true)
+    expect(paired.hasBothSides).toBe(true)
+    expect(paired.canDiff).toBe(true)
+    expect(paired.hasDiffs).toBe(true)
+    expect(
+      paired.entries.map(entry =>
+        entry.kind === 'pair'
+          ? [
+              entry.attemptLabel,
+              entry.baseItem.id,
+              entry.targetItem.id,
+              entry.diff.kind,
+            ]
+          : [entry.attemptLabel, entry.side, entry.item.id]
+      )
+    ).toEqual([
+      ['#1', 'b1', 't1', 'diff'],
+      ['#2', 'target', 't2'],
+      ['#3', 'b3', 't3', 'identical'],
+    ])
+
+    const single = pairCompareStepItems(
+      [
+        {
+          id: 'b-only',
+          runID: 'run-base',
+          isBase: true,
+          trialLabel: null,
+          value: { kind: 'string', value: 'same' },
+        },
+        {
+          id: 't-only',
+          runID: 'run-target',
+          isBase: false,
+          trialLabel: null,
+          value: { kind: 'string', value: 'same' },
+        },
+      ],
+      'input'
+    )
+    expect(single.hasAttempts).toBe(false)
+    expect(single.canDiff).toBe(true)
+    expect(single.hasDiffs).toBe(false)
+    expect(single.entries).toHaveLength(1)
+    expect(single.entries[0]?.attemptLabel).toBeNull()
   })
 })

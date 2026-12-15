@@ -268,7 +268,7 @@
      bottom. The footer (when present) spans the full content width
      -- main + detail + the resizer between them. */
   .page-layout__content {
-    @apply relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden;
+    @apply relative flex min-h-0 min-w-0 flex-1 flex-col overflow-clip;
   }
 
   /* The region that hosts main (solo) or main+detail (split). Same
@@ -279,7 +279,7 @@
       region supplies horizontal spacing around Main/Details. No bottom
       pad — panels sit flush against the page footer. */
   .page-layout__region {
-    @apply flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden;
+    @apply flex min-h-0 min-w-0 flex-1 flex-col overflow-clip;
     padding-inline: var(--layout-gap);
   }
 
@@ -289,7 +289,7 @@
   }
 
   .page-layout__main-chrome {
-    @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border-0;
+    @apply flex h-full min-h-0 min-w-0 flex-col overflow-clip rounded-xl border-0;
     background-color: var(--main-surface);
   }
 </style>

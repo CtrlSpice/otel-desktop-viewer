@@ -41,3 +41,36 @@ it('leaves closed native descendants unread and bounds wide expansions', async (
   await fireEvent.click(screen.getByRole('button', { name: 'Expand huge' }))
   expect(read).toHaveBeenCalledTimes(100)
 })
+
+it('indents native container closing braces cleanly and renders scalar leaves inline', async () => {
+  const view = render(DetailProperty, {
+    fieldName: 'environment_setup',
+    fieldType: 'map',
+    typedValue: {
+      kind: 'map',
+      value: [
+        {
+          key: 'started_at',
+          value: { kind: 'string', value: '2026-05-05T04:10:26Z' },
+        },
+      ],
+    },
+  })
+
+  const closeBrace = view.container.querySelector('.native-value-close')
+  expect(closeBrace).not.toBeNull()
+  expect(closeBrace).toHaveTextContent('}')
+  expect(closeBrace).not.toHaveAttribute('hidden')
+
+  const leaf = view.container.querySelector('.native-value-leaf')
+  expect(leaf).not.toBeNull()
+  expect(leaf?.textContent).toContain('started_at:')
+  expect(leaf?.textContent).toContain('2026-05-05T04:10:26Z')
+
+  await fireEvent.click(
+    screen.getByRole('button', { name: 'Collapse environment_setup' })
+  )
+  expect(closeBrace).toHaveAttribute('hidden')
+
+  view.unmount()
+})

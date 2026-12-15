@@ -551,9 +551,30 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
   ).toHaveCount(1)
 
+  // Single-run uses a single DetailBubble ("Result") with inline input and zero nested tabs/summaries.
+  const detailsRegion = page.getByRole('region', {
+    name: 'Evaluation details',
+  })
+  await expect(detailsRegion.getByRole('tab')).toHaveCount(0)
+  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(
+    detailsRegion.getByRole('table', { name: 'Test case fields' })
+  ).toContainText('Debug DNS retry timeout')
+
   // Keyboard-only tagging and note saving inside Detail pane.
   const detailsTable = page.getByRole('table', { name: 'Local annotations' })
+  await expect(
+    detailsTable.locator('.detail-pair__value--clamped')
+  ).toHaveCount(0)
   await detailsTable.getByRole('button', { name: 'add tag' }).click()
+  const tagSurface = detailsTable.locator('.eval-tag-input-surface')
+  await expect(tagSurface).toHaveCSS('height', '32px')
   const tagInput = detailsTable.getByRole('textbox', { name: 'Add local tag' })
   await tagInput.fill('Bad Grader')
   await tagInput.press('Enter')
@@ -562,9 +583,34 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   const noteInput = detailsTable.getByRole('textbox', {
     name: 'Local triage note',
   })
+  await expect(
+    detailsTable.locator('.detail-property__card.item-state')
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(1)
+  await expect(detailsTable.locator('.eval-note-surface')).not.toHaveClass(
+    /eval-note-surface--multiline/
+  )
   await noteInput.fill('Confirmed DNS retry regression')
   await noteInput.press('Enter')
   await expect(detailsTable.getByText('saved')).toBeVisible()
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(1)
+
+  const okRow = grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
+  await okRow.click()
+  await expect(
+    detailsTable.locator('.detail-property__card.item-state')
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy tags' })
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(0)
+  await timeoutRow.click()
 
   const singleRunDetailAxe = await new AxeBuilder({ page })
     .include('#app')
@@ -584,6 +630,21 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await expect(compareAnnotations).toContainText('local · across 2 runs')
   await expect(compareAnnotations).toContainText('bad grader')
 
+  const compareRegion = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+  await expect(compareRegion.getByRole('tab')).toHaveCount(0)
+  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(1)
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Results')
+  await expect(
+    compareRegion.getByRole('table', { name: 'Test case input' })
+  ).toContainText('Debug DNS retry timeout')
+
   await page.getByRole('button', { name: 'Outcomes', exact: true }).click()
   const outcomesPopover = page.getByRole('group', { name: 'Outcomes options' })
   await expect(
@@ -592,6 +653,10 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await expect(
     outcomesPopover.getByRole('button', { name: 'Local tag bad grader [1]' })
   ).toBeVisible()
+  await expect(candRunCard.locator('.eval-run-card__inline-action')).toHaveCSS(
+    'opacity',
+    '0'
+  )
 
   const compareAxe = await new AxeBuilder({ page }).include('#app').analyze()
   expect(compareAxe.violations).toEqual([])
