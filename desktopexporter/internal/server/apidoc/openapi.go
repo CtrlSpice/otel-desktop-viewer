@@ -302,20 +302,7 @@ func OpenAPIDocument() map[string]any {
 			"503": apiResponse("Evaluation store is unavailable.", "application/json", evalImportErrSchema),
 		},
 	}}
-	arrowMethods := []string{
-		"searchAttributeMatches", "getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID",
-		"getFieldValueCompletions", "discoverTelemetry", "getMetricView", "getMetricAggregateView", "getCrossServiceMetricAggregate", "getMetric", "getMetricSeriesOrder", "getMetricSeries",
-		"getTraceView", "getSpan", "getTraceColumnPreviews", "searchLogPage", "getLog", "getTraceLogSummaries", "getSpanLogs",
-		"searchTraceSummaries", "searchMetricSummaries", "searchLogSummaries", "aggregateLogs",
-		"getEvalAttributeDefinitions",
-		"searchEvalRunSummaries",
-		"getEvalRunView",
-		"getEvalCase",
-		"getEvalStep",
-		"getEvalDatasetOverview",
-		"getEvalDatasetCaseOutcomes",
-		"getEvalStepErrorFacets",
-	}
+	arrowMethods := rpc.ArrowMethods()
 	arrowSuccess := apiResponse("Arrow IPC stream; Cache-Control: no-store. Discard interrupted streams.", rpc.ArrowStreamContentType, map[string]any{"type": "string", "format": "binary"})
 	arrowSuccess["headers"] = map[string]any{"X-Arrow-Rows": map[string]any{"description": "Expected total row count; validate the complete stream.", "schema": map[string]any{"type": "integer", "minimum": 0}}}
 	paths["/api/data/{method}"] = map[string]any{"post": map[string]any{

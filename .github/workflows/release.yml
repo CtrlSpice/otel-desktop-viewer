@@ -240,7 +240,11 @@ jobs:
             exit 1
           fi
           export OTEL_DESKTOP_PREBUILT_BINARY="${bins[0]}"
-          export OTEL_DESKTOP_VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export OTEL_DESKTOP_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export OTEL_DESKTOP_VERSION="0.0.0"
+          fi
           npm run package --prefix desktop
 
       - name: Verify signed and notarized macOS desktop app

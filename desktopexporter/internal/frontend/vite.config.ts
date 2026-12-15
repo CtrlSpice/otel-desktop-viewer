@@ -95,9 +95,6 @@ export default defineConfig({
     svelte(),
     svelteTesting({ autoCleanup: false }),
   ],
-  define: {
-    __VITEST__: Boolean(process.env.VITEST),
-  },
   cacheDir: process.env.VIEWER_VITE_CACHE_DIR || 'node_modules/.vite',
   resolve: {
     alias: {

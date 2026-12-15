@@ -236,7 +236,6 @@
   bind:this={navEl}
   aria-label="Primary"
   class="primary-navigation tabs flex-nowrap overflow-x-auto"
-  class:primary-navigation--five={items.length > 4}
   class:primary-navigation--compact={compact}
   class:primary-navigation--all-icons={allIcons}
   data-measured={measured ? 'true' : undefined}
@@ -407,13 +406,13 @@
   }
 
   @container primary-nav (width < 42rem) {
-    .primary-navigation--five:not([data-measured='true']):not(
+    .primary-navigation:not([data-measured='true']):not(
         :global([data-measuring])
       ) {
       overflow: visible;
     }
 
-    .primary-navigation--five:not([data-measured='true']):not(
+    .primary-navigation:not([data-measured='true']):not(
         :global([data-measuring])
       )
       .tab:not([aria-current='page'])
@@ -421,7 +420,7 @@
       @apply sr-only;
     }
 
-    .primary-navigation--five:not([data-measured='true']):not(
+    .primary-navigation:not([data-measured='true']):not(
         :global([data-measuring])
       )
       .tab:not([aria-current='page']) {
@@ -431,50 +430,13 @@
       gap: 0;
     }
 
-    .primary-navigation--five:not([data-measured='true']):not(
+    .primary-navigation:not([data-measured='true']):not(
         :global([data-measuring])
       )
       .tab:not([aria-current='page']).tooltip::before,
-    .primary-navigation--five:not([data-measured='true']):not(
+    .primary-navigation:not([data-measured='true']):not(
         :global([data-measuring])
       )
-      .tab:not([aria-current='page']).tooltip::after {
-      display: block;
-    }
-  }
-
-  @container primary-nav (width < 34rem) {
-    .primary-navigation:not(.primary-navigation--five):not(
-        [data-measured='true']
-      ):not(:global([data-measuring])) {
-      overflow: visible;
-    }
-
-    .primary-navigation:not(.primary-navigation--five):not(
-        [data-measured='true']
-      ):not(:global([data-measuring]))
-      .tab:not([aria-current='page'])
-      :is(.primary-navigation__label, .primary-navigation__count) {
-      @apply sr-only;
-    }
-
-    .primary-navigation:not(.primary-navigation--five):not(
-        [data-measured='true']
-      ):not(:global([data-measuring]))
-      .tab:not([aria-current='page']) {
-      padding-inline: 0.625rem;
-      min-width: var(--control-target-size);
-      justify-content: center;
-      gap: 0;
-    }
-
-    .primary-navigation:not(.primary-navigation--five):not(
-        [data-measured='true']
-      ):not(:global([data-measuring]))
-      .tab:not([aria-current='page']).tooltip::before,
-    .primary-navigation:not(.primary-navigation--five):not(
-        [data-measured='true']
-      ):not(:global([data-measuring]))
       .tab:not([aria-current='page']).tooltip::after {
       display: block;
     }

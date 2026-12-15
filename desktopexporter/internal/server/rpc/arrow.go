@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -112,6 +114,11 @@ var arrowDispatch = map[string]arrowMethodHandler{
 	"searchTraceSummaries":                  arrowSearchSummaries(spans.SearchArrow),
 	"searchMetricSummaries":                 arrowSearchSummaries(metrics.SearchArrow),
 	"searchLogSummaries":                    arrowSearchSummaries(logs.SearchArrow),
+}
+
+// ArrowMethods returns the registered /api/data/{method} method names in sorted order.
+func ArrowMethods() []string {
+	return slices.Sorted(maps.Keys(arrowDispatch))
 }
 
 func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMessage) (*arrowread.Result, error) {

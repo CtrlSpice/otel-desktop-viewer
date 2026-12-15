@@ -74,7 +74,7 @@ cask "otel-desktop-viewer" do
   end
 
   name "OTel Desktop Viewer"
-  desc "Friendly OpenTelemetry desktop app for traces, metrics, and logs"
+  desc "Friendly OpenTelemetry desktop app for traces, metrics, logs, and evals"
   homepage "https://github.com/CtrlSpice/otel-desktop-viewer"
 ${livecheckBlock}
   caveats <<~EOS

@@ -137,7 +137,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	run1 := ingestRun("eval-1", "Run One", "claude-sonnet-4-6", "out-1", 1.0, true)
 	run2 := ingestRun("eval-2", "Run Two", "claude-opus-4-7", "out-2", negZero, false)
 
-	// Legacy unapproved REST run endpoints must not exist in EVALS=1 either.
+	// Legacy unapproved REST run endpoints must not exist.
 	for _, path := range []string{"/api/evals/runs", "/api/evals/runs/" + run1} {
 		w := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -467,7 +467,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	require.NotEmpty(t, emptyReader.Schema().FieldIndices("durationSource"))
 	emptyReader.Release()
 
-	// Verify OpenAPI /api/data/{method} advertises overview Arrow methods when Evals are built.
+	// Verify OpenAPI /api/data/{method} advertises overview Arrow methods.
 	openAPI := apidoc.OpenAPIDocument()
 	dataMethodParam := openAPI["paths"].(map[string]any)["/api/data/{method}"].(map[string]any)["post"].(map[string]any)["parameters"].([]any)[0].(map[string]any)
 	enumMethods := dataMethodParam["schema"].(map[string]any)["enum"].([]string)

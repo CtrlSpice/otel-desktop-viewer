@@ -67,6 +67,8 @@ Each record keeps its received Resource (telemetry source) and Scope
 | `eval_records` | Received Evaluation Experiment batches with summary grades, Cases, Results and Grades. |
 | `eval_step_rows` | Flat Evaluation Step scalar rows linked to their Experiment, Case and Result. |
 | `eval_step_payloads` | On-demand `VARIANT` payloads (`input`, `output`, `extras`) for Evaluation Steps. |
+| `eval_tags` | Local tags attached to Evaluation Experiments and Cases. |
+| `eval_notes` | Local notes attached to Evaluation Experiments and Cases. |
 
 Views expose children, series and latest revisions as `events`, `links`, `metrics`, `metric_series`, `metric_datapoints`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
@@ -180,6 +182,7 @@ The server delegates protocol and settings work across these packages:
   ([`traces.go`](../desktopexporter/internal/server/rpc/traces.go),
   [`logs.go`](../desktopexporter/internal/server/rpc/logs.go),
   [`metrics.go`](../desktopexporter/internal/server/rpc/metrics.go),
+  [`evals.go`](../desktopexporter/internal/server/rpc/evals.go),
   [`discovery.go`](../desktopexporter/internal/server/rpc/discovery.go),
   [`home_discovery.go`](../desktopexporter/internal/server/rpc/home_discovery.go),
   [`attribute_search.go`](../desktopexporter/internal/server/rpc/attribute_search.go),
@@ -250,6 +253,7 @@ exposes `telemetryAPI` and handles statistics and import-configuration calls.
 Request groups live in [`trace-service.ts`](../desktopexporter/internal/frontend/src/services/signals/trace-service.ts),
 [`log-service.ts`](../desktopexporter/internal/frontend/src/services/signals/log-service.ts),
 [`metric-service.ts`](../desktopexporter/internal/frontend/src/services/signals/metric-service.ts),
+[`eval-service.ts`](../desktopexporter/internal/frontend/src/services/signals/eval-service.ts),
 [`discovery-service.ts`](../desktopexporter/internal/frontend/src/services/discovery/discovery-service.ts) and
 [`attribute-search-service.ts`](../desktopexporter/internal/frontend/src/services/discovery/attribute-search-service.ts).
 [`telemetry-request.ts`](../desktopexporter/internal/frontend/src/services/telemetry-request.ts)

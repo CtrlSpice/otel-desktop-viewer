@@ -41,6 +41,7 @@ import {
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
   sameOrigin,
+  verifyViewerOriginRequest,
 } from './runtime-policy.js'
 
 const APP_NAME = 'OTel Desktop Viewer'
@@ -191,18 +192,9 @@ async function verifyViewerOrigin(
   origin: string,
   signal: AbortSignal
 ): Promise<void> {
-  const combined = AbortSignal.any([
-    signal,
-    AbortSignal.timeout(VIEWER_VERIFY_TIMEOUT_MS),
-  ])
-  const res = await fetch(`${origin}/api/import-config`, {
-    signal: combined,
-    redirect: 'error',
+  await verifyViewerOriginRequest(origin, signal, {
+    timeoutMs: VIEWER_VERIFY_TIMEOUT_MS,
   })
-
-  if (!res.ok) {
-    throw new Error(`Viewer verification endpoint returned HTTP ${res.status}.`)
-  }
 }
 
 function configureDefaultSession(): void {

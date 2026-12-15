@@ -155,4 +155,14 @@ func TestOpenAPIBundleAndIndividualOperations(t *testing.T) {
 	rpcResponses := bundle["paths"].(map[string]any)["/rpc"].(map[string]any)["post"].(map[string]any)["responses"].(map[string]any)
 	require.Contains(t, rpcResponses, "403")
 	assert.Contains(t, rpcResponses["403"].(map[string]any)["content"], "text/plain")
+
+	dataParam := bundle["paths"].(map[string]any)["/api/data/{method}"].(map[string]any)["post"].(map[string]any)["parameters"].([]any)[0].(map[string]any)
+	rawEnum := dataParam["schema"].(map[string]any)["enum"].([]any)
+	gotMethods := make([]string, len(rawEnum))
+	for i, v := range rawEnum {
+		gotMethods[i] = v.(string)
+	}
+	require.Equal(t, rpc.ArrowMethods(), gotMethods)
+	require.NotContains(t, gotMethods, "getCrossServiceMetricAggregate")
+	require.NotContains(t, gotMethods, "aggregateLogs")
 }

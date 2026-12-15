@@ -172,6 +172,19 @@ func TestParseEvalImportHTTPResponseCountsPartialAcceptance(t *testing.T) {
 	}
 }
 
+func TestParseEvalImportHTTPResponseReports404EndpointMessage(t *testing.T) {
+	t.Parallel()
+	resp := &http.Response{
+		StatusCode: http.StatusNotFound,
+		Status:     "404 Not Found",
+		Body:       io.NopCloser(strings.NewReader("404 page not found")),
+	}
+	accepted, issues, err := parseEvalImportHTTPResponse(resp)
+	require.NoError(t, err)
+	assert.Equal(t, 0, accepted)
+	assert.Equal(t, []string{"viewer does not expose /api/evals/import (check --endpoint or viewer version)"}, issues)
+}
+
 type endlessTokenReader struct {
 	prefix []byte
 	fill   byte

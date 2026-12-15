@@ -131,6 +131,9 @@ function decodePngRgba(pngBuffer: Buffer): SpriteImage {
     }
 
     if (type === 'IHDR') {
+      if (sawIhdr) {
+        throw new Error('Duplicate IHDR chunk in Lulu sprite.')
+      }
       if (length !== 13) {
         throw new Error('Invalid IHDR length in Lulu sprite.')
       }
@@ -157,6 +160,9 @@ function decodePngRgba(pngBuffer: Buffer): SpriteImage {
       }
       sawIhdr = true
     } else if (type === 'IDAT') {
+      if (!sawIhdr) {
+        throw new Error('IDAT chunk encountered before IHDR in Lulu sprite.')
+      }
       idatChunks.push(data)
     } else if (type === 'IEND') {
       sawIend = true

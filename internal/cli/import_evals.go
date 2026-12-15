@@ -542,7 +542,7 @@ func parseEvalImportHTTPResponse(resp *http.Response) (int, []string, error) {
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		return 0, []string{"running viewer does not have Evals enabled"}, nil
+		return 0, []string{"viewer does not expose /api/evals/import (check --endpoint or viewer version)"}, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errPayload struct {

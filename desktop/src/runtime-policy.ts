@@ -31,7 +31,88 @@ export type RestartSenderOptions = {
   trustedOrigin: string | null
 }
 
+export type ImportConfigPayload = {
+  otlpHttpPort: number
+}
+
+export type ViewerVerifyOptions = {
+  timeoutMs?: number
+  fetchFn?: typeof fetch
+}
+
 const MAX_EXTERNAL_URL_LENGTH = 2048
+const PORT_MIN = 1
+const PORT_MAX = 65535
+const DEFAULT_VIEWER_VERIFY_TIMEOUT_MS = 5_000
+const INVALID_IMPORT_CONFIG_ERROR =
+  'The bundled viewer returned an invalid import-config payload.'
+
+export function isValidImportConfigPayload(
+  value: unknown
+): value is ImportConfigPayload {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'otlpHttpPort' in value &&
+    typeof value.otlpHttpPort === 'number' &&
+    Number.isInteger(value.otlpHttpPort) &&
+    value.otlpHttpPort >= PORT_MIN &&
+    value.otlpHttpPort <= PORT_MAX
+  )
+}
+
+function isTimeoutError(cause: unknown): boolean {
+  return (
+    (cause instanceof DOMException || cause instanceof Error) &&
+    cause.name === 'TimeoutError'
+  )
+}
+
+export async function verifyViewerOriginRequest(
+  origin: string,
+  signal: AbortSignal,
+  options: ViewerVerifyOptions = {}
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_VIEWER_VERIFY_TIMEOUT_MS
+  const fetchFn = options.fetchFn ?? fetch
+  const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+
+  let res: Response
+  try {
+    res = await fetchFn(`${origin}/api/import-config`, {
+      signal: combined,
+      redirect: 'error',
+    })
+  } catch (err) {
+    if (!signal.aborted && (combined.aborted || isTimeoutError(err))) {
+      throw new Error('Timed out verifying the bundled viewer endpoint.')
+    }
+    throw err
+  }
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`Viewer verification endpoint returned HTTP ${res.status}.`)
+  }
+
+  let payload: unknown
+  try {
+    payload = await res.json()
+  } catch (err) {
+    if (!signal.aborted && (combined.aborted || isTimeoutError(err))) {
+      throw new Error('Timed out verifying the bundled viewer endpoint.')
+    }
+    if (signal.aborted) {
+      throw err
+    }
+    throw new Error(INVALID_IMPORT_CONFIG_ERROR)
+  }
+
+  if (!isValidImportConfigPayload(payload)) {
+    throw new Error(INVALID_IMPORT_CONFIG_ERROR)
+  }
+}
 
 export function sameOrigin(
   rawUrl: string,

@@ -129,9 +129,11 @@ release:
   header: |
     ## Before you upgrade
 
-    At startup, the viewer checks the database schema. Supported forward upgrades
-    run in one transaction. Unsupported versions or invalid schema metadata stop
-    startup without resetting the database.
+    At startup, the viewer checks the database schema. Standard migrations commit
+    in one DuckDB transaction, whereas schema 30 runs in bounded, checkpointed,
+    resumable stages without resetting or losing existing data. Unsupported
+    versions or invalid schema metadata stop startup without resetting the
+    database.
 
     **This release uses schema 30.** Automatic forward upgrades run from baseline
     schema 27. Pre-27 databases and databases newer than schema 30 cannot open. To

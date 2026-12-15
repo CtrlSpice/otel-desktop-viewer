@@ -63,11 +63,26 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
                 dataPointCount: 0,
                 lastReceived: null,
               },
+              evals: {
+                runCount: 0,
+                caseCount: 0,
+                resultCount: 0,
+                errorCount: 0,
+                lastReceived: null,
+              },
               rejections: [],
             }
           : method === 'discoverTelemetry'
             ? { rows: [], truncated: false }
-            : []
+            : method === 'getEvalStepErrorFacets'
+              ? {
+                  totalFailingSteps: 0,
+                  totalAffectedCases: 0,
+                  toolFacets: [],
+                  errorPatterns: [],
+                  matches: [],
+                }
+              : []
       await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     })
     await page.goto('/?time=all')
