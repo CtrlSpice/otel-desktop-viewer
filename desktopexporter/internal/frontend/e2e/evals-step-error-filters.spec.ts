@@ -1623,11 +1623,9 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
     `tr[data-eval-compare-row-id="case:${baseCaseID}"]`
   )
 
-  // Case level defaults immediately to Trial 1 inside the Trial picker and switches cleanly to Trial 2.
-  const trialPicker = compareRegion.getByRole('button', {
-    name: 'Selected trial for comparison',
-  })
-  await expect(trialPicker).toContainText('Trial 1')
+  // Case level defaults immediately to Trial 1 inside the Trial stepper and steps cleanly to Trial 2.
+  const trialPos = compareRegion.getByLabel('Trial 1 of 2')
+  await expect(trialPos).toContainText('[1/2 trials]')
   const extrasGroup = compareRegion.getByRole('group', {
     name: 'agent_execution',
   })
@@ -1635,12 +1633,9 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   await expect(extrasGroup).toContainText('base-worker-1')
   await expect(extrasGroup).toContainText('cand-worker-1')
 
-  await trialPicker.click()
-  await page
-    .getByRole('group', { name: 'Comparison trial options' })
-    .getByRole('button', { name: 'Trial 2' })
-    .click()
-  await expect(trialPicker).toContainText('Trial 2')
+  await compareRegion.getByRole('button', { name: 'Next trial' }).click()
+  const trial2Pos = compareRegion.getByLabel('Trial 2 of 2')
+  await expect(trial2Pos).toContainText('[2/2 trials]')
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(2)
   await expect(extrasGroup.locator('.eval-diff')).toHaveCount(0)
   await expect(extrasGroup).not.toContainText('(base)')
@@ -1676,12 +1671,12 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   }
   expect(headerControlGeom.tabCount).toBe(0)
 
-  // Switching Results header to Unified diff shows Trial 2's clean monospace diff with no noisy header bar.
+  // Switching Comparison header to Unified diff shows Trial 2's clean monospace diff with no noisy header bar.
   await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff__unified-head')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(1)
-  await expect(trialPicker).toContainText('Trial 2')
+  await expect(trial2Pos).toContainText('[2/2 trials]')
   await expect(extrasGroup).toContainText('base-worker-2')
   await expect(extrasGroup).toContainText('cand-worker-2')
 

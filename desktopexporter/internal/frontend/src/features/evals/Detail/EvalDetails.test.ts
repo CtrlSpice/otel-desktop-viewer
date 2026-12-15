@@ -899,7 +899,16 @@ describe('EvalDetails component', () => {
     expect(within(metadataTable).queryByText('gpt-5')).toBeNull()
     expect(within(metadataTable).queryByText('codex-cli')).toBeNull()
 
-    // Section order inside Result: Graders -> Input -> Output -> Target -> Test case metadata.
+    // Section order inside Result: Graders -> Input -> Output -> Target -> Test case metadata -> Local annotations.
+    const annotationsTable = within(resultBody).getByRole('table', {
+      name: 'Local annotations',
+    })
+    expect(
+      Boolean(
+        metadataTable.compareDocumentPosition(annotationsTable) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     const resultTextOrder = resultBody.textContent ?? ''
     expect(
       resultTextOrder.indexOf('reward') >= 0 ||

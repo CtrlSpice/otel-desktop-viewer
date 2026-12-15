@@ -8,12 +8,14 @@
     layoutKey,
     assessments = false,
     unavailable = false,
+    minBodyRem,
   }: {
     storageKey: string
     label: string
     layoutKey?: string
     assessments?: boolean
     unavailable?: boolean
+    minBodyRem?: number
   } = $props()
 </script>
 
@@ -37,6 +39,7 @@
 <DetailStack
   label="Test details"
   {storageKey}
+  {minBodyRem}
   sections={[
     { id: 'details', content: detailsSection },
     ...(assessments

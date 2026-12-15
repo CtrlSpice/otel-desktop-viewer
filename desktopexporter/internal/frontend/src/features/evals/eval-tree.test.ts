@@ -54,6 +54,7 @@ import {
   MAX_EXPAND_ALL_STEPS,
   buildEvalColumnCatalog,
   buildEvalTreeRows,
+  buildRowColumnSpans,
   buildTreeConnectorMeta,
   caseOutcomeDot,
   columnOptionsForPicker,
@@ -3407,5 +3408,40 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(rows[1]!.inputPreview).toBe('{command: "pwd"}')
     expect(rows[2]!.id).toBe('case:c-1:step:m-2')
     expect(rows[2]!.inputPreview).toBeNull()
+  })
+
+  it('merges consecutive empty columns after Steps only for preview rows', () => {
+    const cols = ['steps', 'reward', 'passPowK', 'cost', 'duration']
+    const nonEmpty = new Set(['steps', 'cost'])
+    expect(
+      buildRowColumnSpans(
+        cols,
+        true,
+        c => c === 'steps',
+        c => !nonEmpty.has(c)
+      )
+    ).toEqual([
+      { col: 'steps', colspan: 3 },
+      { col: 'cost', colspan: 1 },
+      { col: 'duration', colspan: 1 },
+    ])
+
+    expect(
+      buildRowColumnSpans(
+        cols,
+        true,
+        c => c === 'steps',
+        c => c !== 'steps'
+      )
+    ).toEqual([{ col: 'steps', colspan: 5 }])
+
+    expect(
+      buildRowColumnSpans(
+        cols,
+        false,
+        c => c === 'steps',
+        c => !nonEmpty.has(c)
+      )
+    ).toEqual(cols.map(col => ({ col, colspan: 1 })))
   })
 })

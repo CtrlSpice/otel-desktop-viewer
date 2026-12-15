@@ -97,4 +97,42 @@ describe('stacked detail bubbles', () => {
     ).toHaveTextContent('Results')
     expect(button).toBeEnabled()
   })
+
+  it('aligns titleAction flush-left and keeps action right-aligned when hideLabel is set with titleAction', () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<p>Body content</p>',
+    }))
+    const titleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Trial 1</button>',
+    }))
+    const action = createRawSnippet(() => ({
+      render: () => '<button type="button">Diff mode</button>',
+    }))
+    const { container } = render(DetailBubble, {
+      label: 'Comparison',
+      hideLabel: true,
+      titleAction,
+      action,
+      children,
+    })
+
+    const bubble = container.querySelector('.detail-bubble')!
+    expect(bubble).toHaveClass('detail-bubble--hidden-label')
+    expect(bubble).toHaveClass('detail-bubble--has-title-action')
+
+    const titleActionWrap = container.querySelector<HTMLElement>(
+      '.detail-bubble__title-action'
+    )!
+    expect(titleActionWrap.style.left).toBe('var(--header-padding-inline)')
+    expect(titleActionWrap).toContainElement(
+      screen.getByRole('button', { name: 'Trial 1' })
+    )
+    expect(container.querySelector('.detail-bubble__action')).toContainElement(
+      screen.getByRole('button', { name: 'Diff mode' })
+    )
+    expect(
+      container.querySelector('.detail-bubble__heading--action')
+    ).not.toBeNull()
+    expect(screen.getByText('Comparison')).toHaveClass('sr-only')
+  })
 })

@@ -265,6 +265,7 @@
     id={sectionID}
     class="detail-bubble"
     class:detail-bubble--hidden-label={hideLabel}
+    class:detail-bubble--has-title-action={Boolean(titleAction && !unavailable)}
     class:detail-bubble--resizable={Boolean(stack)}
     class:detail-bubble--unavailable={unavailable}
     class:detail-bubble--contained={contained && expanded && !unavailable}
@@ -288,8 +289,12 @@
       </span>{/if}
     {#if titleAction && !unavailable}<div
         class="detail-bubble__title-action"
-        style:left={`calc(var(--header-padding-inline) + ${prefixWidth}px + 0.5rem)`}
-        style:max-width={`calc(100% - var(--header-padding-inline) * 2 - ${prefixWidth}px - ${actionWidth}px - 1rem)`}
+        style:left={hideLabel
+          ? 'var(--header-padding-inline)'
+          : `calc(var(--header-padding-inline) + ${prefixWidth}px + 0.5rem)`}
+        style:max-width={hideLabel
+          ? `calc(100% - var(--header-padding-inline) * 2 - ${actionWidth}px - ${action ? '0.5rem' : '0px'})`
+          : `calc(100% - var(--header-padding-inline) * 2 - ${prefixWidth}px - ${actionWidth}px - 1rem)`}
       >
         {@render titleAction()}
       </div>{/if}
@@ -393,10 +398,12 @@
   .detail-bubble__content {
     @apply px-0;
   }
-  .detail-bubble--hidden-label .detail-bubble__action {
+  .detail-bubble--hidden-label:not(.detail-bubble--has-title-action)
+    .detail-bubble__action {
     left: var(--header-padding-inline);
   }
-  .detail-bubble--hidden-label .detail-bubble__heading--action {
+  .detail-bubble--hidden-label:not(.detail-bubble--has-title-action)
+    .detail-bubble__heading--action {
     padding-inline-end: var(--header-padding-inline);
   }
 

@@ -1205,3 +1205,194 @@ func TestMigration030PreserveInsertionOrderAndByteBoundedTextBatch(t *testing.T)
 	require.NoError(t, db.QueryRow(`select current_setting('preserve_insertion_order')`).Scan(&afterApply))
 	require.True(t, afterApply, "applySchema must reset preserve_insertion_order after migrations complete")
 }
+
+func TestPreTurnStepIDSchema030UpgradesCleanlyThroughNewStore(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("early schema 30 without turn_step_id on eval_step_rows and eval_steps", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "early-v30.db")
+		s := newFileStore(t, path)
+		require.NoError(t, s.Close())
+
+		const (
+			expID    = "11111111-1111-1111-1111-111111111111"
+			resID    = "22222222-2222-2222-2222-222222222222"
+			caseID   = "33333333-3333-3333-3333-333333333333"
+			modelID  = "44444444-4444-4444-4444-444444444401"
+			toolID   = "44444444-4444-4444-4444-444444444402"
+			subID    = "44444444-4444-4444-4444-444444444403"
+			explicit = "44444444-4444-4444-4444-444444444404"
+		)
+
+		db := openMigrationDB(t, path)
+		_, err := db.Exec(fmt.Sprintf(`
+			drop view if exists eval_steps;
+			drop table if exists eval_step_rows;
+
+			create table eval_step_rows (
+				id uuid not null,
+				experiment_id uuid not null,
+				result_id uuid not null,
+				case_id uuid not null,
+				source_step_id varchar,
+				parent_step_id varchar,
+				ordinal ubigint,
+				step_order uinteger not null,
+				kind varchar,
+				name varchar,
+				status varchar,
+				error_message varchar,
+				observed_timestamp ubigint,
+				start_time ubigint,
+				end_time ubigint,
+				duration ubigint,
+				input_tokens ubigint,
+				output_tokens ubigint,
+				cache_tokens ubigint,
+				reasoning_tokens ubigint,
+				total_tokens ubigint,
+				cost double,
+				cost_currency varchar,
+				trace_id uuid,
+				span_id ubigint
+			);
+
+			create or replace view eval_steps as
+			select s.experiment_id, s.result_id, s.case_id, s.id,
+			       s.source_step_id, s.parent_step_id, s.ordinal, s.step_order,
+			       s.kind, s.name, s.status, s.error_message,
+			       p.input, p.output,
+			       s.observed_timestamp, s.start_time, s.end_time, s.duration,
+			       s.input_tokens, s.output_tokens, s.cache_tokens, s.reasoning_tokens,
+			       s.total_tokens, s.cost, s.cost_currency, s.trace_id, s.span_id,
+			       p.extras
+			from eval_step_rows s
+			left join eval_step_payloads p
+			  on p.experiment_id = s.experiment_id and p.step_id = s.id;
+
+			insert into eval_step_rows (
+				id, experiment_id, result_id, case_id, source_step_id, parent_step_id,
+				ordinal, step_order, kind, name, status
+			) values
+				('%s'::uuid, '%s'::uuid, '%s'::uuid, '%s'::uuid, 'm-1', null, 0, 0, 'model', 'gpt-5', 'ok'),
+				('%s'::uuid, '%s'::uuid, '%s'::uuid, '%s'::uuid, 't-1', '%s', 1, 1, 'tool', 'bash', 'ok'),
+				('%s'::uuid, '%s'::uuid, '%s'::uuid, '%s'::uuid, 't-sub', null, 2, 2, 'tool', 'delegate', 'ok'),
+				('%s'::uuid, '%s'::uuid, '%s'::uuid, '%s'::uuid, 't-exp', '%s', 3, 3, 'tool', 'read', 'ok');
+
+			insert into eval_step_payloads (experiment_id, step_id, input, output, extras) values
+				('%s'::uuid, '%s'::uuid, '{}'::json::variant, 'ok'::variant, '{"turn_step_id":"%s"}'::json::variant);
+		`,
+			modelID, expID, resID, caseID,
+			toolID, expID, resID, caseID, modelID,
+			subID, expID, resID, caseID,
+			explicit, expID, resID, caseID, subID,
+			expID, explicit, modelID,
+		))
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		upgraded, err := NewStore(ctx, path, zap.NewNop())
+		require.NoError(t, err)
+		require.Equal(t, SchemaOK, upgraded.SchemaCompatibility())
+
+		require.NoError(t, upgraded.WithDBRead(func(rdb *sql.DB) error {
+			var version int
+			require.NoError(t, rdb.QueryRow(schema.ReadVersionQuery).Scan(&version))
+			require.Equal(t, schema.Version, version)
+
+			var viewCols int
+			require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_columns()
+				where schema_name = 'main' and table_name = 'eval_steps' and column_name = 'turn_step_id'`).Scan(&viewCols))
+			require.Equal(t, 1, viewCols)
+
+			var toolParent, toolTurn sql.NullString
+			require.NoError(t, rdb.QueryRow(`select parent_step_id, turn_step_id from eval_steps where id = ?::uuid`, toolID).Scan(&toolParent, &toolTurn))
+			require.False(t, toolParent.Valid, "legacy model parent_step_id should lift to null")
+			require.Equal(t, modelID, toolTurn.String)
+
+			var expParent, expTurn sql.NullString
+			require.NoError(t, rdb.QueryRow(`select parent_step_id, turn_step_id from eval_steps where id = ?::uuid`, explicit).Scan(&expParent, &expTurn))
+			require.Equal(t, subID, expParent.String)
+			require.Equal(t, modelID, expTurn.String)
+			return nil
+		}))
+		require.NoError(t, upgraded.Close())
+
+		// Reopening must succeed without errors and match fresh schema column order.
+		reopened, err := NewStore(ctx, path, zap.NewNop())
+		require.NoError(t, err)
+		require.NoError(t, reopened.Close())
+
+		freshPath := filepath.Join(t.TempDir(), "fresh-v30.db")
+		fresh, err := NewStore(ctx, freshPath, zap.NewNop())
+		require.NoError(t, err)
+		require.NoError(t, fresh.Close())
+
+		freshOpen := openMigrationDB(t, freshPath)
+		afterOpen := openMigrationDB(t, path)
+		const colQuery = `select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
+			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`
+		var expected, actual string
+		require.NoError(t, freshOpen.QueryRow(colQuery).Scan(&expected))
+		require.NoError(t, afterOpen.QueryRow(colQuery).Scan(&actual))
+		require.JSONEq(t, expected, actual)
+	})
+
+	t.Run("mid-reclaim v29 to v30 resume without turn_step_id", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "mid-reclaim-pre-turn.db")
+		s := newFileStore(t, path)
+		require.NoError(t, s.Close())
+
+		db := openMigrationDB(t, path)
+		_, err := db.Exec(`
+			drop view if exists eval_steps;
+			drop table if exists eval_step_rows;
+			create table eval_step_rows (
+				id uuid not null,
+				experiment_id uuid not null,
+				result_id uuid not null,
+				case_id uuid not null,
+				source_step_id varchar,
+				parent_step_id varchar,
+				ordinal ubigint,
+				step_order uinteger not null,
+				kind varchar,
+				name varchar,
+				status varchar,
+				error_message varchar,
+				observed_timestamp ubigint,
+				start_time ubigint,
+				end_time ubigint,
+				duration ubigint,
+				input_tokens ubigint,
+				output_tokens ubigint,
+				cache_tokens ubigint,
+				reasoning_tokens ubigint,
+				total_tokens ubigint,
+				cost double,
+				cost_currency varchar,
+				trace_id uuid,
+				span_id ubigint
+			);
+			create table _mig30_reclaim_started (stage varchar not null);
+			insert into _mig30_reclaim_started values ('postings');
+			update schema_meta set version = 29;
+		`)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		resumed, err := NewStore(ctx, path, zap.NewNop())
+		require.NoError(t, err)
+		require.Equal(t, SchemaOK, resumed.SchemaCompatibility())
+		require.NoError(t, resumed.WithDBRead(func(rdb *sql.DB) error {
+			var version, cols int
+			require.NoError(t, rdb.QueryRow(schema.ReadVersionQuery).Scan(&version))
+			require.Equal(t, schema.Version, version)
+			require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_columns()
+				where schema_name = 'main' and table_name = 'eval_steps' and column_name = 'turn_step_id'`).Scan(&cols))
+			require.Equal(t, 1, cols)
+			return nil
+		}))
+		require.NoError(t, resumed.Close())
+	})
+}

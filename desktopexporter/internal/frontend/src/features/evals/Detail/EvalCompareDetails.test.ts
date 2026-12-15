@@ -389,8 +389,17 @@ describe('EvalCompareDetails', () => {
       name: 'Evaluation comparison details',
     })
     expect(detailRegion).toHaveClass('detail-stack')
-    const bubbleEl = detailRegion.querySelector('.detail-bubble')
-    expect(bubbleEl).not.toBeNull()
+    const bubbles = detailRegion.querySelectorAll('.detail-bubble')
+    expect(bubbles).toHaveLength(1)
+    expect(
+      detailRegion.querySelector('[data-detail-section="comparison"]')
+    ).toBeNull()
+    const bubbleEl = bubbles[0]!
+    expect(
+      bubbleEl.querySelector(
+        '.detail-bubble__title-action .eval-detail-run-picker__static'
+      )
+    ).toHaveTextContent('vs claude-sonnet')
     expect(screen.queryAllByRole('tab')).toHaveLength(0)
     expect(
       within(detailRegion).queryByLabelText('Compared runs legend')
@@ -2296,6 +2305,12 @@ describe('EvalCompareDetails', () => {
         id: 'base-case-1',
         sourceCaseID: null,
         compareKey: 'shared-case-key',
+        metadata: {
+          kind: 'map',
+          value: [
+            { key: 'environment', value: { kind: 'string', value: 'staging' } },
+          ],
+        },
         localTags: ['flaky'],
         localNote: 'Shared compare note',
       }),
@@ -2305,6 +2320,12 @@ describe('EvalCompareDetails', () => {
         id: 'target-case-1',
         sourceCaseID: null,
         compareKey: 'shared-case-key',
+        metadata: {
+          kind: 'map',
+          value: [
+            { key: 'environment', value: { kind: 'string', value: 'staging' } },
+          ],
+        },
         localTags: ['flaky'],
         localNote: 'Shared compare note',
       }),
@@ -2338,7 +2359,16 @@ describe('EvalCompareDetails', () => {
       },
     })
 
+    const metadataTable = screen.getByRole('table', {
+      name: 'Test case metadata',
+    })
     const table = screen.getByRole('table', { name: 'Local annotations' })
+    expect(
+      Boolean(
+        metadataTable.compareDocumentPosition(table) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     expect(within(table).getByText('local · across 2 runs')).toBeVisible()
     expect(within(table).getByText('flaky')).toBeVisible()
     for (const card of table.querySelectorAll('.detail-property__card')) {
@@ -2924,9 +2954,14 @@ describe('EvalCompareDetails', () => {
       expect(
         within(k3HeaderSwitcher).getByRole('radio', { name: 'Read' })
       ).toHaveAttribute('aria-checked', 'true')
+      const trialNav = screen.getByRole('group', { name: 'Trial navigation' })
+      expect(trialNav.querySelector('.error-nav__dot')).toBeNull()
+      expect(screen.getByLabelText('Trial 1 of 3')).toHaveTextContent(
+        '[1/3 trials]'
+      )
       expect(
-        screen.getByRole('button', { name: 'Selected trial for comparison' })
-      ).toHaveTextContent('Trial 1')
+        within(trialNav).getByRole('button', { name: 'Previous trial' })
+      ).toBeDisabled()
       expect(
         document.querySelector('.detail-bubble__heading')?.textContent
       ).not.toContain('· Trial 1')
@@ -2966,28 +3001,30 @@ describe('EvalCompareDetails', () => {
         )
       ).toEqual(['C'])
 
-      // Switching trials preserves active Unified diff mode across Trial 1 -> Trial 3.
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      // Stepping trials preserves active Unified diff mode across Trial 1 -> Trial 3 -> Trial 1.
+      const nextTrialBtn = within(trialNav).getByRole('button', {
+        name: 'Next trial',
+      })
+      const prevTrialBtn = within(trialNav).getByRole('button', {
+        name: 'Previous trial',
+      })
+      await fireEvent.click(nextTrialBtn)
+      await fireEvent.click(nextTrialBtn)
+      expect(screen.getByLabelText('Trial 3 of 3')).toHaveTextContent(
+        '[3/3 trials]'
       )
-      await fireEvent.click(
-        within(
-          screen.getByRole('group', { name: 'Comparison trial options' })
-        ).getByRole('button', { name: 'Trial 3' })
-      )
+      expect(nextTrialBtn).toBeDisabled()
       expect(
         within(k3HeaderSwitcher).getByRole('radio', { name: 'Unified diff' })
       ).toHaveAttribute('aria-checked', 'true')
       expect(within(outputGroup).getByText(/CSS/)).toBeVisible()
 
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      await fireEvent.click(prevTrialBtn)
+      await fireEvent.click(prevTrialBtn)
+      expect(screen.getByLabelText('Trial 1 of 3')).toHaveTextContent(
+        '[1/3 trials]'
       )
-      await fireEvent.click(
-        within(
-          screen.getByRole('group', { name: 'Comparison trial options' })
-        ).getByRole('button', { name: 'Trial 1' })
-      )
+      expect(prevTrialBtn).toBeDisabled()
 
       // Split mode keeps run names in column heads without duplicating Trial 1 when scoped.
       await fireEvent.click(
@@ -3895,25 +3932,23 @@ describe('EvalCompareDetails', () => {
       ).toHaveLength(1)
 
       // Identical Trial 2 collapses into shared DetailProperty while differing Trial 3 exposes Read/Unified/Split diffs.
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Selected trial for comparison' })
-      )
-      await fireEvent.click(
-        within(
-          screen.getByRole('group', { name: 'Comparison trial options' })
-        ).getByRole('button', { name: 'Trial 2' })
+      const metaTrialNav = screen.getByRole('group', {
+        name: 'Trial navigation',
+      })
+      const metaNextTrialBtn = within(metaTrialNav).getByRole('button', {
+        name: 'Next trial',
+      })
+      await fireEvent.click(metaNextTrialBtn)
+      expect(screen.getByLabelText('Trial 2 of 3')).toHaveTextContent(
+        '[2/3 trials]'
       )
       expect(
         screen.getByRole('group', { name: 'agent_execution' })
       ).toHaveClass('item-state')
 
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Selected trial for comparison' })
-      )
-      await fireEvent.click(
-        within(
-          screen.getByRole('group', { name: 'Comparison trial options' })
-        ).getByRole('button', { name: 'Trial 3' })
+      await fireEvent.click(metaNextTrialBtn)
+      expect(screen.getByLabelText('Trial 3 of 3')).toHaveTextContent(
+        '[3/3 trials]'
       )
 
       const headerSwitcher = screen.getByRole('radiogroup', {
@@ -5689,48 +5724,75 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
-    // Aggregate reward comparison shows summary scores, while Trial picker defaults to Trial 1 and switches cleanly to Trial 2.
-    expect(document.querySelector('.detail-bubble__heading')).toHaveTextContent(
-      'Results'
-    )
+    // Top Results bubble shows all-run aggregate scores without Trial/vs pickers, while bottom Comparison bubble hosts Trial 2 + static vs target.
+    const resultsBubble = document.querySelector<HTMLElement>(
+      '[data-detail-section="results"]'
+    )!
+    const comparisonBubble = document.querySelector<HTMLElement>(
+      '[data-detail-section="comparison"]'
+    )!
+    expect(resultsBubble).not.toBeNull()
+    expect(comparisonBubble).not.toBeNull()
+    expect(document.querySelector('.compare-trial-bar')).toBeNull()
     expect(
-      document.querySelector('.detail-bubble__heading')?.textContent
+      resultsBubble.querySelector('.detail-bubble__heading')
+    ).toHaveTextContent('Results')
+    expect(
+      resultsBubble.querySelector('.detail-bubble__title-action')
+    ).toBeNull()
+    expect(
+      resultsBubble.querySelector('.detail-bubble__heading')?.textContent
     ).not.toContain('· Trial 2')
-    const aggRewardGroup = screen.getByRole('group', {
+    const aggRewardGroup = within(resultsBubble).getByRole('group', {
       name: 'reward comparison',
     })
     expect(within(aggRewardGroup).getByText('0.13 (0/2 pass)')).toBeVisible()
     expect(within(aggRewardGroup).getByText('0.50 (1/2 pass)')).toBeVisible()
-
-    const trialPicker = screen.getByRole('button', {
-      name: 'Selected trial for comparison',
-    })
-    expect(trialPicker).toHaveTextContent('Trial 2')
-    const rewardGroup = screen.getByRole('group', {
-      name: 'reward trial 2 comparison',
-    })
     expect(
-      within(rewardGroup)
-        .getByText('0.25 (Fail)')
-        .closest('.compare-verdict__score')
-    ).toHaveClass('compare-verdict__score--fail')
-    expect(within(rewardGroup).getByText('1.00 (Pass)')).toBeVisible()
-    expect(within(rewardGroup).getByText('+0.75')).toBeVisible()
-    expect(within(rewardGroup).getByText('Base #2 partial')).toBeVisible()
-    expect(
-      within(rewardGroup).getByText('Target #2 fixed pool leak')
-    ).toBeVisible()
-    expect(within(rewardGroup).queryByText('Base #1 wrong')).toBeNull()
+      screen.queryByRole('group', { name: /reward trial \d+ comparison/ })
+    ).toBeNull()
 
-    const errorGroup = screen.getByRole('group', { name: 'error_message' })
+    const trialNav = within(comparisonBubble).getByRole('group', {
+      name: 'Trial navigation',
+    })
+    expect(within(trialNav).getByLabelText('Trial 2 of 2')).toHaveTextContent(
+      '[2/2 trials]'
+    )
+    expect(
+      comparisonBubble.querySelector(
+        '.detail-bubble__title-action .eval-detail-run-picker__static'
+      )
+    ).toHaveTextContent('vs claude-target')
+
+    const errorGroup = within(comparisonBubble).getByRole('group', {
+      name: 'error_message',
+    })
     expect(within(errorGroup).getByText('base attempt 2 failed')).toBeVisible()
     expect(within(errorGroup).queryByText(/attempt 1/)).toBeNull()
 
-    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    const outputGroup = within(comparisonBubble).getByRole('group', {
+      name: 'output comparison',
+    })
     expect(within(outputGroup).getByText('Base output #2')).toBeVisible()
     expect(within(outputGroup).getByText('Target output #2')).toBeVisible()
+    expect(
+      within(outputGroup)
+        .getByText('0.25 (Fail)')
+        .closest('.compare-verdict__score')
+    ).toHaveClass('compare-verdict__score--fail')
+    expect(within(outputGroup).getByText('1.00 (Pass)')).toBeVisible()
+    expect(within(outputGroup).getByText('+0.75')).toBeVisible()
     expect(within(outputGroup).queryByText('Base output #1')).toBeNull()
     expect(within(outputGroup).queryByText('Target output #1')).toBeNull()
+
+    const explanationGroup = within(comparisonBubble).getByRole('group', {
+      name: 'reward · explanation',
+    })
+    expect(within(explanationGroup).getByText('Base #2 partial')).toBeVisible()
+    expect(
+      within(explanationGroup).getByText('Target #2 fixed pool leak')
+    ).toBeVisible()
+    expect(within(explanationGroup).queryByText('Base #1 wrong')).toBeNull()
 
     expect(screen.queryAllByRole('tab')).toHaveLength(0)
     view.unmount()
@@ -5917,7 +5979,7 @@ describe('EvalCompareDetails', () => {
     })
 
     const k2TrialGroup = screen.getByRole('group', {
-      name: 'reward trial 2 comparison',
+      name: 'reward · explanation',
     })
     const k2TrialBaseGrade = k2TrialGroup.querySelector<HTMLElement>(
       '.compare-grade-item[data-is-base="true"]'
@@ -6053,7 +6115,7 @@ describe('EvalCompareDetails', () => {
     threeView.unmount()
   })
 
-  it('supports 4-run k=3 comparison with all-run aggregate graders, across 4 runs annotations, Trial 1 default, preserved diff mode across trials, and preserved trial across target switches', async () => {
+  it('supports 4-run k=3 comparison with two-card DetailStack, header pickers, inline trial scores in Read/Unified/Split, preserved trial across targets, and case-switch reset', async () => {
     const clientWidthSpy = vi
       .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
       .mockReturnValue(860)
@@ -6071,16 +6133,41 @@ describe('EvalCompareDetails', () => {
       ) =>
         makeRun(id, name, [
           makeCase({
-            id: `c-${id}`,
-            sourceCaseID: 'case-4run',
+            id: `c-${id}-a`,
+            sourceCaseID: 'case-4run-a',
+            name: 'case-4run-a',
+            metadata: {
+              kind: 'map',
+              value: [
+                { key: 'suite', value: { kind: 'string', value: 'orca' } },
+              ],
+            },
             results: [0, 1, 2].map(idx =>
               makeResult({
                 id: `${id}-r${idx + 1}`,
-                caseID: `c-${id}`,
+                caseID: `c-${id}-a`,
                 repeatIndex: idx,
                 output: { kind: 'string', value: outputs[idx]! },
                 hasError: errors[idx] !== null,
                 errorMessage: errors[idx],
+                traceId:
+                  id === 'run-t1' && idx === 0
+                    ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+                    : null,
+                spanId:
+                  id === 'run-t1' && idx === 0 ? '2222222222222222' : null,
+                extras: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'worker',
+                      value: {
+                        kind: 'string',
+                        value: `${name}-w${idx + 1}`,
+                      },
+                    },
+                  ],
+                },
                 grades: [
                   makeGrade({
                     id: `${id}-g${idx + 1}`,
@@ -6088,6 +6175,28 @@ describe('EvalCompareDetails', () => {
                     passed: scores[idx]! >= 0.5,
                     score: scores[idx]!,
                     explanation: `${name} trial ${idx + 1} reason`,
+                  }),
+                ],
+              })
+            ),
+          }),
+          makeCase({
+            id: `c-${id}-b`,
+            sourceCaseID: 'case-4run-b',
+            name: 'case-4run-b',
+            results: [0, 1, 2].map(idx =>
+              makeResult({
+                id: `${id}-b-r${idx + 1}`,
+                caseID: `c-${id}-b`,
+                repeatIndex: idx,
+                output: { kind: 'string', value: `${name} case B #${idx + 1}` },
+                grades: [
+                  makeGrade({
+                    id: `${id}-b-g${idx + 1}`,
+                    name: 'reward',
+                    passed: true,
+                    score: 1,
+                    explanation: null,
                   }),
                 ],
               })
@@ -6154,42 +6263,146 @@ describe('EvalCompareDetails', () => {
         onSelectTargetRun,
       })
 
-      const aggReward = screen.getByRole('group', { name: 'reward comparison' })
+      const detailRegion = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
+      expect(detailRegion.querySelectorAll('.detail-bubble')).toHaveLength(2)
+      expect(document.querySelector('.compare-trial-bar')).toBeNull()
+      expect(
+        screen.queryByRole('group', { name: /reward trial \d+ comparison/ })
+      ).toBeNull()
+
+      // Top Results bubble: all 4 runs, annotations across 4 runs, case metadata only, no vs/Trial/DiffModeSwitcher in header.
+      const resultsBubble = detailRegion.querySelector<HTMLElement>(
+        '[data-detail-section="results"]'
+      )!
+      const comparisonBubble = detailRegion.querySelector<HTMLElement>(
+        '[data-detail-section="comparison"]'
+      )!
+      expect(resultsBubble).not.toBeNull()
+      expect(comparisonBubble).not.toBeNull()
+      expect(
+        resultsBubble.querySelector('.detail-bubble__title-action')
+      ).toBeNull()
+      expect(
+        within(resultsBubble).queryByRole('radiogroup', {
+          name: 'Comparison diff view',
+        })
+      ).toBeNull()
+      expect(
+        within(resultsBubble).queryByRole('group', {
+          name: 'output comparison',
+        })
+      ).toBeNull()
+      expect(
+        within(resultsBubble).queryByRole('group', { name: 'worker' })
+      ).toBeNull()
+      expect(within(resultsBubble).getByText('orca')).toBeVisible()
+
+      const aggReward = within(resultsBubble).getByRole('group', {
+        name: 'reward comparison',
+      })
       expect(aggReward.querySelectorAll('.compare-grade-item')).toHaveLength(4)
       expect(within(aggReward).getByText('gpt-5')).toBeVisible()
       expect(within(aggReward).getByText('claude-sonnet')).toBeVisible()
       expect(within(aggReward).getByText('o3-mini')).toBeVisible()
       expect(within(aggReward).getByText('gemini-pro')).toBeVisible()
-      expect(screen.getByText('local · across 4 runs')).toBeVisible()
-
-      const trialPicker = screen.getByRole('button', {
-        name: 'Selected trial for comparison',
-      })
-      expect(trialPicker).toHaveTextContent('Trial 1')
-      const trial1Reward = screen.getByRole('group', {
-        name: 'reward trial 1 comparison',
-      })
-      expect(trial1Reward.querySelectorAll('.compare-grade-item')).toHaveLength(
-        2
-      )
       expect(
-        within(trial1Reward).getByText('claude-sonnet trial 1 reason')
+        within(resultsBubble).getByText('local · across 4 runs')
       ).toBeVisible()
+      const resultsMetaTable = within(resultsBubble).getByRole('table', {
+        name: 'Test case metadata',
+      })
+      const resultsAnnTable = within(resultsBubble).getByRole('table', {
+        name: 'Local annotations',
+      })
       expect(
-        within(screen.getByRole('group', { name: 'error_message' })).getByText(
-          't1 trial 1 error'
+        Boolean(
+          resultsMetaTable.compareDocumentPosition(resultsAnnTable) &
+          Node.DOCUMENT_POSITION_FOLLOWING
         )
+      ).toBe(true)
+
+      // Bottom Comparison bubble: Trial 1 + vs picker flush-left in header, zero duplicate reward list, inline trial scores & trace link.
+      expect(
+        within(comparisonBubble).queryByRole('group', {
+          name: 'reward comparison',
+        })
+      ).toBeNull()
+      expect(
+        within(comparisonBubble).queryByRole('table', {
+          name: 'Test case metadata',
+        })
+      ).toBeNull()
+      const pairTitleAction = comparisonBubble.querySelector<HTMLElement>(
+        '.detail-bubble__title-action'
+      )!
+      expect(pairTitleAction.style.left).toBe('var(--header-padding-inline)')
+      const pairControls = pairTitleAction.querySelector<HTMLElement>(
+        '.compare-pair-header-controls'
+      )!
+      const vsPicker = within(pairTitleAction).getByRole('button', {
+        name: 'Compared model claude-sonnet',
+      })
+      const trialStepper = within(pairTitleAction).getByRole('group', {
+        name: 'Trial navigation',
+      })
+      expect(vsPicker).toBeVisible()
+      expect(pairControls.firstElementChild).toBe(vsPicker)
+      expect(pairControls.lastElementChild).toBe(trialStepper)
+      expect(trialStepper.querySelector('.error-nav__dot')).toBeNull()
+      expect(
+        within(trialStepper).getByLabelText('Trial 1 of 3')
+      ).toHaveTextContent('[1/3 trials]')
+      expect(
+        within(trialStepper).getByRole('button', { name: 'Previous trial' })
+      ).toBeDisabled()
+
+      expect(
+        within(
+          within(comparisonBubble).getByRole('group', { name: 'error_message' })
+        ).getByText('t1 trial 1 error')
+      ).toBeVisible()
+      const outputGroup = within(comparisonBubble).getByRole('group', {
+        name: 'output comparison',
+      })
+      expect(within(outputGroup).getByText('1.00 (Pass)')).toBeVisible()
+      expect(within(outputGroup).getByText('0.00 (Fail)')).toBeVisible()
+      expect(within(outputGroup).getByText('-1.00')).toBeVisible()
+      expect(
+        await within(outputGroup).findByRole('link', {
+          name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        })
+      ).toBeInTheDocument()
+
+      const trial1Explanations = within(comparisonBubble).getByRole('group', {
+        name: 'reward · explanation',
+      })
+      expect(
+        trial1Explanations.querySelectorAll('.compare-grade-item')
+      ).toHaveLength(2)
+      expect(
+        within(trial1Explanations).getByText('claude-sonnet trial 1 reason')
+      ).toBeVisible()
+      expect(within(comparisonBubble).getByText('gpt-5-w1')).toBeVisible()
+      expect(
+        within(comparisonBubble).getByText('claude-sonnet-w1')
       ).toBeVisible()
 
-      const switcher = screen.getByRole('radiogroup', {
+      // Unified & Split diff headers display primary trial scores and delta beside model names.
+      const switcher = within(comparisonBubble).getByRole('radiogroup', {
         name: 'Comparison diff view',
       })
       await fireEvent.click(
         within(switcher).getByRole('radio', { name: 'Unified diff' })
       )
-      const outputGroup = screen.getByRole('group', {
-        name: 'output comparison',
-      })
+      const unifiedHead = outputGroup.querySelector<HTMLElement>(
+        '.eval-diff__unified-head'
+      )!
+      expect(unifiedHead).not.toBeNull()
+      expect(within(unifiedHead).getByText('1.00 (Pass)')).toBeVisible()
+      expect(within(unifiedHead).getByText('0.00 (Fail)')).toBeVisible()
+      expect(within(unifiedHead).getByText('-1.00')).toBeVisible()
       expect(
         within(outputGroup).getByRole('region', { name: /Unified diff$/ })
       ).toBeVisible()
@@ -6199,21 +6412,34 @@ describe('EvalCompareDetails', () => {
         )
       ).toEqual(['beta'])
 
-      // Switch Trial 1 -> Trial 2 and confirm Unified diff stays active.
-      await fireEvent.click(trialPicker)
       await fireEvent.click(
-        within(
-          screen.getByRole('group', { name: 'Comparison trial options' })
-        ).getByRole('button', { name: 'Trial 2' })
+        within(switcher).getByRole('radio', { name: 'Split diff' })
       )
-      expect(trialPicker).toHaveTextContent('Trial 2')
+      const splitHead = outputGroup.querySelector<HTMLElement>(
+        '.eval-diff__split-head'
+      )!
+      expect(splitHead).not.toBeNull()
+      expect(within(splitHead).getByText('1.00 (Pass)')).toBeVisible()
+      expect(within(splitHead).getByText('0.00 (Fail)')).toBeVisible()
+      expect(within(splitHead).getByText('-1.00')).toBeVisible()
+
+      // Switch Trial 1 -> Trial 2 via shared stepper and confirm Unified diff stays active.
+      await fireEvent.click(
+        within(switcher).getByRole('radio', { name: 'Unified diff' })
+      )
+      await fireEvent.click(
+        within(trialStepper).getByRole('button', { name: 'Next trial' })
+      )
+      expect(
+        within(trialStepper).getByLabelText('Trial 2 of 3')
+      ).toHaveTextContent('[2/3 trials]')
       expect(
         within(switcher).getByRole('radio', { name: 'Unified diff' })
       ).toHaveAttribute('aria-checked', 'true')
       expect(
-        within(screen.getByRole('group', { name: 'error_message' })).getByText(
-          'base trial 2 error'
-        )
+        within(
+          within(comparisonBubble).getByRole('group', { name: 'error_message' })
+        ).getByText('base trial 2 error')
       ).toBeVisible()
       expect(
         Array.from(outputGroup.querySelectorAll('ins')).map(
@@ -6242,20 +6468,528 @@ describe('EvalCompareDetails', () => {
           onSelectTargetRun,
         },
       })
-      expect(trialPicker).toHaveTextContent('Trial 2')
-      const trial2O3 = screen.getByRole('group', {
-        name: 'reward trial 2 comparison',
+      expect(
+        within(trialStepper).getByLabelText('Trial 2 of 3')
+      ).toHaveTextContent('[2/3 trials]')
+      const trial2O3Explanations = within(comparisonBubble).getByRole('group', {
+        name: 'reward · explanation',
       })
-      expect(within(trial2O3).getByText('o3-mini trial 2 reason')).toBeVisible()
+      expect(
+        within(trial2O3Explanations).getByText('o3-mini trial 2 reason')
+      ).toBeVisible()
       expect(
         within(
-          screen.getByRole('group', { name: 'output comparison' })
+          within(comparisonBubble).getByRole('group', {
+            name: 'output comparison',
+          })
         ).getByText('Target2 line two')
       ).toBeVisible()
+
+      // Resizing Comparison header all the way up collapses Results body to 0 flush against Results header.
+      for (const bubble of [resultsBubble, comparisonBubble]) {
+        bubble.style.minHeight = '40px'
+        bubble.getBoundingClientRect = () => ({ height: 240 }) as DOMRect
+        bubble.querySelector('summary')!.getBoundingClientRect = () =>
+          ({ height: 40 }) as DOMRect
+      }
+      await fireEvent.keyDown(comparisonBubble.querySelector('summary')!, {
+        key: 'Home',
+      })
+      expect(resultsBubble.style.flex).toBe('0 1 var(--detail-header-h)')
+      expect(comparisonBubble.style.flex).toBe('100 1 var(--detail-header-h)')
+
+      // Switching to another test case resets trial back to Trial 1.
+      await view.rerender({
+        component: EvalCompareDetails,
+        componentProps: {
+          model: fullModel,
+          row: fullModel.rows[1]!,
+          activeTargetRunID: 'run-t2',
+          runColors,
+          onSelectTargetRun,
+        },
+      })
+      expect(
+        within(
+          within(
+            detailRegion.querySelector<HTMLElement>(
+              '[data-detail-section="comparison"]'
+            )!
+          ).getByRole('group', { name: 'Trial navigation' })
+        ).getByLabelText('Trial 1 of 3')
+      ).toHaveTextContent('[1/3 trials]')
 
       view.unmount()
     } finally {
       clientWidthSpy.mockRestore()
     }
+  })
+
+  it('splits 4-run single-trial comparison into Results (4 runs) and Output (vs picker) bubbles', async () => {
+    const makeSingleRun = (
+      id: string,
+      name: string,
+      score: number,
+      output: string,
+      extraVal: string
+    ) =>
+      makeRun(id, name, [
+        makeCase({
+          id: `c-${id}`,
+          sourceCaseID: 'case-4run-1t',
+          metadata: {
+            kind: 'map',
+            value: [{ key: 'env', value: { kind: 'string', value: 'prod' } }],
+          },
+          results: [
+            makeResult({
+              id: `r-${id}`,
+              caseID: `c-${id}`,
+              output: { kind: 'string', value: output },
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'runner',
+                    value: { kind: 'string', value: extraVal },
+                  },
+                ],
+              },
+              grades: [
+                makeGrade({
+                  id: `g-${id}`,
+                  name: 'reward',
+                  passed: score >= 0.5,
+                  score,
+                  explanation: `${name} explanation`,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+
+    const model = buildEvalComparison(
+      makeSingleRun('run-base', 'gpt-5', 1, 'base out', 'docker'),
+      [
+        makeSingleRun('run-t1', 'claude-sonnet', 0, 't1 out', 'k8s'),
+        makeSingleRun('run-t2', 'o3-mini', 1, 't2 out', 'firecracker'),
+        makeSingleRun('run-t3', 'gemini-pro', 0.5, 't3 out', 'vm'),
+      ]
+    )
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-t1', '#caace5'],
+      ['run-t2', '#8ac979'],
+      ['run-t3', '#f0a65b'],
+    ])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      activeTargetRunID: 'run-t1',
+      runColors,
+    })
+
+    const detailRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(detailRegion.querySelectorAll('.detail-bubble')).toHaveLength(2)
+
+    const resultsBubble = detailRegion.querySelector<HTMLElement>(
+      '[data-detail-section="results"]'
+    )!
+    const outputBubble = detailRegion.querySelector<HTMLElement>(
+      '[data-detail-section="comparison"]'
+    )!
+    expect(
+      resultsBubble.querySelector('.detail-bubble__heading')
+    ).toHaveTextContent('Results')
+    expect(
+      resultsBubble.querySelector('.detail-bubble__title-action')
+    ).toBeNull()
+    expect(
+      within(resultsBubble)
+        .getByRole('group', { name: 'reward comparison' })
+        .querySelectorAll('.compare-grade-item')
+    ).toHaveLength(4)
+    expect(within(resultsBubble).getByText('prod')).toBeVisible()
+    expect(within(resultsBubble).queryByText('docker')).toBeNull()
+
+    expect(
+      outputBubble.querySelector('.detail-bubble__title-prefix')
+    ).toHaveTextContent('Output')
+    expect(
+      within(outputBubble).getByRole('button', {
+        name: 'Compared model claude-sonnet',
+      })
+    ).toBeVisible()
+    expect(
+      within(outputBubble).queryByRole('group', {
+        name: 'Trial navigation',
+      })
+    ).toBeNull()
+    expect(within(outputBubble).getByText('base out')).toBeVisible()
+    expect(within(outputBubble).getByText('t1 out')).toBeVisible()
+    expect(within(outputBubble).getByText('docker')).toBeVisible()
+    expect(within(outputBubble).getByText('k8s')).toBeVisible()
+    expect(within(outputBubble).queryByText('prod')).toBeNull()
+
+    view.unmount()
+  })
+
+  it('shows static vs label in bottom Comparison bubble header for 2-run 3-trial comparisons', () => {
+    const make2Run3Trial = (id: string, name: string, prefix: string) =>
+      makeRun(id, name, [
+        makeCase({
+          id: `c-${id}`,
+          sourceCaseID: 'case-2x3',
+          results: [0, 1, 2].map(idx =>
+            makeResult({
+              id: `${id}-r${idx + 1}`,
+              repeatIndex: idx,
+              output: { kind: 'string', value: `${prefix} #${idx + 1}` },
+            })
+          ),
+        }),
+      ])
+
+    const model = buildEvalComparison(
+      make2Run3Trial('run-base', 'gpt-5', 'Base'),
+      [make2Run3Trial('run-t1', 'claude-sonnet', 'Target')]
+    )
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+      ]),
+    })
+
+    const detailRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(detailRegion.querySelectorAll('.detail-bubble')).toHaveLength(2)
+    const resultsBubble = detailRegion.querySelector<HTMLElement>(
+      '[data-detail-section="results"]'
+    )!
+    const comparisonBubble = detailRegion.querySelector<HTMLElement>(
+      '[data-detail-section="comparison"]'
+    )!
+    expect(
+      resultsBubble.querySelector('.detail-bubble__title-action')
+    ).toBeNull()
+    expect(
+      within(resultsBubble).queryByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+    ).toBeNull()
+    const stepper = within(comparisonBubble).getByRole('group', {
+      name: 'Trial navigation',
+    })
+    expect(within(stepper).getByLabelText('Trial 1 of 3')).toHaveTextContent(
+      '[1/3 trials]'
+    )
+    expect(
+      comparisonBubble.querySelector(
+        '.detail-bubble__title-action .eval-detail-run-picker__static'
+      )
+    ).toHaveTextContent('vs claude-sonnet')
+    expect(
+      comparisonBubble
+        .querySelector('.compare-pair-header-controls')!
+        .firstElementChild?.classList.contains('eval-detail-run-picker__static')
+    ).toBe(true)
+    expect(
+      within(comparisonBubble).queryByRole('button', {
+        name: /Compared model/,
+      })
+    ).toBeNull()
+
+    view.unmount()
+  })
+
+  it('renders trial grader explanations only when present on active trial', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'c-exp',
+        sourceCaseID: 'c-exp',
+        results: [
+          makeResult({
+            id: 'b-1',
+            repeatIndex: 0,
+            output: { kind: 'string', value: 'Base 1' },
+            grades: [
+              makeGrade({
+                id: 'bg-1',
+                name: 'reward',
+                score: 1,
+                passed: true,
+                explanation: null,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'b-2',
+            repeatIndex: 1,
+            output: { kind: 'string', value: 'Base 2' },
+            grades: [
+              makeGrade({
+                id: 'bg-2',
+                name: 'reward',
+                score: 1,
+                passed: true,
+                explanation: null,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'b-3',
+            repeatIndex: 2,
+            output: { kind: 'string', value: 'Base 3' },
+            grades: [
+              makeGrade({
+                id: 'bg-3',
+                name: 'reward',
+                score: 1,
+                passed: true,
+                explanation: 'Base 3 explanation',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-t1', 'claude-sonnet', [
+      makeCase({
+        id: 'c-exp',
+        sourceCaseID: 'c-exp',
+        results: [
+          makeResult({
+            id: 't-1',
+            repeatIndex: 0,
+            output: { kind: 'string', value: 'Target 1' },
+            grades: [
+              makeGrade({
+                id: 'tg-1',
+                name: 'reward',
+                score: 0,
+                passed: false,
+                explanation: 'Target 1 failed check',
+                traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                spanId: '2222222222222222',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 't-2',
+            repeatIndex: 1,
+            output: { kind: 'string', value: 'Target 2' },
+            grades: [
+              makeGrade({
+                id: 'tg-2',
+                name: 'reward',
+                score: 1,
+                passed: true,
+                explanation: '   ',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 't-3',
+            repeatIndex: 2,
+            output: { kind: 'string', value: 'Target 3' },
+            grades: [
+              makeGrade({
+                id: 'tg-3',
+                name: 'reward',
+                score: 1,
+                passed: true,
+                explanation: 'Target 3 explanation',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+      ]),
+    })
+
+    // Trial 1: only target has an explanation (plus grader trace link).
+    const trial1Group = screen.getByRole('group', {
+      name: 'reward · explanation',
+    })
+    expect(trial1Group.querySelectorAll('.compare-grade-item')).toHaveLength(1)
+    expect(within(trial1Group).getByText('claude-sonnet')).toBeVisible()
+    expect(within(trial1Group).queryByText('gpt-5')).toBeNull()
+    expect(within(trial1Group).getByText('Target 1 failed check')).toBeVisible()
+    expect(within(trial1Group).getByText('0.00 (Fail)')).toBeVisible()
+    expect(
+      await within(trial1Group).findByRole('link', {
+        name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      })
+    ).toBeInTheDocument()
+
+    // Trial 2: neither run has an explanation -> group omitted completely.
+    const nextTrialBtn = screen.getByRole('button', { name: 'Next trial' })
+    await fireEvent.click(nextTrialBtn)
+    expect(screen.getByLabelText('Trial 2 of 3')).toHaveTextContent(
+      '[2/3 trials]'
+    )
+    expect(
+      screen.queryByRole('group', { name: 'reward · explanation' })
+    ).toBeNull()
+
+    // Trial 3: both runs have explanations -> both rendered.
+    await fireEvent.click(nextTrialBtn)
+    expect(screen.getByLabelText('Trial 3 of 3')).toHaveTextContent(
+      '[3/3 trials]'
+    )
+    const trial3Group = screen.getByRole('group', {
+      name: 'reward · explanation',
+    })
+    expect(trial3Group.querySelectorAll('.compare-grade-item')).toHaveLength(2)
+    expect(within(trial3Group).getByText('Base 3 explanation')).toBeVisible()
+    expect(within(trial3Group).getByText('Target 3 explanation')).toBeVisible()
+
+    view.unmount()
+  })
+
+  it('hides bottom Comparison bubble when pair content is empty and keeps input diff switcher in Results', () => {
+    const makeEmptyRun = (
+      id: string,
+      name: string,
+      inputText: string,
+      results: EvalResult[]
+    ) =>
+      makeRun(id, name, [
+        makeCase({
+          id: `c-${id}`,
+          sourceCaseID: 'case-empty-pair',
+          input: { kind: 'string', value: inputText },
+          results,
+        }),
+      ])
+
+    const empty3RunModel = buildEvalComparison(
+      makeEmptyRun('run-base', 'gpt-5', 'Input prompt base', [
+        makeResult({
+          id: 'b-1',
+          output: null,
+          errorMessage: null,
+          extras: null,
+          grades: [makeGrade({ explanation: null })],
+        }),
+      ]),
+      [
+        makeEmptyRun('run-t1', 'claude-sonnet', 'Input prompt target', [
+          makeResult({
+            id: 't1-1',
+            output: null,
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+        ]),
+        makeEmptyRun('run-t2', 'o3-mini', 'Input prompt other', [
+          makeResult({
+            id: 't2-1',
+            output: null,
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+        ]),
+      ]
+    )
+    const empty3View = renderWithContexts(EvalCompareDetails, {
+      model: empty3RunModel,
+      row: empty3RunModel.rows[0]!,
+      activeTargetRunID: 'run-t1',
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+        ['run-t2', '#8ac979'],
+      ]),
+    })
+
+    const detailRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(detailRegion.querySelectorAll('.detail-bubble')).toHaveLength(1)
+    expect(
+      detailRegion.querySelector('[data-detail-section="comparison"]')
+    ).toBeNull()
+    expect(
+      within(detailRegion).getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+    ).toBeVisible()
+    empty3View.unmount()
+
+    const emptyMultiTrialModel = buildEvalComparison(
+      makeEmptyRun('run-base', 'gpt-5', 'Shared prompt', [
+        makeResult({
+          id: 'b-1',
+          repeatIndex: 0,
+          output: null,
+          errorMessage: null,
+          extras: null,
+          grades: [makeGrade({ explanation: null })],
+        }),
+        makeResult({
+          id: 'b-2',
+          repeatIndex: 1,
+          output: null,
+          errorMessage: null,
+          extras: null,
+          grades: [makeGrade({ explanation: null })],
+        }),
+      ]),
+      [
+        makeEmptyRun('run-t1', 'claude-sonnet', 'Shared prompt', [
+          makeResult({
+            id: 't-1',
+            repeatIndex: 0,
+            output: null,
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+          makeResult({
+            id: 't-2',
+            repeatIndex: 1,
+            output: null,
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+        ]),
+      ]
+    )
+    const emptyMultiView = renderWithContexts(EvalCompareDetails, {
+      model: emptyMultiTrialModel,
+      row: emptyMultiTrialModel.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+      ]),
+    })
+    expect(
+      screen
+        .getByRole('region', { name: 'Evaluation comparison details' })
+        .querySelectorAll('.detail-bubble')
+    ).toHaveLength(1)
+    expect(
+      document.querySelector('[data-detail-section="comparison"]')
+    ).toBeNull()
+    emptyMultiView.unmount()
   })
 })

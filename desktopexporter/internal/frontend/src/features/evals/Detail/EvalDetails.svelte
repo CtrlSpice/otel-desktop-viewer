@@ -1161,6 +1161,36 @@
               </div>
             {/if}
 
+            {#if storedMetadataAttributes.length > 0}
+              <div class="eval-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Test case metadata"
+                >
+                  <tbody>
+                    {#each storedMetadataAttributes as attr (attr.id)}
+                      <DetailProperty
+                        fieldName={attr.key}
+                        qualifier={attr.qualifier}
+                        origin={attr.origin ??
+                          (attr.id.startsWith('case:meta')
+                            ? 'metadata'
+                            : 'extras')}
+                        fieldType={attr.value.kind}
+                        typedValue={attr.value}
+                        jsonText={structuredValueText(attr.value)}
+                        showType={false}
+                        clampValue={false}
+                        fieldKind="attribute"
+                        fieldSource="eval"
+                        sourceKey={activeSelection}
+                      />
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+
             {#if caseAnnotationTarget}
               {@const annState = resolveAnnotationStatus(
                 caseAnnotationTarget,
@@ -1188,36 +1218,6 @@
                       onSaveNote={annotations?.onSaveNote}
                       onClearErrors={annotations?.onClearErrors}
                     />
-                  </tbody>
-                </table>
-              </div>
-            {/if}
-
-            {#if storedMetadataAttributes.length > 0}
-              <div class="eval-details__section">
-                <table
-                  class="detail-fields w-full"
-                  aria-label="Test case metadata"
-                >
-                  <tbody>
-                    {#each storedMetadataAttributes as attr (attr.id)}
-                      <DetailProperty
-                        fieldName={attr.key}
-                        qualifier={attr.qualifier}
-                        origin={attr.origin ??
-                          (attr.id.startsWith('case:meta')
-                            ? 'metadata'
-                            : 'extras')}
-                        fieldType={attr.value.kind}
-                        typedValue={attr.value}
-                        jsonText={structuredValueText(attr.value)}
-                        showType={false}
-                        clampValue={false}
-                        fieldKind="attribute"
-                        fieldSource="eval"
-                        sourceKey={activeSelection}
-                      />
-                    {/each}
                   </tbody>
                 </table>
               </div>

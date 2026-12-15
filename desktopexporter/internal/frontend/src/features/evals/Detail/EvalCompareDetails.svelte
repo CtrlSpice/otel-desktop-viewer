@@ -1,19 +1,15 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { ArrowDown01Icon, PaintBucketIcon } from '@hugeicons/core-free-icons'
+  import { PaintBucketIcon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
-  import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
+  import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
-  import {
-    createPopoverID,
-    setupAnchorPopover,
-  } from '@/components/shared/utils/anchor-popover'
   import {
     attributeValueCopy,
     structuredValueText,
@@ -234,16 +230,12 @@
     }
   })
 
-  const trialPopoverID = createPopoverID('eval-compare-trial-picker')
-  let trialTrigger = $state<HTMLButtonElement>()
-  let trialPopover = $state<HTMLDivElement>()
-  let trialOpen = $state(false)
   let manualTrialOrdinal = $state<number | null>(null)
   let lastTrialScopeKey = $state<string | null>(null)
 
   const trialScopeKey = $derived(
     displayedState
-      ? `${displayedState.row.caseID}\0${displayedState.row.compareKey}`
+      ? `${displayedState.fullRow.caseID}\0${displayedState.fullRow.compareKey}`
       : null
   )
 
@@ -286,41 +278,22 @@
     return availableTrialOrdinals[0] ?? null
   })
 
-  $effect(() => {
-    if (!isMultiTrialPair || !trialTrigger || !trialPopover) {
-      trialOpen = false
-      return
-    }
-    const currentPopover = trialPopover
-    const cleanupAnchor = setupAnchorPopover({
-      trigger: trialTrigger,
-      popover: currentPopover,
-      anchor: 'inward',
-      onOpenChange: value => {
-        trialOpen = value
-        if (value) {
-          currentPopover
-            .querySelector<HTMLButtonElement>(
-              '[aria-pressed="true"], [aria-checked="true"]'
-            )
-            ?.focus({ preventScroll: true })
-        }
-      },
-    })
-    return () => {
-      cleanupAnchor()
-    }
-  })
-
-  function closeTrialPicker() {
-    trialPopover?.hidePopover()
-    trialTrigger?.focus({ preventScroll: true })
-  }
-
-  function toggleTrialMenu(event: MouseEvent) {
-    event.preventDefault()
-    trialPopover?.togglePopover()
-  }
+  const activeTrialIndex = $derived(
+    activeTrialOrdinal !== null
+      ? availableTrialOrdinals.indexOf(activeTrialOrdinal)
+      : -1
+  )
+  const previousTrialOrdinal = $derived(
+    activeTrialIndex > 0
+      ? (availableTrialOrdinals[activeTrialIndex - 1] ?? null)
+      : null
+  )
+  const nextTrialOrdinal = $derived(
+    activeTrialIndex >= 0 &&
+      activeTrialIndex < availableTrialOrdinals.length - 1
+      ? (availableTrialOrdinals[activeTrialIndex + 1] ?? null)
+      : null
+  )
 
   function cardSelectAction(
     caseID: string,
@@ -560,25 +533,33 @@
       readonly modelLabel: string | null
       readonly isBase: boolean
       readonly entry: EvalCompareCaseEntry
+      readonly scopedResult: EvalResult | null
     }[] = []
     for (const run of current.model.runs) {
       const rawEntry = current.row.entriesByRunID.get(run.id)
       if (!rawEntry || rawEntry.outputs.length === 0) continue
       let entry = rawEntry
+      let scopedResult: EvalResult | null = null
       if (trialOrdinal !== null) {
         const scopedRes = resolveEntryRepeatResult(rawEntry, trialOrdinal)
         if (!scopedRes) continue
+        scopedResult = scopedRes
         if (rawEntry.evalCase.results.length > 1) {
           const expectedQualifier = `Trial ${trialOrdinal}`
-          const scopedOutputs = rawEntry.outputs
-            .filter(
-              item =>
-                item.id === scopedRes.id || item.qualifier === expectedQualifier
-            )
-            .map(item => ({ ...item, qualifier: null }))
+          const scopedOutputs: EvalCompareOutputItem[] = []
+          for (const item of rawEntry.outputs) {
+            if (
+              item.id === scopedRes.id ||
+              item.qualifier === expectedQualifier
+            ) {
+              scopedOutputs.push({ ...item, qualifier: null })
+            }
+          }
           if (scopedOutputs.length === 0) continue
           entry = { ...rawEntry, outputs: scopedOutputs }
         }
+      } else {
+        scopedResult = rawEntry.evalCase.results[0] ?? null
       }
       out.push({
         runID: run.id,
@@ -586,6 +567,7 @@
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === current.model.baseRun.id,
         entry,
+        scopedResult,
       })
     }
     return out
@@ -739,6 +721,7 @@
   let panelEl = $state<HTMLDivElement | null>(null)
 
   const activeRepeatOrdinal = $derived(activeTrialOrdinal)
+  let lastScrollCaseKey = $state<string | null>(untrack(() => trialScopeKey))
   const resultScrollScopeKey = $derived(
     displayedState
       ? `${diffScopeKey ?? ''}\0${activeTrialOrdinal ?? 'all'}`
@@ -749,11 +732,22 @@
   )
 
   $effect(() => {
+    if (trialScopeKey !== lastScrollCaseKey) {
+      lastScrollCaseKey = trialScopeKey
+      lastResultScrollScopeKey = resultScrollScopeKey
+      for (const disclosure of panelEl?.querySelectorAll<HTMLElement>(
+        '.detail-bubble__disclosure'
+      ) ?? []) {
+        disclosure.scrollTop = 0
+      }
+      return
+    }
     if (resultScrollScopeKey !== lastResultScrollScopeKey) {
       lastResultScrollScopeKey = resultScrollScopeKey
-      const disclosure = panelEl?.querySelector<HTMLElement>(
-        '.detail-bubble__disclosure'
-      )
+      const disclosure =
+        panelEl?.querySelector<HTMLElement>(
+          '[data-detail-section="comparison"] .detail-bubble__disclosure'
+        ) ?? panelEl?.querySelector<HTMLElement>('.detail-bubble__disclosure')
       if (disclosure) disclosure.scrollTop = 0
     }
   })
@@ -770,24 +764,42 @@
         readonly group: EvalCompareMetadataGroup
       }
 
-  let compareMetadataGroups = $derived.by((): EvalCompareMetadataGroup[] => {
-    const current = displayedState
-    const trialOrdinal = activeTrialOrdinal
+  type MetadataPresentation = {
+    readonly groups: readonly EvalCompareMetadataGroup[]
+    readonly blocks: readonly CompareMetadataRenderBlock[]
+    readonly pairingByGroup: ReadonlyMap<string, EvalCompareMetadataPairing>
+    readonly hasComparableDiffs: boolean
+  }
+
+  function buildCompareMetadataGroupsForScope(
+    current: CompareDetailState | null,
+    scope: 'all' | 'case' | 'pair',
+    trialOrdinal: number | null
+  ): EvalCompareMetadataGroup[] {
     if (!current) return []
     const inputs = current.model.runs.map(run => {
       const entry = current.row.entriesByRunID.get(run.id)
-      const scopedRes =
-        trialOrdinal !== null
-          ? resolveEntryRepeatResult(entry, trialOrdinal)
-          : null
-      const evalCase = entry
-        ? trialOrdinal !== null
-          ? {
-              ...entry.evalCase,
-              results: scopedRes ? [scopedRes] : [],
-            }
-          : entry.evalCase
-        : null
+      let evalCase: EvalCase | null = null
+      if (entry) {
+        if (scope === 'case') {
+          evalCase = {
+            ...entry.evalCase,
+            results: [],
+          }
+        } else if (scope === 'pair') {
+          const scopedRes =
+            trialOrdinal !== null
+              ? resolveEntryRepeatResult(entry, trialOrdinal)
+              : (entry.evalCase.results[0] ?? null)
+          evalCase = {
+            ...entry.evalCase,
+            metadata: null,
+            results: scopedRes ? [scopedRes] : [],
+          }
+        } else {
+          evalCase = entry.evalCase
+        }
+      }
       return {
         runID: run.id,
         label: labelForRun(run),
@@ -796,9 +808,11 @@
       }
     })
     return buildEvalCompareStoredMetadata(inputs)
-  })
+  }
 
-  let compareMetadataBlocks = $derived.by((): CompareMetadataRenderBlock[] => {
+  function buildMetadataPresentation(
+    groups: readonly EvalCompareMetadataGroup[]
+  ): MetadataPresentation {
     const blocks: CompareMetadataRenderBlock[] = []
     let sharedBatch: EvalCompareMetadataGroup[] = []
     const flushShared = () => {
@@ -810,7 +824,7 @@
       })
       sharedBatch = []
     }
-    for (const group of compareMetadataGroups) {
+    for (const group of groups) {
       if (group.sharedValue !== null) {
         sharedBatch.push(group)
       } else {
@@ -823,31 +837,177 @@
       }
     }
     flushShared()
-    return blocks
-  })
 
-  let metadataPairingByGroup = $derived.by(
-    (): ReadonlyMap<string, EvalCompareMetadataPairing> => {
-      const out = new Map<string, EvalCompareMetadataPairing>()
-      for (const block of compareMetadataBlocks) {
-        if (block.kind !== 'diff') continue
-        out.set(block.group.id, pairCompareMetadataRows(block.group))
+    const pairingByGroup = new Map<string, EvalCompareMetadataPairing>()
+    let hasComparableDiffs = false
+    for (const block of blocks) {
+      if (block.kind !== 'diff') continue
+      const pairing = pairCompareMetadataRows(block.group)
+      pairingByGroup.set(block.group.id, pairing)
+      if (pairing.canDiff && pairing.hasDiffs) {
+        hasComparableDiffs = true
       }
-      return out
+    }
+
+    return {
+      groups,
+      blocks,
+      pairingByGroup,
+      hasComparableDiffs,
+    }
+  }
+
+  const isSplitCompare = $derived(
+    Boolean(displayedState) &&
+      (isMultiTrialPair || (displayedState?.fullModel.runs.length ?? 0) >= 3)
+  )
+
+  const topMetadata = $derived(
+    buildMetadataPresentation(
+      buildCompareMetadataGroupsForScope(
+        displayedState,
+        isSplitCompare ? 'case' : 'all',
+        activeTrialOrdinal
+      )
+    )
+  )
+
+  const pairMetadata = $derived(
+    isSplitCompare
+      ? buildMetadataPresentation(
+          buildCompareMetadataGroupsForScope(
+            displayedState,
+            'pair',
+            activeTrialOrdinal
+          )
+        )
+      : buildMetadataPresentation([])
+  )
+
+  type TrialExplanationItem = {
+    readonly runID: string
+    readonly name: string
+    readonly modelLabel: string | null
+    readonly isBase: boolean
+    readonly explanation: string
+    readonly cell: EvalGraderCell | undefined
+    readonly traceRef: EvalTraceRef | null
+  }
+
+  type TrialExplanationGroup = {
+    readonly graderName: string
+    readonly items: readonly TrialExplanationItem[]
+  }
+
+  const trialExplanationGroups = $derived.by(
+    (): readonly TrialExplanationGroup[] => {
+      const current = displayedState
+      const trialOrdinal = activeTrialOrdinal
+      if (!current || trialOrdinal === null) return []
+      const groups: TrialExplanationGroup[] = []
+      for (const graderName of current.model.graders) {
+        const items: TrialExplanationItem[] = []
+        for (const run of current.model.runs) {
+          const gradeDisplay = resolveCompareGraderDisplay(
+            current.model,
+            current.row,
+            trialOrdinal,
+            run.id,
+            graderName
+          )
+          if (!gradeDisplay.explanation) continue
+          items.push({
+            runID: run.id,
+            name: labelForRun(run),
+            modelLabel: evalRunModelQualifier(run),
+            isBase: run.id === current.model.baseRun.id,
+            explanation: gradeDisplay.explanation,
+            cell: gradeDisplay.cell,
+            traceRef: gradeDisplay.traceRef,
+          })
+        }
+        if (items.length > 0) {
+          groups.push({ graderName, items })
+        }
+      }
+      return groups
     }
   )
 
-  const hasComparableMetadataDiffs = $derived.by(() => {
-    for (const pairing of metadataPairingByGroup.values()) {
-      if (pairing.canDiff && pairing.hasDiffs) return true
-    }
-    return false
-  })
+  type OutputTrialMeta = {
+    readonly cell: EvalGraderCell | undefined
+    readonly scoreText: string | null
+    readonly scoreTone: 'pass' | 'warn' | 'fail' | 'none'
+    readonly delta: EvalDeltaBadge | null
+    readonly traceRef: EvalTraceRef | null
+  }
 
-  const hasComparableTextFields = $derived(
-    outputDiffs.hasComparablePairs ||
+  function resolveOutputTrialMeta(
+    item: (typeof outputEntries)[number] | null
+  ): OutputTrialMeta {
+    const current = displayedState
+    const trialOrdinal = activeTrialOrdinal
+    if (!item || !current || trialOrdinal === null) {
+      return {
+        cell: undefined,
+        scoreText: null,
+        scoreTone: 'none',
+        delta: null,
+        traceRef: null,
+      }
+    }
+    const primaryGrader =
+      current.model.primaryGraderName ?? current.fullModel.primaryGraderName
+    let cell: EvalGraderCell | undefined
+    let delta: EvalDeltaBadge | null = null
+    if (primaryGrader) {
+      const gradeDisplay = resolveCompareGraderDisplay(
+        current.model,
+        current.row,
+        trialOrdinal,
+        item.runID,
+        primaryGrader
+      )
+      cell = gradeDisplay.cell
+      delta = !item.isBase ? gradeDisplay.delta : null
+    }
+    const scoreText =
+      cell && (cell.valueText || cell.qualifier)
+        ? cell.qualifier
+          ? cell.valueText
+            ? `${cell.valueText} ${cell.qualifier}`
+            : cell.qualifier
+          : cell.valueText
+        : null
+    return {
+      cell,
+      scoreText,
+      scoreTone: cell?.dot ?? 'none',
+      delta,
+      traceRef: atomicTraceRef(item.scopedResult),
+    }
+  }
+
+  const hasPairComparisonContent = $derived(
+    outputEntries.length > 0 ||
+      erroredRuns.length > 0 ||
+      trialExplanationGroups.length > 0 ||
+      pairMetadata.groups.length > 0
+  )
+  const showPairBubble = $derived(isSplitCompare && hasPairComparisonContent)
+  const hasPairComparableTextFields = $derived(
+    outputDiffs.hasComparablePairs || pairMetadata.hasComparableDiffs
+  )
+  const hasTopComparableTextFields = $derived(
+    (!isSplitCompare && outputDiffs.hasComparablePairs) ||
       canToggleInputDiff ||
-      hasComparableMetadataDiffs
+      topMetadata.hasComparableDiffs
+  )
+  const showTopDiffSwitcher = $derived(
+    !showPairBubble && hasTopComparableTextFields
+  )
+  const hasComparableTextFields = $derived(
+    showPairBubble ? hasPairComparableTextFields : hasTopComparableTextFields
   )
 
   const compareTextMode = $derived<DiffMode>(
@@ -903,18 +1063,111 @@
   )
   const hasCompareResultsBody = $derived(
     active
-      ? active.fullModel.graders.length > 0 ||
+      ? isSplitCompare
+        ? active.fullModel.graders.length > 0 ||
+          targetEntries.length > 0 ||
+          inputEntries.length > 0 ||
+          topMetadata.groups.length > 0 ||
+          compareAnnotationTarget !== null
+        : active.fullModel.graders.length > 0 ||
           active.model.graders.length > 0 ||
           erroredRuns.length > 0 ||
           outputEntries.length > 0 ||
           targetEntries.length > 0 ||
           inputEntries.length > 0 ||
-          compareMetadataGroups.length > 0 ||
+          topMetadata.groups.length > 0 ||
           compareAnnotationTarget !== null
       : false
   )
   const hasCompareTopBody = $derived(hasCompareResultsBody || Boolean(error))
 </script>
+
+{#snippet renderVerdictScore(
+  cell: EvalGraderCell | undefined,
+  isBase: boolean,
+  delta: EvalDeltaBadge | null,
+  emptyLabel: string | null = null
+)}
+  <span class="compare-verdict">
+    {#if !cell || (!cell.valueText && !cell.qualifier)}
+      {#if emptyLabel}
+        <span class="text-xs text-subtle">{emptyLabel}</span>
+      {/if}
+    {:else}
+      <span
+        class="compare-verdict__score"
+        class:compare-verdict__score--pass={cell.dot === 'pass'}
+        class:compare-verdict__score--warn={cell.dot === 'warn'}
+        class:compare-verdict__score--fail={cell.dot === 'fail'}
+      >
+        <span>
+          {cell.valueText}{#if cell.qualifier}{cell.valueText
+              ? ` ${cell.qualifier}`
+              : cell.qualifier}{/if}
+        </span>
+      </span>
+    {/if}
+    {#if !isBase && delta}
+      <span class="delta-badge delta-badge--{delta.tone}">
+        {delta.text}
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet outputCardHeader(
+  caseID: string,
+  item: (typeof outputEntries)[number],
+  outItem: EvalCompareOutputItem,
+  attemptLabel: string | null
+)}
+  {@const colorTarget = colorTargetForRun(item.runID, item.name)}
+  {@const trialMeta = resolveOutputTrialMeta(item)}
+  {@const hasTrialVerdict = Boolean(
+    isMultiTrialPair && (trialMeta.scoreText || trialMeta.delta)
+  )}
+  <div class="stacked-output-card__head">
+    <GraphColorPicker
+      scope={colorTarget.scope}
+      identity={colorTarget.identity}
+      label={colorTarget.label}
+      color={colorForRun(item.runID)}
+      compact
+      anchor="inward"
+    />
+    {@render renderCompareCardTitle(
+      item.name,
+      item.modelLabel,
+      item.isBase,
+      'stacked-output-card__name',
+      attemptLabel
+    )}
+    {#if isMultiTrialPair && trialMeta.traceRef}
+      <StepTraceLink
+        variant="icon"
+        traceId={trialMeta.traceRef.traceId}
+        spanId={trialMeta.traceRef.spanId}
+      />
+    {/if}
+    {#if hasTrialVerdict}
+      {@render renderVerdictScore(trialMeta.cell, item.isBase, trialMeta.delta)}
+    {/if}
+    <div
+      class="stacked-output-card__copy"
+      class:stacked-output-card__copy--end={!hasTrialVerdict}
+    >
+      <ValueCopyButton
+        label={attemptLabel
+          ? `${item.name} ${attemptLabel} output`
+          : `${item.name} output`}
+        tooltip={attemptLabel ? `Copy ${attemptLabel} output` : 'Copy output'}
+        text={attributeValueCopy(outItem.value)}
+        sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(caseID)}:${encodeURIComponent(outItem.id)}`}
+        contextual
+      />
+    </div>
+  </div>
+{/snippet}
 
 {#snippet outputReadCard(
   caseID: string,
@@ -923,9 +1176,7 @@
   side: 'base' | 'target' | null,
   attemptLabel: string | null
 )}
-  {@const cardText = attributeValueCopy(outItem.value)}
   {@const onSelect = cardSelectAction(caseID, item.runID, activeRepeatOrdinal)}
-  {@const colorTarget = colorTargetForRun(item.runID, item.name)}
   <div
     class="stacked-output-card"
     data-is-base={item.isBase ? 'true' : 'false'}
@@ -934,34 +1185,7 @@
     style:--run-color={colorForRun(item.runID)}
     use:compareCardSelect={onSelect}
   >
-    <div class="stacked-output-card__head">
-      <GraphColorPicker
-        scope={colorTarget.scope}
-        identity={colorTarget.identity}
-        label={colorTarget.label}
-        color={colorForRun(item.runID)}
-        compact
-        anchor="inward"
-      />
-      {@render renderCompareCardTitle(
-        item.name,
-        item.modelLabel,
-        item.isBase,
-        'stacked-output-card__name',
-        attemptLabel
-      )}
-      <div class="stacked-output-card__copy">
-        <ValueCopyButton
-          label={attemptLabel
-            ? `${item.name} ${attemptLabel} output`
-            : `${item.name} output`}
-          tooltip={attemptLabel ? `Copy ${attemptLabel} output` : 'Copy output'}
-          text={cardText}
-          sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(caseID)}:${encodeURIComponent(outItem.id)}`}
-          contextual
-        />
-      </div>
-    </div>
+    {@render outputCardHeader(caseID, item, outItem, attemptLabel)}
     <div class="stacked-output-card__body">
       <AttributeValueView
         value={outItem.value}
@@ -1103,31 +1327,12 @@
                     spanId={graderTraceRef.spanId}
                   />
                 {/if}
-                <span class="compare-verdict">
-                  {#if !cell || (!cell.valueText && !cell.qualifier)}
-                    <span class="text-xs text-subtle">
-                      {gradeDisplay.emptyLabel}
-                    </span>
-                  {:else}
-                    <span
-                      class="compare-verdict__score"
-                      class:compare-verdict__score--pass={cell.dot === 'pass'}
-                      class:compare-verdict__score--warn={cell.dot === 'warn'}
-                      class:compare-verdict__score--fail={cell.dot === 'fail'}
-                    >
-                      <span>
-                        {cell.valueText}{#if cell.qualifier}{cell.valueText
-                            ? ` ${cell.qualifier}`
-                            : cell.qualifier}{/if}
-                      </span>
-                    </span>
-                  {/if}
-                  {#if !isBase && delta}
-                    <span class="delta-badge delta-badge--{delta.tone}">
-                      {delta.text}
-                    </span>
-                  {/if}
-                </span>
+                {@render renderVerdictScore(
+                  cell,
+                  isBase,
+                  delta,
+                  gradeDisplay.emptyLabel
+                )}
               </div>
               {#if explanation}
                 <p class="grade-explanation">{explanation}</p>
@@ -1301,6 +1506,8 @@
               </div>
             {/if}
           {:else}
+            {@const baseMeta = resolveOutputTrialMeta(baseOutputEntry)}
+            {@const targetMeta = resolveOutputTrialMeta(targetOutputEntry)}
             <div class="stacked-outputs">
               {#each targetOutputEntry.entry.outputs as outItem (outItem.id)}
                 {@const basePair = findMatchingBaseOutput(
@@ -1327,12 +1534,18 @@
                         isBase: true,
                         color: colorForRun(baseOutputEntry.runID),
                         trialLabel: outItem.qualifier,
+                        scoreText: baseMeta.scoreText,
+                        scoreTone: baseMeta.scoreTone,
                       }}
                       targetRun={{
                         name: targetOutputEntry.name,
                         isBase: false,
                         color: colorForRun(targetOutputEntry.runID),
                         trialLabel: outItem.qualifier,
+                        scoreText: targetMeta.scoreText,
+                        scoreTone: targetMeta.scoreTone,
+                        deltaText: targetMeta.delta?.text ?? null,
+                        deltaTone: targetMeta.delta?.tone,
                       }}
                       mono={diffResult.isStructured}
                       showSplitTrialLabel={false}
@@ -1355,10 +1568,6 @@
                     targetOutputEntry.runID,
                     activeRepeatOrdinal
                   )}
-                  {@const colorTarget = colorTargetForRun(
-                    targetOutputEntry.runID,
-                    targetOutputEntry.name
-                  )}
                   <div
                     class="stacked-output-card"
                     data-is-base="false"
@@ -1366,36 +1575,12 @@
                     style:--run-color={colorForRun(targetOutputEntry.runID)}
                     use:compareCardSelect={fallbackOutSelect}
                   >
-                    <div class="stacked-output-card__head">
-                      <GraphColorPicker
-                        scope={colorTarget.scope}
-                        identity={colorTarget.identity}
-                        label={colorTarget.label}
-                        color={colorForRun(targetOutputEntry.runID)}
-                        compact
-                        anchor="inward"
-                      />
-                      {@render renderCompareCardTitle(
-                        targetOutputEntry.name,
-                        targetOutputEntry.modelLabel,
-                        false,
-                        'stacked-output-card__name',
-                        outItem.qualifier
-                      )}
-                      <div class="stacked-output-card__copy">
-                        <ValueCopyButton
-                          label={outItem.qualifier
-                            ? `${targetOutputEntry.name} ${outItem.qualifier} output`
-                            : `${targetOutputEntry.name} output`}
-                          tooltip={outItem.qualifier
-                            ? `Copy ${outItem.qualifier} output`
-                            : 'Copy output'}
-                          text={attributeValueCopy(outItem.value)}
-                          sourceKey={`${encodeURIComponent(targetOutputEntry.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(outItem.id)}`}
-                          contextual
-                        />
-                      </div>
-                    </div>
+                    {@render outputCardHeader(
+                      active.row.caseID,
+                      targetOutputEntry,
+                      outItem,
+                      outItem.qualifier
+                    )}
                     <div class="stacked-output-card__body">
                       <AttributeValueView
                         value={outItem.value}
@@ -1412,13 +1597,273 @@
       {/if}
     {/snippet}
 
-    {#snippet compareHeaderActions()}
+    {#snippet renderMetadataFields(
+      presentation: MetadataPresentation,
+      tableLabel: string
+    )}
+      {#if presentation.groups.length > 0 && active}
+        <div class="compare-metadata-fields">
+          {#each presentation.blocks as block (block.id)}
+            {#if block.kind === 'shared'}
+              <table class="detail-fields w-full" aria-label={tableLabel}>
+                <tbody>
+                  {#each block.items as group (group.id)}
+                    {#if group.sharedValue}
+                      <DetailProperty
+                        fieldName={group.key}
+                        origin={group.origin ??
+                          (group.id.startsWith('meta:')
+                            ? 'metadata'
+                            : 'extras')}
+                        fieldType={group.sharedValue.kind}
+                        typedValue={group.sharedValue}
+                        jsonText={structuredValueText(group.sharedValue)}
+                        showType={false}
+                        clampValue={false}
+                        fieldKind="attribute"
+                        fieldSource="eval"
+                        sourceKey={active}
+                      />
+                    {/if}
+                  {/each}
+                </tbody>
+              </table>
+            {:else}
+              {@const group = block.group}
+              {@const metaOrigin =
+                group.origin ??
+                (group.id.startsWith('meta:') ? 'metadata' : 'extras')}
+              {@const pairing = presentation.pairingByGroup.get(group.id)}
+              <div
+                class="detail-property__card"
+                role="group"
+                aria-label={group.key}
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">
+                      {group.key}<span class="text-subtle">
+                        {' · '}
+                      </span><span class="detail-property__origin">
+                        {metaOrigin}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div class="detail-property__body">
+                  {#if compareTextMode !== 'read' && pairing && pairing.canDiff}
+                    <div class="compare-metadata-diff-list">
+                      {#each pairing.entries as item (item.id)}
+                        {#if item.kind === 'pair'}
+                          <div class="eval-output-diff-pair">
+                            {#if item.qualifier}
+                              <div
+                                class="compare-attempt-heading text-xs text-subtle tabular-nums"
+                              >
+                                {item.qualifier}
+                              </div>
+                            {/if}
+                            <EvalInlineDiff
+                              mode={compareTextMode}
+                              diff={item.diff}
+                              baseRun={{
+                                name: item.baseRow.label,
+                                isBase: true,
+                                color: colorForRun(item.baseRow.runID),
+                                trialLabel: item.qualifier,
+                              }}
+                              targetRun={{
+                                name: item.targetRow.label,
+                                isBase: false,
+                                color: colorForRun(item.targetRow.runID),
+                                trialLabel: item.qualifier,
+                              }}
+                              mono={true}
+                              showSplitTrialLabel={false}
+                              baseCopyText={attributeValueCopy(
+                                item.baseRow.value
+                              )}
+                              targetCopyText={attributeValueCopy(
+                                item.targetRow.value
+                              )}
+                              copyFieldLabel={group.key}
+                              diffRegionPrefix={metaOrigin}
+                              identicalMessage={item.qualifier
+                                ? `${item.qualifier} · Identical to base`
+                                : 'Identical to base'}
+                            />
+                          </div>
+                        {:else}
+                          <div
+                            class:compare-read-pair={active.model.runs
+                              .length === 2}
+                          >
+                            <CompareStepTintedCard
+                              runName={item.row.label}
+                              trialLabel={item.row.qualifier ?? null}
+                              isBase={item.row.isBase}
+                              side={active.model.runs.length === 2
+                                ? item.row.isBase
+                                  ? 'base'
+                                  : 'target'
+                                : undefined}
+                              color={colorForRun(item.row.runID)}
+                              fieldName={group.key}
+                              value={item.row.value}
+                              sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.id)}`}
+                              path={`${group.key}-${item.row.id}`}
+                              onSelect={cardSelectAction(
+                                active.row.caseID,
+                                item.row.runID,
+                                activeRepeatOrdinal
+                              )}
+                            />
+                          </div>
+                        {/if}
+                      {/each}
+                    </div>
+                  {:else if pairing && (pairing.hasQualifiers || pairing.hasStructured)}
+                    <div class="compare-step-tinted-list">
+                      {#each pairing.entries as item (item.id)}
+                        {#if item.kind === 'pair'}
+                          <div class="compare-read-pair">
+                            <CompareStepTintedCard
+                              runName={item.baseRow.label}
+                              trialLabel={item.qualifier}
+                              isBase={true}
+                              side="base"
+                              color={colorForRun(item.baseRow.runID)}
+                              fieldName={group.key}
+                              value={item.baseRow.value}
+                              sourceKey={`${encodeURIComponent(item.baseRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.baseRow.id)}`}
+                              path={`${group.key}-${item.baseRow.id}`}
+                              onSelect={cardSelectAction(
+                                active.row.caseID,
+                                item.baseRow.runID,
+                                activeRepeatOrdinal
+                              )}
+                            />
+                            <CompareStepTintedCard
+                              runName={item.targetRow.label}
+                              trialLabel={item.qualifier}
+                              isBase={false}
+                              side="target"
+                              color={colorForRun(item.targetRow.runID)}
+                              fieldName={group.key}
+                              value={item.targetRow.value}
+                              sourceKey={`${encodeURIComponent(item.targetRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.targetRow.id)}`}
+                              path={`${group.key}-${item.targetRow.id}`}
+                              onSelect={cardSelectAction(
+                                active.row.caseID,
+                                item.targetRow.runID,
+                                activeRepeatOrdinal
+                              )}
+                            />
+                          </div>
+                        {:else if pairing.canDiff}
+                          <div class="compare-read-pair">
+                            <CompareStepTintedCard
+                              runName={item.row.label}
+                              trialLabel={item.row.qualifier ?? null}
+                              isBase={item.row.isBase}
+                              side={item.row.isBase ? 'base' : 'target'}
+                              color={colorForRun(item.row.runID)}
+                              fieldName={group.key}
+                              value={item.row.value}
+                              sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
+                              path={`${group.key}-${item.row.id}`}
+                              onSelect={cardSelectAction(
+                                active.row.caseID,
+                                item.row.runID,
+                                activeRepeatOrdinal
+                              )}
+                            />
+                          </div>
+                        {:else}
+                          <div
+                            class:compare-read-pair={active.model.runs
+                              .length === 2}
+                          >
+                            <CompareStepTintedCard
+                              runName={item.row.label}
+                              trialLabel={item.row.qualifier ?? null}
+                              isBase={item.row.isBase}
+                              side={active.model.runs.length === 2
+                                ? item.row.isBase
+                                  ? 'base'
+                                  : 'target'
+                                : undefined}
+                              color={colorForRun(item.row.runID)}
+                              fieldName={group.key}
+                              value={item.row.value}
+                              sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
+                              path={`${group.key}-${item.row.id}`}
+                              onSelect={cardSelectAction(
+                                active.row.caseID,
+                                item.row.runID,
+                                activeRepeatOrdinal
+                              )}
+                            />
+                          </div>
+                        {/if}
+                      {/each}
+                    </div>
+                  {:else}
+                    <div class="dot-metric-list">
+                      {#each group.rows as mRow (mRow.id)}
+                        <div
+                          class="dot-metric-row"
+                          use:floatingTooltip={mRow.isBase
+                            ? `${mRow.label} · base`
+                            : mRow.label}
+                        >
+                          <div class="dot-metric-row__left">
+                            <span
+                              class="eval-dot dot-metric-row__dot shrink-0"
+                              style:background-color={colorForRun(mRow.runID)}
+                              aria-hidden="true"
+                            ></span>
+                            <span class="sr-only">
+                              {mRow.label}{mRow.isBase && !mRow.qualifier
+                                ? ' (base)'
+                                : ''}:{' '}
+                            </span>
+                            {#if mRow.qualifier}
+                              <span class="shrink-0 text-xs text-subtle">
+                                {mRow.qualifier}
+                              </span>
+                            {/if}
+                            <div class="dot-metric-row__val min-w-0">
+                              <AttributeValueView
+                                value={mRow.value}
+                                path={`${group.key}-${mRow.id}`}
+                              />
+                            </div>
+                            {#if mRow.isBase}
+                              <span class="shrink-0 text-xs text-secondary">
+                                · base
+                              </span>
+                            {/if}
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+    {/snippet}
+
+    {#snippet compareTopActions()}
       <div
         class="header-controls"
         role="group"
         aria-label="Comparison detail actions"
       >
-        {#if hasComparableTextFields}
+        {#if showTopDiffSwitcher}
           <DiffModeSwitcher
             mode={compareTextMode}
             label="Comparison diff view"
@@ -1454,14 +1899,65 @@
       </div>
     {/snippet}
 
+    {#snippet comparePairActions()}
+      <div
+        class="header-controls"
+        role="group"
+        aria-label="Pair comparison diff actions"
+      >
+        <DiffModeSwitcher
+          mode={compareTextMode}
+          label="Comparison diff view"
+          onchange={next => {
+            manualTextMode = next
+          }}
+        />
+      </div>
+    {/snippet}
+
+    {#snippet comparePairHeaderPicker()}
+      {#if isMultiTrialPair && activeTrialOrdinal !== null}
+        {@const trialTotal = availableTrialOrdinals.length}
+        {@const trialPos = activeTrialIndex >= 0 ? activeTrialIndex + 1 : 1}
+        <div class="compare-pair-header-controls">
+          {@render compareHeaderPicker()}
+          <ErrorNavigationBadge
+            count={trialTotal}
+            index={trialPos}
+            previous={previousTrialOrdinal !== null}
+            next={nextTrialOrdinal !== null}
+            onPrevious={() => {
+              if (previousTrialOrdinal !== null) {
+                manualTrialOrdinal = previousTrialOrdinal
+              }
+            }}
+            onNext={() => {
+              if (nextTrialOrdinal !== null) {
+                manualTrialOrdinal = nextTrialOrdinal
+              }
+            }}
+            unit={trialTotal === 1 ? 'trial' : 'trials'}
+            noun="trial"
+            showDot={false}
+            positionAriaLabel={activeTrialOrdinal === trialPos
+              ? `Trial ${activeTrialOrdinal} of ${trialTotal}`
+              : `Trial ${activeTrialOrdinal} (${trialPos} of ${trialTotal})`}
+          />
+        </div>
+      {/if}
+    {/snippet}
+
     {#snippet compareResultsSection()}
       <DetailBubble
         label="Results"
         layoutKey="Results"
-        titleAction={pickerActiveTargetRunID && pickerRunOptions.length >= 2
+        initialOpen={true}
+        titleAction={!isSplitCompare &&
+        pickerActiveTargetRunID &&
+        pickerRunOptions.length >= 2
           ? compareHeaderPicker
           : undefined}
-        action={compareHeaderActions}
+        action={compareTopActions}
       >
         {#if error}
           <div
@@ -1497,76 +1993,7 @@
               </div>
             {/if}
 
-            {#if isMultiTrialPair && activeTrialOrdinal !== null}
-              <div class="compare-trial-bar">
-                <button
-                  bind:this={trialTrigger}
-                  type="button"
-                  class="eval-detail-run-picker__trigger"
-                  aria-label="Selected trial for comparison"
-                  aria-expanded={trialOpen}
-                  aria-controls={trialPopoverID}
-                  onclick={toggleTrialMenu}
-                >
-                  <span class="eval-detail-run-picker__name tabular-nums">
-                    Trial {activeTrialOrdinal}
-                  </span>
-                  <HugeiconsIcon
-                    icon={ArrowDown01Icon}
-                    size={13}
-                    strokeWidth={1.75}
-                    class="popover-indicator shrink-0 {trialOpen
-                      ? 'popover-indicator--open'
-                      : ''}"
-                    aria-hidden="true"
-                  />
-                </button>
-                <div
-                  bind:this={trialPopover}
-                  id={trialPopoverID}
-                  popover="auto"
-                  role="group"
-                  aria-label="Comparison trial options"
-                  class="anchor-popover anchor-popover--anchored filter-popover eval-detail-run-picker__popover"
-                >
-                  <div class="eval-detail-run-picker__menu">
-                    <div class="filter-options eval-detail-run-picker__options">
-                      {#each availableTrialOrdinals as ordinal (ordinal)}
-                        <FilterOption
-                          label={`Trial ${ordinal}`}
-                          selected={ordinal === activeTrialOrdinal}
-                          onclick={() => {
-                            manualTrialOrdinal = ordinal
-                            closeTrialPicker()
-                          }}
-                        >
-                          <span class="min-w-0 flex-1 truncate tabular-nums">
-                            Trial {ordinal}
-                          </span>
-                        </FilterOption>
-                      {/each}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {#if active.model.graders.length > 0}
-                <div class="eval-compare-details__section">
-                  {#each active.model.graders as graderName (graderName)}
-                    {@render compareGraderGroup(
-                      active.model,
-                      active.row,
-                      graderName,
-                      activeTrialOrdinal,
-                      `${graderName} trial ${activeTrialOrdinal} comparison`
-                    )}
-                  {/each}
-                </div>
-              {/if}
-
-              {@render compareErrorMessagesSection()}
-              {@render compareOutputComparisonSection()}
-            {:else}
+            {#if !isSplitCompare}
               {@render compareErrorMessagesSection()}
             {/if}
 
@@ -1700,7 +2127,7 @@
               </div>
             {/if}
 
-            {#if !isMultiTrialPair}
+            {#if !isSplitCompare}
               {@render compareOutputComparisonSection()}
             {/if}
 
@@ -1765,6 +2192,8 @@
               </div>
             {/if}
 
+            {@render renderMetadataFields(topMetadata, 'Test case metadata')}
+
             {#if compareAnnotationTarget && active}
               {@const annState = resolveAnnotationStatus(
                 compareAnnotationTarget,
@@ -1798,276 +2227,131 @@
                 </table>
               </div>
             {/if}
-
-            {#if compareMetadataGroups.length > 0}
-              <div class="compare-metadata-fields">
-                {#each compareMetadataBlocks as block (block.id)}
-                  {#if block.kind === 'shared'}
-                    <table
-                      class="detail-fields w-full"
-                      aria-label="Test case metadata"
-                    >
-                      <tbody>
-                        {#each block.items as group (group.id)}
-                          {#if group.sharedValue}
-                            <DetailProperty
-                              fieldName={group.key}
-                              origin={group.origin ??
-                                (group.id.startsWith('meta:')
-                                  ? 'metadata'
-                                  : 'extras')}
-                              fieldType={group.sharedValue.kind}
-                              typedValue={group.sharedValue}
-                              jsonText={structuredValueText(group.sharedValue)}
-                              showType={false}
-                              clampValue={false}
-                              fieldKind="attribute"
-                              fieldSource="eval"
-                              sourceKey={active}
-                            />
-                          {/if}
-                        {/each}
-                      </tbody>
-                    </table>
-                  {:else}
-                    {@const group = block.group}
-                    {@const metaOrigin =
-                      group.origin ??
-                      (group.id.startsWith('meta:') ? 'metadata' : 'extras')}
-                    {@const pairing = metadataPairingByGroup.get(group.id)}
-                    <div
-                      class="detail-property__card"
-                      role="group"
-                      aria-label={group.key}
-                    >
-                      <div class="detail-property__header">
-                        <div class="detail-property__heading">
-                          <span class="detail-property__key">
-                            {group.key}<span class="text-subtle">
-                              {' · '}
-                            </span><span class="detail-property__origin">
-                              {metaOrigin}
-                            </span>
-                          </span>
-                        </div>
-                      </div>
-                      <div class="detail-property__body">
-                        {#if compareTextMode !== 'read' && pairing && pairing.canDiff}
-                          <div class="compare-metadata-diff-list">
-                            {#each pairing.entries as item (item.id)}
-                              {#if item.kind === 'pair'}
-                                <div class="eval-output-diff-pair">
-                                  {#if item.qualifier}
-                                    <div
-                                      class="compare-attempt-heading text-xs text-subtle tabular-nums"
-                                    >
-                                      {item.qualifier}
-                                    </div>
-                                  {/if}
-                                  <EvalInlineDiff
-                                    mode={compareTextMode}
-                                    diff={item.diff}
-                                    baseRun={{
-                                      name: item.baseRow.label,
-                                      isBase: true,
-                                      color: colorForRun(item.baseRow.runID),
-                                      trialLabel: item.qualifier,
-                                    }}
-                                    targetRun={{
-                                      name: item.targetRow.label,
-                                      isBase: false,
-                                      color: colorForRun(item.targetRow.runID),
-                                      trialLabel: item.qualifier,
-                                    }}
-                                    mono={true}
-                                    showSplitTrialLabel={false}
-                                    baseCopyText={attributeValueCopy(
-                                      item.baseRow.value
-                                    )}
-                                    targetCopyText={attributeValueCopy(
-                                      item.targetRow.value
-                                    )}
-                                    copyFieldLabel={group.key}
-                                    diffRegionPrefix={metaOrigin}
-                                    identicalMessage={item.qualifier
-                                      ? `${item.qualifier} · Identical to base`
-                                      : 'Identical to base'}
-                                  />
-                                </div>
-                              {:else}
-                                <div
-                                  class:compare-read-pair={active.model.runs
-                                    .length === 2}
-                                >
-                                  <CompareStepTintedCard
-                                    runName={item.row.label}
-                                    trialLabel={item.row.qualifier ?? null}
-                                    isBase={item.row.isBase}
-                                    side={active.model.runs.length === 2
-                                      ? item.row.isBase
-                                        ? 'base'
-                                        : 'target'
-                                      : undefined}
-                                    color={colorForRun(item.row.runID)}
-                                    fieldName={group.key}
-                                    value={item.row.value}
-                                    sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.id)}`}
-                                    path={`${group.key}-${item.row.id}`}
-                                    onSelect={cardSelectAction(
-                                      active.row.caseID,
-                                      item.row.runID,
-                                      activeRepeatOrdinal
-                                    )}
-                                  />
-                                </div>
-                              {/if}
-                            {/each}
-                          </div>
-                        {:else if pairing && (pairing.hasQualifiers || pairing.hasStructured)}
-                          <div class="compare-step-tinted-list">
-                            {#each pairing.entries as item (item.id)}
-                              {#if item.kind === 'pair'}
-                                <div class="compare-read-pair">
-                                  <CompareStepTintedCard
-                                    runName={item.baseRow.label}
-                                    trialLabel={item.qualifier}
-                                    isBase={true}
-                                    side="base"
-                                    color={colorForRun(item.baseRow.runID)}
-                                    fieldName={group.key}
-                                    value={item.baseRow.value}
-                                    sourceKey={`${encodeURIComponent(item.baseRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.baseRow.id)}`}
-                                    path={`${group.key}-${item.baseRow.id}`}
-                                    onSelect={cardSelectAction(
-                                      active.row.caseID,
-                                      item.baseRow.runID,
-                                      activeRepeatOrdinal
-                                    )}
-                                  />
-                                  <CompareStepTintedCard
-                                    runName={item.targetRow.label}
-                                    trialLabel={item.qualifier}
-                                    isBase={false}
-                                    side="target"
-                                    color={colorForRun(item.targetRow.runID)}
-                                    fieldName={group.key}
-                                    value={item.targetRow.value}
-                                    sourceKey={`${encodeURIComponent(item.targetRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.targetRow.id)}`}
-                                    path={`${group.key}-${item.targetRow.id}`}
-                                    onSelect={cardSelectAction(
-                                      active.row.caseID,
-                                      item.targetRow.runID,
-                                      activeRepeatOrdinal
-                                    )}
-                                  />
-                                </div>
-                              {:else if pairing.canDiff}
-                                <div class="compare-read-pair">
-                                  <CompareStepTintedCard
-                                    runName={item.row.label}
-                                    trialLabel={item.row.qualifier ?? null}
-                                    isBase={item.row.isBase}
-                                    side={item.row.isBase ? 'base' : 'target'}
-                                    color={colorForRun(item.row.runID)}
-                                    fieldName={group.key}
-                                    value={item.row.value}
-                                    sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
-                                    path={`${group.key}-${item.row.id}`}
-                                    onSelect={cardSelectAction(
-                                      active.row.caseID,
-                                      item.row.runID,
-                                      activeRepeatOrdinal
-                                    )}
-                                  />
-                                </div>
-                              {:else}
-                                <div
-                                  class:compare-read-pair={active.model.runs
-                                    .length === 2}
-                                >
-                                  <CompareStepTintedCard
-                                    runName={item.row.label}
-                                    trialLabel={item.row.qualifier ?? null}
-                                    isBase={item.row.isBase}
-                                    side={active.model.runs.length === 2
-                                      ? item.row.isBase
-                                        ? 'base'
-                                        : 'target'
-                                      : undefined}
-                                    color={colorForRun(item.row.runID)}
-                                    fieldName={group.key}
-                                    value={item.row.value}
-                                    sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
-                                    path={`${group.key}-${item.row.id}`}
-                                    onSelect={cardSelectAction(
-                                      active.row.caseID,
-                                      item.row.runID,
-                                      activeRepeatOrdinal
-                                    )}
-                                  />
-                                </div>
-                              {/if}
-                            {/each}
-                          </div>
-                        {:else}
-                          <div class="dot-metric-list">
-                            {#each group.rows as mRow (mRow.id)}
-                              <div
-                                class="dot-metric-row"
-                                use:floatingTooltip={mRow.isBase
-                                  ? `${mRow.label} · base`
-                                  : mRow.label}
-                              >
-                                <div class="dot-metric-row__left">
-                                  <span
-                                    class="eval-dot dot-metric-row__dot shrink-0"
-                                    style:background-color={colorForRun(
-                                      mRow.runID
-                                    )}
-                                    aria-hidden="true"
-                                  ></span>
-                                  <span class="sr-only">
-                                    {mRow.label}{mRow.isBase && !mRow.qualifier
-                                      ? ' (base)'
-                                      : ''}:{' '}
-                                  </span>
-                                  {#if mRow.qualifier}
-                                    <span class="shrink-0 text-xs text-subtle">
-                                      {mRow.qualifier}
-                                    </span>
-                                  {/if}
-                                  <div class="dot-metric-row__val min-w-0">
-                                    <AttributeValueView
-                                      value={mRow.value}
-                                      path={`${group.key}-${mRow.id}`}
-                                    />
-                                  </div>
-                                  {#if mRow.isBase}
-                                    <span
-                                      class="shrink-0 text-xs text-secondary"
-                                    >
-                                      · base
-                                    </span>
-                                  {/if}
-                                </div>
-                              </div>
-                            {/each}
-                          </div>
-                        {/if}
-                      </div>
-                    </div>
-                  {/if}
-                {/each}
-              </div>
-            {/if}
           </div>
         {/if}
       </DetailBubble>
     {/snippet}
+
+    {#snippet comparePairSection()}
+      <DetailBubble
+        label={isMultiTrialPair
+          ? 'Comparison'
+          : outputEntries.length > 0
+            ? 'Output'
+            : 'Comparison'}
+        layoutKey="Comparison"
+        hideLabel={isMultiTrialPair}
+        initialOpen={true}
+        titleAction={isMultiTrialPair && activeTrialOrdinal !== null
+          ? comparePairHeaderPicker
+          : pickerActiveTargetRunID && pickerRunOptions.length >= 2
+            ? compareHeaderPicker
+            : undefined}
+        action={hasPairComparableTextFields ? comparePairActions : undefined}
+      >
+        <div class="eval-compare-details__results">
+          {@render compareErrorMessagesSection()}
+          {@render compareOutputComparisonSection()}
+
+          {#if isMultiTrialPair && trialExplanationGroups.length > 0}
+            {#each trialExplanationGroups as expGroup (expGroup.graderName)}
+              <div
+                class="detail-property__group"
+                role="group"
+                aria-label={`${expGroup.graderName} · explanation`}
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">
+                      {expGroup.graderName}<span class="text-subtle">
+                        {' · '}
+                      </span><span class="detail-property__origin">
+                        explanation
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div class="compare-grade-list">
+                  {#each expGroup.items as item (item.runID)}
+                    {@const expSelect = cardSelectAction(
+                      active.row.caseID,
+                      item.runID,
+                      activeRepeatOrdinal
+                    )}
+                    {@const colorTarget = colorTargetForRun(
+                      item.runID,
+                      item.name
+                    )}
+                    <div
+                      class="compare-grade-item"
+                      data-is-base={item.isBase ? 'true' : 'false'}
+                      data-clickable={expSelect ? 'true' : undefined}
+                      style:--run-color={colorForRun(item.runID)}
+                      use:compareCardSelect={expSelect}
+                    >
+                      <div class="compare-grade-head">
+                        <GraphColorPicker
+                          scope={colorTarget.scope}
+                          identity={colorTarget.identity}
+                          label={colorTarget.label}
+                          color={colorForRun(item.runID)}
+                          compact
+                          anchor="inward"
+                        />
+                        {@render renderCompareCardTitle(
+                          item.name,
+                          item.modelLabel,
+                          item.isBase,
+                          'compare-run-name'
+                        )}
+                        {#if item.traceRef}
+                          <StepTraceLink
+                            variant="icon"
+                            traceId={item.traceRef.traceId}
+                            spanId={item.traceRef.spanId}
+                          />
+                        {/if}
+                        {#if item.cell && (item.cell.valueText || item.cell.qualifier)}
+                          {@render renderVerdictScore(
+                            item.cell,
+                            item.isBase,
+                            null
+                          )}
+                        {/if}
+                      </div>
+                      <p class="grade-explanation">{item.explanation}</p>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/each}
+          {/if}
+
+          {@render renderMetadataFields(
+            pairMetadata,
+            isMultiTrialPair ? 'Trial metadata' : 'Result metadata'
+          )}
+        </div>
+      </DetailBubble>
+    {/snippet}
+
+    {@const compareSections = [
+      { id: 'results', content: compareResultsSection },
+      ...(showPairBubble
+        ? [{ id: 'comparison', content: comparePairSection }]
+        : []),
+    ]}
     <DetailStack
       label="Evaluation comparison details"
       storageKey="eval-compare-detail-section-sizes"
-      sections={[{ id: 'results', content: compareResultsSection }]}
+      minBodyRem={0}
+      defaultWeights={{
+        Results: 0.44,
+        Comparison: 0.56,
+        results: 0.44,
+        comparison: 0.56,
+      }}
+      sections={compareSections}
     />
   {/if}
 </div>
@@ -2102,10 +2386,20 @@
     @apply flex min-w-0 flex-col gap-1 pt-1;
   }
 
-  .compare-trial-bar {
-    @apply flex items-center gap-2;
-    padding-inline: var(--pane-inline-inset);
-    padding-block: 0.25rem;
+  .compare-pair-header-controls {
+    @apply flex min-w-0 max-w-full items-center gap-2;
+  }
+
+  .compare-pair-header-controls :global(.eval-detail-run-picker__trigger),
+  .compare-pair-header-controls :global(.eval-detail-run-picker__static) {
+    min-width: 0;
+    flex: 0 1 auto;
+    max-width: 100%;
+  }
+
+  .compare-pair-header-controls :global(.error-nav) {
+    font-size: 0.75rem;
+    line-height: 1rem;
   }
 
   .detail-property__group {
@@ -2406,11 +2700,15 @@
   }
 
   .stacked-output-card__name {
-    @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
+    @apply inline-flex min-w-0 items-center gap-1.5 text-sm text-base-content;
   }
 
   .stacked-output-card__copy {
-    @apply ml-auto shrink-0;
+    @apply shrink-0;
+  }
+
+  .stacked-output-card__copy--end {
+    @apply ml-auto;
   }
 
   .stacked-output-card__copy :global(.value-copy) {

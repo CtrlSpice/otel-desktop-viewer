@@ -13,6 +13,8 @@
     busy = false,
     unit = 'err',
     noun = 'error',
+    showDot = true,
+    positionAriaLabel,
   }: {
     count: number
     /** One-based position when the selection is an error. */
@@ -24,6 +26,8 @@
     busy?: boolean
     unit?: string
     noun?: string
+    showDot?: boolean
+    positionAriaLabel?: string
   } = $props()
   const groupLabel = $derived(
     `${noun.slice(0, 1).toUpperCase()}${noun.slice(1)} navigation`
@@ -76,8 +80,14 @@
         aria-hidden="true"
       />
     </button>
-    <span class="error-nav__dot" aria-hidden="true"></span>
-    <span aria-live="polite" class="error-nav__position">
+    {#if showDot}
+      <span class="error-nav__dot" aria-hidden="true"></span>
+    {/if}
+    <span
+      aria-live="polite"
+      aria-label={positionAriaLabel}
+      class="error-nav__position"
+    >
       [{index === null ? count : `${index}/${count}`}
       {unit}]
     </span>

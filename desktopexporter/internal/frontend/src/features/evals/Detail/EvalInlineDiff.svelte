@@ -6,6 +6,10 @@
     readonly isBase: boolean
     readonly color: string
     readonly trialLabel?: string | null
+    readonly scoreText?: string | null
+    readonly scoreTone?: 'pass' | 'warn' | 'fail' | 'none'
+    readonly deltaText?: string | null
+    readonly deltaTone?: 'pos' | 'neg' | 'flat'
   }
 </script>
 
@@ -95,6 +99,9 @@
   )
   let unifiedAriaLabel = $derived(
     regionPrefix ? `${regionPrefix} Unified diff` : 'Unified diff'
+  )
+  let hasUnifiedScoreHeader = $derived(
+    Boolean(baseRun.scoreText || targetRun.scoreText || targetRun.deltaText)
   )
 
   function toggleExpandBlock(id: string) {
@@ -199,6 +206,45 @@
   }
 </script>
 
+{#snippet runHeaderMeta(run: EvalDiffRunMeta, includeTrialLabel: boolean)}
+  <span
+    class="eval-diff__dot"
+    style:background-color={run.color}
+    aria-hidden="true"
+  ></span>
+  {#if includeTrialLabel && run.trialLabel}
+    <span class="shrink-0 text-xs text-subtle tabular-nums">
+      {run.trialLabel}
+    </span>
+  {/if}
+  <span class="min-w-0 truncate text-xs text-base-content">
+    {run.name}
+  </span>
+  {#if run.isBase}
+    <span class="shrink-0 text-xs text-secondary">· base</span>
+  {/if}
+  {#if run.scoreText}
+    <span
+      class="eval-diff__score shrink-0 text-xs tabular-nums"
+      class:eval-diff__score--pass={run.scoreTone === 'pass'}
+      class:eval-diff__score--warn={run.scoreTone === 'warn'}
+      class:eval-diff__score--fail={run.scoreTone === 'fail'}
+    >
+      {run.scoreText}
+    </span>
+  {/if}
+  {#if !run.isBase && run.deltaText}
+    <span
+      class="eval-diff__delta shrink-0 text-xs tabular-nums"
+      class:eval-diff__delta--pos={run.deltaTone === 'pos'}
+      class:eval-diff__delta--neg={run.deltaTone === 'neg'}
+      class:eval-diff__delta--flat={run.deltaTone === 'flat'}
+    >
+      {run.deltaText}
+    </span>
+  {/if}
+{/snippet}
+
 {#snippet lineContent(line: DiffLine)}
   {#if line.segments.length > 0}
     <!-- prettier-ignore -->
@@ -296,22 +342,7 @@
     <div class="eval-diff__surface" role="region" aria-label={splitAriaLabel}>
       <div class="eval-diff__split-head">
         <div class="eval-diff__col-head">
-          <span
-            class="eval-diff__dot"
-            style:background-color={baseRun.color}
-            aria-hidden="true"
-          ></span>
-          {#if showSplitTrialLabel && baseRun.trialLabel}
-            <span class="shrink-0 text-xs text-subtle tabular-nums">
-              {baseRun.trialLabel}
-            </span>
-          {/if}
-          <span class="min-w-0 truncate text-xs text-base-content">
-            {baseRun.name}
-          </span>
-          {#if baseRun.isBase}
-            <span class="shrink-0 text-xs text-secondary">· base</span>
-          {/if}
+          {@render runHeaderMeta(baseRun, showSplitTrialLabel)}
           {#if baseCopyLoader}
             <span class="eval-diff__col-copy ml-auto shrink-0">
               <ValueCopyButton
@@ -325,19 +356,7 @@
           {/if}
         </div>
         <div class="eval-diff__col-head">
-          <span
-            class="eval-diff__dot"
-            style:background-color={targetRun.color}
-            aria-hidden="true"
-          ></span>
-          {#if showSplitTrialLabel && targetRun.trialLabel}
-            <span class="shrink-0 text-xs text-subtle tabular-nums">
-              {targetRun.trialLabel}
-            </span>
-          {/if}
-          <span class="min-w-0 truncate text-xs text-base-content">
-            {targetRun.name}
-          </span>
+          {@render runHeaderMeta(targetRun, showSplitTrialLabel)}
           {#if targetCopyLoader}
             <span class="eval-diff__col-copy ml-auto shrink-0">
               <ValueCopyButton
@@ -422,6 +441,16 @@
     </div>
   {:else}
     <div class="eval-diff__surface" role="region" aria-label={unifiedAriaLabel}>
+      {#if hasUnifiedScoreHeader}
+        <div class="eval-diff__unified-head">
+          <div class="eval-diff__u-run">
+            {@render runHeaderMeta(baseRun, false)}
+          </div>
+          <div class="eval-diff__u-run">
+            {@render runHeaderMeta(targetRun, false)}
+          </div>
+        </div>
+      {/if}
       <!-- Keyboard users must be able to horizontally scroll wide monospace unified diffs. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div class="eval-diff__unified-body" tabindex={mono ? 0 : undefined}>
@@ -508,6 +537,47 @@
 
   .eval-diff__dot {
     @apply size-2 shrink-0 rounded-full;
+  }
+
+  .eval-diff__unified-head {
+    @apply flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1;
+    background-color: color-mix(
+      in oklab,
+      var(--color-base-200) 80%,
+      transparent
+    );
+  }
+
+  .eval-diff__u-run {
+    @apply inline-flex min-w-0 items-center gap-1.5;
+  }
+
+  .eval-diff__score {
+    color: var(--color-base-content);
+  }
+
+  .eval-diff__score--pass {
+    color: var(--color-success);
+  }
+
+  .eval-diff__score--warn {
+    color: var(--color-warning);
+  }
+
+  .eval-diff__score--fail {
+    color: var(--color-error);
+  }
+
+  .eval-diff__delta--pos {
+    color: var(--eval-pass-color, var(--color-success));
+  }
+
+  .eval-diff__delta--neg {
+    color: var(--color-error);
+  }
+
+  .eval-diff__delta--flat {
+    color: var(--color-subtle);
   }
 
   .eval-diff__unified-body {

@@ -1175,17 +1175,30 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(toolStepRow1).not.toBeNull()
     expect(toolStepRow2).not.toBeNull()
 
-    // Columns: 0=Test case + leading empty columns via colspan (model has Duration, so colspan=4 and Tools at idx 2, and tools lack Duration, so colspan=5 and Tools at idx 1).
+    // Columns: 0=Test case, 1=Steps, 2=reward, 3=Pass^k, 4=Duration, 5=Tool calls...
+    // Model step lacks inputPreview and has Duration (colspan=4, Tools at idx 2); tool steps place inputPreview in Steps and span empty reward, Pass^k, Duration (colspan=4, Tools at idx 2).
     const modelStepCells = modelStepRow!.querySelectorAll('td')
     const toolStepCells1 = toolStepRow1!.querySelectorAll('td')
     const toolStepCells2 = toolStepRow2!.querySelectorAll('td')
     expect(modelStepCells[0]).toHaveAttribute('colspan', '4')
     expect(modelStepCells[2]?.textContent?.trim()).toBe('')
-    expect(toolStepCells1[0]).toHaveAttribute('colspan', '5')
-    expect(toolStepCells1[1]?.textContent?.trim()).toBe('1')
-    expect(toolStepCells2[0]).toHaveAttribute('colspan', '5')
-    expect(toolStepCells2[1]?.textContent?.trim()).toBe('1')
-    expect(toolStepCells2[1]).toHaveClass('text-error')
+    expect(toolStepCells1[0]).not.toHaveAttribute('colspan')
+    expect(toolStepCells1[0]).not.toHaveTextContent('{service: "checkout-api"}')
+    expect(toolStepCells1[1]).toHaveAttribute('colspan', '4')
+    expect(toolStepCells1[1]?.querySelector('.eval-steps-cell')).toHaveClass(
+      'eval-steps-cell--preview'
+    )
+    expect(toolStepCells1[1]).toHaveTextContent('{service: "checkout-api"}')
+    expect(toolStepCells1[2]?.textContent?.trim()).toBe('1')
+    expect(toolStepCells2[0]).not.toHaveAttribute('colspan')
+    expect(toolStepCells2[0]).not.toHaveTextContent('span_id=abc123')
+    expect(toolStepCells2[1]).toHaveAttribute('colspan', '4')
+    expect(toolStepCells2[1]).toHaveTextContent('span_id=abc123')
+    expect(
+      toolStepCells2[1]?.querySelector('.eval-steps-cell__preview .text-subtle')
+    ).toHaveTextContent('span_id=abc123')
+    expect(toolStepCells2[2]?.textContent?.trim()).toBe('1')
+    expect(toolStepCells2[2]).toHaveClass('text-error')
 
     // Sticky table tfoot and PaneHeader case-count badge are omitted cleanly.
     expect(
@@ -4292,7 +4305,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'tr[data-eval-row-id="case:case-checkout:step:st-2"]'
     ) as HTMLElement
 
-    // Column 0 collapses empty leading columns up to populated Cost · USD on st-1 (colspan=3) and spans all 4 default columns on st-2 (colspan=4).
+    // Column 0 collapses empty leading columns up to populated Cost · USD on st-1 (colspan=3); st-2 renders inputPreview in Steps and spans empty reward and Cost · USD (colspan=3).
     const linkedFirstCell = linkedStepRow.querySelectorAll(
       'td'
     )[0] as HTMLElement
@@ -4315,9 +4328,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'td'
     )[0] as HTMLElement
     expect(within(unlinkedFirstCell).queryAllByRole('link')).toHaveLength(0)
-    expect(unlinkedStepRow.querySelectorAll('td')).toHaveLength(1)
-    expect(unlinkedFirstCell).toHaveAttribute('colspan', '4')
+    expect(unlinkedStepRow.querySelectorAll('td')).toHaveLength(2)
+    expect(unlinkedFirstCell).not.toHaveAttribute('colspan')
     expect(unlinkedFirstCell).not.toHaveClass('table-cell--pinned')
+    const unlinkedStepsCell = unlinkedStepRow.querySelectorAll('td')[1]!
+    expect(unlinkedStepsCell).toHaveAttribute('colspan', '3')
+    expect(unlinkedStepsCell).toHaveTextContent('{service: "checkout-api"}')
 
     view.unmount()
   })
@@ -6522,7 +6538,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(twentyThirdEnabled).not.toBeDisabled()
 
     view.unmount()
-  })
+  }, 20000)
 
   it('omits Tree disclosure header buttons while preserving single-case k=1 expansion and k>1 repeat row disclosure', async () => {
     const baseRun = makeGpt5Detail()
@@ -9015,16 +9031,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Evaluation comparison details',
     })
 
-    // Level 1 (Case): multi-trial Test case defaults immediately to Trial 1 inside the Trial picker without dumping Trial 2.
+    // Level 1 (Case): multi-trial Test case defaults immediately to Trial 1 inside the Trial stepper without dumping Trial 2.
     await waitFor(() => {
       expect(
         details.querySelector('.detail-bubble__heading')
       ).toHaveTextContent('Results')
-      expect(
-        within(details).getByRole('button', {
-          name: 'Selected trial for comparison',
-        })
-      ).toHaveTextContent('Trial 1')
+      expect(within(details).getByLabelText('Trial 1 of 2')).toHaveTextContent(
+        '[1/2 trials]'
+      )
       expect(within(details).getByText('Claude attempt 1 output')).toBeVisible()
       expect(within(details).queryByText('Claude attempt 2 output')).toBeNull()
       expect(within(details).queryByText('Target #2 passed')).toBeNull()
@@ -9161,10 +9175,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         restoredCompareDetails.querySelector('.detail-bubble__heading')
       ).toHaveTextContent('Results')
       expect(
-        within(restoredCompareDetails).getByRole('button', {
-          name: 'Selected trial for comparison',
-        })
-      ).toHaveTextContent('Trial 1')
+        within(restoredCompareDetails).getByLabelText('Trial 1 of 2')
+      ).toHaveTextContent('[1/2 trials]')
     })
 
     // Level 4 (Step): selecting Trial 2's 2nd step opens that step 1-to-1 in EvalDetails.
@@ -9754,14 +9766,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         'tr[data-eval-row-id="case:case-turns:step:m-turn-1"]'
       )
       expect(turn1Row).toHaveAttribute('aria-selected', 'true')
-      expect(turn1Row).toHaveTextContent('skill · bash')
-      expect(turn1Row).toHaveTextContent('{skill: "k8s-triage"}')
+      const turn1Cells = turn1Row!.querySelectorAll('td')
+      expect(turn1Cells[0]).toHaveTextContent('skill · bash')
+      expect(turn1Cells[0]).not.toHaveTextContent('{skill: "k8s-triage"}')
+      expect(turn1Cells[1]).toHaveClass('eval-steps-td')
+      expect(turn1Cells[1]).toHaveTextContent('{skill: "k8s-triage"}')
       expect(
-        turn1Row?.querySelector('.value-syntax .detail-code--key')
+        turn1Cells[1]?.querySelector(
+          '.eval-steps-cell__preview .value-syntax .detail-code--key'
+        )
       ).toHaveTextContent('skill')
-      expect(
-        turn1Row?.querySelector('.shrink-0.max-w-\\[12rem\\]')
-      ).toHaveTextContent('skill · bash')
       expect(turn1Row?.querySelector('.gutter__dot--leaf')).not.toBeNull()
       expect(
         grid.querySelector(

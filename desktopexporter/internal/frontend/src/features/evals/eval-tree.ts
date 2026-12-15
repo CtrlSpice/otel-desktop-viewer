@@ -1968,3 +1968,36 @@ export function computeEvalRunFooterTotals(
         : '',
   }
 }
+
+export type SpannedColumn<T> = {
+  readonly col: T
+  readonly colspan: number
+}
+
+/** Merge consecutive empty columns right after the Steps preview cell into one spanned cell. */
+export function buildRowColumnSpans<T>(
+  visibleColumns: readonly T[],
+  canSpanSteps: boolean,
+  isStepsColumn: (col: T) => boolean,
+  isEmptyColumn: (col: T) => boolean
+): SpannedColumn<T>[] {
+  const out: SpannedColumn<T>[] = []
+  for (let i = 0; i < visibleColumns.length;) {
+    const col = visibleColumns[i]!
+    if (canSpanSteps && isStepsColumn(col)) {
+      let colspan = 1
+      while (
+        i + colspan < visibleColumns.length &&
+        isEmptyColumn(visibleColumns[i + colspan]!)
+      ) {
+        colspan++
+      }
+      out.push({ col, colspan })
+      i += colspan
+      continue
+    }
+    out.push({ col, colspan: 1 })
+    i += 1
+  }
+  return out
+}

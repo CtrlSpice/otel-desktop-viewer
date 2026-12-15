@@ -4301,16 +4301,32 @@ describe('EvalCompareTree', () => {
     const compareStepRow = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-base', 'r-3', 'st-1')}"]`
     )!
-    expect(compareStepRow).toHaveTextContent('bash')
-    expect(compareStepRow).toHaveTextContent(
+    const compareStepCells = compareStepRow.querySelectorAll('td')
+    expect(compareStepCells[0]).toHaveTextContent('bash')
+    expect(compareStepCells[0]).not.toHaveTextContent(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+    expect(compareStepCells[1]).toHaveClass('eval-steps-td')
+    expect(compareStepCells[1]?.querySelector('.eval-steps-cell')).toHaveClass(
+      'eval-steps-cell--preview'
+    )
+    expect(compareStepCells[1]).toHaveAttribute('colspan')
+    expect(compareStepCells[1]).toHaveTextContent(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+    const previewEl = compareStepCells[1]?.querySelector<HTMLElement>(
+      '.eval-steps-cell__preview'
+    )
+    expect(previewEl).not.toBeNull()
+    expect(previewEl).toHaveClass('min-w-0', 'flex-1', 'truncate', 'text-left')
+    expect(previewEl).toHaveAttribute(
+      'title',
       '{command: "otel-desktop-viewer stats"}'
     )
     expect(
-      compareStepRow.querySelector('.value-syntax .detail-code--key')
+      previewEl?.querySelector('.value-syntax .detail-code--key')
     ).toHaveTextContent('command')
-    expect(
-      compareStepRow.querySelector('.shrink-0.max-w-\\[12rem\\]')
-    ).toHaveTextContent('bash')
+    expect(compareStepCells[1]?.querySelector('.eval-steps-plot')).toBeNull()
 
     view.unmount()
   })
@@ -4413,5 +4429,110 @@ describe('EvalCompareTree', () => {
       'Duration',
     ])
     durView.unmount()
+  })
+
+  it('spans step inputPreview across consecutive empty columns and stops before Cost · USD', async () => {
+    const baseRun = makeRun('run-span-b', 'base-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'span-case',
+        results: [
+          makeResult({
+            id: 'r-b',
+            caseID: 'c-1',
+            cost: 0.05,
+            costCurrency: 'USD',
+            steps: [
+              makeStep({
+                id: 's-priced',
+                kind: 'model',
+                name: 'gpt-5',
+                ordinal: 0,
+                cost: 0.02,
+                costCurrency: 'USD',
+              }),
+              makeStep({
+                id: 's-priced-tool',
+                turnStepID: 's-priced',
+                kind: 'tool',
+                name: 'bash',
+                ordinal: 1,
+                inputPreview: '{command: "ls -la"}',
+              }),
+              makeStep({
+                id: 's-unpriced',
+                kind: 'model',
+                name: 'gpt-5',
+                ordinal: 2,
+                cost: null,
+                costCurrency: null,
+              }),
+              makeStep({
+                id: 's-unpriced-tool',
+                turnStepID: 's-unpriced',
+                kind: 'tool',
+                name: 'grep',
+                ordinal: 3,
+                inputPreview: '{pattern: "oom"}',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-span-t', 'target-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'span-case',
+        results: [
+          makeResult({
+            id: 'r-t',
+            caseID: 'c-1',
+            cost: 0.04,
+            costCurrency: 'USD',
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+
+    const spanView = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-span-b', '#68a5d5'],
+        ['run-span-t', '#caace5'],
+      ]),
+    })
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    await fireEvent.click(
+      within(grid).getByRole('button', { name: 'Expand base-run, 2 steps' })
+    )
+
+    // Columns: [0=Test case, 1=Steps, 2=reward, 3=Cost · USD]
+    const pricedRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-span-b', 'r-b', 's-priced')}"]`
+    )!
+    const pricedCells = pricedRow.querySelectorAll('td')
+    expect(pricedCells).toHaveLength(3)
+    expect(pricedCells[1]).toHaveAttribute('colspan', '2')
+    expect(pricedCells[1]).toHaveTextContent('{command: "ls -la"}')
+    expect(pricedCells[2]).toHaveTextContent('$0.0200')
+
+    // When Cost · USD is also empty, Steps absorbs both reward and Cost · USD and becomes :last-child.
+    const unpricedRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-span-b', 'r-b', 's-unpriced')}"]`
+    )!
+    const unpricedCells = unpricedRow.querySelectorAll('td')
+    expect(unpricedCells).toHaveLength(2)
+    expect(unpricedCells[1]).toHaveAttribute('colspan', '3')
+    expect(unpricedCells[1]).toHaveTextContent('{pattern: "oom"}')
+    expect(unpricedRow.querySelector('td:last-child')).toBe(unpricedCells[1])
+
+    spanView.unmount()
   })
 })

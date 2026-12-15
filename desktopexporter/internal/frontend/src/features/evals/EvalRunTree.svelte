@@ -62,6 +62,7 @@
   import {
     buildEvalColumnCatalog,
     buildEvalTreeRows,
+    buildRowColumnSpans,
     caseTopLevelStepCount,
     columnOptionsForPicker,
     computeTreeAriaPositions,
@@ -1122,7 +1123,11 @@
       return !row.passPowKCell.valueText && !row.passPowKCell.qualifier
     }
     if (col.kind === 'steps') {
-      return !row.stepsBar && !row.stepsCell.text
+      return (
+        !row.stepsBar &&
+        !row.stepsCell.text &&
+        !(row.kind === 'step' && Boolean(row.inputPreview))
+      )
     }
     const cell = cellForColumn(row, col)
     return !cell || !cell.text
@@ -1611,6 +1616,14 @@
             spanAllColumns || layout.pinned.case === undefined
               ? rawLeadingEmpty
               : 0}
+          {@const canSpanStepsPreview =
+            row.kind === 'step' && Boolean(row.inputPreview) && !row.stepsBar}
+          {@const rowColumns = buildRowColumnSpans(
+            activeColumns.slice(leadingEmpty),
+            canSpanStepsPreview,
+            col => col.kind === 'steps',
+            col => isColumnCellEmpty(row, col)
+          )}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -1655,10 +1668,6 @@
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   <span
                     class="min-w-0 truncate text-base-content"
-                    class:shrink-0={row.kind === 'step' &&
-                      Boolean(row.inputPreview)}
-                    class:max-w-[12rem]={row.kind === 'step' &&
-                      Boolean(row.inputPreview)}
                     class:eval-run-tree__case-label={row.kind === 'case'}
                   >
                     {row.label}
@@ -1681,20 +1690,6 @@
                       class:text-subtle={row.qualifierTone !== 'error'}
                     >
                       {row.qualifier}
-                    </span>
-                  {/if}
-                  {#if row.kind === 'step' && row.inputPreview}
-                    <span
-                      class="ml-2 min-w-0 flex-1 truncate"
-                      title={row.inputPreview}
-                    >
-                      {#if /^\s*[[{]/.test(row.inputPreview)}
-                        <ValueSyntax
-                          tokens={compactValueTokens(row.inputPreview, true)}
-                        />
-                      {:else}
-                        <span class="text-subtle">{row.inputPreview}</span>
-                      {/if}
                     </span>
                   {/if}
                   {#if row.kind === 'case' && (row.localTags?.length ?? 0) > 0}
@@ -1726,7 +1721,7 @@
               </TreeRowIdentity>
             </td>
 
-            {#each activeColumns.slice(leadingEmpty) as col (col.id)}
+            {#each rowColumns as { col, colspan } (col.id)}
               {#if col.kind === 'grader'}
                 {@const graderCell = row.graderCells[col.id]}
                 <td class="table-cell truncate text-right tabular-nums">
@@ -1746,14 +1741,23 @@
                 </td>
               {:else if col.kind === 'steps'}
                 {@const showGuides = stepsAxis.ticks.length > 0}
+                {@const hasStepPreview = canSpanStepsPreview}
                 <td
+                  colspan={colspan > 1 ? colspan : undefined}
                   class="table-cell tabular-nums"
-                  class:eval-steps-td={showGuides || Boolean(row.stepsBar)}
-                  class:text-right={!showGuides && !row.stepsBar}
+                  class:eval-steps-td={showGuides ||
+                    Boolean(row.stepsBar) ||
+                    hasStepPreview}
+                  class:text-right={!showGuides &&
+                    !row.stepsBar &&
+                    !hasStepPreview}
                 >
-                  {#if showGuides || row.stepsBar}
-                    <div class="eval-steps-cell">
-                      {#if showGuides}
+                  {#if showGuides || row.stepsBar || hasStepPreview}
+                    <div
+                      class="eval-steps-cell"
+                      class:eval-steps-cell--preview={hasStepPreview}
+                    >
+                      {#if showGuides && !hasStepPreview}
                         <div class="eval-steps-plot" aria-hidden="true">
                           <WaterfallTimeGuides axis={stepsAxis} />
                         </div>
@@ -1890,6 +1894,22 @@
                             row.depth === 0}
                         >
                           {bar.stepCount.toLocaleString()}
+                        </span>
+                      {:else if hasStepPreview && row.inputPreview}
+                        <span
+                          class="eval-steps-cell__preview min-w-0 flex-1 truncate text-left"
+                          title={row.inputPreview}
+                        >
+                          {#if /^\s*[[{]/.test(row.inputPreview)}
+                            <ValueSyntax
+                              tokens={compactValueTokens(
+                                row.inputPreview,
+                                true
+                              )}
+                            />
+                          {:else}
+                            <span class="text-subtle">{row.inputPreview}</span>
+                          {/if}
                         </span>
                       {/if}
                     </div>

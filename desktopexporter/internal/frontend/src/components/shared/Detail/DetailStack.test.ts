@@ -263,3 +263,38 @@ it('keeps fixed section order across disclosure changes, retaining nodes and one
   await view.rerender({ assessments: false, unavailable: true })
   expect(details.open).toBe(true)
 })
+
+it('allows dragging or keyboard-resizing a lower section flush up to the upper header when minBodyRem is 0', async () => {
+  const view = render(DetailStackHarness, {
+    storageKey: 'zero-body-layout',
+    label: 'Results',
+    minBodyRem: 0,
+  })
+  const stack = view.container.querySelector('.detail-stack')!
+  const sections = [
+    ...stack.querySelectorAll<HTMLElement>('.detail-bubble--resizable'),
+  ]
+  for (const section of sections) {
+    section.style.minHeight = '40px'
+    section.getBoundingClientRect = () =>
+      ({ height: section.querySelector('details')!.open ? 240 : 40 }) as DOMRect
+    section.querySelector('summary')!.getBoundingClientRect = () =>
+      ({ height: 40 }) as DOMRect
+  }
+
+  const lowerSummary = sections[1]!.querySelector('summary')!
+  await fireEvent.keyDown(lowerSummary, { key: 'Home' })
+  expect(JSON.parse(localStorage.getItem('zero-body-layout')!)).toEqual({
+    Results: 0,
+    Telemetry: 1,
+  })
+  expect(sections[0]!.style.flex).toBe('0 1 var(--detail-header-h)')
+  expect(sections[1]!.style.flex).toBe('100 1 var(--detail-header-h)')
+
+  // Re-opening after collapsing from 0 body height restores non-zero weight rather than opening empty.
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(false)
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[0]!.style.flex)).toBeCloseTo(50)
+})

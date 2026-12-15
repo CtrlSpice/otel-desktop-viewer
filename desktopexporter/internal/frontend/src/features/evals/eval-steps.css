@@ -117,6 +117,22 @@ td.table-cell.eval-steps-td {
   padding-right: 0.5rem;
 }
 
+.eval-steps-cell--preview {
+  padding-inline-end: 1rem;
+}
+
+.eval-steps-cell__preview {
+  position: relative;
+  z-index: 1;
+  width: 0;
+  min-width: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
 .eval-steps-bar-box {
   position: relative;
   z-index: 1;

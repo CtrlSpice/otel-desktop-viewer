@@ -32,4 +32,24 @@ describe('ErrorNavigationBadge position', () => {
     })
     expect(screen.getByText('[2 err]')).toBeInTheDocument()
   })
+
+  it('supports dotless custom-unit stepping with an accessible position label', () => {
+    const { container } = render(ErrorNavigationBadge, {
+      count: 3,
+      index: 2,
+      previous: true,
+      next: true,
+      onPrevious: vi.fn(),
+      onNext: vi.fn(),
+      unit: 'trials',
+      noun: 'trial',
+      showDot: false,
+      positionAriaLabel: 'Trial 2 of 3',
+    })
+    expect(container.querySelector('.error-nav__dot')).toBeNull()
+    const position = screen.getByLabelText('Trial 2 of 3')
+    expect(position).toHaveTextContent('[2/3 trials]')
+    expect(screen.getByRole('button', { name: 'Previous trial' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Next trial' })).toBeEnabled()
+  })
 })
