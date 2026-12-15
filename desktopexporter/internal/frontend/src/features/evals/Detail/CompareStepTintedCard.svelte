@@ -163,7 +163,7 @@
     border-radius: var(--radius-lg);
     background: color-mix(
       in srgb,
-      var(--run-color) var(--eval-run-tint-pct, 6%),
+      var(--run-color) var(--eval-run-tint-pct, 7.5%),
       transparent
     );
     padding: 0.5rem 0.625rem;
@@ -178,32 +178,10 @@
     cursor: pointer;
   }
 
-  .compare-step-tinted-card[data-is-base='true'] {
-    --eval-run-tint-pct: 3.5%;
-  }
-
-  .compare-step-tinted-card[data-is-base='false'] {
-    --eval-run-tint-pct: 7.5%;
-  }
-
-  :global(html[data-color-scheme='light'])
-    .compare-step-tinted-card[data-clickable='true'] {
-    cursor: pointer;
-  }
-
-  .compare-step-tinted-card[data-is-base='true'] {
-    --eval-run-tint-pct: 3%;
-  }
-
-  :global(html[data-color-scheme='light'])
-    .compare-step-tinted-card[data-is-base='false'] {
-    --eval-run-tint-pct: 6.25%;
-  }
-
   .compare-step-tinted-card:where(:hover, :focus-within) {
     background: color-mix(
       in srgb,
-      var(--run-color) calc(var(--eval-run-tint-pct, 6%) + 4%),
+      var(--run-color) calc(var(--eval-run-tint-pct, 7.5%) + 4%),
       transparent
     );
   }

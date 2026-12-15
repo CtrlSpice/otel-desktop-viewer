@@ -2370,7 +2370,7 @@
   @reference "../../../app.css";
 
   .eval-compare-details {
-    --eval-run-tint-pct: 6%;
+    --eval-run-tint-pct: 7.5%;
     container: compare-detail / inline-size;
     @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-base-100;
   }
@@ -2380,7 +2380,7 @@
   }
 
   :global(html[data-color-scheme='light']) .eval-compare-details {
-    --eval-run-tint-pct: 5%;
+    --eval-run-tint-pct: 6.25%;
   }
 
   .eval-compare-details__empty {
@@ -2498,36 +2498,6 @@
   .stacked-output-card[data-clickable='true'],
   .compare-error-row[data-clickable='true'] {
     cursor: pointer;
-  }
-
-  .compare-grade-item[data-is-base='true'],
-  .stacked-output-card[data-is-base='true'],
-  .compare-error-row[data-is-base='true'] {
-    --eval-run-tint-pct: 3.5%;
-  }
-
-  .compare-grade-item[data-is-base='false'],
-  .stacked-output-card[data-is-base='false'],
-  .compare-error-row[data-is-base='false'] {
-    --eval-run-tint-pct: 7.5%;
-  }
-
-  :global(html[data-color-scheme='light'])
-    :is(
-      .compare-grade-item[data-is-base='true'],
-      .stacked-output-card[data-is-base='true'],
-      .compare-error-row[data-is-base='true']
-    ) {
-    --eval-run-tint-pct: 3%;
-  }
-
-  :global(html[data-color-scheme='light'])
-    :is(
-      .compare-grade-item[data-is-base='false'],
-      .stacked-output-card[data-is-base='false'],
-      .compare-error-row[data-is-base='false']
-    ) {
-    --eval-run-tint-pct: 6.25%;
   }
 
   .compare-grade-item:hover,
