@@ -378,9 +378,7 @@ describe('App real-page composition', () => {
     await fireEvent.dragEnter(window, { dataTransfer })
     expect(
       screen.getByText(
-        __EVALS_BUILT__
-          ? 'Drop telemetry or evaluation files or Harbor folders to import'
-          : 'Drop telemetry JSON / JSONL files to import'
+        'Drop telemetry or evaluation files or Harbor folders to import'
       )
     ).toBeInTheDocument()
     await fireEvent.drop(window, { dataTransfer })

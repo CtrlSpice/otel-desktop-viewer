@@ -1,5 +1,3 @@
-//go:build evals
-
 package evals
 
 import "github.com/duckdb/duckdb-go/v2"

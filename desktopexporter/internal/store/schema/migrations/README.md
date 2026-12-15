@@ -10,12 +10,13 @@ a new release after a tagged release, increment `schema.Version`, update the
 current DDL, and add the next `NNN_description.sql` here. Keep the sequence
 contiguous.
 
-Migrations run before current DDL, in one transaction covering all pending steps,
-DDL, and the version stamp. Use SQL supported inside a DuckDB transaction. Do not
-include transaction commands or change `schema_meta`. The runner owns both.
-Preserve existing telemetry and rebuild any affected derived data. SQL must be
-self-contained and must not rely on current macro definitions to transform older
-data. Both build modes use this same chain.
+Standard migrations run before current DDL, in one DuckDB transaction covering all
+pending steps, DDL, and the version stamp. Schema 30 runs in bounded,
+checkpointed, resumable stage transactions without resetting or losing existing
+data. Use SQL supported inside a DuckDB transaction. Do not include transaction
+commands or change `schema_meta`. The runner owns both. Preserve existing
+telemetry and rebuild any affected derived data. SQL must be self-contained and
+must not rely on current macro definitions to transform older data.
 
 Add populated predecessor fixtures and tests for data preservation, equivalence
 to fresh DDL, reopening without replay, and rollback on failure. Fresh databases

@@ -3,13 +3,12 @@ import test from 'node:test'
 import {
   formatCollectorExitError,
   isAuthorizedRestartSender,
-  isPublicBuildFeaturesJson,
-  isPublicFeaturesJson,
   normalizeExternalHttpsUrl,
   resolveBinaryPath,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
   sameOrigin,
+  verifyViewerOriginRequest,
 } from '../src/runtime-policy.ts'
 
 test('sameOrigin matches identical origins only', () => {
@@ -160,17 +159,6 @@ test('resolveSettingsFilePath matches OS app-data locations', () => {
   )
 })
 
-test('isPublicFeaturesJson and isPublicBuildFeaturesJson accept only Evals-off manifests', () => {
-  assert.equal(isPublicFeaturesJson('{"evals":{"enabled":false}}'), true)
-  assert.equal(isPublicFeaturesJson('{"evals":{"enabled":true}}'), false)
-  assert.equal(isPublicFeaturesJson('{}'), false)
-  assert.equal(isPublicFeaturesJson('not-json'), false)
-
-  assert.equal(isPublicBuildFeaturesJson('{"evals":false}'), true)
-  assert.equal(isPublicBuildFeaturesJson('{"evals":true}'), false)
-  assert.equal(isPublicBuildFeaturesJson('null'), false)
-})
-
 test('formatCollectorExitError surfaces busy port, last stderr line, or fallback status', () => {
   assert.equal(
     formatCollectorExitError({
@@ -234,5 +222,107 @@ test('isAuthorizedRestartSender requires live window, mainFrame match, and trust
       trustedOrigin: 'http://127.0.0.1:8000',
     }),
     false
+  )
+})
+
+test('verifyViewerOriginRequest validates import-config payloads, cancels non-OK bodies, and distinguishes timeouts', async () => {
+  const controller = new AbortController()
+  let seenInit: RequestInit | undefined
+  await verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+    fetchFn: async (input, init) => {
+      assert.equal(input, 'http://127.0.0.1:8000/api/import-config')
+      seenInit = init
+      return Response.json({ otlpHttpPort: 4318, otlpGrpcPort: 4317 })
+    },
+  })
+  assert.equal(seenInit?.redirect, 'error')
+
+  let cancelled = false
+  const body = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelled = true
+    },
+  })
+  await assert.rejects(
+    verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+      fetchFn: async () => new Response(body, { status: 503 }),
+    }),
+    /Viewer verification endpoint returned HTTP 503\./
+  )
+  assert.equal(cancelled, true)
+
+  for (const invalidBody of [
+    'not-json',
+    'null',
+    '[]',
+    '{}',
+    JSON.stringify({ otlpHttpPort: 0 }),
+    JSON.stringify({ otlpHttpPort: 65536 }),
+    JSON.stringify({ otlpHttpPort: 4318.5 }),
+    JSON.stringify({ otlpHttpPort: '4318' }),
+  ]) {
+    await assert.rejects(
+      verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+        fetchFn: async () =>
+          new Response(invalidBody, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      }),
+      /The bundled viewer returned an invalid import-config payload\./
+    )
+  }
+
+  await assert.rejects(
+    verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+      timeoutMs: 5,
+      fetchFn: (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason)
+          })
+        }),
+    }),
+    /Timed out verifying the bundled viewer endpoint\./
+  )
+
+  await assert.rejects(
+    verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+      fetchFn: async () => {
+        throw new DOMException('Request timed out', 'TimeoutError')
+      },
+    }),
+    /Timed out verifying the bundled viewer endpoint\./
+  )
+
+  await assert.rejects(
+    verifyViewerOriginRequest('http://127.0.0.1:8000', controller.signal, {
+      timeoutMs: 5,
+      fetchFn: (_input, init) => {
+        const delayedResponse = new Response(
+          new ReadableStream<Uint8Array>({
+            start(streamController) {
+              init?.signal?.addEventListener('abort', () => {
+                streamController.error(init.signal?.reason)
+              })
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+        return Promise.resolve(delayedResponse)
+      },
+    }),
+    /Timed out verifying the bundled viewer endpoint\./
+  )
+
+  const callerAborted = new AbortController()
+  callerAborted.abort(new DOMException('Cancelled by caller', 'AbortError'))
+  await assert.rejects(
+    verifyViewerOriginRequest('http://127.0.0.1:8000', callerAborted.signal, {
+      fetchFn: async (_input, init) => {
+        throw init?.signal?.reason
+      },
+    }),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
   )
 })

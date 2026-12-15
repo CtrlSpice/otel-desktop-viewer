@@ -20,10 +20,12 @@ Client commands connect to a running viewer via `--endpoint` (default `http://lo
 | `services` | List services and telemetry counts (`services connections <service-identity>` shows parent-child edges). |
 | `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor` (`now`, `latest`, `now-<duration>`, `latest-<duration>`), `--since` (combinable with `--anchor`, `--start`, or `--end`), `--all-time`, `--start`, `--end`, `--service`, `--limit`, and `--json`, plus `--name`, `--where`, `--status-code`, and `--min-duration` on `traces`, `--severity`, `--body`, `--where`, `--count`, `--by`, and `--step` on `logs`, and `--name` on `metrics`. |
 | `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, `--anchor`, `--since`, `--start`, `--end`, and `--all-time`). |
+| `evals` | Search evaluation runs (all stored time by default), summarize dataset rollups and hardest cases (`evals overview`), aggregate failing tools and error patterns (`evals errors`), or manage local tags and notes (`evals tags`, `evals tag`, `evals note`). |
+| `eval [run-id...]` | Inspect or compare evaluation runs, drill into a case (`--case`) or step (`--step`), or delete runs (`--delete`, `--all`). |
 | `attributes keys`, `attributes values <key>` | List distinct attribute keys and types, or count typed values for one key. |
-| `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables. |
+| `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables and evaluation views (`eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`). |
 | `export <signal> <id>` | Write one complete stored `trace`, `log`, or `metric` as OTLP JSON to stdout. |
-| `import <file> [file...]` | Send OTLP JSON or JSONL files sequentially to the viewer's receiver. |
+| `import <path> [path...]` | Send OTLP JSON/JSONL files or evaluation inputs (Harbor directories, Inspect `.eval`/SQLite/JSON, Promptfoo SQLite/JSON/JSONL, Parquet, and JSON/JSONL) sequentially to the viewer. |
 | `settings` | Inspect or update saved startup settings and live custom redaction rules. |
 | `skills` | Print the bundled agent usage guide. |
 

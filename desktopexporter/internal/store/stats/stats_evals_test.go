@@ -1,5 +1,3 @@
-//go:build evals
-
 package stats_test
 
 import (

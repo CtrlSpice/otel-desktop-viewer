@@ -5,9 +5,8 @@
   let { onFiles }: { onFiles: (files: File[]) => void } = $props()
   let input = $state<HTMLInputElement | null>(null)
   const hint = 'Drop telemetry JSON files here or anywhere on the screen.'
-  const acceptTypes = __EVALS_BUILT__
-    ? '.json,.jsonl,.eval,.parquet,.db,.sqlite,.sqlite3,application/json,application/x-ndjson'
-    : '.json,.jsonl,application/json,application/x-ndjson'
+  const acceptTypes =
+    '.json,.jsonl,.eval,.parquet,.db,.sqlite,.sqlite3,application/json,application/x-ndjson'
 
   function chooseFiles(event: Event) {
     const field = event.currentTarget

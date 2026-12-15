@@ -36,7 +36,6 @@ test('bounded service labels keep exact references and load complete text only f
     lastSeen: null,
   }))
   const requests: string[] = []
-  await page.route('**/api/features', r => r.fulfill({ json: {} }))
   await routeTelemetry(page, route => {
     const { id, method, params } = route.request().postDataJSON()
     if (method === 'getServiceLabels') {

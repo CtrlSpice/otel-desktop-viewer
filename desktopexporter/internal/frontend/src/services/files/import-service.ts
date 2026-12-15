@@ -210,50 +210,6 @@ export function createFileImporter(
   let controller = new AbortController()
   let pending = Promise.resolve()
 
-  if (!__EVALS_BUILT__) {
-    return {
-      enqueue(
-        files: readonly File[],
-        first?: FirstImportSelection
-      ): Promise<void> {
-        const batchController = controller
-        for (const file of files) {
-          const navigation = file === files[0] ? first : undefined
-          pending = pending.then(async () => {
-            if (batchController.signal.aborted) return
-            let issues: string[]
-            try {
-              issues = await importOTLPFile(
-                file,
-                pageURL,
-                batchController.signal,
-                navigation?.record
-              )
-            } catch (error) {
-              if (batchController.signal.aborted) return
-              issues = [
-                error instanceof Error ? error.message : 'Unable to read file',
-              ]
-            }
-            navigation?.submitted()
-            if (!batchController.signal.aborted && issues.length) {
-              onFailure({
-                fileName: file.name,
-                reason: issues.join('\n'),
-                occurredAt: BigInt(Date.now()) * 1_000_000n,
-              })
-            }
-          })
-        }
-        return pending
-      },
-      cancel() {
-        controller.abort()
-        controller = new AbortController()
-      },
-    }
-  }
-
   return {
     enqueue(
       files: readonly File[],

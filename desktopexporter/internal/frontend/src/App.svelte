@@ -97,14 +97,12 @@
   const importer = createFileImporter(
     window.location.href,
     reportImportFailure,
-    __EVALS_BUILT__
-      ? () => {
-          if (!under('/evals')) {
-            navigate('/evals')
-          }
-          void tick().then(() => changes.refreshViews())
-        }
-      : undefined
+    () => {
+      if (!under('/evals')) {
+        navigate('/evals')
+      }
+      void tick().then(() => changes.refreshViews())
+    }
   )
   const allImportFailures = $derived([
     ...importFailures,
@@ -118,7 +116,7 @@
     }
   }
   function handleImportFolders(folders: DroppedFolder[]) {
-    if (!__EVALS_BUILT__ || !folders.length) return
+    if (!folders.length) return
     importRequestKey++
     void importer.enqueueFolders?.(folders)
   }
@@ -191,7 +189,7 @@
         ? MetricsPage
         : under('/logs')
           ? LogsPage
-          : __EVALS_BUILT__ && under('/evals')
+          : under('/evals')
             ? EvalsPage
             : HomePage
   )
@@ -255,9 +253,7 @@
   bind:this={menuFileInput}
   type="file"
   multiple
-  accept={__EVALS_BUILT__
-    ? '.json,.jsonl,.eval,.parquet,.db,.sqlite,.sqlite3,application/json,application/x-ndjson'
-    : '.json,.jsonl,application/json,application/x-ndjson'}
+  accept=".json,.jsonl,.eval,.parquet,.db,.sqlite,.sqlite3,application/json,application/x-ndjson"
   hidden
   tabindex="-1"
   aria-hidden="true"
@@ -265,6 +261,6 @@
 />
 <FileDropOverlay
   onFiles={handleImportFiles}
-  onFolders={__EVALS_BUILT__ ? handleImportFolders : undefined}
-  onFailure={__EVALS_BUILT__ ? reportImportFailure : undefined}
+  onFolders={handleImportFolders}
+  onFailure={reportImportFailure}
 />

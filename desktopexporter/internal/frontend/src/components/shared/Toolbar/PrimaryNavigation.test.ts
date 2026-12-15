@@ -6,30 +6,6 @@ import { tick } from 'svelte'
 import PrimaryNavigation, { isNavItemActive } from './PrimaryNavigation.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
-const mockFeatures = vi.hoisted(() => {
-  let current = false
-  const subscribers = new Set<(value: boolean) => void>()
-  return {
-    evalsEnabled: {
-      subscribe(run: (value: boolean) => void) {
-        run(current)
-        subscribers.add(run)
-        return () => {
-          subscribers.delete(run)
-        }
-      },
-    },
-    setEvalsEnabled(value: boolean) {
-      current = value
-      for (const run of subscribers) run(current)
-    },
-  }
-})
-
-vi.mock('@/state/features', () => ({
-  evalsEnabled: mockFeatures.evalsEnabled,
-}))
-
 function renderTabs() {
   return renderWithContexts(PrimaryNavigation, {})
 }
@@ -98,7 +74,7 @@ describe('PrimaryNavigation', () => {
   it('renders a labelled tab for each signal', () => {
     setTestUrl('/traces')
     renderTabs()
-    for (const label of ['Home', 'Traces', 'Metrics', 'Logs']) {
+    for (const label of ['Home', 'Traces', 'Metrics', 'Logs', 'Evals']) {
       expect(screen.getByRole('link', { name: label })).toBeInTheDocument()
       expect(screen.getByText(label)).toBeVisible()
     }
@@ -270,7 +246,6 @@ describe('PrimaryNavigation', () => {
 
   it('keeps jsdom 0-width host expanded, renders Evals count without experimental badge, and preserves active tab in compact mode', async () => {
     setTestUrl('/evals')
-    mockFeatures.setEvalsEnabled(true)
 
     let availableWidth = 0
     const resizeHandlers: Array<() => void> = []
@@ -305,23 +280,21 @@ describe('PrimaryNavigation', () => {
       expect(nav).not.toHaveAttribute('data-measured')
       expect(nav).not.toHaveClass('primary-navigation--compact')
 
-      if (__EVALS_BUILT__) {
-        const evalsLink = screen.getByRole('link', { name: 'Evals' })
-        expect(nav).not.toHaveTextContent('[experimental]')
-        expect(evalsLink).toHaveAttribute('aria-current', 'page')
-        const placeholderCount = evalsLink.querySelector(
-          '.primary-navigation__count'
-        )
-        expect(placeholderCount).not.toBeNull()
-        expect(placeholderCount).toHaveClass('invisible')
-        await view.rerender({
-          componentProps: { counts: { home: 1, traces: 2, evals: 7 } },
-        })
-        const populatedLink = screen.getByRole('link', { name: 'Evals [7]' })
-        expect(
-          populatedLink.querySelector('.primary-navigation__count')
-        ).toHaveTextContent('Stored evals: [7]')
-      }
+      const evalsLink = screen.getByRole('link', { name: 'Evals' })
+      expect(nav).not.toHaveTextContent('[experimental]')
+      expect(evalsLink).toHaveAttribute('aria-current', 'page')
+      const placeholderCount = evalsLink.querySelector(
+        '.primary-navigation__count'
+      )
+      expect(placeholderCount).not.toBeNull()
+      expect(placeholderCount).toHaveClass('invisible')
+      await view.rerender({
+        componentProps: { counts: { home: 1, traces: 2, evals: 7 } },
+      })
+      const populatedLink = screen.getByRole('link', { name: 'Evals [7]' })
+      expect(
+        populatedLink.querySelector('.primary-navigation__count')
+      ).toHaveTextContent('Stored evals: [7]')
 
       const fullWidth = 740
       const compactWidth = 420
@@ -376,7 +349,6 @@ describe('PrimaryNavigation', () => {
       view.unmount()
     } finally {
       vi.unstubAllGlobals()
-      mockFeatures.setEvalsEnabled(false)
       vi.restoreAllMocks()
     }
   })

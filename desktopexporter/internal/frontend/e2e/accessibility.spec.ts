@@ -22,6 +22,13 @@ const EMPTY_STATS = {
   },
   logs: { logCount: 0, errorCount: 0, lastReceived: null },
   metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+  evals: {
+    runCount: 0,
+    caseCount: 0,
+    resultCount: 0,
+    errorCount: 0,
+    lastReceived: null,
+  },
   rejections: [],
 }
 
@@ -119,7 +126,7 @@ const SPAN_IDS = ['1'.repeat(16), '2'.repeat(16), '3'.repeat(16)]
 const TRACE_NAMES = ['Checkout trace', 'Inventory trace']
 const TRACE_SERVICES = ['checkout', 'payments', 'database']
 
-/** Exercise the shared cards, rows and Details with the Evals flag off. */
+/** Exercise the shared cards, rows and Details. */
 async function interceptTraces(page: Page): Promise<void> {
   await routeTelemetry(page, async route => {
     const { id, method, params } = route.request().postDataJSON()
@@ -375,7 +382,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
     )
     await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
     await expect(page.getByRole('button', { name: /^Season:/ })).toHaveCount(0)
-    await expect(page.getByRole('link', { name: /Evals/ })).toHaveCount(0)
+    await expect(
+      page.getByRole('link', { name: /^Evals(?: \[|$)/ })
+    ).toBeVisible()
   })
 }
 
@@ -925,7 +934,7 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
     const textColor = themeRgb(theme, 'text')
     const navigation = page.getByRole('navigation', { name: 'Primary' })
     const inactive = navigation.locator('.tab:not(.tab-active)')
-    await expect(inactive).toHaveCount(3)
+    await expect(inactive).toHaveCount(4)
     for (const tab of await inactive.all()) {
       await expect(tab).toHaveCSS('color', textColor)
       await expect(tab).toHaveCSS('opacity', '1')
@@ -1701,7 +1710,7 @@ test.describe('home page accessibility', () => {
               counterStyle.fontWeight === '400' &&
               counterStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
               counterStyle.borderWidth === '0px' &&
-              /^Stored (services|traces|metrics|logs): \[0\]$/.test(
+              /^Stored (services|traces|metrics|logs|evals): \[0\]$/.test(
                 counter.textContent?.trim() ?? ''
               ),
             centred:
@@ -1716,7 +1725,7 @@ test.describe('home page accessibility', () => {
       }
     })
 
-    expect(tabs).toHaveLength(4)
+    expect(tabs).toHaveLength(5)
     for (const tab of tabs) {
       expect(tab).toEqual({
         fontSize: '14px',

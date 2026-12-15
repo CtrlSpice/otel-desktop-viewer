@@ -6,5 +6,5 @@ import _ "embed"
 var guide string
 
 func Guide() string {
-	return guide + evalsGuideSection
+	return guide
 }

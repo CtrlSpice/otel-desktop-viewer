@@ -71,11 +71,11 @@ Read [Architecture](architecture.md) for code and UI conventions, and follow
 [Database upgrades](database-upgrades.md) for schema changes.
 
 After frontend source, dependency or build-configuration changes, regenerate
-the public assets from the repository root and commit the updated
+the embedded assets from the repository root and commit the updated
 `desktopexporter/internal/server/static/` files:
 
 ```bash
-make build-ts EVALS=0
+make build-ts
 ```
 
 Before marking the PR ready, run from the repository root:

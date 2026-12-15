@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 )
 
 var ErrStatsInternal = errors.New("stats store internal error")
@@ -70,12 +68,12 @@ func GetStats(ctx context.Context, db *sql.DB, sizeBytes int64, maxSizeBytes int
 				'samples',     list_transform(samples, lambda s: struct_pack("traceId" := s."traceID", "spanId" := s."spanID")),
 				'firstSeen',   cast(first_seen as varchar),
 				'lastSeen',    cast(last_seen as varchar)
-			) order by last_seen desc)) from ingest_rejections where (? or signal <> 'evals')), json('[]'))
+			) order by last_seen desc)) from ingest_rejections), json('[]'))
 		) as varchar) as stats
 	`
 
 	var raw []byte
-	if err := db.QueryRowContext(ctx, query, sizeBytes, maxSizeBytes, features.EvalsBuilt).Scan(&raw); err != nil {
+	if err := db.QueryRowContext(ctx, query, sizeBytes, maxSizeBytes).Scan(&raw); err != nil {
 		return nil, fmt.Errorf("GetStats: %w: %w", ErrStatsInternal, err)
 	}
 	// The projection is a json_object of scalar subqueries over aggregates,

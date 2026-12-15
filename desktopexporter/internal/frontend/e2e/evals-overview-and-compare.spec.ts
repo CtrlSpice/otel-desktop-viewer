@@ -6,11 +6,6 @@ import { themeRgb } from './theme-colours'
 test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, Compare Pass^k/Pass@1 columns, and non-clipped 239 hubs', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const runAID = '0195a100-0000-7000-8000-000000000001'
   const runBID = '0195a100-0000-7000-8000-000000000002'
   const runCID = '0195a100-0000-7000-8000-000000000003'
@@ -1484,11 +1479,6 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
 test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots and keeps Run/Compare tables constrained to viewport', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const run1ID = '0195a200-0000-7000-8000-000000000001'
   const run2ID = '0195a200-0000-7000-8000-000000000002'
   const run3ID = '0195a200-0000-7000-8000-000000000003'
@@ -1814,11 +1804,6 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
 test('preserves Pareto SVG DOM identity across clicks without unfold blink or extra RPCs, seats $0 inset, and wraps below 48rem', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const run1ID = '0195a300-0000-7000-8000-000000000001'
   const run2ID = '0195a300-0000-7000-8000-000000000002'
   const run3ID = '0195a300-0000-7000-8000-000000000003'
@@ -2259,11 +2244,6 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
 test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure header buttons, tree-driven 2-run scoping, and Model/Agent/Source/Local tags drawer filters', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const runIDs = Array.from(
     { length: 23 },
     (_, idx) =>
@@ -2764,11 +2744,6 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
 test('keeps 3-pane Compare middle header at 48px without overflow or clipped buttons at 1440x900', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const baseID = '0195a500-0000-7000-8000-000000000001'
   const candID = '0195a500-0000-7000-8000-000000000002'
   const caseCount = 8
@@ -3003,11 +2978,7 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
 test('assigns non-heatmap Madoromi gradient ink family colours and slices Overview scatter live via Model families, Reasoning, and Prompt dropdowns', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
 
   const runSpecs = [
     {

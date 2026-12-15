@@ -19,7 +19,6 @@ jobs:
     permissions:
       contents: read
     env:
-      EVALS: '1'
       CGO_ENABLED: '1'
 
     steps:
@@ -161,7 +160,7 @@ jobs:
         id: ingest
         run: |
           export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
-          go test -v -tags=evals -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
+          go test -v -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
 
       - name: Write drift run summary
         if: always()

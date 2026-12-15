@@ -10,8 +10,6 @@ permissions:
   id-token: write
   packages: write
   actions: write
-env:
-  EVALS: '0'
 jobs:
   build-frontend:
     runs-on: ubuntu-24.04
@@ -28,7 +26,7 @@ jobs:
         run: npm ci
         working-directory: desktopexporter/internal/frontend
       - name: Build embedded frontend
-        run: make build-ts EVALS=0
+        run: make build-ts
       - name: Verify embedded frontend matches committed static assets
         run: |
           status="$(git status --porcelain -- desktopexporter/internal/server/static)"
@@ -242,7 +240,11 @@ jobs:
             exit 1
           fi
           export OTEL_DESKTOP_PREBUILT_BINARY="${bins[0]}"
-          export OTEL_DESKTOP_VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export OTEL_DESKTOP_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export OTEL_DESKTOP_VERSION="0.0.0"
+          fi
           npm run package --prefix desktop
 
       - name: Verify signed and notarized macOS desktop app

@@ -204,7 +204,6 @@ func (s *Server) initHandler() error {
 
 	mux.HandleFunc("POST /rpc", s.rpcHandler)
 	mux.HandleFunc("POST /api/data/{method}", s.arrowHandler)
-	mux.HandleFunc("GET /api/features", s.featureConfig)
 	mux.HandleFunc("GET /api/changes", s.changesHandler)
 	mux.HandleFunc("GET /api/import-config", s.importConfigHandler)
 	mux.HandleFunc("GET /api/databases", s.listDatabasesHandler)

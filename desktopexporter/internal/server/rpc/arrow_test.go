@@ -5,9 +5,11 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -354,4 +356,12 @@ func TestArrowDatasetReads(t *testing.T) {
 		_, err := io.Copy(io.Discard, w.Body)
 		require.NoError(t, err)
 	}
+}
+
+func TestArrowMethodsMatchesDispatchMap(t *testing.T) {
+	want := slices.Sorted(maps.Keys(arrowDispatch))
+	got := ArrowMethods()
+	require.Equal(t, want, got)
+	require.NotContains(t, got, "getCrossServiceMetricAggregate")
+	require.NotContains(t, got, "aggregateLogs")
 }

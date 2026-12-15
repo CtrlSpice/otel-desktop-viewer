@@ -7,9 +7,6 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 
-const evals = process.env.EVALS ?? '0'
-if (evals !== '0' && evals !== '1') throw new Error('EVALS must be 0 or 1')
-const evalsBuilt = evals === '1'
 const useTailwind = !process.env.VITEST || process.env.VITEST_BROWSER === '1'
 
 const JSDOM_ENV_RE = /@vitest-environment\s+jsdom\b/
@@ -97,40 +94,8 @@ export default defineConfig({
     ...(useTailwind ? [tailwindcss()] : []),
     svelte(),
     svelteTesting({ autoCleanup: false }),
-    {
-      name: 'build-features',
-      generateBundle(_options, bundle) {
-        if (!evalsBuilt) {
-          for (const output of Object.values(bundle)) {
-            if (output.type !== 'chunk') continue
-            for (const [id, module] of Object.entries(output.modules)) {
-              if (module.renderedLength === 0) continue
-              const normalized = id.replaceAll('\\', '/')
-              if (
-                normalized.includes('/src/features/evals/') ||
-                normalized.endsWith('/src/services/signals/eval-service.ts') ||
-                normalized.endsWith('/src/services/arrow/arrow-evals.ts') ||
-                normalized.endsWith('/src/services/files/evals-file-import.ts')
-              )
-                this.error(`Public build contains an Evals module: ${id}`)
-            }
-          }
-        }
-        this.emitFile({
-          type: 'asset',
-          fileName: 'build-features.json',
-          source: JSON.stringify({ evals: evalsBuilt }) + '\n',
-        })
-      },
-    },
   ],
-  define: {
-    __EVALS_BUILT__: evalsBuilt,
-    __VITEST__: Boolean(process.env.VITEST),
-  },
-  cacheDir:
-    process.env.VIEWER_VITE_CACHE_DIR ||
-    `node_modules/.vite${evalsBuilt ? '-evals' : ''}`,
+  cacheDir: process.env.VIEWER_VITE_CACHE_DIR || 'node_modules/.vite',
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -160,10 +125,6 @@ export default defineConfig({
         target: process.env.VIEWER_PROXY_TARGET || 'http://localhost:8000',
         changeOrigin: true,
       },
-      '/api/features': {
-        target: process.env.VIEWER_PROXY_TARGET || 'http://localhost:8000',
-        changeOrigin: true,
-      },
       '/api/settings': {
         target: process.env.VIEWER_PROXY_TARGET || 'http://localhost:8000',
         changeOrigin: true,
@@ -183,12 +144,12 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: evalsBuilt ? 'dist-evals' : 'dist',
+    outDir: 'dist',
     emptyOutDir: true,
     // This app is served from localhost out of a Go-embedded binary, so
-    // transfer size is irrelevant. The experimental Evals workspace is lazy
-    // loaded so disabled experiments do not load their presentation or examples.
-    // Vite's default 500 kB warning assumes a public web app; keep the
+    // transfer size is irrelevant. The Evals workspace is lazy loaded so
+    // opening other routes does not load its presentation or charts.
+    // Vite's default 500 kB warning assumes a public web app. Keep the
     // warning as a canary for genuine bloat instead.
     chunkSizeWarningLimit: 1200,
   },

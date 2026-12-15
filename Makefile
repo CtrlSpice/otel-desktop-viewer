@@ -1,25 +1,9 @@
 .DEFAULT_GOAL := help
 
-EVALS ?= 0
-ifneq ($(EVALS),0)
-ifneq ($(EVALS),1)
-$(error EVALS must be 0 or 1)
-endif
-endif
-export EVALS
-
 FRONTEND := desktopexporter/internal/frontend
 DESKTOP := desktop
 FRONTEND_DIST := $(FRONTEND)/dist
 STATIC := desktopexporter/internal/server/static
-GO_TAGS := -tags=
-ifeq ($(EVALS),1)
-FRONTEND_DIST := $(FRONTEND)/dist-evals
-STATIC := desktopexporter/internal/server/static-evals
-GO_TAGS := -tags=evals
-# The enabled embed directory is generated, not committed.
-test-go run-go: build-ts
-endif
 
 OTLP_DATASET ?= $(CURDIR)/testdata/otlp/small
 OTLP_ENDPOINT ?= http://localhost:4318
@@ -31,7 +15,7 @@ install-clean:
 	cd $(DESKTOP) && npm ci
 
 build: build-ts
-	go build $(GO_TAGS) -o otel-desktop-viewer
+	go build -o otel-desktop-viewer
 
 build-ts:
 	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
@@ -39,20 +23,18 @@ build-ts:
 	mkdir -p $(STATIC)
 	cp -R $(FRONTEND_DIST)/. $(STATIC)/
 
-# Used by CI and `make test`. Only EVALS=0 assets are committed.
+# Used by CI and `make test`.
 build-ts-check:
 	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
-ifeq ($(EVALS),0)
 	@diff -r --exclude=.gitkeep \
 		$(FRONTEND_DIST) \
 		$(STATIC) \
 		|| (echo ""; \
-		    echo "$(STATIC) is stale. Run 'make build-ts EVALS=0' and commit the result."; \
+		    echo "$(STATIC) is stale. Run 'make build-ts' and commit the result."; \
 		    exit 1)
-endif
 
 run-go:
-	go run $(GO_TAGS) . --browser-port 8000
+	go run . --browser-port 8000
 
 dev-ts:
 	@echo "Starting Vite dev server at http://localhost:3001"
@@ -96,7 +78,7 @@ lint: format-go-check
 	cd $(DESKTOP) && npm run check
 
 test-go:
-	go test $(GO_TAGS) ./...
+	go test ./...
 
 test-ts:
 	cd $(FRONTEND) && npm test
@@ -104,12 +86,10 @@ test-ts:
 	cd $(DESKTOP) && npm test
 
 package-desktop: build-ts
-	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
 	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
 	cd $(DESKTOP) && npm run package
 
 test-desktop: build-ts
-	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
 	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
 	cd $(DESKTOP) && npm test && npm run package:dir && npm run test:packaged
 
@@ -127,7 +107,7 @@ refresh-macros:
 	@echo "macros reapplied to $(DB)"
 
 help:
-	@echo "Available targets (EVALS=0 default public build; EVALS=1 includes Evals):"
+	@echo "Available targets:"
 	@echo ""
 	@echo "Develop:"
 	@echo "  install-clean  - Install locked frontend/desktop dependencies and Playwright Chromium"

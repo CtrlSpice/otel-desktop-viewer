@@ -13,17 +13,20 @@ Before accepting telemetry, the store checks `schema_meta`:
 - Pre-27, newer, malformed or unversioned telemetry databases are rejected before
   application schema changes.
 
-All migrations, current schema definitions and the version stamp commit in one
-DuckDB transaction. Failure rolls back the transaction and stops startup with
-the database path and failing step. Fresh-database creation is transactional too.
-The viewer never resets a database automatically.
+Standard migrations, current schema definitions and the version stamp commit in
+one DuckDB transaction, whereas schema 30 runs in bounded, checkpointed,
+resumable stages without resetting or losing existing data. Failure stops
+startup with the database path and failing step, rolling back any active
+transaction and resuming schema 30 from the last completed checkpoint when
+restarted. Fresh-database creation is transactional too. The viewer never resets
+a database automatically.
 
 For a newer database, upgrade the viewer. For a pre-0.7.0 database, use its
 original viewer or choose a new `--db` path and reload source data. Malformed
 metadata requires a known-good backup or a new database. Downgrades are unsupported.
 
 The application schema version is separate from the DuckDB engine version,
-currently 2.0.0. SQL migrations require DuckDB to open the file, so they cannot
+currently 2.0.1. SQL migrations require DuckDB to open the file, so they cannot
 convert an unreadable engine file format. All viewer builds share the schema
 and migration chain.
 

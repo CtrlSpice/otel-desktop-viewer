@@ -1,4 +1,4 @@
-FROM node:24-bookworm AS frontend
+FROM node:26-bookworm AS frontend
 
 WORKDIR /frontend
 COPY desktopexporter/internal/frontend/package.json desktopexporter/internal/frontend/package-lock.json ./
@@ -39,7 +39,7 @@ COPY --from=golang /etc/ssl/certs /etc/ssl/certs
 COPY --from=golang /app/otel-desktop-viewer /root/otel-desktop-viewer
 
 LABEL org.opencontainers.image.title="OpenTelemetry Desktop Viewer"
-LABEL org.opencontainers.image.description="A friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents."
+LABEL org.opencontainers.image.description="A friendly OpenTelemetry desktop app for traces, metrics, logs, and evals, built for humans and coding agents."
 LABEL org.opencontainers.image.vendor="CtrlSpice"
 LABEL org.opencontainers.image.source="https://github.com/CtrlSpice/otel-desktop-viewer"
 LABEL org.opencontainers.image.licenses="Apache-2.0"

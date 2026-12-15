@@ -2,7 +2,6 @@
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import EvalDetailPlaceholder from '@/features/evals/Detail/EvalDetailPlaceholder.svelte'
-  import { evalsEnabled } from '@/state/features'
   import type { ImportFailure } from '@/types/import-types'
 
   let {
@@ -12,60 +11,40 @@
     importFailure?: ImportFailure | null
     onViewIssue?: (event: MouseEvent) => void
   } = $props()
-  const workspace = $derived(
-    $evalsEnabled ? import('./EvalsWorkspace.svelte') : null
-  )
+  const workspace = import('./EvalsWorkspace.svelte')
 </script>
 
-{#if workspace}
-  {#await workspace}
-    <PageLayout
-      mainTitle="Evals"
-      items={[]}
-      selectedID={null}
-      drawerID="signal-drawer"
-      drawerLabel="Evals"
-      mainSurface="base"
-      loading
-    >
-      {#snippet main()}<LoadingStatus
-          pending
-          label="Opening Evals…"
-          class="p-6 text-sm"
-        />{/snippet}
-      {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
-    </PageLayout>
-  {:then module}
-    <module.default {importFailure} {onViewIssue} />
-  {:catch}
-    <PageLayout
-      mainTitle="Evals"
-      items={[]}
-      selectedID={null}
-      drawerID="signal-drawer"
-      drawerLabel="Evals"
-      mainSurface="base"
-    >
-      {#snippet main()}<p class="p-6 text-sm text-error" role="alert">
-          Could not load Evals. Reload the page to try again.
-        </p>{/snippet}
-      {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
-    </PageLayout>
-  {/await}
-{:else}
+{#await workspace}
   <PageLayout
+    mainTitle="Evals"
     items={[]}
     selectedID={null}
     drawerID="signal-drawer"
     drawerLabel="Evals"
+    mainSurface="base"
+    loading
   >
-    {#snippet main()}
-      <div class="p-8">
-        <h1 class="text-xl">Evals is not enabled</h1>
-        <p class="mt-3 text-sm">
-          Use a viewer built with EVALS=1 to open this experiment.
-        </p>
-      </div>
-    {/snippet}
+    {#snippet main()}<LoadingStatus
+        pending
+        label="Opening Evals…"
+        class="p-6 text-sm"
+      />{/snippet}
+    {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
   </PageLayout>
-{/if}
+{:then module}
+  <module.default {importFailure} {onViewIssue} />
+{:catch}
+  <PageLayout
+    mainTitle="Evals"
+    items={[]}
+    selectedID={null}
+    drawerID="signal-drawer"
+    drawerLabel="Evals"
+    mainSurface="base"
+  >
+    {#snippet main()}<p class="p-6 text-sm text-error" role="alert">
+        Could not load Evals. Reload the page to try again.
+      </p>{/snippet}
+    {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
+  </PageLayout>
+{/await}

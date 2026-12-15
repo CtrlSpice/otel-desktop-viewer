@@ -1,5 +1,3 @@
-//go:build evals
-
 package evals_test
 
 import (
@@ -13,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -975,7 +974,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		st := newEvalTestStore(t)
 		dir := t.TempDir()
 		secretPq := filepath.Join(dir, "secret.parquet")
-		starPq := filepath.Join(dir, "*.parquet")
+		decoyBracketPq := filepath.Join(dir, "eval0.parquet")
 		bracketPq := filepath.Join(dir, "eval[0].parquet")
 
 		writeParquet := func(dest string, caseID string, ts uint64) {
@@ -994,17 +993,23 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 
 		largeTS := uint64(math.MaxInt64) + 12345
 		writeParquet(secretPq, "secret-case", 1000)
-		writeParquet(starPq, "star-case", largeTS)
+		writeParquet(decoyBracketPq, "decoy-bracket-case", 1000)
 		writeParquet(bracketPq, "bracket-case", largeTS)
 
-		sumStar, err := evals.ImportPath(ctx, st, starPq, nil, evals.ImportOptions{})
-		require.NoError(t, err)
-		assert.Equal(t, 1, sumStar.WrittenResults)
-		assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'secret-case'`))
+		if runtime.GOOS != "windows" {
+			starPq := filepath.Join(dir, "*.parquet")
+			writeParquet(starPq, "star-case", largeTS)
+
+			sumStar, err := evals.ImportPath(ctx, st, starPq, nil, evals.ImportOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, 1, sumStar.WrittenResults)
+			assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'secret-case'`))
+		}
 
 		sumBracket, err := evals.ImportPath(ctx, st, bracketPq, nil, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sumBracket.WrittenResults)
+		assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'decoy-bracket-case'`))
 
 		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
 			var gotTS uint64

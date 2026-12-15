@@ -25,7 +25,6 @@ import (
 	"go.opentelemetry.io/collector/extension/extensioncapabilities"
 	"go.uber.org/zap"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
@@ -230,9 +229,6 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 	e.store = str
 	e.server = srv
 	e.databases = dbMgr
-	if features.EvalsBuilt {
-		e.logger.Warn("Evals: " + features.ExperimentalLabel)
-	}
 
 	if str.RetentionCap() > 0 {
 		// The loop gets its own context rather than the startup ctx, which

@@ -31,40 +31,87 @@ export type RestartSenderOptions = {
   trustedOrigin: string | null
 }
 
-type FeaturesJsonPayload = {
-  evals: {
-    enabled: boolean
-  }
+export type ImportConfigPayload = {
+  otlpHttpPort: number
 }
 
-type BuildFeaturesJsonPayload = {
-  evals: boolean
+export type ViewerVerifyOptions = {
+  timeoutMs?: number
+  fetchFn?: typeof fetch
 }
 
 const MAX_EXTERNAL_URL_LENGTH = 2048
+const PORT_MIN = 1
+const PORT_MAX = 65535
+const DEFAULT_VIEWER_VERIFY_TIMEOUT_MS = 5_000
+const INVALID_IMPORT_CONFIG_ERROR =
+  'The bundled viewer returned an invalid import-config payload.'
 
-function isPlainObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function isPublicFeaturesPayload(value: unknown): value is FeaturesJsonPayload {
-  if (!isPlainObject(value) || !('evals' in value)) {
-    return false
-  }
-  const evalsValue = value.evals
-  if (!isPlainObject(evalsValue) || !('enabled' in evalsValue)) {
-    return false
-  }
-  return evalsValue.enabled === false
-}
-
-function isPublicBuildFeaturesPayload(
+export function isValidImportConfigPayload(
   value: unknown
-): value is BuildFeaturesJsonPayload {
-  if (!isPlainObject(value) || !('evals' in value)) {
-    return false
+): value is ImportConfigPayload {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'otlpHttpPort' in value &&
+    typeof value.otlpHttpPort === 'number' &&
+    Number.isInteger(value.otlpHttpPort) &&
+    value.otlpHttpPort >= PORT_MIN &&
+    value.otlpHttpPort <= PORT_MAX
+  )
+}
+
+function isTimeoutError(cause: unknown): boolean {
+  return (
+    (cause instanceof DOMException || cause instanceof Error) &&
+    cause.name === 'TimeoutError'
+  )
+}
+
+export async function verifyViewerOriginRequest(
+  origin: string,
+  signal: AbortSignal,
+  options: ViewerVerifyOptions = {}
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_VIEWER_VERIFY_TIMEOUT_MS
+  const fetchFn = options.fetchFn ?? fetch
+  const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+
+  let res: Response
+  try {
+    res = await fetchFn(`${origin}/api/import-config`, {
+      signal: combined,
+      redirect: 'error',
+    })
+  } catch (err) {
+    if (!signal.aborted && (combined.aborted || isTimeoutError(err))) {
+      throw new Error('Timed out verifying the bundled viewer endpoint.')
+    }
+    throw err
   }
-  return value.evals === false
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`Viewer verification endpoint returned HTTP ${res.status}.`)
+  }
+
+  let payload: unknown
+  try {
+    payload = await res.json()
+  } catch (err) {
+    if (!signal.aborted && (combined.aborted || isTimeoutError(err))) {
+      throw new Error('Timed out verifying the bundled viewer endpoint.')
+    }
+    if (signal.aborted) {
+      throw err
+    }
+    throw new Error(INVALID_IMPORT_CONFIG_ERROR)
+  }
+
+  if (!isValidImportConfigPayload(payload)) {
+    throw new Error(INVALID_IMPORT_CONFIG_ERROR)
+  }
 }
 
 export function sameOrigin(
@@ -182,24 +229,6 @@ export function resolveSettingsFilePath(
     'settings',
     'settings.json'
   )
-}
-
-export function isPublicFeaturesJson(rawJson: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    return isPublicFeaturesPayload(parsed)
-  } catch {
-    return false
-  }
-}
-
-export function isPublicBuildFeaturesJson(rawJson: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    return isPublicBuildFeaturesPayload(parsed)
-  } catch {
-    return false
-  }
 }
 
 export function formatCollectorExitError(

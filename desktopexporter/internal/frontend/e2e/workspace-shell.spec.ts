@@ -27,10 +27,6 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
       localStorage.setItem('signal-drawer-width', '24')
       localStorage.setItem('signal-detail-width', '30')
     })
-    let evalsEnabled = true
-    await page.route('**/api/features', route =>
-      route.fulfill({ json: { evals: { enabled: evalsEnabled } } })
-    )
     let releaseLogs!: () => void
     const logsGate = new Promise<void>(resolve => {
       releaseLogs = resolve
@@ -67,11 +63,26 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
                 dataPointCount: 0,
                 lastReceived: null,
               },
+              evals: {
+                runCount: 0,
+                caseCount: 0,
+                resultCount: 0,
+                errorCount: 0,
+                lastReceived: null,
+              },
               rejections: [],
             }
           : method === 'discoverTelemetry'
             ? { rows: [], truncated: false }
-            : []
+            : method === 'getEvalStepErrorFacets'
+              ? {
+                  totalFailingSteps: 0,
+                  totalAffectedCases: 0,
+                  toolFacets: [],
+                  errorPatterns: [],
+                  matches: [],
+                }
+              : []
       await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     })
     await page.goto('/?time=all')
@@ -181,47 +192,26 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     await assertShell()
     expect((await main.boundingBox())!.width).toBe(logsBounds.width)
 
-    if (process.env.EVALS === '1') {
-      let releaseModule!: () => void
-      const moduleGate = new Promise<void>(resolve => {
-        releaseModule = resolve
-      })
-      await page.route(
-        '**/src/features/evals/EvalsWorkspace.svelte*',
-        async route => {
-          await moduleGate
-          await route.continue()
-        }
-      )
-      await nav.getByRole('link', { name: /^Evals(?: \[|$)/ }).click()
-      await expect(page.getByText('Opening Evals…')).toBeVisible()
-      await assertShell()
-      await expect
-        .poll(async () => (await main.boundingBox())?.width)
-        .toBe(homeBounds.width)
-      releaseModule()
-      await expect(page.getByText('Opening Evals…')).toHaveCount(0)
-      await assertShell()
-
-      // A destination without Details gives its space to Main and retains
-      // both the Details node and its saved open/width preferences.
-      evalsEnabled = false
-      await expect(page.getByText('Evals is not enabled')).toBeVisible({
-        timeout: 10000,
-      })
-      await expect(details).toHaveAttribute('aria-hidden', 'true')
-      await assertShell()
-      expect((await main.boundingBox())!.width).toBeGreaterThan(
-        homeBounds.width
-      )
-      expect(
-        await page.evaluate(() => localStorage.getItem('signal-detail:open'))
-      ).toBe('true')
-    } else {
-      await expect(
-        nav.getByRole('link', { name: /^Evals(?: \[|$)/ })
-      ).toHaveCount(0)
-    }
+    let releaseModule!: () => void
+    const moduleGate = new Promise<void>(resolve => {
+      releaseModule = resolve
+    })
+    await page.route(
+      '**/src/features/evals/EvalsWorkspace.svelte*',
+      async route => {
+        await moduleGate
+        await route.continue()
+      }
+    )
+    await nav.getByRole('link', { name: /^Evals(?: \[|$)/ }).click()
+    await expect(page.getByText('Opening Evals…')).toBeVisible()
+    await assertShell()
+    await expect
+      .poll(async () => (await main.boundingBox())?.width)
+      .toBe(homeBounds.width)
+    releaseModule()
+    await expect(page.getByText('Opening Evals…')).toHaveCount(0)
+    await assertShell()
 
     await nav.getByRole('link', { name: /^Home(?: \[|$)/ }).click()
     await expect(

@@ -2,19 +2,20 @@
 
 ## Pixel Lulu
 
-The retained pixel Lulu artwork comes from
-[CtrlSpice/lulu](https://github.com/CtrlSpice/lulu/blob/06495f736a62c975584a4e9235c1d85aa9e7627b/views/front.txt),
-dedicated to the public domain under
-[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
-`assets/images/lulu-pixel.txt` retains the source pixel grid. `Lulu.svelte` draws
-it as inline SVG, without the telescope, using Rose (Fuyu-gaki) and Love (Momiji).
-Fixed interface-palette strengths supply the rose body, berry gills and deep
-berry outlines. Shading blends those same two inks. Day/Night and season changes
-never reverse or recolour Lulu. The outline, shading, body, gills and eyes retain
-separate colour roles; the palest official Fuyu-gaki swatch supplies her eye
-highlights.
+The retained pixel Lulu artwork uses the canonical `64x64` telescope sprite from
+[CtrlSpice/lulu](https://github.com/CtrlSpice/lulu/tree/main/studio/otel-desktop-viewer)
+(`CtrlSpice/lulu/studio/otel-desktop-viewer`), dedicated to the public domain
+under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+`assets/images/lulu-telescope-frame-a-64.png` and
+`assets/images/lulu-telescope-frame-b-64.png` retain the two source frames.
+`Lulu.svelte` renders both frames inside an inline SVG using the trimmed `58:45`
+`viewBox` (`viewBox="3 11 58 45"`) with `image-rendering: pixelated`, alternating
+at `1.5 fps` (`670ms` per frame over a `1340ms` `steps(1, end)` CSS loop). Under
+`prefers-reduced-motion: reduce`, the animation stops so Frame A stays visible
+and Frame B stays hidden. Day/Night and season changes never reverse or recolour
+Lulu.
 Lulu Axol'Otel was created for OTel Desktop Viewer. The original painting is by
-[Chelsey Bateson](https://cbatesonart.artstation.com/); it is a separate artwork
+[Chelsey Bateson](https://cbatesonart.artstation.com/). It is a separate artwork
 and is not covered by the pixel sprite's CC0 dedication.
 
 ## Discovery layout
@@ -35,8 +36,9 @@ padding, so the import box and setup instructions use the pane's full content
 width.
 Shell snippets use explicit backslash continuations and native horizontal
 scrolling rather than soft wrapping. Copy retains the executable command text.
-The box opens the multi-file JSON/JSONL picker and says “Drop telemetry JSON
-files here or anywhere on the screen.” File dropping works across the app.
+The box opens the multi-file telemetry and evaluation picker and says “Drop
+telemetry JSON files here or anywhere on the screen.” File and Harbor folder
+dropping work across the app.
 Getting started retains its accessible section name and stays open as the primary
 section of the resizable stack. The main pane contains the Service map, with each service
 represented once and recorded cross-service parent/child connections drawn as
