@@ -296,6 +296,7 @@
     type EvalCompareRevealSelectionRequest,
   } from './EvalCompareTree.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
+  import { resolveTurnGroupForStep } from './eval-steps'
   import {
     buildEvalComparison,
     caseIDFromCompareRowID,
@@ -1438,10 +1439,27 @@
   )
 
   let currentStepTarget = $derived(activeStepSelection ?? rawStepSelection)
-  let activePayloadReadKey = $derived(
-    currentStepTarget
-      ? encodedPairKey(currentStepTarget.run.id, currentStepTarget.step.id)
-      : null
+  let currentTurnSteps = $derived.by((): readonly EvalStep[] => {
+    const target = currentStepTarget
+    if (!target) return []
+    const group = resolveTurnGroupForStep(target.result.steps, target.step.id)
+    return group ? [group.rootStep, ...group.turnSteps] : [target.step]
+  })
+  let currentTurnPayloadTargets = $derived.by(
+    (): readonly { readonly key: string; readonly stepID: string }[] => {
+      const target = currentStepTarget
+      if (!target) return []
+      const seen = new Set<string>()
+      const out: { readonly key: string; readonly stepID: string }[] = []
+      for (const step of currentTurnSteps) {
+        const key = encodedPairKey(target.run.id, step.id)
+        if (!seen.has(key)) {
+          seen.add(key)
+          out.push({ key, stepID: step.id })
+        }
+      }
+      return out
+    }
   )
 
   let compareDetailState = $derived.by(
@@ -2451,15 +2469,12 @@
     if (caseDetailRead.error && activeCaseTarget) {
       void loadCaseDetail(activeCaseTarget)
     }
-    if (
-      activePayloadReadKey &&
-      stepPayloadReads.get(activePayloadReadKey)?.error &&
-      currentStepTarget
-    ) {
-      void forceRefreshStepDetail(
-        currentStepTarget.run.id,
-        currentStepTarget.step.id
-      )
+    if (currentStepTarget) {
+      for (const item of currentTurnPayloadTargets) {
+        if (stepPayloadReads.get(item.key)?.error) {
+          void forceRefreshStepDetail(currentStepTarget.run.id, item.stepID)
+        }
+      }
     }
   }
 
@@ -2488,10 +2503,11 @@
       detailTasks.push(loadCaseDetail(caseTarget))
     }
     const activeStep = untrack(() => currentStepTarget)
+    const activeTurnTargets = untrack(() => currentTurnPayloadTargets)
     if (activeStep !== null) {
-      detailTasks.push(
-        forceRefreshStepDetail(activeStep.run.id, activeStep.step.id)
-      )
+      for (const item of activeTurnTargets) {
+        detailTasks.push(forceRefreshStepDetail(activeStep.run.id, item.stepID))
+      }
     }
     detailTasks.push(
       loadTagSuggestions(
@@ -3473,12 +3489,14 @@
         !caseDetailRead.error)
   )
 
-  let detailError = $derived(
-    caseDetailRead.error ??
-      (activePayloadReadKey
-        ? (stepPayloadReads.get(activePayloadReadKey)?.error ?? null)
-        : null)
-  )
+  let detailError = $derived.by(() => {
+    if (caseDetailRead.error) return caseDetailRead.error
+    for (const item of currentTurnPayloadTargets) {
+      const err = stepPayloadReads.get(item.key)?.error
+      if (err) return err
+    }
+    return null
+  })
 
   let loadingMessage = $derived(
     runDetailRead.pending

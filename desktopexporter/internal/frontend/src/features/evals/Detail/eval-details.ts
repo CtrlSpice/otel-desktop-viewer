@@ -13,6 +13,7 @@ import {
 } from '../eval-format'
 import {
   atomicTraceRef,
+  resolveTurnGroupForStep,
   type EvalTraceRecord,
   type EvalTraceRef,
 } from '../eval-steps'
@@ -53,6 +54,7 @@ export type EvalDetailSelection =
       readonly repeatIndex?: number
       readonly step: EvalStep
       readonly stepIndex?: number
+      readonly turnSteps?: readonly EvalStep[]
     }
 
 export type EvalDetailHeader = {
@@ -585,6 +587,25 @@ function unpackAttributeEntries(
   return [{ key: fallbackKey, value: attr }]
 }
 
+export function buildEvalStepExtrasAttributes(
+  step: Pick<EvalStep, 'extras'>,
+  idPrefix = 'step:extras',
+  caseKeys?: ReadonlySet<string>
+): EvalStoredMetadataAttribute[] {
+  const stepEntries = unpackAttributeEntries(step.extras, 'extras')
+  const out: EvalStoredMetadataAttribute[] = []
+  for (let idx = 0; idx < stepEntries.length; idx++) {
+    const item = stepEntries[idx]!
+    out.push({
+      id: `${idPrefix}:${idx}:${item.key}`,
+      key: item.key,
+      value: item.value,
+      origin: caseKeys?.has(item.key) ? 'step' : undefined,
+    })
+  }
+  return out
+}
+
 export function buildEvalStoredMetadataAttributes(
   selection: EvalDetailSelection
 ): EvalStoredMetadataAttribute[] {
@@ -615,16 +636,9 @@ export function buildEvalStoredMetadataAttributes(
   }
 
   if (selection.kind === 'step') {
-    const stepEntries = unpackAttributeEntries(selection.step.extras, 'extras')
-    for (let idx = 0; idx < stepEntries.length; idx++) {
-      const item = stepEntries[idx]!
-      out.push({
-        id: `step:extras:${idx}:${item.key}`,
-        key: item.key,
-        value: item.value,
-        origin: caseKeys.has(item.key) ? 'step' : undefined,
-      })
-    }
+    out.push(
+      ...buildEvalStepExtrasAttributes(selection.step, 'step:extras', caseKeys)
+    )
     return out
   }
 
@@ -1009,13 +1023,26 @@ export function serializeEvalSelectionJSON(
           ['target', serializeOptionalAttribute(selection.evalCase.target)],
           ['result', serializeResultJSON(selection.result)],
         ])
-      case 'step':
-        return formatJsonObject([
+      case 'step': {
+        const turnSteps =
+          selection.turnSteps ??
+          resolveTurnGroupForStep(selection.result.steps, selection.step.id)
+            ?.turnSteps ??
+          []
+        const entries: [string, string][] = [
           ['runID', JSON.stringify(selection.run.id)],
           ['caseID', JSON.stringify(selection.evalCase.id)],
           ['resultID', JSON.stringify(selection.result.id)],
           ['step', serializeStepJSON(selection.step)],
-        ])
+        ]
+        if (turnSteps.length > 0) {
+          entries.push([
+            'toolSteps',
+            `[${turnSteps.map(serializeStepJSON).join(',')}]`,
+          ])
+        }
+        return formatJsonObject(entries)
+      }
     }
   })()
   // Pretty-print using JSON.parse -> JSON.stringify on the already-safe JSON string.

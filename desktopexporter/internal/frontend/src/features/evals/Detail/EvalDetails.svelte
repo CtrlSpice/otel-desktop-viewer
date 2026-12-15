@@ -8,6 +8,7 @@
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import { structuredValueText } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
@@ -23,7 +24,10 @@
     atomicTraceRef,
     isEvalStepFailed,
     isToolStepKind,
+    resolveEvalStepTree,
+    resolveTurnGroupForStep,
     stepDisplayName,
+    toolStepPreviewDescription,
   } from '../eval-steps'
   import EvalStepIcon from '../EvalStepIcon.svelte'
   import StepTraceLink from '../StepTraceLink.svelte'
@@ -38,6 +42,7 @@
   } from '../eval-annotations'
   import {
     buildEvalDetailGraders,
+    buildEvalStepExtrasAttributes,
     buildEvalStoredMetadataAttributes,
     evalSelectionDownloadFilename,
     formatSingleCost,
@@ -138,7 +143,8 @@
         left.result === right.result &&
         left.step === right.step &&
         left.repeatIndex === right.repeatIndex &&
-        left.stepIndex === right.stepIndex
+        left.stepIndex === right.stepIndex &&
+        left.turnSteps === right.turnSteps
       )
     }
     return false
@@ -192,32 +198,73 @@
     const key = selectionIdentityKey(displayedSelection)
     if (key !== lastScrollIdentityKey) {
       lastScrollIdentityKey = key
-      const disclosure = panelEl?.querySelector<HTMLElement>(
+      for (const disclosure of panelEl?.querySelectorAll<HTMLElement>(
         '.detail-bubble__disclosure'
-      )
-      if (disclosure) disclosure.scrollTop = 0
+      ) ?? []) {
+        disclosure.scrollTop = 0
+      }
+    }
+  })
+
+  function mergeHydratedStep(runID: string, rawStep: EvalStep): EvalStep {
+    const detail = hydratedStepPayloads?.get(stepPayloadKey(runID, rawStep.id))
+    if (!detail) return rawStep
+    return {
+      ...detail.step,
+      errorPatternKey: detail.step.errorPatternKey ?? rawStep.errorPatternKey,
+    }
+  }
+
+  let rawTurnGroup = $derived.by(() => {
+    const current = displayedSelection
+    if (current?.kind !== 'step') return null
+    const resolved = resolveTurnGroupForStep(
+      current.result.steps,
+      current.step.id
+    )
+    if (resolved) {
+      if (
+        resolved.turnSteps.length === 0 &&
+        (current.turnSteps?.length ?? 0) > 0
+      ) {
+        return {
+          rootStep: resolved.rootStep,
+          turnSteps: current.turnSteps!,
+        }
+      }
+      return resolved
+    }
+    return {
+      rootStep: current.step,
+      turnSteps: current.turnSteps ?? [],
     }
   })
 
   let displayedStep = $derived.by((): EvalStep | null => {
     const current = displayedSelection
-    if (current?.kind !== 'step') return null
-    const detail = hydratedStepPayloads?.get(
-      stepPayloadKey(current.run.id, current.step.id)
-    )
-    if (!detail) return current.step
-    return {
-      ...detail.step,
-      errorPatternKey:
-        detail.step.errorPatternKey ?? current.step.errorPatternKey,
+    const group = rawTurnGroup
+    if (current?.kind !== 'step' || !group) return null
+    return mergeHydratedStep(current.run.id, group.rootStep)
+  })
+
+  let displayedTurnSteps = $derived.by((): readonly EvalStep[] => {
+    const current = displayedSelection
+    const group = rawTurnGroup
+    if (current?.kind !== 'step' || !group || group.turnSteps.length === 0) {
+      return []
     }
+    return group.turnSteps.map(ts => mergeHydratedStep(current.run.id, ts))
   })
 
   let effectiveSelection = $derived.by((): EvalDetailSelection | null => {
     const current = displayedSelection
     if (!current) return null
     if (current.kind === 'step' && displayedStep) {
-      return { ...current, step: displayedStep }
+      return {
+        ...current,
+        step: displayedStep,
+        turnSteps: displayedTurnSteps,
+      }
     }
     return current
   })
@@ -235,18 +282,18 @@
 
   $effect(() => {
     const current = displayedSelection
-    const step = displayedStep
-    if (
-      current?.kind === 'step' &&
-      step &&
-      onRequestStepDetail &&
-      !stepHasLoadedPayload(current.run.id, step)
-    ) {
-      const key = stepPayloadKey(current.run.id, step.id)
-      if (requestedStepByKey.get(key) !== current.step) {
-        requestedStepByKey.set(key, current.step)
+    const group = rawTurnGroup
+    if (current?.kind !== 'step' || !group || !onRequestStepDetail) return
+    const runID = current.run.id
+    const rawSteps = [group.rootStep, ...group.turnSteps]
+    for (const rawStep of rawSteps) {
+      const merged = mergeHydratedStep(runID, rawStep)
+      if (stepHasLoadedPayload(runID, merged)) continue
+      const key = stepPayloadKey(runID, rawStep.id)
+      if (requestedStepByKey.get(key) !== rawStep) {
+        requestedStepByKey.set(key, rawStep)
         untrack(() => {
-          onRequestStepDetail(current.run.id, step.id)
+          onRequestStepDetail(runID, rawStep.id)
         })
       }
     }
@@ -266,6 +313,9 @@
   let resolvedStepIndex = $derived.by((): number => {
     const current = effectiveSelection
     if (!current || current.kind !== 'step') return 0
+    const grouped = resolveEvalStepTree(current.result.steps)
+    const rootIdx = grouped.findIndex(node => node.step.id === current.step.id)
+    if (rootIdx >= 0) return rootIdx
     if (current.stepIndex !== undefined) return current.stepIndex
     const idx = current.result.steps.findIndex(s => s.id === current.step.id)
     if (idx >= 0) return idx
@@ -1141,10 +1191,310 @@
         {/if}
       </DetailBubble>
     {/snippet}
+    {#snippet toolFieldsRows(
+      toolStep: EvalStep,
+      toolName: string,
+      toolFailed: boolean,
+      showToolIdentityRow: boolean,
+      toolTraceRef: ReturnType<typeof atomicTraceRef>
+    )}
+      {@const toolError = toolStep.errorMessage?.trim() || null}
+      {@const toolInput = isPresentAttributeValue(toolStep.input)
+        ? toolStep.input
+        : null}
+      {@const toolOutput = isPresentAttributeValue(toolStep.output)
+        ? toolStep.output
+        : null}
+      {@const toolStatus = toolStep.status?.trim() || null}
+      {@const toolExtras = buildEvalStepExtrasAttributes(
+        toolStep,
+        `tool:${encodeURIComponent(toolStep.id)}:extras`
+      )}
+      {@const toolPayloadPending =
+        (toolStep.payloadsLoaded === false ||
+          (Boolean(onRequestStepDetail) &&
+            !stepHasLoadedPayload(activeSelection.run.id, toolStep))) &&
+        !hydratedStepPayloads?.has(
+          stepPayloadKey(activeSelection.run.id, toolStep.id)
+        )}
+      {#if showToolIdentityRow}
+        <DetailProperty
+          fieldName="tool"
+          fieldType=""
+          fieldValue={toolName}
+          showType={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        >
+          {#snippet value()}
+            <span class="inline-flex min-w-0 items-center gap-1.5">
+              <EvalStepIcon
+                kind="tool"
+                hasError={toolFailed}
+                color={runColor}
+                tintOnError={true}
+              />
+              <span class="min-w-0" class:text-error={toolFailed}>
+                {toolName}
+              </span>
+            </span>
+          {/snippet}
+        </DetailProperty>
+      {:else if toolTraceRef}
+        <DetailProperty
+          fieldName="trace"
+          fieldType=""
+          fieldValue={toolTraceRef.spanId ?? toolTraceRef.traceId}
+          showType={false}
+          showCopy={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        >
+          {#snippet value()}
+            <StepTraceLink
+              variant="named"
+              traceId={toolTraceRef.traceId}
+              spanId={toolTraceRef.spanId}
+            />
+          {/snippet}
+        </DetailProperty>
+      {/if}
+
+      {#if toolError}
+        <DetailProperty
+          fieldName="error_message"
+          fieldType="string"
+          fieldValue={toolError}
+          copyValue={toolError}
+          valueColor="var(--color-error)"
+          showType={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        >
+          {#snippet value()}
+            <div class="detail-property__value text-error whitespace-pre-wrap">
+              {toolError}
+            </div>
+          {/snippet}
+        </DetailProperty>
+      {/if}
+
+      {#if toolInput}
+        <DetailProperty
+          fieldName="input"
+          fieldType={toolInput.kind}
+          typedValue={toolInput}
+          jsonText={structuredValueText(toolInput)}
+          showType={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        />
+      {/if}
+
+      {#if toolOutput}
+        <DetailProperty
+          fieldName="output"
+          fieldType={toolOutput.kind}
+          typedValue={toolOutput}
+          jsonText={structuredValueText(toolOutput)}
+          showType={false}
+          preformatted={true}
+          clampValue={false}
+          sourceKey={activeSelection}
+        />
+      {/if}
+
+      {#if toolPayloadPending}
+        <tr class="detail-property">
+          <td class="detail-property__cell" colspan="1">
+            <p class="px-4 py-2 text-xs text-subtle">Loading step details…</p>
+          </td>
+        </tr>
+      {/if}
+
+      {#if toolStatus}
+        <DetailProperty
+          fieldName="status"
+          fieldType="string"
+          fieldValue={toolStatus}
+          showType={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        />
+      {/if}
+
+      {#if toolStep.duration !== null}
+        <DetailProperty
+          fieldName="duration"
+          fieldType=""
+          fieldValue={formatDuration(toolStep.duration)}
+          showType={false}
+          clampValue={false}
+          sourceKey={activeSelection}
+        />
+      {/if}
+
+      {#each toolExtras as attr (attr.id)}
+        <DetailProperty
+          fieldName={attr.key}
+          qualifier={attr.qualifier}
+          origin={attr.origin ?? 'extras'}
+          fieldType={attr.value.kind}
+          typedValue={attr.value}
+          jsonText={structuredValueText(attr.value)}
+          showType={false}
+          clampValue={false}
+          fieldKind="attribute"
+          fieldSource="eval"
+          sourceKey={activeSelection}
+        />
+      {/each}
+    {/snippet}
+    {#snippet toolCallsSection()}
+      {@const anyTurnToolFailed = displayedTurnSteps.some(isEvalStepFailed)}
+      {@const singleToolStep =
+        displayedTurnSteps.length === 1 ? displayedTurnSteps[0]! : null}
+      {@const singleToolTraceRef = singleToolStep
+        ? atomicTraceRef(singleToolStep)
+        : null}
+      {#snippet toolCallsBubbleIcon()}
+        <EvalStepIcon
+          kind="tool"
+          hasError={anyTurnToolFailed}
+          color="var(--color-subtle)"
+          tintOnError={true}
+        />
+      {/snippet}
+      {#snippet singleToolAction()}
+        {#if singleToolTraceRef}
+          <StepTraceLink
+            variant="named"
+            traceId={singleToolTraceRef.traceId}
+            spanId={singleToolTraceRef.spanId}
+          />
+        {/if}
+      {/snippet}
+      <DetailBubble
+        label={displayedTurnSteps.length === 1 ? 'Tool call' : 'Tool calls'}
+        layoutKey="ToolCalls"
+        initialOpen={true}
+        icon={toolCallsBubbleIcon}
+        count={displayedTurnSteps.length > 1
+          ? displayedTurnSteps.length
+          : undefined}
+        action={singleToolStep && singleToolTraceRef
+          ? singleToolAction
+          : undefined}
+      >
+        {#if singleToolStep}
+          {@const toolName = stepDisplayName(singleToolStep)}
+          {@const toolFailed = isEvalStepFailed(singleToolStep)}
+          <div
+            class="eval-details__section"
+            data-turn-tool-step={singleToolStep.id}
+          >
+            <table
+              class="detail-fields w-full"
+              aria-label={`${toolName} tool step fields`}
+            >
+              <tbody>
+                {@render toolFieldsRows(
+                  singleToolStep,
+                  toolName,
+                  toolFailed,
+                  true,
+                  singleToolTraceRef
+                )}
+              </tbody>
+            </table>
+          </div>
+        {:else}
+          {#each displayedTurnSteps as toolStep, toolIdx (toolStep.id)}
+            {@const toolFailed = isEvalStepFailed(toolStep)}
+            {@const toolName = stepDisplayName(toolStep)}
+            {@const toolTraceRef = atomicTraceRef(toolStep)}
+            <section
+              class="w-full"
+              aria-label={`${toolName} #${toolIdx + 1}`}
+              data-turn-tool-step={toolStep.id}
+            >
+              <DisclosureSignalCard
+                identity={JSON.stringify([
+                  activeSelection.run.id,
+                  activeSelection.kind === 'step'
+                    ? activeSelection.result.id
+                    : '',
+                  toolStep.id,
+                ])}
+                title={toolName}
+                description={toolStepPreviewDescription(toolStep)}
+                singleLineDescription={true}
+                descriptionIsID={true}
+                reveal={toolIdx === 0 || toolFailed}
+              >
+                {#snippet titleContent()}
+                  <span
+                    class="inline-flex max-w-full flex-wrap items-center gap-x-2 text-base-content"
+                  >
+                    {#if toolFailed}
+                      <span
+                        class="size-2 shrink-0 rounded-full bg-error"
+                        aria-hidden="true"
+                      ></span>
+                    {/if}
+                    <span class="truncate">{toolName}</span>
+                    <EvalStepIcon
+                      kind="tool"
+                      hasError={toolFailed}
+                      color="var(--color-muted)"
+                      tintOnError={true}
+                    />
+                    <span class="shrink-0 text-sm text-subtle tabular-nums">
+                      {`· #${toolIdx + 1}`}
+                    </span>
+                    {#if toolFailed}
+                      <span class="shrink-0 text-sm text-error">
+                        · Tool error
+                      </span>
+                    {/if}
+                  </span>
+                {/snippet}
+                <table
+                  class="detail-fields w-full"
+                  aria-label={`${toolName} #${toolIdx + 1} tool step fields`}
+                >
+                  <tbody>
+                    {@render toolFieldsRows(
+                      toolStep,
+                      toolName,
+                      toolFailed,
+                      false,
+                      toolTraceRef
+                    )}
+                  </tbody>
+                </table>
+              </DisclosureSignalCard>
+            </section>
+          {/each}
+        {/if}
+      </DetailBubble>
+    {/snippet}
+    {@const detailSections = [
+      { id: 'detail', content: mainDetailSection },
+      ...(activeSelection.kind === 'step' && displayedTurnSteps.length > 0
+        ? [{ id: 'tools', content: toolCallsSection }]
+        : []),
+    ]}
     <DetailStack
       label={regionLabel}
       storageKey="eval-detail-section-sizes"
-      sections={[{ id: 'detail', content: mainDetailSection }]}
+      defaultWeights={{
+        Step: 0.42,
+        ToolCalls: 0.58,
+        detail: 0.42,
+        tools: 0.58,
+      }}
+      sections={detailSections}
     />
   {/if}
 </div>

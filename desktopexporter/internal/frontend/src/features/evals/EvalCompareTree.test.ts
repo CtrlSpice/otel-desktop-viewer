@@ -1161,7 +1161,7 @@ describe('EvalCompareTree', () => {
     )
     await fireEvent.click(outcomesBtn)
 
-    // Click Depth-1 Steps pill -> expands run-2 and directly selects its target Step row
+    // Click Depth-1 Phase capsules -> expands run-2 and selects corresponding turns
     const run2Row = grid.querySelector(
       'tr[data-eval-compare-row-id="run:c-regressed:run-2"]'
     ) as HTMLElement
@@ -1170,7 +1170,11 @@ describe('EvalCompareTree', () => {
     expect(
       document.querySelector('.madoromi-tooltip')?.getAttribute('data-open')
     ).toBe('true')
-    await fireEvent.click(firstPill)
+    const errorPill = run2Row.querySelector(
+      'button.seg-pill--err'
+    ) as HTMLElement
+    expect(errorPill).not.toBeNull()
+    await fireEvent.click(errorPill)
     expect(
       grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
     ).toHaveLength(4)
@@ -3550,7 +3554,6 @@ describe('EvalCompareTree', () => {
       false,
       true,
       false,
-      false,
     ])
     expect(baseRow.querySelector('.eval-steps-cell__count')).toHaveClass(
       'text-error'
@@ -3675,6 +3678,138 @@ describe('EvalCompareTree', () => {
     expect(cand1RunRow).toHaveAttribute('aria-selected', 'true')
     expect(baseTrial2).not.toHaveClass('table-row--selected')
     expect(cand2Trial2).not.toHaveClass('table-row--selected')
+
+    view.unmount()
+  })
+
+  it('renders Phase capsules from turnMask/turnCount, collapses turnStepID model+tool steps to 1 turn row, and resolves error capsule jumps to owning root turns', async () => {
+    const turnSteps: EvalStep[] = [
+      makeStep({
+        id: 'm-1',
+        ordinal: 0,
+        depth: 0,
+        childCount: 1,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 300_000_000n,
+      }),
+      makeStep({
+        id: 't-1',
+        ordinal: 1,
+        turnStepID: 'm-1',
+        parentStepID: 'm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        hasError: true,
+        errorMessage: 'invalid command',
+        duration: 150_000_000n,
+      }),
+      makeStep({
+        id: 'm-2',
+        ordinal: 2,
+        depth: 0,
+        childCount: 0,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 200_000_000n,
+      }),
+    ]
+    const baseRun = makeRun('run-base', 'sonnet-base', [
+      makeCase({
+        id: 'c-turn',
+        sourceCaseID: 'c-turn',
+        name: 'turn-case',
+        toolCallCount: 1,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'res-base',
+            caseID: 'c-turn',
+            turnCount: 4,
+            turnMask: 'tEta',
+            stepCount: 8,
+            steps: [],
+            hasToolError: true,
+          }),
+        ],
+      }),
+    ])
+    const candRun = makeRun('run-cand', 'sonnet-cand', [
+      makeCase({
+        id: 'c-cand-turn',
+        sourceCaseID: 'c-turn',
+        name: 'turn-case',
+        toolCallCount: 1,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'res-cand',
+            caseID: 'c-cand-turn',
+            turnCount: 2,
+            turnMask: 'Ea',
+            stepCount: turnSteps.length,
+            steps: turnSteps,
+            hasToolError: true,
+          }),
+        ],
+      }),
+    ])
+
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ]),
+    })
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+
+    // Unhydrated Base run uses turnMask='tEta' -> 4 shapes (tool, error, tool, answer) & turnCount 4.
+    const baseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-turn:run-base"]'
+    )!
+    expect(baseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
+      '4'
+    )
+    const baseCapsules = [
+      ...baseRow.querySelectorAll<HTMLButtonElement>('button.phase-capsule'),
+    ]
+    expect(
+      baseCapsules.map(el =>
+        el.classList.contains('phase-capsule--error')
+          ? 'error'
+          : el.classList.contains('phase-capsule--answer')
+            ? 'answer'
+            : 'tool'
+      )
+    ).toEqual(['tool', 'error', 'tool', 'answer'])
+
+    // Hydrated Candidate run shows turnCount 2 (Ea) and expands into 2 unified turn rows.
+    const candRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-turn:run-cand"]'
+    )!
+    expect(candRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
+      '2'
+    )
+    const candErrBead = candRow.querySelector<HTMLButtonElement>(
+      'button.phase-capsule--error'
+    )!
+    await fireEvent.click(candErrBead)
+
+    const turn1Row = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id$=":step:m-1"]'
+    )!
+    expect(turn1Row).toHaveAttribute('aria-selected', 'true')
+    expect(turn1Row).toHaveTextContent('bash')
+    expect(turn1Row.querySelector('.gutter__dot--leaf')).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id$=":step:t-1"]')
+    ).toBeNull()
 
     view.unmount()
   })

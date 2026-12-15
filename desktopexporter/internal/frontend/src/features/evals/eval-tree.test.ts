@@ -34,10 +34,15 @@ import {
 } from './eval-format'
 import {
   buildBarcodeSlots,
+  buildPhaseCapsules,
   findClosestVisibleStepID,
+  formatEvalTurnRowLabel,
   formatStepRangeCell,
+  resolveAncestorTurnIDs,
   resolveEvalStepTree,
+  resolveTurnGroupForStep,
   stepIconLabel,
+  summarizeEvalTurnMetrics,
 } from './eval-steps'
 import {
   EMPTY_GRADER_CELL,
@@ -65,6 +70,7 @@ import {
   parseStoredEvalTableColumns,
   readStoredEvalTableColumns,
   resultOutcomeDot,
+  resultTurnCount,
   resolveTreeRowKeyAction,
   sortEvalCases,
   writeStoredEvalTableColumns,
@@ -2691,5 +2697,400 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       })
       localStorage.clear()
     }
+  })
+
+  it('groups turnStepID steps into unified turns, resolves subagent containment across attached tools, builds Phase capsules <= 6, and rolls up turn rows', () => {
+    const turnStepsFixture: EvalStep[] = [
+      makeStep({
+        id: 'm-1',
+        ordinal: 0,
+        depth: 0,
+        childCount: 2,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 500_000_000n,
+        totalTokens: 1200n,
+        cost: 0.01,
+        costCurrency: 'USD',
+        traceId: '11111111111111111111111111111111',
+        spanId: '1111111111111111',
+      }),
+      makeStep({
+        id: 't-1b',
+        ordinal: 2,
+        turnStepID: 'm-1',
+        parentStepID: 'm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 250_000_000n,
+      }),
+      makeStep({
+        id: 't-1a',
+        ordinal: 1,
+        turnStepID: 'm-1',
+        parentStepID: 'm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'skill',
+        duration: 150_000_000n,
+      }),
+      makeStep({
+        id: 'm-2',
+        ordinal: 3,
+        depth: 0,
+        childCount: 2,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 400_000_000n,
+        totalTokens: 800n,
+        cost: 0.005,
+        costCurrency: 'USD',
+      }),
+      makeStep({
+        id: 't-2a',
+        ordinal: 4,
+        turnStepID: 'm-2',
+        parentStepID: 'm-2',
+        depth: 1,
+        childCount: 1,
+        kind: 'tool',
+        name: 'task',
+        hasError: true,
+        errorMessage: 'invalid',
+        duration: 100_000_000n,
+      }),
+      makeStep({
+        id: 'm-sub',
+        ordinal: 5,
+        parentStepID: 't-2a',
+        depth: 2,
+        childCount: 1,
+        kind: 'model',
+        name: 'claude-haiku',
+        duration: 200_000_000n,
+      }),
+      makeStep({
+        id: 't-sub-1',
+        ordinal: 6,
+        turnStepID: 'm-sub',
+        parentStepID: 'm-sub',
+        depth: 3,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 50_000_000n,
+      }),
+      makeStep({
+        id: 't-sub-2',
+        ordinal: 7,
+        turnStepID: 'm-sub',
+        parentStepID: 'm-sub',
+        depth: 3,
+        childCount: 0,
+        kind: 'tool',
+        name: 'bash',
+        duration: 50_000_000n,
+      }),
+      makeStep({
+        id: 'm-final',
+        ordinal: 8,
+        depth: 0,
+        childCount: 0,
+        kind: 'model',
+        name: 'claude-sonnet',
+        duration: 300_000_000n,
+      }),
+      makeStep({
+        id: 't-orphan',
+        ordinal: 9,
+        turnStepID: 'missing-turn-id',
+        kind: 'tool',
+        name: 'read_file',
+        duration: 20_000_000n,
+      }),
+    ]
+
+    const treeNodes = resolveEvalStepTree(turnStepsFixture)
+    expect(
+      treeNodes.map(n => ({
+        id: n.step.id,
+        attached: n.turnSteps.map(s => s.id),
+        depth: n.depth,
+        childCount: n.childCount,
+      }))
+    ).toEqual([
+      { id: 'm-1', attached: ['t-1a', 't-1b'], depth: 0, childCount: 0 },
+      { id: 'm-2', attached: ['t-2a'], depth: 0, childCount: 1 },
+      {
+        id: 'm-sub',
+        attached: ['t-sub-1', 't-sub-2'],
+        depth: 1,
+        childCount: 0,
+      },
+      { id: 'm-final', attached: [], depth: 0, childCount: 0 },
+      { id: 't-orphan', attached: [], depth: 0, childCount: 0 },
+    ])
+
+    expect(resolveTurnGroupForStep(turnStepsFixture, 't-1b')).toEqual({
+      rootStep: turnStepsFixture[0],
+      turnSteps: [turnStepsFixture[2], turnStepsFixture[1]],
+    })
+    expect(resolveAncestorTurnIDs(turnStepsFixture, 't-sub-2')).toEqual(['m-2'])
+    expect(
+      findClosestVisibleStepID(
+        turnStepsFixture,
+        't-sub-2',
+        id => id === 'm-2' || id === 'm-1'
+      )
+    ).toBe('m-2')
+
+    expect(
+      formatEvalTurnRowLabel(treeNodes[0]!.step, treeNodes[0]!.turnSteps)
+    ).toEqual({
+      label: 'skill · bash',
+      qualifier: '',
+      iconKind: 'tool',
+    })
+    expect(
+      formatEvalTurnRowLabel(treeNodes[2]!.step, treeNodes[2]!.turnSteps)
+    ).toEqual({
+      label: 'bash',
+      qualifier: '[2]',
+      iconKind: 'tool',
+    })
+    expect(
+      formatEvalTurnRowLabel(treeNodes[1]!.step, [
+        treeNodes[1]!.turnSteps[0]!,
+        makeStep({ id: 't-extra-1', kind: 'tool', name: 'task' }),
+        makeStep({ id: 't-extra-2', kind: 'tool', name: 'bash' }),
+      ])
+    ).toEqual({
+      label: 'task [2] · bash',
+      qualifier: '',
+      iconKind: 'tool',
+    })
+    expect(formatEvalTurnRowLabel(treeNodes[3]!.step, [])).toEqual({
+      label: 'claude-sonnet',
+      qualifier: '',
+      iconKind: 'model',
+    })
+
+    const turn1Metrics = summarizeEvalTurnMetrics(
+      treeNodes[0]!.step,
+      treeNodes[0]!.turnSteps
+    )
+    expect(turn1Metrics).toMatchObject({
+      hasError: false,
+      hasToolError: false,
+      toolCallCount: 2,
+      duration: 900_000_000n,
+      totalTokens: 1200n,
+      cost: 0.01,
+      costCurrency: 'USD',
+    })
+
+    const unhydratedResult = makeResult({
+      id: 'res-unhydrated',
+      turnCount: 15,
+      stepCount: 42,
+      turnMask: 'tttttEtttttttta',
+      steps: [],
+    })
+    expect(resultTurnCount(unhydratedResult)).toBe(15)
+
+    const maskCapsules = buildPhaseCapsules({
+      turnCount: unhydratedResult.turnCount,
+      turnMask: unhydratedResult.turnMask,
+      stepCount: unhydratedResult.stepCount,
+    })
+    expect(maskCapsules).toEqual([
+      expect.objectContaining({
+        slotIndex: 0,
+        kind: 'tool',
+        startIndex: 0,
+        endIndex: 5,
+        turnCount: 5,
+        hasError: false,
+        tooltip: 'Turns 1 to 5 · 5 tool turns',
+      }),
+      expect.objectContaining({
+        slotIndex: 1,
+        kind: 'error',
+        startIndex: 5,
+        endIndex: 6,
+        turnCount: 1,
+        errorIndices: [5],
+        hasError: true,
+        tooltip: 'Turn 6 · Failed turn',
+      }),
+      expect.objectContaining({
+        slotIndex: 2,
+        kind: 'tool',
+        startIndex: 6,
+        endIndex: 14,
+        turnCount: 8,
+        hasError: false,
+        tooltip: 'Turns 7 to 14 · 8 tool turns',
+      }),
+      expect.objectContaining({
+        slotIndex: 3,
+        kind: 'answer',
+        startIndex: 14,
+        endIndex: 15,
+        turnCount: 1,
+        hasError: false,
+        tooltip: 'Turn 15 · Final response',
+      }),
+    ])
+    for (const c of maskCapsules) {
+      expect(c.tooltip).not.toMatch(/[—–]/)
+    }
+
+    // Hydrated capsules with >6 stretches coalesce down cleanly to <= 6 and filter-dim mismatched errors.
+    const denseHydratedCapsules = buildPhaseCapsules({
+      steps: [
+        makeStep({ id: 'h-1', kind: 'model' }),
+        makeStep({
+          id: 'h-1t',
+          turnStepID: 'h-1',
+          kind: 'tool',
+          name: 'skill',
+        }),
+        makeStep({ id: 'h-2', kind: 'model' }),
+        makeStep({
+          id: 'h-2t',
+          turnStepID: 'h-2',
+          kind: 'tool',
+          name: 'bash',
+        }),
+        makeStep({ id: 'h-3', kind: 'model' }), // 'a'
+        makeStep({ id: 'h-4', kind: 'model' }),
+        makeStep({
+          id: 'h-4t',
+          turnStepID: 'h-4',
+          kind: 'tool',
+          name: 'bash',
+          hasError: true,
+          errorMessage: 'invalid',
+        }),
+        makeStep({ id: 'h-5', kind: 'model' }),
+        makeStep({
+          id: 'h-5t',
+          turnStepID: 'h-5',
+          kind: 'tool',
+          name: 'bash',
+        }),
+        makeStep({ id: 'h-6', kind: 'model' }), // 'a'
+        makeStep({ id: 'h-7', kind: 'model' }),
+        makeStep({
+          id: 'h-7t',
+          turnStepID: 'h-7',
+          kind: 'tool',
+          name: 'bash',
+          hasError: true,
+          errorMessage: 'timeout',
+        }),
+        makeStep({ id: 'h-8', kind: 'model' }),
+        makeStep({
+          id: 'h-8t',
+          turnStepID: 'h-8',
+          kind: 'tool',
+          name: 'grep',
+        }),
+        makeStep({ id: 'h-9', kind: 'model' }), // final 'a'
+      ],
+      matchedStepIDs: new Set(['h-7t']),
+    })
+    expect(denseHydratedCapsules.length).toBeLessThanOrEqual(6)
+    const errCapsules = denseHydratedCapsules.filter(c => c.kind === 'error')
+    expect(errCapsules).toHaveLength(2)
+    expect(errCapsules[0]?.dimError).toBe(true)
+    expect(errCapsules[0]?.tooltip).toBe('Turn 4 · Failed bash (invalid)')
+    expect(errCapsules[1]?.dimError).toBe(false)
+    expect(errCapsules[1]?.tooltip).toBe('Turn 7 · Failed bash (timeout)')
+    expect(denseHydratedCapsules.at(-1)?.kind).toBe('answer')
+    expect(denseHydratedCapsules.at(-1)?.tooltip).toBe(
+      'Turn 9 · Final response'
+    )
+
+    // Rolled-up single-run tree uses turn counts and emits 1 leaf row per model+tool turn.
+    const turnCase = makeCase({
+      id: 'c-turns',
+      toolCallCount: 5,
+      hasToolError: true,
+      results: [
+        makeResult({
+          id: 'r-turns',
+          caseID: 'c-turns',
+          turnCount: 5,
+          stepCount: turnStepsFixture.length,
+          turnMask: 'ssmma',
+          steps: turnStepsFixture,
+        }),
+      ],
+    })
+    const turnRunDetail: EvalRunDetail = {
+      id: 'run-turns',
+      dataset: 'orca-bench',
+      name: 'claude-sonnet + harbor',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'claude-sonnet',
+      agent: 'harbor',
+      promptVariant: null,
+      observedTimestamp: 1_700_000_000_000_000_000n,
+      startTime: null,
+      endTime: null,
+      duration: null,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cost: null,
+      costCurrency: 'USD',
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 1,
+      repeatCount: null,
+      passedCount: 0,
+      failedCount: 1,
+      hasPassRule: true,
+      hasError: true,
+      toolCallCount: 5,
+      hasToolError: true,
+      primaryMetric: null,
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [turnCase],
+    }
+    const turnRows = buildEvalTreeRows(turnRunDetail, [turnCase], new Set())
+    expect(turnRows[0]?.tree.childrenCount).toBe(5)
+    expect(turnRows[0]?.stepsBar?.turnCount).toBe(5)
+    const turnRow1 = turnRows.find(r => r.stepID === 'm-1')!
+    expect(turnRow1.label).toBe('skill · bash')
+    expect(turnRow1.stepKind).toBe('tool')
+    expect(turnRow1.toggleKey).toBeNull()
+    expect(turnRow1.tree.childrenCount).toBe(0)
+    expect(turnRow1.toolsCell.text).toBe('2')
+    expect(turnRow1.durationCell.text).toBe('900.0 ms')
+    expect(turnRow1.tokensCell.text).toBe('1.2k')
+
+    const turnRow2 = turnRows.find(r => r.stepID === 'm-2')!
+    expect(turnRow2.label).toBe('task')
+    expect(turnRow2.hasError).toBe(true)
+    expect(turnRow2.tree.childrenCount).toBe(1)
+    expect(turnRow2.toggleKey).not.toBeNull()
+
+    const subTurnRow = turnRows.find(r => r.stepID === 'm-sub')!
+    expect(subTurnRow.depth).toBe(2)
+    expect(subTurnRow.label).toBe('bash')
+    expect(subTurnRow.qualifier).toBe('[2]')
+    expect(subTurnRow.tree.childrenCount).toBe(0)
   })
 })

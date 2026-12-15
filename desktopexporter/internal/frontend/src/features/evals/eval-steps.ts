@@ -14,12 +14,62 @@ export type EvalStepEntry = {
 
 export type EvalStepTreeNode = {
   readonly step: EvalStep
+  readonly turnSteps: readonly EvalStep[]
   readonly depth: number
   readonly childCount: number
 }
 
 export type VisibleEvalStepNode = EvalStepTreeNode & {
   readonly subtreeCollapsed: boolean
+}
+
+export type EvalTurnGroup = {
+  readonly rootStep: EvalStep
+  readonly turnSteps: readonly EvalStep[]
+}
+
+export type EvalTurnRowLabel = {
+  readonly label: string
+  readonly qualifier: string
+  readonly iconKind: string | null
+}
+
+export type EvalTurnMetrics = {
+  readonly hasError: boolean
+  readonly hasToolError: boolean
+  readonly toolCallCount: number
+  readonly duration: bigint | null
+  readonly totalTokens: bigint | null
+  readonly cost: number | null
+  readonly costCurrency: string | null
+  readonly traceRef: EvalTraceRef | null
+}
+
+export type EvalPhaseCapsuleKind = 'tool' | 'error' | 'answer'
+
+export type EvalPhaseCapsule = {
+  readonly slotIndex: number
+  readonly kind: EvalPhaseCapsuleKind
+  readonly startIndex: number
+  readonly endIndex: number
+  readonly turnCount: number
+  readonly errorIndices: readonly number[]
+  readonly hasError: boolean
+  readonly dimError: boolean
+  readonly selected: boolean
+  readonly tooltip: string
+}
+
+export type BuildPhaseCapsulesOptions = {
+  readonly turnCount?: number
+  readonly turnMask?: string
+  readonly stepCount?: number
+  readonly steps?: readonly EvalStep[]
+  readonly selectedIndex?: number | null
+  readonly matchedStepIDs?: ReadonlySet<string> | null
+  readonly unhydratedErrorOrders?: readonly number[]
+  readonly matchedErrorOrders?: ReadonlySet<number> | null
+  readonly hasErrorFallback?: boolean
 }
 
 export type EvalBarcodeSlotKind = 'model' | 'tool' | 'unknown'
@@ -155,81 +205,196 @@ export function stepBodyText(step: EvalStep): EvalStepBodyText | null {
   return null
 }
 
-/**
- * Resolves step depth and direct child counts in DFS pre-order.
- * Preserves DuckDB recursive-CTE depth and childCount directly when present,
- * and falls back to computing hierarchy from parentStepID in older fixtures.
- */
-export function resolveEvalStepTree(
-  steps: readonly EvalStep[]
-): EvalStepTreeNode[] {
-  if (steps.length === 0) return []
-  if (steps.every(s => s.depth !== undefined && s.childCount !== undefined)) {
-    return steps.map(step => ({
-      step,
-      depth: Math.max(0, step.depth ?? 0),
-      childCount: Math.max(0, step.childCount ?? 0),
-    }))
+const TOOL_PREVIEW_PRIORITY_KEYS = ['command', 'query', 'name', 'path'] as const
+
+export function toolStepPreviewDescription(step: EvalStep): string | undefined {
+  if (step.input?.kind === 'map') {
+    for (const key of TOOL_PREVIEW_PRIORITY_KEYS) {
+      for (const entry of step.input.value) {
+        if (entry.key !== key) continue
+        if (entry.value.kind !== 'string') continue
+        const collapsed = cleanSingleLine(entry.value.value)
+        if (collapsed) return collapsed
+      }
+    }
+  }
+  const body = stepBodyText(step)?.text
+  if (!body) return undefined
+  const singleLine = cleanSingleLine(body)
+  return singleLine || undefined
+}
+
+type IndexedEvalStep = {
+  readonly step: EvalStep
+  readonly arrayIndex: number
+}
+
+type GroupedTurnIndex = {
+  readonly nodes: EvalStepTreeNode[]
+  readonly ownerRootIDByStepID: ReadonlyMap<string, string>
+  readonly nodeByRootID: ReadonlyMap<string, EvalStepTreeNode>
+}
+
+function compareAttachedTurnSteps(
+  left: IndexedEvalStep,
+  right: IndexedEvalStep
+): number {
+  if (
+    left.step.ordinal !== null &&
+    right.step.ordinal !== null &&
+    left.step.ordinal !== right.step.ordinal
+  ) {
+    return left.step.ordinal - right.step.ordinal
+  }
+  return left.arrayIndex - right.arrayIndex
+}
+
+function groupEvalTurnSteps(steps: readonly EvalStep[]): GroupedTurnIndex {
+  if (steps.length === 0) {
+    return {
+      nodes: [],
+      ownerRootIDByStepID: new Map(),
+      nodeByRootID: new Map(),
+    }
   }
 
   const idToIndex = new Map<string, number>()
   for (let i = 0; i < steps.length; i++) {
     const id = steps[i]!.id
-    if (!idToIndex.has(id)) idToIndex.set(id, i)
+    if (id && !idToIndex.has(id)) idToIndex.set(id, i)
   }
 
-  const childrenByParent = new Map<number, number[]>()
-  const roots: number[] = []
+  // Group attached child steps onto their owning root turn step via turnStepID.
+  const ownerIndexByStep = Array.from<number>({ length: steps.length })
   for (let i = 0; i < steps.length; i++) {
-    const parentID = steps[i]!.parentStepID?.trim() || null
-    const parentIdx = parentID ? idToIndex.get(parentID) : undefined
-    if (parentIdx !== undefined && parentIdx !== i) {
-      const existing = childrenByParent.get(parentIdx)
-      if (existing) existing.push(i)
-      else childrenByParent.set(parentIdx, [i])
+    let cursor = i
+    const seen = new Set<number>([cursor])
+    while (true) {
+      const turnID = steps[cursor]!.turnStepID?.trim() || null
+      if (!turnID) break
+      const nextIdx = idToIndex.get(turnID)
+      if (nextIdx === undefined || nextIdx === cursor || seen.has(nextIdx)) {
+        break
+      }
+      seen.add(nextIdx)
+      cursor = nextIdx
+    }
+    ownerIndexByStep[i] = cursor
+  }
+
+  const attachedByRootIndex = new Map<number, IndexedEvalStep[]>()
+  const rootStepIndices: number[] = []
+  for (let i = 0; i < steps.length; i++) {
+    const ownerIdx = ownerIndexByStep[i]!
+    if (ownerIdx === i) {
+      rootStepIndices.push(i)
     } else {
-      roots.push(i)
+      const bucket = attachedByRootIndex.get(ownerIdx)
+      if (bucket) bucket.push({ step: steps[i]!, arrayIndex: i })
+      else
+        attachedByRootIndex.set(ownerIdx, [{ step: steps[i]!, arrayIndex: i }])
+    }
+  }
+
+  const rootNodesRaw: {
+    readonly step: EvalStep
+    readonly turnSteps: readonly EvalStep[]
+  }[] = []
+  const rootPosByRootID = new Map<string, number>()
+  const ownerRootIDByStepID = new Map<string, string>()
+
+  for (const rootStepIdx of rootStepIndices) {
+    const rootStep = steps[rootStepIdx]!
+    const attachedEntries = attachedByRootIndex.get(rootStepIdx) ?? []
+    attachedEntries.sort(compareAttachedTurnSteps)
+    const turnSteps: EvalStep[] = []
+    for (const entry of attachedEntries) {
+      turnSteps.push(entry.step)
+      if (entry.step.id && !ownerRootIDByStepID.has(entry.step.id)) {
+        ownerRootIDByStepID.set(entry.step.id, rootStep.id)
+      }
+    }
+    if (rootStep.id && !ownerRootIDByStepID.has(rootStep.id)) {
+      ownerRootIDByStepID.set(rootStep.id, rootStep.id)
+    }
+    const rootPos = rootNodesRaw.length
+    if (rootStep.id && !rootPosByRootID.has(rootStep.id)) {
+      rootPosByRootID.set(rootStep.id, rootPos)
+    }
+    rootNodesRaw.push({ step: rootStep, turnSteps })
+  }
+
+  // Resolve containment edges strictly across root turn nodes, remapping any
+  // parentStepID that points at an attached tool step to that step's owning turn.
+  const childrenByRoot = new Map<number, number[]>()
+  const topRoots: number[] = []
+  for (let rIdx = 0; rIdx < rootNodesRaw.length; rIdx++) {
+    const parentID = rootNodesRaw[rIdx]!.step.parentStepID?.trim() || null
+    const ownerParentID = parentID
+      ? (ownerRootIDByStepID.get(parentID) ?? null)
+      : null
+    const parentRootPos =
+      ownerParentID !== null ? rootPosByRootID.get(ownerParentID) : undefined
+    if (parentRootPos !== undefined && parentRootPos !== rIdx) {
+      const existing = childrenByRoot.get(parentRootPos)
+      if (existing) existing.push(rIdx)
+      else childrenByRoot.set(parentRootPos, [rIdx])
+    } else {
+      topRoots.push(rIdx)
     }
   }
 
   const nodes: EvalStepTreeNode[] = []
+  const nodeByRootID = new Map<string, EvalStepTreeNode>()
   const visited = new Set<number>()
 
-  function visit(idx: number, computedDepth: number) {
-    if (visited.has(idx)) return
-    visited.add(idx)
-    const step = steps[idx]!
-    const rawChildren = childrenByParent.get(idx) ?? []
+  function visit(rootPos: number, computedDepth: number) {
+    if (visited.has(rootPos)) return
+    visited.add(rootPos)
+    const rawNode = rootNodesRaw[rootPos]!
+    const rawChildren = childrenByRoot.get(rootPos) ?? []
     const activeChildren: number[] = []
-    for (const childIdx of rawChildren) {
-      if (!visited.has(childIdx)) activeChildren.push(childIdx)
+    for (const childPos of rawChildren) {
+      if (!visited.has(childPos)) activeChildren.push(childPos)
     }
-    nodes.push({
-      step,
-      depth: step.depth !== undefined ? Math.max(0, step.depth) : computedDepth,
-      childCount:
-        step.childCount !== undefined
-          ? Math.max(0, step.childCount)
-          : activeChildren.length,
-    })
-    for (const childIdx of activeChildren) {
-      visit(childIdx, computedDepth + 1)
+    const treeNode: EvalStepTreeNode = {
+      step: rawNode.step,
+      turnSteps: rawNode.turnSteps,
+      depth: computedDepth,
+      childCount: activeChildren.length,
+    }
+    nodes.push(treeNode)
+    if (rawNode.step.id && !nodeByRootID.has(rawNode.step.id)) {
+      nodeByRootID.set(rawNode.step.id, treeNode)
+    }
+    for (const childPos of activeChildren) {
+      visit(childPos, computedDepth + 1)
     }
   }
 
-  for (const rootIdx of roots) {
-    visit(rootIdx, 0)
+  for (const rootPos of topRoots) {
+    visit(rootPos, 0)
   }
-  for (let i = 0; i < steps.length; i++) {
-    if (!visited.has(i)) visit(i, 0)
+  for (let rIdx = 0; rIdx < rootNodesRaw.length; rIdx++) {
+    if (!visited.has(rIdx)) visit(rIdx, 0)
   }
 
-  return nodes
+  return { nodes, ownerRootIDByStepID, nodeByRootID }
 }
 
 /**
- * Filters a pre-order step tree to currently visible rows, skipping
- * descendants beneath collapsed branch steps.
+ * Groups steps into unified turn nodes using turnStepID and resolves
+ * containment depth and direct child counts strictly across root turn nodes.
+ */
+export function resolveEvalStepTree(
+  steps: readonly EvalStep[]
+): EvalStepTreeNode[] {
+  return groupEvalTurnSteps(steps).nodes
+}
+
+/**
+ * Filters a pre-order turn tree to currently visible rows, skipping
+ * descendants beneath collapsed containment parent turns.
  */
 export function collectVisibleEvalStepNodes(
   steps: readonly EvalStep[],
@@ -251,6 +416,7 @@ export function collectVisibleEvalStepNodes(
     }
     visible.push({
       step: node.step,
+      turnSteps: node.turnSteps,
       depth: node.depth,
       childCount: node.childCount,
       subtreeCollapsed,
@@ -260,23 +426,174 @@ export function collectVisibleEvalStepNodes(
   return visible
 }
 
+export function resolveTurnGroupForStep(
+  steps: readonly EvalStep[],
+  stepID: string
+): EvalTurnGroup | null {
+  if (!stepID || steps.length === 0) return null
+  const { ownerRootIDByStepID, nodeByRootID } = groupEvalTurnSteps(steps)
+  const rootID = ownerRootIDByStepID.get(stepID)
+  if (!rootID) return null
+  const node = nodeByRootID.get(rootID)
+  if (!node) return null
+  return { rootStep: node.step, turnSteps: node.turnSteps }
+}
+
+export function resolveAncestorTurnIDs(
+  steps: readonly EvalStep[],
+  targetStepID: string
+): string[] {
+  if (!targetStepID || steps.length === 0) return []
+  const { ownerRootIDByStepID, nodeByRootID } = groupEvalTurnSteps(steps)
+  const startRootID = ownerRootIDByStepID.get(targetStepID) ?? targetStepID
+  const visited = new Set<string>([startRootID])
+  const ancestors: string[] = []
+  let parentID =
+    nodeByRootID.get(startRootID)?.step.parentStepID?.trim() || null
+  while (parentID) {
+    const parentRootID = ownerRootIDByStepID.get(parentID) ?? null
+    if (!parentRootID || visited.has(parentRootID)) break
+    visited.add(parentRootID)
+    ancestors.push(parentRootID)
+    parentID = nodeByRootID.get(parentRootID)?.step.parentStepID?.trim() || null
+  }
+  return ancestors
+}
+
 export function findClosestVisibleStepID(
   steps: readonly EvalStep[],
   targetStepID: string,
   isStepVisible: (stepID: string) => boolean
 ): string | null {
-  const byID = new Map<string, EvalStep>()
-  for (const step of steps) {
-    if (!byID.has(step.id)) byID.set(step.id, step)
+  if (!targetStepID || steps.length === 0) return null
+  const { ownerRootIDByStepID } = groupEvalTurnSteps(steps)
+  const ownerRootID = ownerRootIDByStepID.get(targetStepID) ?? null
+  if (
+    ownerRootID &&
+    ownerRootID !== targetStepID &&
+    isStepVisible(ownerRootID)
+  ) {
+    return ownerRootID
   }
-  const visited = new Set<string>([targetStepID])
-  let current = byID.get(targetStepID)?.parentStepID?.trim() || null
-  while (current && !visited.has(current)) {
-    if (isStepVisible(current)) return current
-    visited.add(current)
-    current = byID.get(current)?.parentStepID?.trim() || null
+  for (const ancestorID of resolveAncestorTurnIDs(steps, targetStepID)) {
+    if (isStepVisible(ancestorID)) return ancestorID
   }
   return null
+}
+
+export function formatEvalTurnRowLabel(
+  step: EvalStep,
+  turnSteps: readonly EvalStep[]
+): EvalTurnRowLabel {
+  if (turnSteps.length === 0) {
+    return {
+      label: stepDisplayName(step),
+      qualifier: '',
+      iconKind: step.kind,
+    }
+  }
+
+  const groups: { readonly name: string; count: number }[] = []
+  const indexByName = new Map<string, number>()
+  for (const child of turnSteps) {
+    const name = stepDisplayName(child)
+    const existingIdx = indexByName.get(name)
+    if (existingIdx !== undefined) {
+      groups[existingIdx]!.count++
+    } else {
+      indexByName.set(name, groups.length)
+      groups.push({ name, count: 1 })
+    }
+  }
+
+  if (groups.length === 1) {
+    const only = groups[0]!
+    return {
+      label: only.name,
+      qualifier: only.count > 1 ? `[${only.count}]` : '',
+      iconKind: 'tool',
+    }
+  }
+
+  const parts: string[] = []
+  for (const group of groups) {
+    parts.push(group.count > 1 ? `${group.name} [${group.count}]` : group.name)
+  }
+  return {
+    label: parts.join(' · '),
+    qualifier: '',
+    iconKind: 'tool',
+  }
+}
+
+export function summarizeEvalTurnMetrics(
+  step: EvalStep,
+  turnSteps: readonly EvalStep[]
+): EvalTurnMetrics {
+  const allSteps = [step, ...turnSteps]
+  let hasError = false
+  let hasToolError = false
+  let toolCallCount = 0
+  let durationSum = 0n
+  let hasDuration = false
+  let tokenSum = 0n
+  let hasTokens = false
+  let costSum = 0
+  let hasCost = false
+  const costCurrencies = new Set<string>()
+  const normalizedCostCurrencies = new Set<string>()
+  let traceRef: EvalTraceRef | null = null
+
+  for (const current of allSteps) {
+    const failed = isEvalStepFailed(current)
+    if (failed) hasError = true
+    if (isToolStepKind(current.kind)) {
+      toolCallCount++
+      if (failed) hasToolError = true
+    }
+    if (current.duration !== null) {
+      durationSum += current.duration
+      hasDuration = true
+    }
+    if (current.totalTokens !== null) {
+      tokenSum += current.totalTokens
+      hasTokens = true
+    }
+    if (
+      current.cost !== null &&
+      current.cost !== undefined &&
+      Number.isFinite(current.cost)
+    ) {
+      costSum += current.cost
+      hasCost = true
+    }
+    const curr = current.costCurrency?.trim()
+    if (curr) {
+      costCurrencies.add(curr)
+      normalizedCostCurrencies.add(curr.toUpperCase())
+    }
+    if (traceRef === null) {
+      traceRef = atomicTraceRef(current)
+    }
+  }
+
+  const singleCurrency =
+    normalizedCostCurrencies.size <= 1 ? ([...costCurrencies][0] ?? null) : null
+  const validCost =
+    hasCost && normalizedCostCurrencies.size <= 1 && Number.isFinite(costSum)
+      ? costSum
+      : null
+
+  return {
+    hasError,
+    hasToolError,
+    toolCallCount,
+    duration: hasDuration ? durationSum : null,
+    totalTokens: hasTokens ? tokenSum : null,
+    cost: validCost,
+    costCurrency: validCost !== null ? singleCurrency : null,
+    traceRef,
+  }
 }
 
 export type EvalBarcodeLayout = {
@@ -453,6 +770,548 @@ export function buildBarcodeSlots(
   }
 
   return { gridCols, slots }
+}
+
+const MAX_PHASE_CAPSULES = 6
+
+type TurnMaskCode = 'E' | 's' | 'm' | 't' | 'a' | 'o'
+
+type PhaseTurnDescriptor = {
+  readonly index: number
+  readonly code: TurnMaskCode
+  readonly isError: boolean
+  readonly isMatchedError: boolean
+  readonly node: EvalStepTreeNode | null
+}
+
+type MutablePhaseRun = {
+  kind: EvalPhaseCapsuleKind
+  startIndex: number
+  endIndex: number
+  errorIndices: number[]
+  matchedErrorCount: number
+}
+
+function classifyTurnNodeCode(node: EvalStepTreeNode): TurnMaskCode {
+  if (isEvalStepFailed(node.step) || node.turnSteps.some(isEvalStepFailed)) {
+    return 'E'
+  }
+  if (node.childCount > 0) return 's'
+  if (isModelStepKind(node.step.kind)) {
+    let toolCount = 0
+    for (const child of node.turnSteps) {
+      if (isToolStepKind(child.kind)) toolCount++
+    }
+    if (toolCount >= 2) return 'm'
+    if (toolCount === 1 || node.turnSteps.length > 0) return 't'
+    return 'a'
+  }
+  return 'o'
+}
+
+function normalizeMaskChar(ch: string): TurnMaskCode {
+  switch (ch) {
+    case 'E':
+    case 's':
+    case 'm':
+    case 't':
+    case 'a':
+    case 'o':
+      return ch
+    default:
+      return 't'
+  }
+}
+
+function mapApproxOrderToNearestIndex(
+  rawOrder: number,
+  totalRawSteps: number,
+  totalTurns: number,
+  candidateTurnIndices: readonly number[]
+): number | null {
+  if (candidateTurnIndices.length === 0 || totalTurns <= 0) return null
+  const denom = Math.max(1, totalRawSteps)
+  const approx = Math.max(
+    0,
+    Math.min(totalTurns - 1, Math.floor((rawOrder / denom) * totalTurns))
+  )
+  let best = candidateTurnIndices[0]!
+  let bestDist = Math.abs(best - approx)
+  for (let i = 1; i < candidateTurnIndices.length; i++) {
+    const candidate = candidateTurnIndices[i]!
+    const dist = Math.abs(candidate - approx)
+    if (dist < bestDist) {
+      best = candidate
+      bestDist = dist
+    }
+  }
+  return best
+}
+
+function buildPhaseTurnDescriptors(
+  options: BuildPhaseCapsulesOptions
+): PhaseTurnDescriptor[] {
+  const steps = options.steps ?? []
+  const matchedStepIDs = options.matchedStepIDs ?? null
+
+  if (steps.length > 0) {
+    const grouped = resolveEvalStepTree(steps)
+    const turns: PhaseTurnDescriptor[] = []
+    for (let i = 0; i < grouped.length; i++) {
+      const node = grouped[i]!
+      const code = classifyTurnNodeCode(node)
+      const isError = code === 'E'
+      let isMatchedError = isError
+      if (isError && matchedStepIDs !== null) {
+        isMatchedError =
+          matchedStepIDs.has(node.step.id) ||
+          node.turnSteps.some(child => matchedStepIDs.has(child.id))
+      }
+      turns.push({
+        index: i,
+        code,
+        isError,
+        isMatchedError,
+        node,
+      })
+    }
+    return turns
+  }
+
+  const rawMask = options.turnMask?.trim() ?? ''
+  const unhydratedOrders = options.unhydratedErrorOrders ?? []
+  const matchedErrorOrders = options.matchedErrorOrders ?? null
+
+  if (rawMask.length > 0) {
+    const targetTotal = Math.max(
+      rawMask.length,
+      Math.trunc(options.turnCount ?? 0)
+    )
+    const codes: TurnMaskCode[] = []
+    for (let i = 0; i < rawMask.length; i++) {
+      codes.push(normalizeMaskChar(rawMask[i]!))
+    }
+    while (codes.length < targetTotal) {
+      codes.push('t')
+    }
+
+    const maskErrorIndices: number[] = []
+    for (let i = 0; i < codes.length; i++) {
+      if (codes[i] === 'E') maskErrorIndices.push(i)
+    }
+
+    if (maskErrorIndices.length === 0) {
+      for (const rawOrder of unhydratedOrders) {
+        if (!Number.isFinite(rawOrder)) continue
+        const clamped = Math.max(
+          0,
+          Math.min(codes.length - 1, Math.trunc(rawOrder))
+        )
+        codes[clamped] = 'E'
+      }
+      for (let i = 0; i < codes.length; i++) {
+        if (codes[i] === 'E') maskErrorIndices.push(i)
+      }
+      if (
+        maskErrorIndices.length === 0 &&
+        options.hasErrorFallback &&
+        codes.length > 0
+      ) {
+        codes[codes.length - 1] = 'E'
+        maskErrorIndices.push(codes.length - 1)
+      }
+    }
+
+    const errorSet = new Set(maskErrorIndices)
+    const matchedErrorTurnIndices = new Set<number>()
+    if (matchedErrorOrders === null) {
+      for (const idx of maskErrorIndices) matchedErrorTurnIndices.add(idx)
+    } else if (
+      matchedErrorOrders.size > 0 &&
+      unhydratedOrders.length > 0 &&
+      matchedErrorOrders.size >= unhydratedOrders.length
+    ) {
+      for (const idx of maskErrorIndices) matchedErrorTurnIndices.add(idx)
+    } else if (matchedErrorOrders.size > 0 && maskErrorIndices.length > 0) {
+      const canMatchDirect =
+        unhydratedOrders.length > 0 &&
+        unhydratedOrders.every(order => errorSet.has(Math.trunc(order)))
+      if (canMatchDirect) {
+        for (const idx of maskErrorIndices) {
+          if (matchedErrorOrders.has(idx)) matchedErrorTurnIndices.add(idx)
+        }
+      } else {
+        const rawStepTotal = Math.max(
+          codes.length,
+          Math.trunc(options.stepCount ?? codes.length)
+        )
+        for (const matchedOrder of matchedErrorOrders) {
+          const mapped = mapApproxOrderToNearestIndex(
+            matchedOrder,
+            rawStepTotal,
+            codes.length,
+            maskErrorIndices
+          )
+          if (mapped !== null) matchedErrorTurnIndices.add(mapped)
+        }
+      }
+    }
+
+    const turns: PhaseTurnDescriptor[] = []
+    for (let i = 0; i < codes.length; i++) {
+      const code = codes[i]!
+      const isError = code === 'E'
+      turns.push({
+        index: i,
+        code,
+        isError,
+        isMatchedError: isError && matchedErrorTurnIndices.has(i),
+        node: null,
+      })
+    }
+    return turns
+  }
+
+  const totalTurns = Math.max(
+    0,
+    Math.trunc(options.turnCount ?? options.stepCount ?? 0)
+  )
+  if (totalTurns === 0) return []
+
+  const errorOrders = new Set<number>()
+  for (const rawOrder of unhydratedOrders) {
+    if (!Number.isFinite(rawOrder)) continue
+    errorOrders.add(Math.max(0, Math.min(totalTurns - 1, Math.trunc(rawOrder))))
+  }
+  if (errorOrders.size === 0 && options.hasErrorFallback) {
+    errorOrders.add(totalTurns - 1)
+  }
+
+  const turns: PhaseTurnDescriptor[] = []
+  for (let i = 0; i < totalTurns; i++) {
+    const isError = errorOrders.has(i)
+    const isMatchedError =
+      isError && (matchedErrorOrders === null || matchedErrorOrders.has(i))
+    turns.push({
+      index: i,
+      code: isError ? 'E' : 't',
+      isError,
+      isMatchedError,
+      node: null,
+    })
+  }
+  return turns
+}
+
+function classifyInitialRunKind(code: TurnMaskCode): EvalPhaseCapsuleKind {
+  if (code === 'E') return 'error'
+  if (code === 'a') return 'answer'
+  return 'tool'
+}
+
+function buildInitialPhaseRuns(
+  turns: readonly PhaseTurnDescriptor[]
+): MutablePhaseRun[] {
+  const runs: MutablePhaseRun[] = []
+  for (const turn of turns) {
+    const kind = classifyInitialRunKind(turn.code)
+    const prev = runs[runs.length - 1]
+    if (kind === 'tool' && prev && prev.kind === 'tool') {
+      prev.endIndex = turn.index + 1
+      continue
+    }
+    runs.push({
+      kind,
+      startIndex: turn.index,
+      endIndex: turn.index + 1,
+      errorIndices: turn.isError ? [turn.index] : [],
+      matchedErrorCount: turn.isError && turn.isMatchedError ? 1 : 0,
+    })
+  }
+  return runs
+}
+
+function mergePhaseRunSlice(
+  left: MutablePhaseRun,
+  right: MutablePhaseRun,
+  kind: EvalPhaseCapsuleKind
+): MutablePhaseRun {
+  return {
+    kind,
+    startIndex: left.startIndex,
+    endIndex: right.endIndex,
+    errorIndices: [...left.errorIndices, ...right.errorIndices],
+    matchedErrorCount: left.matchedErrorCount + right.matchedErrorCount,
+  }
+}
+
+function coalesceAdjacentToolRuns(runs: MutablePhaseRun[]): boolean {
+  let merged = false
+  for (let i = 0; i < runs.length - 1; i++) {
+    if (runs[i]!.kind === 'tool' && runs[i + 1]!.kind === 'tool') {
+      runs.splice(i, 2, mergePhaseRunSlice(runs[i]!, runs[i + 1]!, 'tool'))
+      merged = true
+      i = Math.max(-1, i - 1)
+    }
+  }
+  return merged
+}
+
+function coalescePhaseRunsToLimit(
+  runs: MutablePhaseRun[],
+  maxCount: number
+): void {
+  while (runs.length > maxCount) {
+    if (coalesceAdjacentToolRuns(runs) && runs.length <= maxCount) break
+
+    // First bridge non-final answer turns sitting between two tool capsules.
+    let bridged = false
+    for (let i = 0; i <= runs.length - 3; i++) {
+      const a = runs[i]!
+      const mid = runs[i + 1]!
+      const b = runs[i + 2]!
+      if (a.kind === 'tool' && mid.kind === 'answer' && b.kind === 'tool') {
+        const combined = mergePhaseRunSlice(
+          mergePhaseRunSlice(a, mid, 'tool'),
+          b,
+          'tool'
+        )
+        runs.splice(i, 3, combined)
+        bridged = true
+        break
+      }
+    }
+    if (bridged) continue
+
+    // Next absorb any non-final answer turn adjacent to a tool capsule.
+    let absorbedAnswer = false
+    for (let i = 0; i < runs.length - 1; i++) {
+      const left = runs[i]!
+      const right = runs[i + 1]!
+      const rightIsFinalAnswer =
+        i + 1 === runs.length - 1 && right.kind === 'answer'
+      if (
+        (left.kind === 'answer' && right.kind === 'tool') ||
+        (left.kind === 'tool' && right.kind === 'answer' && !rightIsFinalAnswer)
+      ) {
+        runs.splice(i, 2, mergePhaseRunSlice(left, right, 'tool'))
+        absorbedAnswer = true
+        break
+      }
+    }
+    if (absorbedAnswer) continue
+
+    // Next combine adjacent error beads (shortest span first).
+    let bestErrIdx = -1
+    let bestErrSpan = Infinity
+    for (let i = 0; i < runs.length - 1; i++) {
+      if (runs[i]!.kind === 'error' && runs[i + 1]!.kind === 'error') {
+        const span = runs[i + 1]!.endIndex - runs[i]!.startIndex
+        if (span < bestErrSpan) {
+          bestErrSpan = span
+          bestErrIdx = i
+        }
+      }
+    }
+    if (bestErrIdx >= 0) {
+      runs.splice(
+        bestErrIdx,
+        2,
+        mergePhaseRunSlice(runs[bestErrIdx]!, runs[bestErrIdx + 1]!, 'error')
+      )
+      continue
+    }
+
+    // Finally merge the shortest adjacent pair, keeping a trailing answer ring when possible.
+    let bestIdx = 0
+    let bestSpan = Infinity
+    const hasProtectedFinalAnswer =
+      runs.length >= 3 && runs[runs.length - 1]!.kind === 'answer'
+    const pairLimit = hasProtectedFinalAnswer
+      ? runs.length - 2
+      : runs.length - 1
+    for (let i = 0; i < pairLimit; i++) {
+      const span = runs[i + 1]!.endIndex - runs[i]!.startIndex
+      if (span < bestSpan) {
+        bestSpan = span
+        bestIdx = i
+      }
+    }
+    const left = runs[bestIdx]!
+    const right = runs[bestIdx + 1]!
+    const hasErr = left.errorIndices.length > 0 || right.errorIndices.length > 0
+    const mergedKind: EvalPhaseCapsuleKind = hasErr
+      ? 'error'
+      : left.kind === 'answer' && right.kind === 'answer'
+        ? 'answer'
+        : 'tool'
+    runs.splice(bestIdx, 2, mergePhaseRunSlice(left, right, mergedKind))
+  }
+}
+
+function truncateTooltipSnippet(raw: string, maxLen = 64): string {
+  const cleaned = cleanSingleLine(raw)
+  if (cleaned.length <= maxLen) return cleaned
+  return `${cleaned.slice(0, maxLen - 1)}…`
+}
+
+function formatCapsuleToolSummary(
+  turns: readonly PhaseTurnDescriptor[],
+  startIndex: number,
+  endIndex: number
+): string {
+  const names: string[] = []
+  const counts = new Map<string, number>()
+
+  for (let i = startIndex; i < endIndex; i++) {
+    const node = turns[i]?.node
+    if (!node) continue
+    const toolSteps: EvalStep[] = []
+    for (const child of node.turnSteps) {
+      if (isToolStepKind(child.kind)) toolSteps.push(child)
+    }
+    if (toolSteps.length === 0 && node.turnSteps.length > 0) {
+      for (const child of node.turnSteps) toolSteps.push(child)
+    } else if (toolSteps.length === 0 && isToolStepKind(node.step.kind)) {
+      toolSteps.push(node.step)
+    }
+    for (const st of toolSteps) {
+      const name = stepDisplayName(st)
+      const prev = counts.get(name)
+      if (prev === undefined) {
+        names.push(name)
+        counts.set(name, 1)
+      } else {
+        counts.set(name, prev + 1)
+      }
+    }
+  }
+
+  if (names.length === 0) return ''
+  const shown = names.slice(0, 3)
+  const parts: string[] = []
+  for (const name of shown) {
+    parts.push(`${counts.get(name)!} ${name}`)
+  }
+  if (names.length > 3) {
+    parts.push(`+${names.length - 3} more`)
+  }
+  return parts.join(', ')
+}
+
+function findPrimaryFailedStep(node: EvalStepTreeNode): EvalStep {
+  for (const child of node.turnSteps) {
+    if (isToolStepKind(child.kind) && isEvalStepFailed(child)) {
+      return child
+    }
+  }
+  for (const child of node.turnSteps) {
+    if (isEvalStepFailed(child)) {
+      return child
+    }
+  }
+  return node.step
+}
+
+function buildPhaseCapsuleTooltip(
+  run: MutablePhaseRun,
+  turns: readonly PhaseTurnDescriptor[]
+): string {
+  const sliceLen = run.endIndex - run.startIndex
+  const rangePrefix =
+    sliceLen === 1
+      ? `Turn ${run.startIndex + 1}`
+      : `Turns ${run.startIndex + 1} to ${run.endIndex}`
+
+  if (run.kind === 'error') {
+    if (sliceLen === 1) {
+      const node = turns[run.startIndex]?.node
+      if (!node) return `${rangePrefix} · Failed turn`
+      const failedStep = findPrimaryFailedStep(node)
+      const errMsg = failedStep.errorMessage
+        ? truncateTooltipSnippet(failedStep.errorMessage)
+        : ''
+      if (isToolStepKind(failedStep.kind)) {
+        const toolName = failedStep.name?.trim() ?? ''
+        if (toolName && errMsg) {
+          return `${rangePrefix} · Failed ${toolName} (${errMsg})`
+        }
+        if (toolName) {
+          return `${rangePrefix} · Failed tool call (${toolName})`
+        }
+        if (errMsg) {
+          return `${rangePrefix} · Failed tool call (${errMsg})`
+        }
+        return `${rangePrefix} · Failed tool call`
+      }
+      const label = stepDisplayName(failedStep)
+      return `${rangePrefix} · Failed ${label}${errMsg ? ` (${errMsg})` : ''}`
+    }
+
+    const failCount = run.errorIndices.length
+    const firstErrIdx = run.errorIndices[0]
+    const firstNode =
+      firstErrIdx !== undefined ? turns[firstErrIdx]?.node : null
+    const errMsg =
+      firstNode && findPrimaryFailedStep(firstNode).errorMessage
+        ? truncateTooltipSnippet(findPrimaryFailedStep(firstNode).errorMessage!)
+        : ''
+    return `${rangePrefix} · ${failCount} failed ${failCount === 1 ? 'turn' : 'turns'}${errMsg ? ` (${errMsg})` : ''}`
+  }
+
+  if (run.kind === 'answer') {
+    if (sliceLen === 1) {
+      return run.endIndex === turns.length
+        ? `${rangePrefix} · Final response`
+        : `${rangePrefix} · Model response`
+    }
+    return `${rangePrefix} · ${sliceLen} model responses`
+  }
+
+  const toolSummary = formatCapsuleToolSummary(
+    turns,
+    run.startIndex,
+    run.endIndex
+  )
+  const noun = sliceLen === 1 ? '1 tool turn' : `${sliceLen} tool turns`
+  return toolSummary
+    ? `${rangePrefix} · ${noun} (${toolSummary})`
+    : `${rangePrefix} · ${noun}`
+}
+
+export function buildPhaseCapsules(
+  options: BuildPhaseCapsulesOptions
+): EvalPhaseCapsule[] {
+  const turns = buildPhaseTurnDescriptors(options)
+  if (turns.length === 0) return []
+
+  const runs = buildInitialPhaseRuns(turns)
+  coalescePhaseRunsToLimit(runs, MAX_PHASE_CAPSULES)
+
+  const selectedIndex = options.selectedIndex ?? null
+  const capsules: EvalPhaseCapsule[] = []
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i]!
+    const hasError = run.errorIndices.length > 0
+    const dimError = hasError && run.matchedErrorCount === 0
+    const selected =
+      selectedIndex !== null &&
+      selectedIndex >= run.startIndex &&
+      selectedIndex < run.endIndex
+    capsules.push({
+      slotIndex: i,
+      kind: run.kind,
+      startIndex: run.startIndex,
+      endIndex: run.endIndex,
+      turnCount: run.endIndex - run.startIndex,
+      errorIndices: run.errorIndices,
+      hasError,
+      dimError,
+      selected,
+      tooltip: buildPhaseCapsuleTooltip(run, turns),
+    })
+  }
+  return capsules
 }
 
 export function formatStepRangeCell(counts: readonly number[]): string {

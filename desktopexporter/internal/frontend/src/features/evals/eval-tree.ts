@@ -12,9 +12,10 @@ import { tableValuePreview } from '@/components/shared/Tables/table-value-previe
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
+  formatEvalTurnRowLabel,
   isEvalStepFailed,
-  isToolStepKind,
-  stepDisplayName,
+  resolveEvalStepTree,
+  summarizeEvalTurnMetrics,
   type EvalTraceRef,
   type VisibleEvalStepNode,
 } from './eval-steps'
@@ -82,6 +83,8 @@ export type EvalStepsBar = {
   readonly stepCount: number
   readonly maxSteps: number
   readonly steps: readonly EvalStep[]
+  readonly turnCount?: number
+  readonly turnMask?: string
   readonly caseID: string
   readonly resultID: string | null
   readonly hasError?: boolean
@@ -363,6 +366,18 @@ export function resultStepCount(
   res: Pick<EvalResult, 'steps' | 'stepCount'>
 ): number {
   return res.steps.length > 0 ? res.steps.length : (res.stepCount ?? 0)
+}
+
+export function resultTurnCount(
+  res: Pick<EvalResult, 'steps' | 'stepCount' | 'turnCount'>
+): number {
+  if (res.steps.length > 0) {
+    return resolveEvalStepTree(res.steps).length
+  }
+  if (res.turnCount !== undefined) {
+    return Math.max(0, res.turnCount)
+  }
+  return res.stepCount ?? 0
 }
 
 export function countCasesSteps(cases: readonly EvalCase[]): number {
@@ -857,7 +872,7 @@ export function buildEvalColumnCatalog(
   let tokensCount = 0
   let costCount = 0
   for (const tc of run.cases) {
-    if (tc.results.some(res => resultStepCount(res) > 0)) stepsCount++
+    if (tc.results.some(res => resultTurnCount(res) > 0)) stepsCount++
     if (sumCaseDuration(tc) !== null) durationCount++
     if (tc.toolCallCount > 0 || tc.hasToolError) toolsCount++
     if (sumCaseTokens(tc) !== null) tokensCount++
@@ -997,7 +1012,7 @@ function compareBigIntNullable(
 function caseSortStepCount(tc: EvalCase): number | null {
   let maxSteps = 0
   for (const res of tc.results) {
-    const count = resultStepCount(res)
+    const count = resultTurnCount(res)
     if (count > maxSteps) maxSteps = count
   }
   return maxSteps > 0 ? maxSteps : null
@@ -1156,11 +1171,20 @@ function buildStepDraftRow(
   caseID: string,
   resultID: string,
   baseDepth: number,
+  fallbackCostCurrency: string | null,
   currencyMode: EvalCurrencyMode
 ): DraftTreeRow {
-  const { step, depth: stepDepth, childCount, subtreeCollapsed } = node
+  const {
+    step,
+    turnSteps,
+    depth: stepDepth,
+    childCount,
+    subtreeCollapsed,
+  } = node
   const rowID = evalStepRowID(parentKey, step.id)
-  const failed = isEvalStepFailed(step)
+  const rowLabel = formatEvalTurnRowLabel(step, turnSteps)
+  const metrics = summarizeEvalTurnMetrics(step, turnSteps)
+  const failed = metrics.hasError
 
   return {
     id: rowID,
@@ -1168,12 +1192,12 @@ function buildStepDraftRow(
     caseID,
     resultID,
     stepID: step.id,
-    stepKind: step.kind,
+    stepKind: rowLabel.iconKind,
     tooltip: null,
     qualifierTone: 'default',
     depth: baseDepth + stepDepth,
-    label: stepDisplayName(step),
-    qualifier: '',
+    label: rowLabel.label,
+    qualifier: rowLabel.qualifier,
     dot: failed ? 'fail' : 'none',
     customDotColor: undefined,
     hasError: failed,
@@ -1185,27 +1209,34 @@ function buildStepDraftRow(
     metaCells: {},
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
-    traceRef: atomicTraceRef(step),
+    traceRef: metrics.traceRef,
     durationCell: {
       text:
-        step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
+        metrics.duration !== null
+          ? formatEvalCompactDuration(metrics.duration)
+          : '',
       hasError: false,
       subtle: true,
     },
-    toolsCell: isToolStepKind(step.kind)
-      ? {
-          text: '1',
-          hasError: failed,
-          subtle: true,
-        }
-      : EMPTY_TEXT_CELL,
+    toolsCell:
+      metrics.toolCallCount > 0 || metrics.hasToolError
+        ? {
+            text: String(metrics.toolCallCount),
+            hasError: metrics.hasToolError,
+            subtle: true,
+          }
+        : EMPTY_TEXT_CELL,
     tokensCell: {
-      text: formatEvalTokens(step.totalTokens),
+      text: formatEvalTokens(metrics.totalTokens),
       hasError: false,
       subtle: true,
     },
     costCell: {
-      text: formatEvalCost(step.cost, step.costCurrency, currencyMode),
+      text: formatEvalCost(
+        metrics.cost,
+        metrics.costCurrency ?? fallbackCostCurrency,
+        currencyMode
+      ),
       hasError: false,
       subtle: true,
     },
@@ -1220,6 +1251,7 @@ function pushStepDraftRows(
   resultID: string,
   baseDepth: number,
   collapsedKeys: ReadonlySet<string>,
+  fallbackCostCurrency: string | null,
   currencyMode: EvalCurrencyMode
 ) {
   const visible = collectVisibleEvalStepNodes(steps, step =>
@@ -1233,6 +1265,7 @@ function pushStepDraftRows(
         caseID,
         resultID,
         baseDepth,
+        fallbackCostCurrency,
         currencyMode
       )
     )
@@ -1432,7 +1465,7 @@ export function buildEvalTreeRows(
   let maxVisibleSteps = 1
   for (const tc of sortedCases) {
     for (const res of tc.results) {
-      const sc = resultStepCount(res)
+      const sc = resultTurnCount(res)
       if (sc > maxVisibleSteps) maxVisibleSteps = sc
     }
   }
@@ -1446,7 +1479,7 @@ export function buildEvalTreeRows(
     const singleResult =
       !hasRepeats && tc.results.length === 1 ? tc.results[0] : null
     const singleSteps = singleResult ? singleResult.steps : []
-    const singleStepCount = singleResult ? resultStepCount(singleResult) : 0
+    const singleStepCount = singleResult ? resultTurnCount(singleResult) : 0
     const directChildCount = hasRepeats ? tc.results.length : singleStepCount
     const isCollapsed = directChildCount > 0 && collapsedKeys.has(caseKey)
 
@@ -1474,7 +1507,7 @@ export function buildEvalTreeRows(
     const caseTokens = sumCaseTokens(tc)
     const caseCost = sumCaseCost(tc)
     const dot = caseOutcomeDot(tc, primaryGrader, primaryHasPassRule)
-    const caseStepCounts = hasRepeats ? tc.results.map(resultStepCount) : []
+    const caseStepCounts = hasRepeats ? tc.results.map(resultTurnCount) : []
     let totalCaseSteps = 0
     for (const sc of caseStepCounts) totalCaseSteps += sc
     const caseHasStepError =
@@ -1522,6 +1555,8 @@ export function buildEvalTreeRows(
               stepCount: singleStepCount,
               maxSteps: maxVisibleSteps,
               steps: singleSteps,
+              turnCount: singleStepCount,
+              turnMask: singleResult.turnMask,
               caseID: tc.id,
               resultID: singleResult.id,
               hasError: singleResult.hasToolError || singleResult.hasError,
@@ -1559,7 +1594,7 @@ export function buildEvalTreeRows(
       for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
         const res = tc.results[rIdx]
         const repKey = evalRepeatRowID(tc.id, res.id)
-        const stepCount = resultStepCount(res)
+        const stepCount = resultTurnCount(res)
         const repCollapsed = stepCount > 0 && collapsedKeys.has(repKey)
 
         const repGraders: Record<string, EvalGraderCell> = {}
@@ -1601,6 +1636,8 @@ export function buildEvalTreeRows(
                   stepCount,
                   maxSteps: maxVisibleSteps,
                   steps: res.steps,
+                  turnCount: stepCount,
+                  turnMask: res.turnMask,
                   caseID: tc.id,
                   resultID: res.id,
                   hasError: res.hasToolError || res.hasError,
@@ -1644,6 +1681,7 @@ export function buildEvalTreeRows(
             res.id,
             2,
             collapsedKeys,
+            res.costCurrency ?? run.costCurrency,
             currencyMode
           )
         }
@@ -1657,6 +1695,7 @@ export function buildEvalTreeRows(
         singleResult.id,
         1,
         collapsedKeys,
+        singleResult.costCurrency ?? run.costCurrency,
         currencyMode
       )
     }
@@ -1679,11 +1718,11 @@ export function expandableTreeKeys(run: EvalRunDetail): string[] {
     if (tc.results.length > 1) {
       keys.push(caseKey)
       for (const res of tc.results) {
-        if (resultStepCount(res) > 0) {
+        if (resultTurnCount(res) > 0) {
           keys.push(evalRepeatRowID(tc.id, res.id))
         }
       }
-    } else if (tc.results.length === 1 && resultStepCount(tc.results[0]) > 0) {
+    } else if (tc.results.length === 1 && resultTurnCount(tc.results[0]) > 0) {
       keys.push(caseKey)
     }
   }

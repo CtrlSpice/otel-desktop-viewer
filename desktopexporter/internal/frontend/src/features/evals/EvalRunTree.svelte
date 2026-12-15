@@ -33,6 +33,9 @@
     atomicTraceRef,
     findClosestVisibleStepID,
     isEvalStepFailed,
+    resolveAncestorTurnIDs,
+    resolveEvalStepTree,
+    resolveTurnGroupForStep,
     type EvalFocusedStep,
   } from './eval-steps'
   import {
@@ -67,6 +70,7 @@
     parseEvalToggleKey,
     resolveTreeRowKeyAction,
     resultStepCount,
+    resultTurnCount,
     sortEvalCases,
     type EvalGraderCell,
     type EvalTextCell,
@@ -225,13 +229,13 @@
         const caseKey = evalCaseRowID(tc.id)
         if (tc.results.length > 1) {
           for (const res of tc.results) {
-            if (resultStepCount(res) > 0) {
+            if (resultTurnCount(res) > 0) {
               collapsedKeys.add(evalRepeatRowID(tc.id, res.id))
             }
           }
         } else if (
           tc.results.length === 1 &&
-          resultStepCount(tc.results[0]) > 0
+          resultTurnCount(tc.results[0]) > 0
         ) {
           collapsedKeys.add(caseKey)
         }
@@ -631,16 +635,8 @@
     parentKey: string,
     targetStepID: string
   ) {
-    const byID = new Map<string, EvalStep>()
-    for (const step of steps) {
-      if (!byID.has(step.id)) byID.set(step.id, step)
-    }
-    const visited = new Set<string>([targetStepID])
-    let current = byID.get(targetStepID)?.parentStepID?.trim() || null
-    while (current && !visited.has(current)) {
-      visited.add(current)
-      collapsedKeys.delete(evalStepRowID(parentKey, current))
-      current = byID.get(current)?.parentStepID?.trim() || null
+    for (const ancestorID of resolveAncestorTurnIDs(steps, targetStepID)) {
+      collapsedKeys.delete(evalStepRowID(parentKey, ancestorID))
     }
   }
 
@@ -651,7 +647,8 @@
     targetIndex: number,
     stepIDOverride?: string
   ): boolean {
-    if (steps.length === 0) return false
+    const groupedNodes = resolveEvalStepTree(steps)
+    if (groupedNodes.length === 0) return false
     const tc = run.cases.find(item => item.id === caseID)
     const hasRepeats = (tc?.results.length ?? 0) > 1
     const caseKey = evalCaseRowID(caseID)
@@ -661,11 +658,16 @@
     }
     const parentKey =
       hasRepeats && resultID ? evalRepeatRowID(caseID, resultID) : caseKey
-    const clampedIdx = Math.min(Math.max(0, targetIndex), steps.length - 1)
+    const clampedIdx = Math.min(
+      Math.max(0, targetIndex),
+      groupedNodes.length - 1
+    )
     const targetStep =
-      (stepIDOverride ? steps.find(s => s.id === stepIDOverride) : undefined) ??
-      steps[clampedIdx] ??
-      steps[0]
+      (stepIDOverride
+        ? resolveTurnGroupForStep(steps, stepIDOverride)?.rootStep
+        : undefined) ??
+      groupedNodes[clampedIdx]?.step ??
+      groupedNodes[0]?.step
     if (!targetStep) return false
     uncollapseStepAncestors(steps, parentKey, targetStep.id)
     const targetRowID = evalStepRowID(parentKey, targetStep.id)
@@ -1527,6 +1529,7 @@
                       bar.steps.length > 0
                         ? bar.steps.some(isEvalStepFailed)
                         : Boolean(bar.hasError) ||
+                          Boolean(bar.turnMask?.includes('E')) ||
                           (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                     <div class="eval-steps-cell">
                       <StepsBarcode
@@ -1534,6 +1537,8 @@
                         stepCount={bar.stepCount}
                         maxSteps={bar.maxSteps}
                         steps={bar.steps}
+                        turnCount={bar.turnCount ?? bar.stepCount}
+                        turnMask={bar.turnMask}
                         matchedStepIDs={stepErrorActive
                           ? collectMatchedStepIDs(
                               bar.steps,

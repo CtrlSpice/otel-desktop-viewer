@@ -10,7 +10,7 @@ import { jsonEditorView } from '@/test/json-editor-helpers'
 import StepsBarcode from '../StepsBarcode.svelte'
 import StepTraceLink from '../StepTraceLink.svelte'
 import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
-import { isEvalStepFailed } from '../eval-steps'
+import { isEvalStepFailed, toolStepPreviewDescription } from '../eval-steps'
 import { clearEvalTelemetryCache } from '../eval-telemetry-links'
 import {
   areAttributeValuesEqual,
@@ -23,7 +23,7 @@ import {
 } from './eval-details'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import type { LogSummary, SpanTiming, TraceSummary } from '@/types/api-types'
-import type { EvalRunDetail } from '@/types/eval-types'
+import type { EvalRunDetail, EvalStepDetail } from '@/types/eval-types'
 
 const {
   copyText,
@@ -4028,6 +4028,487 @@ describe('EvalDetails component', () => {
       within(inputGroup).getByRole('button', { name: 'Copy input' })
     )
     expect(copyText).toHaveBeenCalledWith(fullCase1Input)
+
+    view.unmount()
+  })
+
+  it('renders peer Step and Tool calls DetailBubbles with DisclosureSignalCard for multi-tool turns, clean Tool call table for single-tool turns, and toolSteps JSON export', async () => {
+    const base = makeDetailRun()
+    const baseCase = base.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const baseModel = baseRes.steps[0]!
+    const baseTool = baseRes.steps[1]!
+
+    // Multi-tool turn: 3 parallel calls (#1 ok revealed, #2 ok collapsed with query preview, #3 failed revealed).
+    const multiToolRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              turnCount: 2,
+              turnMask: 'Ea',
+              steps: [
+                {
+                  ...baseModel,
+                  id: 'm-turn-1',
+                  ordinal: 0,
+                  input: null,
+                  output: null,
+                  payloadsLoaded: false,
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'reasoning_content',
+                        value: {
+                          kind: 'string',
+                          value: 'Need traces, metrics, and pod logs',
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  ...baseTool,
+                  id: 't-turn-1c',
+                  ordinal: 3,
+                  turnStepID: 'm-turn-1',
+                  parentStepID: 'm-turn-1',
+                  name: 'kubectl_logs',
+                  status: 'error',
+                  errorMessage: 'pod log stream timed out',
+                  hasError: true,
+                  input: null,
+                  output: null,
+                  payloadsLoaded: false,
+                  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                  spanId: 'bbbbbbbbbbbbbbbb',
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      { key: 'exit_code', value: { kind: 'int64', value: 1n } },
+                    ],
+                  },
+                },
+                {
+                  ...baseTool,
+                  id: 't-turn-1a',
+                  ordinal: 1,
+                  turnStepID: 'm-turn-1',
+                  parentStepID: 'm-turn-1',
+                  name: 'bash',
+                  status: 'ok',
+                  errorMessage: null,
+                  hasError: false,
+                  input: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'command',
+                        value: {
+                          kind: 'string',
+                          value: 'kubectl get pods -n prod\n| head -n 5',
+                        },
+                      },
+                    ],
+                  },
+                  output: { kind: 'string', value: 'checkout-7d9b Running' },
+                  payloadsLoaded: true,
+                  duration: 250_000_000n,
+                  traceId: null,
+                  spanId: null,
+                  extras: null,
+                },
+                {
+                  ...baseTool,
+                  id: 't-turn-1b',
+                  ordinal: 2,
+                  turnStepID: 'm-turn-1',
+                  parentStepID: 'm-turn-1',
+                  name: 'search_traces',
+                  status: 'ok',
+                  errorMessage: null,
+                  hasError: false,
+                  input: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'query',
+                        value: {
+                          kind: 'string',
+                          value: 'service:checkout-api status:error',
+                        },
+                      },
+                    ],
+                  },
+                  output: { kind: 'string', value: 'span_id=abc123' },
+                  payloadsLoaded: true,
+                  duration: 180_000_000n,
+                  traceId: null,
+                  spanId: null,
+                  extras: null,
+                },
+                {
+                  ...baseModel,
+                  id: 'm-turn-2',
+                  ordinal: 4,
+                  turnStepID: null,
+                  input: { kind: 'string', value: 'Final prompt' },
+                  output: { kind: 'string', value: 'All checks done.' },
+                  payloadsLoaded: true,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    expect(
+      toolStepPreviewDescription(multiToolRun.cases[0]!.results[0]!.steps[2]!)
+    ).toBe('kubectl get pods -n prod | head -n 5')
+    expect(
+      toolStepPreviewDescription(multiToolRun.cases[0]!.results[0]!.steps[3]!)
+    ).toBe('service:checkout-api status:error')
+    expect(
+      toolStepPreviewDescription({
+        ...baseTool,
+        input: {
+          kind: 'map',
+          value: [
+            { key: 'path', value: { kind: 'string', value: 'src/app.ts' } },
+          ],
+        },
+      })
+    ).toBe('src/app.ts')
+
+    // Selecting either root or an attached tool step resolves the full unified turn.
+    const toolTriggeredSel = resolveEvalSelection(
+      multiToolRun,
+      'case:case-1:step:t-turn-1c'
+    )!
+    const onRequestStepDetail = vi.fn()
+    const hydratedStepPayloads = new Map<string, EvalStepDetail>()
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: toolTriggeredSel,
+      hydratedStepPayloads,
+      onRequestStepDetail,
+      loading: false,
+    })
+
+    // Only unhydrated steps (m-turn-1 and t-turn-1c) trigger hydration; t-turn-1a/1b already loaded.
+    expect(onRequestStepDetail).toHaveBeenCalledTimes(2)
+    expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 'm-turn-1')
+    expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 't-turn-1c')
+
+    const nextPayloads = new Map<string, EvalStepDetail>([
+      [
+        'run-1:m-turn-1',
+        {
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          step: {
+            ...multiToolRun.cases[0]!.results[0]!.steps[0]!,
+            input: { kind: 'string', value: 'Inspect checkout traces' },
+            output: { kind: 'string', value: 'Running trace and log checks' },
+            payloadsLoaded: true,
+          },
+        },
+      ],
+      [
+        'run-1:t-turn-1c',
+        {
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          step: {
+            ...multiToolRun.cases[0]!.results[0]!.steps[1]!,
+            input: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'command',
+                  value: {
+                    kind: 'string',
+                    value: 'kubectl logs checkout-7d9b',
+                  },
+                },
+              ],
+            },
+            output: { kind: 'string', value: 'stream EOF\nretrying...' },
+            payloadsLoaded: true,
+          },
+        },
+      ],
+    ])
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: toolTriggeredSel,
+        hydratedStepPayloads: nextPayloads,
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+
+    const region = screen.getByRole('region', { name: 'Evaluation details' })
+    const stepSectionEl = region.querySelector<HTMLElement>(
+      '[data-detail-section="detail"]'
+    )!
+    const toolsSectionEl = region.querySelector<HTMLElement>(
+      '[data-detail-section="tools"]'
+    )!
+    expect(stepSectionEl).not.toBeNull()
+    expect(toolsSectionEl).not.toBeNull()
+    // Zero nested DetailBubbles inside main Step section.
+    expect(
+      stepSectionEl.querySelectorAll('.detail-bubble__heading')
+    ).toHaveLength(1)
+    expect(
+      stepSectionEl.querySelector('.detail-bubble__heading')
+    ).toHaveTextContent('Step')
+    expect(
+      stepSectionEl.querySelector('.detail-bubble__heading')
+    ).toHaveTextContent('· step 1')
+    expect(
+      within(stepSectionEl).getByText('Running trace and log checks')
+    ).toBeVisible()
+    expect(within(stepSectionEl).getByText('reasoning_content')).toBeVisible()
+    expect(stepSectionEl.querySelector('[data-turn-tool-step]')).toBeNull()
+    expect(within(region).queryByText('parent_turn')).toBeNull()
+
+    // Bottom peer DetailBubble: "Tool calls [3]" with DisclosureSignalCards.
+    const toolsHeading = toolsSectionEl.querySelector<HTMLElement>(
+      '.detail-bubble__heading'
+    )!
+    expect(toolsHeading).toHaveTextContent('Tool calls')
+    expect(toolsHeading).toHaveTextContent('[3]')
+
+    const toolSections = [
+      ...toolsSectionEl.querySelectorAll<HTMLElement>('[data-turn-tool-step]'),
+    ]
+    expect(toolSections).toHaveLength(3)
+
+    // #1 ok: revealed by default.
+    expect(toolSections[0]).toHaveAttribute('data-turn-tool-step', 't-turn-1a')
+    expect(toolSections[0]).toHaveTextContent('bash')
+    expect(toolSections[0]).toHaveTextContent('· #1')
+    expect(
+      within(toolSections[0]!).getByRole('button', { name: /bash/ })
+    ).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      within(toolSections[0]!).getByText('checkout-7d9b Running')
+    ).toBeVisible()
+
+    // #2 ok: collapsed by default with 1-line query description; clicking opens it.
+    expect(toolSections[1]).toHaveAttribute('data-turn-tool-step', 't-turn-1b')
+    const card2Toggle = within(toolSections[1]!).getByRole('button', {
+      name: /search_traces/,
+    })
+    expect(card2Toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toolSections[1]).toHaveTextContent(
+      'service:checkout-api status:error'
+    )
+    expect(
+      toolSections[1]!.querySelector('.signal-row__description--single-line')
+    ).not.toBeNull()
+    await fireEvent.click(card2Toggle)
+    expect(card2Toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(toolSections[1]!).getByText('span_id=abc123')).toBeVisible()
+
+    // #3 failed: revealed by default with error dot, "· Tool error", and trace link inside table.
+    expect(toolSections[2]).toHaveAttribute('data-turn-tool-step', 't-turn-1c')
+    expect(toolSections[2]).toHaveTextContent('kubectl_logs')
+    expect(toolSections[2]).toHaveTextContent('· #3')
+    expect(toolSections[2]).toHaveTextContent('· Tool error')
+    expect(toolSections[2]!.querySelector('.bg-error')).not.toBeNull()
+    expect(
+      within(toolSections[2]!).getByRole('button', { name: /kubectl_logs/ })
+    ).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      within(toolSections[2]!).getByText('pod log stream timed out')
+    ).toBeVisible()
+    expect(within(toolSections[2]!).getByText('exit_code')).toBeVisible()
+    expect(
+      within(toolSections[2]!).getByRole('link', {
+        name: /Open span bbbbbbbbbbbbbbbb in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/,
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=bbbbbbbbbbbbbbbb'
+    )
+
+    // Copy JSON exports root step + hydrated toolSteps together.
+    copyText.mockClear()
+    const copyBtn = within(
+      screen.getByRole('group', { name: 'Evaluation detail actions' })
+    ).getByRole('button', { name: 'Copy step' })
+    await fireEvent.click(copyBtn)
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledTimes(1)
+    })
+    const copiedObj = JSON.parse(copyText.mock.calls[0]![0] as string)
+    expect(copiedObj.step.id).toBe('m-turn-1')
+    expect(copiedObj.step.output).toBe('Running trace and log checks')
+    expect(copiedObj.toolSteps.map((s: { id: string }) => s.id)).toEqual([
+      't-turn-1a',
+      't-turn-1b',
+      't-turn-1c',
+    ])
+    expect(copiedObj.toolSteps[2].output).toBe('stream EOF\nretrying...')
+
+    // Single tool call renders peer "Tool call" DetailBubble without [count] or DisclosureSignalCard wrapper.
+    const singleToolRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              turnCount: 1,
+              turnMask: 'E',
+              steps: [
+                {
+                  ...baseModel,
+                  id: 'm-single',
+                  ordinal: 0,
+                  output: { kind: 'string', value: 'Calling kubectl_logs' },
+                },
+                {
+                  ...baseTool,
+                  id: 't-single',
+                  ordinal: 1,
+                  turnStepID: 'm-single',
+                  parentStepID: 'm-single',
+                  name: 'kubectl_logs',
+                  traceId: 'cccccccccccccccccccccccccccccccc',
+                  spanId: 'dddddddddddddddd',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(
+          singleToolRun,
+          'case:case-1:step:m-single'
+        )!,
+        loading: false,
+      },
+    })
+
+    const singleToolsSection = region.querySelector<HTMLElement>(
+      '[data-detail-section="tools"]'
+    )!
+    const singleToolsHeading = singleToolsSection.querySelector<HTMLElement>(
+      '.detail-bubble__heading'
+    )!
+    expect(singleToolsHeading).toHaveTextContent('Tool call')
+    expect(singleToolsSection.querySelector('.badge-count')).toBeNull()
+    expect(singleToolsSection.textContent).not.toContain('· #1')
+    expect(singleToolsSection.querySelector('.signal-card')).toBeNull()
+    expect(
+      within(singleToolsSection).getByRole('link', {
+        name: /Open span dddddddddddddddd in trace cccccccccccccccccccccccccccccccc/,
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/cccccccccccccccccccccccccccccccc?span=dddddddddddddddd'
+    )
+    expect(
+      within(singleToolsSection).getByRole('table', {
+        name: 'kubectl_logs tool step fields',
+      })
+    ).toHaveTextContent('pod log stream timed out')
+
+    // Turn without attached tools renders no Tool call section and omits toolSteps from JSON export.
+    const soloTurnSel = resolveEvalSelection(
+      multiToolRun,
+      'case:case-1:step:m-turn-2'
+    )!
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: soloTurnSel,
+        loading: false,
+      },
+    })
+    expect(region.querySelector('[data-detail-section="tools"]')).toBeNull()
+    expect(
+      JSON.parse(serializeEvalSelectionJSON(soloTurnSel))
+    ).not.toHaveProperty('toolSteps')
+
+    view.unmount()
+  })
+
+  it('renders Phase capsules for left StepsBarcode with proportional widths, error dimming, and keyboard navigation', async () => {
+    const onSelectSlot = vi.fn()
+    const view = renderWithContexts(StepsBarcode, {
+      variant: 'left',
+      turnCount: 7,
+      turnMask: 'tttEtta',
+      stepCount: 12,
+      maxSteps: 7,
+      steps: [],
+      matchedUnhydratedErrorOrders: new Set<number>(),
+      runColor: '#68a5d5',
+      groupLabel: 'Turns for sample',
+      onSelectSlot,
+    })
+
+    const track = screen.getByRole('group', { name: 'Turns for sample' })
+    const buttons = [
+      ...track.querySelectorAll<HTMLButtonElement>('button.phase-capsule'),
+    ]
+    expect(buttons).toHaveLength(4)
+    expect(buttons[0]).toHaveClass('phase-capsule--tool')
+    expect(buttons[0]!.style.flex).toContain('3 1 8px')
+    expect(buttons[0]).toHaveAttribute(
+      'aria-label',
+      'Turns 1 to 3 · 3 tool turns'
+    )
+
+    expect(buttons[1]).toHaveClass(
+      'phase-capsule--error',
+      'seg-pill--err',
+      'seg-pill--err-muted'
+    )
+    expect(buttons[1]).toHaveAttribute('aria-label', 'Turn 4 · Failed turn')
+
+    expect(buttons[2]).toHaveClass('phase-capsule--tool')
+    expect(buttons[2]!.style.flex).toContain('2 1 8px')
+
+    expect(buttons[3]).toHaveClass('phase-capsule--answer')
+    expect(buttons[3]).toHaveAttribute('aria-label', 'Turn 7 · Final response')
+
+    buttons[0]!.focus()
+    expect(buttons[0]).toHaveAttribute('tabindex', '0')
+    await fireEvent.keyDown(buttons[0]!, { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(buttons[1])
+    await fireEvent.keyDown(buttons[1]!, { key: 'End' })
+    expect(document.activeElement).toBe(buttons[3])
+    await fireEvent.keyDown(buttons[3]!, { key: 'Home' })
+    expect(document.activeElement).toBe(buttons[0])
+
+    await fireEvent.click(buttons[1]!)
+    expect(onSelectSlot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'error',
+        startIndex: 3,
+        endIndex: 4,
+        errorIndices: [3],
+      })
+    )
 
     view.unmount()
   })

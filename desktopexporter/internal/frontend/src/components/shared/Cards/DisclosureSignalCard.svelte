@@ -6,6 +6,7 @@
     title,
     titleContent,
     description,
+    singleLineDescription = false,
     descriptionIsID,
     date,
     timestamp,
@@ -21,6 +22,7 @@
     title: string
     titleContent?: Snippet
     description?: string
+    singleLineDescription?: boolean
     descriptionIsID?: boolean
     date?: Snippet
     timestamp?: string
@@ -56,6 +58,7 @@
     {titleContent}
     {wrapTitle}
     {description}
+    {singleLineDescription}
     {descriptionIsID}
     {date}
     {timestamp}

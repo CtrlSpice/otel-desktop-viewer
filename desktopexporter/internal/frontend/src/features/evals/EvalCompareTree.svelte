@@ -41,6 +41,9 @@
   import {
     findClosestVisibleStepID,
     isEvalStepFailed,
+    resolveAncestorTurnIDs,
+    resolveEvalStepTree,
+    resolveTurnGroupForStep,
     type EvalFocusedStep,
   } from './eval-steps'
   import {
@@ -197,7 +200,8 @@
 
   function entryNeedsStepHydration(entry: EvalCompareCaseEntry): boolean {
     return (
-      entry.stepCount > 0 &&
+      (entry.stepCount > 0 ||
+        entry.evalCase.results.some(res => resultStepCount(res) > 0)) &&
       (entry.steps.length === 0 ||
         entry.evalCase.results.some(
           res => res.steps.length === 0 && resultStepCount(res) > 0
@@ -868,18 +872,10 @@
     steps: readonly EvalStep[],
     targetStepID: string
   ) {
-    const byID = new Map<string, EvalStep>()
-    for (const step of steps) {
-      if (!byID.has(step.id)) byID.set(step.id, step)
-    }
-    const visited = new Set<string>([targetStepID])
-    let current = byID.get(targetStepID)?.parentStepID?.trim() || null
-    while (current && !visited.has(current)) {
-      visited.add(current)
+    for (const ancestorID of resolveAncestorTurnIDs(steps, targetStepID)) {
       collapsedStepKeys.delete(
-        compareStepRowID(caseID, runID, resultID, current)
+        compareStepRowID(caseID, runID, resultID, ancestorID)
       )
-      current = byID.get(current)?.parentStepID?.trim() || null
     }
   }
 
@@ -891,15 +887,21 @@
     targetIndex: number,
     stepIDOverride?: string
   ): boolean {
-    if (steps.length === 0) return false
+    const groupedNodes = resolveEvalStepTree(steps)
+    if (groupedNodes.length === 0) return false
     const entry = model.rows
       .find(r => r.caseID === caseID)
       ?.entriesByRunID.get(runID)
-    const clampedIdx = Math.min(Math.max(0, targetIndex), steps.length - 1)
+    const clampedIdx = Math.min(
+      Math.max(0, targetIndex),
+      groupedNodes.length - 1
+    )
     const targetStep =
-      (stepIDOverride ? steps.find(s => s.id === stepIDOverride) : undefined) ??
-      steps[clampedIdx] ??
-      steps[0]
+      (stepIDOverride
+        ? resolveTurnGroupForStep(steps, stepIDOverride)?.rootStep
+        : undefined) ??
+      groupedNodes[clampedIdx]?.step ??
+      groupedNodes[0]?.step
     if (!targetStep) return false
     const resolvedResultID =
       resultID ??
@@ -1980,6 +1982,7 @@
                       bar.steps.length > 0
                         ? bar.steps.some(isEvalStepFailed)
                         : Boolean(bar.hasError) ||
+                          Boolean(bar.turnMask?.includes('E')) ||
                           (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                     {@const barcodeRunLabel =
                       runDisplayNames?.get(bar.runID) ??
@@ -1995,6 +1998,8 @@
                         stepCount={bar.stepCount}
                         maxSteps={bar.maxSteps}
                         steps={bar.steps}
+                        turnCount={bar.turnCount ?? bar.stepCount}
+                        turnMask={bar.turnMask}
                         matchedStepIDs={stepErrorActive
                           ? collectMatchedStepIDs(
                               bar.steps,

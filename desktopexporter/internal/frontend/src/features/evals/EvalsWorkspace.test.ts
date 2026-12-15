@@ -9259,4 +9259,271 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     view.unmount()
   })
+
+  it('surfaces turnCount Phase capsules in EvalsWorkspace, expands unified model+tool turns, and hydrates both model and tool payloads in Details', async () => {
+    setTestUrl('/evals/run-turn-e2e')
+    const baseDetail = makeGpt5Detail()
+    const baseCase = baseDetail.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const templateModel = baseRes.steps[0]!
+    const templateTool = baseRes.steps[1]!
+
+    const turnSteps: EvalStep[] = [
+      {
+        ...templateModel,
+        id: 'm-turn-1',
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 2,
+        name: 'gpt-5',
+        input: { kind: 'string', value: 'Find pool bottleneck' },
+        output: { kind: 'string', value: 'Checking skill and traces' },
+        duration: 400_000_000n,
+        totalTokens: 1_500n,
+        cost: 0.02,
+      },
+      {
+        ...templateTool,
+        id: 't-turn-1a',
+        ordinal: 1,
+        turnStepID: 'm-turn-1',
+        parentStepID: 'm-turn-1',
+        depth: 1,
+        childCount: 0,
+        name: 'skill',
+        input: { kind: 'string', value: 'k8s-triage' },
+        output: { kind: 'string', value: 'loaded k8s-triage checklist' },
+        duration: 100_000_000n,
+      },
+      {
+        ...templateTool,
+        id: 't-turn-1b',
+        ordinal: 2,
+        turnStepID: 'm-turn-1',
+        parentStepID: 'm-turn-1',
+        depth: 1,
+        childCount: 0,
+        name: 'bash',
+        status: 'error',
+        hasError: true,
+        errorMessage: 'invalid kubeconfig path',
+        input: { kind: 'string', value: 'kubectl get pods' },
+        output: { kind: 'string', value: 'exit 1' },
+        duration: 200_000_000n,
+      },
+      {
+        ...templateModel,
+        id: 'm-turn-2',
+        ordinal: 3,
+        parentStepID: null,
+        depth: 0,
+        childCount: 0,
+        name: 'gpt-5',
+        input: { kind: 'string', value: 'Summarize' },
+        output: { kind: 'string', value: 'Checkout pool exhausted' },
+        duration: 300_000_000n,
+      },
+    ]
+
+    const fullRun: EvalRunDetail = {
+      ...baseDetail,
+      id: 'run-turn-e2e',
+      name: 'gpt-5 + unified-turns',
+      caseCount: 1,
+      resultCount: 1,
+      cases: [
+        {
+          ...baseCase,
+          id: 'case-turns',
+          name: 'turns-e2e-case',
+          hasError: true,
+          hasToolError: true,
+          toolCallCount: 2,
+          results: [
+            {
+              ...baseRes,
+              id: 'res-turns',
+              caseID: 'case-turns',
+              hasToolError: true,
+              toolCallCount: 2,
+              turnCount: 2,
+              turnMask: 'Ea',
+              stepCount: turnSteps.length,
+              steps: turnSteps,
+            },
+          ],
+        },
+      ],
+    }
+
+    const strippedRun: EvalRunDetail = {
+      ...fullRun,
+      cases: fullRun.cases.map(tc => ({
+        ...tc,
+        results: tc.results.map(res => ({
+          ...res,
+          steps: [],
+        })),
+      })),
+    }
+
+    const runSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-turn-e2e',
+      name: 'gpt-5 + unified-turns',
+      caseCount: 1,
+      resultCount: 1,
+      hasToolError: true,
+      toolCallCount: 2,
+    }
+
+    listEvalRuns.mockResolvedValue([runSummary])
+    getEvalRun.mockResolvedValue(strippedRun)
+    getEvalStepErrorFacets.mockResolvedValue({
+      runIDs: ['run-turn-e2e'],
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'bash',
+          rawName: 'bash',
+          caseCount: 1,
+          resultCount: 1,
+          stepCount: 1,
+        },
+      ],
+      errorPatterns: [],
+      matches: [
+        {
+          runID: 'run-turn-e2e',
+          caseID: 'case-turns',
+          compareKey: 'case-turns',
+          resultID: 'res-turns',
+          stepKind: 'tool',
+          stepName: 'bash',
+          patternKey: 'pat-kube',
+          hitCount: 1,
+          firstStepID: 't-turn-1b',
+          firstStepOrder: 2,
+          firstTraceId: null,
+          firstSpanId: null,
+        },
+      ],
+    })
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) => {
+        const detail = buildCaseDetailFromRuns([fullRun], runIDs, caseID)
+        const stripped = new Map<string, EvalCase>()
+        for (const [rID, tc] of detail.casesByRunID.entries()) {
+          stripped.set(rID, {
+            ...tc,
+            results: tc.results.map(res => ({
+              ...res,
+              steps: res.steps.map(st => ({
+                ...st,
+                input: null,
+                output: null,
+                payloadsLoaded: false,
+              })),
+            })),
+          })
+        }
+        return { ...detail, casesByRunID: stripped }
+      }
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullRun], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'gpt-5 + unified-turns test cases',
+    })
+
+    // Collapsed row shows Phase capsules (error bead + final answer ring) and turnCount = 2.
+    const caseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-turns"]'
+    )!
+    expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
+      '2'
+    )
+    expect(caseRow.querySelector('button.phase-capsule--error')).not.toBeNull()
+    expect(caseRow.querySelector('button.phase-capsule--answer')).not.toBeNull()
+
+    // Filter by failing tool 'bash' -> selects owning root turn row 'm-turn-1' and hydrates BOTH model + attached tools!
+    const filterBtn = screen.getByRole('button', { name: 'Case filter' })
+    await fireEvent.click(filterBtn)
+    const filterPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', {
+        name: 'Failing tool bash [1]',
+      })
+    )
+    await fireEvent.click(filterBtn)
+
+    await waitFor(() => {
+      const turn1Row = grid.querySelector<HTMLElement>(
+        'tr[data-eval-row-id="case:case-turns:step:m-turn-1"]'
+      )
+      expect(turn1Row).toHaveAttribute('aria-selected', 'true')
+      expect(turn1Row).toHaveTextContent('skill · bash')
+      expect(turn1Row?.querySelector('.gutter__dot--leaf')).not.toBeNull()
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-turns:step:t-turn-1a"]'
+        )
+      ).toBeNull()
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-turn-e2e',
+        'm-turn-1',
+        expect.any(AbortSignal)
+      )
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-turn-e2e',
+        't-turn-1a',
+        expect.any(AbortSignal)
+      )
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-turn-e2e',
+        't-turn-1b',
+        expect.any(AbortSignal)
+      )
+    })
+
+    const detailsRegion = screen.getByRole('region', {
+      name: 'Evaluation details',
+    })
+    await waitFor(() => {
+      const stepSection = detailsRegion.querySelector<HTMLElement>(
+        '[data-detail-section="detail"]'
+      )!
+      const toolsSection = detailsRegion.querySelector<HTMLElement>(
+        '[data-detail-section="tools"]'
+      )!
+      expect(stepSection).not.toBeNull()
+      expect(toolsSection).not.toBeNull()
+      expect(
+        within(stepSection).getByText('Checking skill and traces')
+      ).toBeVisible()
+      const skillCard = toolsSection.querySelector<HTMLElement>(
+        '[data-turn-tool-step="t-turn-1a"]'
+      )!
+      const bashCard = toolsSection.querySelector<HTMLElement>(
+        '[data-turn-tool-step="t-turn-1b"]'
+      )!
+      expect(
+        within(skillCard).getByText('loaded k8s-triage checklist')
+      ).toBeVisible()
+      expect(
+        within(bashCard.querySelector('table')!).getByText(
+          'invalid kubeconfig path'
+        )
+      ).toBeVisible()
+    })
+
+    view.unmount()
+  })
 })

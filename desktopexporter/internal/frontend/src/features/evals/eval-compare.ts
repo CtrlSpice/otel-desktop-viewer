@@ -31,9 +31,9 @@ import {
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
+  formatEvalTurnRowLabel,
   isEvalStepFailed,
-  isToolStepKind,
-  stepDisplayName,
+  summarizeEvalTurnMetrics,
   type EvalTraceRef,
   type VisibleEvalStepNode,
 } from './eval-steps'
@@ -59,7 +59,7 @@ import {
   graderHasPassRule,
   isFiniteEvalNumber,
   resultOutcomeDot,
-  resultStepCount,
+  resultTurnCount,
   sumCaseCost,
   sumCaseDuration,
   sumCaseTokens,
@@ -539,6 +539,8 @@ export type EvalCompareStepsBar = {
   readonly stepCount: number
   readonly maxSteps: number
   readonly steps: readonly EvalStep[]
+  readonly turnCount?: number
+  readonly turnMask?: string
   readonly caseID: string
   readonly evalCaseID: string
   readonly resultID: string | null
@@ -1086,7 +1088,7 @@ function buildCaseEntry(
   const outcome = caseOutcomeDot(tc, primaryGraderName, primaryHasPassRule)
   const { steps, errorCount } = collectCaseSteps(tc)
   const stepCount = tc.results.reduce(
-    (sum, res) => sum + resultStepCount(res),
+    (sum, res) => sum + resultTurnCount(res),
     0
   )
   const duration = sumBigIntField(tc.results, r => r.duration)
@@ -2545,14 +2547,27 @@ function buildCompareStepDraftRow(
   runColor: string,
   currencyMode: EvalCurrencyMode
 ): DraftCompareTreeRow {
-  const { step, depth: stepDepth, childCount, subtreeCollapsed } = node
+  const {
+    step,
+    turnSteps,
+    depth: stepDepth,
+    childCount,
+    subtreeCollapsed,
+  } = node
   const rowID = compareStepRowID(caseID, run.id, resultID, step.id)
+  const rowLabel = formatEvalTurnRowLabel(step, turnSteps)
+  const metrics = summarizeEvalTurnMetrics(step, turnSteps)
   const stepCost = formatEvalCost(
-    step.cost,
-    step.costCurrency ?? run.costCurrency,
+    metrics.cost,
+    metrics.costCurrency ?? run.costCurrency,
     currencyMode
   )
-  const failed = isEvalStepFailed(step)
+  const failed = metrics.hasError
+  const qualifier = repeatLabel
+    ? rowLabel.qualifier
+      ? `${repeatLabel} · ${rowLabel.qualifier}`
+      : repeatLabel
+    : rowLabel.qualifier
   return {
     id: rowID,
     kind: 'step',
@@ -2561,13 +2576,13 @@ function buildCompareStepDraftRow(
     resultID,
     stepID: step.id,
     tooltip: null,
-    qualifier: repeatLabel ?? '',
+    qualifier,
     qualifierTone: 'default',
     depth: baseDepth + stepDepth,
-    label: stepDisplayName(step),
+    label: rowLabel.label,
     modelLabel: null,
     isBase: false,
-    stepKind: step.kind,
+    stepKind: rowLabel.iconKind,
     dot: failed ? 'fail' : 'none',
     customDotColor: failed ? 'var(--color-error)' : runColor,
     hasError: failed,
@@ -2578,22 +2593,25 @@ function buildCompareStepDraftRow(
     metaCells: new Map(),
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
-    traceRef: atomicTraceRef(step),
+    traceRef: metrics.traceRef,
     durationCell: {
       text:
-        step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
+        metrics.duration !== null
+          ? formatEvalCompactDuration(metrics.duration)
+          : '',
       hasError: false,
       subtle: true,
     },
-    toolsCell: isToolStepKind(step.kind)
-      ? {
-          text: '1',
-          hasError: failed,
-          subtle: true,
-        }
-      : EMPTY_TEXT_CELL,
+    toolsCell:
+      metrics.toolCallCount > 0 || metrics.hasToolError
+        ? {
+            text: String(metrics.toolCallCount),
+            hasError: metrics.hasToolError,
+            subtle: true,
+          }
+        : EMPTY_TEXT_CELL,
     tokensCell: {
-      text: formatEvalTokens(step.totalTokens),
+      text: formatEvalTokens(metrics.totalTokens),
       hasError: false,
       subtle: true,
     },
@@ -2625,7 +2643,7 @@ export function buildEvalCompareTreeRows(
       const results = entry.evalCase.results
       if (results.length > 1) {
         for (const res of results) {
-          const sc = resultStepCount(res)
+          const sc = resultTurnCount(res)
           if (sc > tableMaxAttemptSteps) tableMaxAttemptSteps = sc
         }
       } else if (entry.stepCount > tableMaxAttemptSteps) {
@@ -2926,6 +2944,9 @@ export function buildEvalCompareTreeRows(
                 stepCount,
                 maxSteps: tableMaxAttemptSteps,
                 steps: steps.map(stItem => stItem.step),
+                turnCount: stepCount,
+                turnMask:
+                  results.length === 1 ? results[0]?.turnMask : undefined,
                 caseID: row.caseID,
                 evalCaseID: entry.evalCase.id,
                 resultID: singleResultID,
@@ -2979,7 +3000,7 @@ export function buildEvalCompareTreeRows(
         for (let rIdx = 0; rIdx < results.length; rIdx++) {
           const res = results[rIdx]!
           const repKey = compareRepeatRowID(row.caseID, run.id, res.id)
-          const repStepCount = resultStepCount(res)
+          const repStepCount = resultTurnCount(res)
           const repExpanded =
             repStepCount > 0 && expandedStepRunKeys.has(repKey)
 
@@ -3068,6 +3089,8 @@ export function buildEvalCompareTreeRows(
                     stepCount: repStepCount,
                     maxSteps: tableMaxAttemptSteps,
                     steps: res.steps,
+                    turnCount: repStepCount,
+                    turnMask: res.turnMask,
                     caseID: row.caseID,
                     evalCaseID: entry.evalCase.id,
                     resultID: res.id,
