@@ -126,4 +126,40 @@ describe('positionAnchorPopover', () => {
     expect(popover.style.right).toBe('auto')
     expect(popover.style.top).toBe('182px')
   })
+
+  it('caps a tall below-end popover below the trigger when more room exists below than above', () => {
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 720)
+    const trigger = document.createElement('button')
+    const popover = document.createElement('div')
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(
+      rect({ top: 270, right: 600, bottom: 298 })
+    )
+    vi.spyOn(popover, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 248, right: 600, width: 352, height: 460, bottom: 766 })
+    )
+
+    positionAnchorPopover(trigger, popover, 'below-end')
+
+    expect(popover.style.top).toBe('306px')
+    expect(popover.style.maxHeight).toBe('406px')
+  })
+
+  it('caps a tall below-end popover above the trigger when more room exists above than below', () => {
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 720)
+    const trigger = document.createElement('button')
+    const popover = document.createElement('div')
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(
+      rect({ top: 450, right: 600, bottom: 470 })
+    )
+    vi.spyOn(popover, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 248, right: 600, width: 352, height: 460, bottom: 938 })
+    )
+
+    positionAnchorPopover(trigger, popover, 'below-end')
+
+    expect(popover.style.top).toBe('8px')
+    expect(popover.style.maxHeight).toBe('434px')
+  })
 })

@@ -57,7 +57,25 @@ function clampBelowPopover(
     popRect.bottom > window.innerHeight - VIEWPORT_MARGIN_PX
   ) {
     const above = rect.top - gap - popRect.height
-    popover.style.top = `${Math.max(VIEWPORT_MARGIN_PX, above)}px`
+    if (above >= VIEWPORT_MARGIN_PX) {
+      popover.style.top = `${above}px`
+    } else {
+      const belowTop = rect.bottom + gap
+      const spaceBelow = Math.max(
+        0,
+        window.innerHeight - VIEWPORT_MARGIN_PX - belowTop
+      )
+      const spaceAbove = Math.max(0, rect.top - gap - VIEWPORT_MARGIN_PX)
+      if (spaceBelow >= spaceAbove && spaceBelow > 0) {
+        popover.style.top = `${belowTop}px`
+        popover.style.maxHeight = `${spaceBelow}px`
+      } else if (spaceAbove > 0) {
+        popover.style.top = `${VIEWPORT_MARGIN_PX}px`
+        popover.style.maxHeight = `${spaceAbove}px`
+      } else {
+        popover.style.top = `${VIEWPORT_MARGIN_PX}px`
+      }
+    }
   }
 }
 
