@@ -129,15 +129,19 @@
   >
     {#if variant === 'left'}
       {#each phaseCapsules as capsule, idx (capsule.slotIndex)}
+        {@const isMixedError =
+          capsule.kind === 'error' &&
+          Boolean(capsule.errorTicks && capsule.errorTicks.length > 0)}
         <button
           type="button"
           class="seg-pill seg-pill--left seg-pill--clickable phase-capsule"
           class:phase-capsule--tool={capsule.kind === 'tool'}
           class:phase-capsule--error={capsule.kind === 'error'}
+          class:phase-capsule--mixed-error={isMixedError}
           class:seg-pill--err={capsule.hasError}
           class:seg-pill--err-muted={Boolean(capsule.dimError)}
           class:seg-pill--selected={capsule.selected}
-          style:flex={`${Math.max(1, capsule.turnCount)} 1 8px`}
+          style:flex={`${Math.max(1, capsule.turnCount)} 1 0%`}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
           aria-label={capsule.tooltip}
           use:floatingTooltip={capsule.tooltip}
@@ -150,7 +154,20 @@
             focusedSlotIndex = idx
             onSelectSlot?.(capsule)
           }}
-        ></button>
+        >
+          {#if isMixedError}
+            <span class="eval-steps-bar__ticks" aria-hidden="true">
+              {#each capsule.errorTicks! as tick}
+                <span
+                  class="eval-steps-bar__tick"
+                  class:eval-steps-bar__tick--dimmed={Boolean(tick.dimmed)}
+                  style:--tick-left={`${tick.offsetPercent}%`}
+                  style:--tick-width={`${tick.widthPercent}%`}
+                ></span>
+              {/each}
+            </span>
+          {/if}
+        </button>
       {/each}
     {:else}
       <div class="seg-span--right" style:--seg-cols={rightBarcode.gridCols}>
@@ -197,7 +214,7 @@
     position: relative;
     width: 100%;
     max-width: none;
-    min-width: max-content;
+    min-width: 0;
     margin-left: 0;
     height: 8px;
     padding: 0;
@@ -205,7 +222,7 @@
     background: transparent;
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 0;
     overflow: visible;
   }
 
@@ -241,18 +258,31 @@
   }
 
   .seg-pill--left {
-    min-width: 8px;
     height: 8px;
-    border-radius: 9999px;
   }
 
   .phase-capsule {
     position: relative;
     z-index: 1;
     box-sizing: border-box;
-    min-width: 8px;
+    min-width: 1px;
     height: 8px;
-    border-radius: 9999px;
+    border-radius: 0;
+  }
+
+  .seg-track--left .phase-capsule:first-child {
+    border-top-left-radius: 9999px;
+    border-bottom-left-radius: 9999px;
+  }
+
+  .seg-track--left .phase-capsule:last-child {
+    border-top-right-radius: 9999px;
+    border-bottom-right-radius: 9999px;
+  }
+
+  .phase-capsule::before {
+    inset-block: -6px;
+    inset-inline: -2px;
   }
 
   .phase-capsule--tool {
@@ -260,6 +290,8 @@
   }
 
   .phase-capsule--error {
+    z-index: 2;
+    min-width: var(--eval-error-tick-min-w, 3px);
     background-color: var(--color-error);
   }
 
@@ -281,12 +313,17 @@
     opacity: 0.45;
   }
 
+  .phase-capsule.phase-capsule--mixed-error {
+    background-color: var(--run-color, var(--color-primary));
+    opacity: 1;
+  }
+
   .seg-pill:focus {
     outline: none;
   }
 
   .seg-pill:focus-visible {
-    z-index: 2;
+    z-index: 3;
     outline: 2px solid var(--color-primary);
     outline-offset: 1px;
   }
@@ -305,10 +342,20 @@
       0 0 0 2.75px var(--color-base-content);
     border-radius: 2.5px;
     position: relative;
-    z-index: 2;
+    z-index: 3;
   }
 
-  .phase-capsule.seg-pill--selected {
-    border-radius: 9999px;
+  .seg-track--left .phase-capsule.seg-pill--selected {
+    border-radius: 0;
+  }
+
+  .seg-track--left .phase-capsule.seg-pill--selected:first-child {
+    border-top-left-radius: 9999px;
+    border-bottom-left-radius: 9999px;
+  }
+
+  .seg-track--left .phase-capsule.seg-pill--selected:last-child {
+    border-top-right-radius: 9999px;
+    border-bottom-right-radius: 9999px;
   }
 </style>

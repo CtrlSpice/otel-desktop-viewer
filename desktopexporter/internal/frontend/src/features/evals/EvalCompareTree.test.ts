@@ -4044,13 +4044,16 @@ describe('EvalCompareTree', () => {
     )!
     expect(candRunRow).toHaveAttribute('aria-selected', 'true')
 
-    // Level 2 multi-trial baseRun row renders a contiguous bar with 2 slices (4 ok, 6 error). Clicking Trial 2 expands baseRun and selects Trial 2.
+    // Level 2 multi-trial baseRun row renders a contiguous unbroken bar with 2 slices (4 ok, 6 error) preserving run colour plus overlay errorTick.
     const baseRunRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-compare-row-id="run:c-1:run-base"]'
     )!
     expect(baseRunRow.querySelector('.eval-steps-bar')).toHaveClass(
       'eval-steps-bar--contiguous'
     )
+    expect(
+      within(baseRunRow).getByRole('group', { name: 'Trials for base-run' })
+    ).toBeVisible()
     const baseSegs = [
       ...baseRunRow.querySelectorAll<HTMLButtonElement>(
         'button.eval-steps-bar__seg'
@@ -4058,8 +4061,12 @@ describe('EvalCompareTree', () => {
     ]
     expect(baseSegs).toHaveLength(2)
     expect(baseSegs[0]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(baseSegs[1]?.style.getPropertyValue('--bar-color')).toBe(
-      'var(--color-error)'
+    expect(baseSegs[1]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
+    expect(baseSegs[1]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(
+      2
+    )
+    expect(caseSegs[0]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(
+      2
     )
     expect(baseSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 4 steps')
     expect(baseSegs[1]).toHaveAttribute(
@@ -4108,7 +4115,7 @@ describe('EvalCompareTree', () => {
     zeroView.unmount()
   })
 
-  it('adds error break classes only around failed trials on contiguous multi-trial bars and preserves hydrated trial error count colour', async () => {
+  it('renders unbroken contiguous trial pills without break-left gaps or interior rounding and overlays red error ticks', async () => {
     const baseRun = makeRun('run-base', 'base-run', [
       makeCase({
         id: 'c-1',
@@ -4212,25 +4219,21 @@ describe('EvalCompareTree', () => {
     ]
     expect(segs).toHaveLength(4)
 
-    // Trial 1 & Trial 2 are both clean -> joined seamlessly (no break-left, square shared edges).
+    // Unbroken contiguous bar: only first segment rounds left, only last segment rounds right, zero break-left gaps, and Trial 3 keeps run colour with overlay tick.
     expect(segs[0]).toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[0]).not.toHaveClass('eval-steps-bar__seg--round-right')
-    expect(segs[0]).not.toHaveClass('eval-steps-bar__seg--break-left')
-    expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--break-left')
     expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--round-left')
-    // Trial 2 borders failed Trial 3 -> rounds right edge cleanly before the break.
-    expect(segs[1]).toHaveClass('eval-steps-bar__seg--round-right')
-
-    // Trial 3 failed -> break-left, rounded pill on both ends, error class.
+    expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--round-right')
     expect(segs[2]).toHaveClass('eval-steps-bar__seg--error')
-    expect(segs[2]).toHaveClass('eval-steps-bar__seg--break-left')
-    expect(segs[2]).toHaveClass('eval-steps-bar__seg--round-left')
-    expect(segs[2]).toHaveClass('eval-steps-bar__seg--round-right')
-
-    // Trial 4 follows failed Trial 3 -> break-left and rounded left & right edges.
-    expect(segs[3]).toHaveClass('eval-steps-bar__seg--break-left')
-    expect(segs[3]).toHaveClass('eval-steps-bar__seg--round-left')
+    expect(segs[2]).not.toHaveClass('eval-steps-bar__seg--round-left')
+    expect(segs[2]).not.toHaveClass('eval-steps-bar__seg--round-right')
+    expect(segs[2]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
+    expect(segs[2]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(1)
+    expect(segs[3]).not.toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[3]).toHaveClass('eval-steps-bar__seg--round-right')
+    for (const seg of segs) {
+      expect(seg).not.toHaveClass('eval-steps-bar__seg--break-left')
+    }
 
     // Expanding Trial 3 (hydrated healthy steps with trial-level hasError: true) keeps red count + Failed turn bead.
     await fireEvent.click(
@@ -4534,5 +4537,228 @@ describe('EvalCompareTree', () => {
     expect(unpricedRow.querySelector('td:last-child')).toBe(unpricedCells[1])
 
     spanView.unmount()
+  })
+
+  it('surfaces stepErrorFacets ticks and dimming on Compare aggregate bars and completes unhydrated StepsBarcode click-to-step navigation', async () => {
+    const baseRun = makeRun('run-base', 'base-run', [
+      makeCase({
+        id: 'c-unhy',
+        sourceCaseID: 'case-unhy',
+        name: 'unhydrated-ticks',
+        results: [
+          makeResult({
+            id: 'r-u1',
+            caseID: 'c-unhy',
+            repeatIndex: 0,
+            stepCount: 4,
+            steps: [],
+            hasError: true,
+            hasToolError: true,
+          }),
+          makeResult({
+            id: 'r-u2',
+            caseID: 'c-unhy',
+            repeatIndex: 1,
+            stepCount: 4,
+            steps: [],
+            hasError: true,
+            hasToolError: true,
+          }),
+        ],
+      }),
+    ])
+    const candRun = makeRun('run-cand', 'cand-run', [
+      makeCase({
+        id: 'c-unhy',
+        sourceCaseID: 'case-unhy',
+        name: 'unhydrated-ticks',
+        results: [
+          makeResult({
+            id: 'r-c1',
+            caseID: 'c-unhy',
+            stepCount: 4,
+            steps: [],
+            hasError: false,
+            hasToolError: false,
+          }),
+        ],
+      }),
+    ])
+    const stepErrorFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 2,
+      totalAffectedCases: 1,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'bash',
+          rawName: 'bash',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceId: null,
+          sampleSpanId: null,
+        },
+        {
+          kind: 'tool',
+          name: 'grep',
+          rawName: 'grep',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceId: null,
+          sampleSpanId: null,
+        },
+      ],
+      errorPatterns: [],
+      matches: [
+        {
+          runID: 'run-base',
+          caseID: 'c-unhy',
+          compareKey: 'case-unhy',
+          resultID: 'r-u1',
+          stepKind: 'tool',
+          stepName: 'bash',
+          patternKey: 'pat-1',
+          hitCount: 1,
+          firstStepID: 'st-b1',
+          firstStepOrder: 1,
+          firstTraceId: null,
+          firstSpanId: null,
+        },
+        {
+          runID: 'run-base',
+          caseID: 'c-unhy',
+          compareKey: 'case-unhy',
+          resultID: 'r-u2',
+          stepKind: 'tool',
+          stepName: 'grep',
+          patternKey: 'pat-2',
+          hitCount: 1,
+          firstStepID: 'st-g2',
+          firstStepOrder: 2,
+          firstTraceId: null,
+          firstSpanId: null,
+        },
+      ],
+    }
+    const onRequestCaseSteps = vi.fn()
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ]),
+      onRequestCaseSteps,
+      stepErrorFacets,
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const baseRunRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRunRowID('c-unhy', 'run-base')}"]`
+    )!
+    const runSegs = [
+      ...baseRunRow.querySelectorAll<HTMLButtonElement>(
+        'button.eval-steps-bar__seg'
+      ),
+    ]
+    expect(runSegs).toHaveLength(2)
+    // Legacy unhydrated orders 1/4 (25%) and 2/4 (50%) are preserved without turnMask.
+    expect(
+      runSegs[0]
+        ?.querySelector<HTMLElement>('.eval-steps-bar__tick')
+        ?.style.getPropertyValue('--tick-left')
+    ).toBe('25%')
+    expect(
+      runSegs[1]
+        ?.querySelector<HTMLElement>('.eval-steps-bar__tick')
+        ?.style.getPropertyValue('--tick-left')
+    ).toBe('50%')
+
+    // Filter by 'bash' -> r-u2 tick (grep) dims on both case and run aggregate bars.
+    const outcomesBtn = screen.getByRole('button', { name: 'Outcomes' })
+    await fireEvent.click(outcomesBtn)
+    const popover = screen.getByRole('group', { name: 'Outcomes options' })
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Failing tool bash [1]' })
+    )
+    await fireEvent.click(outcomesBtn)
+
+    const caseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:c-unhy"]'
+    )!
+    const caseBaseTicks = [
+      ...caseRow
+        .querySelectorAll<HTMLButtonElement>('button.eval-steps-bar__seg')[0]!
+        .querySelectorAll<HTMLElement>('.eval-steps-bar__tick'),
+    ]
+    expect(caseBaseTicks).toHaveLength(2)
+    expect(caseBaseTicks[0]).not.toHaveClass('eval-steps-bar__tick--dimmed')
+    expect(caseBaseTicks[1]).toHaveClass('eval-steps-bar__tick--dimmed')
+
+    // Click Trial 2 segment -> expands run and selects Trial 2; then click Trial 2 error capsule -> requests hydration and reveals target step once hydrated.
+    await fireEvent.click(runSegs[1]!)
+    const trial2Row = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-unhy', 'run-base', 'r-u2')}"]`
+    )!
+    expect(trial2Row).toHaveAttribute('aria-selected', 'true')
+
+    const trial2ErrorPill = trial2Row.querySelector<HTMLButtonElement>(
+      'button.phase-capsule--error'
+    )!
+    await fireEvent.click(trial2ErrorPill)
+    expect(onRequestCaseSteps).toHaveBeenCalledWith('run-base', 'c-unhy')
+
+    const hydratedBase: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseRun.cases[0]!,
+          results: [
+            baseRun.cases[0]!.results[0]!,
+            {
+              ...baseRun.cases[0]!.results[1]!,
+              steps: [
+                makeStep({ id: 'st-g0', kind: 'model', name: 'gpt-5' }),
+                makeStep({ id: 'st-g1', kind: 'model', name: 'gpt-5' }),
+                makeStep({
+                  id: 'st-g2',
+                  kind: 'tool',
+                  name: 'grep',
+                  hasError: true,
+                  errorMessage: 'missing file',
+                }),
+                makeStep({ id: 'st-g3', kind: 'model', name: 'gpt-5' }),
+              ],
+            },
+          ],
+        },
+      ],
+    }
+    await view.rerender({
+      component: EvalCompareTree,
+      componentProps: {
+        baseRun: hydratedBase,
+        targetRuns: [candRun],
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-cand', '#caace5'],
+        ]),
+        onRequestCaseSteps,
+        stepErrorFacets,
+      },
+    })
+
+    const targetStepRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareStepRowID('c-unhy', 'run-base', 'r-u2', 'st-g2')}"]`
+    )!
+    expect(targetStepRow).toHaveAttribute('aria-selected', 'true')
+    view.unmount()
   })
 })

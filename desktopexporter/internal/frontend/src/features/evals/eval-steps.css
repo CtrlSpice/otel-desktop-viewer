@@ -137,11 +137,38 @@ td.table-cell.eval-steps-td {
   position: relative;
   z-index: 1;
   width: calc((100% - var(--steps-count-gutter)) * var(--bar-ratio, 1));
-  min-width: max-content;
+  min-width: min(4px, max(0px, calc(100% - var(--steps-count-gutter))));
   max-width: calc(100% - var(--steps-count-gutter));
   flex-shrink: 0;
   display: flex;
   align-items: center;
+}
+
+.eval-steps-bar__ticks {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.eval-steps-bar__tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: clamp(
+    0%,
+    var(--tick-left),
+    max(0%, calc(100% - var(--eval-error-tick-min-w, 3px)))
+  );
+  width: max(var(--tick-width), var(--eval-error-tick-min-w, 3px));
+  max-width: 100%;
+  background-color: var(--color-error);
+}
+
+.eval-steps-bar__tick--dimmed {
+  opacity: 0.45;
 }
 
 .eval-steps-cell__count {

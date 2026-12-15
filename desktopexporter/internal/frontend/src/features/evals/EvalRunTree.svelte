@@ -36,15 +36,17 @@
   import StepTraceLink from './StepTraceLink.svelte'
   import {
     atomicTraceRef,
+    buildPhaseErrorTicks,
     computeStepsRulerAxis,
     findClosestVisibleStepID,
     isEvalStepFailed,
     resolveAncestorTurnIDs,
-    resolveEvalStepTree,
-    resolveTurnGroupForStep,
+    resolveTargetTurnStep,
     type EvalFocusedStep,
+    type StepsAggregateSegment,
   } from './eval-steps'
   import {
+    buildResultErrorTickOptions,
     collectMatchedStepIDs,
     collectMatchingSingleRunCaseIDs,
     collectUnhydratedStepErrorInfo,
@@ -185,6 +187,7 @@
     readonly resultID: string | null
     readonly targetIndex: number
     readonly stepID?: string
+    readonly preferFailedStep?: boolean
   }
 
   let pendingBarcodeReveal = $state.raw<PendingBarcodeReveal | null>(null)
@@ -204,7 +207,10 @@
     const tc = run.cases.find(item => item.id === caseID)
     if (!tc) return false
     return tc.results.some(
-      res => res.steps.length === 0 && resultStepCount(res) > 0
+      res =>
+        res.steps.length === 0 &&
+        (resultStepCount(res) > 0 ||
+          (res.stepCount === undefined && resultTurnCount(res) > 0))
     )
   }
 
@@ -366,7 +372,8 @@
             res.id,
             res.steps,
             pending.targetIndex,
-            pending.stepID
+            pending.stepID,
+            Boolean(pending.preferFailedStep)
           )
         }
       }
@@ -808,10 +815,16 @@
     resultID: string | null,
     steps: readonly EvalStep[],
     targetIndex: number,
-    stepIDOverride?: string
+    stepIDOverride?: string,
+    preferFailedStep = false
   ): boolean {
-    const groupedNodes = resolveEvalStepTree(steps)
-    if (groupedNodes.length === 0) return false
+    const targetStep = resolveTargetTurnStep(
+      steps,
+      targetIndex,
+      stepIDOverride,
+      preferFailedStep
+    )
+    if (!targetStep) return false
     const tc = run.cases.find(item => item.id === caseID)
     const hasRepeats = (tc?.results.length ?? 0) > 1
     const caseKey = evalCaseRowID(caseID)
@@ -821,17 +834,6 @@
     }
     const parentKey =
       hasRepeats && resultID ? evalRepeatRowID(caseID, resultID) : caseKey
-    const clampedIdx = Math.min(
-      Math.max(0, targetIndex),
-      groupedNodes.length - 1
-    )
-    const targetStep =
-      (stepIDOverride
-        ? resolveTurnGroupForStep(steps, stepIDOverride)?.rootStep
-        : undefined) ??
-      groupedNodes[clampedIdx]?.step ??
-      groupedNodes[0]?.step
-    if (!targetStep) return false
     uncollapseStepAncestors(steps, parentKey, targetStep.id)
     const targetRowID = evalStepRowID(parentKey, targetStep.id)
     selectedRowID = targetRowID
@@ -1158,6 +1160,50 @@
           ? 'step'
           : 'steps'
     return `${action} ${row.label}, ${count} ${childNoun}`
+  }
+
+  function resolveRunCaseSegments(
+    bar: NonNullable<EvalTreeRow['stepsBar']>
+  ): readonly StepsAggregateSegment[] {
+    const segments = bar.segments ?? []
+    const matches = stepErrorFacets?.matches ?? []
+    const needsFacetTicks = stepErrorActive || matches.length > 0
+    const tc = needsFacetTicks
+      ? run.cases.find(item => item.id === bar.caseID)
+      : undefined
+    return segments.map(seg => {
+      if (!tc) {
+        return {
+          ...seg,
+          color: effectiveRunColor,
+        }
+      }
+      const res = tc.results.find(item => item.id === seg.id)
+      if (!res) {
+        return {
+          ...seg,
+          color: effectiveRunColor,
+        }
+      }
+      return {
+        ...seg,
+        color: effectiveRunColor,
+        errorTicks: buildPhaseErrorTicks(
+          buildResultErrorTickOptions(
+            res,
+            seg.stepCount,
+            seg.hasError,
+            stepErrorSelection,
+            matches,
+            {
+              runID: run.id,
+              caseID: bar.caseID,
+              resultID: res.id,
+            }
+          )
+        ),
+      }
+    })
   }
 </script>
 
@@ -1800,12 +1846,7 @@
                               (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                         {#if hasSegments}
                           <StepsAggregateBar
-                            segments={bar.segments!.map(seg => ({
-                              ...seg,
-                              color: seg.hasError
-                                ? 'var(--color-error)'
-                                : effectiveRunColor,
-                            }))}
+                            segments={resolveRunCaseSegments(bar)}
                             {barRatio}
                             contiguous={true}
                             groupLabel={`Trials for ${row.label}`}
@@ -1876,6 +1917,9 @@
                                     caseID: bar.caseID,
                                     resultID: bar.resultID,
                                     targetIndex,
+                                    preferFailedStep:
+                                      !bar.turnMask &&
+                                      slot.errorIndices.length > 0,
                                   }
                                   if (caseNeedsStepHydration(bar.caseID)) {
                                     onRequestCaseSteps?.(run.id, bar.caseID)

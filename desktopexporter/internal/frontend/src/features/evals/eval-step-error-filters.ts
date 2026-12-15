@@ -6,6 +6,7 @@ import {
 } from '@/search/model'
 import type {
   EvalErrorPatternFacet,
+  EvalResult,
   EvalStep,
   EvalStepErrorMatch,
   EvalToolErrorFacet,
@@ -13,7 +14,11 @@ import type {
 import { parser } from '@/components/shared/Search/codemirror/query.parser'
 import { parseSearchRequest } from '@/components/shared/Search/queryParser'
 import { quoteQueryString } from '@/components/shared/Search/query-literals'
-import { isEvalStepFailed, type EvalFocusedStep } from './eval-steps'
+import {
+  isEvalStepFailed,
+  type BuildPhaseCapsulesOptions,
+  type EvalFocusedStep,
+} from './eval-steps'
 
 export type EvalStepErrorSelection = {
   readonly selectedToolKeys: ReadonlySet<string>
@@ -302,6 +307,39 @@ export function collectMatchedStepIDs(
     if (steps.some(step => step.id === id)) out.add(id)
   }
   return out
+}
+
+export function buildResultErrorTickOptions(
+  res: Pick<EvalResult, 'steps' | 'turnMask' | 'stepCount' | 'turnCount'>,
+  turnCount: number,
+  hasErrorFallback: boolean,
+  selection: EvalStepErrorSelection,
+  matches: readonly EvalStepErrorMatch[] = [],
+  scope?: EvalStepErrorScope
+): BuildPhaseCapsulesOptions {
+  if (res.steps.length > 0) {
+    const matchedStepIDs = hasActiveStepErrorFilter(selection)
+      ? collectMatchedStepIDs(res.steps, selection, matches, scope)
+      : null
+    return {
+      turnCount,
+      turnMask: res.turnMask,
+      stepCount: res.stepCount,
+      steps: res.steps,
+      matchedStepIDs,
+      hasErrorFallback,
+    }
+  }
+  const unhydrated = collectUnhydratedStepErrorInfo(matches, selection, scope)
+  return {
+    turnCount,
+    turnMask: res.turnMask,
+    stepCount: res.stepCount,
+    steps: [],
+    unhydratedErrorOrders: unhydrated.errorOrders,
+    matchedErrorOrders: unhydrated.matchedErrorOrders,
+    hasErrorFallback,
+  }
 }
 
 function compareMatchOrder(

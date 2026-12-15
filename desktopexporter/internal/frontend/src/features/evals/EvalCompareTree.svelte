@@ -44,15 +44,19 @@
   import EvalStepIcon from './EvalStepIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
   import {
+    buildCombinedErrorTicks,
+    buildPhaseErrorTicks,
     computeStepsRulerAxis,
     findClosestVisibleStepID,
     isEvalStepFailed,
     resolveAncestorTurnIDs,
-    resolveEvalStepTree,
-    resolveTurnGroupForStep,
+    resolveTargetTurnStep,
+    type CombinedErrorTickPart,
     type EvalFocusedStep,
+    type StepsAggregateSegment,
   } from './eval-steps'
   import {
+    buildResultErrorTickOptions,
     collectMatchedStepIDs,
     collectMatchingCompareKeys,
     collectUnhydratedStepErrorInfo,
@@ -70,7 +74,9 @@
     computeTreeAriaPositions,
     evalColumnOverrideToken,
     resolveTreeRowKeyAction,
+    resultHasStepError,
     resultStepCount,
+    resultTurnCount,
     type EvalGraderCell,
     type EvalTextCell,
   } from './eval-tree'
@@ -247,6 +253,7 @@
     readonly resultID: string | null
     readonly targetIndex: number
     readonly stepID?: string
+    readonly preferFailedStep?: boolean
   }
 
   let pendingBarcodeReveal = $state.raw<PendingCompareBarcodeReveal | null>(
@@ -728,7 +735,8 @@
             res.id,
             res.steps,
             pending.targetIndex,
-            pending.stepID
+            pending.stepID,
+            Boolean(pending.preferFailedStep)
           )
         }
       }
@@ -995,24 +1003,19 @@
     resultID: string | null,
     steps: readonly EvalStep[],
     targetIndex: number,
-    stepIDOverride?: string
+    stepIDOverride?: string,
+    preferFailedStep = false
   ): boolean {
-    const groupedNodes = resolveEvalStepTree(steps)
-    if (groupedNodes.length === 0) return false
+    const targetStep = resolveTargetTurnStep(
+      steps,
+      targetIndex,
+      stepIDOverride,
+      preferFailedStep
+    )
+    if (!targetStep) return false
     const entry = model.rows
       .find(r => r.caseID === caseID)
       ?.entriesByRunID.get(runID)
-    const clampedIdx = Math.min(
-      Math.max(0, targetIndex),
-      groupedNodes.length - 1
-    )
-    const targetStep =
-      (stepIDOverride
-        ? resolveTurnGroupForStep(steps, stepIDOverride)?.rootStep
-        : undefined) ??
-      groupedNodes[clampedIdx]?.step ??
-      groupedNodes[0]?.step
-    if (!targetStep) return false
     const resolvedResultID =
       resultID ??
       entry?.evalCase.results.find(r =>
@@ -1391,6 +1394,73 @@
             ? 'step'
             : 'steps'
     return `${action} ${row.label}, ${count} ${childNoun}`
+  }
+  function resolveCompareBarSegments(
+    row: EvalCompareTreeRow,
+    bar: NonNullable<EvalCompareTreeRow['stepsBar']>
+  ): readonly StepsAggregateSegment[] {
+    const segments = bar.segments ?? []
+    const matches = stepErrorFacets?.matches ?? []
+    if (!stepErrorActive && matches.length === 0) {
+      return segments
+    }
+    const compareRow = model.rows.find(r => r.caseID === bar.caseID)
+    if (!compareRow) return segments
+    if (row.kind === 'run') {
+      const entry = compareRow.entriesByRunID.get(bar.runID)
+      if (!entry) return segments
+      return segments.map(seg => {
+        const res = entry.evalCase.results.find(item => item.id === seg.id)
+        if (!res) return seg
+        return {
+          ...seg,
+          errorTicks: buildPhaseErrorTicks(
+            buildResultErrorTickOptions(
+              res,
+              seg.stepCount,
+              seg.hasError,
+              stepErrorSelection,
+              matches,
+              {
+                runID: bar.runID,
+                caseID: bar.evalCaseID,
+                compareKey: bar.caseID,
+                resultID: res.id,
+              }
+            )
+          ),
+        }
+      })
+    }
+    return segments.map(seg => {
+      const entry = compareRow.entriesByRunID.get(seg.id)
+      if (!entry) return seg
+      const parts: CombinedErrorTickPart[] = []
+      for (const res of entry.evalCase.results) {
+        const weight = resultTurnCount(res)
+        if (weight <= 0) continue
+        parts.push({
+          weight,
+          options: buildResultErrorTickOptions(
+            res,
+            weight,
+            resultHasStepError(res),
+            stepErrorSelection,
+            matches,
+            {
+              runID: seg.id,
+              caseID: entry.evalCase.id,
+              compareKey: bar.caseID,
+              resultID: res.id,
+            }
+          ),
+        })
+      }
+      return {
+        ...seg,
+        errorTicks: buildCombinedErrorTicks(parts),
+      }
+    })
   }
 </script>
 
@@ -2190,12 +2260,12 @@
                               })())}
                         {#if hasSegments}
                           <StepsAggregateBar
-                            segments={bar.segments!}
+                            segments={resolveCompareBarSegments(row, bar)}
                             {barRatio}
                             contiguous={row.kind !== 'case'}
                             groupLabel={row.kind === 'case'
                               ? `Steps across runs for ${row.label}`
-                              : `Trials for ${barcodeRunLabel} ${row.label}`}
+                              : `Trials for ${row.label}`}
                             onSelectSegment={segID => {
                               pendingBarcodeReveal = null
                               setOpenCaseID(bar.caseID)
@@ -2298,6 +2368,9 @@
                                     runID: bar.runID,
                                     resultID: bar.resultID,
                                     targetIndex,
+                                    preferFailedStep:
+                                      !bar.turnMask &&
+                                      slot.errorIndices.length > 0,
                                   }
                                   if (bar.stepCount > 0) {
                                     onRequestCaseSteps?.(

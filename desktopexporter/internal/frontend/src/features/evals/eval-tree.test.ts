@@ -34,7 +34,9 @@ import {
 } from './eval-format'
 import {
   buildBarcodeSlots,
+  buildCombinedErrorTicks,
   buildPhaseCapsules,
+  buildPhaseErrorTicks,
   computeStepsRulerAxis,
   findClosestVisibleStepID,
   formatAttributeValueBodyPreview,
@@ -1363,13 +1365,21 @@ describe('eval-tree unified outline tree calculations', () => {
         stepCount: 61,
         color: '#68a5d5',
         hasError: false,
+        errorTicks: [],
         tooltip: 'Trial 1 · 61 steps',
       },
       {
         id: 'mr-2',
         stepCount: 190,
-        color: 'var(--color-error)',
+        color: '#68a5d5',
         hasError: true,
+        errorTicks: [
+          {
+            offsetPercent: (189 / 190) * 100,
+            widthPercent: (1 / 190) * 100,
+            dimmed: false,
+          },
+        ],
         tooltip: 'Trial 2 · 190 steps (error)',
       },
     ])
@@ -3443,5 +3453,101 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         c => !nonEmpty.has(c)
       )
     ).toEqual(cols.map(col => ({ col, colspan: 1 })))
+  })
+
+  it('builds coalesced phase errorTicks, combined cross-trial ticks, and mixed coalesced capsule errorTicks', () => {
+    expect(buildPhaseErrorTicks({ turnCount: 0, steps: [] })).toEqual([])
+    expect(
+      buildPhaseErrorTicks({ turnCount: 4, turnMask: 'ttta', steps: [] })
+    ).toEqual([])
+
+    // Consecutive errors with matching isMatchedError coalesce; differing match states stay separate.
+    const matchedTicks = buildPhaseErrorTicks({
+      turnCount: 6,
+      turnMask: 'tEEEtE',
+      unhydratedErrorOrders: [1, 2, 3, 5],
+      matchedErrorOrders: new Set([1, 2]),
+      steps: [],
+    })
+    expect(matchedTicks).toEqual([
+      {
+        offsetPercent: (1 / 6) * 100,
+        widthPercent: (2 / 6) * 100,
+        dimmed: false,
+      },
+      {
+        offsetPercent: (3 / 6) * 100,
+        widthPercent: (1 / 6) * 100,
+        dimmed: true,
+      },
+      {
+        offsetPercent: (5 / 6) * 100,
+        widthPercent: (1 / 6) * 100,
+        dimmed: true,
+      },
+    ])
+
+    // Combined ticks skip weight <= 0 and scale each part cleanly against the single denominator.
+    const combined = buildCombinedErrorTicks([
+      { weight: 0, options: { turnCount: 0, hasErrorFallback: true } },
+      { weight: 2, options: { turnCount: 2, turnMask: 'tE', steps: [] } },
+      {
+        weight: 6,
+        options: {
+          turnCount: 6,
+          turnMask: 'EEtttt',
+          unhydratedErrorOrders: [0, 1],
+          matchedErrorOrders: new Set([0]),
+          steps: [],
+        },
+      },
+    ])
+    expect(combined).toEqual([
+      {
+        offsetPercent: (1 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: false,
+      },
+      {
+        offsetPercent: (2 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: false,
+      },
+      {
+        offsetPercent: (3 / 8) * 100,
+        widthPercent: (1 / 8) * 100,
+        dimmed: true,
+      },
+    ])
+
+    // Dense alternating error/clean turns (> MAX_PHASE_CAPSULES) emit relative errorTicks only on mixed coalesced capsules.
+    const mixedCapsules = buildPhaseCapsules({
+      turnCount: 10,
+      turnMask: 'tEtEtEtEtE',
+      unhydratedErrorOrders: [1, 3, 5, 7, 9],
+      matchedErrorOrders: new Set([3]),
+      steps: [],
+    })
+    expect(mixedCapsules.length).toBeLessThanOrEqual(6)
+    const mixed = mixedCapsules.filter(
+      c => c.errorTicks !== undefined && c.errorTicks.length > 0
+    )
+    expect(mixed.length).toBeGreaterThan(0)
+    for (const capsule of mixed) {
+      expect(capsule.kind).toBe('error')
+      expect(capsule.errorIndices.length).toBeLessThan(capsule.turnCount)
+      for (const tick of capsule.errorTicks!) {
+        expect(tick.offsetPercent).toBeGreaterThanOrEqual(0)
+        expect(tick.offsetPercent + tick.widthPercent).toBeLessThanOrEqual(
+          100.0001
+        )
+      }
+    }
+    const pureErrorCapsules = mixedCapsules.filter(
+      c => c.kind === 'error' && c.errorIndices.length === c.turnCount
+    )
+    for (const pure of pureErrorCapsules) {
+      expect(pure.errorTicks).toBeUndefined()
+    }
   })
 })

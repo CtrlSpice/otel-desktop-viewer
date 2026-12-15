@@ -9871,9 +9871,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ],
     }
 
+    const onRequestCaseSteps = vi.fn()
     const view = renderWithContexts(EvalRunTree, {
       run: multiTrialDetail,
       runColor: '#68a5d5',
+      onRequestCaseSteps,
     })
 
     const grid = screen.getByRole('treegrid', {
@@ -9915,10 +9917,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'Trial 2 · 7 steps (error)'
     )
     expect(trialSegs[0]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(trialSegs[1]!.style.getPropertyValue('--bar-color')).toBe(
-      'var(--color-error)'
-    )
+    expect(trialSegs[1]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
     expect(trialSegs[1]).toHaveClass('eval-steps-bar__seg--error')
+    expect(
+      trialSegs[1]!.querySelectorAll('.eval-steps-bar__tick')
+    ).toHaveLength(1)
     expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
       '10'
     )
@@ -9954,6 +9957,50 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         el.classList.contains('phase-capsule--error') ? 'error' : 'tool'
       )
     ).toEqual(['tool', 'error', 'tool'])
+
+    // Clicking unhydrated error capsule triggers hydration and selects the failed turn once hydrated.
+    await fireEvent.click(trial2Capsules[1]!)
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(
+      'run-level2-bars',
+      'case-multi-bar'
+    )
+    const templateStep = baseDetail.cases[0]!.results[0]!.steps[0]!
+    const hydratedMultiTrialDetail: EvalRunDetail = {
+      ...multiTrialDetail,
+      cases: [
+        {
+          ...multiTrialDetail.cases[0]!,
+          results: [
+            multiTrialDetail.cases[0]!.results[0]!,
+            {
+              ...multiTrialDetail.cases[0]!.results[1]!,
+              steps: Array.from({ length: 7 }, (_, idx) => ({
+                ...templateStep,
+                id: `m2-st-${idx}`,
+                ordinal: idx,
+                kind: idx === 3 ? 'tool' : 'model',
+                name: idx === 3 ? 'bash' : 'gpt-5',
+                hasError: idx === 3,
+                errorMessage: idx === 3 ? 'boom' : null,
+              })),
+            },
+          ],
+        },
+      ],
+    }
+    await view.rerender({
+      component: EvalRunTree,
+      componentProps: {
+        run: hydratedMultiTrialDetail,
+        runColor: '#68a5d5',
+        onRequestCaseSteps,
+      },
+    })
+    expect(
+      grid.querySelector(
+        'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-2:step:m2-st-3"]'
+      )
+    ).toHaveAttribute('aria-selected', 'true')
 
     view.unmount()
 

@@ -30,11 +30,12 @@ import {
 } from './eval-format'
 import {
   atomicTraceRef,
+  buildCombinedErrorTicks,
   collectVisibleEvalStepNodes,
   formatEvalTurnRowLabel,
-  isEvalStepFailed,
   resolveTurnRowInputPreview,
   summarizeEvalTurnMetrics,
+  type CombinedErrorTickPart,
   type EvalTraceRef,
   type StepsAggregateSegment,
   type VisibleEvalStepNode,
@@ -61,6 +62,7 @@ import {
   extractCaseMetadataMap,
   graderHasPassRule,
   isFiniteEvalNumber,
+  resultHasStepError,
   resultOutcomeDot,
   resultTurnCount,
   sumCaseCost,
@@ -2470,10 +2472,7 @@ function entryHasStepError(entry: EvalCompareCaseEntry): boolean {
     entry.stepErrorCount > 0 ||
     entry.hasToolError ||
     entry.evalCase.hasError ||
-    entry.evalCase.results.some(
-      res =>
-        res.hasError || res.hasToolError || res.steps.some(isEvalStepFailed)
-    )
+    entry.evalCase.results.some(resultHasStepError)
   )
 }
 
@@ -2671,11 +2670,27 @@ export function buildEvalCompareTreeRows(
         const segRunColor =
           runColors.get(run.id) ?? defaultEvalRunColor(run.id, theme, run.model)
         const segHasError = entryHasStepError(entry)
+        const tickParts: CombinedErrorTickPart[] = []
+        for (const res of entry.evalCase.results) {
+          const weight = resultTurnCount(res)
+          if (weight <= 0) continue
+          tickParts.push({
+            weight,
+            options: {
+              turnCount: weight,
+              turnMask: res.turnMask,
+              stepCount: res.stepCount,
+              steps: res.steps,
+              hasErrorFallback: resultHasStepError(res),
+            },
+          })
+        }
         caseStepSegments.push({
           id: run.id,
           stepCount: entry.stepCount,
           color: segRunColor,
           hasError: segHasError,
+          errorTicks: buildCombinedErrorTicks(tickParts),
           tooltip: `${runLabel} · ${entry.stepCount} ${entry.stepCount === 1 ? 'step' : 'steps'}${segHasError ? ' (error)' : ''}`,
         })
       }

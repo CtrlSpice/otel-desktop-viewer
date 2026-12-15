@@ -3474,8 +3474,15 @@ describe('eval-compare pure comparison helpers', () => {
         {
           id: 't-r2',
           stepCount: 3,
-          color: 'var(--color-error)',
+          color: '#caace5',
           hasError: true,
+          errorTicks: [
+            {
+              offsetPercent: (1 / 3) * 100,
+              widthPercent: (1 / 3) * 100,
+              dimmed: false,
+            },
+          ],
           tooltip: 'Trial 2 · 3 steps (error)',
         },
       ],
@@ -4128,5 +4135,107 @@ describe('eval-compare pure comparison helpers', () => {
       hasError: false,
       subtle: false,
     })
+  })
+
+  it('preserves run colours on Compare caseStepSegments and combines multi-trial errorTicks cleanly', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'c-1',
+          sourceCaseID: 'case-ticks',
+          results: [
+            makeResult({
+              id: 'b-r1',
+              repeatIndex: 0,
+              turnCount: 2,
+              stepCount: 2,
+              turnMask: 'tt',
+              hasError: false,
+              hasToolError: false,
+              steps: [],
+            }),
+            makeResult({
+              id: 'b-r2',
+              repeatIndex: 1,
+              turnCount: 6,
+              stepCount: 6,
+              turnMask: 'tEtEta',
+              hasError: false,
+              hasToolError: false,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const cand = makeRun({
+      id: 'run-cand',
+      name: 'cand',
+      cases: [
+        makeCase({
+          id: 'c-2',
+          sourceCaseID: 'case-ticks',
+          results: [
+            makeResult({
+              id: 'c-r1',
+              turnCount: 4,
+              stepCount: 4,
+              turnMask: 'ttta',
+              hasError: false,
+              hasToolError: false,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(base, [cand])
+    const baseEntry = model.rows[0]!.entriesByRunID.get('run-base')!
+    expect(baseEntry.stepCount).toBe(8)
+
+    const rows = buildEvalCompareTreeRows(
+      model,
+      model.rows,
+      new Set(),
+      new Set(),
+      new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ])
+    )
+    const caseRow = rows.find(r => r.id === 'case:c-1')!
+    expect(caseRow.stepsBar?.hasError).toBe(true)
+    expect(caseRow.stepsBar?.segments).toEqual([
+      {
+        id: 'run-base',
+        stepCount: 8,
+        color: '#68a5d5',
+        hasError: true,
+        errorTicks: [
+          {
+            offsetPercent: (3 / 8) * 100,
+            widthPercent: (1 / 8) * 100,
+            dimmed: false,
+          },
+          {
+            offsetPercent: (5 / 8) * 100,
+            widthPercent: (1 / 8) * 100,
+            dimmed: false,
+          },
+        ],
+        tooltip: 'base · 8 steps (error)',
+      },
+      {
+        id: 'run-cand',
+        stepCount: 4,
+        color: '#caace5',
+        hasError: false,
+        errorTicks: [],
+        tooltip: 'cand · 4 steps',
+      },
+    ])
   })
 })

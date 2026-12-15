@@ -48,6 +48,12 @@ export type EvalTurnMetrics = {
 
 export type EvalPhaseCapsuleKind = 'tool' | 'error'
 
+export type StepsErrorTick = {
+  readonly offsetPercent: number
+  readonly widthPercent: number
+  readonly dimmed?: boolean
+}
+
 export type EvalPhaseCapsule = {
   readonly slotIndex: number
   readonly kind: EvalPhaseCapsuleKind
@@ -55,6 +61,7 @@ export type EvalPhaseCapsule = {
   readonly endIndex: number
   readonly turnCount: number
   readonly errorIndices: readonly number[]
+  readonly errorTicks?: readonly StepsErrorTick[]
   readonly hasError: boolean
   readonly dimError: boolean
   readonly selected: boolean
@@ -79,7 +86,13 @@ export type StepsAggregateSegment = {
   readonly stepCount: number
   readonly color: string
   readonly hasError: boolean
+  readonly errorTicks?: readonly StepsErrorTick[]
   readonly tooltip: string
+}
+
+export type CombinedErrorTickPart = {
+  readonly weight: number
+  readonly options: BuildPhaseCapsulesOptions
 }
 
 export type BuildPhaseCapsulesOptions = {
@@ -566,6 +579,35 @@ export function resolveTurnGroupForStep(
   const node = nodeByRootID.get(rootID)
   if (!node) return null
   return { rootStep: node.step, turnSteps: node.turnSteps }
+}
+
+export function resolveTargetTurnStep(
+  steps: readonly EvalStep[],
+  targetIndex: number,
+  stepIDOverride?: string,
+  preferFailed = false
+): EvalStep | null {
+  const groupedNodes = resolveEvalStepTree(steps)
+  if (groupedNodes.length === 0) return null
+  if (stepIDOverride) {
+    const overridden = resolveTurnGroupForStep(steps, stepIDOverride)?.rootStep
+    if (overridden) return overridden
+  }
+  let idx = Math.min(Math.max(0, targetIndex), groupedNodes.length - 1)
+  if (preferFailed) {
+    const node = groupedNodes[idx]
+    const nodeFailed =
+      node !== undefined &&
+      (isEvalStepFailed(node.step) || node.turnSteps.some(isEvalStepFailed))
+    if (!nodeFailed) {
+      const firstFailedIdx = groupedNodes.findIndex(
+        item =>
+          isEvalStepFailed(item.step) || item.turnSteps.some(isEvalStepFailed)
+      )
+      if (firstFailedIdx >= 0) idx = firstFailedIdx
+    }
+  }
+  return groupedNodes[idx]?.step ?? groupedNodes[0]?.step ?? null
 }
 
 export function resolveAncestorTurnIDs(
@@ -1374,6 +1416,102 @@ function buildPhaseCapsuleTooltip(
     : `${rangePrefix} · ${noun}`
 }
 
+type TurnErrorRange = {
+  readonly start: number
+  readonly end: number
+  readonly dimmed: boolean
+}
+
+function collectTurnErrorRanges(
+  turns: readonly PhaseTurnDescriptor[],
+  startIndex: number,
+  endIndex: number
+): TurnErrorRange[] {
+  if (endIndex <= startIndex) return []
+  const ranges: TurnErrorRange[] = []
+  for (let i = startIndex; i < endIndex; i++) {
+    const turn = turns[i]
+    if (!turn?.isError) continue
+    const matched = turn.isMatchedError
+    let j = i + 1
+    while (
+      j < endIndex &&
+      turns[j]?.isError &&
+      turns[j]?.isMatchedError === matched
+    ) {
+      j++
+    }
+    ranges.push({
+      start: i - startIndex,
+      end: j - startIndex,
+      dimmed: !matched,
+    })
+    i = j - 1
+  }
+  return ranges
+}
+
+function collectTurnErrorTicks(
+  turns: readonly PhaseTurnDescriptor[],
+  startIndex: number,
+  endIndex: number
+): StepsErrorTick[] {
+  const total = endIndex - startIndex
+  if (total <= 0) return []
+  const ranges = collectTurnErrorRanges(turns, startIndex, endIndex)
+  const ticks: StepsErrorTick[] = []
+  for (const range of ranges) {
+    ticks.push({
+      offsetPercent: (range.start / total) * 100,
+      widthPercent: ((range.end - range.start) / total) * 100,
+      dimmed: range.dimmed,
+    })
+  }
+  return ticks
+}
+
+export function buildPhaseErrorTicks(
+  options: BuildPhaseCapsulesOptions
+): StepsErrorTick[] {
+  const turns = buildPhaseTurnDescriptors(options)
+  if (turns.length === 0) return []
+  return collectTurnErrorTicks(turns, 0, turns.length)
+}
+
+export function buildCombinedErrorTicks(
+  parts: readonly CombinedErrorTickPart[]
+): StepsErrorTick[] {
+  let totalWeight = 0
+  for (const part of parts) {
+    if (Number.isFinite(part.weight) && part.weight > 0) {
+      totalWeight += part.weight
+    }
+  }
+  if (totalWeight <= 0) return []
+
+  const ticks: StepsErrorTick[] = []
+  let weightOffset = 0
+  for (const part of parts) {
+    if (!Number.isFinite(part.weight) || part.weight <= 0) continue
+    const turns = buildPhaseTurnDescriptors(part.options)
+    const turnTotal = turns.length
+    if (turnTotal > 0) {
+      for (const range of collectTurnErrorRanges(turns, 0, turnTotal)) {
+        const startWeight =
+          weightOffset + (range.start / turnTotal) * part.weight
+        const spanWeight = ((range.end - range.start) / turnTotal) * part.weight
+        ticks.push({
+          offsetPercent: (startWeight / totalWeight) * 100,
+          widthPercent: (spanWeight / totalWeight) * 100,
+          dimmed: range.dimmed,
+        })
+      }
+    }
+    weightOffset += part.weight
+  }
+  return ticks
+}
+
 export function buildPhaseCapsules(
   options: BuildPhaseCapsulesOptions
 ): EvalPhaseCapsule[] {
@@ -1393,18 +1531,32 @@ export function buildPhaseCapsules(
       selectedIndex !== null &&
       selectedIndex >= run.startIndex &&
       selectedIndex < run.endIndex
-    capsules.push({
+    const turnCount = run.endIndex - run.startIndex
+    const hasMixedError = hasError && run.errorIndices.length < turnCount
+    const baseCapsule: EvalPhaseCapsule = {
       slotIndex: i,
       kind: run.kind,
       startIndex: run.startIndex,
       endIndex: run.endIndex,
-      turnCount: run.endIndex - run.startIndex,
+      turnCount,
       errorIndices: run.errorIndices,
       hasError,
       dimError,
       selected,
       tooltip: buildPhaseCapsuleTooltip(run, turns),
-    })
+    }
+    capsules.push(
+      hasMixedError
+        ? {
+            ...baseCapsule,
+            errorTicks: collectTurnErrorTicks(
+              turns,
+              run.startIndex,
+              run.endIndex
+            ),
+          }
+        : baseCapsule
+    )
   }
   return capsules
 }

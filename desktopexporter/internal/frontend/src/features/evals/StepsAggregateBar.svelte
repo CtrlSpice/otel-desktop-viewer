@@ -52,33 +52,21 @@
       bind:this={trackEl}
       class="eval-steps-bar"
       class:eval-steps-bar--contiguous={contiguous}
+      style:--seg-count={segments.length}
       role="group"
       aria-label={groupLabel}
     >
       {#each segments as seg, idx (seg.id)}
-        {@const breakLeft =
-          contiguous &&
-          idx > 0 &&
-          (seg.hasError || Boolean(segments[idx - 1]?.hasError))}
-        {@const roundLeft =
-          !contiguous ||
-          idx === 0 ||
-          seg.hasError ||
-          Boolean(segments[idx - 1]?.hasError)}
-        {@const roundRight =
-          !contiguous ||
-          idx === segments.length - 1 ||
-          seg.hasError ||
-          Boolean(segments[idx + 1]?.hasError)}
+        {@const roundLeft = !contiguous || idx === 0}
+        {@const roundRight = !contiguous || idx === segments.length - 1}
         <button
           type="button"
           class="eval-steps-bar__seg"
           class:eval-steps-bar__seg--error={seg.hasError}
-          class:eval-steps-bar__seg--break-left={breakLeft}
           class:eval-steps-bar__seg--round-left={roundLeft}
           class:eval-steps-bar__seg--round-right={roundRight}
           data-steps-segment-id={seg.id}
-          style:flex={`${Math.max(1, seg.stepCount)} 1 ${seg.hasError ? 8 : 4}px`}
+          style:flex={`${Math.max(1, seg.stepCount)} 1 0%`}
           style:--bar-color={seg.color}
           tabindex={idx === Math.min(focusedIdx, segments.length - 1) ? 0 : -1}
           aria-label={seg.tooltip}
@@ -94,6 +82,18 @@
           }}
         >
           <SpanBar offsetPercent={0} widthPercent={100} />
+          {#if seg.errorTicks && seg.errorTicks.length > 0}
+            <span class="eval-steps-bar__ticks" aria-hidden="true">
+              {#each seg.errorTicks as tick}
+                <span
+                  class="eval-steps-bar__tick"
+                  class:eval-steps-bar__tick--dimmed={Boolean(tick.dimmed)}
+                  style:--tick-left={`${tick.offsetPercent}%`}
+                  style:--tick-width={`${tick.widthPercent}%`}
+                ></span>
+              {/each}
+            </span>
+          {/if}
         </button>
       {/each}
     </div>
@@ -105,15 +105,17 @@
 
   .eval-steps-bar {
     --waterfall-bar-height: 0.5rem;
+    --seg-gap: 2px;
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: var(--seg-gap);
     width: 100%;
-    min-width: max-content;
+    min-width: 0;
     height: var(--table-row-h, 2.25rem);
   }
 
   .eval-steps-bar--contiguous {
+    --seg-gap: 0px;
     gap: 0;
   }
 
@@ -121,7 +123,16 @@
     position: relative;
     display: block;
     height: var(--waterfall-bar-height, 0.5rem);
-    min-width: 4px;
+    min-width: min(
+      var(--eval-error-tick-min-w, 3px),
+      max(
+        0px,
+        calc(
+          (100% - (var(--seg-count, 1) - 1) * var(--seg-gap, 0px)) /
+            var(--seg-count, 1)
+        )
+      )
+    );
     padding: 0;
     border: 0;
     border-radius: 9999px;
@@ -129,17 +140,9 @@
     cursor: pointer;
   }
 
-  .eval-steps-bar__seg--error {
-    min-width: 8px;
-  }
-
   .eval-steps-bar--contiguous .eval-steps-bar__seg,
   .eval-steps-bar--contiguous .eval-steps-bar__seg :global(.span-bar) {
     border-radius: 0;
-  }
-
-  .eval-steps-bar--contiguous .eval-steps-bar__seg--break-left {
-    margin-left: 2px;
   }
 
   .eval-steps-bar--contiguous .eval-steps-bar__seg--round-left,
@@ -170,13 +173,14 @@
   }
 
   .eval-steps-bar__seg:focus-visible {
-    z-index: 2;
+    z-index: 3;
     outline: 2px solid var(--color-primary);
     outline-offset: 1px;
   }
 
   @media (hover: hover) {
-    .eval-steps-bar__seg:hover :global(.span-bar) {
+    .eval-steps-bar__seg:hover :global(.span-bar),
+    .eval-steps-bar__seg:hover :global(.eval-steps-bar__ticks) {
       filter: brightness(1.18);
     }
   }

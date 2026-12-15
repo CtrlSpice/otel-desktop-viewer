@@ -11,6 +11,7 @@ import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsP
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import {
   atomicTraceRef,
+  buildPhaseErrorTicks,
   collectVisibleEvalStepNodes,
   formatEvalTurnRowLabel,
   isEvalStepFailed,
@@ -394,6 +395,17 @@ export function caseTopLevelStepCount(tc: EvalCase): number {
   return total
 }
 
+export function resultHasStepError(
+  res: Pick<EvalResult, 'hasToolError' | 'hasError' | 'turnMask' | 'steps'>
+): boolean {
+  return Boolean(
+    res.hasToolError ||
+    res.hasError ||
+    res.turnMask?.includes('E') ||
+    res.steps.some(isEvalStepFailed)
+  )
+}
+
 export function buildTrialStepSegments(
   results: readonly EvalResult[],
   runColor: string
@@ -404,17 +416,19 @@ export function buildTrialStepSegments(
     const trialSteps = resultTurnCount(res)
     if (trialSteps <= 0) continue
     const ordinal = (res.repeatIndex ?? rIdx) + 1
-    const hasError = Boolean(
-      res.hasToolError ||
-      res.hasError ||
-      res.turnMask?.includes('E') ||
-      res.steps.some(isEvalStepFailed)
-    )
+    const hasError = resultHasStepError(res)
     segments.push({
       id: res.id,
       stepCount: trialSteps,
-      color: hasError ? 'var(--color-error)' : runColor,
+      color: runColor,
       hasError,
+      errorTicks: buildPhaseErrorTicks({
+        turnCount: trialSteps,
+        turnMask: res.turnMask,
+        stepCount: res.stepCount,
+        steps: res.steps,
+        hasErrorFallback: hasError,
+      }),
       tooltip: `Trial ${ordinal} · ${trialSteps} ${trialSteps === 1 ? 'step' : 'steps'}${hasError ? ' (error)' : ''}`,
     })
   }
@@ -1549,12 +1563,7 @@ export function buildEvalTreeRows(
     let totalCaseSteps = 0
     for (const sc of caseStepCounts) totalCaseSteps += sc
     const caseHasStepError =
-      tc.hasError ||
-      tc.hasToolError ||
-      tc.results.some(
-        res =>
-          res.hasError || res.hasToolError || res.steps.some(isEvalStepFailed)
-      )
+      tc.hasError || tc.hasToolError || tc.results.some(resultHasStepError)
     const repeatSegments =
       hasRepeats && totalCaseSteps > 0
         ? buildTrialStepSegments(tc.results, runColor)

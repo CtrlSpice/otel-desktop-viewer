@@ -4577,7 +4577,7 @@ describe('EvalDetails component', () => {
     ]
     expect(buttons).toHaveLength(3)
     expect(buttons[0]).toHaveClass('phase-capsule--tool')
-    expect(buttons[0]!.style.flex).toContain('3 1 8px')
+    expect(buttons[0]!.style.flex).toContain('3 1 0%')
     expect(buttons[0]).toHaveAttribute('aria-label', 'Turns 1 to 3 · 3 turns')
 
     expect(buttons[1]).toHaveClass(
@@ -4585,11 +4585,11 @@ describe('EvalDetails component', () => {
       'seg-pill--err',
       'seg-pill--err-muted'
     )
-    expect(buttons[1]!.style.flex).toContain('1 1 8px')
+    expect(buttons[1]!.style.flex).toContain('1 1 0%')
     expect(buttons[1]).toHaveAttribute('aria-label', 'Turn 4 · Failed turn')
 
     expect(buttons[2]).toHaveClass('phase-capsule--tool')
-    expect(buttons[2]!.style.flex).toContain('3 1 8px')
+    expect(buttons[2]!.style.flex).toContain('3 1 0%')
     expect(buttons[2]).toHaveAttribute('aria-label', 'Turns 5 to 7 · 3 turns')
 
     buttons[0]!.focus()
@@ -4612,6 +4612,39 @@ describe('EvalDetails component', () => {
     )
 
     view.unmount()
+
+    // Coalesced mixed error capsule keeps run-colour backdrop via phase-capsule--mixed-error and overlays scoped errorTicks.
+    const mixedView = renderWithContexts(StepsBarcode, {
+      variant: 'left',
+      turnCount: 10,
+      turnMask: 'tEtEtEtEtE',
+      stepCount: 10,
+      maxSteps: 10,
+      steps: [],
+      unhydratedErrorOrders: [1, 3, 5, 7, 9],
+      matchedUnhydratedErrorOrders: new Set([3]),
+      runColor: '#68a5d5',
+      groupLabel: 'Turns for mixed capsules',
+    })
+    const mixedTrack = screen.getByRole('group', {
+      name: 'Turns for mixed capsules',
+    })
+    const mixedCapsules = [
+      ...mixedTrack.querySelectorAll<HTMLButtonElement>('button.phase-capsule'),
+    ]
+    const mixedButtons = mixedCapsules.filter(btn =>
+      btn.classList.contains('phase-capsule--mixed-error')
+    )
+    expect(mixedButtons.length).toBeGreaterThan(0)
+    for (const btn of mixedButtons) {
+      expect(btn).toHaveClass('seg-pill--err')
+      const ticks = btn.querySelectorAll('.eval-steps-bar__tick')
+      expect(ticks.length).toBeGreaterThan(0)
+    }
+    expect(
+      mixedTrack.querySelectorAll('.eval-steps-bar__tick--dimmed').length
+    ).toBeGreaterThan(0)
+    mixedView.unmount()
   })
 
   it('renders CompareDetailRunPicker in Result with only solo run options and emits onSelectCompareRun without toggling disclosure', async () => {
