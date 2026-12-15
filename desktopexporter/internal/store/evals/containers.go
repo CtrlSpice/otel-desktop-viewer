@@ -38,6 +38,7 @@ const (
 	maxArchiveTotalBytes           int64  = 512 << 20
 	maxHarborVisitedNodes          int    = 50_000
 	maxHarborArtifactBytes         int64  = 64 << 20
+	maxHarborRewardDetailsBytes    int64  = 1 << 20
 	maxHarborTotalArtifactBytes    int64  = 512 << 20
 	maxHarborBatchRawBytes         int64  = 16 << 20
 	maxHarborBatchDecodedBytes     int64  = 64 << 20
@@ -296,6 +297,7 @@ type HarborTrialFiles struct {
 	SubagentTrajectories map[string]Value
 	RewardJSON           Value
 	RewardText           *string
+	RewardDetails        Value
 	RowDecodeError       error
 }
 
@@ -646,7 +648,7 @@ func streamHarborDirWithLimits(
 	tracker := newHarborReadTracker(limits)
 
 	if plan.singleRootTrial {
-		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, plan.absRoot, ".", filepath.Base(plan.absRoot), plan.dirFiles["."], plan.dirModTimes["."], tracker)
+		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, plan.absRoot, ".", filepath.Base(plan.absRoot), plan.dirFiles["."], plan.dirModTimes["."], tracker, true)
 		if tErr != nil {
 			return tErr
 		}
@@ -742,7 +744,7 @@ func streamHarborJob(
 			if job.relDir != "." && strings.HasPrefix(relDir, job.relDir+"/") {
 				relWithinJob = strings.TrimPrefix(relDir, job.relDir+"/")
 			}
-			trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, path.Base(relDir), plan.dirFiles[relDir], plan.dirModTimes[relDir], tracker)
+			trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, path.Base(relDir), plan.dirFiles[relDir], plan.dirModTimes[relDir], tracker, true)
 			if tErr != nil {
 				return tErr
 			}
@@ -801,7 +803,7 @@ func streamHarborJob(
 		}
 		tEntries := plan.dirFiles[relDir]
 		dirName := path.Base(relDir)
-		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, dirName, tEntries, plan.dirModTimes[relDir], tracker)
+		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, dirName, tEntries, plan.dirModTimes[relDir], tracker, false)
 		if tErr != nil {
 			return tErr
 		}
@@ -981,7 +983,7 @@ func streamHarborJob(
 				continue
 			}
 			fullDir := filepath.Join(plan.absRoot, filepath.FromSlash(tp.relDir))
-			trial, rawB, decB, tErr := loadHarborTrialFilesBounded(ctx, fullDir, tp.relWithinJob, path.Base(tp.relDir), plan.dirFiles[tp.relDir], plan.dirModTimes[tp.relDir], tracker)
+			trial, rawB, decB, tErr := loadHarborTrialFilesBounded(ctx, fullDir, tp.relWithinJob, path.Base(tp.relDir), plan.dirFiles[tp.relDir], plan.dirModTimes[tp.relDir], tracker, true)
 			if tErr != nil {
 				return tErr
 			}
@@ -1014,7 +1016,55 @@ func streamHarborJob(
 	return nil
 }
 
-func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time, tracker *harborReadTracker) (HarborTrialFiles, int64, int64, error) {
+func readHarborRewardDetailsFile(verifierDir string, curTrialDecoded int64, tracker *harborReadTracker) (Value, int64, int64) {
+	vInfo, err := os.Lstat(verifierDir)
+	if err != nil || vInfo.Mode()&os.ModeSymlink != 0 || !vInfo.IsDir() {
+		return Unrecorded(), 0, 0
+	}
+	f, info, absPath, err := openRegularFile(filepath.Join(verifierDir, "reward-details.json"))
+	if err != nil {
+		return Unrecorded(), 0, 0
+	}
+	defer f.Close()
+
+	capBytes := maxHarborRewardDetailsBytes
+	if tracker.limits.maxArtifactRaw > 0 && tracker.limits.maxArtifactRaw < capBytes {
+		capBytes = tracker.limits.maxArtifactRaw
+	}
+	_, alreadyCounted := tracker.countedRaw[absPath]
+	if info.Size() > capBytes || (!alreadyCounted && tracker.limits.maxTotalRaw > 0 && info.Size() > tracker.limits.maxTotalRaw-tracker.totalRaw) {
+		return Unrecorded(), 0, 0
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, capBytes+1))
+	if err != nil || int64(len(raw)) > capBytes {
+		return Unrecorded(), 0, 0
+	}
+	rawB := int64(len(raw))
+	if !alreadyCounted && tracker.limits.maxTotalRaw > 0 && rawB > tracker.limits.maxTotalRaw-tracker.totalRaw {
+		return Unrecorded(), 0, 0
+	}
+	val, err := DecodeJSONValue(raw)
+	raw = nil
+	if err != nil {
+		return Unrecorded(), 0, 0
+	}
+	decB := approxDecodedValueBytes(val)
+	if tracker.limits.maxTrialDecoded > 0 && (decB > tracker.limits.maxTrialDecoded || decB > tracker.limits.maxTrialDecoded-curTrialDecoded) {
+		return Unrecorded(), 0, 0
+	}
+	if !isHarborRewardDetails(val) {
+		return Unrecorded(), 0, 0
+	}
+	if err := tracker.accountRawFile(absPath, rawB); err != nil {
+		return Unrecorded(), 0, 0
+	}
+	if alreadyCounted {
+		return val, 0, decB
+	}
+	return val, rawB, decB
+}
+
+func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time, tracker *harborReadTracker, includeRewardDetails bool) (HarborTrialFiles, int64, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return HarborTrialFiles{}, 0, 0, err
 	}
@@ -1115,6 +1165,17 @@ func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName s
 			}
 			trial.RewardText = &txt
 			break
+		}
+	}
+	if includeRewardDetails && entries["verifier/reward-details.json"] {
+		if err := ctx.Err(); err != nil {
+			return HarborTrialFiles{}, 0, 0, err
+		}
+		val, rawB, decB := readHarborRewardDetailsFile(filepath.Join(fullDir, "verifier"), decTotal, tracker)
+		if val.IsRecorded() {
+			trial.RewardDetails = val
+			rawTotal += rawB
+			decTotal += decB
 		}
 	}
 	return trial, rawTotal, decTotal, nil

@@ -8,6 +8,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxHarborRewardDetailsDepth     = 32
+	maxHarborRewardExplanationRunes = 4000
 )
 
 type harborGroupKey struct {
@@ -806,6 +812,10 @@ func mapHarborTrialWithCase(trial HarborTrialFiles, caseInput CaseInput, ordinal
 	)
 
 	grades := extractHarborTrialGrades(res, trial.RewardJSON, trial.RewardText)
+	hasRewardDetails := isHarborRewardDetails(trial.RewardDetails)
+	if hasRewardDetails {
+		applyHarborRewardDetailExplanations(grades, trial.RewardDetails)
+	}
 	status, errMsg := extractHarborStatusAndError(res, agentRes, grades)
 
 	traceID := firstString(
@@ -832,6 +842,9 @@ func mapHarborTrialWithCase(trial HarborTrialFiles, caseInput CaseInput, ordinal
 	}
 	if v := agentRes.NonNullField("metadata"); v.IsRecorded() {
 		extrasMap["agent_metadata"] = v
+	}
+	if hasRewardDetails {
+		extrasMap["reward_details"] = trial.RewardDetails
 	}
 	var extras Value
 	if len(extrasMap) > 0 {
@@ -1730,4 +1743,338 @@ func copyWithoutKeys(m map[string]Value, excluded ...string) Value {
 		return Unrecorded()
 	}
 	return MapValue(out)
+}
+
+func isFiniteRewardNumber(v Value) (float64, bool) {
+	f, ok := v.AsFloat64()
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func isHarborRewardDetails(v Value) bool {
+	m, ok := v.AsMap()
+	if !ok || len(m) == 0 {
+		return false
+	}
+	for k, child := range m {
+		if k == "" || !isHarborRewardDetailNode(child, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHarborRewardDetailNode(v Value, depth int) bool {
+	if depth > maxHarborRewardDetailsDepth {
+		return false
+	}
+	if arr, ok := v.AsArray(); ok {
+		if len(arr) == 0 {
+			return false
+		}
+		for _, item := range arr {
+			if !isHarborRewardLeaf(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return isHarborRewardLeaf(v) || isHarborRewardGroup(v, depth)
+}
+
+func isHarborRewardLeaf(v Value) bool {
+	m, ok := v.AsMap()
+	if !ok {
+		return false
+	}
+	kindVal, hasKind := m["kind"]
+	if !hasKind || !kindVal.IsRecorded() {
+		return false
+	}
+	kind, ok := kindVal.AsString()
+	if !ok || kind == "group" {
+		return false
+	}
+	scoreVal, hasScore := m["score"]
+	if !hasScore || !scoreVal.IsRecorded() {
+		return false
+	}
+	if _, ok := isFiniteRewardNumber(scoreVal); !ok {
+		return false
+	}
+	critVal, hasCrit := m["criteria"]
+	if !hasCrit || !critVal.IsRecorded() {
+		return false
+	}
+	criteria, ok := critVal.AsArray()
+	if !ok {
+		return false
+	}
+	for _, item := range criteria {
+		if !isHarborRewardCriterion(item) {
+			return false
+		}
+	}
+	if warnVal, hasWarn := m["warnings"]; hasWarn && warnVal.IsRecorded() && warnVal.Kind() != KindNull {
+		warns, ok := warnVal.AsArray()
+		if !ok {
+			return false
+		}
+		for _, w := range warns {
+			if w.Kind() != KindString {
+				return false
+			}
+		}
+	}
+	if joVal, hasJO := m["judge_output"]; hasJO && joVal.IsRecorded() && joVal.Kind() != KindNull {
+		if joVal.Kind() != KindString {
+			return false
+		}
+	}
+	return true
+}
+
+func isHarborRewardCriterion(v Value) bool {
+	m, ok := v.AsMap()
+	if !ok {
+		return false
+	}
+	nameVal, hasName := m["name"]
+	if !hasName || !nameVal.IsRecorded() {
+		return false
+	}
+	if _, ok := nameVal.AsString(); !ok {
+		return false
+	}
+	valVal, hasVal := m["value"]
+	if !hasVal || !valVal.IsRecorded() {
+		return false
+	}
+	if _, ok := isFiniteRewardNumber(valVal); !ok {
+		return false
+	}
+	weightVal, hasWeight := m["weight"]
+	if !hasWeight || !weightVal.IsRecorded() {
+		return false
+	}
+	if _, ok := isFiniteRewardNumber(weightVal); !ok {
+		return false
+	}
+	for _, optKey := range []string{"description", "error", "reasoning"} {
+		if optVal, exists := m[optKey]; exists && optVal.IsRecorded() && optVal.Kind() != KindNull {
+			if optVal.Kind() != KindString {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHarborRewardGroup(v Value, depth int) bool {
+	m, ok := v.AsMap()
+	if !ok {
+		return false
+	}
+	kindVal, hasKind := m["kind"]
+	if !hasKind || !kindVal.IsRecorded() {
+		return false
+	}
+	kind, ok := kindVal.AsString()
+	if !ok || kind != "group" {
+		return false
+	}
+	scoreVal, hasScore := m["score"]
+	if !hasScore || !scoreVal.IsRecorded() {
+		return false
+	}
+	if _, ok := isFiniteRewardNumber(scoreVal); !ok {
+		return false
+	}
+	aggVal, hasAgg := m["aggregation"]
+	if !hasAgg || !aggVal.IsRecorded() {
+		return false
+	}
+	if _, ok := aggVal.AsString(); !ok {
+		return false
+	}
+	if threshVal, hasThresh := m["threshold"]; hasThresh && threshVal.IsRecorded() && threshVal.Kind() != KindNull {
+		if _, ok := isFiniteRewardNumber(threshVal); !ok {
+			return false
+		}
+	}
+	compVal, hasComp := m["components"]
+	if !hasComp || !compVal.IsRecorded() {
+		return false
+	}
+	comps, ok := compVal.AsArray()
+	if !ok {
+		return false
+	}
+	for _, comp := range comps {
+		cm, ok := comp.AsMap()
+		if !ok {
+			return false
+		}
+		cName, hasName := cm["name"]
+		if !hasName || !cName.IsRecorded() {
+			return false
+		}
+		if _, ok := cName.AsString(); !ok {
+			return false
+		}
+		cWeight, hasWeight := cm["weight"]
+		if !hasWeight || !cWeight.IsRecorded() {
+			return false
+		}
+		if _, ok := isFiniteRewardNumber(cWeight); !ok {
+			return false
+		}
+		cDetail, hasDetail := cm["detail"]
+		if !hasDetail || !cDetail.IsRecorded() {
+			return false
+		}
+		if !isHarborRewardDetailNode(cDetail, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func joinRewardPrefix(prefix, part string) string {
+	prefix = strings.TrimSpace(prefix)
+	part = strings.TrimSpace(part)
+	if prefix == "" {
+		return part
+	}
+	if part == "" {
+		return prefix
+	}
+	return prefix + " / " + part
+}
+
+func prefixLabel(prefix, text string) string {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return text
+	}
+	return prefix + ": " + text
+}
+
+func formatHarborRewardDetailExplanation(detail Value) *string {
+	var lines []string
+	var walk func(node Value, prefix string, depth int)
+	walk = func(node Value, prefix string, depth int) {
+		if depth > maxHarborRewardDetailsDepth {
+			return
+		}
+		if arr, ok := node.AsArray(); ok {
+			if len(arr) == 1 {
+				walk(arr[0], prefix, depth)
+			} else {
+				for i, item := range arr {
+					walk(item, joinRewardPrefix(prefix, fmt.Sprintf("[%d]", i)), depth)
+				}
+			}
+			return
+		}
+		m, ok := node.AsMap()
+		if !ok {
+			return
+		}
+		kind, _ := m["kind"].AsString()
+		if kind == "group" {
+			comps, _ := m["components"].AsArray()
+			for _, comp := range comps {
+				cm, ok := comp.AsMap()
+				if !ok {
+					continue
+				}
+				compName, _ := cm["name"].AsString()
+				walk(cm["detail"], joinRewardPrefix(prefix, compName), depth+1)
+			}
+			return
+		}
+
+		if warns, ok := m["warnings"].AsArray(); ok {
+			for _, wVal := range warns {
+				if w, ok := wVal.AsString(); ok {
+					w = strings.TrimSpace(w)
+					if w != "" {
+						lines = append(lines, prefixLabel(prefix, "warning: "+w))
+					}
+				}
+			}
+		}
+
+		wroteCriterionText := false
+		if criteria, ok := m["criteria"].AsArray(); ok {
+			for _, cVal := range criteria {
+				cm, ok := cVal.AsMap()
+				if !ok {
+					continue
+				}
+				reasoningStr, _ := cm["reasoning"].AsString()
+				reasoning := strings.TrimSpace(reasoningStr)
+				errStr, _ := cm["error"].AsString()
+				errText := strings.TrimSpace(errStr)
+				if reasoning == "" && errText == "" {
+					continue
+				}
+				wroteCriterionText = true
+				critName, _ := cm["name"].AsString()
+				critVal, _ := cm["value"].AsFloat64()
+				label := fmt.Sprintf("%s (%s)", joinRewardPrefix(prefix, critName), strconv.FormatFloat(critVal, 'f', -1, 64))
+				if reasoning != "" {
+					lines = append(lines, label+": "+reasoning)
+				}
+				if errText != "" {
+					lines = append(lines, label+" error: "+errText)
+				}
+			}
+		}
+
+		if !wroteCriterionText {
+			if joStr, ok := m["judge_output"].AsString(); ok {
+				judgeOutput := strings.TrimSpace(joStr)
+				if judgeOutput != "" {
+					lines = append(lines, prefixLabel(prefix, judgeOutput))
+				}
+			}
+		}
+	}
+
+	walk(detail, "", 0)
+	text := strings.TrimSpace(strings.Join(lines, "\n"))
+	if text == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(text) > maxHarborRewardExplanationRunes {
+		runes := []rune(text)
+		text = string(runes[:maxHarborRewardExplanationRunes-1]) + "…"
+	}
+	return &text
+}
+
+func applyHarborRewardDetailExplanations(grades []GradeInput, details Value) {
+	m, ok := details.AsMap()
+	if !ok {
+		return
+	}
+	for i := range grades {
+		if grades[i].Name == nil || *grades[i].Name == "" {
+			continue
+		}
+		if grades[i].Explanation != nil && strings.TrimSpace(*grades[i].Explanation) != "" {
+			continue
+		}
+		entry, exists := m[*grades[i].Name]
+		if !exists {
+			continue
+		}
+		if exp := formatHarborRewardDetailExplanation(entry); exp != nil {
+			grades[i].Explanation = exp
+		}
+	}
 }
