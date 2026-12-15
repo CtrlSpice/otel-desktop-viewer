@@ -1103,7 +1103,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toHaveCount(0)
   const compareColsBtn = page
     .getByRole('region', { name: 'Evaluation comparison', exact: true })
-    .getByRole('button', { name: 'Columns' })
+    .getByRole('button', { name: 'Columns', exact: true })
   await compareColsBtn.click()
   await page
     .getByRole('group', { name: 'Tree columns' })
@@ -1226,7 +1226,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(roundnessGeom.navTabRadius).toBe(8)
 
   // Single-family runs retain identical family colour across legend, scatter, Base picker, tree gutter, and Detail swatches,
-  // while Base tinted cards use a softer --eval-run-tint-pct than Target cards in both light and dark schemes.
+  // while Base and Target tinted cards share the same --eval-run-tint-pct in both light and dark schemes.
   const readCompareColorAndTint = async () =>
     page.evaluate(
       ({ baseID, targetID, thirdID }) => {
@@ -1315,12 +1315,12 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(initialColorAndTint.baseSwatch).toBe(initialColorAndTint.legendColor)
   expect(initialColorAndTint.targetSwatch).toBe(initialColorAndTint.legendColor)
   expect(initialColorAndTint.baseTintPct).toBe(
-    initialColorAndTint.scheme === 'light' ? '3%' : '3.5%'
+    initialColorAndTint.scheme === 'light' ? '6.25%' : '7.5%'
   )
   expect(initialColorAndTint.targetTintPct).toBe(
     initialColorAndTint.scheme === 'light' ? '6.25%' : '7.5%'
   )
-  expect(initialColorAndTint.baseBg).not.toBe(initialColorAndTint.targetBg)
+  expect(initialColorAndTint.baseBg).toBe(initialColorAndTint.targetBg)
 
   const flippedScheme =
     initialColorAndTint.scheme === 'light' ? 'dark' : 'light'
@@ -1328,12 +1328,12 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   const flippedColorAndTint = await readCompareColorAndTint()
   expect(flippedColorAndTint.scheme).toBe(flippedScheme)
   expect(flippedColorAndTint.baseTintPct).toBe(
-    flippedScheme === 'light' ? '3%' : '3.5%'
+    flippedScheme === 'light' ? '6.25%' : '7.5%'
   )
   expect(flippedColorAndTint.targetTintPct).toBe(
     flippedScheme === 'light' ? '6.25%' : '7.5%'
   )
-  expect(flippedColorAndTint.baseBg).not.toBe(flippedColorAndTint.targetBg)
+  expect(flippedColorAndTint.baseBg).toBe(flippedColorAndTint.targetBg)
   await page.emulateMedia({
     colorScheme: initialColorAndTint.scheme === 'light' ? 'light' : 'dark',
   })
@@ -2735,7 +2735,9 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
   await compareDetails
     .getByRole('button', { name: 'Selected model run-4' })
     .click()
-  await compareDetails.getByRole('button', { name: 'run-2' }).click()
+  await compareDetails
+    .getByRole('button', { name: 'run-2', exact: true })
+    .click()
   await expect(
     compareDetails.getByRole('button', { name: 'Selected model run-2' })
   ).toBeVisible()
