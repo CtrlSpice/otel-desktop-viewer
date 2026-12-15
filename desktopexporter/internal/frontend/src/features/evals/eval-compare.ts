@@ -2676,12 +2676,14 @@ export function buildEvalCompareTreeRows(
           if (weight <= 0) continue
           tickParts.push({
             weight,
+            resultID: res.id,
             options: {
               turnCount: weight,
               turnMask: res.turnMask,
               stepCount: res.stepCount,
               steps: res.steps,
               hasErrorFallback: resultHasStepError(res),
+              resultID: res.id,
             },
           })
         }

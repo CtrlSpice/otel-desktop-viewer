@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { tick } from 'svelte'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalCompareTree from './EvalCompareTree.svelte'
@@ -592,7 +593,7 @@ describe('EvalCompareTree', () => {
     ).toContain('#caace5')
     expect(
       toolStepRow.querySelector('.gutter')?.getAttribute('style')
-    ).toContain('#caace5')
+    ).toContain('var(--color-error)')
     expect(modelStepRow.textContent).not.toContain('model')
     expect(toolStepRow.textContent).not.toContain('tool')
     // Leading empty columns (Steps, reward, Pass^k) collapse cleanly via colspan on cell 0, while populated right metrics keep exact columns.
@@ -4939,5 +4940,286 @@ describe('EvalCompareTree', () => {
     ])
 
     view.unmount()
+  })
+
+  it('colours only failed leaf step dots red, centres and focuses jumped rows, and jumps to failing tool steps from hydrated and unhydrated error ticks', async () => {
+    const parentTurn = makeStep({
+      id: 'st-parent',
+      ordinal: 0,
+      kind: 'model',
+      name: 'subagent',
+      hasError: true,
+      errorMessage: 'child failed',
+    })
+    const leafCleanTurn = makeStep({
+      id: 'st-leaf-ok',
+      ordinal: 1,
+      parentStepID: 'st-parent',
+      kind: 'model',
+      name: 'gpt-5',
+    })
+    const leafFailTurn = makeStep({
+      id: 'st-leaf-fail',
+      ordinal: 2,
+      parentStepID: 'st-parent',
+      kind: 'model',
+      name: 'gpt-5',
+    })
+    const leafFailTool = makeStep({
+      id: 'st-leaf-tool-fail',
+      ordinal: 3,
+      turnStepID: 'st-leaf-fail',
+      kind: 'tool',
+      name: 'bash',
+      hasError: true,
+      errorMessage: 'exit 1',
+    })
+
+    const baseRun = makeRun(
+      'run-base',
+      'base',
+      [
+        makeCase({
+          id: 'c-1',
+          sourceCaseID: 'c-1',
+          name: 'case-hydrated',
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'r-b-1',
+              hasError: true,
+              stepCount: 4,
+              turnCount: 3,
+              turnMask: 'EtE',
+              steps: [parentTurn, leafCleanTurn, leafFailTurn, leafFailTool],
+              grades: [
+                makeGrade({
+                  id: 'g-b-1',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2',
+          sourceCaseID: 'c-2',
+          name: 'case-unhydrated',
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'r-b-2',
+              hasError: true,
+              stepCount: 2,
+              turnCount: 2,
+              turnMask: 'tE',
+              steps: [],
+              grades: [
+                makeGrade({
+                  id: 'g-b-2',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+      { model: 'gpt-5' }
+    )
+    const candRun = makeRun(
+      'run-cand',
+      'cand',
+      [
+        makeCase({
+          id: 'c-1-cand',
+          sourceCaseID: 'c-1',
+          name: 'case-hydrated',
+          results: [
+            makeResult({
+              id: 'r-c-1',
+              stepCount: 1,
+              turnCount: 1,
+              steps: [makeStep({ id: 'st-c-ok', ordinal: 0, kind: 'model' })],
+              grades: [
+                makeGrade({
+                  id: 'g-c-1',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2-cand',
+          sourceCaseID: 'c-2',
+          name: 'case-unhydrated',
+          results: [
+            makeResult({
+              id: 'r-c-2',
+              stepCount: 1,
+              turnCount: 1,
+              steps: [],
+              grades: [
+                makeGrade({
+                  id: 'g-c-2',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+      { model: 'claude-sonnet' }
+    )
+
+    const onFocusFailedStep = vi.fn()
+    const onRequestCaseSteps = vi.fn()
+    const scrollSpy = vi.fn()
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollSpy
+
+    try {
+      const view = renderWithContexts(EvalCompareTree, {
+        baseRun,
+        targetRuns: [candRun],
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-cand', '#caace5'],
+        ]),
+        onFocusFailedStep,
+        onRequestCaseSteps,
+      })
+
+      const grid = screen.getByRole('treegrid', {
+        name: 'Evaluation run comparison',
+      })
+      // Error ticks must never render nested <button> elements.
+      expect(
+        grid.querySelectorAll('.eval-steps-bar__ticks button')
+      ).toHaveLength(0)
+
+      // Click the second error tick (turnIndex 2 -> leafFailTurn with failing child tool) on the collapsed case-1 StepsAggregateBar.
+      const case1Row = grid.querySelector<HTMLElement>(
+        'tr[data-eval-compare-row-id="case:c-1"]'
+      )!
+      const case1Ticks = case1Row.querySelectorAll<HTMLElement>(
+        '.eval-steps-bar__tick[data-error-tick-index]'
+      )
+      expect(case1Ticks.length).toBeGreaterThanOrEqual(2)
+      await fireEvent.click(case1Ticks[1]!)
+      await tick()
+
+      const leafFailRow = grid.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-base', 'r-b-1', 'st-leaf-fail')}"]`
+      )!
+      expect(leafFailRow).not.toBeNull()
+      expect(leafFailRow).toHaveAttribute('aria-selected', 'true')
+      expect(document.activeElement).toBe(leafFailRow)
+      expect(scrollSpy).toHaveBeenCalledWith({
+        block: 'center',
+        inline: 'nearest',
+      })
+      expect(onFocusFailedStep).toHaveBeenCalledWith({
+        runID: 'run-base',
+        caseID: 'c-1',
+        resultID: 'r-b-1',
+        stepID: 'st-leaf-tool-fail',
+      })
+
+      // Non-leaf failed parent step hub keeps run colour; failed leaf step dot turns var(--color-error); clean leaf keeps run colour.
+      const parentStepRow = grid.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-base', 'r-b-1', 'st-parent')}"]`
+      )!
+      const leafOkRow = grid.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-base', 'r-b-1', 'st-leaf-ok')}"]`
+      )!
+      expect(
+        parentStepRow.querySelector('.gutter')?.getAttribute('style')
+      ).toContain('#68a5d5')
+      expect(
+        leafOkRow.querySelector('.gutter')?.getAttribute('style')
+      ).toContain('#68a5d5')
+      expect(
+        leafFailRow.querySelector('.gutter')?.getAttribute('style')
+      ).toContain('var(--color-error)')
+
+      // Unhydrated error tick click on case-2 requests hydration and completes jump + onFocusFailedStep once steps arrive.
+      onFocusFailedStep.mockClear()
+      onRequestCaseSteps.mockClear()
+      const case2Row = grid.querySelector<HTMLElement>(
+        'tr[data-eval-compare-row-id="case:c-2"]'
+      )!
+      const case2Tick = case2Row.querySelector<HTMLElement>(
+        '.eval-steps-bar__tick[data-error-tick-index]'
+      )!
+      expect(case2Tick).not.toBeNull()
+      await fireEvent.click(case2Tick)
+      expect(onRequestCaseSteps).toHaveBeenCalledWith('run-base', 'c-2')
+
+      const hydratedBaseRun: EvalRunDetail = {
+        ...baseRun,
+        cases: baseRun.cases.map(c =>
+          c.id === 'c-2'
+            ? {
+                ...c,
+                results: c.results.map(r => ({
+                  ...r,
+                  steps: [
+                    makeStep({ id: 'u-t0', ordinal: 0, kind: 'model' }),
+                    makeStep({ id: 'u-t1', ordinal: 1, kind: 'model' }),
+                    makeStep({
+                      id: 'u-t1-tool',
+                      ordinal: 2,
+                      turnStepID: 'u-t1',
+                      kind: 'tool',
+                      name: 'fetch',
+                      hasError: true,
+                      errorMessage: '500',
+                    }),
+                  ],
+                })),
+              }
+            : c
+        ),
+      }
+      await view.rerender({
+        component: EvalCompareTree,
+        componentProps: {
+          baseRun: hydratedBaseRun,
+          targetRuns: [candRun],
+          runColors: new Map([
+            ['run-base', '#68a5d5'],
+            ['run-cand', '#caace5'],
+          ]),
+          onFocusFailedStep,
+          onRequestCaseSteps,
+        },
+      })
+      await tick()
+
+      const hydratedFailRow = grid.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="${compareStepRowID('c-2', 'run-base', 'r-b-2', 'u-t1')}"]`
+      )!
+      expect(hydratedFailRow).not.toBeNull()
+      expect(hydratedFailRow).toHaveAttribute('aria-selected', 'true')
+      expect(onFocusFailedStep).toHaveBeenCalledWith({
+        runID: 'run-base',
+        caseID: 'c-2',
+        resultID: 'r-b-2',
+        stepID: 'u-t1-tool',
+      })
+
+      view.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView
+    }
   })
 })

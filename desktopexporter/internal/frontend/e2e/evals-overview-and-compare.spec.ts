@@ -164,6 +164,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
           ordinal: 0,
           status: c1Passes[0] ? 'passed' : 'failed',
           hasError: false,
+          cost: summary.totalCost / 4,
+          costCurrency: 'USD',
           stepCount: c1StepCount,
           toolCallCount: 1,
           hasToolError: false,
@@ -175,6 +177,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
           ordinal: 1,
           status: c1Passes[1] ? 'passed' : 'failed',
           hasError: false,
+          cost: summary.totalCost / 4,
+          costCurrency: 'USD',
           stepCount: 0,
           toolCallCount: 0,
           hasToolError: false,
@@ -186,6 +190,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
           ordinal: 0,
           status: c2Passes[0] ? 'passed' : 'failed',
           hasError: false,
+          cost: summary.totalCost / 4,
+          costCurrency: 'USD',
           stepCount: 1,
           toolCallCount: 1,
           hasToolError: false,
@@ -197,6 +203,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
           ordinal: 1,
           status: c2Passes[1] ? 'passed' : 'failed',
           hasError: false,
+          cost: summary.totalCost / 4,
+          costCurrency: 'USD',
           stepCount: 1,
           toolCallCount: 0,
           hasToolError: false,
@@ -2682,6 +2690,12 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
   const firstCaseRow = compareGrid.locator(
     `tr[data-eval-compare-row-id="case:${runIDs[0]!}-c1"]`
   )
+  await firstCaseRow.getByRole('button', { name: /Expand .* 21 runs/ }).click()
+  await expect(
+    compareGrid.locator(
+      `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[0]!}"]`
+    )
+  ).toBeVisible()
   await firstCaseRow
     .getByRole('button', { name: /Collapse .* 21 runs/ })
     .click()
@@ -3285,7 +3299,7 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   for (const label of ['Claude [2]', 'DeepSeek [1]', 'Gemini [1]', 'GPT [1]']) {
     await expect(
       overview.getByRole('button', {
-        name: new RegExp(`^${label.replace('[', '\\[').replace(']', '\\]')}`),
+        name: new RegExp(`^${label.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
       })
     ).toBeVisible()
   }

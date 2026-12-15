@@ -37,6 +37,8 @@ import {
   buildCombinedErrorTicks,
   buildPhaseCapsules,
   buildPhaseErrorTicks,
+  findFirstFailedResultAndTurn,
+  resolvePrimaryFailedChildStepID,
   computeStepsRulerAxis,
   findClosestVisibleStepID,
   formatAttributeValueBodyPreview,
@@ -1378,6 +1380,8 @@ describe('eval-tree unified outline tree calculations', () => {
             offsetPercent: (189 / 190) * 100,
             widthPercent: (1 / 190) * 100,
             dimmed: false,
+            turnIndex: 189,
+            resultID: 'mr-2',
           },
         ],
         tooltip: 'Trial 2 · 190 steps (error)',
@@ -3474,25 +3478,33 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         offsetPercent: (1 / 6) * 100,
         widthPercent: (2 / 6) * 100,
         dimmed: false,
+        turnIndex: 1,
       },
       {
         offsetPercent: (3 / 6) * 100,
         widthPercent: (1 / 6) * 100,
         dimmed: true,
+        turnIndex: 3,
       },
       {
         offsetPercent: (5 / 6) * 100,
         widthPercent: (1 / 6) * 100,
         dimmed: true,
+        turnIndex: 5,
       },
     ])
 
     // Combined ticks skip weight <= 0 and scale each part cleanly against the single denominator.
     const combined = buildCombinedErrorTicks([
       { weight: 0, options: { turnCount: 0, hasErrorFallback: true } },
-      { weight: 2, options: { turnCount: 2, turnMask: 'tE', steps: [] } },
+      {
+        weight: 2,
+        resultID: 'res-a',
+        options: { turnCount: 2, turnMask: 'tE', steps: [] },
+      },
       {
         weight: 6,
+        resultID: 'res-b',
         options: {
           turnCount: 6,
           turnMask: 'EEtttt',
@@ -3507,16 +3519,22 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         offsetPercent: (1 / 8) * 100,
         widthPercent: (1 / 8) * 100,
         dimmed: false,
+        turnIndex: 1,
+        resultID: 'res-a',
       },
       {
         offsetPercent: (2 / 8) * 100,
         widthPercent: (1 / 8) * 100,
         dimmed: false,
+        turnIndex: 0,
+        resultID: 'res-b',
       },
       {
         offsetPercent: (3 / 8) * 100,
         widthPercent: (1 / 8) * 100,
         dimmed: true,
+        turnIndex: 1,
+        resultID: 'res-b',
       },
     ])
 
@@ -3549,6 +3567,78 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     for (const pure of pureErrorCapsules) {
       expect(pure.errorTicks).toBeUndefined()
     }
+  })
+
+  it('resolves primary failed child step IDs and first failed result/turn across hydrated and unhydrated trials', () => {
+    const steps: EvalStep[] = [
+      makeStep({ id: 'm-1', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+      makeStep({
+        id: 'obs-err',
+        ordinal: 1,
+        kind: 'observation',
+        name: 'obs',
+        turnStepID: 'm-1',
+        hasError: true,
+      }),
+      makeStep({
+        id: 'tool-err',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'bash',
+        turnStepID: 'm-1',
+        hasError: true,
+        errorMessage: 'exit 1',
+      }),
+      makeStep({
+        id: 'm-2',
+        ordinal: 3,
+        kind: 'model',
+        name: 'gpt-5',
+        hasError: true,
+      }),
+    ]
+    // Prefers failed tool child over failed non-tool child on the same turn.
+    expect(resolvePrimaryFailedChildStepID(steps, 'm-1')).toBe('tool-err')
+    // Returns null when the turn has no failed child steps.
+    expect(resolvePrimaryFailedChildStepID(steps, 'm-2')).toBeNull()
+    expect(resolvePrimaryFailedChildStepID(steps, 'missing')).toBeNull()
+
+    // Hydrated results find first failing turn index.
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({
+          id: 'res-ok',
+          steps: [
+            makeStep({ id: 'ok-1', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+          ],
+        }),
+        makeResult({
+          id: 'res-fail',
+          steps: [
+            makeStep({ id: 'f-0', ordinal: 0, kind: 'model', name: 'gpt-5' }),
+            ...steps,
+          ],
+        }),
+      ])
+    ).toEqual({ resultID: 'res-fail', turnIndex: 1 })
+
+    // Unhydrated results inspect turnMask first, then fallback to hasError/hasToolError.
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-1', turnMask: 'ttt', steps: [] }),
+        makeResult({ id: 'u-2', turnMask: 'ttEt', steps: [] }),
+      ])
+    ).toEqual({ resultID: 'u-2', turnIndex: 2 })
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-fb', hasToolError: true, steps: [] }),
+      ])
+    ).toEqual({ resultID: 'u-fb', turnIndex: 0 })
+    expect(
+      findFirstFailedResultAndTurn([
+        makeResult({ id: 'u-none', turnMask: 'tt', steps: [] }),
+      ])
+    ).toBeNull()
   })
 
   it('resolves 2-node and 3-node turnStepID cycles plus tails without dropping steps', () => {

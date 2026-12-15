@@ -40,9 +40,12 @@
     buildPhaseErrorTicks,
     computeStepsRulerAxis,
     findClosestVisibleStepID,
+    findFirstFailedResultAndTurn,
     isEvalStepFailed,
     resolveAncestorTurnIDs,
+    resolvePrimaryFailedChildStepID,
     resolveTargetTurnStep,
+    type EvalFocusFailedStepTarget,
     type EvalFocusedStep,
     type StepsAggregateSegment,
   } from './eval-steps'
@@ -117,6 +120,7 @@
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
     onFilterFocus?: (target: EvalFocusedStep | null) => void
+    onFocusFailedStep?: (target: EvalFocusFailedStepTarget | null) => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
   }
 
@@ -135,6 +139,7 @@
     onRequestCaseSteps,
     onExpandAllSteps,
     onFilterFocus,
+    onFocusFailedStep,
     onStepErrorSelectionChange,
   }: Props = $props()
 
@@ -189,6 +194,7 @@
     readonly targetIndex: number
     readonly stepID?: string
     readonly preferFailedStep?: boolean
+    readonly focusFailedTool?: boolean
   }
 
   let pendingBarcodeReveal = $state.raw<PendingBarcodeReveal | null>(null)
@@ -364,25 +370,28 @@
       if (rehydrateIDs.length > 0) {
         untrack(() => onExpandAllSteps?.(run.id, rehydrateIDs))
       }
-      if (pendingBarcodeReveal) {
-        const pending = pendingBarcodeReveal
-        const tc = run.cases.find(item => item.id === pending.caseID)
-        const res = tc
-          ? pending.resultID
-            ? tc.results.find(r => r.id === pending.resultID)
-            : tc.results[0]
-          : undefined
-        if (res && res.steps.length > 0) {
-          pendingBarcodeReveal = null
+    }
+    if (run.id === lastRunID && pendingBarcodeReveal) {
+      const pending = pendingBarcodeReveal
+      const tc = run.cases.find(item => item.id === pending.caseID)
+      const res = tc
+        ? pending.resultID
+          ? tc.results.find(r => r.id === pending.resultID)
+          : tc.results[0]
+        : undefined
+      if (res && res.steps.length > 0) {
+        pendingBarcodeReveal = null
+        untrack(() => {
           revealAndSelectBarcodeStep(
             pending.caseID,
             res.id,
             res.steps,
             pending.targetIndex,
             pending.stepID,
-            Boolean(pending.preferFailedStep)
+            Boolean(pending.preferFailedStep),
+            Boolean(pending.focusFailedTool)
           )
-        }
+        })
       }
     }
   })
@@ -769,6 +778,7 @@
   }
 
   function toggleCollapse(key: string) {
+    pendingBarcodeReveal = null
     const parsed = parseEvalToggleKey(key)
     if (!parsed) return
     if (parsed.kind === 'case') {
@@ -809,13 +819,25 @@
     }
   }
 
+  function focusAndScrollRunRow(targetRowID: string) {
+    void tick().then(() => {
+      const tr = hostEl?.querySelector<HTMLElement>(
+        `tr[data-eval-row-id="${escapeForSelector(targetRowID)}"]`
+      )
+      if (!tr) return
+      tr.focus({ preventScroll: true })
+      tr.scrollIntoView?.({ block: 'center', inline: 'nearest' })
+    })
+  }
+
   function revealAndSelectBarcodeStep(
     caseID: string,
     resultID: string | null,
     steps: readonly EvalStep[],
     targetIndex: number,
     stepIDOverride?: string,
-    preferFailedStep = false
+    preferFailedStep = false,
+    focusFailedTool = false
   ): boolean {
     const targetStep = resolveTargetTurnStep(
       steps,
@@ -836,12 +858,26 @@
     uncollapseStepAncestors(steps, parentKey, targetStep.id)
     const targetRowID = evalStepRowID(parentKey, targetStep.id)
     selectedRowID = targetRowID
-    void tick().then(() => {
-      const tr = hostEl?.querySelector<HTMLElement>(
-        `tr[data-eval-row-id="${escapeForSelector(targetRowID)}"]`
+    focusAndScrollRunRow(targetRowID)
+    if (focusFailedTool) {
+      const resolvedResultID =
+        resultID ??
+        tc?.results.find(r => r.steps.some(s => s.id === targetStep.id))?.id ??
+        tc?.results[0]?.id ??
+        null
+      const failedChildStepID = resolvePrimaryFailedChildStepID(
+        steps,
+        targetStep.id
       )
-      tr?.scrollIntoView?.({ block: 'nearest' })
-    })
+      if (resolvedResultID && failedChildStepID) {
+        onFocusFailedStep?.({
+          runID: run.id,
+          caseID,
+          resultID: resolvedResultID,
+          stepID: failedChildStepID,
+        })
+      }
+    }
     return true
   }
 
@@ -860,6 +896,7 @@
 
   function selectTreeRow(targetRow: EvalTreeRow) {
     pendingBarcodeReveal = null
+    onFocusFailedStep?.(null)
     const prevCaseID = selectedCaseID
     selectedRowID = targetRow.id
     autoCollapseOrOpenForCaseSwitch(targetRow.caseID, prevCaseID)
@@ -999,6 +1036,7 @@
   }
 
   function clearCaseFilters(close: () => void) {
+    pendingBarcodeReveal = null
     caseFilter = 'all'
     selectedLocalTags.clear()
     filterHasNote = false
@@ -1187,8 +1225,8 @@
       return {
         ...seg,
         color: effectiveRunColor,
-        errorTicks: buildPhaseErrorTicks(
-          buildResultErrorTickOptions(
+        errorTicks: buildPhaseErrorTicks({
+          ...buildResultErrorTickOptions(
             res,
             seg.stepCount,
             seg.hasError,
@@ -1199,8 +1237,9 @@
               caseID: bar.caseID,
               resultID: res.id,
             }
-          )
-        ),
+          ),
+          resultID: res.id,
+        }),
       }
     })
   }
@@ -1707,7 +1746,11 @@
                 name={row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={effectiveRunColor}
+                color={row.kind === 'step' &&
+                row.tree.childrenCount === 0 &&
+                row.hasError
+                  ? 'var(--color-error)'
+                  : effectiveRunColor}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={toggleKey
@@ -1862,12 +1905,51 @@
                                 segID
                               )
                               selectedRowID = targetID
-                              void tick().then(() => {
-                                const tr = hostEl?.querySelector<HTMLElement>(
-                                  `tr[data-eval-row-id="${escapeForSelector(targetID)}"]`
+                              focusAndScrollRunRow(targetID)
+                            }}
+                            onSelectErrorTick={(segID, tick) => {
+                              const tc = run.cases.find(
+                                item => item.id === bar.caseID
+                              )
+                              const targetResultID = tick.resultID ?? segID
+                              const res = tc?.results.find(
+                                r => r.id === targetResultID
+                              )
+                              const fallback = tc
+                                ? findFirstFailedResultAndTurn(tc.results)
+                                : null
+                              const targetIndex =
+                                tick.turnIndex ?? fallback?.turnIndex ?? 0
+                              if (res && res.steps.length > 0) {
+                                pendingBarcodeReveal = null
+                                revealAndSelectBarcodeStep(
+                                  bar.caseID,
+                                  res.id,
+                                  res.steps,
+                                  targetIndex,
+                                  undefined,
+                                  true,
+                                  true
                                 )
-                                tr?.scrollIntoView?.({ block: 'nearest' })
-                              })
+                                return
+                              }
+                              const repID = evalRepeatRowID(
+                                bar.caseID,
+                                targetResultID
+                              )
+                              setOpenCaseID(bar.caseID)
+                              addInnerKeys([repID])
+                              selectedRowID = repID
+                              pendingBarcodeReveal = {
+                                caseID: bar.caseID,
+                                resultID: targetResultID,
+                                targetIndex,
+                                preferFailedStep: true,
+                                focusFailedTool: true,
+                              }
+                              if (caseNeedsStepHydration(bar.caseID)) {
+                                onRequestCaseSteps?.(run.id, bar.caseID)
+                              }
                             }}
                           />
                         {:else}
@@ -1900,16 +1982,24 @@
                               hasErrorFallback={Boolean(bar.hasError)}
                               runColor={effectiveRunColor}
                               groupLabel={`Steps for ${row.label}`}
-                              onSelectSlot={slot => {
+                              onSelectSlot={(slot, errorTick) => {
+                                const isErrorJump =
+                                  errorTick !== undefined ||
+                                  slot.errorIndices.length > 0
                                 const targetIndex =
-                                  slot.errorIndices[0] ?? slot.startIndex
+                                  errorTick?.turnIndex ??
+                                  slot.errorIndices[0] ??
+                                  slot.startIndex
                                 if (bar.steps.length > 0) {
                                   pendingBarcodeReveal = null
                                   revealAndSelectBarcodeStep(
                                     bar.caseID,
                                     bar.resultID,
                                     bar.steps,
-                                    targetIndex
+                                    targetIndex,
+                                    undefined,
+                                    isErrorJump,
+                                    isErrorJump
                                   )
                                 } else {
                                   selectedRowID = row.id
@@ -1921,9 +2011,8 @@
                                     caseID: bar.caseID,
                                     resultID: bar.resultID,
                                     targetIndex,
-                                    preferFailedStep:
-                                      !bar.turnMask &&
-                                      slot.errorIndices.length > 0,
+                                    preferFailedStep: isErrorJump,
+                                    focusFailedTool: isErrorJump,
                                   }
                                   if (caseNeedsStepHydration(bar.caseID)) {
                                     onRequestCaseSteps?.(run.id, bar.caseID)
@@ -2028,6 +2117,10 @@
 
   .eval-run-tree :global(.table-cell) {
     padding-inline: 0.5rem;
+  }
+
+  .eval-run-tree :global(tr[data-eval-row-id]) {
+    scroll-margin-top: var(--table-row-h, 2.5rem);
   }
 
   .eval-run-tree__th-help-group {

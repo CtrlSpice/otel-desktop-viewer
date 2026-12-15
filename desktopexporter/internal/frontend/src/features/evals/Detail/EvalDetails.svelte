@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Download01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
@@ -21,6 +21,7 @@
     EvalStep,
     EvalStepDetail,
   } from '@/types/eval-types'
+  import { escapeForSelector } from '@/components/shared/Tables/table-keyboard-nav'
   import { formatDuration } from '@/utils/time'
   import '../eval-steps.css'
   import { evalRunDisplayName } from '../eval-format'
@@ -32,6 +33,7 @@
     resolveTurnGroupForStep,
     stepDisplayName,
     toolStepPreviewDescription,
+    type EvalFocusFailedStepRequest,
   } from '../eval-steps'
   import EvalStepIcon from '../EvalStepIcon.svelte'
   import StepTraceLink from '../StepTraceLink.svelte'
@@ -71,6 +73,8 @@
     compareRuns?: readonly CompareDetailRunOption[]
     regionLabel?: string
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
+    focusFailedStepRequest?: EvalFocusFailedStepRequest | null
+    onConsumeFocusFailedStep?: (nonce: number) => void
     annotations?: EvalAnnotationHandlers
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onSelectCompareRun?: (runID: string) => void
@@ -100,6 +104,8 @@
     compareRuns,
     regionLabel = 'Evaluation details',
     hydratedStepPayloads,
+    focusFailedStepRequest = null,
+    onConsumeFocusFailedStep,
     annotations,
     onRequestStepDetail,
     onSelectCompareRun,
@@ -214,6 +220,65 @@
       ) ?? []) {
         disclosure.scrollTop = 0
       }
+    }
+  })
+
+  let lastFocusFailedStepNonce = 0
+
+  $effect(() => {
+    const req = focusFailedStepRequest
+    const current = displayedSelection
+    if (!req || req.nonce === lastFocusFailedStepNonce) return
+    if (
+      current?.kind !== 'step' ||
+      current.run.id !== req.runID ||
+      current.evalCase.id !== req.caseID ||
+      current.result.id !== req.resultID
+    ) {
+      return
+    }
+    const hasMatchingChild = displayedTurnSteps.some(s => s.id === req.stepID)
+    if (!hasMatchingChild) return
+    const host = panelEl
+    if (!host) return
+    const selector = `[data-turn-tool-step="${escapeForSelector(req.stepID)}"]`
+    const targetEl = host.querySelector<HTMLElement>(selector)
+    if (!targetEl) return
+    lastFocusFailedStepNonce = req.nonce
+    onConsumeFocusFailedStep?.(req.nonce)
+    const details = targetEl.closest<HTMLDetailsElement>(
+      'details.detail-bubble__disclosure'
+    )
+    const wasClosed = Boolean(details && !details.open)
+    const scrollTargetIntoView = () => {
+      const latest = panelEl?.querySelector<HTMLElement>(selector)
+      latest?.scrollIntoView?.({ block: 'center', inline: 'nearest' })
+    }
+    if (wasClosed && details) {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        details.removeEventListener('toggle', finish)
+        // Wait two ticks so DetailBubble's ontoggle scroll restoration runs first.
+        void tick()
+          .then(() => tick())
+          .then(scrollTargetIntoView)
+      }
+      details.addEventListener('toggle', finish, { once: true })
+      const summary = details.querySelector<HTMLElement>(
+        ':scope > summary.detail-bubble__heading'
+      )
+      if (summary) summary.click()
+      else details.open = true
+      setTimeout(finish, 50)
+    }
+    const expandBtn = targetEl.querySelector<HTMLButtonElement>(
+      'button[aria-expanded="false"]'
+    )
+    expandBtn?.click()
+    if (!wasClosed) {
+      void tick().then(scrollTargetIntoView)
     }
   })
 

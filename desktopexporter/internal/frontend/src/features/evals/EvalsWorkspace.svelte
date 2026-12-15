@@ -297,7 +297,11 @@
     type EvalCompareRevealSelectionRequest,
   } from './EvalCompareTree.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
-  import { resolveTurnGroupForStep } from './eval-steps'
+  import {
+    resolveTurnGroupForStep,
+    type EvalFocusFailedStepRequest,
+    type EvalFocusFailedStepTarget,
+  } from './eval-steps'
   import {
     buildEvalComparison,
     caseIDFromCompareRowID,
@@ -748,6 +752,28 @@
   let compareRevealNonce = 0
   let compareRevealRequest =
     $state.raw<EvalCompareRevealSelectionRequest | null>(null)
+  let evalFocusFailedStepNonce = 0
+  let evalFocusFailedStep = $state.raw<EvalFocusFailedStepRequest | null>(null)
+  function handleFocusFailedStep(target: EvalFocusFailedStepTarget | null) {
+    evalFocusFailedStep = target
+      ? {
+          ...target,
+          nonce: ++evalFocusFailedStepNonce,
+        }
+      : null
+  }
+  function handleConsumeFocusFailedStep(nonce: number) {
+    if (evalFocusFailedStep?.nonce === nonce) {
+      evalFocusFailedStep = null
+    }
+  }
+  let lastFocusCompareMode = untrack(() => compareMode)
+  $effect.pre(() => {
+    if (compareMode !== lastFocusCompareMode) {
+      lastFocusCompareMode = compareMode
+      evalFocusFailedStep = null
+    }
+  })
   let showCompareBackdrops = $state(true)
   overviewPreference.syncFromStorage()
   let overviewOpen = $derived(overviewPreference.open)
@@ -4378,6 +4404,7 @@
               onRemoveCompareRun={removeCompareRun}
               onRequestCaseSteps={requestCaseSteps}
               onExpandAllSteps={requestBatchCaseSteps}
+              onFocusFailedStep={handleFocusFailedStep}
               onExitCompare={exitCompareMode}
             />
           {:else if effectiveRun}
@@ -4403,6 +4430,7 @@
                 requestBatchCaseSteps(
                   caseIDs.map(caseID => ({ runID, caseID }))
                 )}
+              onFocusFailedStep={handleFocusFailedStep}
             />
           {:else if !listRead.pending && sortedRuns.length === 0}
             <div class="p-6 text-sm text-subtle">
@@ -4436,6 +4464,8 @@
           loading={detailPending}
           error={detailError}
           {hydratedStepPayloads}
+          focusFailedStepRequest={evalFocusFailedStep}
+          onConsumeFocusFailedStep={handleConsumeFocusFailedStep}
           annotations={annotationHandlers}
           onRequestStepDetail={requestStepDetail}
           onSelectCompareRun={handleSelectDetailCompareRun}
@@ -4480,6 +4510,8 @@
         loading={detailPending}
         error={detailError}
         {hydratedStepPayloads}
+        focusFailedStepRequest={evalFocusFailedStep}
+        onConsumeFocusFailedStep={handleConsumeFocusFailedStep}
         annotations={annotationHandlers}
         onRequestStepDetail={requestStepDetail}
         onRetry={retryDetail}

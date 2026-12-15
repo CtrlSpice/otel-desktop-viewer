@@ -428,6 +428,7 @@ export function buildTrialStepSegments(
         stepCount: res.stepCount,
         steps: res.steps,
         hasErrorFallback: hasError,
+        resultID: res.id,
       }),
       tooltip: `Trial ${ordinal} · ${trialSteps} ${trialSteps === 1 ? 'step' : 'steps'}${hasError ? ' (error)' : ''}`,
     })

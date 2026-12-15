@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { tick } from 'svelte'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import { foldedRanges } from '@codemirror/language'
@@ -4922,5 +4923,131 @@ describe('EvalDetails component', () => {
     expect(onRequestStepDetail).toHaveBeenCalledWith(base.id, 'm-evict')
 
     view.unmount()
+  })
+
+  it('expands collapsed Tool calls bubble and DisclosureSignalCard on focusFailedStepRequest, centres scroll, and does not fight later user collapses', async () => {
+    const base = makeDetailRun()
+    const baseCase = base.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const modelStep: EvalStep = {
+      ...baseRes.steps[0]!,
+      id: 'm-focus',
+      ordinal: 0,
+      kind: 'model',
+      name: 'gpt-5',
+      hasError: false,
+      errorMessage: null,
+    }
+    const okToolStep: EvalStep = {
+      ...baseRes.steps[0]!,
+      id: 't-ok',
+      ordinal: 1,
+      kind: 'tool',
+      name: 'read_file',
+      turnStepID: 'm-focus',
+      hasError: false,
+      errorMessage: null,
+    }
+    const failToolStep: EvalStep = {
+      ...baseRes.steps[0]!,
+      id: 't-fail',
+      ordinal: 2,
+      kind: 'tool',
+      name: 'run_cmd',
+      turnStepID: 'm-focus',
+      hasError: true,
+      errorMessage: 'command failed',
+    }
+    const run: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              steps: [modelStep, okToolStep, failToolStep],
+            },
+          ],
+        },
+      ],
+    }
+    const stepSel = resolveEvalSelection(run, 'case:case-1:step:m-focus')!
+    const scrollSpy = vi.fn()
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollSpy
+
+    try {
+      const onConsumeFocusFailedStep = vi.fn()
+      const view = renderWithContexts(EvalDetails, {
+        selection: stepSel,
+        loading: false,
+        focusFailedStepRequest: null,
+        onConsumeFocusFailedStep,
+      })
+
+      const failSection = view.container.querySelector<HTMLElement>(
+        '[data-turn-tool-step="t-fail"]'
+      )!
+      expect(failSection).not.toBeNull()
+      const cardBtn = failSection.querySelector<HTMLButtonElement>(
+        'button[aria-expanded]'
+      )!
+      // Collapse the failed tool card and the Tool calls DetailBubble as a user would.
+      if (cardBtn.getAttribute('aria-expanded') === 'true') {
+        await fireEvent.click(cardBtn)
+      }
+      expect(cardBtn).toHaveAttribute('aria-expanded', 'false')
+      const toolsDetails = failSection.closest<HTMLDetailsElement>(
+        'details.detail-bubble__disclosure'
+      )!
+      const toolsSummary = toolsDetails.querySelector<HTMLElement>(
+        ':scope > summary.detail-bubble__heading'
+      )!
+      if (toolsDetails.open) {
+        toolsDetails.open = false
+        await fireEvent(toolsDetails, new Event('toggle'))
+      }
+      expect(toolsDetails.open).toBe(false)
+
+      // Deliver a new focusFailedStepRequest -> opens both, consumes nonce, and centres scroll after toggle settles.
+      await view.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: stepSel,
+          loading: false,
+          focusFailedStepRequest: {
+            runID: run.id,
+            caseID: baseCase.id,
+            resultID: baseRes.id,
+            stepID: 't-fail',
+            nonce: 1,
+          },
+          onConsumeFocusFailedStep,
+        },
+      })
+      await tick()
+      expect(toolsDetails.open).toBe(true)
+      expect(cardBtn).toHaveAttribute('aria-expanded', 'true')
+      expect(onConsumeFocusFailedStep).toHaveBeenCalledWith(1)
+      await waitFor(() => {
+        expect(scrollSpy).toHaveBeenCalledWith({
+          block: 'center',
+          inline: 'nearest',
+        })
+      })
+
+      // User collapses the tool card afterwards -> must stay collapsed (no fighting).
+      scrollSpy.mockClear()
+      await fireEvent.click(cardBtn)
+      await tick()
+      expect(cardBtn).toHaveAttribute('aria-expanded', 'false')
+      expect(toolsSummary).toBeVisible()
+      expect(scrollSpy).not.toHaveBeenCalled()
+
+      view.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView
+    }
   })
 })

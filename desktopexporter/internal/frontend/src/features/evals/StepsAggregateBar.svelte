@@ -1,6 +1,10 @@
 <script lang="ts">
   import SpanBar from '@/components/shared/Visuals/SpanBar.svelte'
-  import type { StepsAggregateSegment } from './eval-steps'
+  import {
+    resolveClickedErrorTickIndex,
+    type StepsAggregateSegment,
+    type StepsErrorTick,
+  } from './eval-steps'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
 
@@ -10,6 +14,7 @@
     contiguous?: boolean
     groupLabel?: string
     onSelectSegment?: (segmentID: string) => void
+    onSelectErrorTick?: (segmentID: string, tick: StepsErrorTick) => void
   }
 
   let {
@@ -18,6 +23,7 @@
     contiguous = false,
     groupLabel = 'Step totals breakdown',
     onSelectSegment,
+    onSelectErrorTick,
   }: Props = $props()
 
   let trackEl = $state<HTMLDivElement | null>(null)
@@ -78,16 +84,29 @@
           onclick={event => {
             event.stopPropagation()
             focusedIdx = idx
+            const tickIdx = resolveClickedErrorTickIndex(
+              event,
+              event.currentTarget
+            )
+            const clickedTick =
+              Number.isInteger(tickIdx) && seg.errorTicks
+                ? seg.errorTicks[tickIdx]
+                : undefined
+            if (clickedTick && onSelectErrorTick) {
+              onSelectErrorTick(seg.id, clickedTick)
+              return
+            }
             onSelectSegment?.(seg.id)
           }}
         >
           <SpanBar offsetPercent={0} widthPercent={100} />
           {#if seg.errorTicks && seg.errorTicks.length > 0}
             <span class="eval-steps-bar__ticks" aria-hidden="true">
-              {#each seg.errorTicks as tick}
+              {#each seg.errorTicks as tick, tickIdx}
                 <span
                   class="eval-steps-bar__tick"
                   class:eval-steps-bar__tick--dimmed={Boolean(tick.dimmed)}
+                  data-error-tick-index={tickIdx}
                   style:--tick-left={`${tick.offsetPercent}%`}
                   style:--tick-width={`${tick.widthPercent}%`}
                 ></span>

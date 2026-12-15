@@ -167,6 +167,11 @@ td.table-cell.eval-steps-td {
   background-color: var(--color-error);
 }
 
+.eval-steps-bar__tick[data-error-tick-index] {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
 .eval-steps-bar__tick--dimmed {
   opacity: 0.45;
 }

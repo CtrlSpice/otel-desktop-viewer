@@ -1327,9 +1327,9 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
   const compareCaseRow = compareTree
     .locator('tr[data-eval-compare-row-id^="case:"]')
     .first()
-  await compareCaseRow.click()
+  await compareCaseRow.locator('td').first().click()
   await expect(
-    compareRegion.locator('summary.detail-bubble__heading')
+    compareRegion.locator('summary.detail-bubble__heading').first()
   ).toContainText('Results')
   await expect(
     compareRegion.getByRole('radiogroup', { name: 'Comparison diff view' })
@@ -1624,8 +1624,8 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   )
 
   // Case level defaults immediately to Trial 1 inside the Trial stepper and steps cleanly to Trial 2.
-  const trialPos = compareRegion.getByLabel('Trial 1 of 2')
-  await expect(trialPos).toContainText('[1/2 trials]')
+  const trialPos = compareRegion.getByLabel('Trial 1 of 3')
+  await expect(trialPos).toContainText('[1/3 trials]')
   const extrasGroup = compareRegion.getByRole('group', {
     name: 'agent_execution',
   })
@@ -1634,8 +1634,8 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   await expect(extrasGroup).toContainText('cand-worker-1')
 
   await compareRegion.getByRole('button', { name: 'Next trial' }).click()
-  const trial2Pos = compareRegion.getByLabel('Trial 2 of 2')
-  await expect(trial2Pos).toContainText('[2/2 trials]')
+  const trial2Pos = compareRegion.getByLabel('Trial 2 of 3')
+  await expect(trial2Pos).toContainText('[2/3 trials]')
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(2)
   await expect(extrasGroup.locator('.eval-diff')).toHaveCount(0)
   await expect(extrasGroup).not.toContainText('(base)')
@@ -1676,7 +1676,7 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff__unified-head')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(1)
-  await expect(trial2Pos).toContainText('[2/2 trials]')
+  await expect(trial2Pos).toContainText('[2/3 trials]')
   await expect(extrasGroup).toContainText('base-worker-2')
   await expect(extrasGroup).toContainText('cand-worker-2')
 
@@ -1696,9 +1696,9 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
 
   // Clicking the Test case row returns to Compare Results.
   await caseRow.locator('td').first().click()
-  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
-    'Results'
-  )
+  await expect(
+    compareRegion.locator('.detail-bubble__heading').first()
+  ).toContainText('Results')
 
   const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
   expect(axeResult.violations).toEqual([])

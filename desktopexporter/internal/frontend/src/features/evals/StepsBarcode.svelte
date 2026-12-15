@@ -3,8 +3,10 @@
   import {
     buildBarcodeSlots,
     buildPhaseCapsules,
+    resolveClickedErrorTickIndex,
     type EvalBarcodeSlot,
     type EvalPhaseCapsule,
+    type StepsErrorTick,
   } from './eval-steps'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
@@ -23,7 +25,10 @@
     matchedUnhydratedErrorOrders?: ReadonlySet<number> | null
     hasErrorFallback?: boolean
     groupLabel?: string
-    onSelectSlot?: (slot: EvalBarcodeSlot | EvalPhaseCapsule) => void
+    onSelectSlot?: (
+      slot: EvalBarcodeSlot | EvalPhaseCapsule,
+      errorTick?: StepsErrorTick
+    ) => void
   }
 
   let {
@@ -152,15 +157,25 @@
           onclick={event => {
             event.stopPropagation()
             focusedSlotIndex = idx
-            onSelectSlot?.(capsule)
+            const tickIdx = resolveClickedErrorTickIndex(
+              event,
+              event.currentTarget
+            )
+            const clickedTick =
+              Number.isInteger(tickIdx) && capsule.errorTicks
+                ? capsule.errorTicks[tickIdx]
+                : undefined
+            if (clickedTick) onSelectSlot?.(capsule, clickedTick)
+            else onSelectSlot?.(capsule)
           }}
         >
           {#if isMixedError}
             <span class="eval-steps-bar__ticks" aria-hidden="true">
-              {#each capsule.errorTicks! as tick}
+              {#each capsule.errorTicks! as tick, tickIdx}
                 <span
                   class="eval-steps-bar__tick"
                   class:eval-steps-bar__tick--dimmed={Boolean(tick.dimmed)}
+                  data-error-tick-index={tickIdx}
                   style:--tick-left={`${tick.offsetPercent}%`}
                   style:--tick-width={`${tick.widthPercent}%`}
                 ></span>

@@ -1,5 +1,5 @@
 import type { AttributeValue } from '@/types/api-types'
-import type { EvalStep } from '@/types/eval-types'
+import type { EvalResult, EvalStep } from '@/types/eval-types'
 import {
   attributeValueCopy,
   structuredValueText,
@@ -52,6 +52,8 @@ export type StepsErrorTick = {
   readonly offsetPercent: number
   readonly widthPercent: number
   readonly dimmed?: boolean
+  readonly turnIndex?: number
+  readonly resultID?: string
 }
 
 export type EvalPhaseCapsule = {
@@ -92,6 +94,7 @@ export type StepsAggregateSegment = {
 
 export type CombinedErrorTickPart = {
   readonly weight: number
+  readonly resultID?: string
   readonly options: BuildPhaseCapsulesOptions
 }
 
@@ -105,6 +108,7 @@ export type BuildPhaseCapsulesOptions = {
   readonly unhydratedErrorOrders?: readonly number[]
   readonly matchedErrorOrders?: ReadonlySet<number> | null
   readonly hasErrorFallback?: boolean
+  readonly resultID?: string
 }
 
 export type EvalBarcodeSlotKind = 'model' | 'tool' | 'unknown'
@@ -137,6 +141,17 @@ export type EvalFocusedStep = {
   readonly compareCaseID?: string
   readonly resultID: string | null
   readonly stepID: string
+}
+
+export type EvalFocusFailedStepTarget = {
+  readonly runID: string
+  readonly caseID: string
+  readonly resultID: string
+  readonly stepID: string
+}
+
+export type EvalFocusFailedStepRequest = EvalFocusFailedStepTarget & {
+  readonly nonce: number
 }
 
 export type EvalUserSelectedStep = {
@@ -1467,21 +1482,75 @@ function collectTurnErrorRanges(
   return ranges
 }
 
+export function resolvePrimaryFailedChildStepID(
+  steps: readonly EvalStep[],
+  targetTurnStepID: string
+): string | null {
+  const group = resolveTurnGroupForStep(steps, targetTurnStepID)
+  if (!group || group.turnSteps.length === 0) return null
+  for (const child of group.turnSteps) {
+    if (isToolStepKind(child.kind) && isEvalStepFailed(child)) {
+      return child.id
+    }
+  }
+  for (const child of group.turnSteps) {
+    if (isEvalStepFailed(child)) {
+      return child.id
+    }
+  }
+  return null
+}
+
+export function findFirstFailedResultAndTurn(
+  results: readonly Pick<
+    EvalResult,
+    'id' | 'steps' | 'hasError' | 'hasToolError' | 'turnMask'
+  >[]
+): { readonly resultID: string; readonly turnIndex: number } | null {
+  for (const res of results) {
+    if (res.steps.length > 0) {
+      const nodes = resolveEvalStepTree(res.steps)
+      const failedIdx = nodes.findIndex(
+        node =>
+          isEvalStepFailed(node.step) || node.turnSteps.some(isEvalStepFailed)
+      )
+      if (failedIdx >= 0) {
+        return { resultID: res.id, turnIndex: failedIdx }
+      }
+      continue
+    }
+    const mask = res.turnMask?.trim() ?? ''
+    if (mask.length > 0) {
+      const errIdx = mask.indexOf('E')
+      if (errIdx >= 0) {
+        return { resultID: res.id, turnIndex: errIdx }
+      }
+    }
+    if (res.hasError || res.hasToolError) {
+      return { resultID: res.id, turnIndex: 0 }
+    }
+  }
+  return null
+}
+
 function collectTurnErrorTicks(
   turns: readonly PhaseTurnDescriptor[],
   startIndex: number,
-  endIndex: number
+  endIndex: number,
+  resultID?: string
 ): StepsErrorTick[] {
   const total = endIndex - startIndex
   if (total <= 0) return []
   const ranges = collectTurnErrorRanges(turns, startIndex, endIndex)
   const ticks: StepsErrorTick[] = []
   for (const range of ranges) {
-    ticks.push({
+    const baseTick = {
       offsetPercent: (range.start / total) * 100,
       widthPercent: ((range.end - range.start) / total) * 100,
       dimmed: range.dimmed,
-    })
+      turnIndex: startIndex + range.start,
+    }
+    ticks.push(resultID !== undefined ? { ...baseTick, resultID } : baseTick)
   }
   return ticks
 }
@@ -1491,7 +1560,7 @@ export function buildPhaseErrorTicks(
 ): StepsErrorTick[] {
   const turns = buildPhaseTurnDescriptors(options)
   if (turns.length === 0) return []
-  return collectTurnErrorTicks(turns, 0, turns.length)
+  return collectTurnErrorTicks(turns, 0, turns.length, options.resultID)
 }
 
 export function buildCombinedErrorTicks(
@@ -1511,16 +1580,21 @@ export function buildCombinedErrorTicks(
     if (!Number.isFinite(part.weight) || part.weight <= 0) continue
     const turns = buildPhaseTurnDescriptors(part.options)
     const turnTotal = turns.length
+    const resultID = part.resultID ?? part.options.resultID
     if (turnTotal > 0) {
       for (const range of collectTurnErrorRanges(turns, 0, turnTotal)) {
         const startWeight =
           weightOffset + (range.start / turnTotal) * part.weight
         const spanWeight = ((range.end - range.start) / turnTotal) * part.weight
-        ticks.push({
+        const baseTick = {
           offsetPercent: (startWeight / totalWeight) * 100,
           widthPercent: (spanWeight / totalWeight) * 100,
           dimmed: range.dimmed,
-        })
+          turnIndex: range.start,
+        }
+        ticks.push(
+          resultID !== undefined ? { ...baseTick, resultID } : baseTick
+        )
       }
     }
     weightOffset += part.weight
@@ -1639,4 +1713,45 @@ export function formatStepRangeCell(counts: readonly number[]): string {
   }
   if (max <= 0 || !Number.isFinite(min)) return ''
   return min === max ? String(min) : `${min} - ${max}`
+}
+
+const ERROR_TICK_HIT_PAD_X = 3
+const ERROR_TICK_HIT_PAD_Y = 6
+
+export function resolveClickedErrorTickIndex(
+  event: MouseEvent,
+  buttonEl: HTMLElement
+): number {
+  const direct =
+    event.target instanceof Element
+      ? event.target.closest<HTMLElement>('[data-error-tick-index]')
+      : null
+  if (direct) {
+    return Number.parseInt(direct.dataset.errorTickIndex ?? '', 10)
+  }
+  if (event.clientX === 0 && event.clientY === 0) {
+    return Number.NaN
+  }
+  let bestIndex = Number.NaN
+  let bestDist = Infinity
+  for (const el of buttonEl.querySelectorAll<HTMLElement>(
+    '[data-error-tick-index]'
+  )) {
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    if (
+      event.clientY < rect.top - ERROR_TICK_HIT_PAD_Y ||
+      event.clientY > rect.bottom + ERROR_TICK_HIT_PAD_Y ||
+      event.clientX < rect.left - ERROR_TICK_HIT_PAD_X ||
+      event.clientX > rect.right + ERROR_TICK_HIT_PAD_X
+    ) {
+      continue
+    }
+    const dist = Math.abs(event.clientX - (rect.left + rect.right) / 2)
+    if (dist < bestDist) {
+      bestDist = dist
+      bestIndex = Number.parseInt(el.dataset.errorTickIndex ?? '', 10)
+    }
+  }
+  return bestIndex
 }
