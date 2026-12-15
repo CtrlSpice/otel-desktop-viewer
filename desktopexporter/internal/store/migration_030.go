@@ -303,6 +303,11 @@ func migrateEvalRecordSteps030(ctx context.Context, conn driver.Conn, recordID s
 					then try_cast(u.s.extras['parent_step_id'] as varchar)
 				else null::varchar
 			end as parent_step_id,
+			case
+				when variant_type(u.s.extras) = 'OBJECT' and variant_type(u.s.extras['turn_step_id']) = 'VARCHAR'
+					then nullif(trim(try_cast(u.s.extras['turn_step_id'] as varchar)), '')
+				else null::varchar
+			end as turn_step_id,
 			u.s.ordinal,
 			(u.step_idx - 1)::uinteger as step_order,
 			u.s.kind,
@@ -343,14 +348,46 @@ func migrateEvalRecordSteps030(ctx context.Context, conn driver.Conn, recordID s
 		  on win.record_id = s_rows.record_id and win.result_id = u.s.result_id`, recordID); err != nil {
 		return err
 	}
+	if err := rawExec(ctx, conn, `update _mig30_rec_steps as s
+		set turn_step_id = normalized.next_turn_step_id,
+		    parent_step_id = normalized.next_parent_step_id
+		from (
+			select
+				child.result_id,
+				child.id as step_id,
+				model_row.id::varchar as next_turn_step_id,
+				model_row.parent_step_id as next_parent_step_id
+			from _mig30_rec_steps child
+			join _mig30_rec_steps model_row
+			  on model_row.result_id = child.result_id
+			 and model_row.id <> child.id
+			 and lower(coalesce(model_row.kind, '')) = 'model'
+			 and (
+			     lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id))
+			     or (model_row.source_step_id is not null and trim(model_row.source_step_id) <> '' and trim(model_row.source_step_id) = trim(child.parent_step_id))
+			 )
+			where lower(coalesce(child.kind, '')) in ('tool', 'observation')
+			  and nullif(trim(child.turn_step_id), '') is null
+			  and nullif(trim(child.parent_step_id), '') is not null
+			qualify row_number() over (
+				partition by child.result_id, child.id
+				order by case when lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id)) then 0 else 1 end,
+				         model_row.step_order asc,
+				         model_row.id asc
+			) = 1
+		) normalized
+		where s.result_id = normalized.result_id
+		  and s.id = normalized.step_id`); err != nil {
+		return err
+	}
 	if err := rawExec(ctx, conn, `insert into eval_step_rows (
-			id, experiment_id, result_id, case_id, source_step_id, parent_step_id,
+			id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id,
 			ordinal, step_order, kind, name, status, error_message, observed_timestamp,
 			start_time, end_time, duration, input_tokens, output_tokens,
 			cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency,
 			trace_id, span_id
 		)
-		select id, experiment_id, result_id, case_id, source_step_id, parent_step_id,
+		select id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id,
 			ordinal, step_order, kind, name, status, error_message, observed_timestamp,
 			start_time, end_time, duration, input_tokens, output_tokens,
 			cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency,
@@ -446,6 +483,7 @@ select s.experiment_id,
        s.id,
        s.source_step_id,
        s.parent_step_id,
+       s.turn_step_id,
        s.ordinal,
        s.step_order,
        s.kind,

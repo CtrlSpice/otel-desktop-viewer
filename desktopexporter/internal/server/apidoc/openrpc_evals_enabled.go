@@ -153,6 +153,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"stepCount":         integer,
 		"toolCallCount":     integer,
 		"hasToolError":      boolean,
+		"turnCount":         integer,
+		"turnMask":          text,
 	})
 	schemas["EvalViewGrade"] = rpcRecord(map[string]any{
 		"id":            text,
@@ -171,6 +173,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"caseID":        text,
 		"ordinal":       nullableInteger,
 		"parentStepID":  nullableText,
+		"turnStepID":    nullableText,
 		"kind":          nullableText,
 		"name":          nullableText,
 		"status":        nullableText,
@@ -260,6 +263,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"extras":            nullableValue,
 			"toolCallCount":     integer,
 			"hasToolError":      boolean,
+			"turnCount":         integer,
+			"turnMask":          text,
 		})),
 		"grades": rpcArray(rpcRecord(map[string]any{
 			"runID":             text,
@@ -286,6 +291,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"sourceStepID":      nullableText,
 			"ordinal":           nullableInteger,
 			"parentStepID":      nullableText,
+			"turnStepID":        nullableText,
 			"depth":             integer,
 			"childCount":        integer,
 			"kind":              nullableText,
@@ -319,6 +325,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"sourceStepID":      nullableText,
 		"ordinal":           nullableInteger,
 		"parentStepID":      nullableText,
+		"turnStepID":        nullableText,
 		"kind":              nullableText,
 		"name":              nullableText,
 		"status":            nullableText,

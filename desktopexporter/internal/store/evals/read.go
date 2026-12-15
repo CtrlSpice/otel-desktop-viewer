@@ -56,6 +56,7 @@ type StepDetail struct {
 	ID                string          `json:"id"`
 	SourceStepID      *string         `json:"sourceStepID,omitempty"`
 	ParentStepID      *string         `json:"parentStepID,omitempty"`
+	TurnStepID        *string         `json:"turnStepID,omitempty"`
 	Depth             int             `json:"depth"`
 	ChildCount        int             `json:"childCount"`
 	Ordinal           *uint64         `json:"ordinal"`
@@ -1602,6 +1603,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 		       s.id,
 		       s.source_step_id,
 		       s.parent_step_id,
+		       s.turn_step_id,
 		       s.ordinal,
 		       s.step_order,
 		       s.kind,
@@ -1627,6 +1629,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 	       s.id::varchar,
 	       s.source_step_id,
 	       w.resolved_parent_step_id,
+	       w.resolved_turn_step_id,
 	       w.depth::uinteger,
 	       cc.child_count::bigint,
 	       s.ordinal,
@@ -1681,6 +1684,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 			st           StepDetail
 			sourceStepID sql.NullString
 			parentStepID sql.NullString
+			turnStepID   sql.NullString
 			ordinal      sql.NullInt64
 			kind         sql.NullString
 			name         sql.NullString
@@ -1706,6 +1710,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 			&st.ID,
 			&sourceStepID,
 			&parentStepID,
+			&turnStepID,
 			&st.Depth,
 			&st.ChildCount,
 			&ordinal,
@@ -1733,6 +1738,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 		}
 		st.SourceStepID = nullStringPtr(sourceStepID)
 		st.ParentStepID = nullStringPtr(parentStepID)
+		st.TurnStepID = nullStringPtr(turnStepID)
 		st.Ordinal = nullUint64Ptr(ordinal)
 		st.Kind = nullStringPtr(kind)
 		st.Name = nullStringPtr(name)

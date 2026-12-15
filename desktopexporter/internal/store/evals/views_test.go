@@ -293,6 +293,8 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 				CacheTokens     *string `json:"cacheTokens"`
 				ReasoningTokens *string `json:"reasoningTokens"`
 				StepCount       int64   `json:"stepCount"`
+				TurnCount       int64   `json:"turnCount"`
+				TurnMask        string  `json:"turnMask"`
 			} `json:"results"`
 			Grades []map[string]any `json:"grades"`
 			Steps  []struct {
@@ -311,7 +313,11 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Contains(t, *viewDoc.Cases[0].InputPreview, "Investigate checkout 500s")
 		require.Len(t, viewDoc.Results, 2)
 		assert.Equal(t, int64(2), viewDoc.Results[0].StepCount)
+		assert.Equal(t, int64(2), viewDoc.Results[0].TurnCount)
+		assert.Equal(t, "ao", viewDoc.Results[0].TurnMask)
 		assert.Zero(t, viewDoc.Results[1].StepCount)
+		assert.Zero(t, viewDoc.Results[1].TurnCount)
+		assert.Empty(t, viewDoc.Results[1].TurnMask)
 		assert.Empty(t, viewDoc.Steps)
 		require.NotNil(t, viewDoc.Results[0].CacheTokens)
 		assert.Equal(t, "300", *viewDoc.Results[0].CacheTokens)
@@ -353,14 +359,17 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 				CaseFound bool   `json:"caseFound"`
 			} `json:"runs"`
 			Results []struct {
-				RunID  string          `json:"runID"`
-				Output json.RawMessage `json:"output"`
+				RunID     string          `json:"runID"`
+				Output    json.RawMessage `json:"output"`
+				TurnCount int64           `json:"turnCount"`
+				TurnMask  string          `json:"turnMask"`
 			} `json:"results"`
 			Grades []struct {
 				Explanation *string `json:"explanation"`
 			} `json:"grades"`
 			Steps []struct {
 				ID              string  `json:"id"`
+				TurnStepID      *string `json:"turnStepID"`
 				ErrorPatternKey *string `json:"errorPatternKey"`
 				ToolCallCount   int     `json:"toolCallCount"`
 			} `json:"steps"`
@@ -371,8 +380,14 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.True(t, caseDoc.Runs[0].CaseFound)
 		assert.True(t, caseDoc.Runs[1].CaseFound)
 		require.Len(t, caseDoc.Results, 2)
+		assert.Equal(t, int64(2), caseDoc.Results[0].TurnCount)
+		assert.Equal(t, "ao", caseDoc.Results[0].TurnMask)
+		assert.Zero(t, caseDoc.Results[1].TurnCount)
+		assert.Empty(t, caseDoc.Results[1].TurnMask)
 		require.Len(t, caseDoc.Grades, 2)
 		require.Len(t, caseDoc.Steps, 2)
+		assert.Nil(t, caseDoc.Steps[0].TurnStepID)
+		assert.Nil(t, caseDoc.Steps[1].TurnStepID)
 		assert.Nil(t, caseDoc.Steps[0].ErrorPatternKey)
 		assert.Nil(t, caseDoc.Steps[1].ErrorPatternKey)
 		require.NotNil(t, caseDoc.Grades[0].Explanation)
@@ -1089,14 +1104,15 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 				Case:           evals.CaseInput{SourceCaseID: ptr("tree-case"), Ordinal: ptr(uint64(0))},
 				SourceResultID: ptr("res-tree"),
 				Steps: []evals.StepInput{
-					{SourceStepID: ptr("self-step"), ParentStepID: ptr("self-step"), Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("self_linked")},
-					{SourceStepID: ptr("orphan-root"), ParentStepID: ptr("missing-external-parent"), Ordinal: ptr(uint64(1)), Kind: ptr("model"), Name: ptr("orphan_parent")},
+					{SourceStepID: ptr("self-step"), ParentStepID: ptr("self-step"), TurnStepID: ptr("self-step"), Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("self_linked")},
+					{SourceStepID: ptr("orphan-root"), ParentStepID: ptr("missing-external-parent"), Ordinal: ptr(uint64(1)), Kind: ptr("subtask"), Name: ptr("orphan_parent")},
 					{SourceStepID: ptr("orphan-child"), ParentStepID: ptr("orphan-root"), Ordinal: ptr(uint64(2)), Kind: ptr("tool"), Name: ptr("under_orphan")},
 					{SourceStepID: ptr("cyc-a"), ParentStepID: ptr("cyc-c"), Ordinal: ptr(uint64(3)), Kind: ptr("tool"), Name: ptr("cycle_a")},
 					{SourceStepID: ptr("cyc-b"), ParentStepID: ptr("cyc-a"), Ordinal: ptr(uint64(4)), Kind: ptr("tool"), Name: ptr("cycle_b")},
 					{SourceStepID: ptr("cyc-c"), ParentStepID: ptr("cyc-b"), Ordinal: ptr(uint64(5)), Kind: ptr("tool"), Name: ptr("cycle_c")},
-					{SourceStepID: ptr("normal-root"), Ordinal: ptr(uint64(6)), Kind: ptr("model"), Name: ptr("normal_root")},
-					{SourceStepID: ptr("normal-child"), ParentStepID: ptr("normal-root"), Ordinal: ptr(uint64(7)), Kind: ptr("tool"), Name: ptr("normal_child")},
+					{SourceStepID: ptr("normal-root"), Ordinal: ptr(uint64(6)), Kind: ptr("subtask"), Name: ptr("normal_root")},
+					{SourceStepID: ptr("normal-child"), ParentStepID: ptr("normal-root"), TurnStepID: ptr("turn-model"), Ordinal: ptr(uint64(7)), Kind: ptr("tool"), Name: ptr("normal_child")},
+					{SourceStepID: ptr("turn-model"), Ordinal: ptr(uint64(8)), Kind: ptr("model"), Name: ptr("turn_model")},
 				},
 			},
 			{
@@ -1114,12 +1130,13 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
-	// Rewrite normal-child in DuckDB to store an un-normalized source_step_id string in parent_step_id
-	// to verify the SQL CTE resolves legacy un-normalized parent pointers cleanly as well.
+	// Rewrite normal-child in DuckDB to store un-normalized source_step_id strings in parent_step_id
+	// and turn_step_id to verify the SQL CTEs resolve legacy un-normalized pointers cleanly as well.
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
 		_, uErr := db.ExecContext(ctx, `
 			update eval_step_rows
-			set parent_step_id = 'normal-root'
+			set parent_step_id = 'normal-root',
+			    turn_step_id = 'turn-model'
 			where experiment_id = $1::uuid and source_step_id = 'normal-child'
 		`, runID)
 		return uErr
@@ -1130,9 +1147,9 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 	require.Len(t, detail.Cases, 2)
 
 	resTreeSteps := detail.Cases[0].Results[0].Steps
-	require.Len(t, resTreeSteps, 8, "cyclic steps must be salvaged and zero steps dropped")
+	require.Len(t, resTreeSteps, 9, "cyclic steps must be salvaged and zero steps dropped")
 
-	// Normal roots and orphans sort first in DFS order (self-step, orphan-root -> orphan-child, normal-root -> normal-child),
+	// Normal roots and orphans sort first in DFS order (self-step, orphan-root -> orphan-child, normal-root -> normal-child, turn-model),
 	// followed by salvaged cycle (cyc-a -> cyc-b -> cyc-c).
 	wantOrder := []struct {
 		src        string
@@ -1144,6 +1161,7 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 		{"orphan-child", 1, 0},
 		{"normal-root", 0, 1},
 		{"normal-child", 1, 0},
+		{"turn-model", 0, 0},
 		{"cyc-a", 0, 1},
 		{"cyc-b", 1, 1},
 		{"cyc-c", 2, 0},
@@ -1154,12 +1172,15 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 		assert.Equal(t, w.childCount, resTreeSteps[i].ChildCount, "index %d childCount", i)
 	}
 	assert.Nil(t, resTreeSteps[0].ParentStepID, "self-parenting must normalize to NULL")
+	assert.Nil(t, resTreeSteps[0].TurnStepID, "self-turn linking must normalize to NULL")
 	require.NotNil(t, resTreeSteps[1].ParentStepID)
 	assert.Equal(t, "missing-external-parent", *resTreeSteps[1].ParentStepID, "orphan parent ID stays inspectable while depth=0")
 	require.NotNil(t, resTreeSteps[2].ParentStepID)
 	assert.Equal(t, resTreeSteps[1].ID, *resTreeSteps[2].ParentStepID)
 	require.NotNil(t, resTreeSteps[4].ParentStepID)
 	assert.Equal(t, resTreeSteps[3].ID, *resTreeSteps[4].ParentStepID, "legacy source_step_id parent resolves to canonical UUID")
+	require.NotNil(t, resTreeSteps[4].TurnStepID)
+	assert.Equal(t, resTreeSteps[5].ID, *resTreeSteps[4].TurnStepID, "legacy source_step_id turn resolves to canonical UUID")
 
 	// Verify cross-result orphan stays depth 0 and preserves raw ref.
 	otherSteps := detail.Cases[1].Results[0].Steps
@@ -1179,11 +1200,13 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 		stType := stepsCol.DataType().(*arrow.StructType)
 		idIdx := stType.FieldIndices("id")[0]
 		parentIdx := stType.FieldIndices("parentStepID")[0]
+		turnIdx := stType.FieldIndices("turnStepID")[0]
 		depthIdx := stType.FieldIndices("depth")[0]
 		childCountIdx := stType.FieldIndices("childCount")[0]
 
 		idArr := stepsCol.Field(idIdx).(*array.String)
 		parentArr := stepsCol.Field(parentIdx).(*array.String)
+		turnArr := stepsCol.Field(turnIdx).(*array.String)
 		depthArr := stepsCol.Field(depthIdx).(*array.Uint32)
 		childCountArr := stepsCol.Field(childCountIdx).(*array.Int64)
 
@@ -1196,23 +1219,31 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 				require.False(t, parentArr.IsNull(i), "row %d parentStepID should be non-null", i)
 				assert.Equal(t, *expected.ParentStepID, parentArr.Value(i))
 			}
+			if expected.TurnStepID == nil {
+				assert.True(t, turnArr.IsNull(i), "row %d turnStepID should be null", i)
+			} else {
+				require.False(t, turnArr.IsNull(i), "row %d turnStepID should be non-null", i)
+				assert.Equal(t, *expected.TurnStepID, turnArr.Value(i))
+			}
 			assert.Equal(t, uint32(expected.Depth), depthArr.Value(i))
 			assert.Equal(t, int64(expected.ChildCount), childCountArr.Value(i))
 		}
 
-		// Legacy un-normalized normal-child GetStepJSON must also resolve parentStepID to normal-root's UUID.
+		// Legacy un-normalized normal-child GetStepJSON must also resolve parentStepID and turnStepID to canonical UUIDs.
 		stepJSON, sErr := evals.GetStepJSON(ctx, db, runID, resTreeSteps[4].ID)
 		require.NoError(t, sErr)
 		var stepDoc map[string]any
 		require.NoError(t, json.Unmarshal(stepJSON, &stepDoc))
 		assert.Equal(t, resTreeSteps[3].ID, stepDoc["parentStepID"])
+		assert.Equal(t, resTreeSteps[5].ID, stepDoc["turnStepID"])
 
-		// Self-step GetStepJSON must normalize self-link to null.
+		// Self-step GetStepJSON must normalize self-links to null.
 		selfJSON, sjErr := evals.GetStepJSON(ctx, db, runID, resTreeSteps[0].ID)
 		require.NoError(t, sjErr)
 		var selfDoc map[string]any
 		require.NoError(t, json.Unmarshal(selfJSON, &selfDoc))
 		assert.Nil(t, selfDoc["parentStepID"])
+		assert.Nil(t, selfDoc["turnStepID"])
 		return nil
 	}))
 }
@@ -1644,6 +1675,146 @@ func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
 			require.NotNil(t, view.Run.ReasoningEffort)
 			assert.Equal(t, want, *view.Run.ReasoningEffort)
 		}
+		return nil
+	}))
+}
+
+func TestTurnRollupsTurnCountAndTurnMaskParity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	batch := evals.ExperimentBatch{
+		Evaluation:        "turn-rollup-bench",
+		Name:              "turn-mask-coverage",
+		Source:            "harbor",
+		SourceEvalID:      ptr("turn-mask-eval"),
+		ObservedTimestamp: 1_700_000_600_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("all-mask-codes"), Ordinal: ptr(uint64(0))},
+				SourceResultID: ptr("res-mask"),
+				Status:         ptr("failed"),
+				Steps: []evals.StepInput{
+					// Turn 0 ('a'): standalone model step, 0 tools.
+					{SourceStepID: ptr("m-alone"), Ordinal: ptr(uint64(0)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("ok")},
+					// Turn 1 ('t'): model + 1 ok tool via turn_step_id.
+					{SourceStepID: ptr("m-single"), Ordinal: ptr(uint64(1)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-single"), TurnStepID: ptr("m-single"), Ordinal: ptr(uint64(2)), Kind: ptr("tool"), Name: ptr("bash"), Status: ptr("ok")},
+					// Turn 2 ('m'): model + 2 ok tools via turn_step_id.
+					{SourceStepID: ptr("m-multi"), Ordinal: ptr(uint64(3)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-multi-1"), TurnStepID: ptr("m-multi"), Ordinal: ptr(uint64(4)), Kind: ptr("tool"), Name: ptr("read"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-multi-2"), TurnStepID: ptr("m-multi"), Ordinal: ptr(uint64(5)), Kind: ptr("tool"), Name: ptr("grep"), Status: ptr("ok")},
+					// Turn 3 ('E'): ok model + ok tool + failed observation via turn_step_id.
+					{SourceStepID: ptr("m-err-child"), Ordinal: ptr(uint64(6)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-ok-in-err"), TurnStepID: ptr("m-err-child"), Ordinal: ptr(uint64(7)), Kind: ptr("tool"), Name: ptr("delegate"), Status: ptr("ok")},
+					{SourceStepID: ptr("obs-err"), TurnStepID: ptr("m-err-child"), Ordinal: ptr(uint64(8)), Kind: ptr("observation"), Name: ptr("env"), Status: ptr("error"), ErrorMessage: ptr("boom")},
+					// Nested child inside t-ok-in-err still gets its own turn ('o') without falsely marking 'E' on turn 3 via containment alone,
+					// wait: turn 3 is already 'E' because obs-err is attached via turn_step_id; let's also cover 's' -> 't' separately!
+					{SourceStepID: ptr("m-sub-parent"), Ordinal: ptr(uint64(9)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-sub-container"), TurnStepID: ptr("m-sub-parent"), Ordinal: ptr(uint64(10)), Kind: ptr("tool"), Name: ptr("subagent"), Status: ptr("ok")},
+					// Turn 5 ('t'): subagent inner turn nested inside t-sub-container via parent_step_id.
+					{SourceStepID: ptr("m-sub-inner"), ParentStepID: ptr("t-sub-container"), Ordinal: ptr(uint64(11)), Kind: ptr("model"), Name: ptr("gpt-5-mini"), Status: ptr("ok")},
+					{SourceStepID: ptr("t-sub-inner"), ParentStepID: ptr("t-sub-container"), TurnStepID: ptr("m-sub-inner"), Ordinal: ptr(uint64(12)), Kind: ptr("tool"), Name: ptr("promql"), Status: ptr("ok")},
+					// Turn 6 ('E'): standalone model step with error.
+					{SourceStepID: ptr("m-self-err"), Ordinal: ptr(uint64(13)), Kind: ptr("model"), Name: ptr("gpt-5"), Status: ptr("failed")},
+					// Turn 7 ('o'): standalone non-model step.
+					{SourceStepID: ptr("obs-alone"), Ordinal: ptr(uint64(14)), Kind: ptr("observation"), Name: ptr("final_note"), Status: ptr("ok")},
+				},
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("empty-steps-case"), Ordinal: ptr(uint64(1))},
+				SourceResultID: ptr("res-empty"),
+				Status:         ptr("passed"),
+			},
+		},
+	}
+
+	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(out.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, runID, nil)
+		require.NoError(t, vjErr)
+		var viewDoc struct {
+			Results []struct {
+				SourceResultID string `json:"sourceResultID"`
+				TurnCount      int64  `json:"turnCount"`
+				TurnMask       string `json:"turnMask"`
+			} `json:"results"`
+		}
+		require.NoError(t, json.Unmarshal(viewJSON, &viewDoc))
+		require.Len(t, viewDoc.Results, 2)
+		bySrc := map[string]struct {
+			cnt  int64
+			mask string
+		}{}
+		for _, r := range viewDoc.Results {
+			bySrc[r.SourceResultID] = struct {
+				cnt  int64
+				mask string
+			}{cnt: r.TurnCount, mask: r.TurnMask}
+		}
+		assert.Equal(t, int64(8), bySrc["res-mask"].cnt)
+		assert.Equal(t, "atmEstEo", bySrc["res-mask"].mask)
+		assert.Equal(t, int64(0), bySrc["res-empty"].cnt)
+		assert.Equal(t, "", bySrc["res-empty"].mask)
+
+		viewArrow, vaErr := evals.GetRunViewArrow(ctx, db, runID, nil)
+		require.NoError(t, vaErr)
+		defer viewArrow.Close()
+		vRec := readArrowSingleBatch(t, viewArrow)
+		resStruct := vRec.Column(vRec.Schema().FieldIndices("results")[0]).(*array.List).ListValues().(*array.Struct)
+		resType := resStruct.DataType().(*arrow.StructType)
+		srcResCol := resStruct.Field(resType.FieldIndices("sourceResultID")[0]).(*array.String)
+		tcCol := resStruct.Field(resType.FieldIndices("turnCount")[0]).(*array.Int64)
+		tmCol := resStruct.Field(resType.FieldIndices("turnMask")[0]).(*array.String)
+		require.Equal(t, 2, resStruct.Len())
+		arrowBySrc := map[string]struct {
+			cnt  int64
+			mask string
+		}{}
+		for i := range resStruct.Len() {
+			arrowBySrc[srcResCol.Value(i)] = struct {
+				cnt  int64
+				mask string
+			}{cnt: tcCol.Value(i), mask: tmCol.Value(i)}
+		}
+		assert.Equal(t, int64(8), arrowBySrc["res-mask"].cnt)
+		assert.Equal(t, "atmEstEo", arrowBySrc["res-mask"].mask)
+		assert.Equal(t, int64(0), arrowBySrc["res-empty"].cnt)
+		assert.Equal(t, "", arrowBySrc["res-empty"].mask)
+
+		stepsCol := vRec.Column(vRec.Schema().FieldIndices("steps")[0]).(*array.List).ListValues().(*array.Struct)
+		stepsType := stepsCol.DataType().(*arrow.StructType)
+		require.NotEmpty(t, stepsType.FieldIndices("turnStepID"))
+
+		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{runID}, "all-mask-codes")
+		require.NoError(t, cjErr)
+		var caseDoc struct {
+			Results []struct {
+				TurnCount int64  `json:"turnCount"`
+				TurnMask  string `json:"turnMask"`
+			} `json:"results"`
+			Steps []evals.StepDetail `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(caseJSON, &caseDoc))
+		require.Len(t, caseDoc.Results, 1)
+		assert.Equal(t, int64(8), caseDoc.Results[0].TurnCount)
+		assert.Equal(t, "atmEstEo", caseDoc.Results[0].TurnMask)
+		require.Len(t, caseDoc.Steps, 15)
+
+		caseArrow, caErr := evals.GetCaseArrow(ctx, db, []string{runID}, "all-mask-codes")
+		require.NoError(t, caErr)
+		defer caseArrow.Close()
+		cRec := readArrowSingleBatch(t, caseArrow)
+		cResStruct := cRec.Column(cRec.Schema().FieldIndices("results")[0]).(*array.List).ListValues().(*array.Struct)
+		cResType := cResStruct.DataType().(*arrow.StructType)
+		assert.Equal(t, int64(8), cResStruct.Field(cResType.FieldIndices("turnCount")[0]).(*array.Int64).Value(0))
+		assert.Equal(t, "atmEstEo", cResStruct.Field(cResType.FieldIndices("turnMask")[0]).(*array.String).Value(0))
 		return nil
 	}))
 }

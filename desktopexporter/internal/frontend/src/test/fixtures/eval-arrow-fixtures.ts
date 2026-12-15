@@ -930,6 +930,8 @@ export function evalRunViewTable(seed: {
     stepCount?: number
     toolCallCount: number
     hasToolError: boolean
+    turnCount?: number
+    turnMask?: string
   }[]
   grades: readonly {
     id: string
@@ -948,6 +950,7 @@ export function evalRunViewTable(seed: {
     caseID: string
     ordinal?: number | null
     parentStepID?: string | null
+    turnStepID?: string | null
     depth?: number | null
     childCount?: number | null
     kind?: string | null
@@ -1195,6 +1198,25 @@ export function evalRunViewTable(seed: {
       new Bool(),
       false
     ),
+    col(
+      'turnCount',
+      seed.results.map(r =>
+        BigInt(
+          r.turnCount ??
+            seed.steps.filter(
+              step => step.resultID === r.id && !step.turnStepID
+            ).length
+        )
+      ),
+      new Int64(),
+      false
+    ),
+    col(
+      'turnMask',
+      seed.results.map(r => r.turnMask ?? ''),
+      new Utf8(),
+      false
+    ),
   ])
 
   const gradesCol = structListFromColumns('grades', seed.grades.length, [
@@ -1279,6 +1301,11 @@ export function evalRunViewTable(seed: {
     col(
       'parentStepID',
       seed.steps.map(s => s.parentStepID ?? null),
+      new Utf8()
+    ),
+    col(
+      'turnStepID',
+      seed.steps.map(s => s.turnStepID ?? null),
       new Utf8()
     ),
     col(
@@ -1429,6 +1456,8 @@ export function evalCaseDetailTable(seed: {
     extras?: AttributeFixture | null
     toolCallCount: number
     hasToolError: boolean
+    turnCount?: number
+    turnMask?: string
   }[]
   grades: readonly {
     runID: string
@@ -1455,6 +1484,7 @@ export function evalCaseDetailTable(seed: {
     sourceStepID?: string | null
     ordinal?: number | null
     parentStepID?: string | null
+    turnStepID?: string | null
     depth?: number | null
     childCount?: number | null
     kind?: string | null
@@ -1785,6 +1815,25 @@ export function evalCaseDetailTable(seed: {
       new Bool(),
       false
     ),
+    col(
+      'turnCount',
+      seed.results.map(r =>
+        BigInt(
+          r.turnCount ??
+            seed.steps.filter(
+              step => step.resultID === r.id && !step.turnStepID
+            ).length
+        )
+      ),
+      new Int64(),
+      false
+    ),
+    col(
+      'turnMask',
+      seed.results.map(r => r.turnMask ?? ''),
+      new Utf8(),
+      false
+    ),
   ])
 
   const gradesCol = structListFromColumns('grades', seed.grades.length, [
@@ -1910,6 +1959,11 @@ export function evalCaseDetailTable(seed: {
     col(
       'parentStepID',
       seed.steps.map(s => s.parentStepID ?? null),
+      new Utf8()
+    ),
+    col(
+      'turnStepID',
+      seed.steps.map(s => s.turnStepID ?? null),
       new Utf8()
     ),
     col(
@@ -2046,6 +2100,7 @@ export function evalStepDetailTable(seed: {
   sourceStepID?: string | null
   ordinal?: number | null
   parentStepID?: string | null
+  turnStepID?: string | null
   depth?: number | null
   childCount?: number | null
   kind?: string | null
@@ -2086,6 +2141,7 @@ export function evalStepDetailTable(seed: {
       new Uint64()
     ),
     col('parentStepID', [seed.parentStepID ?? null], new Utf8()),
+    col('turnStepID', [seed.turnStepID ?? null], new Utf8()),
     col('depth', [seed.depth ?? 0], new Uint32(), false),
     col('childCount', [BigInt(seed.childCount ?? 0)], new Int64(), false),
     col('kind', [seed.kind ?? null], new Utf8()),

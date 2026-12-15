@@ -1859,43 +1859,49 @@ func TestHarborATIFStepHierarchyAndSubagents(t *testing.T) {
 	steps := detail.Cases[0].Results[0].Steps
 	require.Len(t, steps, 8)
 
-	// Step 0: model glm-5 (depth 0, childCount 2: bash_command + query_metrics).
+	// Step 0: model glm-5 (depth 0, childCount 0; causal turn root for Steps 1 and 2).
 	assert.Equal(t, "model", *steps[0].Kind)
 	assert.Equal(t, "glm-5", *steps[0].Name)
 	assert.Nil(t, steps[0].ParentStepID)
+	assert.Nil(t, steps[0].TurnStepID)
 	assert.Equal(t, 0, steps[0].Depth)
-	assert.Equal(t, 2, steps[0].ChildCount)
+	assert.Equal(t, 0, steps[0].ChildCount)
 
-	// Step 1: tool bash_command (depth 1, parent Step 0).
+	// Step 1: tool bash_command (depth 0, parent nil, turn Step 0).
 	assert.Equal(t, "tool", *steps[1].Kind)
 	assert.Equal(t, "bash_command", *steps[1].Name)
-	require.NotNil(t, steps[1].ParentStepID)
-	assert.Equal(t, steps[0].ID, *steps[1].ParentStepID)
-	assert.Equal(t, 1, steps[1].Depth)
+	assert.Nil(t, steps[1].ParentStepID)
+	require.NotNil(t, steps[1].TurnStepID)
+	assert.Equal(t, steps[0].ID, *steps[1].TurnStepID)
+	assert.Equal(t, 0, steps[1].Depth)
 	assert.Equal(t, 0, steps[1].ChildCount)
 
-	// Step 2: tool query_metrics (depth 1, parent Step 0, childCount 1 subagent model turn).
+	// Step 2: tool query_metrics (depth 0, parent nil, turn Step 0, childCount 2: subagent model + subagent tool).
 	assert.Equal(t, "tool", *steps[2].Kind)
 	assert.Equal(t, "query_metrics", *steps[2].Name)
-	require.NotNil(t, steps[2].ParentStepID)
-	assert.Equal(t, steps[0].ID, *steps[2].ParentStepID)
-	assert.Equal(t, 1, steps[2].Depth)
-	assert.Equal(t, 1, steps[2].ChildCount)
+	assert.Nil(t, steps[2].ParentStepID)
+	require.NotNil(t, steps[2].TurnStepID)
+	assert.Equal(t, steps[0].ID, *steps[2].TurnStepID)
+	assert.Equal(t, 0, steps[2].Depth)
+	assert.Equal(t, 2, steps[2].ChildCount)
 
-	// Step 3: subagent model glm-5-mini (depth 2, parent Step 2, childCount 1).
+	// Step 3: subagent model glm-5-mini (depth 1, parent Step 2, turn nil, childCount 0).
 	assert.Equal(t, "model", *steps[3].Kind)
 	assert.Equal(t, "glm-5-mini", *steps[3].Name)
 	require.NotNil(t, steps[3].ParentStepID)
 	assert.Equal(t, steps[2].ID, *steps[3].ParentStepID)
-	assert.Equal(t, 2, steps[3].Depth)
-	assert.Equal(t, 1, steps[3].ChildCount)
+	assert.Nil(t, steps[3].TurnStepID)
+	assert.Equal(t, 1, steps[3].Depth)
+	assert.Equal(t, 0, steps[3].ChildCount)
 
-	// Step 4: subagent tool promql_query (depth 3, parent Step 3).
+	// Step 4: subagent tool promql_query (depth 1, enclosing containment parent Step 2, turn Step 3).
 	assert.Equal(t, "tool", *steps[4].Kind)
 	assert.Equal(t, "promql_query", *steps[4].Name)
 	require.NotNil(t, steps[4].ParentStepID)
-	assert.Equal(t, steps[3].ID, *steps[4].ParentStepID)
-	assert.Equal(t, 3, steps[4].Depth)
+	assert.Equal(t, steps[2].ID, *steps[4].ParentStepID)
+	require.NotNil(t, steps[4].TurnStepID)
+	assert.Equal(t, steps[3].ID, *steps[4].TurnStepID)
+	assert.Equal(t, 1, steps[4].Depth)
 	assert.Equal(t, 0, steps[4].ChildCount)
 
 	// Step 5: pure tool-call model turn without step_id/message/reasoning/metrics still emitted.
@@ -1903,37 +1909,48 @@ func TestHarborATIFStepHierarchyAndSubagents(t *testing.T) {
 	assert.Equal(t, "glm-5", *steps[5].Name)
 	assert.Nil(t, steps[5].SourceStepID)
 	assert.Nil(t, steps[5].ParentStepID)
+	assert.Nil(t, steps[5].TurnStepID)
 	assert.Equal(t, 0, steps[5].Depth)
-	assert.Equal(t, 1, steps[5].ChildCount)
+	assert.Equal(t, 0, steps[5].ChildCount)
 
-	// Step 6: tool read_file (depth 1, parent Step 5, childCount 1 extra observation).
+	// Step 6: tool read_file (depth 0, parent nil, turn Step 5, childCount 1 extra observation).
 	assert.Equal(t, "tool", *steps[6].Kind)
 	assert.Equal(t, "read_file", *steps[6].Name)
-	require.NotNil(t, steps[6].ParentStepID)
-	assert.Equal(t, steps[5].ID, *steps[6].ParentStepID)
-	assert.Equal(t, 1, steps[6].Depth)
+	assert.Nil(t, steps[6].ParentStepID)
+	require.NotNil(t, steps[6].TurnStepID)
+	assert.Equal(t, steps[5].ID, *steps[6].TurnStepID)
+	assert.Equal(t, 0, steps[6].Depth)
 	assert.Equal(t, 1, steps[6].ChildCount)
 
-	// Step 7: unconsumed standalone observation linked to tool read_file (depth 2, parent Step 6).
+	// Step 7: unconsumed standalone observation contained under tool read_file (depth 1, parent Step 6).
 	assert.Equal(t, "observation", *steps[7].Kind)
 	assert.Equal(t, "extra_env_note", *steps[7].Name)
 	require.NotNil(t, steps[7].ParentStepID)
 	assert.Equal(t, steps[6].ID, *steps[7].ParentStepID)
-	assert.Equal(t, 2, steps[7].Depth)
+	assert.Nil(t, steps[7].TurnStepID)
+	assert.Equal(t, 1, steps[7].Depth)
 	assert.Equal(t, 0, steps[7].ChildCount)
 
-	// Also verify GetCaseJSON returns identical flattened tree order, depth, and childCount.
+	// Also verify GetCaseJSON returns identical flattened tree order, parentStepID, turnStepID, depth, childCount, and turn rollups.
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
 		caseRaw, jErr := evals.GetCaseJSON(ctx, db, []string{runs[0].ID}, "cpu-spike")
 		require.NoError(t, jErr)
 		var caseDoc struct {
+			Results []struct {
+				TurnCount int64  `json:"turnCount"`
+				TurnMask  string `json:"turnMask"`
+			} `json:"results"`
 			Steps []evals.StepDetail `json:"steps"`
 		}
 		require.NoError(t, json.Unmarshal(caseRaw, &caseDoc))
+		require.Len(t, caseDoc.Results, 1)
+		assert.Equal(t, int64(4), caseDoc.Results[0].TurnCount)
+		assert.Equal(t, "stso", caseDoc.Results[0].TurnMask)
 		require.Len(t, caseDoc.Steps, 8)
 		for i := range steps {
 			assert.Equal(t, steps[i].ID, caseDoc.Steps[i].ID)
 			assert.Equal(t, steps[i].ParentStepID, caseDoc.Steps[i].ParentStepID)
+			assert.Equal(t, steps[i].TurnStepID, caseDoc.Steps[i].TurnStepID)
 			assert.Equal(t, steps[i].Depth, caseDoc.Steps[i].Depth)
 			assert.Equal(t, steps[i].ChildCount, caseDoc.Steps[i].ChildCount)
 		}
@@ -2039,35 +2056,41 @@ func TestInspectStepHierarchyEventsAndMessagesFallback(t *testing.T) {
 	require.NotNil(t, evSteps[0].Duration)
 	assert.Equal(t, "6000000000", *evSteps[0].Duration)
 
-	// sub-1 (depth 1 under span-root, childCount 1: model)
+	// sub-1 (depth 1 under span-root, childCount 3: model + tc-1 + tc-2)
 	assert.Equal(t, "subtask", *evSteps[1].Kind)
 	require.NotNil(t, evSteps[1].ParentStepID)
 	assert.Equal(t, evSteps[0].ID, *evSteps[1].ParentStepID)
 	assert.Equal(t, 1, evSteps[1].Depth)
-	assert.Equal(t, 1, evSteps[1].ChildCount)
+	assert.Equal(t, 3, evSteps[1].ChildCount)
 
-	// model (depth 2 under sub-1, childCount 2: tc-1 + tc-2)
+	// model (depth 2 under sub-1, childCount 0; causal turn root for tc-1 and tc-2)
 	assert.Equal(t, "model", *evSteps[2].Kind)
 	assert.Nil(t, evSteps[2].SourceStepID)
 	require.NotNil(t, evSteps[2].ParentStepID)
 	assert.Equal(t, evSteps[1].ID, *evSteps[2].ParentStepID)
+	assert.Nil(t, evSteps[2].TurnStepID)
 	assert.Equal(t, 2, evSteps[2].Depth)
-	assert.Equal(t, 2, evSteps[2].ChildCount)
+	assert.Equal(t, 0, evSteps[2].ChildCount)
 
-	// tc-1, tc-2 (depth 3 under model)
+	// tc-1, tc-2 (depth 2 under sub-1 sharing enclosing containment, paired via turnStepID to model)
 	assert.Equal(t, "search_logs", *evSteps[3].Name)
 	require.NotNil(t, evSteps[3].ParentStepID)
-	assert.Equal(t, evSteps[2].ID, *evSteps[3].ParentStepID)
-	assert.Equal(t, 3, evSteps[3].Depth)
+	assert.Equal(t, evSteps[1].ID, *evSteps[3].ParentStepID)
+	require.NotNil(t, evSteps[3].TurnStepID)
+	assert.Equal(t, evSteps[2].ID, *evSteps[3].TurnStepID)
+	assert.Equal(t, 2, evSteps[3].Depth)
 	assert.Equal(t, "read_metric", *evSteps[4].Name)
 	require.NotNil(t, evSteps[4].ParentStepID)
-	assert.Equal(t, evSteps[2].ID, *evSteps[4].ParentStepID)
-	assert.Equal(t, 3, evSteps[4].Depth)
+	assert.Equal(t, evSteps[1].ID, *evSteps[4].ParentStepID)
+	require.NotNil(t, evSteps[4].TurnStepID)
+	assert.Equal(t, evSteps[2].ID, *evSteps[4].TurnStepID)
+	assert.Equal(t, 2, evSteps[4].Depth)
 
-	// tc-span-only (depth 1 directly under span-root)
+	// tc-span-only (depth 1 directly under span-root, no causal model turn)
 	assert.Equal(t, "cleanup", *evSteps[5].Name)
 	require.NotNil(t, evSteps[5].ParentStepID)
 	assert.Equal(t, evSteps[0].ID, *evSteps[5].ParentStepID)
+	assert.Nil(t, evSteps[5].TurnStepID)
 	assert.Equal(t, 1, evSteps[5].Depth)
 
 	// Sample 2: messages[] fallback with content-less assistant turn.
@@ -2075,15 +2098,46 @@ func TestInspectStepHierarchyEventsAndMessagesFallback(t *testing.T) {
 	require.Len(t, msgSteps, 3)
 	assert.Equal(t, "model", *msgSteps[0].Kind)
 	assert.Nil(t, msgSteps[0].SourceStepID)
+	assert.Nil(t, msgSteps[0].TurnStepID)
 	assert.Equal(t, 0, msgSteps[0].Depth)
-	assert.Equal(t, 2, msgSteps[0].ChildCount)
+	assert.Equal(t, 0, msgSteps[0].ChildCount)
 	for _, childIdx := range []int{1, 2} {
 		assert.Equal(t, "tool", *msgSteps[childIdx].Kind)
-		require.NotNil(t, msgSteps[childIdx].ParentStepID)
-		assert.Equal(t, msgSteps[0].ID, *msgSteps[childIdx].ParentStepID)
-		assert.Equal(t, 1, msgSteps[childIdx].Depth)
+		assert.Nil(t, msgSteps[childIdx].ParentStepID)
+		require.NotNil(t, msgSteps[childIdx].TurnStepID)
+		assert.Equal(t, msgSteps[0].ID, *msgSteps[childIdx].TurnStepID)
+		assert.Equal(t, 0, msgSteps[childIdx].Depth)
 		assert.Equal(t, 0, msgSteps[childIdx].ChildCount)
 	}
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		viewRaw, vErr := evals.GetRunViewJSON(ctx, db, runs[0].ID, nil)
+		require.NoError(t, vErr)
+		var viewDoc struct {
+			Results []struct {
+				CaseID    string `json:"caseID"`
+				TurnCount int64  `json:"turnCount"`
+				TurnMask  string `json:"turnMask"`
+			} `json:"results"`
+		}
+		require.NoError(t, json.Unmarshal(viewRaw, &viewDoc))
+		require.Len(t, viewDoc.Results, 2)
+		byCaseID := map[string]struct {
+			cnt  int64
+			mask string
+		}{}
+		for _, r := range viewDoc.Results {
+			byCaseID[r.CaseID] = struct {
+				cnt  int64
+				mask string
+			}{cnt: r.TurnCount, mask: r.TurnMask}
+		}
+		assert.Equal(t, int64(4), byCaseID[byCase["events-hier"].ID].cnt)
+		assert.Equal(t, "ssmo", byCaseID[byCase["events-hier"].ID].mask)
+		assert.Equal(t, int64(1), byCaseID[byCase["messages-fallback"].ID].cnt)
+		assert.Equal(t, "m", byCaseID[byCase["messages-fallback"].ID].mask)
+		return nil
+	}))
 }
 
 func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
@@ -2142,15 +2196,16 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, sumPF.WrittenResults)
 
-	// 2. Tabular JSONL with sibling parent_step_id references (including forward child-before-parent).
+	// 2. Tabular JSONL with sibling parent_step_id references (including legacy model parents and explicit turn_step_id).
 	tabPath := filepath.Join(t.TempDir(), "tabular-hier.jsonl")
 	require.NoError(t, os.WriteFile(tabPath, []byte(
-		`{"source_case_id":"tab-case-1","source_result_id":"tab-res-1","input":"check tree","output":"ok","steps":[{"source_step_id":"child-early","parent_step_id":"turn-root","kind":"tool","name":"earlier_listed_child"},{"source_step_id":"turn-root","kind":"model","name":"gpt-5"},{"source_step_id":"child-late","parent_id":"turn-root","kind":"tool","name":"later_listed_child"}]}`+"\n",
+		`{"source_case_id":"tab-case-1","source_result_id":"tab-res-1","input":"check tree","output":"ok","steps":[{"source_step_id":"child-early","parent_step_id":"turn-root","kind":"tool","name":"earlier_listed_child"},{"source_step_id":"turn-root","kind":"model","name":"gpt-5"},{"source_step_id":"child-late","parent_id":"turn-root","kind":"tool","name":"later_listed_child"}]}`+"\n"+
+			`{"source_case_id":"tab-case-2","source_result_id":"tab-res-2","input":"nested turn","output":"ok","steps":[{"source_step_id":"sub-agent","kind":"tool","name":"delegate"},{"source_step_id":"sub-model","parent_step_id":"sub-agent","kind":"model","name":"gpt-5-mini"},{"source_step_id":"sub-tool-legacy","parent_step_id":"sub-model","kind":"tool","name":"sub_exec"},{"source_step_id":"sub-tool-explicit","parent_step_id":"sub-agent","turn_step_id":"sub-model","kind":"tool","name":"sub_read"}]}`+"\n",
 	), 0o600))
 
 	sumTab, err := evals.ImportPath(ctx, st, tabPath, nil, evals.ImportOptions{})
 	require.NoError(t, err)
-	assert.Equal(t, 1, sumTab.WrittenResults)
+	assert.Equal(t, 2, sumTab.WrittenResults)
 
 	runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
 	require.NoError(t, err)
@@ -2164,10 +2219,12 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 			require.Len(t, turnSteps, 2)
 			assert.Equal(t, "model", *turnSteps[0].Kind)
 			assert.Equal(t, 0, turnSteps[0].Depth)
-			assert.Equal(t, 1, turnSteps[0].ChildCount)
+			assert.Equal(t, 0, turnSteps[0].ChildCount)
 			assert.Equal(t, "tool", *turnSteps[1].Kind)
-			assert.Equal(t, turnSteps[0].ID, *turnSteps[1].ParentStepID)
-			assert.Equal(t, 1, turnSteps[1].Depth)
+			assert.Nil(t, turnSteps[1].ParentStepID)
+			require.NotNil(t, turnSteps[1].TurnStepID)
+			assert.Equal(t, turnSteps[0].ID, *turnSteps[1].TurnStepID)
+			assert.Equal(t, 0, turnSteps[1].Depth)
 
 			expSteps := detail.Cases[1].Results[0].Steps
 			require.Len(t, expSteps, 2)
@@ -2175,23 +2232,48 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 			assert.Equal(t, 0, expSteps[0].Depth)
 			assert.Equal(t, 1, expSteps[0].ChildCount)
 			assert.Equal(t, "inner", *expSteps[1].Name)
+			require.NotNil(t, expSteps[1].ParentStepID)
 			assert.Equal(t, expSteps[0].ID, *expSteps[1].ParentStepID)
+			assert.Nil(t, expSteps[1].TurnStepID)
 			assert.Equal(t, 1, expSteps[1].Depth)
 			continue
 		}
 
-		// Tabular DFS flattened order: turn-root (depth 0, childCount 2), child-early (depth 1), child-late (depth 1).
+		// Case 1: legacy tool->model parent_step_id normalizes to turnStepID=turn-root.ID and parentStepID=nil at depth 0.
 		tabSteps := detail.Cases[0].Results[0].Steps
 		require.Len(t, tabSteps, 3)
-		assert.Equal(t, "turn-root", *tabSteps[0].SourceStepID)
+		assert.Equal(t, "child-early", *tabSteps[0].SourceStepID)
 		assert.Equal(t, 0, tabSteps[0].Depth)
-		assert.Equal(t, 2, tabSteps[0].ChildCount)
-		assert.Equal(t, "child-early", *tabSteps[1].SourceStepID)
-		assert.Equal(t, tabSteps[0].ID, *tabSteps[1].ParentStepID)
-		assert.Equal(t, 1, tabSteps[1].Depth)
+		assert.Nil(t, tabSteps[0].ParentStepID)
+		require.NotNil(t, tabSteps[0].TurnStepID)
+		assert.Equal(t, tabSteps[1].ID, *tabSteps[0].TurnStepID)
+		assert.Equal(t, "turn-root", *tabSteps[1].SourceStepID)
+		assert.Equal(t, 0, tabSteps[1].Depth)
+		assert.Equal(t, 0, tabSteps[1].ChildCount)
+		assert.Nil(t, tabSteps[1].TurnStepID)
 		assert.Equal(t, "child-late", *tabSteps[2].SourceStepID)
-		assert.Equal(t, tabSteps[0].ID, *tabSteps[2].ParentStepID)
-		assert.Equal(t, 1, tabSteps[2].Depth)
+		assert.Nil(t, tabSteps[2].ParentStepID)
+		require.NotNil(t, tabSteps[2].TurnStepID)
+		assert.Equal(t, tabSteps[1].ID, *tabSteps[2].TurnStepID)
+		assert.Equal(t, 0, tabSteps[2].Depth)
+
+		// Case 2: nested legacy tool lifts parent_step_id to enclosing sub-agent, matching explicit turn_step_id row.
+		nestedSteps := detail.Cases[1].Results[0].Steps
+		require.Len(t, nestedSteps, 4)
+		assert.Equal(t, "sub-agent", *nestedSteps[0].SourceStepID)
+		assert.Equal(t, 0, nestedSteps[0].Depth)
+		assert.Equal(t, 3, nestedSteps[0].ChildCount)
+		assert.Equal(t, "sub-model", *nestedSteps[1].SourceStepID)
+		assert.Equal(t, 1, nestedSteps[1].Depth)
+		assert.Equal(t, nestedSteps[0].ID, *nestedSteps[1].ParentStepID)
+		assert.Nil(t, nestedSteps[1].TurnStepID)
+		for _, toolIdx := range []int{2, 3} {
+			assert.Equal(t, 1, nestedSteps[toolIdx].Depth)
+			require.NotNil(t, nestedSteps[toolIdx].ParentStepID)
+			assert.Equal(t, nestedSteps[0].ID, *nestedSteps[toolIdx].ParentStepID)
+			require.NotNil(t, nestedSteps[toolIdx].TurnStepID)
+			assert.Equal(t, nestedSteps[1].ID, *nestedSteps[toolIdx].TurnStepID)
+		}
 	}
 }
 

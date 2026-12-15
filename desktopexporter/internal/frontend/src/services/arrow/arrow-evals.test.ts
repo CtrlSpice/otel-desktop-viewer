@@ -205,6 +205,8 @@ describe('arrow-evals decoders', () => {
           stepCount: 1,
           toolCallCount: 1,
           hasToolError: false,
+          turnCount: 1,
+          turnMask: 't',
         },
       ],
       grades: [
@@ -224,6 +226,7 @@ describe('arrow-evals decoders', () => {
           caseID: 'case-1',
           ordinal: 0,
           parentStepID: 'parent-0',
+          turnStepID: 'turn-0',
           depth: 1,
           childCount: 2,
           kind: 'tool',
@@ -264,6 +267,8 @@ describe('arrow-evals decoders', () => {
       cacheTokens: 20n,
       reasoningTokens: 10n,
       stepCount: 1,
+      turnCount: 1,
+      turnMask: 't',
       output: null,
     })
     expect(detail.cases[0]!.results[0]!.grades[0]).toMatchObject({
@@ -276,6 +281,7 @@ describe('arrow-evals decoders', () => {
     expect(detail.cases[0]!.results[0]!.steps[0]).toMatchObject({
       id: 'step-1',
       parentStepID: 'parent-0',
+      turnStepID: 'turn-0',
       depth: 1,
       childCount: 2,
       name: 'search_traces',
@@ -336,6 +342,8 @@ describe('arrow-evals decoders', () => {
           },
           toolCallCount: 1,
           hasToolError: false,
+          turnCount: 1,
+          turnMask: 'E',
         },
       ],
       grades: [
@@ -357,7 +365,8 @@ describe('arrow-evals decoders', () => {
           resultID: 'res-a',
           caseID: 'case-1',
           ordinal: 0,
-          parentStepID: null,
+          parentStepID: 'sub-0',
+          turnStepID: null,
           kind: 'model',
           name: 'claude-sonnet',
           status: 'ok',
@@ -370,7 +379,8 @@ describe('arrow-evals decoders', () => {
           resultID: 'res-a',
           caseID: 'case-1',
           ordinal: 1,
-          parentStepID: 'st-0',
+          parentStepID: 'sub-0',
+          turnStepID: 'st-0',
           kind: 'tool',
           name: 'query_logs',
           status: 'error',
@@ -402,16 +412,22 @@ describe('arrow-evals decoders', () => {
     expect(runACase.results[0]!.grades[0]!.explanation).toBe(
       'Identified DB pool exhaustion.'
     )
+    expect(runACase.results[0]).toMatchObject({
+      turnCount: 1,
+      turnMask: 'E',
+    })
     expect(runACase.results[0]!.steps[0]).toMatchObject({
       id: 'st-0',
-      parentStepID: null,
+      parentStepID: 'sub-0',
+      turnStepID: null,
       depth: 0,
-      childCount: 1,
+      childCount: 0,
     })
     expect(runACase.results[0]!.steps[1]).toMatchObject({
       id: 'st-a',
-      parentStepID: 'st-0',
-      depth: 1,
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
+      depth: 0,
       childCount: 0,
       errorMessage: 'log query timed out',
     })
@@ -422,7 +438,8 @@ describe('arrow-evals decoders', () => {
       caseID: 'case-1',
       resultID: 'res-a',
       ordinal: 1,
-      parentStepID: 'st-0',
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
       depth: 1,
       childCount: 0,
       kind: 'tool',
@@ -447,7 +464,8 @@ describe('arrow-evals decoders', () => {
     expect(decodedStep.resultID).toBe('res-a')
     expect(decodedStep.step).toMatchObject({
       id: 'st-a',
-      parentStepID: 'st-0',
+      parentStepID: 'sub-0',
+      turnStepID: 'st-0',
       depth: 1,
       childCount: 0,
       errorMessage: 'log query timed out',

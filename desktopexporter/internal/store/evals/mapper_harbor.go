@@ -1449,16 +1449,16 @@ func (w *harborATIFWalkState) mapTrajectory(
 				}
 
 				tcExplicitParent := qualifyHarborStepRef(idPrefix, extractATIFStepRef(tc, "parent_step_id", "parentStepID", "parent_id"))
-				var tcParentStepID *string
-				var tcParentLocalKey string
-				switch {
-				case tcExplicitParent != nil:
-					tcParentStepID = tcExplicitParent
-				case modelLocalKey != "":
-					tcParentLocalKey = modelLocalKey
-				default:
+				tcParentStepID := tcExplicitParent
+				tcParentLocalKey := ""
+				if tcParentStepID == nil {
 					tcParentStepID = turnParentStepID
 					tcParentLocalKey = turnParentLocalKey
+				}
+				tcExplicitTurn := qualifyHarborStepRef(idPrefix, extractATIFStepRef(tc, "turn_step_id", "turnStepID", "model_step_id", "modelStepID"))
+				tcTurnLocalKey := ""
+				if tcExplicitTurn == nil && modelLocalKey != "" {
+					tcTurnLocalKey = modelLocalKey
 				}
 
 				toolLocalKey := fmt.Sprintf("%stool#%d#%d", keyPrefix, idx, tcIdx)
@@ -1469,6 +1469,7 @@ func (w *harborATIFWalkState) mapTrajectory(
 				step := StepInput{
 					SourceStepID:      callID,
 					ParentStepID:      tcParentStepID,
+					TurnStepID:        tcExplicitTurn,
 					Ordinal:           &ord,
 					Kind:              &kind,
 					Name:              toolName,
@@ -1477,6 +1478,7 @@ func (w *harborATIFWalkState) mapTrajectory(
 					StartTime:         ts,
 					localKey:          toolLocalKey,
 					parentLocalKey:    tcParentLocalKey,
+					turnLocalKey:      tcTurnLocalKey,
 				}
 				subRefs := extractATIFSubagentRefs(tc)
 				if matched != nil {
@@ -1545,10 +1547,12 @@ func (w *harborATIFWalkState) mapTrajectory(
 					obsParentLocalKey = defaultParentLocalKey
 				}
 
+				obsExplicitTurn := qualifyHarborStepRef(idPrefix, extractATIFStepRef(rawStep, "turn_step_id", "turnStepID", "model_step_id", "modelStepID"))
 				obsLocalKey := fmt.Sprintf("%sobs#%d", keyPrefix, idx)
 				w.out = append(w.out, StepInput{
 					SourceStepID:      stepIDStr,
 					ParentStepID:      obsParentStepID,
+					TurnStepID:        obsExplicitTurn,
 					Ordinal:           &ord,
 					Kind:              &kind,
 					Name:              name,

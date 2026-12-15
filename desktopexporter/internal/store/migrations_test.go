@@ -913,15 +913,19 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 		require.NoError(t, db.QueryRow(`select count(*) from eval_step_payloads`).Scan(&payloadCount))
 		require.Equal(t, 2, payloadCount, "all-null payload step s-2 must not emit a payload row")
 
-		var parentID sql.NullString
+		var parentID, turnID sql.NullString
 		var cacheTok, reasonTok sql.NullInt64
-		require.NoError(t, db.QueryRow(`select parent_step_id, cache_tokens, reasoning_tokens from eval_step_rows where id = ?::uuid`, stepKeep1).Scan(&parentID, &cacheTok, &reasonTok))
+		require.NoError(t, db.QueryRow(`select parent_step_id, turn_step_id, cache_tokens, reasoning_tokens from eval_step_rows where id = ?::uuid`, stepKeep1).Scan(&parentID, &turnID, &cacheTok, &reasonTok))
 		require.Equal(t, "root-0", parentID.String)
+		require.False(t, turnID.Valid)
 		require.Equal(t, int64(7), cacheTok.Int64)
 		require.Equal(t, int64(3), reasonTok.Int64)
 
+		var viewParentID, viewTurnID sql.NullString
 		var viewOut string
-		require.NoError(t, db.QueryRow(`select output::varchar from eval_steps where id = ?::uuid`, stepWinNew).Scan(&viewOut))
+		require.NoError(t, db.QueryRow(`select parent_step_id, turn_step_id, output::varchar from eval_steps where id = ?::uuid`, stepWinNew).Scan(&viewParentID, &viewTurnID, &viewOut))
+		require.False(t, viewParentID.Valid)
+		require.False(t, viewTurnID.Valid)
 		require.Equal(t, "done", viewOut)
 
 		// Verify non-attribute prose was reclaimed while attributes survived.

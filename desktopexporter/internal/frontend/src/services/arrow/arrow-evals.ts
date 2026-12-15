@@ -237,6 +237,11 @@ function readStep(
         ? nullableText(frame.cell('parentStepID', row))
         : null
     },
+    get turnStepID() {
+      return frame.has('turnStepID')
+        ? nullableText(frame.cell('turnStepID', row))
+        : null
+    },
     get depth() {
       return frame.has('depth')
         ? (nullableNumber(frame.cell('depth', row)) ?? 0)
@@ -418,6 +423,16 @@ function readResult(
     },
     get hasToolError() {
       return boolean(frame.cell('hasToolError', row))
+    },
+    get turnCount() {
+      return frame.has('turnCount')
+        ? (nullableNumber(frame.cell('turnCount', row)) ?? 0)
+        : undefined
+    },
+    get turnMask() {
+      return frame.has('turnMask')
+        ? (nullableText(frame.cell('turnMask', row)) ?? '')
+        : undefined
     },
     stepCount: stepCount ?? steps.length,
     grades,

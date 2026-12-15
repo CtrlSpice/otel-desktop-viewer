@@ -415,9 +415,11 @@ func extractPromptfooSteps(resp, row Value) []StepInput {
 			out := tc.NonNullField("output", "result")
 			id := CleanOptionalID(OptString(tc.Field("id", "tool_call_id")))
 			parentID := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id", "parentId")))
+			turnID := CleanOptionalID(OptString(tc.Field("turn_step_id", "turnStepID", "model_step_id", "modelStepID")))
 			steps = append(steps, StepInput{
 				SourceStepID: id,
 				ParentStepID: parentID,
+				TurnStepID:   turnID,
 				Ordinal:      &ord,
 				Kind:         &kind,
 				Name:         name,
@@ -487,13 +489,14 @@ func extractPromptfooSteps(resp, row Value) []StepInput {
 		ord++
 		modelKind := "model"
 		modelLocalKey := fmt.Sprintf("promptfoo:turn:%d", turnIdx)
+		msgParent := CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id", "parentId")))
 		modelName := OptString(msg.Field("model"))
 		if modelName == nil {
 			modelName = optNonEmpty(extractPromptfooProviderLabel(row.Field("provider")))
 		}
 		steps = append(steps, StepInput{
 			SourceStepID: CleanOptionalID(OptString(msg.Field("source_step_id", "step_id", "id"))),
-			ParentStepID: CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id", "parentId"))),
+			ParentStepID: msgParent,
 			Ordinal:      &modelOrd,
 			Kind:         &modelKind,
 			Name:         modelName,
@@ -525,21 +528,26 @@ func extractPromptfooSteps(resp, row Value) []StepInput {
 				status = &st
 			}
 			explicitParent := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id", "parentId")))
-			parentLocalKey := ""
 			if explicitParent == nil {
-				parentLocalKey = modelLocalKey
+				explicitParent = msgParent
+			}
+			explicitTurn := CleanOptionalID(OptString(tc.Field("turn_step_id", "turnStepID", "model_step_id", "modelStepID")))
+			turnLocalKey := ""
+			if explicitTurn == nil {
+				turnLocalKey = modelLocalKey
 			}
 			steps = append(steps, StepInput{
-				SourceStepID:   callID,
-				ParentStepID:   explicitParent,
-				Ordinal:        &toolOrd,
-				Kind:           &toolKind,
-				Name:           name,
-				Status:         status,
-				ErrorMessage:   errMsg,
-				Input:          args,
-				Output:         out,
-				parentLocalKey: parentLocalKey,
+				SourceStepID: callID,
+				ParentStepID: explicitParent,
+				TurnStepID:   explicitTurn,
+				Ordinal:      &toolOrd,
+				Kind:         &toolKind,
+				Name:         name,
+				Status:       status,
+				ErrorMessage: errMsg,
+				Input:        args,
+				Output:       out,
+				turnLocalKey: turnLocalKey,
 			})
 		}
 	}

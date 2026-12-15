@@ -198,6 +198,8 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	results := view["results"].([]any)
 	require.Len(t, results, 1)
 	require.Equal(t, json.Number("1"), results[0].(map[string]any)["stepCount"])
+	require.Equal(t, json.Number("1"), results[0].(map[string]any)["turnCount"])
+	require.Equal(t, "o", results[0].(map[string]any)["turnMask"])
 
 	filteredView := validateRPC("getEvalRunView", map[string]any{
 		"runID": run1,
@@ -233,7 +235,10 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 		"caseID": sharedCaseID,
 	}).(map[string]any)
 	require.Len(t, caseDetail["runs"].([]any), 2)
-	require.Len(t, caseDetail["results"].([]any), 2)
+	caseResults := caseDetail["results"].([]any)
+	require.Len(t, caseResults, 2)
+	require.Equal(t, json.Number("1"), caseResults[0].(map[string]any)["turnCount"])
+	require.Equal(t, "o", caseResults[0].(map[string]any)["turnMask"])
 	require.Equal(t, caseUUID, caseDetail["case"].(map[string]any)["id"])
 	caseSteps := caseDetail["steps"].([]any)
 	require.Len(t, caseSteps, 2)
@@ -250,6 +255,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	require.NotEmpty(t, caseStepsType.FieldIndices("depth"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("childCount"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("parentStepID"))
+	require.NotEmpty(t, caseStepsType.FieldIndices("turnStepID"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("errorPatternKey"))
 
 	// 5. Step inspection (found with runID, notFound with different step, plus Arrow)
@@ -264,6 +270,59 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	defer stepBatch.Release()
 	require.Equal(t, int64(1), stepBatch.NumRows())
 	require.Equal(t, stepUUID, stepBatch.Column(0).(*array.String).Value(0))
+	require.NotEmpty(t, stepBatch.Schema().FieldIndices("turnStepID"))
+
+	// Validate non-null turnStepID, parentStepID, turnCount, and turnMask against OpenRPC and Arrow.
+	hierBatch := evals.ExperimentBatch{
+		Evaluation:        "orca-bench-hier",
+		Name:              "Turn Link Run",
+		Source:            "harbor",
+		SourceEvalID:      strPtrEval("eval-hier"),
+		ObservedTimestamp: 1700000001000000000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: strPtrEval("case-hier"),
+					Ordinal:      u64PtrEval(0),
+					Name:         strPtrEval("Hierarchy Case"),
+					Input:        evals.StringValue("check hierarchy"),
+				},
+				SourceResultID: strPtrEval("res-hier"),
+				Status:         strPtrEval("passed"),
+				Steps: []evals.StepInput{
+					{SourceStepID: strPtrEval("sub"), Ordinal: u64PtrEval(0), Kind: strPtrEval("subtask"), Name: strPtrEval("worker")},
+					{SourceStepID: strPtrEval("m1"), ParentStepID: strPtrEval("sub"), Ordinal: u64PtrEval(1), Kind: strPtrEval("model"), Name: strPtrEval("gpt-5")},
+					{SourceStepID: strPtrEval("t1"), ParentStepID: strPtrEval("sub"), TurnStepID: strPtrEval("m1"), Ordinal: u64PtrEval(2), Kind: strPtrEval("tool"), Name: strPtrEval("search")},
+				},
+			},
+		},
+	}
+	hierOut, err := evals.IngestExperiment(t.Context(), st, hierBatch, redactor)
+	require.NoError(t, err)
+	hierRunID := ingest.FormatUUID(hierOut.ExperimentID)
+
+	hierView := validateRPC("getEvalRunView", map[string]any{"runID": hierRunID}).(map[string]any)
+	hierRes := hierView["results"].([]any)[0].(map[string]any)
+	require.Equal(t, json.Number("2"), hierRes["turnCount"])
+	require.Equal(t, "st", hierRes["turnMask"])
+
+	hierCase := validateRPC("getEvalCase", map[string]any{"runIDs": []string{hierRunID}, "caseID": "case-hier"}).(map[string]any)
+	hierCaseRes := hierCase["results"].([]any)[0].(map[string]any)
+	require.Equal(t, json.Number("2"), hierCaseRes["turnCount"])
+	require.Equal(t, "st", hierCaseRes["turnMask"])
+	hierSteps := hierCase["steps"].([]any)
+	require.Len(t, hierSteps, 3)
+	subStep := hierSteps[0].(map[string]any)
+	modelStep := hierSteps[1].(map[string]any)
+	toolStep := hierSteps[2].(map[string]any)
+	require.Equal(t, subStep["id"], modelStep["parentStepID"])
+	require.Equal(t, subStep["id"], toolStep["parentStepID"])
+	require.Equal(t, modelStep["id"], toolStep["turnStepID"])
+
+	hierStepFound := validateRPC("getEvalStep", map[string]any{"stepID": toolStep["id"], "runID": hierRunID}).(map[string]any)
+	hierStepObj := hierStepFound["step"].(map[string]any)
+	require.Equal(t, subStep["id"], hierStepObj["parentStepID"])
+	require.Equal(t, modelStep["id"], hierStepObj["turnStepID"])
 
 	// Ambiguous / notFound / badRequest HTTP codes on /api/data/{method}
 	mux := http.NewServeMux()

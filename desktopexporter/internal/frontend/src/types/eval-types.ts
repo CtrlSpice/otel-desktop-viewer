@@ -26,6 +26,7 @@ export type EvalStep = {
   readonly sourceStepID: string | null
   readonly ordinal: number | null
   readonly parentStepID?: string | null
+  readonly turnStepID?: string | null
   readonly depth?: number
   readonly childCount?: number
   readonly kind: string | null
@@ -79,6 +80,8 @@ export type EvalResult = {
   readonly extras: AttributeValue | null
   readonly toolCallCount: number
   readonly hasToolError: boolean
+  readonly turnCount?: number
+  readonly turnMask?: string
   readonly stepCount?: number
   readonly grades: readonly EvalGrade[]
   readonly steps: readonly EvalStep[]

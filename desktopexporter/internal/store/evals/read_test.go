@@ -67,6 +67,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 				},
 				Steps: []evals.StepInput{
 					{
+						SourceStepID: ptr("m0"),
 						Ordinal:      ptr(uint64(0)),
 						Kind:         ptr("model"),
 						Name:         ptr("gpt-5"),
@@ -80,12 +81,13 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 						CostCurrency: ptr("USD"),
 					},
 					{
-						Ordinal: ptr(uint64(1)),
-						Kind:    ptr("tool"),
-						Name:    ptr("search_traces"),
-						Status:  ptr("ok"),
-						Input:   evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout-api")}),
-						Output:  evals.StringValue("found 3 error traces"),
+						TurnStepID: ptr("m0"),
+						Ordinal:    ptr(uint64(1)),
+						Kind:       ptr("tool"),
+						Name:       ptr("search_traces"),
+						Status:     ptr("ok"),
+						Input:      evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout-api")}),
+						Output:     evals.StringValue("found 3 error traces"),
 					},
 					{Ordinal: ptr(uint64(2)), Kind: ptr("observation"), Name: ptr("env_obs"), Status: ptr("ok")},
 				},
@@ -458,6 +460,9 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 	assert.Equal(t, "1800", *res0.Steps[0].OutputTokens)
 	assert.Equal(t, "6800", *res0.Steps[0].TotalTokens)
 	assert.Equal(t, "tool", *res0.Steps[1].Kind)
+	assert.Nil(t, res0.Steps[1].ParentStepID)
+	require.NotNil(t, res0.Steps[1].TurnStepID)
+	assert.Equal(t, res0.Steps[0].ID, *res0.Steps[1].TurnStepID)
 	assert.JSONEq(t, `{"kind":"map","value":[{"key":"service","value":{"kind":"string","value":"checkout-api"}}]}`, string(res0.Steps[1].Input))
 	assert.JSONEq(t, `{"kind":"string","value":"found 3 error traces"}`, string(res0.Steps[1].Output))
 	assert.Equal(t, "observation", *res0.Steps[2].Kind)

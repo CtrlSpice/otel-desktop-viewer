@@ -945,22 +945,20 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 					toolStepID := CleanOptionalID(firstString(ev.Field("id"), ev.Field("uuid")))
 					callRef := CleanOptionalID(firstString(ev.Field("id"), ev.Field("tool_call_id"), ev.Field("call_id")))
 					explicitParent := CleanOptionalID(firstString(ev.Field("parent_step_id", "parentStepID", "parent_id")))
+					explicitTurn := CleanOptionalID(firstString(ev.Field("turn_step_id", "turnStepID", "model_step_id", "modelStepID")))
 					spanRef := CleanOptionalID(OptString(ev.Field("span_id")))
 
-					var parentStepID *string
-					var parentLocalKey string
-					if explicitParent != nil {
-						parentStepID, parentLocalKey = extractInspectEventParent(explicitParent, nil, defaultParentLocalKey, spanLocalByID)
-					} else if callRef != nil && modelLocalByCallID[*callRef] != "" {
-						parentLocalKey = modelLocalByCallID[*callRef]
-					} else {
-						parentStepID, parentLocalKey = extractInspectEventParent(nil, spanRef, defaultParentLocalKey, spanLocalByID)
+					parentStepID, parentLocalKey := extractInspectEventParent(explicitParent, spanRef, defaultParentLocalKey, spanLocalByID)
+					turnLocalKey := ""
+					if explicitTurn == nil && callRef != nil && modelLocalByCallID[*callRef] != "" {
+						turnLocalKey = modelLocalByCallID[*callRef]
 					}
 
 					toolLocalKey := fmt.Sprintf("inspect:tool:%d", stepOrd)
 					steps = append(steps, StepInput{
 						SourceStepID:      toolStepID,
 						ParentStepID:      parentStepID,
+						TurnStepID:        explicitTurn,
 						Ordinal:           &stepOrd,
 						Kind:              &kind,
 						Name:              name,
@@ -974,6 +972,7 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 						Duration:          dur,
 						localKey:          toolLocalKey,
 						parentLocalKey:    parentLocalKey,
+						turnLocalKey:      turnLocalKey,
 					})
 					if nested, ok := ev.Field("events").AsArray(); ok && len(nested) > 0 {
 						walkEvents(nested, toolLocalKey, depth+1)
@@ -1010,6 +1009,7 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 		}
 		content := msg.NonNullField("content")
 		tcs, hasTC := msg.Field("tool_calls").AsArray()
+		msgParent := CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id")))
 		var msgLocalKey string
 		if content.IsRecorded() || (hasTC && len(tcs) > 0) {
 			stepOrd := ord
@@ -1019,7 +1019,7 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 			msgLocalKey = fmt.Sprintf("inspect:msg:%d", stepOrd)
 			steps = append(steps, StepInput{
 				SourceStepID: CleanOptionalID(OptString(msg.Field("id"))),
-				ParentStepID: CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id"))),
+				ParentStepID: msgParent,
 				Ordinal:      &stepOrd,
 				Kind:         &kind,
 				Name:         name,
@@ -1049,21 +1049,26 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 					status = &st
 				}
 				tcExplicitParent := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id")))
-				tcParentLocalKey := ""
 				if tcExplicitParent == nil {
-					tcParentLocalKey = msgLocalKey
+					tcExplicitParent = msgParent
+				}
+				tcExplicitTurn := CleanOptionalID(OptString(tc.Field("turn_step_id", "turnStepID", "model_step_id", "modelStepID")))
+				tcTurnLocalKey := ""
+				if tcExplicitTurn == nil {
+					tcTurnLocalKey = msgLocalKey
 				}
 				steps = append(steps, StepInput{
-					SourceStepID:   callID,
-					ParentStepID:   tcExplicitParent,
-					Ordinal:        &stepOrd,
-					Kind:           &kind,
-					Name:           name,
-					Status:         status,
-					ErrorMessage:   errMsg,
-					Input:          args,
-					Output:         out,
-					parentLocalKey: tcParentLocalKey,
+					SourceStepID: callID,
+					ParentStepID: tcExplicitParent,
+					TurnStepID:   tcExplicitTurn,
+					Ordinal:      &stepOrd,
+					Kind:         &kind,
+					Name:         name,
+					Status:       status,
+					ErrorMessage: errMsg,
+					Input:        args,
+					Output:       out,
+					turnLocalKey: tcTurnLocalKey,
 				})
 			}
 		}

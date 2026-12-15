@@ -1101,7 +1101,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				spanId := ` + alias + `.span_id,
 				stepCount := coalesce(sr.step_count, 0)::bigint,
 				toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
-				hasToolError := coalesce(sr.has_tool_error, false)
+				hasToolError := coalesce(sr.has_tool_error, false),
+				turnCount := coalesce(sr.turn_count, 0)::bigint,
+				turnMask := coalesce(sr.turn_mask, '')
 			)`
 		}
 		return `json_object(
@@ -1128,7 +1130,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'spanId', ` + alias + `.span_id,
 			'stepCount', coalesce(sr.step_count, 0)::bigint,
 			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
-			'hasToolError', coalesce(sr.has_tool_error, false)
+			'hasToolError', coalesce(sr.has_tool_error, false),
+			'turnCount', coalesce(sr.turn_count, 0)::bigint,
+			'turnMask', coalesce(sr.turn_mask, '')
 		)`
 	}
 
@@ -1167,6 +1171,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				caseID := ` + alias + `.case_id::varchar,
 				ordinal := ` + alias + `.ordinal,
 				parentStepID := ` + alias + `.parent_step_id,
+				turnStepID := ` + alias + `.turn_step_id,
 				kind := ` + alias + `.kind,
 				name := ` + alias + `.name,
 				status := ` + alias + `.status,
@@ -1184,6 +1189,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'caseID', ` + alias + `.case_id::varchar,
 			'ordinal', ` + alias + `.ordinal,
 			'parentStepID', ` + alias + `.parent_step_id,
+			'turnStepID', ` + alias + `.turn_step_id,
 			'kind', ` + alias + `.kind,
 			'name', ` + alias + `.name,
 			'status', ` + alias + `.status,
@@ -1303,17 +1309,22 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		join latest_result_records win
 		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
 	),
-	step_rollups_by_result as materialized (
-		select s.result_id,
-		       count(*)::bigint as step_count,
-		       count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::bigint as tool_call_count,
-		       coalesce(bool_or(
-		           lower(coalesce(s.kind, '')) = 'tool' and ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + `
-		       ), false) as has_tool_error
+	rollup_raw_steps as materialized (
+		select s.experiment_id,
+		       s.result_id,
+		       s.id,
+		       s.step_order,
+		       s.ordinal,
+		       s.source_step_id,
+		       s.parent_step_id,
+		       s.turn_step_id,
+		       s.kind,
+		       ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + ` as has_error
 		from eval_step_rows s
 		where s.experiment_id = $1::uuid
-		group by s.result_id
 	),
+	` + stepResolutionCTEsSQL("rollup_raw_steps", "rollup_") + `,
+	` + stepRollupsFromResolvedCTEsSQL("rollup_resolved_steps") + `,
 	ordered_summary_grades as (
 		select sg.ord as grade_ord,
 		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
@@ -1699,6 +1710,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			null::uuid as case_id,
 			null::ubigint as ordinal,
 			null::varchar as parent_step_id,
+			null::varchar as turn_step_id,
 			null::varchar as kind,
 			null::varchar as name,
 			null::varchar as status,
@@ -2329,6 +2341,7 @@ func buildGetCaseSQL(arrow bool) string {
 		       st.source_step_id,
 		       st.ordinal,
 		       st.parent_step_id,
+		       st.turn_step_id,
 		       st.kind,
 		       st.name,
 		       st.status,
@@ -2359,26 +2372,11 @@ func buildGetCaseSQL(arrow bool) string {
 		  on cr.experiment_id = st.experiment_id and cr.id = st.result_id
 		where st.experiment_id in (select id from requested_runs)
 	),
-	step_rollups_by_result as (
-		select result_id,
-		       sum(tool_call_count)::bigint as tool_call_count,
-		       coalesce(bool_or(tool_call_count > 0 and has_error), false) as has_tool_error
-		from case_steps
-		group by result_id
-	),
-	run_case_rollups as (
-		select cr.experiment_id,
-		       coalesce(bool_or(cr.is_error), false) as has_error,
-		       coalesce(sum(coalesce(sr.tool_call_count, 0)), 0)::bigint as tool_call_count,
-		       coalesce(bool_or(coalesce(sr.has_tool_error, false)), false) as has_tool_error
-		from case_results cr
-		left join step_rollups_by_result sr on sr.result_id = cr.id
-		group by cr.experiment_id
-	),
 	` + stepTreeFlatteningCTEsSQL("case_steps") + `,
 	flattened_case_steps as materialized (
 		select st.*,
 		       w.resolved_parent_step_id,
+		       w.resolved_turn_step_id,
 		       w.depth::uinteger as depth,
 		       cc.child_count::bigint as child_count,
 		       w.sort_path
@@ -2391,6 +2389,16 @@ func buildGetCaseSQL(arrow bool) string {
 		  on cc.experiment_id = st.experiment_id
 		 and cc.result_id = st.result_id
 		 and cc.id = st.id
+	),
+	` + stepRollupsFromResolvedCTEsSQL("resolved_steps") + `,
+	run_case_rollups as (
+		select cr.experiment_id,
+		       coalesce(bool_or(cr.is_error), false) as has_error,
+		       coalesce(sum(coalesce(sr.tool_call_count, 0)), 0)::bigint as tool_call_count,
+		       coalesce(bool_or(coalesce(sr.has_tool_error, false)), false) as has_tool_error
+		from case_results cr
+		left join step_rollups_by_result sr on sr.result_id = cr.id
+		group by cr.experiment_id
 	)`
 
 	if arrow {
@@ -2476,7 +2484,9 @@ func buildGetCaseSQL(arrow bool) string {
 			output := cr.output,
 			extras := cr.extras,
 			toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
-			hasToolError := coalesce(sr.has_tool_error, false)
+			hasToolError := coalesce(sr.has_tool_error, false),
+			turnCount := coalesce(sr.turn_count, 0)::bigint,
+			turnMask := coalesce(sr.turn_mask, '')
 		) order by cr.run_ord asc, cr.repeat_index asc nulls first, cr.ordinal asc nulls last, cr.id::varchar asc), [])
 			from case_results cr
 			left join step_rollups_by_result sr on sr.result_id = cr.id) as results,
@@ -2506,6 +2516,7 @@ func buildGetCaseSQL(arrow bool) string {
 			sourceStepID := st.source_step_id,
 			ordinal := st.ordinal,
 			parentStepID := st.resolved_parent_step_id,
+			turnStepID := st.resolved_turn_step_id,
 			depth := st.depth::uinteger,
 			childCount := st.child_count::bigint,
 			kind := st.kind,
@@ -2616,7 +2627,9 @@ func buildGetCaseSQL(arrow bool) string {
 			'output', case when cr.output is null then null else otel_value_json(cr.output) end,
 			'extras', case when cr.extras is null then null else otel_value_json(cr.extras) end,
 			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
-			'hasToolError', coalesce(sr.has_tool_error, false)
+			'hasToolError', coalesce(sr.has_tool_error, false),
+			'turnCount', coalesce(sr.turn_count, 0)::bigint,
+			'turnMask', coalesce(sr.turn_mask, '')
 		) order by cr.run_ord asc, cr.repeat_index asc nulls first, cr.ordinal asc nulls last, cr.id::varchar asc))
 			from case_results cr
 			left join step_rollups_by_result sr on sr.result_id = cr.id), json('[]')),
@@ -2646,6 +2659,7 @@ func buildGetCaseSQL(arrow bool) string {
 			'sourceStepID', st.source_step_id,
 			'ordinal', st.ordinal,
 			'parentStepID', st.resolved_parent_step_id,
+			'turnStepID', st.resolved_turn_step_id,
 			'depth', st.depth,
 			'childCount', st.child_count,
 			'kind', st.kind,
@@ -2792,12 +2806,15 @@ func GetStepSummaries(ctx context.Context, db queryRower, stepID string, limit i
 	return json.RawMessage(raw), matchCount, nil
 }
 
-func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
-	return `step_id_lookup as materialized (
+func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
+	idLookup := prefix + "step_id_lookup"
+	srcLookup := prefix + "step_source_lookup"
+	resolved := prefix + "resolved_steps"
+	return idLookup + ` as materialized (
 		select distinct experiment_id, result_id, id
 		from ` + sourceCTE + `
 	),
-	step_source_lookup as materialized (
+	` + srcLookup + ` as materialized (
 		select experiment_id,
 		       result_id,
 		       trim(source_step_id) as source_key,
@@ -2809,7 +2826,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 			order by step_order asc, ordinal asc nulls last, id asc
 		) = 1
 	),
-	resolved_steps as materialized (
+	` + resolved + ` as materialized (
 		select s.*,
 		       case
 		           when nullif(trim(s.parent_step_id), '') is null then null::uuid
@@ -2824,18 +2841,116 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		           when by_id.id is not null then by_id.id::varchar
 		           when by_src.id is not null then by_src.id::varchar
 		           else trim(s.parent_step_id)
-		       end as resolved_parent_step_id
+		       end as resolved_parent_step_id,
+		       case
+		           when nullif(trim(s.turn_step_id), '') is null then null::uuid
+		           when turn_by_id.id is not null and turn_by_id.id <> s.id then turn_by_id.id
+		           when turn_by_id.id is null and turn_by_src.id is not null and turn_by_src.id <> s.id then turn_by_src.id
+		           else null::uuid
+		       end as effective_turn_id,
+		       case
+		           when nullif(trim(s.turn_step_id), '') is null then null::varchar
+		           when turn_by_id.id = s.id then null::varchar
+		           when turn_by_id.id is null and turn_by_src.id = s.id then null::varchar
+		           when turn_by_id.id is not null then turn_by_id.id::varchar
+		           when turn_by_src.id is not null then turn_by_src.id::varchar
+		           else trim(s.turn_step_id)
+		       end as resolved_turn_step_id
 		from ` + sourceCTE + ` s
-		left join step_id_lookup by_id
+		left join ` + idLookup + ` by_id
 		  on by_id.experiment_id = s.experiment_id
 		 and by_id.result_id = s.result_id
 		 and by_id.id = try_cast(nullif(trim(s.parent_step_id), '') as uuid)
-		left join step_source_lookup by_src
+		left join ` + srcLookup + ` by_src
 		  on by_src.experiment_id = s.experiment_id
 		 and by_src.result_id = s.result_id
 		 and by_src.source_key = trim(s.parent_step_id)
 		 and by_id.id is null
+		left join ` + idLookup + ` turn_by_id
+		  on turn_by_id.experiment_id = s.experiment_id
+		 and turn_by_id.result_id = s.result_id
+		 and turn_by_id.id = try_cast(nullif(trim(s.turn_step_id), '') as uuid)
+		left join ` + srcLookup + ` turn_by_src
+		  on turn_by_src.experiment_id = s.experiment_id
+		 and turn_by_src.result_id = s.result_id
+		 and turn_by_src.source_key = trim(s.turn_step_id)
+		 and turn_by_id.id is null
+	)`
+}
+
+func stepRollupsFromResolvedCTEsSQL(resolvedCTE string) string {
+	return `direct_containment_parents as materialized (
+		select distinct experiment_id,
+		       result_id,
+		       effective_parent_id as step_id
+		from ` + resolvedCTE + `
+		where effective_parent_id is not null
 	),
+	turn_attached_agg as materialized (
+		select r.experiment_id,
+		       r.result_id,
+		       r.effective_turn_id as root_id,
+		       count(*) filter (where lower(coalesce(r.kind, '')) = 'tool')::bigint as attached_tool_count,
+		       coalesce(bool_or(r.has_error), false) as has_attached_error,
+		       coalesce(bool_or(dcp.step_id is not null), false) as has_attached_containment
+		from ` + resolvedCTE + ` r
+		left join direct_containment_parents dcp
+		  on dcp.experiment_id = r.experiment_id
+		 and dcp.result_id = r.result_id
+		 and dcp.step_id = r.id
+		where r.effective_turn_id is not null
+		group by r.experiment_id, r.result_id, r.effective_turn_id
+	),
+	turn_roots_classified as materialized (
+		select r.experiment_id,
+		       r.result_id,
+		       r.step_order,
+		       r.ordinal,
+		       r.id,
+		       case
+		           when r.has_error or coalesce(att.has_attached_error, false) then 'E'
+		           when root_dcp.step_id is not null or coalesce(att.has_attached_containment, false) then 's'
+		           when lower(coalesce(r.kind, '')) = 'model' and coalesce(att.attached_tool_count, 0) >= 2 then 'm'
+		           when lower(coalesce(r.kind, '')) = 'model' and coalesce(att.attached_tool_count, 0) = 1 then 't'
+		           when lower(coalesce(r.kind, '')) = 'model' then 'a'
+		           else 'o'
+		       end as turn_char
+		from ` + resolvedCTE + ` r
+		left join direct_containment_parents root_dcp
+		  on root_dcp.experiment_id = r.experiment_id
+		 and root_dcp.result_id = r.result_id
+		 and root_dcp.step_id = r.id
+		left join turn_attached_agg att
+		  on att.experiment_id = r.experiment_id
+		 and att.result_id = r.result_id
+		 and att.root_id = r.id
+		where r.effective_turn_id is null
+	),
+	turn_rollups_by_result as materialized (
+		select experiment_id,
+		       result_id,
+		       count(*)::bigint as turn_count,
+		       coalesce(string_agg(turn_char, '' order by step_order asc, ordinal asc nulls last, id asc), '') as turn_mask
+		from turn_roots_classified
+		group by experiment_id, result_id
+	),
+	step_rollups_by_result as materialized (
+		select s.result_id,
+		       count(*)::bigint as step_count,
+		       count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::bigint as tool_call_count,
+		       coalesce(bool_or(lower(coalesce(s.kind, '')) = 'tool' and s.has_error), false) as has_tool_error,
+		       coalesce(max(tr.turn_count), 0)::bigint as turn_count,
+		       coalesce(max(tr.turn_mask), '') as turn_mask
+		from ` + resolvedCTE + ` s
+		left join turn_rollups_by_result tr
+		  on tr.experiment_id = s.experiment_id
+		 and tr.result_id = s.result_id
+		group by s.result_id
+	)`
+}
+
+func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
+	return stepResolutionCTEsSQL(sourceCTE, "") + `,
 	ranked_steps as materialized (
 		select r.*,
 		       row_number() over (
@@ -2854,6 +2969,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       r.id,
 		       r.effective_parent_id,
 		       r.resolved_parent_step_id,
+		       r.resolved_turn_step_id,
 		       0::uinteger as depth,
 		       array[0::bigint, r.root_rank] as sort_path,
 		       array[r.id] as visited
@@ -2867,6 +2983,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       r.id,
 		       r.effective_parent_id,
 		       r.resolved_parent_step_id,
+		       r.resolved_turn_step_id,
 		       (st.depth + 1)::uinteger as depth,
 		       st.sort_path || array[r.sibling_rank] as sort_path,
 		       list_append(st.visited, r.id) as visited
@@ -2899,6 +3016,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       sd.id,
 		       sd.effective_parent_id,
 		       sd.resolved_parent_step_id,
+		       sd.resolved_turn_step_id,
 		       sd.entry_rank,
 		       0::uinteger as depth,
 		       []::bigint[] as relative_path,
@@ -2912,6 +3030,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       r.id,
 		       r.effective_parent_id,
 		       r.resolved_parent_step_id,
+		       r.resolved_turn_step_id,
 		       sw.entry_rank,
 		       (sw.depth + 1)::uinteger as depth,
 		       sw.relative_path || array[r.sibling_rank] as relative_path,
@@ -2930,6 +3049,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       id,
 		       effective_parent_id,
 		       resolved_parent_step_id,
+		       resolved_turn_step_id,
 		       depth,
 		       array[1::bigint, entry_rank] || relative_path as sort_path
 		from salvage_walk
@@ -2944,6 +3064,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       id,
 		       effective_parent_id,
 		       resolved_parent_step_id,
+		       resolved_turn_step_id,
 		       depth,
 		       sort_path
 		from steps_tree
@@ -2955,6 +3076,7 @@ func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
 		       id,
 		       effective_parent_id,
 		       resolved_parent_step_id,
+		       resolved_turn_step_id,
 		       depth,
 		       sort_path
 		from salvaged_steps
@@ -2985,6 +3107,7 @@ func buildGetStepSQL(arrow bool) string {
 		       s.source_step_id,
 		       s.ordinal,
 		       s.parent_step_id,
+		       s.turn_step_id,
 		       s.kind,
 		       s.name,
 		       s.status,
@@ -3019,7 +3142,7 @@ func buildGetStepSQL(arrow bool) string {
 		limit 1
 	),
 	selected_step as (
-		select rs.* exclude(parent_step_id),
+		select rs.* exclude(parent_step_id, turn_step_id),
 		       case
 		           when nullif(trim(rs.parent_step_id), '') is null then null::varchar
 		           when by_id.id = rs.id then null::varchar
@@ -3027,7 +3150,15 @@ func buildGetStepSQL(arrow bool) string {
 		           when by_id.id is not null then by_id.id::varchar
 		           when by_src.id is not null then by_src.id::varchar
 		           else trim(rs.parent_step_id)
-		       end as parent_step_id
+		       end as parent_step_id,
+		       case
+		           when nullif(trim(rs.turn_step_id), '') is null then null::varchar
+		           when turn_by_id.id = rs.id then null::varchar
+		           when turn_by_id.id is null and turn_by_src.id = rs.id then null::varchar
+		           when turn_by_id.id is not null then turn_by_id.id::varchar
+		           when turn_by_src.id is not null then turn_by_src.id::varchar
+		           else trim(rs.turn_step_id)
+		       end as turn_step_id
 		from raw_step rs
 		left join lateral (
 			select distinct sib.id
@@ -3045,6 +3176,22 @@ func buildGetStepSQL(arrow bool) string {
 			order by sib.step_order asc, sib.ordinal asc nulls last, sib.id asc
 			limit 1
 		) by_src on by_id.id is null
+		left join lateral (
+			select distinct sib.id
+			from eval_step_rows sib
+			where sib.experiment_id = rs.experiment_id
+			  and sib.result_id = rs.result_id
+			  and sib.id = try_cast(nullif(trim(rs.turn_step_id), '') as uuid)
+		) turn_by_id on true
+		left join lateral (
+			select sib.id
+			from eval_step_rows sib
+			where sib.experiment_id = rs.experiment_id
+			  and sib.result_id = rs.result_id
+			  and nullif(trim(sib.source_step_id), '') = trim(rs.turn_step_id)
+			order by sib.step_order asc, sib.ordinal asc nulls last, sib.id asc
+			limit 1
+		) turn_by_src on turn_by_id.id is null
 	)`
 	if arrow {
 		return sqlText + `
@@ -3055,6 +3202,7 @@ func buildGetStepSQL(arrow bool) string {
 		       source_step_id as sourceStepID,
 		       ordinal as ordinal,
 		       parent_step_id as parentStepID,
+		       turn_step_id as turnStepID,
 		       kind as kind,
 		       name as name,
 		       status as status,
@@ -3087,6 +3235,7 @@ func buildGetStepSQL(arrow bool) string {
 		'sourceStepID', source_step_id,
 		'ordinal', ordinal,
 		'parentStepID', parent_step_id,
+		'turnStepID', turn_step_id,
 		'kind', kind,
 		'name', name,
 		'status', status,

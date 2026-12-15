@@ -37,6 +37,7 @@ type GradeInput struct {
 type StepInput struct {
 	SourceStepID      *string
 	ParentStepID      *string
+	TurnStepID        *string
 	Ordinal           *uint64
 	Kind              *string
 	Name              *string
@@ -59,6 +60,7 @@ type StepInput struct {
 	Extras            Value
 	localKey          string
 	parentLocalKey    string
+	turnLocalKey      string
 }
 
 // CaseInput describes one reusable task Case in an Evaluation.
