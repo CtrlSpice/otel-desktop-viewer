@@ -1,13 +1,14 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Add01Icon, Cancel01Icon } from '@hugeicons/core-free-icons'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import FieldErrorMessage from '@/components/shared/Detail/FieldErrorMessage.svelte'
+  import InlineFieldActions from '@/components/shared/InlineFieldActions.svelte'
   import {
-    MAX_EVAL_NOTE_RUNES,
     MAX_EVAL_TAG_RUNES,
     evalAnnotationTargetKey,
+    formatEvalAnnotationError,
     normalizeEvalNoteDraft,
     normalizeEvalTagDraft,
     type EvalAnnotationDraftTarget,
@@ -25,7 +26,6 @@
     notePending = false,
     tagError = null,
     noteError = null,
-    noteSaved = false,
     colspan = 1,
     onAddTag,
     onRemoveTag,
@@ -42,7 +42,6 @@
     notePending?: boolean
     tagError?: string | null
     noteError?: string | null
-    noteSaved?: boolean
     colspan?: number
     onAddTag?: (
       target: EvalAnnotationDraftTarget,
@@ -81,31 +80,87 @@
   )
 
   let syncedTargetKey = $state('')
+  let previousTarget: EvalAnnotationDraftTarget | null = null
   let noteDraft = $state('')
   let noteDraftDirty = $state(false)
+  let noteSubmitting = $state(false)
   let localNoteError = $state<string | null>(null)
   let noteInputEl = $state<HTMLTextAreaElement>()
+  let noteInputWrapped = $state(false)
+  let isNoteFocused = false
   let noteCommitInFlight = false
-  let skipNextNoteBlur = false
   let tagMutationInFlight = false
+  let destroyed = false
+
+  onDestroy(() => {
+    destroyed = true
+    const prev = previousTarget
+    if (prev) {
+      queueMicrotask(() => {
+        onClearErrors?.(prev)
+      })
+    }
+  })
+
+  function syncNoteWrapped() {
+    if (destroyed) return
+    noteInputWrapped = noteInputEl ? noteInputEl.clientHeight > 32 : false
+  }
 
   $effect.pre(() => {
     const incomingNote = note ?? ''
+    const currentTarget: EvalAnnotationDraftTarget = {
+      scopeKind: target.scopeKind,
+      evaluation: target.evaluation,
+      scopeKey: target.scopeKey,
+    }
     if (syncedTargetKey !== targetKey) {
+      const prev = previousTarget
       syncedTargetKey = targetKey
+      previousTarget = currentTarget
       noteDraft = incomingNote
       noteDraftDirty = false
-      skipNextNoteBlur = false
+      isNoteFocused = false
       localNoteError = null
       addingTag = false
       tagDraft = ''
       localTagError = null
       highlightedSuggestion = -1
+      void tick().then(syncNoteWrapped)
+      if (prev) {
+        const prevKey = evalAnnotationTargetKey(
+          prev.scopeKind,
+          prev.evaluation,
+          prev.scopeKey
+        )
+        const nextKey = targetKey
+        queueMicrotask(() => {
+          if (prevKey !== nextKey) {
+            onClearErrors?.(prev)
+          }
+        })
+      }
       return
     }
-    if (!noteDraftDirty) {
+    if (!noteDraftDirty && !isNoteFocused) {
       noteDraft = incomingNote
+      void tick().then(syncNoteWrapped)
     }
+  })
+
+  $effect(() => {
+    const el = noteInputEl
+    if (!el) {
+      noteInputWrapped = false
+      return
+    }
+    syncNoteWrapped()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      syncNoteWrapped()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
   })
 
   const filteredSuggestions = $derived.by((): readonly EvalTagSuggestion[] => {
@@ -131,8 +186,20 @@
   })
 
   const activeTagError = $derived(localTagError ?? tagError)
-  const activeNoteError = $derived(localNoteError ?? noteError)
   const noteDisplayText = $derived((note ?? '').trim())
+  const parsedNoteDraft = $derived(normalizeEvalNoteDraft(noteDraft))
+  const clientNoteError = $derived(
+    parsedNoteDraft.ok ? null : parsedNoteDraft.message
+  )
+  const noteDirty = $derived(
+    !parsedNoteDraft.ok ||
+      parsedNoteDraft.note !== noteDisplayText ||
+      Boolean(localNoteError)
+  )
+  const isMultilineNote = $derived(noteDraft.includes('\n') || noteInputWrapped)
+  const activeNoteError = $derived(
+    localNoteError ?? clientNoteError ?? noteError
+  )
 
   async function openTagComposer() {
     localTagError = null
@@ -248,6 +315,16 @@
     }
   }
 
+  async function discardNote() {
+    if (notePending || noteCommitInFlight) return
+    noteDraft = note ?? ''
+    noteDraftDirty = false
+    localNoteError = null
+    onClearErrors?.(target)
+    await tick()
+    noteInputEl?.focus({ preventScroll: true })
+  }
+
   async function commitNote() {
     if (notePending || noteCommitInFlight) return
     const parsed = normalizeEvalNoteDraft(noteDraft)
@@ -265,43 +342,73 @@
       return
     }
 
+    const noteRow = noteInputEl?.closest('.eval-note-row') ?? null
+    const hadFocusInRow = Boolean(
+      noteRow &&
+      document.activeElement instanceof Node &&
+      noteRow.contains(document.activeElement)
+    )
+
     const startedTargetKey = targetKey
     noteCommitInFlight = true
+    noteSubmitting = true
+    noteDraftDirty = true
+    let committedCleanly = false
     try {
       const ok = await onSaveNote?.(target, parsed.note)
       if (targetKey === startedTargetKey) {
         if (ok !== false) {
           noteDraft = parsed.note
           noteDraftDirty = false
+          committedCleanly = true
         } else {
           noteDraftDirty = true
         }
       }
+    } catch (err) {
+      if (targetKey === startedTargetKey) {
+        noteDraftDirty = true
+        localNoteError = formatEvalAnnotationError(
+          err instanceof Error ? err : String(err)
+        )
+      }
     } finally {
       noteCommitInFlight = false
+      noteSubmitting = false
+    }
+
+    if (
+      targetKey === startedTargetKey &&
+      hadFocusInRow &&
+      (committedCleanly || noteDraftDirty) &&
+      (document.activeElement === document.body ||
+        document.activeElement === null ||
+        (noteRow !== null && !noteRow.contains(document.activeElement)))
+    ) {
+      await tick()
+      noteInputEl?.focus({ preventScroll: true })
     }
   }
 
+  function handleNoteEscape(event: KeyboardEvent) {
+    if (event.isComposing || event.key !== 'Escape' || !noteDirty) return
+    event.preventDefault()
+    event.stopPropagation()
+    void discardNote()
+  }
+
   function handleNoteKeydown(event: KeyboardEvent) {
+    if (event.isComposing) return
     if (event.key === 'Escape') {
-      event.preventDefault()
-      event.stopPropagation()
-      skipNextNoteBlur = false
-      noteDraft = note ?? ''
-      noteDraftDirty = false
-      localNoteError = null
-      onClearErrors?.(target)
-      noteInputEl?.blur()
+      handleNoteEscape(event)
       return
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (
+      event.key === 'Enter' &&
+      (!event.shiftKey || event.metaKey || event.ctrlKey)
+    ) {
       event.preventDefault()
-      skipNextNoteBlur = true
       void commitNote()
-      noteInputEl?.blur()
-      queueMicrotask(() => {
-        skipNextNoteBlur = false
-      })
     }
   }
 </script>
@@ -449,44 +556,62 @@
     <div class="eval-annotation-note">
       {#if onSaveNote}
         <div
-          class="input-surface eval-note-surface"
-          class:eval-note-surface--multiline={noteDraft.includes('\n')}
+          class="eval-note-row"
+          class:eval-note-row--multiline={isMultilineNote}
         >
-          <textarea
-            bind:this={noteInputEl}
-            class="input-surface__input eval-note-input min-w-0 w-full"
-            aria-label="Local triage note"
-            aria-invalid={activeNoteError ? 'true' : undefined}
-            aria-describedby={activeNoteError ? noteErrorID : undefined}
-            placeholder="Add a note..."
-            rows={noteDraft.includes('\n') ? 2 : 1}
-            maxlength={MAX_EVAL_NOTE_RUNES}
-            value={noteDraft}
-            disabled={notePending}
-            onfocus={() => {
-              skipNextNoteBlur = false
-            }}
-            oninput={e => {
-              skipNextNoteBlur = false
-              noteDraft = e.currentTarget.value
-              noteDraftDirty = true
-              localNoteError = null
-              onClearErrors?.(target)
-            }}
-            onkeydown={handleNoteKeydown}
-            onblur={() => {
-              if (skipNextNoteBlur) {
-                skipNextNoteBlur = false
-                return
-              }
-              if (noteDraftDirty && !notePending && !noteCommitInFlight) {
-                void commitNote()
-              }
-            }}></textarea>
+          <div
+            class="input-surface eval-note-surface"
+            class:eval-note-surface--multiline={isMultilineNote}
+          >
+            <textarea
+              bind:this={noteInputEl}
+              class="input-surface__input eval-note-input min-w-0 w-full"
+              aria-label="Local triage note"
+              aria-invalid={activeNoteError ? 'true' : undefined}
+              aria-describedby={activeNoteError ? noteErrorID : undefined}
+              placeholder="Add a note..."
+              rows={noteDraft.includes('\n') ? 2 : 1}
+              value={noteDraft}
+              disabled={notePending || noteSubmitting}
+              onfocus={() => {
+                isNoteFocused = true
+              }}
+              oninput={e => {
+                noteDraft = e.currentTarget.value
+                const parsed = normalizeEvalNoteDraft(noteDraft)
+                noteDraftDirty = !parsed.ok || parsed.note !== noteDisplayText
+                localNoteError = null
+                onClearErrors?.(target)
+                queueMicrotask(syncNoteWrapped)
+              }}
+              onkeydown={handleNoteKeydown}
+              onblur={() => {
+                isNoteFocused = false
+                if (notePending || noteSubmitting || noteCommitInFlight) return
+                const parsed = normalizeEvalNoteDraft(noteDraft)
+                if (
+                  parsed.ok &&
+                  parsed.note === noteDisplayText &&
+                  !localNoteError
+                ) {
+                  noteDraft = noteDisplayText
+                  noteDraftDirty = false
+                  void tick().then(syncNoteWrapped)
+                }
+              }}></textarea>
+          </div>
+          {#if noteDirty}
+            <InlineFieldActions
+              fieldLabel="note"
+              disabled={notePending || noteSubmitting}
+              applyDisabled={!parsedNoteDraft.ok || Boolean(localNoteError)}
+              tooltipPlacement="top"
+              onDiscard={() => void discardNote()}
+              onApply={() => void commitNote()}
+              onEscape={handleNoteEscape}
+            />
+          {/if}
         </div>
-        {#if noteSaved && !noteDraftDirty && !notePending && !activeNoteError}
-          <span class="eval-note-saved" role="status">saved</span>
-        {/if}
       {:else if noteDisplayText}
         <span class="whitespace-pre-wrap">{noteDisplayText}</span>
       {:else}
@@ -620,11 +745,25 @@
     padding-top: 0.25rem;
   }
 
+  .eval-note-row {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .eval-note-row--multiline {
+    align-items: flex-start;
+  }
+
   .eval-note-surface {
     display: flex;
     align-items: center;
+    flex: 1 1 0%;
+    min-width: 0;
     width: 100%;
-    border-radius: 9999px;
+    border-radius: calc((var(--control-target-size) + 2px) / 2);
     padding: 0.375rem 0.875rem;
     min-height: calc(var(--control-target-size) + 2px);
   }
@@ -647,12 +786,6 @@
   .eval-note-input:focus-visible {
     outline: none;
     box-shadow: none;
-  }
-
-  .eval-note-saved {
-    @apply font-normal;
-    font-size: var(--text-sm);
-    color: var(--color-accent);
   }
 
   .eval-annotation-empty {

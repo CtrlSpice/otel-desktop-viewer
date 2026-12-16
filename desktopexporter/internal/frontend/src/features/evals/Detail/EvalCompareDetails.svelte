@@ -141,7 +141,6 @@
       notePending: false,
       tagError: null,
       noteError: null,
-      noteSaved: false,
     }
   }
 
@@ -2222,7 +2221,6 @@
                       notePending={annState.notePending}
                       tagError={annState.tagError}
                       noteError={annState.noteError}
-                      noteSaved={annState.noteSaved}
                       onAddTag={annotations?.onAddTag}
                       onRemoveTag={annotations?.onRemoveTag}
                       onSaveNote={annotations?.onSaveNote}

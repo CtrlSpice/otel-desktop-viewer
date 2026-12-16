@@ -7381,7 +7381,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('prevents duplicate setEvalNote calls on Enter followed by blur in EvalAnnotationRows', async () => {
+  it('supports inline Discard/Apply, keyboard shortcuts, and whitespace normalization in EvalAnnotationRows', async () => {
     let finishSave!: (ok: boolean) => void
     const onSaveNote = vi.fn(
       () =>
@@ -7396,22 +7396,199 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         scopeKey: 'checkout-500',
       },
       tags: [],
-      note: null,
+      note: 'Initial note',
       onSaveNote,
     })
 
-    const noteInput = screen.getByRole('textbox', { name: 'Local triage note' })
+    const noteInput = screen.getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    expect(
+      screen.queryByRole('button', { name: 'Discard note changes' })
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Apply note' })).toBeNull()
+
+    // Editing back to baseline hides Discard and Apply immediately without clicking.
+    await fireEvent.input(noteInput, { target: { value: 'Temporary change' } })
+    expect(
+      screen.getByRole('button', { name: 'Discard note changes' })
+    ).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Apply note' })).toBeEnabled()
+    await fireEvent.input(noteInput, { target: { value: 'Initial note' } })
+    expect(screen.queryByRole('button', { name: 'Apply note' })).toBeNull()
+
+    // Blur does not auto-save, and stray whitespace normalizes back on blur.
+    await fireEvent.input(noteInput, { target: { value: '  Initial note  ' } })
+    await fireEvent.blur(noteInput)
+    expect(noteInput.value).toBe('Initial note')
+    expect(onSaveNote).not.toHaveBeenCalled()
+
+    // Over-length draft shows error, keeps Discard enabled, and disables Apply.
+    await fireEvent.input(noteInput, { target: { value: 'x'.repeat(2005) } })
+    expect(
+      screen.getByText('Notes must be 2000 characters or fewer.')
+    ).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Discard note changes' })
+    ).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Apply note' })).toBeDisabled()
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Discard note changes' })
+    )
+    expect(noteInput.value).toBe('Initial note')
+    expect(screen.queryByRole('button', { name: 'Apply note' })).toBeNull()
+
+    // Shift+Enter inserts newline without preventing default, and Cmd+Enter commits multiline note.
     await fireEvent.focus(noteInput)
     await fireEvent.input(noteInput, {
       target: { value: 'Confirmed connection leak' },
     })
+    const shiftEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    noteInput.dispatchEvent(shiftEnter)
+    expect(shiftEnter.defaultPrevented).toBe(false)
+    expect(onSaveNote).not.toHaveBeenCalled()
+
+    // IME composing Enter does not commit.
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(composingEnter, 'isComposing', { value: true })
+    noteInput.dispatchEvent(composingEnter)
+    expect(onSaveNote).not.toHaveBeenCalled()
+
+    // While in flight, both Discard and Apply are disabled and blur does not duplicate save.
+    await fireEvent.keyDown(noteInput, { key: 'Enter', metaKey: true })
+    expect(onSaveNote).toHaveBeenCalledTimes(1)
+    expect(
+      screen.getByRole('button', { name: 'Discard note changes' })
+    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Apply note' })).toBeDisabled()
+    await fireEvent.blur(noteInput)
+    expect(onSaveNote).toHaveBeenCalledTimes(1)
+
+    finishSave(true)
+    await view.rerender({
+      component: EvalAnnotationRows,
+      componentProps: {
+        target: {
+          scopeKind: 'case',
+          evaluation: 'orca-bench-rca',
+          scopeKey: 'checkout-500',
+        },
+        tags: [],
+        note: 'Confirmed connection leak',
+        onSaveNote,
+      },
+    })
+    expect(screen.queryByRole('button', { name: 'Apply note' })).toBeNull()
+    view.unmount()
+  })
+
+  it('preserves unsaved noteDraft when Enter save fails after optimistic update and native disabled blur, and clears errors on target switch', async () => {
+    const firstTarget = {
+      scopeKind: 'case' as const,
+      evaluation: 'orca-bench-rca',
+      scopeKey: 'checkout-500',
+    }
+    const secondTarget = {
+      scopeKind: 'case' as const,
+      evaluation: 'orca-bench-rca',
+      scopeKey: 'checkout-501',
+    }
+    let currentNote: string | null = 'Initial server note'
+    let currentError: string | null = null
+    let currentPending = false
+    const onClearErrors = vi.fn()
+    let resolveFailure!: (ok: boolean) => void
+
+    const onSaveNote = vi.fn((_target, next: string) => {
+      currentPending = true
+      currentNote = next
+      return new Promise<boolean>(resolve => {
+        resolveFailure = resolve
+      })
+    })
+
+    const view = renderWithContexts(EvalAnnotationRows, {
+      target: firstTarget,
+      tags: [],
+      note: currentNote,
+      notePending: currentPending,
+      noteError: currentError,
+      onSaveNote,
+      onClearErrors,
+    })
+
+    const noteInput = screen.getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    await fireEvent.focus(noteInput)
+    await fireEvent.input(noteInput, {
+      target: { value: 'Unsaved failed draft' },
+    })
     await fireEvent.keyDown(noteInput, { key: 'Enter' })
 
-    expect(onSaveNote).toHaveBeenCalledTimes(1)
-    finishSave(true)
-    await waitFor(() => {
-      expect(onSaveNote).toHaveBeenCalledTimes(1)
+    // Re-render optimistic pending state while firing native blur caused by textarea becoming disabled.
+    await view.rerender({
+      component: EvalAnnotationRows,
+      componentProps: {
+        target: firstTarget,
+        tags: [],
+        note: currentNote,
+        notePending: currentPending,
+        noteError: currentError,
+        onSaveNote,
+        onClearErrors,
+      },
     })
+    await fireEvent.blur(noteInput)
+
+    // Roll back optimistic overlay and pass server error, matching HTTP 500 handler.
+    currentPending = false
+    currentNote = 'Initial server note'
+    currentError = 'HTTP 500 saving note'
+    resolveFailure(false)
+    await view.rerender({
+      component: EvalAnnotationRows,
+      componentProps: {
+        target: firstTarget,
+        tags: [],
+        note: currentNote,
+        notePending: currentPending,
+        noteError: currentError,
+        onSaveNote,
+        onClearErrors,
+      },
+    })
+
+    expect(noteInput.value).toBe('Unsaved failed draft')
+    expect(screen.getByRole('alert')).toHaveTextContent('HTTP 500 saving note')
+    expect(
+      screen.getByRole('button', { name: 'Discard note changes' })
+    ).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Apply note' })).toBeEnabled()
+
+    onClearErrors.mockClear()
+    await view.rerender({
+      component: EvalAnnotationRows,
+      componentProps: {
+        target: secondTarget,
+        tags: [],
+        note: null,
+        notePending: false,
+        noteError: null,
+        onSaveNote,
+        onClearErrors,
+      },
+    })
+    await waitFor(() => expect(onClearErrors).toHaveBeenCalledWith(firstTarget))
     view.unmount()
   })
 

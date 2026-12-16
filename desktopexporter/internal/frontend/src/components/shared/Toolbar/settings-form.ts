@@ -243,40 +243,187 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
   }
 }
 
-export function isStartupDraftDirty(
+export const STARTUP_FIELDS: readonly SettingField[] = [
+  'host',
+  'browserPort',
+  'httpPort',
+  'grpcPort',
+  'openBrowser',
+  'dbMaxSize',
+  'dbMaxMemory',
+  'selfTelemetryEndpoint',
+]
+
+export const REDACTION_FIELDS: readonly SettingField[] = [
+  'blockedKeyPatterns',
+  'blockedValues',
+]
+
+const PORT_FIELDS = ['browserPort', 'httpPort', 'grpcPort'] as const
+
+function savedPortValue(
+  field: 'browserPort' | 'httpPort' | 'grpcPort',
+  snapshot: SettingsSnapshot
+): number {
+  return snapshot.saved[field] ?? snapshot.defaults[field]
+}
+
+export function validateSingleSettingField(
+  field: SettingField,
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): string | undefined {
+  switch (field) {
+    case 'host':
+      return validateHost(draft.host)
+    case 'browserPort':
+    case 'httpPort':
+    case 'grpcPort': {
+      const parsed = parsePort(draft[field])
+      if (parsed === null) {
+        return 'Port must be a whole number from 1 to 65535.'
+      }
+      for (const other of PORT_FIELDS) {
+        if (other === field) continue
+        if (savedPortValue(other, snapshot) === parsed) {
+          return `Already used by ${SETTING_LABELS[other]}.`
+        }
+      }
+      return undefined
+    }
+    case 'openBrowser':
+      return undefined
+    case 'dbMaxSize':
+      return validateDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
+    case 'dbMaxMemory':
+      return validateDBMaxMemory(draft.dbMaxMemory, draft.dbMaxMemoryUnit)
+    case 'selfTelemetryEndpoint':
+      return draft.selfTelemetryEnabled
+        ? validateEndpoint(draft.selfTelemetryEndpoint)
+        : undefined
+    case 'blockedKeyPatterns':
+      return validatePatternLines(draft.blockedKeyPatterns)
+    case 'blockedValues':
+      return validatePatternLines(draft.blockedValues)
+  }
+}
+
+export function isSettingFieldDirty(
+  field: SettingField,
   draft: SettingsDraft,
   snapshot: SettingsSnapshot
 ): boolean {
   const baseline = draftFromSnapshot(snapshot)
-  return (
-    draft.host.trim() !== baseline.host.trim() ||
-    draft.httpPort.trim() !== baseline.httpPort.trim() ||
-    draft.grpcPort.trim() !== baseline.grpcPort.trim() ||
-    draft.browserPort.trim() !== baseline.browserPort.trim() ||
-    draft.openBrowser !== baseline.openBrowser ||
-    formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
-      formatDBMaxSize(baseline.dbMaxSize, baseline.dbMaxSizeUnit) ||
-    formatDBMaxSize(draft.dbMaxMemory, draft.dbMaxMemoryUnit) !==
-      formatDBMaxSize(baseline.dbMaxMemory, baseline.dbMaxMemoryUnit) ||
-    effectiveEndpoint(draft) !== effectiveEndpoint(baseline)
-  )
+  const hasRawError =
+    validateSingleSettingField(field, draft, snapshot) !== undefined
+  switch (field) {
+    case 'host':
+    case 'httpPort':
+    case 'grpcPort':
+    case 'browserPort':
+      return draft[field].trim() !== baseline[field].trim() || hasRawError
+    case 'openBrowser':
+      return draft.openBrowser !== baseline.openBrowser
+    case 'dbMaxSize':
+      return (
+        formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
+          formatDBMaxSize(baseline.dbMaxSize, baseline.dbMaxSizeUnit) ||
+        hasRawError
+      )
+    case 'dbMaxMemory':
+      return (
+        formatDBMaxSize(draft.dbMaxMemory, draft.dbMaxMemoryUnit) !==
+          formatDBMaxSize(baseline.dbMaxMemory, baseline.dbMaxMemoryUnit) ||
+        hasRawError
+      )
+    case 'selfTelemetryEndpoint':
+      if (draft.selfTelemetryEnabled) {
+        return (
+          !baseline.selfTelemetryEnabled ||
+          draft.selfTelemetryEndpoint.trim() !==
+            baseline.selfTelemetryEndpoint.trim() ||
+          hasRawError
+        )
+      }
+      return baseline.selfTelemetryEnabled
+    case 'blockedKeyPatterns':
+    case 'blockedValues':
+      return (
+        !equalStringSlices(
+          parsePatternLines(draft[field]),
+          parsePatternLines(baseline[field])
+        ) || hasRawError
+      )
+  }
+}
+
+export function revertSettingFieldDraft(
+  field: SettingField,
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): SettingsDraft {
+  const baseline = draftFromSnapshot(snapshot)
+  switch (field) {
+    case 'host':
+      return { ...draft, host: baseline.host }
+    case 'httpPort':
+      return { ...draft, httpPort: baseline.httpPort }
+    case 'grpcPort':
+      return { ...draft, grpcPort: baseline.grpcPort }
+    case 'browserPort':
+      return { ...draft, browserPort: baseline.browserPort }
+    case 'openBrowser':
+      return { ...draft, openBrowser: baseline.openBrowser }
+    case 'dbMaxSize':
+      return {
+        ...draft,
+        dbMaxSize: baseline.dbMaxSize,
+        dbMaxSizeUnit: baseline.dbMaxSizeUnit,
+      }
+    case 'dbMaxMemory':
+      return {
+        ...draft,
+        dbMaxMemory: baseline.dbMaxMemory,
+        dbMaxMemoryUnit: baseline.dbMaxMemoryUnit,
+      }
+    case 'selfTelemetryEndpoint':
+      if (!baseline.selfTelemetryEnabled) {
+        return {
+          ...draft,
+          selfTelemetryEnabled: false,
+          selfTelemetryEndpoint: '',
+        }
+      }
+      return {
+        ...draft,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: baseline.selfTelemetryEndpoint,
+      }
+    case 'blockedKeyPatterns':
+      return { ...draft, blockedKeyPatterns: baseline.blockedKeyPatterns }
+    case 'blockedValues':
+      return { ...draft, blockedValues: baseline.blockedValues }
+  }
+}
+
+export function isStartupDraftDirty(
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): boolean {
+  for (const field of STARTUP_FIELDS) {
+    if (isSettingFieldDirty(field, draft, snapshot)) return true
+  }
+  return false
 }
 
 export function isRedactionDraftDirty(
   draft: SettingsDraft,
   snapshot: SettingsSnapshot
 ): boolean {
-  const baseline = draftFromSnapshot(snapshot)
-  return (
-    !equalStringSlices(
-      parsePatternLines(draft.blockedKeyPatterns),
-      parsePatternLines(baseline.blockedKeyPatterns)
-    ) ||
-    !equalStringSlices(
-      parsePatternLines(draft.blockedValues),
-      parsePatternLines(baseline.blockedValues)
-    )
-  )
+  for (const field of REDACTION_FIELDS) {
+    if (isSettingFieldDirty(field, draft, snapshot)) return true
+  }
+  return false
 }
 
 export function isDraftDirty(
@@ -286,6 +433,26 @@ export function isDraftDirty(
   return (
     isStartupDraftDirty(draft, snapshot) ||
     isRedactionDraftDirty(draft, snapshot)
+  )
+}
+
+export function hasNonDefaultSavedStartup(
+  snapshot: SettingsSnapshot,
+  options?: { ignoreOpenBrowser?: boolean }
+): boolean {
+  return hasNonDefaultStartupValues(
+    draftFromSnapshot(snapshot),
+    snapshot.defaults,
+    options
+  )
+}
+
+export function hasNonDefaultSavedRedaction(
+  snapshot: SettingsSnapshot
+): boolean {
+  return hasNonDefaultRedactionValues(
+    draftFromSnapshot(snapshot),
+    snapshot.defaults
   )
 }
 
@@ -780,6 +947,280 @@ export function buildSavedRedactionPayload(
   }
   applyRedactionDraftToPayload(payload, draft, defaults)
   return payload
+}
+
+function copySavedSettings(
+  saved: SavedSettings,
+  defaults: SettingsValues
+): SavedSettings {
+  const payload: SavedSettings = {}
+  if (saved.host !== undefined && saved.host !== null) payload.host = saved.host
+  if (saved.httpPort !== undefined && saved.httpPort !== null) {
+    payload.httpPort = saved.httpPort
+  }
+  if (saved.grpcPort !== undefined && saved.grpcPort !== null) {
+    payload.grpcPort = saved.grpcPort
+  }
+  if (saved.browserPort !== undefined && saved.browserPort !== null) {
+    payload.browserPort = saved.browserPort
+  }
+  if (saved.openBrowser !== undefined && saved.openBrowser !== null) {
+    payload.openBrowser = saved.openBrowser
+  }
+  if (saved.dbMaxSize !== undefined && saved.dbMaxSize !== null) {
+    payload.dbMaxSize = saved.dbMaxSize
+  }
+  if (saved.dbMaxMemory !== undefined && saved.dbMaxMemory !== null) {
+    payload.dbMaxMemory = saved.dbMaxMemory
+  }
+  if (
+    saved.selfTelemetryEndpoint !== undefined &&
+    saved.selfTelemetryEndpoint !== null
+  ) {
+    payload.selfTelemetryEndpoint = saved.selfTelemetryEndpoint
+  }
+  if (
+    saved.blockedKeyPatterns !== undefined &&
+    saved.blockedKeyPatterns !== null &&
+    !equalStringSlices(saved.blockedKeyPatterns, defaults.blockedKeyPatterns)
+  ) {
+    payload.blockedKeyPatterns = [...saved.blockedKeyPatterns]
+  }
+  if (
+    saved.blockedValues !== undefined &&
+    saved.blockedValues !== null &&
+    !equalStringSlices(saved.blockedValues, defaults.blockedValues)
+  ) {
+    payload.blockedValues = [...saved.blockedValues]
+  }
+  return payload
+}
+
+export function buildSavedSingleFieldPayload(
+  field: SettingField,
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): SavedSettings {
+  const payload = copySavedSettings(snapshot.saved, snapshot.defaults)
+  const defaults = snapshot.defaults
+  switch (field) {
+    case 'host': {
+      const host = draft.host.trim()
+      if (host !== defaults.host) payload.host = host
+      else delete payload.host
+      break
+    }
+    case 'httpPort':
+    case 'grpcPort':
+    case 'browserPort': {
+      const port = parsePort(draft[field])
+      if (port !== null && port !== defaults[field]) payload[field] = port
+      else delete payload[field]
+      break
+    }
+    case 'openBrowser': {
+      if (draft.openBrowser !== defaults.openBrowser) {
+        payload.openBrowser = draft.openBrowser
+      } else {
+        delete payload.openBrowser
+      }
+      break
+    }
+    case 'dbMaxSize': {
+      const nextSize = applyStorageSettingToPayload(
+        draft.dbMaxSize,
+        draft.dbMaxSizeUnit,
+        defaults.dbMaxSize,
+        snapshot.saved.dbMaxSize
+      )
+      if (nextSize !== undefined) payload.dbMaxSize = nextSize
+      else delete payload.dbMaxSize
+      break
+    }
+    case 'dbMaxMemory': {
+      const nextMemory = applyStorageSettingToPayload(
+        draft.dbMaxMemory,
+        draft.dbMaxMemoryUnit,
+        defaults.dbMaxMemory,
+        snapshot.saved.dbMaxMemory
+      )
+      if (nextMemory !== undefined) payload.dbMaxMemory = nextMemory
+      else delete payload.dbMaxMemory
+      break
+    }
+    case 'selfTelemetryEndpoint': {
+      const endpoint = effectiveEndpoint(draft)
+      if (endpoint !== defaults.selfTelemetryEndpoint.trim()) {
+        payload.selfTelemetryEndpoint = endpoint
+      } else {
+        delete payload.selfTelemetryEndpoint
+      }
+      break
+    }
+    case 'blockedKeyPatterns': {
+      const patterns = parsePatternLines(draft.blockedKeyPatterns)
+      if (!equalStringSlices(patterns, defaults.blockedKeyPatterns)) {
+        payload.blockedKeyPatterns = patterns
+      } else {
+        delete payload.blockedKeyPatterns
+      }
+      break
+    }
+    case 'blockedValues': {
+      const patterns = parsePatternLines(draft.blockedValues)
+      if (!equalStringSlices(patterns, defaults.blockedValues)) {
+        payload.blockedValues = patterns
+      } else {
+        delete payload.blockedValues
+      }
+      break
+    }
+  }
+  return payload
+}
+
+export function buildResetStartupPayload(
+  snapshot: SettingsSnapshot,
+  options?: { ignoreOpenBrowser?: boolean }
+): SavedSettings {
+  const defaultDraft = draftFromValues(snapshot.defaults)
+  if (options?.ignoreOpenBrowser) {
+    defaultDraft.openBrowser =
+      snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
+  }
+  return buildSavedStartupPayload(
+    defaultDraft,
+    snapshot.defaults,
+    snapshot.saved
+  )
+}
+
+export function buildResetRedactionPayload(
+  snapshot: SettingsSnapshot
+): SavedSettings {
+  const defaultDraft = draftFromValues(snapshot.defaults)
+  return buildSavedRedactionPayload(
+    defaultDraft,
+    snapshot.defaults,
+    snapshot.saved
+  )
+}
+
+function equalValues(left: SettingsValues, right: SettingsValues): boolean {
+  return (
+    left.host === right.host &&
+    left.httpPort === right.httpPort &&
+    left.grpcPort === right.grpcPort &&
+    left.browserPort === right.browserPort &&
+    left.openBrowser === right.openBrowser &&
+    left.dbMaxSize === right.dbMaxSize &&
+    left.dbMaxMemory === right.dbMaxMemory &&
+    left.selfTelemetryEndpoint === right.selfTelemetryEndpoint &&
+    equalStringSlices(left.blockedKeyPatterns, right.blockedKeyPatterns) &&
+    equalStringSlices(left.blockedValues, right.blockedValues)
+  )
+}
+
+function equalSaved(left: SavedSettings, right: SavedSettings): boolean {
+  if (
+    (left.host ?? null) !== (right.host ?? null) ||
+    (left.httpPort ?? null) !== (right.httpPort ?? null) ||
+    (left.grpcPort ?? null) !== (right.grpcPort ?? null) ||
+    (left.browserPort ?? null) !== (right.browserPort ?? null) ||
+    (left.openBrowser ?? null) !== (right.openBrowser ?? null) ||
+    (left.dbMaxSize ?? null) !== (right.dbMaxSize ?? null) ||
+    (left.dbMaxMemory ?? null) !== (right.dbMaxMemory ?? null) ||
+    (left.selfTelemetryEndpoint ?? null) !==
+      (right.selfTelemetryEndpoint ?? null)
+  ) {
+    return false
+  }
+  const leftKeys = left.blockedKeyPatterns ?? null
+  const rightKeys = right.blockedKeyPatterns ?? null
+  if ((leftKeys === null) !== (rightKeys === null)) return false
+  if (leftKeys && rightKeys && !equalStringSlices(leftKeys, rightKeys)) {
+    return false
+  }
+  const leftVals = left.blockedValues ?? null
+  const rightVals = right.blockedValues ?? null
+  if ((leftVals === null) !== (rightVals === null)) return false
+  if (leftVals && rightVals && !equalStringSlices(leftVals, rightVals)) {
+    return false
+  }
+  return true
+}
+
+export function areSettingsSnapshotsEqual(
+  left: SettingsSnapshot,
+  right: SettingsSnapshot
+): boolean {
+  if (left.restartRequired !== right.restartRequired) return false
+  if (
+    !equalStringSlices(left.restartRequiredFields, right.restartRequiredFields)
+  ) {
+    return false
+  }
+  for (const field of SETTING_FIELDS) {
+    if (left.sources[field] !== right.sources[field]) return false
+  }
+  return (
+    equalValues(left.effective, right.effective) &&
+    equalSaved(left.saved, right.saved) &&
+    equalValues(left.defaults, right.defaults)
+  )
+}
+
+export function mergeDraftWithSnapshot(
+  draft: SettingsDraft,
+  nextSnapshot: SettingsSnapshot,
+  prevSnapshot: SettingsSnapshot | null,
+  overrideFields?: ReadonlySet<SettingField>
+): SettingsDraft {
+  const refreshed = draftFromSnapshot(nextSnapshot)
+  if (!prevSnapshot) return refreshed
+  const next: SettingsDraft = { ...draft }
+  for (const field of SETTING_FIELDS) {
+    const shouldSync =
+      overrideFields?.has(field) ||
+      !isSettingFieldDirty(field, draft, prevSnapshot)
+    if (!shouldSync) continue
+    switch (field) {
+      case 'host':
+        next.host = refreshed.host
+        break
+      case 'httpPort':
+        next.httpPort = refreshed.httpPort
+        break
+      case 'grpcPort':
+        next.grpcPort = refreshed.grpcPort
+        break
+      case 'browserPort':
+        next.browserPort = refreshed.browserPort
+        break
+      case 'openBrowser':
+        next.openBrowser = refreshed.openBrowser
+        break
+      case 'dbMaxSize':
+        next.dbMaxSize = refreshed.dbMaxSize
+        next.dbMaxSizeUnit = refreshed.dbMaxSizeUnit
+        break
+      case 'dbMaxMemory':
+        next.dbMaxMemory = refreshed.dbMaxMemory
+        next.dbMaxMemoryUnit = refreshed.dbMaxMemoryUnit
+        break
+      case 'selfTelemetryEndpoint':
+        next.selfTelemetryEnabled = refreshed.selfTelemetryEnabled
+        next.selfTelemetryEndpoint = refreshed.selfTelemetryEndpoint
+        break
+      case 'blockedKeyPatterns':
+        next.blockedKeyPatterns = refreshed.blockedKeyPatterns
+        break
+      case 'blockedValues':
+        next.blockedValues = refreshed.blockedValues
+        break
+    }
+  }
+  return next
 }
 
 export function buildSavedPayload(

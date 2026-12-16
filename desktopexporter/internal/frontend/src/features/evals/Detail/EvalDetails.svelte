@@ -127,7 +127,6 @@
       notePending: false,
       tagError: null,
       noteError: null,
-      noteSaved: false,
     }
   }
 
@@ -665,7 +664,6 @@
                   notePending={expState.notePending}
                   tagError={expState.tagError}
                   noteError={expState.noteError}
-                  noteSaved={expState.noteSaved}
                   onAddTag={annotations?.onAddTag}
                   onRemoveTag={annotations?.onRemoveTag}
                   onSaveNote={annotations?.onSaveNote}
@@ -1291,7 +1289,6 @@
                       notePending={annState.notePending}
                       tagError={annState.tagError}
                       noteError={annState.noteError}
-                      noteSaved={annState.noteSaved}
                       onAddTag={annotations?.onAddTag}
                       onRemoveTag={annotations?.onRemoveTag}
                       onSaveNote={annotations?.onSaveNote}

@@ -2352,7 +2352,6 @@ describe('EvalCompareDetails', () => {
           notePending: false,
           tagError: null,
           noteError: null,
-          noteSaved: false,
         }),
         onAddTag,
         onSaveNote,
@@ -2394,7 +2393,40 @@ describe('EvalCompareDetails', () => {
 
     const noteInput = within(table).getByRole('textbox', {
       name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    expect(
+      within(table).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+    await fireEvent.input(noteInput, {
+      target: { value: 'Draft compare edit' },
     })
+    expect(
+      within(table).getByRole('button', { name: 'Discard note changes' })
+    ).toBeEnabled()
+    expect(
+      within(table).getByRole('button', { name: 'Apply note' })
+    ).toBeEnabled()
+
+    // Editing back to baseline hides buttons immediately, and blur does not save.
+    await fireEvent.input(noteInput, {
+      target: { value: 'Shared compare note' },
+    })
+    expect(
+      within(table).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+    expect(onSaveNote).not.toHaveBeenCalled()
+
+    await fireEvent.input(noteInput, {
+      target: { value: 'Draft compare edit' },
+    })
+    await fireEvent.blur(noteInput)
+    expect(onSaveNote).not.toHaveBeenCalled()
+    await fireEvent.keyDown(noteInput, { key: 'Escape' })
+    expect(noteInput.value).toBe('Shared compare note')
+    expect(
+      within(table).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+
     await fireEvent.input(noteInput, { target: { value: 'Updated note' } })
     await fireEvent.keyDown(noteInput, { key: 'Enter' })
     expect(onSaveNote).toHaveBeenCalledWith(
@@ -6257,7 +6289,6 @@ describe('EvalCompareDetails', () => {
             notePending: false,
             tagError: null,
             noteError: null,
-            noteSaved: false,
           }),
         },
         onSelectTargetRun,

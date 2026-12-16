@@ -20,7 +20,7 @@
 
   type SettingsAction = 'idle' | 'saving' | 'restarting' | 'switching-session'
 
-  let snapshot = $state<SettingsSnapshot | null>(null)
+  let snapshot = $state.raw<SettingsSnapshot | null>(null)
   let sessions = $state<DatabaseList | null>(null)
   let action = $state<SettingsAction>('idle')
   let errorMessage = $state('')
@@ -332,6 +332,10 @@
     statusMessage = ''
   }
 
+  function clearErrorMessage() {
+    errorMessage = ''
+  }
+
   const buttonLabel = $derived(
     snapshot?.restartRequired ? 'Settings (restart required)' : 'Settings'
   )
@@ -375,5 +379,6 @@
   onCreateSession={handleCreateSession}
   onClearSessionsError={clearSessionsError}
   onClearStatus={clearStatusMessage}
+  onClearError={clearErrorMessage}
   onClose={handleClose}
 />

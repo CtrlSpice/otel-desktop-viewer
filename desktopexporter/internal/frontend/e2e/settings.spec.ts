@@ -49,6 +49,66 @@ async function routeEmptyTelemetry(page: Parameters<typeof routeTelemetry>[0]) {
   })
 }
 
+async function expectTooltipInsideContainer(
+  button: ReturnType<Parameters<typeof routeTelemetry>[0]['locator']>,
+  containerSelector: string
+) {
+  await button.hover()
+  await expect
+    .poll(() => button.evaluate(el => getComputedStyle(el, '::before').opacity))
+    .toBe('1')
+
+  const box = await button.evaluate((el, selector) => {
+    const rect = el.getBoundingClientRect()
+    const tip = getComputedStyle(el, '::before')
+    const matrix = new DOMMatrixReadOnly(
+      tip.transform === 'none' ? undefined : tip.transform
+    )
+    const parsePx = (value: string) => Number.parseFloat(value) || 0
+    const width = parsePx(tip.width)
+    const height = parsePx(tip.height)
+    const leftOffset =
+      tip.left !== 'auto'
+        ? parsePx(tip.left)
+        : tip.right !== 'auto'
+          ? rect.width - parsePx(tip.right) - width
+          : 0
+    const topOffset =
+      tip.top !== 'auto'
+        ? parsePx(tip.top)
+        : tip.bottom !== 'auto'
+          ? rect.height - parsePx(tip.bottom) - height
+          : 0
+    const left = rect.left + leftOffset + matrix.m41
+    const top = rect.top + topOffset + matrix.m42
+    const container = el.closest(selector)?.getBoundingClientRect()
+    if (!container) {
+      throw new Error(`Missing tooltip container ${selector}`)
+    }
+    return {
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      containerLeft: container.left,
+      containerTop: container.top,
+      containerRight: container.right,
+      containerBottom: container.bottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    }
+  }, containerSelector)
+
+  expect(box.left).toBeGreaterThanOrEqual(box.containerLeft - 0.5)
+  expect(box.right).toBeLessThanOrEqual(box.containerRight + 0.5)
+  expect(box.top).toBeGreaterThanOrEqual(box.containerTop - 0.5)
+  expect(box.bottom).toBeLessThanOrEqual(box.containerBottom + 0.5)
+  expect(box.left).toBeGreaterThanOrEqual(0)
+  expect(box.right).toBeLessThanOrEqual(box.viewportWidth)
+  expect(box.top).toBeGreaterThanOrEqual(0)
+  expect(box.bottom).toBeLessThanOrEqual(box.viewportHeight)
+}
+
 test('edits, saves, resets, discloses help, and passes accessibility checks on Settings dialog', async ({
   page,
 }) => {
@@ -163,18 +223,59 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'false')
   await expect(dialog.getByText(httpHelpText)).toBeHidden()
 
-  // Port collision error callout card passes Axe in light mode too.
+  // Clean dialog has zero Discard, Apply, or Reset buttons and fills control width 100%.
+  await expect(dialog.getByRole('button', { name: /^Discard / })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: /^Apply/ })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  await expect(dialog.locator('.settings-dialog__footer')).toHaveCount(0)
+
+  const cleanWidthCheck = await dialog
+    .locator('[data-field-row="host"] .settings-row__control')
+    .evaluate(control => {
+      const surface = control.querySelector('.input-surface')!
+      return {
+        controlWidth: control.getBoundingClientRect().width,
+        surfaceWidth: surface.getBoundingClientRect().width,
+      }
+    })
+  expect(cleanWidthCheck.surfaceWidth).toBeCloseTo(
+    cleanWidthCheck.controlWidth,
+    1
+  )
+
+  // Clean-equivalent whitespace hides actions and normalizes on blur.
+  const hostInput = dialog.getByRole('textbox', { name: 'Host' })
+  await hostInput.fill('  localhost  ')
+  await expect(dialog.getByRole('button', { name: 'Apply Host' })).toHaveCount(
+    0
+  )
+  await hostInput.press('Tab')
+  await expect(hostInput).toHaveValue('localhost')
+
+  // Port collision error callout card passes Axe in light mode and disables only that row's Apply.
   const browserPortInput = dialog.getByRole('textbox', {
     name: 'Browser UI port',
   })
   await browserPortInput.fill('4318')
   await expect(
-    dialog.getByText('Already used by Browser UI port.')
+    dialog.getByText('Already used by OTLP HTTP port.')
   ).toBeVisible()
+  await expect(
+    dialog.getByRole('button', { name: 'Discard Browser UI port changes' })
+  ).toBeEnabled()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Browser UI port' })
+  ).toBeDisabled()
   const lightErrorResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
     .analyze()
   expect(lightErrorResults.violations).toEqual([])
+
+  // Editing back to baseline hides Discard and Apply immediately without clicking.
+  await browserPortInput.fill('8000')
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Browser UI port' })
+  ).toHaveCount(0)
 
   await dialog.getByRole('button', { name: 'About Host' }).press('Space')
   await expect(
@@ -198,17 +299,79 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(
     dialog.getByText('Enter a whole number (like 2), or 0 for no limit.')
   ).toHaveCount(0)
-  await memoryLimitInput.fill('2')
+  await expect(
+    dialog.getByRole('button', { name: 'Discard Memory limit changes' })
+  ).toBeEnabled()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Memory limit' })
+  ).toBeDisabled()
+
+  // Escape inside dirty Memory limit discards only Memory limit without closing Settings or clearing siblings.
+  await memoryLimitInput.focus()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(memoryLimitInput).toHaveValue('2')
+  await expect(storageLimitInput).toHaveValue('0')
+  await expect(browserPortInput).toHaveValue('8085')
 
   await storageLimitInput.fill('512')
   await dialog
     .getByLabel('Storage limit unit', { exact: true })
     .selectOption('MB')
 
-  // Pressing Enter in a Startup input submits cleanly via the associated Apply submit button.
+  // Top-row and sibling tooltips never clip inside .settings-dialog__body or viewport.
+  await hostInput.fill('127.0.0.1')
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Discard Host changes' }),
+    '.settings-dialog__body'
+  )
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Host' }),
+    '.settings-dialog__body'
+  )
+  await dialog.getByRole('button', { name: 'Discard Host changes' }).click()
+
+  // Applying Storage limit via Enter persists only Storage limit while preserving dirty Browser UI port.
+  await storageLimitInput.focus()
   await storageLimitInput.press('Enter')
   await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
-  await expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+  expect(saved).toEqual({ dbMaxSize: '512MB' })
+  await expect(browserPortInput).toHaveValue('8085')
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Browser UI port' })
+  ).toBeEnabled()
+
+  // Open browser checkbox inline actions align flush right with text inputs above and clear clean width.
+  const openBrowserBox = dialog.getByRole('checkbox', {
+    name: 'Open browser on startup',
+  })
+  await openBrowserBox.uncheck()
+  const rightAlign = await dialog.evaluate(() => {
+    const portControl = document
+      .querySelector('[data-field-row="browserPort"] .settings-row__control')!
+      .getBoundingClientRect()
+    const checkControl = document
+      .querySelector('[data-field-row="openBrowser"] .settings-row__control')!
+      .getBoundingClientRect()
+    return { portRight: portControl.right, checkRight: checkControl.right }
+  })
+  expect(
+    Math.abs(rightAlign.checkRight - rightAlign.portRight)
+  ).toBeLessThanOrEqual(1)
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Open browser on startup' }),
+    '.settings-dialog__body'
+  )
+  await dialog
+    .getByRole('button', { name: 'Discard Open browser on startup changes' })
+    .click()
+  await expect(openBrowserBox).toBeChecked()
+
+  await dialog.getByRole('button', { name: 'Apply Browser UI port' }).click()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Browser UI port' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({ dbMaxSize: '512MB', browserPort: 8085 })
 
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
@@ -252,23 +415,39 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await page.keyboard.press('Escape')
   await expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'false')
 
+  // Reset persists defaults immediately without requiring a separate Apply button.
   await dialog.getByRole('button', { name: 'Reset' }).click()
-  await dialog.getByRole('button', { name: 'Apply' }).click()
   await expect(dialog.getByText('Settings saved.')).toBeVisible()
+  expect(saved).toEqual({})
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
 
-  // Checking Viewer telemetry keeps Collector endpoint clean until blurred empty, and error card passes Axe in dark mode.
+  // Checking Viewer telemetry lets Collector endpoint own Discard/Apply, and bottom tooltips never clip.
   await page.getByRole('button', { name: 'Settings' }).click()
   await expect(dialog).toBeVisible()
-  await dialog.getByRole('checkbox', { name: 'Viewer telemetry' }).check()
+  const telemetryCheckbox = dialog.getByRole('checkbox', {
+    name: 'Viewer telemetry',
+  })
+  await telemetryCheckbox.check()
   const endpointInput = dialog.getByRole('textbox', {
     name: 'Collector endpoint',
   })
   await expect(endpointInput).toBeVisible()
   await expect(dialog.getByRole('alert')).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeDisabled()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Viewer telemetry' })
+  ).toHaveCount(0)
+  await expect(
+    dialog.getByRole('button', { name: 'Discard Collector endpoint changes' })
+  ).toBeEnabled()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Collector endpoint' })
+  ).toBeDisabled()
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Discard Collector endpoint changes' }),
+    '.settings-dialog__body'
+  )
   await endpointInput.focus()
   await page.keyboard.press('Tab')
   await expect(dialog.getByRole('alert')).toHaveText(
@@ -278,6 +457,105 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     .include('.settings-dialog')
     .analyze()
   expect(darkErrorResults.violations).toEqual([])
+
+  // Save valid endpoint, then uncheck Viewer telemetry to verify checkbox-row Discard/Apply and zero clipping.
+  await endpointInput.fill('localhost:4327')
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Collector endpoint' }),
+    '.settings-dialog__body'
+  )
+  await dialog.getByRole('button', { name: 'Apply Collector endpoint' }).click()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Collector endpoint' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({ selfTelemetryEndpoint: 'localhost:4327' })
+
+  await telemetryCheckbox.uncheck()
+  await expect(endpointInput).toHaveCount(0)
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Viewer telemetry' }),
+    '.settings-dialog__body'
+  )
+  await dialog.getByRole('button', { name: 'Apply Viewer telemetry' }).click()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Viewer telemetry' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({})
+
+  // Remaining Startup fields (OTLP HTTP port and OTLP gRPC port) support inline Apply too.
+  const grpcInput = dialog.getByRole('textbox', { name: 'OTLP gRPC port' })
+  await grpcInput.fill('5317')
+  await grpcInput.press('Enter')
+  await expect(
+    dialog.getByRole('button', { name: 'Apply OTLP gRPC port' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({ grpcPort: 5317 })
+  await httpPortInput.fill('6318')
+  await dialog.getByRole('button', { name: 'Apply OTLP HTTP port' }).click()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply OTLP HTTP port' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({ grpcPort: 5317, httpPort: 6318 })
+
+  // Redaction tab supports independent per-field multiline commit, full-width textarea, and unclipped tooltips.
+  await dialog.getByRole('tab', { name: 'Redaction' }).click()
+  const keyPatternsInput = dialog.getByRole('textbox', {
+    name: 'Blocked key patterns',
+  })
+  const valuePatternsInput = dialog.getByRole('textbox', {
+    name: 'Blocked value patterns',
+  })
+  await keyPatternsInput.fill('(?i)^customer_id$')
+  await valuePatternsInput.fill('/Users/moya')
+  await valuePatternsInput.press('Enter')
+  await expect(valuePatternsInput).toHaveValue('/Users/moya\n')
+  const redactionSurfaceWidth = await dialog
+    .locator('[data-field-row="blockedKeyPatterns"]')
+    .evaluate(row => {
+      const box = row.getBoundingClientRect()
+      const surface = row
+        .querySelector('.settings-textarea-surface')!
+        .getBoundingClientRect()
+      return { rowWidth: box.width, surfaceWidth: surface.width }
+    })
+  expect(redactionSurfaceWidth.surfaceWidth).toBeCloseTo(
+    redactionSurfaceWidth.rowWidth,
+    1
+  )
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Blocked key patterns' }),
+    '.settings-dialog__body'
+  )
+  await expectTooltipInsideContainer(
+    dialog.getByRole('button', { name: 'Apply Blocked value patterns' }),
+    '.settings-dialog__body'
+  )
+  await dialog
+    .getByRole('button', { name: 'Apply Blocked key patterns' })
+    .click()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Blocked key patterns' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({
+    grpcPort: 5317,
+    httpPort: 6318,
+    blockedKeyPatterns: ['(?i)^customer_id$'],
+  })
+  await expect(valuePatternsInput).toHaveValue('/Users/moya\n')
+  await valuePatternsInput.focus()
+  await page.keyboard.press('Control+Enter')
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Blocked value patterns' })
+  ).toHaveCount(0)
+  expect(saved).toEqual({
+    grpcPort: 5317,
+    httpPort: 6318,
+    blockedKeyPatterns: ['(?i)^customer_id$'],
+    blockedValues: ['/Users/moya'],
+  })
+  await dialog.getByRole('button', { name: 'Reset' }).click()
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  expect(saved).toEqual({ grpcPort: 5317, httpPort: 6318 })
 })
 
 test('switches and creates managed sessions inside Settings', async ({
@@ -699,7 +977,7 @@ test('opens Settings from Electron menu bridge and runs Restart now cleanly', as
   ).toHaveCount(0)
 
   await dialog.getByRole('textbox', { name: 'Browser UI port' }).fill('8095')
-  await dialog.getByRole('button', { name: 'Apply' }).click()
+  await dialog.getByRole('button', { name: 'Apply Browser UI port' }).click()
   await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
 
   const restartButton = dialog.getByRole('button', { name: 'Restart now' })
@@ -713,5 +991,103 @@ test('opens Settings from Electron menu bridge and runs Restart now cleanly', as
   await restartButton.click()
   await expect(dialog.getByText('Viewer restarted.')).toBeVisible()
   await expect(restartButton).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: /^Apply/ })).toHaveCount(0)
+})
+
+test('flips inline action tooltips dynamically in narrow or short viewports and clears stale save errors across tabs', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  const snapshot: SettingsSnapshot = {
+    effective: {
+      ...DEFAULTS,
+      host: '127.0.0.1',
+      httpPort: 5318,
+      grpcPort: 4317,
+      browserPort: 8000,
+    },
+    saved: {
+      host: '0.0.0.0',
+      browserPort: 8085,
+      dbMaxSize: '1GB',
+    },
+    defaults: { ...DEFAULTS },
+    sources: {
+      host: 'file',
+      httpPort: 'flag',
+      grpcPort: 'default',
+      browserPort: 'file',
+      openBrowser: 'default',
+      dbMaxSize: 'file',
+      dbMaxMemory: 'default',
+      selfTelemetryEndpoint: 'default',
+      blockedKeyPatterns: 'default',
+      blockedValues: 'default',
+    },
+    restartRequired: true,
+    restartRequiredFields: ['host', 'browserPort'],
+  }
+
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 5318 } })
+  )
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() === 'PUT') {
+      await route.fulfill({
+        status: 500,
+        body: 'Failed to write settings file',
+      })
+      return
+    }
+    await route.fulfill({ json: snapshot })
+  })
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+
+  await page.setViewportSize({ width: 420, height: 720 })
+  await page.goto('/?time=all')
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+
+  // At 420x720 with scrollTop=0 and saved overrides, Memory limit flips tooltips up to stay unclipped.
+  await dialog.locator('.settings-dialog__body').evaluate(el => {
+    el.scrollTop = 0
+  })
+  const memoryInput = dialog.getByRole('textbox', { name: 'Memory limit' })
+  await memoryInput.fill('4')
+  const discardMemory = dialog.getByRole('button', {
+    name: 'Discard Memory limit changes',
+  })
+  const applyMemory = dialog.getByRole('button', { name: 'Apply Memory limit' })
+  await expectTooltipInsideContainer(discardMemory, '.settings-dialog__body')
+  await expectTooltipInsideContainer(applyMemory, '.settings-dialog__body')
+  await discardMemory.click()
+
+  // At 420x520, OTLP gRPC port also flips/places tooltips cleanly inside the scroll body.
+  await page.setViewportSize({ width: 420, height: 520 })
+  const grpcInput = dialog.getByRole('textbox', { name: 'OTLP gRPC port' })
+  await grpcInput.fill('6317')
+  const discardGrpc = dialog.getByRole('button', {
+    name: 'Discard OTLP gRPC port changes',
+  })
+  const applyGrpc = dialog.getByRole('button', {
+    name: 'Apply OTLP gRPC port',
+  })
+  await expectTooltipInsideContainer(discardGrpc, '.settings-dialog__body')
+  await expectTooltipInsideContainer(applyGrpc, '.settings-dialog__body')
+
+  // Save error clears cleanly when switching to Redaction tab and back.
+  await applyGrpc.click()
+  await expect(dialog.getByRole('alert')).toContainText(
+    'Failed to write settings file'
+  )
+  await dialog.getByRole('tab', { name: 'Redaction' }).click()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await dialog.getByRole('tab', { name: 'Startup' }).click()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
 })
