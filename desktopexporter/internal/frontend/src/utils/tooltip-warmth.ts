@@ -84,12 +84,11 @@ export function initTooltipWarmth(
   const focusActive = new Set<Element>()
 
   function positionHeaderTooltip(tooltip: Element) {
-    if (
-      !rootWindow ||
-      !(tooltip instanceof rootWindow.HTMLElement) ||
-      !tooltip.closest('.pane-header')
-    )
-      return
+    if (!rootWindow || !(tooltip instanceof rootWindow.HTMLElement)) return
+    const header = tooltip.closest('.pane-header')
+    if (!header) return
+    const dialog = tooltip.closest('dialog')
+    if (dialog && header.contains(dialog)) return
 
     const bounds = tooltip.getBoundingClientRect()
     const width = Number.parseFloat(

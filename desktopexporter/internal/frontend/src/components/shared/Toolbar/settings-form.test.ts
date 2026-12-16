@@ -1,16 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildResetRedactionPayload,
+  buildResetStartupPayload,
   buildSavedPayload,
+  buildSavedSingleFieldPayload,
   draftFromSnapshot,
   draftFromValues,
   formatDBMaxSize,
   formatSettingValue,
+  hasNonDefaultSavedRedaction,
+  hasNonDefaultSavedStartup,
   hasNonDefaultValues,
   isDraftDirty,
+  isSettingFieldDirty,
+  mergeDraftWithSnapshot,
   parseDBMaxSize,
+  revertSettingFieldDraft,
   runningValueBadge,
   SETTING_HELP,
   validateSettingsDraft,
+  validateSingleSettingField,
 } from './settings-form'
 import type { SettingsSnapshot, SettingsValues } from '@/types/api-types'
 
@@ -544,5 +553,180 @@ describe('settings-form', () => {
         dbMaxMemory: '2GB',
       })
     }
+  })
+
+  it('tracks per-field dirty state, reverts single fields, validates against saved ports, and builds isolated single-field payloads', () => {
+    const snapshot = makeSnapshot({
+      saved: { browserPort: 8085, dbMaxSize: '500B', host: '127.0.0.1' },
+    })
+    const base = draftFromSnapshot(snapshot)
+
+    expect(isSettingFieldDirty('host', base, snapshot)).toBe(false)
+    expect(
+      isSettingFieldDirty('host', { ...base, host: '  127.0.0.1  ' }, snapshot)
+    ).toBe(false)
+    expect(
+      isSettingFieldDirty(
+        'dbMaxSize',
+        { ...base, dbMaxSize: ' 1 ', dbMaxSizeUnit: 'MB' },
+        snapshot
+      )
+    ).toBe(false)
+    expect(
+      isSettingFieldDirty(
+        'blockedKeyPatterns',
+        { ...base, blockedKeyPatterns: '   \n  ' },
+        snapshot
+      )
+    ).toBe(false)
+    expect(
+      isSettingFieldDirty(
+        'blockedKeyPatterns',
+        { ...base, blockedKeyPatterns: '\x0b' },
+        snapshot
+      )
+    ).toBe(true)
+
+    // Telemetry checkbox + endpoint coupling
+    expect(
+      isSettingFieldDirty(
+        'selfTelemetryEndpoint',
+        { ...base, selfTelemetryEnabled: true, selfTelemetryEndpoint: '' },
+        snapshot
+      )
+    ).toBe(true)
+    expect(
+      validateSingleSettingField(
+        'selfTelemetryEndpoint',
+        { ...base, selfTelemetryEnabled: true, selfTelemetryEndpoint: '' },
+        snapshot
+      )
+    ).toBe('Enter a host:port (like localhost:4327) or http(s) URL.')
+
+    const revertedNewTelemetry = revertSettingFieldDraft(
+      'selfTelemetryEndpoint',
+      {
+        ...base,
+        host: '0.0.0.0',
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'bad',
+      },
+      snapshot
+    )
+    expect(revertedNewTelemetry.selfTelemetryEnabled).toBe(false)
+    expect(revertedNewTelemetry.selfTelemetryEndpoint).toBe('')
+    expect(revertedNewTelemetry.host).toBe('0.0.0.0')
+
+    const withSavedTel = makeSnapshot({
+      saved: { selfTelemetryEndpoint: 'localhost:4327' },
+    })
+    const telDraft = draftFromSnapshot(withSavedTel)
+    expect(
+      isSettingFieldDirty(
+        'selfTelemetryEndpoint',
+        { ...telDraft, selfTelemetryEnabled: false },
+        withSavedTel
+      )
+    ).toBe(true)
+    expect(
+      isSettingFieldDirty(
+        'selfTelemetryEndpoint',
+        { ...telDraft, selfTelemetryEndpoint: '  localhost:4327  ' },
+        withSavedTel
+      )
+    ).toBe(false)
+    expect(
+      revertSettingFieldDraft(
+        'selfTelemetryEndpoint',
+        { ...telDraft, selfTelemetryEnabled: false, host: '0.0.0.0' },
+        withSavedTel
+      )
+    ).toMatchObject({
+      selfTelemetryEnabled: true,
+      selfTelemetryEndpoint: 'localhost:4327',
+      host: '0.0.0.0',
+    })
+
+    // Single-field port validation checks against saved baseline ports, not dirty sibling edits.
+    const multiDirtyPorts = {
+      ...base,
+      browserPort: '4318',
+      httpPort: '5318',
+    }
+    expect(
+      validateSingleSettingField('browserPort', multiDirtyPorts, snapshot)
+    ).toBe('Already used by OTLP HTTP port.')
+    expect(
+      validateSingleSettingField('httpPort', multiDirtyPorts, snapshot)
+    ).toBeUndefined()
+
+    // Single-field payload updates only the target field on top of snapshot.saved.
+    const multiDirty = {
+      ...base,
+      host: '0.0.0.0',
+      browserPort: '9001',
+      blockedKeyPatterns: 'secret',
+    }
+    expect(
+      buildSavedSingleFieldPayload('browserPort', multiDirty, snapshot)
+    ).toEqual({
+      host: '127.0.0.1',
+      browserPort: 9001,
+      dbMaxSize: '500B',
+    })
+    expect(
+      buildSavedSingleFieldPayload(
+        'host',
+        { ...multiDirty, host: 'localhost' },
+        snapshot
+      )
+    ).toEqual({
+      browserPort: 8085,
+      dbMaxSize: '500B',
+    })
+
+    // Merging refreshed snapshot keeps unapplied dirty siblings intact.
+    const afterPortSave = makeSnapshot({
+      saved: { browserPort: 9001, dbMaxSize: '500B', host: '127.0.0.1' },
+    })
+    const merged = mergeDraftWithSnapshot(
+      multiDirty,
+      afterPortSave,
+      snapshot,
+      new Set(['browserPort'])
+    )
+    expect(merged.browserPort).toBe('9001')
+    expect(merged.host).toBe('0.0.0.0')
+    expect(merged.blockedKeyPatterns).toBe('secret')
+
+    expect(hasNonDefaultSavedStartup(snapshot)).toBe(true)
+    expect(hasNonDefaultSavedRedaction(snapshot)).toBe(false)
+    expect(
+      buildResetStartupPayload(
+        makeSnapshot({
+          saved: {
+            browserPort: 8085,
+            openBrowser: false,
+            blockedKeyPatterns: ['(?i)^token$'],
+          },
+        }),
+        { ignoreOpenBrowser: true }
+      )
+    ).toEqual({
+      openBrowser: false,
+      blockedKeyPatterns: ['(?i)^token$'],
+    })
+    expect(
+      buildResetRedactionPayload(
+        makeSnapshot({
+          saved: {
+            browserPort: 8085,
+            blockedKeyPatterns: ['(?i)^token$'],
+          },
+        })
+      )
+    ).toEqual({
+      browserPort: 8085,
+    })
   })
 })

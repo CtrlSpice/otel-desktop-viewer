@@ -579,20 +579,9 @@
   const notePendingKeys = new SvelteSet<string>()
   const tagErrorByKey = new SvelteMap<string, string>()
   const noteErrorByKey = new SvelteMap<string, string>()
-  const savedNoteKeys = new SvelteSet<string>()
   const tagMutationSeq = new Map<string, number>()
   const noteMutationSeq = new Map<string, number>()
-  const noteSavedTimers = new Map<string, ReturnType<typeof setTimeout>>()
   let tagSuggestionsNonce = $state(0)
-
-  $effect(() => {
-    return () => {
-      for (const timer of noteSavedTimers.values()) {
-        clearTimeout(timer)
-      }
-      noteSavedTimers.clear()
-    }
-  })
 
   const datasetErrorFacetsRead = createRead<EvalStepErrorFacets>({
     group: readGroup,
@@ -1708,7 +1697,6 @@
       notePending: notePendingKeys.has(key),
       tagError: tagErrorByKey.get(key) ?? null,
       noteError: noteErrorByKey.get(key) ?? null,
-      noteSaved: savedNoteKeys.has(key),
     }
   }
 
@@ -1736,17 +1724,6 @@
     )
     tagErrorByKey.delete(key)
     noteErrorByKey.delete(key)
-  }
-
-  function scheduleSavedIndicatorClear(key: string) {
-    const prevTimer = noteSavedTimers.get(key)
-    if (prevTimer) clearTimeout(prevTimer)
-    savedNoteKeys.add(key)
-    const timer = setTimeout(() => {
-      savedNoteKeys.delete(key)
-      noteSavedTimers.delete(key)
-    }, 2500)
-    noteSavedTimers.set(key, timer)
   }
 
   async function handleAddEvalTag(
@@ -1879,7 +1856,6 @@
     const normalizedNext = note.trim() ? note.trim() : null
 
     noteErrorByKey.delete(key)
-    savedNoteKeys.delete(key)
     notePendingKeys.add(key)
     setNoteOverlay(key, normalizedNext)
 
@@ -1892,7 +1868,6 @@
       })
       if (noteMutationSeq.get(key) === seq) {
         setNoteOverlay(key, res.note ? res.note : null)
-        scheduleSavedIndicatorClear(key)
       }
       void loadRuns()
       return true

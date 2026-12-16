@@ -295,4 +295,46 @@ describe('initTooltipWarmth', () => {
     pointerOver(a)
     expect(target.style.getPropertyValue('--tooltip-show-delay')).toBe('')
   })
+
+  it('does not position dialog body tooltips using an ancestor pane-header, while positioning nested dialog header tabs', () => {
+    const outerHeader = document.createElement('div')
+    outerHeader.className = 'pane-header'
+    outerHeader.innerHTML = `
+      <dialog open>
+        <div class="pane-header">
+          <button class="tooltip" data-tip="Tab" id="tab-btn"></button>
+        </div>
+        <div class="settings-dialog__body">
+          <button class="tooltip" data-tip="Apply" id="body-btn"></button>
+        </div>
+      </dialog>
+    `
+    root.appendChild(outerHeader)
+    const tabBtn = outerHeader.querySelector<HTMLElement>('#tab-btn')!
+    const bodyBtn = outerHeader.querySelector<HTMLElement>('#body-btn')!
+
+    const getComputedSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockImplementation((el: Element, pseudo?: string | null) => {
+        if (pseudo === '::before') {
+          return {
+            width: '48px',
+            borderLeftWidth: '0px',
+          } as CSSStyleDeclaration
+        }
+        return { width: '0px', borderLeftWidth: '0px' } as CSSStyleDeclaration
+      })
+
+    try {
+      pointerOver(bodyBtn)
+      expect(bodyBtn.style.getPropertyValue('--tooltip-offset-x')).toBe('')
+      pointerOut(bodyBtn)
+
+      pointerOver(tabBtn)
+      expect(tabBtn.style.getPropertyValue('--tooltip-offset-x')).not.toBe('')
+    } finally {
+      getComputedSpy.mockRestore()
+      outerHeader.remove()
+    }
+  })
 })

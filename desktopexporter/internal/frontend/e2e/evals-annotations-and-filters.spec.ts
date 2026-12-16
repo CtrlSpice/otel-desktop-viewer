@@ -37,6 +37,8 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     [`experiment\0\0${baseRunID}`, { tags: ['candidate'] }],
     [`case\0orca-bench-rca\0case-timeout`, { tags: ['flaky'] }],
   ])
+  let setEvalNoteCalls = 0
+  let failNextSetEvalNote = false
   const notesByScope = new Map<string, string>([
     [`case\0orca-bench-rca\0case-timeout`, 'Verify DNS backoff'],
   ])
@@ -486,6 +488,14 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
       })
     }
     if (req.method === 'setEvalNote') {
+      setEvalNoteCalls += 1
+      if (failNextSetEvalNote) {
+        failNextSetEvalNote = false
+        return route.fulfill({
+          status: 500,
+          body: 'Failed to persist local note',
+        })
+      }
       const scopeKind = String(req.params?.scopeKind ?? 'case')
       const evaluation = String(req.params?.evaluation ?? '')
       const scopeKey = String(req.params?.scopeKey ?? '')
@@ -576,6 +586,84 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await tagInput.press('Enter')
   await expect(timeoutRow).toContainText('flaky, bad grader')
 
+  async function expectNoteTooltipWithinBounds(
+    button: ReturnType<typeof page.locator>
+  ) {
+    await button.hover()
+    await expect
+      .poll(() =>
+        button.evaluate(el => getComputedStyle(el, '::before').opacity)
+      )
+      .toBe('1')
+    const bounds = await button.evaluate(el => {
+      const rect = el.getBoundingClientRect()
+      const tip = getComputedStyle(el, '::before')
+      const matrix = new DOMMatrixReadOnly(
+        tip.transform === 'none' ? undefined : tip.transform
+      )
+      const parsePx = (value: string) => Number.parseFloat(value) || 0
+      const width = parsePx(tip.width)
+      const height = parsePx(tip.height)
+      const leftOffset =
+        tip.left !== 'auto'
+          ? parsePx(tip.left)
+          : tip.right !== 'auto'
+            ? rect.width - parsePx(tip.right) - width
+            : 0
+      const topOffset =
+        tip.top !== 'auto'
+          ? parsePx(tip.top)
+          : tip.bottom !== 'auto'
+            ? rect.height - parsePx(tip.bottom) - height
+            : 0
+      const left = rect.left + leftOffset + matrix.m41
+      const top = rect.top + topOffset + matrix.m42
+      const disclosureEl = el.closest('.detail-bubble__disclosure')!
+      const disclosure = disclosureEl.getBoundingClientRect()
+      const headingEl = disclosureEl.querySelector(
+        ':scope > summary.detail-bubble__heading'
+      )
+      const headingBottom =
+        headingEl && headingEl.getBoundingClientRect().height > 0
+          ? headingEl.getBoundingClientRect().bottom
+          : disclosure.top
+      const section = el
+        .closest('[data-detail-section]')!
+        .getBoundingClientRect()
+      return {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        disclosureLeft: disclosure.left,
+        disclosureTop: disclosure.top,
+        disclosureRight: disclosure.right,
+        disclosureBottom: disclosure.bottom,
+        headingBottom,
+        sectionLeft: section.left,
+        sectionTop: section.top,
+        sectionRight: section.right,
+        sectionBottom: section.bottom,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }
+    })
+
+    expect(bounds.left).toBeGreaterThanOrEqual(bounds.disclosureLeft - 0.5)
+    expect(bounds.right).toBeLessThanOrEqual(bounds.disclosureRight + 0.5)
+    expect(bounds.top).toBeGreaterThanOrEqual(bounds.disclosureTop - 0.5)
+    expect(bounds.top).toBeGreaterThanOrEqual(bounds.headingBottom - 0.5)
+    expect(bounds.bottom).toBeLessThanOrEqual(bounds.disclosureBottom + 0.5)
+    expect(bounds.left).toBeGreaterThanOrEqual(bounds.sectionLeft - 0.5)
+    expect(bounds.right).toBeLessThanOrEqual(bounds.sectionRight + 0.5)
+    expect(bounds.top).toBeGreaterThanOrEqual(bounds.sectionTop - 0.5)
+    expect(bounds.bottom).toBeLessThanOrEqual(bounds.sectionBottom + 0.5)
+    expect(bounds.left).toBeGreaterThanOrEqual(0)
+    expect(bounds.right).toBeLessThanOrEqual(bounds.viewportWidth)
+    expect(bounds.top).toBeGreaterThanOrEqual(0)
+    expect(bounds.bottom).toBeLessThanOrEqual(bounds.viewportHeight)
+  }
+
   const noteInput = detailsTable.getByRole('textbox', {
     name: 'Local triage note',
   })
@@ -588,13 +676,164 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await expect(detailsTable.locator('.eval-note-surface')).not.toHaveClass(
     /eval-note-surface--multiline/
   )
+
+  // Clean note hides Discard/Apply, spans full row width, and normalizes stray whitespace on blur.
+  await expect(
+    detailsTable.getByRole('button', { name: 'Discard note changes' })
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Apply note' })
+  ).toHaveCount(0)
+  const cleanNoteWidth = await detailsTable
+    .locator('.eval-note-row')
+    .evaluate(row => {
+      const surface = row.querySelector('.eval-note-surface')!
+      return {
+        rowWidth: row.getBoundingClientRect().width,
+        surfaceWidth: surface.getBoundingClientRect().width,
+      }
+    })
+  expect(cleanNoteWidth.surfaceWidth).toBeCloseTo(cleanNoteWidth.rowWidth, 1)
+
+  const initialNote = await noteInput.inputValue()
+  await noteInput.fill(`  ${initialNote}  `)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Apply note' })
+  ).toHaveCount(0)
+  await noteInput.press('Tab')
+  await expect(noteInput).toHaveValue(initialNote)
+  expect(setEvalNoteCalls).toBe(0)
+
+  // Dirty edit does NOT save on blur, hides buttons when reverted manually, and prevents clipped tooltips.
+  await noteInput.fill('Temporary draft')
+  const discardSingle = detailsTable.getByRole('button', {
+    name: 'Discard note changes',
+  })
+  const applySingle = detailsTable.getByRole('button', { name: 'Apply note' })
+  await expect(discardSingle).toBeEnabled()
+  await expect(applySingle).toBeEnabled()
+  await noteInput.press('Tab')
+  expect(setEvalNoteCalls).toBe(0)
+  await expect(applySingle).toBeEnabled()
+
+  // Over-limit note enables Discard and disables Apply, then Escape or Discard restores baseline cleanly.
+  await noteInput.fill('x'.repeat(2005))
+  await expect(
+    detailsTable.getByText('Notes must be 2000 characters or fewer.')
+  ).toBeVisible()
+  await expect(discardSingle).toBeEnabled()
+  await expect(applySingle).toBeDisabled()
+  await discardSingle.click()
+  await expect(noteInput).toHaveValue(initialNote)
+  await expect(applySingle).toHaveCount(0)
+
+  // Edit back to saved hides buttons immediately without clicking.
+  await noteInput.fill('Transient change')
+  await expect(applySingle).toBeEnabled()
+  await noteInput.fill(initialNote)
+  await expect(applySingle).toHaveCount(0)
+
+  // Shift+Enter keeps multiline without saving, tooltips stay unclipped, and Control+Enter commits.
+  await noteInput.fill('Confirmed DNS retry regression')
+  await noteInput.press('Shift+Enter')
+  await noteInput.pressSequentially('Observed across 3 retries')
+  expect(setEvalNoteCalls).toBe(0)
+  await expect(detailsTable.locator('.eval-note-row')).toHaveClass(
+    /eval-note-row--multiline/
+  )
+  await expectNoteTooltipWithinBounds(discardSingle)
+  await expectNoteTooltipWithinBounds(applySingle)
+
+  const dirtySingleAxe = await new AxeBuilder({ page })
+    .include('#app')
+    .analyze()
+  expect(dirtySingleAxe.violations).toEqual([])
+
+  await noteInput.press('Control+Enter')
+  await expect.poll(() => setEvalNoteCalls).toBe(1)
+  await expect(applySingle).toHaveCount(0)
+  await expect(noteInput).toHaveValue(
+    'Confirmed DNS retry regression\nObserved across 3 retries'
+  )
+
   await noteInput.fill('Confirmed DNS retry regression')
   await noteInput.press('Enter')
-  await expect(detailsTable.getByText('saved')).toBeVisible()
+  await expect.poll(() => setEvalNoteCalls).toBe(2)
+  await expect(applySingle).toHaveCount(0)
+  await expect(detailsTable.getByText('saved')).toHaveCount(0)
   await expect(
     detailsTable.getByRole('button', { name: 'Copy note' })
   ).toHaveCount(1)
 
+  // Soft-wrapped single-line note (no newline) activates multiline radius and top-right alignment.
+  await noteInput.fill(
+    'Confirmed DNS retry regression across multiple retries and nodes without any newline'
+  )
+  await expect(detailsTable.locator('.eval-note-row')).toHaveClass(
+    /eval-note-row--multiline/
+  )
+  await expect(detailsTable.locator('.eval-note-surface')).toHaveClass(
+    /eval-note-surface--multiline/
+  )
+  await expect(detailsTable.locator('.eval-note-surface')).toHaveCSS(
+    'border-radius',
+    '12px'
+  )
+  const softWrapTopAlign = await detailsTable
+    .locator('.eval-note-row')
+    .evaluate(row => {
+      const surface = row.querySelector('.eval-note-surface')!
+      const applyBtn = row.querySelector('[aria-label="Apply note"]')!
+      return {
+        surfaceTop: surface.getBoundingClientRect().top,
+        applyTop: applyBtn.getBoundingClientRect().top,
+      }
+    })
+  expect(
+    Math.abs(softWrapTopAlign.applyTop - softWrapTopAlign.surfaceTop)
+  ).toBeLessThanOrEqual(1)
+
+  // Scrolling Local triage note right under sticky DetailBubble heading at a tight viewport still keeps tooltips unclipped.
+  await page.setViewportSize({ width: 1280, height: 500 })
+  await detailsRegion.locator('.detail-bubble__disclosure').evaluate(el => {
+    el.scrollTop = el.scrollHeight
+  })
+  await expectNoteTooltipWithinBounds(discardSingle)
+  await expectNoteTooltipWithinBounds(applySingle)
+  await detailsRegion.locator('.detail-bubble__disclosure').evaluate(el => {
+    const heading = el
+      .querySelector(':scope > summary.detail-bubble__heading')!
+      .getBoundingClientRect()
+    const row = el.querySelector('.eval-note-row')!.getBoundingClientRect()
+    el.scrollTop += row.top - heading.bottom - 14
+  })
+  await expectNoteTooltipWithinBounds(discardSingle)
+  await expectNoteTooltipWithinBounds(applySingle)
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  // HTTP 500 on Enter commit preserves unsaved note draft, shows error, and clears error after case switch.
+  failNextSetEvalNote = true
+  await noteInput.fill('Unsaved failed note draft')
+  await noteInput.focus()
+  await noteInput.press('Enter')
+  await expect.poll(() => setEvalNoteCalls).toBe(3)
+  await expect(detailsTable.getByRole('alert')).toContainText(
+    'HTTP error! status: 500'
+  )
+  await expect(noteInput).toHaveValue('Unsaved failed note draft')
+  await expect(discardSingle).toBeEnabled()
+  await expect(applySingle).toBeEnabled()
+  await discardSingle.click()
+  await expect(noteInput).toHaveValue('Confirmed DNS retry regression')
+
+  // Switching away clears stale error on the previous case.
+  failNextSetEvalNote = true
+  await noteInput.fill('Transient error draft')
+  await noteInput.press('Enter')
+  await expect.poll(() => setEvalNoteCalls).toBe(4)
+  await expect(detailsTable.getByRole('alert')).toContainText(
+    'HTTP error! status: 500'
+  )
   const okRow = grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
   await okRow.click()
   await expect(
@@ -607,6 +846,8 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     detailsTable.getByRole('button', { name: 'Copy note' })
   ).toHaveCount(0)
   await timeoutRow.click()
+  await expect(detailsTable.getByRole('alert')).toHaveCount(0)
+  await expect(noteInput).toHaveValue('Confirmed DNS retry regression')
 
   const singleRunDetailAxe = await new AxeBuilder({ page })
     .include('#app')
@@ -625,6 +866,32 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   })
   await expect(compareAnnotations).toContainText('local · across 2 runs')
   await expect(compareAnnotations).toContainText('bad grader')
+
+  // Compare mode Local triage note uses inline Discard/Apply cleanly with zero tooltip clipping.
+  const compareNoteInput = compareAnnotations.getByRole('textbox', {
+    name: 'Local triage note',
+  })
+  await expect(
+    compareAnnotations.getByRole('button', { name: 'Apply note' })
+  ).toHaveCount(0)
+  await compareNoteInput.fill('Shared compare draft')
+  const compareDiscard = compareAnnotations.getByRole('button', {
+    name: 'Discard note changes',
+  })
+  const compareApply = compareAnnotations.getByRole('button', {
+    name: 'Apply note',
+  })
+  await expectNoteTooltipWithinBounds(compareDiscard)
+  await expectNoteTooltipWithinBounds(compareApply)
+  await compareNoteInput.focus()
+  await page.keyboard.press('Escape')
+  await expect(compareNoteInput).toHaveValue('Confirmed DNS retry regression')
+  await expect(compareApply).toHaveCount(0)
+
+  await compareNoteInput.fill('Confirmed compare regression')
+  await compareApply.click()
+  await expect.poll(() => setEvalNoteCalls).toBe(5)
+  await expect(compareApply).toHaveCount(0)
 
   const compareRegion = page.getByRole('region', {
     name: 'Evaluation comparison details',

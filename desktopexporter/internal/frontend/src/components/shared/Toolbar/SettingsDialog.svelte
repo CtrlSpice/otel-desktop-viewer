@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     FlowerIcon,
@@ -13,6 +13,7 @@
   import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
   import FieldErrorMessage from '../Detail/FieldErrorMessage.svelte'
+  import InlineFieldActions from '../InlineFieldActions.svelte'
   import PaneHeader, {
     paneTabID,
     type PaneTab,
@@ -28,24 +29,27 @@
     SettingsSnapshot,
   } from '@/types/api-types'
   import {
-    buildSavedRedactionPayload,
-    buildSavedStartupPayload,
+    areSettingsSnapshotsEqual,
+    buildResetRedactionPayload,
+    buildResetStartupPayload,
+    buildSavedSingleFieldPayload,
     draftFromSnapshot,
-    draftFromValues,
-    hasNonDefaultRedactionValues,
-    hasNonDefaultStartupValues,
+    hasNonDefaultSavedRedaction,
+    hasNonDefaultSavedStartup,
     isDraftDirty,
-    isRedactionDraftDirty,
-    isStartupDraftDirty,
+    isSettingFieldDirty,
     isStorageUnit,
+    mergeDraftWithSnapshot,
+    REDACTION_FIELDS,
+    revertSettingFieldDraft,
     runningValueBadge,
     SETTING_HELP,
     SETTING_LABELS,
+    STARTUP_FIELDS,
     STORAGE_UNITS,
     type StorageUnit,
-    validateRedactionDraft,
-    validateStartupDraft,
     type SettingsDraft,
+    validateSingleSettingField,
   } from './settings-form'
 
   type SettingsTab = 'databases' | 'redaction' | 'startup' | 'appearance'
@@ -79,6 +83,7 @@
     onCreateSession,
     onClearSessionsError,
     onClearStatus,
+    onClearError,
     onClose,
   }: {
     element?: HTMLDialogElement | null
@@ -97,6 +102,7 @@
     onCreateSession?: (name: string) => Promise<void>
     onClearSessionsError?: () => void
     onClearStatus?: () => void
+    onClearError?: () => void
     onClose?: () => void
   } = $props()
 
@@ -111,7 +117,26 @@
   let endpointTouched = $state(false)
   let lastSavedTab = $state<'redaction' | 'startup' | null>(null)
   let escapedHelp = false
+  let escapedField = false
+  let inFlightLocalSave = false
   let hydratedSnapshot: SettingsSnapshot | null = null
+
+  type ControlKey = SettingField | 'selfTelemetryEnabled'
+  const fieldControls: Partial<Record<ControlKey, HTMLElement>> = {}
+
+  function registerControl(node: HTMLElement, key: ControlKey) {
+    const target = node.matches('input, textarea, select')
+      ? node
+      : (node.querySelector<HTMLElement>('input, textarea, select') ?? node)
+    fieldControls[key] = target
+    return {
+      destroy() {
+        if (fieldControls[key] === target) {
+          delete fieldControls[key]
+        }
+      },
+    }
+  }
 
   let draft = $state<SettingsDraft>({
     host: 'localhost',
@@ -134,15 +159,26 @@
     'closedBy' in HTMLDialogElement.prototype
 
   $effect(() => {
-    const current = snapshot
-    if (!current) return
+    const current = snapshot ? $state.snapshot(snapshot) : null
+    if (!current || inFlightLocalSave) return
     untrack(() => {
-      const userEdited =
-        hydratedSnapshot !== null && isDraftDirty(draft, hydratedSnapshot)
-      if (!userEdited) {
+      if (hydratedSnapshot === null) {
         draft = draftFromSnapshot(current)
         hydratedSnapshot = current
         endpointTouched = false
+        return
+      }
+      if (!areSettingsSnapshotsEqual(current, hydratedSnapshot)) {
+        const telemetryWasDirty = isSettingFieldDirty(
+          'selfTelemetryEndpoint',
+          draft,
+          hydratedSnapshot
+        )
+        draft = mergeDraftWithSnapshot(draft, current, hydratedSnapshot)
+        hydratedSnapshot = current
+        if (!telemetryWasDirty) {
+          endpointTouched = false
+        }
       }
     })
   })
@@ -156,29 +192,15 @@
     activeTab === 'startup' || (!sessions?.managed && activeTab === 'databases')
   )
   const showingFormTab = $derived(showingStartup || showingRedaction)
-  const showingFormFooter = $derived(showingFormTab && Boolean(snapshot))
   const showingAppearance = $derived(activeTab === 'appearance')
 
-  const errors = $derived(
-    showingRedaction
-      ? validateRedactionDraft(draft)
-      : validateStartupDraft(draft)
-  )
-  const hasErrors = $derived(Object.keys(errors).length > 0)
   const anyDirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
-  const dirty = $derived(
-    snapshot
-      ? showingRedaction
-        ? isRedactionDraftDirty(draft, snapshot)
-        : isStartupDraftDirty(draft, snapshot)
-      : false
-  )
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot
       ? showingRedaction
-        ? hasNonDefaultRedactionValues(draft, snapshot.defaults)
-        : hasNonDefaultStartupValues(draft, snapshot.defaults, {
+        ? hasNonDefaultSavedRedaction(snapshot)
+        : hasNonDefaultSavedStartup(snapshot, {
             ignoreOpenBrowser: hideOpenBrowser,
           })
       : false
@@ -196,7 +218,7 @@
       : Boolean(snapshot?.restartRequired)
   )
   const showRestartNow = $derived(
-    Boolean(onRestart) && (restarting || (tabNeedsRestart && !dirty))
+    Boolean(onRestart) && (restarting || tabNeedsRestart)
   )
   const activeStatusMessage = $derived.by(() => {
     if (showingRedaction) {
@@ -226,9 +248,17 @@
   const footerNote = $derived(
     restarting
       ? ''
-      : activeStatusMessage ||
-          (tabNeedsRestart && !dirty ? 'Restart to apply' : '')
+      : activeStatusMessage || (tabNeedsRestart ? 'Restart to apply' : '')
   )
+  const hasVisibleFooter = $derived(
+    showingFormTab &&
+      Boolean(snapshot) &&
+      (canReset || showRestartNow || Boolean(footerNote))
+  )
+  const hasVisibleStatus = $derived(
+    showingFormTab && Boolean(snapshot) && Boolean(errorMessage)
+  )
+  const hasBottomChrome = $derived(hasVisibleFooter || hasVisibleStatus)
 
   $effect(() => {
     const nextDefault = defaultTab(Boolean(sessions?.managed))
@@ -265,13 +295,14 @@
     }
 
     const handleClose = () => {
-      const current = snapshot
+      const current = snapshot ? $state.snapshot(snapshot) : null
       if (current) {
         draft = draftFromSnapshot(current)
         hydratedSnapshot = current
       }
       openHelp = null
       escapedHelp = false
+      escapedField = false
       endpointTouched = false
       lastSavedTab = null
       pointerPressed = false
@@ -358,6 +389,7 @@
       activeTab = id
       openHelp = null
       onClearSessionsError?.()
+      if (snapshot && errorMessage) onClearError?.()
     }
   }
 
@@ -377,6 +409,16 @@
     return `${baseID}-${field}-running`
   }
 
+  function fieldRawError(field: SettingField): string | undefined {
+    return snapshot
+      ? validateSingleSettingField(field, draft, snapshot)
+      : undefined
+  }
+
+  function fieldDirty(field: SettingField): boolean {
+    return snapshot ? isSettingFieldDirty(field, draft, snapshot) : false
+  }
+
   function visibleError(field: SettingField): string | undefined {
     if (
       field === 'selfTelemetryEndpoint' &&
@@ -385,7 +427,7 @@
     ) {
       return undefined
     }
-    return errors[field]
+    return fieldRawError(field)
   }
 
   function describedBy(
@@ -401,6 +443,15 @@
 
   function toggleHelp(field: Exclude<SettingField, 'openBrowser'>) {
     openHelp = openHelp === field ? null : field
+  }
+
+  async function focusFieldControl(field: SettingField) {
+    await tick()
+    if (field === 'selfTelemetryEndpoint' && !draft.selfTelemetryEnabled) {
+      fieldControls.selfTelemetryEnabled?.focus({ preventScroll: true })
+      return
+    }
+    fieldControls[field]?.focus({ preventScroll: true })
   }
 
   function handleDialogKeydown(event: KeyboardEvent) {
@@ -422,10 +473,11 @@
   }
 
   function handleDialogCancel(event: Event) {
-    if (busy || escapedHelp || openHelp !== null) {
+    if (busy || escapedHelp || escapedField || openHelp !== null) {
       event.preventDefault()
       openHelp = null
       escapedHelp = false
+      escapedField = false
     }
   }
 
@@ -433,61 +485,171 @@
     mutate()
     lastSavedTab = null
     if (statusMessage) onClearStatus?.()
+    if (snapshot && errorMessage) onClearError?.()
   }
 
-  function resetToDefaults() {
+  async function discardField(field: SettingField, restoreFocus = true) {
     if (!snapshot || busy) return
+    const fromTelemetryCheckbox =
+      field === 'selfTelemetryEndpoint' && !draft.selfTelemetryEnabled
+    draft = revertSettingFieldDraft(field, draft, snapshot)
+    if (field === 'selfTelemetryEndpoint') {
+      endpointTouched = false
+      if (!draft.selfTelemetryEnabled && openHelp === 'selfTelemetryEndpoint') {
+        openHelp = null
+      }
+    }
     lastSavedTab = null
-    if (showingRedaction) {
-      draft.blockedKeyPatterns = snapshot.defaults.blockedKeyPatterns.join('\n')
-      draft.blockedValues = snapshot.defaults.blockedValues.join('\n')
-      openHelp = null
-      if (statusMessage) onClearStatus?.()
-      return
-    }
-    const nextDraft = draftFromValues(snapshot.defaults)
-    nextDraft.blockedKeyPatterns = draft.blockedKeyPatterns
-    nextDraft.blockedValues = draft.blockedValues
-    if (hideOpenBrowser) {
-      nextDraft.openBrowser =
-        snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
-    }
-    draft = nextDraft
-    openHelp = null
-    endpointTouched = false
     if (statusMessage) onClearStatus?.()
+    if (errorMessage) onClearError?.()
+    if (restoreFocus) {
+      if (fromTelemetryCheckbox) {
+        await tick()
+        fieldControls.selfTelemetryEnabled?.focus({ preventScroll: true })
+      } else {
+        await focusFieldControl(field)
+      }
+    }
   }
 
-  async function submitDraft() {
-    if (!snapshot || busy || hasErrors || !dirty) return
-    const previous = snapshot
+  async function applyField(field: SettingField) {
+    if (!snapshot || busy) return
+    if (field === 'selfTelemetryEndpoint' && draft.selfTelemetryEnabled) {
+      endpointTouched = true
+    }
+    if (fieldRawError(field) || !fieldDirty(field)) return
+
+    const previous = $state.snapshot(snapshot)
+    const rowKey: ControlKey =
+      field === 'selfTelemetryEndpoint' && !draft.selfTelemetryEnabled
+        ? 'selfTelemetryEnabled'
+        : field
+    const rowEl = element?.querySelector(`[data-field-row="${rowKey}"]`) ?? null
+    const hadFocusInRow = Boolean(
+      rowEl &&
+      document.activeElement instanceof Node &&
+      rowEl.contains(document.activeElement)
+    )
+
+    const payload = buildSavedSingleFieldPayload(field, draft, previous)
+    const savingRedaction =
+      field === 'blockedKeyPatterns' || field === 'blockedValues'
+    lastSavedTab = savingRedaction ? 'redaction' : 'startup'
+    inFlightLocalSave = true
+    try {
+      await onSave(payload)
+      const latest = snapshot ? $state.snapshot(snapshot) : null
+      if (latest && !areSettingsSnapshotsEqual(latest, previous)) {
+        draft = mergeDraftWithSnapshot(
+          draft,
+          latest,
+          previous,
+          new Set([field])
+        )
+        hydratedSnapshot = latest
+        if (field === 'selfTelemetryEndpoint') {
+          endpointTouched = false
+        }
+      }
+    } finally {
+      inFlightLocalSave = false
+    }
+
+    if (
+      hadFocusInRow &&
+      (!rowEl ||
+        !(document.activeElement instanceof Node) ||
+        !rowEl.contains(document.activeElement)) &&
+      (document.activeElement === document.body ||
+        document.activeElement === null ||
+        document.activeElement === element)
+    ) {
+      await focusFieldControl(field)
+    }
+  }
+
+  async function resetToDefaults() {
+    if (!snapshot || busy || !canReset) return
+    const previous = $state.snapshot(snapshot)
     const savingRedaction = showingRedaction
     const payload = savingRedaction
-      ? buildSavedRedactionPayload(draft, snapshot.defaults, snapshot.saved)
-      : buildSavedStartupPayload(draft, snapshot.defaults, snapshot.saved)
+      ? buildResetRedactionPayload(previous)
+      : buildResetStartupPayload(previous, {
+          ignoreOpenBrowser: hideOpenBrowser,
+        })
+    const resetFields = savingRedaction ? REDACTION_FIELDS : STARTUP_FIELDS
     lastSavedTab = savingRedaction ? 'redaction' : 'startup'
-    await onSave(payload)
-    if (snapshot && snapshot !== previous) {
-      const refreshed = draftFromSnapshot(snapshot)
-      if (savingRedaction) {
-        draft.blockedKeyPatterns = refreshed.blockedKeyPatterns
-        draft.blockedValues = refreshed.blockedValues
-      } else {
-        draft = {
-          ...refreshed,
-          blockedKeyPatterns: draft.blockedKeyPatterns,
-          blockedValues: draft.blockedValues,
+    openHelp = null
+    inFlightLocalSave = true
+    try {
+      await onSave(payload)
+      const latest = snapshot ? $state.snapshot(snapshot) : null
+      if (latest && !areSettingsSnapshotsEqual(latest, previous)) {
+        draft = mergeDraftWithSnapshot(
+          draft,
+          latest,
+          previous,
+          new Set(resetFields)
+        )
+        hydratedSnapshot = latest
+        if (!savingRedaction) {
+          endpointTouched = false
         }
-        endpointTouched = false
       }
-      hydratedSnapshot = snapshot
+    } finally {
+      inFlightLocalSave = false
     }
   }
 
-  async function handleSubmit(event: SubmitEvent) {
+  function handleFieldEscape(field: SettingField, event: KeyboardEvent) {
+    if (event.isComposing || event.key !== 'Escape') return
+    if (!fieldDirty(field) || openHelp !== null) return
     event.preventDefault()
-    if (draft.selfTelemetryEnabled) endpointTouched = true
-    await submitDraft()
+    event.stopPropagation()
+    escapedField = true
+    queueMicrotask(() => {
+      escapedField = false
+    })
+    void discardField(field, true)
+  }
+
+  function handleCheckboxKeydown(field: SettingField, event: KeyboardEvent) {
+    if (event.isComposing) return
+    if (event.key === 'Enter' && fieldDirty(field)) {
+      event.preventDefault()
+      void applyField(field)
+      return
+    }
+    handleFieldEscape(field, event)
+  }
+
+  function handleSingleLineKeydown(field: SettingField, event: KeyboardEvent) {
+    if (event.isComposing) return
+    if (event.key === 'Escape') {
+      handleFieldEscape(field, event)
+      return
+    }
+    if (event.key !== 'Enter') return
+    event.preventDefault()
+    if (field === 'selfTelemetryEndpoint' && draft.selfTelemetryEnabled) {
+      endpointTouched = true
+    }
+    void applyField(field)
+  }
+
+  function handleTextareaKeydown(
+    field: 'blockedKeyPatterns' | 'blockedValues',
+    event: KeyboardEvent
+  ) {
+    if (event.isComposing) return
+    if (event.key === 'Escape') {
+      handleFieldEscape(field, event)
+      return
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      void applyField(field)
+    }
   }
 </script>
 
@@ -568,13 +730,16 @@
   value: string,
   onInput: (next: string) => void,
   numeric = false,
+  tooltipPlacement: 'top' | 'bottom' = 'bottom',
   tabular = numeric
 )}
   {#if snapshot}
     {@const fieldError = visibleError(field)}
+    {@const rawError = fieldRawError(field)}
+    {@const dirty = fieldDirty(field)}
     {@const runningLine = runningValueBadge(field, snapshot)}
     {@const helpLine = SETTING_HELP[field]}
-    <div class="settings-row" data-help-row={field}>
+    <div class="settings-row" data-help-row={field} data-field-row={field}>
       <label class="settings-input-label" for={fieldID(field)}>
         {SETTING_LABELS[field]}
       </label>
@@ -583,29 +748,50 @@
           {runningLine}
         </span>
       {/if}
-      <div class="input-surface settings-field__input settings-row__control">
-        <input
-          id={fieldID(field)}
-          type="text"
-          inputmode={numeric ? 'numeric' : undefined}
-          aria-label={SETTING_LABELS[field]}
-          class="input-surface__input min-w-0 w-full"
-          class:input-error={Boolean(fieldError)}
-          class:tabular-nums={tabular}
-          {value}
-          aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(field, Boolean(runningLine))}
-          oninput={event => {
-            const next = event.currentTarget.value
-            if (field === 'selfTelemetryEndpoint' && next.trim() !== '') {
-              endpointTouched = true
-            }
-            editDraft(() => onInput(next))
-          }}
-          onblur={() => {
-            if (field === 'selfTelemetryEndpoint') endpointTouched = true
-          }}
-        />
+      <div class="settings-row__control">
+        <div class="input-surface settings-field__input">
+          <input
+            use:registerControl={field}
+            id={fieldID(field)}
+            type="text"
+            inputmode={numeric ? 'numeric' : undefined}
+            aria-label={SETTING_LABELS[field]}
+            class="input-surface__input min-w-0 w-full"
+            class:input-error={Boolean(fieldError)}
+            class:tabular-nums={tabular}
+            {value}
+            aria-invalid={fieldError ? 'true' : undefined}
+            aria-describedby={describedBy(field, Boolean(runningLine))}
+            oninput={event => {
+              const next = event.currentTarget.value
+              if (field === 'selfTelemetryEndpoint' && next.trim() !== '') {
+                endpointTouched = true
+              }
+              editDraft(() => onInput(next))
+            }}
+            onkeydown={event => handleSingleLineKeydown(field, event)}
+            onblur={() => {
+              if (field === 'selfTelemetryEndpoint') endpointTouched = true
+              if (snapshot && !fieldDirty(field) && !fieldRawError(field)) {
+                const baseline = draftFromSnapshot(snapshot)
+                if (value !== baseline[field]) {
+                  onInput(baseline[field])
+                }
+              }
+            }}
+          />
+        </div>
+        {#if dirty}
+          <InlineFieldActions
+            fieldLabel={SETTING_LABELS[field]}
+            disabled={busy}
+            applyDisabled={Boolean(rawError)}
+            {tooltipPlacement}
+            onDiscard={() => void discardField(field, true)}
+            onApply={() => void applyField(field)}
+            onEscape={event => handleFieldEscape(field, event)}
+          />
+        {/if}
       </div>
       {@render helpButton(field, SETTING_LABELS[field])}
     </div>
@@ -623,12 +809,14 @@
   value: string,
   unit: StorageUnit,
   onValueInput: (next: string) => void,
-  onUnitChange: (next: StorageUnit) => void
+  onUnitChange: (next: StorageUnit) => void,
+  tooltipPlacement: 'top' | 'bottom' = 'bottom'
 )}
   {#if snapshot}
-    {@const fieldError = errors[field]}
+    {@const fieldError = fieldRawError(field)}
+    {@const dirty = fieldDirty(field)}
     {@const runningLine = runningValueBadge(field, snapshot)}
-    <div class="settings-row" data-help-row={field}>
+    <div class="settings-row" data-help-row={field} data-field-row={field}>
       <label class="settings-input-label" for={fieldID(field)}>
         {SETTING_LABELS[field]}
       </label>
@@ -637,51 +825,85 @@
           {runningLine}
         </span>
       {/if}
-      <div
-        class="input-surface settings-field__input settings-field__input--trailing settings-row__control"
-      >
-        <input
-          id={fieldID(field)}
-          type="text"
-          inputmode="numeric"
-          aria-label={SETTING_LABELS[field]}
-          class="input-surface__input min-w-0 w-full tabular-nums"
-          class:input-error={Boolean(fieldError)}
-          {value}
-          aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(field, Boolean(runningLine))}
-          oninput={event => {
-            const next = event.currentTarget.value
-            editDraft(() => onValueInput(next))
-          }}
-        />
-        <span class="relative inline-flex flex-none items-center">
-          <select
-            class="select page-size-select settings-unit"
-            aria-label={`${SETTING_LABELS[field]} unit`}
-            value={unit}
-            onchange={event => {
+      <div class="settings-row__control">
+        <div
+          class="input-surface settings-field__input settings-field__input--trailing"
+        >
+          <input
+            use:registerControl={field}
+            id={fieldID(field)}
+            type="text"
+            inputmode="numeric"
+            aria-label={SETTING_LABELS[field]}
+            class="input-surface__input min-w-0 w-full tabular-nums"
+            class:input-error={Boolean(fieldError)}
+            {value}
+            aria-invalid={fieldError ? 'true' : undefined}
+            aria-describedby={describedBy(field, Boolean(runningLine))}
+            oninput={event => {
               const next = event.currentTarget.value
-              if (isStorageUnit(next)) {
-                editDraft(() => onUnitChange(next))
+              editDraft(() => onValueInput(next))
+            }}
+            onkeydown={event => handleSingleLineKeydown(field, event)}
+            onblur={() => {
+              if (snapshot && !fieldDirty(field) && !fieldRawError(field)) {
+                const baseline = draftFromSnapshot(snapshot)
+                const baseVal =
+                  field === 'dbMaxSize'
+                    ? baseline.dbMaxSize
+                    : baseline.dbMaxMemory
+                const baseUnit =
+                  field === 'dbMaxSize'
+                    ? baseline.dbMaxSizeUnit
+                    : baseline.dbMaxMemoryUnit
+                if (unit === baseUnit && value !== baseVal) {
+                  onValueInput(baseVal)
+                } else if (value !== value.trim()) {
+                  onValueInput(value.trim())
+                }
               }
             }}
-          >
-            {#each STORAGE_UNITS as unitOption (unitOption)}
-              <option value={unitOption}>{unitOption}</option>
-            {/each}
-          </select>
-          <svg
-            class="popover-indicator size-3 settings-unit__caret"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            aria-hidden="true"
-          >
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        </span>
+          />
+          <span class="relative inline-flex flex-none items-center">
+            <select
+              class="select page-size-select settings-unit"
+              aria-label={`${SETTING_LABELS[field]} unit`}
+              value={unit}
+              onchange={event => {
+                const next = event.currentTarget.value
+                if (isStorageUnit(next)) {
+                  editDraft(() => onUnitChange(next))
+                }
+              }}
+              onkeydown={event => handleSingleLineKeydown(field, event)}
+            >
+              {#each STORAGE_UNITS as unitOption (unitOption)}
+                <option value={unitOption}>{unitOption}</option>
+              {/each}
+            </select>
+            <svg
+              class="popover-indicator size-3 settings-unit__caret"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              aria-hidden="true"
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </span>
+        </div>
+        {#if dirty}
+          <InlineFieldActions
+            fieldLabel={SETTING_LABELS[field]}
+            disabled={busy}
+            applyDisabled={Boolean(fieldError)}
+            {tooltipPlacement}
+            onDiscard={() => void discardField(field, true)}
+            onApply={() => void applyField(field)}
+            onEscape={event => handleFieldEscape(field, event)}
+          />
+        {/if}
       </div>
       {@render helpButton(field, SETTING_LABELS[field])}
     </div>
@@ -698,13 +920,19 @@
   field: 'blockedKeyPatterns' | 'blockedValues',
   value: string,
   placeholder: string,
-  onInput: (next: string) => void
+  onInput: (next: string) => void,
+  tooltipPlacement: 'top' | 'bottom' = 'bottom'
 )}
   {#if snapshot}
     {@const fieldError = visibleError(field)}
+    {@const dirty = fieldDirty(field)}
     {@const runningLine = runningValueBadge(field, snapshot)}
     {@const helpLine = SETTING_HELP[field]}
-    <div class="settings-pattern-row" data-help-row={field}>
+    <div
+      class="settings-pattern-row"
+      data-help-row={field}
+      data-field-row={field}
+    >
       <label class="settings-input-label" for={fieldID(field)}>
         {SETTING_LABELS[field]}
       </label>
@@ -713,10 +941,24 @@
           {runningLine}
         </span>
       {/if}
+      {#if dirty}
+        <div class="settings-pattern-row__actions">
+          <InlineFieldActions
+            fieldLabel={SETTING_LABELS[field]}
+            disabled={busy}
+            applyDisabled={Boolean(fieldError)}
+            {tooltipPlacement}
+            onDiscard={() => void discardField(field, true)}
+            onApply={() => void applyField(field)}
+            onEscape={event => handleFieldEscape(field, event)}
+          />
+        </div>
+      {/if}
       <div
         class="input-surface settings-textarea-surface settings-pattern-row__control"
       >
         <textarea
+          use:registerControl={field}
           id={fieldID(field)}
           rows="3"
           spellcheck="false"
@@ -730,6 +972,15 @@
           oninput={event => {
             const next = event.currentTarget.value
             editDraft(() => onInput(next))
+          }}
+          onkeydown={event => handleTextareaKeydown(field, event)}
+          onblur={() => {
+            if (snapshot && !fieldDirty(field) && !fieldRawError(field)) {
+              const baseline = draftFromSnapshot(snapshot)
+              if (value !== baseline[field]) {
+                onInput(baseline[field])
+              }
+            }
           }}></textarea>
       </div>
       {@render helpButton(field, SETTING_LABELS[field])}
@@ -779,7 +1030,7 @@
     role="tabpanel"
     aria-labelledby={paneTabID(panelID, showingStartup ? 'startup' : activeTab)}
     class="settings-dialog__body"
-    class:settings-dialog__body--no-footer={!showingFormFooter}
+    class:settings-dialog__body--no-footer={!hasBottomChrome}
   >
     {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
@@ -805,7 +1056,7 @@
       <form
         id={formID}
         class="settings-form"
-        onsubmit={event => void handleSubmit(event)}
+        onsubmit={event => event.preventDefault()}
       >
         <fieldset class="settings-section" disabled={busy}>
           <legend class="sr-only">Redaction</legend>
@@ -816,7 +1067,8 @@
               'One regex per line, e.g. (?i)^customer_id$',
               next => {
                 draft.blockedKeyPatterns = next
-              }
+              },
+              'bottom'
             )}
             {@render patternFieldRow(
               'blockedValues',
@@ -824,21 +1076,25 @@
               'One regex per line, e.g. acme_live_[A-Za-z0-9]+',
               next => {
                 draft.blockedValues = next
-              }
+              },
+              'top'
             )}
           </div>
         </fieldset>
       </form>
     {:else if showingStartup && snapshot}
       {@const openBrowserRunning = runningValueBadge('openBrowser', snapshot)}
+      {@const openBrowserDirty = fieldDirty('openBrowser')}
       {@const telemetryRunning = runningValueBadge(
         'selfTelemetryEndpoint',
         snapshot
       )}
+      {@const telemetryCheckboxDirty =
+        !draft.selfTelemetryEnabled && fieldDirty('selfTelemetryEndpoint')}
       <form
         id={formID}
         class="settings-form"
-        onsubmit={event => void handleSubmit(event)}
+        onsubmit={event => event.preventDefault()}
       >
         <fieldset class="settings-section" disabled={busy}>
           <legend class="sr-only">Startup</legend>
@@ -849,7 +1105,8 @@
               next => {
                 draft.host = next
               },
-              false
+              false,
+              'bottom'
             )}
             {@render textFieldRow(
               'browserPort',
@@ -857,7 +1114,8 @@
               next => {
                 draft.browserPort = next
               },
-              true
+              true,
+              'bottom'
             )}
             {@render textFieldRow(
               'httpPort',
@@ -865,7 +1123,8 @@
               next => {
                 draft.httpPort = next
               },
-              true
+              true,
+              'bottom'
             )}
             {@render textFieldRow(
               'grpcPort',
@@ -873,7 +1132,8 @@
               next => {
                 draft.grpcPort = next
               },
-              true
+              true,
+              'bottom'
             )}
             {@render sizeUnitFieldRow(
               'dbMaxSize',
@@ -884,7 +1144,8 @@
               },
               next => {
                 draft.dbMaxSizeUnit = next
-              }
+              },
+              'bottom'
             )}
             {@render sizeUnitFieldRow(
               'dbMaxMemory',
@@ -895,13 +1156,17 @@
               },
               next => {
                 draft.dbMaxMemoryUnit = next
-              }
+              },
+              'bottom'
             )}
           </div>
 
           <div class="settings-group settings-group--compact">
             {#if !hideOpenBrowser}
-              <div class="settings-row settings-row--check">
+              <div
+                class="settings-row settings-row--check"
+                data-field-row="openBrowser"
+              >
                 <label
                   class="settings-input-label"
                   for={fieldID('openBrowser')}
@@ -916,7 +1181,11 @@
                     {openBrowserRunning}
                   </span>
                 {/if}
-                <span class="settings-row__control settings-row__check">
+                <span
+                  class="settings-row__control settings-row__check"
+                  class:settings-row__check--dirty={openBrowserDirty}
+                  use:registerControl={'openBrowser'}
+                >
                   <Checkbox
                     id={fieldID('openBrowser')}
                     label={SETTING_LABELS.openBrowser}
@@ -925,17 +1194,34 @@
                     describedBy={openBrowserRunning
                       ? runningID('openBrowser')
                       : undefined}
+                    onkeydown={event =>
+                      handleCheckboxKeydown('openBrowser', event)}
                     onchange={checked => {
                       editDraft(() => {
                         draft.openBrowser = checked
                       })
                     }}
                   />
+                  {#if openBrowserDirty}
+                    <InlineFieldActions
+                      fieldLabel={SETTING_LABELS.openBrowser}
+                      disabled={busy}
+                      applyDisabled={false}
+                      tooltipPlacement="top"
+                      onDiscard={() => void discardField('openBrowser', true)}
+                      onApply={() => void applyField('openBrowser')}
+                      onEscape={event =>
+                        handleFieldEscape('openBrowser', event)}
+                    />
+                  {/if}
                 </span>
               </div>
             {/if}
 
-            <div class="settings-row settings-row--check">
+            <div
+              class="settings-row settings-row--check"
+              data-field-row="selfTelemetryEnabled"
+            >
               <label
                 class="settings-input-label"
                 for={`${baseID}-selfTelemetryEnabled`}
@@ -950,7 +1236,11 @@
                   {telemetryRunning}
                 </span>
               {/if}
-              <span class="settings-row__control settings-row__check">
+              <span
+                class="settings-row__control settings-row__check"
+                class:settings-row__check--dirty={telemetryCheckboxDirty}
+                use:registerControl={'selfTelemetryEnabled'}
+              >
                 <Checkbox
                   id={`${baseID}-selfTelemetryEnabled`}
                   label="Viewer telemetry"
@@ -959,6 +1249,8 @@
                   describedBy={!draft.selfTelemetryEnabled && telemetryRunning
                     ? runningID('selfTelemetryEndpoint')
                     : undefined}
+                  onkeydown={event =>
+                    handleCheckboxKeydown('selfTelemetryEndpoint', event)}
                   onchange={checked => {
                     editDraft(() => {
                       draft.selfTelemetryEnabled = checked
@@ -969,6 +1261,21 @@
                     }
                   }}
                 />
+                {#if telemetryCheckboxDirty}
+                  <InlineFieldActions
+                    fieldLabel="Viewer telemetry"
+                    discardLabel="Discard Viewer telemetry changes"
+                    applyLabel="Apply Viewer telemetry"
+                    disabled={busy}
+                    applyDisabled={false}
+                    tooltipPlacement="top"
+                    onDiscard={() =>
+                      void discardField('selfTelemetryEndpoint', true)}
+                    onApply={() => void applyField('selfTelemetryEndpoint')}
+                    onEscape={event =>
+                      handleFieldEscape('selfTelemetryEndpoint', event)}
+                  />
+                {/if}
               </span>
             </div>
 
@@ -979,7 +1286,8 @@
                 next => {
                   draft.selfTelemetryEndpoint = next
                 },
-                false
+                false,
+                'top'
               )}
             {/if}
           </div>
@@ -988,53 +1296,51 @@
     {/if}
   </div>
 
-  {#if showingFormFooter && errorMessage}
-    <div class="settings-dialog__status">
+  {#if hasVisibleStatus}
+    <div
+      class="settings-dialog__status"
+      class:settings-dialog__status--no-footer={!hasVisibleFooter}
+    >
       <div class="settings-error settings-error--status">
         <FieldErrorMessage message={errorMessage} />
       </div>
     </div>
   {/if}
 
-  {#if showingFormFooter}
+  {#if hasVisibleFooter}
     <footer class="settings-dialog__footer">
       {#if footerNote}
         <p class="settings-footer-note text-xs text-subtle" role="status">
           {footerNote}
         </p>
       {/if}
-      <div class="filter-actions settings-dialog__actions ml-auto">
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost text-subtle"
-          title={showingRedaction
-            ? 'Reset redaction patterns to defaults'
-            : 'Reset startup settings to defaults'}
-          disabled={!canReset || busy}
-          onclick={resetToDefaults}
-        >
-          Reset
-        </button>
-        {#if showRestartNow}
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost text-primary"
-            disabled={busy}
-            onclick={() => void onRestart?.()}
-          >
-            {restarting ? 'Restarting…' : 'Restart now'}
-          </button>
-        {:else}
-          <button
-            type="submit"
-            form={formID}
-            class="btn btn-sm btn-ghost text-primary"
-            disabled={!snapshot || busy || hasErrors || !dirty}
-          >
-            {saving ? 'Applying…' : 'Apply'}
-          </button>
-        {/if}
-      </div>
+      {#if canReset || showRestartNow}
+        <div class="filter-actions settings-dialog__actions ml-auto">
+          {#if canReset}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost text-subtle"
+              title={showingRedaction
+                ? 'Reset redaction patterns to defaults'
+                : 'Reset startup settings to defaults'}
+              disabled={busy}
+              onclick={() => void resetToDefaults()}
+            >
+              Reset
+            </button>
+          {/if}
+          {#if showRestartNow}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost text-primary"
+              disabled={busy}
+              onclick={() => void onRestart?.()}
+            >
+              {restarting ? 'Restarting…' : 'Restart now'}
+            </button>
+          {/if}
+        </div>
+      {/if}
     </footer>
   {/if}
 </dialog>
@@ -1080,6 +1386,10 @@
 
   .settings-dialog__status {
     @apply shrink-0 px-4 pt-2.5 pb-1 text-sm;
+  }
+
+  .settings-dialog__status--no-footer {
+    padding-bottom: 1rem;
   }
 
   .settings-form {
@@ -1131,6 +1441,10 @@
   .settings-row__control {
     grid-column: 3;
     grid-row: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-width: 0;
   }
 
   .settings-row:has(.settings-running-value) .settings-row__control {
@@ -1140,8 +1454,15 @@
 
   .settings-pattern-row {
     @apply grid min-w-0 items-center;
-    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: minmax(2.125rem, auto);
     row-gap: 0.375rem;
+  }
+
+  .settings-pattern-row__actions {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
   }
 
   .settings-pattern-row .settings-running-value {
@@ -1180,7 +1501,7 @@
   }
 
   .settings-field__input {
-    @apply flex w-full items-center;
+    @apply flex flex-1 min-w-0 w-full items-center;
     height: calc(var(--control-target-size) + 2px);
     padding-left: 0.75rem;
     padding-right: 0.75rem;
@@ -1196,6 +1517,11 @@
     justify-self: end;
     align-items: center;
     padding-right: 13px;
+  }
+
+  .settings-row__check--dirty {
+    padding-right: 0;
+    gap: 0.75rem;
   }
 
   .settings-help {
@@ -1313,6 +1639,10 @@
 
     .settings-row--check {
       grid-template-columns: auto minmax(0, 1fr) auto;
+    }
+
+    .settings-row--check .settings-input-label {
+      white-space: normal;
     }
 
     .settings-row--check .settings-row__control {

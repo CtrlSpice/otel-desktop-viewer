@@ -132,11 +132,11 @@ describe('SettingsButton', () => {
     const user = userEvent.setup()
     const savedSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
-      saved: { browserPort: 8085, dbMaxSize: '512MB', dbMaxMemory: '768MB' },
+      saved: { browserPort: 8085 },
       defaults: { ...DEFAULTS },
       sources: initialSnapshot.sources,
       restartRequired: true,
-      restartRequiredFields: ['browserPort', 'dbMaxSize', 'dbMaxMemory'],
+      restartRequiredFields: ['browserPort'],
     }
     const resetSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
@@ -202,19 +202,43 @@ describe('SettingsButton', () => {
     expect(screen.getByText(helpNoteText)).not.toBeVisible()
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
 
+    // Clean dialog has zero Discard/Apply/Reset buttons in the DOM.
     const browserPortInput = screen.getByLabelText('Browser UI port')
-    const applyButton = screen.getByRole('button', { name: 'Apply' })
-    expect(applyButton).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: /^Discard / })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /^Apply/ })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Reset' })
+    ).not.toBeInTheDocument()
 
-    // Colliding port triggers inline error and disables Apply without hitting backend.
+    // Colliding port triggers inline error on the edited row and disables only its Apply while keeping Discard enabled.
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '4318')
     expect(
-      screen.getByText('Already used by Browser UI port.')
+      screen.getByText('Already used by OTLP HTTP port.')
     ).toBeInTheDocument()
-    expect(applyButton).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Discard Browser UI port changes' })
+    ).toBeEnabled()
+    expect(
+      screen.getByRole('button', { name: 'Apply Browser UI port' })
+    ).toBeDisabled()
     expect(updateSpy).not.toHaveBeenCalled()
 
+    // Editing back to baseline hides Discard and Apply immediately without clicking.
+    await user.clear(browserPortInput)
+    await user.type(browserPortInput, '8000')
+    expect(
+      screen.queryByRole('button', { name: 'Discard Browser UI port changes' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Apply Browser UI port' })
+    ).not.toBeInTheDocument()
+
+    // Per-field apply saves only the applied field while leaving sibling dirty fields intact.
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '8085')
 
@@ -230,13 +254,16 @@ describe('SettingsButton', () => {
     await user.type(memoryInput, '768')
     await user.selectOptions(memoryUnitSelect, 'MB')
 
-    expect(applyButton).toBeEnabled()
-    await user.click(applyButton)
+    const applyBrowserPort = screen.getByRole('button', {
+      name: 'Apply Browser UI port',
+    })
+    expect(applyBrowserPort).toBeEnabled()
+    await user.click(applyBrowserPort)
 
     await waitFor(() =>
       expect(updateSpy).toHaveBeenNthCalledWith(
         1,
-        { browserPort: 8085, dbMaxSize: '512MB', dbMaxMemory: '768MB' },
+        { browserPort: 8085 },
         expect.any(AbortSignal)
       )
     )
@@ -244,15 +271,25 @@ describe('SettingsButton', () => {
     expect(
       screen.getByRole('button', { name: 'Settings (restart required)' })
     ).toBeInTheDocument()
+    // Unapplied sibling edits remain dirty with their own inline buttons.
+    expect(sizeInput).toHaveValue('512')
+    expect(memoryInput).toHaveValue('768')
+    expect(
+      screen.getByRole('button', { name: 'Apply Storage limit' })
+    ).toBeEnabled()
+    expect(
+      screen.getByRole('button', { name: 'Apply Memory limit' })
+    ).toBeEnabled()
 
-    // Resetting back to defaults and applying clears restartRequired.
+    // Resetting back to defaults persists immediately via onSave and clears restartRequired.
     await user.click(screen.getByRole('button', { name: 'Reset' }))
-    await user.click(screen.getByRole('button', { name: 'Apply' }))
 
     await waitFor(() =>
       expect(updateSpy).toHaveBeenNthCalledWith(2, {}, expect.any(AbortSignal))
     )
     expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument()
+    expect(sizeInput).toHaveValue('2')
+    expect(memoryInput).toHaveValue('2')
   })
 
   it('toggles Collector endpoint field from Viewer telemetry checkbox and preserves Tab order into ?', async () => {
@@ -276,7 +313,9 @@ describe('SettingsButton', () => {
     ).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: 'Startup' }))
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /^Apply/ })
+    ).not.toBeInTheDocument()
 
     const hostInput = screen.getByLabelText('Host')
     hostInput.focus()
@@ -293,13 +332,32 @@ describe('SettingsButton', () => {
     expect(endpointInput).toBeInTheDocument()
     expect(endpointInput).not.toHaveAttribute('placeholder')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
+    // Collector endpoint owns the single Discard/Apply pair when enabled, with Apply disabled until valid.
+    expect(
+      screen.queryByRole('button', { name: 'Apply Viewer telemetry' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Discard Collector endpoint changes' })
+    ).toBeEnabled()
+    expect(
+      screen.getByRole('button', { name: 'Apply Collector endpoint' })
+    ).toBeDisabled()
 
     await user.click(endpointInput)
     await user.tab()
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Enter a host:port (like localhost:4327) or http(s) URL.'
     )
+
+    // Discarding Collector endpoint before saving unchecks Viewer telemetry and hides the row.
+    await user.click(
+      screen.getByRole('button', { name: 'Discard Collector endpoint changes' })
+    )
+    expect(telemetryCheckbox).not.toBeChecked()
+    expect(telemetryCheckbox).toHaveFocus()
+    expect(
+      screen.queryByLabelText('Collector endpoint')
+    ).not.toBeInTheDocument()
   })
 
   it('surfaces save errors cleanly and aborts in-flight requests on unmount', async () => {
@@ -319,13 +377,13 @@ describe('SettingsButton', () => {
     const hostInput = screen.getByLabelText('Host')
     await user.clear(hostInput)
     await user.type(hostInput, '127.0.0.1')
-    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await user.click(screen.getByRole('button', { name: 'Apply Host' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Could not persist settings'
     )
 
-    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await user.click(screen.getByRole('button', { name: 'Apply Host' }))
     expect(saveSignal).toBeDefined()
     expect(saveSignal?.aborted).toBe(false)
     unmount()
@@ -687,7 +745,7 @@ describe('SettingsButton', () => {
     const hostInput = screen.getByLabelText('Host')
     await user.clear(hostInput)
     await user.type(hostInput, '127.0.0.1')
-    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await user.click(screen.getByRole('button', { name: 'Apply Host' }))
     expect(saveSignal?.aborted).toBe(false)
     await user.keyboard('{Escape}')
     expect(dialog).toBeVisible()
@@ -782,7 +840,7 @@ describe('SettingsButton', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('associates Apply as form submit and prevents in-flight or reconnect GETs from clobbering a save', async () => {
+  it('commits single-line inputs on Enter while ignoring IME composition and prevents in-flight or reconnect GETs from clobbering a save', async () => {
     const user = userEvent.setup()
     let reopenLoadSignal: AbortSignal | undefined
     let resolveSave!: (next: SettingsSnapshot) => void
@@ -812,13 +870,20 @@ describe('SettingsButton', () => {
     expect(reopenLoadSignal?.aborted).toBe(false)
 
     const hostInput = screen.getByLabelText('Host')
-    const applyButton = screen.getByRole('button', { name: 'Apply' })
-    expect(applyButton).toHaveAttribute('type', 'submit')
-    expect(applyButton).toHaveAttribute('form', hostInput.closest('form')!.id)
-
     await user.clear(hostInput)
     await user.type(hostInput, '127.0.0.1')
-    await user.click(applyButton)
+
+    // IME composition Enter must not commit prematurely.
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    })
+    Object.defineProperty(composingEnter, 'isComposing', { value: true })
+    hostInput.dispatchEvent(composingEnter)
+    expect(updateSpy).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Apply Host' }))
 
     // Starting save aborts the in-flight GET and blocks SSE reconnect refreshes until save completes.
     expect(reopenLoadSignal?.aborted).toBe(true)
@@ -924,17 +989,23 @@ describe('SettingsButton', () => {
       within(dialog).queryByRole('button', { name: 'Apply' })
     ).not.toBeInTheDocument()
 
-    // Editing a field yields the primary action back to Apply until reverted.
+    // Editing a field shows per-row Discard/Apply and Escape discards only that field without closing dialog.
     const hostInput = within(dialog).getByLabelText('Host')
     await user.clear(hostInput)
     await user.type(hostInput, '0.0.0.0')
-    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeEnabled()
     expect(
-      within(dialog).queryByRole('button', { name: 'Restart now' })
-    ).not.toBeInTheDocument()
+      within(dialog).getByRole('button', { name: 'Apply Host' })
+    ).toBeEnabled()
+    expect(
+      within(dialog).getByRole('button', { name: 'Restart now' })
+    ).toBeEnabled()
 
-    await user.clear(hostInput)
-    await user.type(hostInput, '127.0.0.1')
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeVisible()
+    expect(hostInput).toHaveValue('127.0.0.1')
+    expect(
+      within(dialog).queryByRole('button', { name: 'Apply Host' })
+    ).not.toBeInTheDocument()
     expect(
       within(dialog).getByRole('button', { name: 'Restart now' })
     ).toBeEnabled()
@@ -984,7 +1055,7 @@ describe('SettingsButton', () => {
     expect(
       within(dialog).queryByRole('button', { name: 'Restart now' })
     ).not.toBeInTheDocument()
-    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeEnabled()
 
     // Subsequent SSE reconnect keeps 'Viewer restarted.' visible.
     for (const source of TestEventSource.connections) {
@@ -1007,11 +1078,25 @@ describe('SettingsButton', () => {
       restartRequired: true,
       restartRequiredFields: ['browserPort'],
     }
-    const redactionSaved: SettingsSnapshot = {
+    const keysSaved: SettingsSnapshot = {
       ...startupSaved,
       effective: {
         ...startupSaved.effective,
         blockedKeyPatterns: ['(?i)^customer_id$'],
+      },
+      saved: {
+        browserPort: 8085,
+        blockedKeyPatterns: ['(?i)^customer_id$'],
+      },
+      sources: {
+        ...startupSaved.sources,
+        blockedKeyPatterns: 'file',
+      },
+    }
+    const redactionSaved: SettingsSnapshot = {
+      ...keysSaved,
+      effective: {
+        ...keysSaved.effective,
         blockedValues: ['/Users/moya'],
       },
       saved: {
@@ -1020,8 +1105,7 @@ describe('SettingsButton', () => {
         blockedValues: ['/Users/moya'],
       },
       sources: {
-        ...startupSaved.sources,
-        blockedKeyPatterns: 'file',
+        ...keysSaved.sources,
         blockedValues: 'file',
       },
     }
@@ -1039,6 +1123,7 @@ describe('SettingsButton', () => {
     })
     const updateSpy = vi
       .spyOn(telemetryAPI, 'updateSettings')
+      .mockResolvedValueOnce(keysSaved)
       .mockResolvedValueOnce(redactionSaved)
       .mockResolvedValueOnce(redactionReset)
 
@@ -1051,45 +1136,268 @@ describe('SettingsButton', () => {
     // Unsubmitted invalid edit on Startup must not block or leak into Redaction Apply.
     const hostInput = within(dialog).getByLabelText('Host')
     await user.clear(hostInput)
-    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+    expect(
+      within(dialog).getByRole('button', { name: 'Apply Host' })
+    ).toBeDisabled()
 
     await user.click(within(dialog).getByRole('tab', { name: 'Redaction' }))
 
     const keysInput = within(dialog).getByLabelText('Blocked key patterns')
     const valuesInput = within(dialog).getByLabelText('Blocked value patterns')
-    expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeDisabled()
-    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Reset' })
+    ).not.toBeInTheDocument()
 
-    // Invalid empty-matching regex (including word boundary) blocks Apply with line error.
+    // Invalid empty-matching regex (including word boundary) disables only that row's Apply while keeping Discard enabled.
     await user.type(valuesInput, '\\b')
     expect(
       within(dialog).getByText(/Line 1: pattern matches empty text/)
     ).toBeVisible()
-    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Discard Blocked value patterns changes',
+      })
+    ).toBeEnabled()
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Apply Blocked value patterns',
+      })
+    ).toBeDisabled()
 
+    // Plain Enter inserts newline in multiline textarea without committing. Cmd/Ctrl+Enter commits.
     await user.clear(valuesInput)
-    await user.type(keysInput, '(?i)^customer_id$')
-    await user.type(valuesInput, '/Users/moya')
-    await user.click(within(dialog).getByRole('button', { name: 'Apply' }))
+    await user.type(valuesInput, '/Users/moya{Enter}')
+    expect(valuesInput).toHaveValue('/Users/moya\n')
+    expect(updateSpy).not.toHaveBeenCalled()
 
-    expect(updateSpy).toHaveBeenLastCalledWith(
-      {
-        browserPort: 8085,
-        blockedKeyPatterns: ['(?i)^customer_id$'],
-        blockedValues: ['/Users/moya'],
-      },
-      expect.any(AbortSignal)
+    await user.type(keysInput, '(?i)^customer_id$')
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Apply Blocked key patterns',
+      })
+    )
+
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenNthCalledWith(
+        1,
+        {
+          browserPort: 8085,
+          blockedKeyPatterns: ['(?i)^customer_id$'],
+        },
+        expect.any(AbortSignal)
+      )
+    )
+    // Sibling dirty Blocked value patterns keeps its unapplied draft.
+    expect(valuesInput).toHaveValue('/Users/moya\n')
+
+    // Ctrl+Enter on Blocked value patterns commits that row while keeping saved key patterns.
+    valuesInput.focus()
+    await user.keyboard('{Control>}{Enter}{/Control}')
+
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenNthCalledWith(
+        2,
+        {
+          browserPort: 8085,
+          blockedKeyPatterns: ['(?i)^customer_id$'],
+          blockedValues: ['/Users/moya'],
+        },
+        expect.any(AbortSignal)
+      )
     )
     expect(
       await within(dialog).findByText('Settings saved.')
     ).toBeInTheDocument()
 
-    // Reset on Redaction clears only redaction patterns while preserving saved browserPort.
+    // Reset on Redaction clears only redaction patterns immediately while preserving saved browserPort.
     await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
-    await user.click(within(dialog).getByRole('button', { name: 'Apply' }))
-    expect(updateSpy).toHaveBeenLastCalledWith(
-      { browserPort: 8085 },
-      expect.any(AbortSignal)
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenNthCalledWith(
+        3,
+        { browserPort: 8085 },
+        expect.any(AbortSignal)
+      )
     )
+  })
+
+  it('normalizes clean-equivalent whitespace on blur and handles Viewer telemetry uncheck inline actions', async () => {
+    const user = userEvent.setup()
+    const withTel: SettingsSnapshot = {
+      ...initialSnapshot,
+      effective: { ...DEFAULTS, selfTelemetryEndpoint: 'localhost:4327' },
+      saved: { selfTelemetryEndpoint: 'localhost:4327' },
+      sources: {
+        ...initialSnapshot.sources,
+        selfTelemetryEndpoint: 'file',
+      },
+    }
+    const clearedTel: SettingsSnapshot = {
+      ...initialSnapshot,
+      effective: { ...DEFAULTS, selfTelemetryEndpoint: 'localhost:4327' },
+      saved: {},
+      restartRequired: true,
+      restartRequiredFields: ['selfTelemetryEndpoint'],
+    }
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(withTel)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    const updateSpy = vi
+      .spyOn(telemetryAPI, 'updateSettings')
+      .mockResolvedValueOnce(clearedTel)
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+
+    // Stray whitespace around clean host hides buttons and normalizes on blur.
+    const hostInput = within(dialog).getByLabelText('Host')
+    await user.clear(hostInput)
+    await user.type(hostInput, '  localhost  ')
+    expect(
+      within(dialog).queryByRole('button', { name: 'Apply Host' })
+    ).not.toBeInTheDocument()
+    await user.tab()
+    expect(hostInput).toHaveValue('localhost')
+
+    // Unchecking saved Viewer telemetry hides Collector endpoint and puts Discard/Apply on the checkbox row.
+    const telCheckbox = within(dialog).getByRole('checkbox', {
+      name: 'Viewer telemetry',
+    })
+    await user.click(telCheckbox)
+    expect(
+      within(dialog).queryByLabelText('Collector endpoint')
+    ).not.toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Discard Viewer telemetry changes',
+      })
+    ).toBeEnabled()
+    expect(
+      within(dialog).getByRole('button', { name: 'Apply Viewer telemetry' })
+    ).toBeEnabled()
+
+    // Discarding restores checked + saved endpoint without saving.
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Discard Viewer telemetry changes',
+      })
+    )
+    expect(telCheckbox).toBeChecked()
+    expect(within(dialog).getByLabelText('Collector endpoint')).toHaveValue(
+      'localhost:4327'
+    )
+    expect(updateSpy).not.toHaveBeenCalled()
+
+    // Unchecking again and applying clears selfTelemetryEndpoint cleanly.
+    await user.click(telCheckbox)
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Apply Viewer telemetry' })
+    )
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({}, expect.any(AbortSignal))
+    )
+  })
+
+  it('supports inline Discard/Apply, Enter, and Escape on Open browser on startup checkbox', async () => {
+    const user = userEvent.setup()
+    const savedOpenBrowser: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: { openBrowser: false },
+      restartRequired: true,
+      restartRequiredFields: ['openBrowser'],
+    }
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(initialSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    const updateSpy = vi
+      .spyOn(telemetryAPI, 'updateSettings')
+      .mockResolvedValueOnce(savedOpenBrowser)
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    const checkbox = within(dialog).getByRole('checkbox', {
+      name: 'Open browser on startup',
+    })
+
+    expect(checkbox).toBeChecked()
+    await user.click(checkbox)
+    expect(checkbox).not.toBeChecked()
+
+    const discardBtn = within(dialog).getByRole('button', {
+      name: 'Discard Open browser on startup changes',
+    })
+    expect(discardBtn).toBeEnabled()
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Apply Open browser on startup',
+      })
+    ).toBeEnabled()
+
+    // Pressing Escape on the inline Discard button discards only this field without closing Settings.
+    discardBtn.focus()
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeVisible()
+    expect(checkbox).toBeChecked()
+    expect(checkbox).toHaveFocus()
+    expect(
+      within(dialog).queryByRole('button', {
+        name: 'Apply Open browser on startup',
+      })
+    ).not.toBeInTheDocument()
+
+    // Toggling again and pressing Enter saves openBrowser cleanly.
+    await user.click(checkbox)
+    checkbox.focus()
+    await user.keyboard('{Enter}')
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith(
+        { openBrowser: false },
+        expect.any(AbortSignal)
+      )
+    )
+    expect(
+      within(dialog).queryByRole('button', {
+        name: 'Apply Open browser on startup',
+      })
+    ).not.toBeInTheDocument()
+  })
+
+  it('clears stale save errors when switching tabs or discarding after a save failure', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(initialSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    vi.spyOn(telemetryAPI, 'updateSettings').mockRejectedValueOnce(
+      new Error('Failed to write settings file')
+    )
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+
+    const hostInput = within(dialog).getByLabelText('Host')
+    await user.clear(hostInput)
+    await user.type(hostInput, '127.0.0.1')
+    await user.click(within(dialog).getByRole('button', { name: 'Apply Host' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Failed to write settings file'
+    )
+
+    await user.click(within(dialog).getByRole('tab', { name: 'Redaction' }))
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('tab', { name: 'Startup' }))
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
   })
 })

@@ -60,14 +60,16 @@
   @apply text-xs;
 }
 
-.pane-header .tooltip {
-  @apply tooltip-bottom;
-}
+@scope (.pane-header) to (dialog) {
+  .tooltip {
+    @apply tooltip-bottom;
+  }
 
-.pane-header .tooltip::before {
-  left: var(--tooltip-offset-x, 0px);
-  right: auto;
-  --tt-trans: 0%;
+  .tooltip::before {
+    left: var(--tooltip-offset-x, 0px);
+    right: auto;
+    --tt-trans: 0%;
+  }
 }
 
 /* tooltip-warmth.ts removes the show delay for warm tooltips. Hiding is immediate. */

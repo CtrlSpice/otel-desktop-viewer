@@ -12,6 +12,7 @@
     color,
     onclick,
     onchange,
+    onkeydown,
   }: {
     id?: string
     label: string
@@ -22,6 +23,7 @@
     color?: string
     onclick?: (event: MouseEvent) => void
     onchange: (checked: boolean) => void
+    onkeydown?: (event: KeyboardEvent) => void
   } = $props()
 
   let useCustomColor = $derived(Boolean(color && !disabled))
@@ -42,6 +44,7 @@
     {indeterminate}
     {disabled}
     {onclick}
+    {onkeydown}
     onchange={event => onchange(event.currentTarget.checked)}
   />
   <span class="selection-checkbox__circle" aria-hidden="true">

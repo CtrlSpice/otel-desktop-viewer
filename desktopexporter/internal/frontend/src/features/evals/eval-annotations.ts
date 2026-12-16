@@ -72,7 +72,6 @@ export type EvalAnnotationTargetStatus = {
   readonly notePending: boolean
   readonly tagError: string | null
   readonly noteError: string | null
-  readonly noteSaved: boolean
 }
 
 export type EvalAnnotationHandlers = {

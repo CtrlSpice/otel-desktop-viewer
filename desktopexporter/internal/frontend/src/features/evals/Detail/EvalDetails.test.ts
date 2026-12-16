@@ -3120,7 +3120,6 @@ describe('EvalDetails component', () => {
     let currentNote: string | null = 'Initial server note'
     let tagErr: string | null = null
     let noteErr: string | null = null
-    let savedFlag = false
 
     const onAddTag = vi.fn(async (_target, tag: string) => {
       currentTags = [...currentTags, tag]
@@ -3132,8 +3131,11 @@ describe('EvalDetails component', () => {
     })
     const onSaveNote = vi.fn(async (_target, note: string) => {
       currentNote = note || null
-      savedFlag = true
       return true
+    })
+    const onClearErrors = vi.fn(() => {
+      tagErr = null
+      noteErr = null
     })
 
     const selection = resolveEvalSelection(annotatedRun, 'case:case-1')!
@@ -3145,7 +3147,6 @@ describe('EvalDetails component', () => {
         notePending: false,
         tagError: tagErr,
         noteError: noteErr,
-        noteSaved: savedFlag,
       }),
       suggestions: [
         { tag: 'bad grader', count: 5 },
@@ -3154,6 +3155,7 @@ describe('EvalDetails component', () => {
       onAddTag,
       onRemoveTag,
       onSaveNote,
+      onClearErrors,
     }
 
     const view = renderWithContexts(EvalDetails, {
@@ -3250,10 +3252,40 @@ describe('EvalDetails component', () => {
       within(annotationsTable).queryByRole('textbox', { name: 'Add local tag' })
     ).toBeNull()
 
+    // Clean note renders zero Discard/Apply buttons, and stray whitespace normalizes on blur without saving.
+    expect(
+      within(annotationsTable).queryByRole('button', {
+        name: 'Discard note changes',
+      })
+    ).toBeNull()
+    expect(
+      within(annotationsTable).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+
+    await fireEvent.focus(noteInput)
+    await fireEvent.input(noteInput, {
+      target: { value: '  Initial server note  ' },
+    })
+    expect(
+      within(annotationsTable).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+    await fireEvent.blur(noteInput)
+    expect(noteInput.value).toBe('Initial server note')
+    expect(onSaveNote).not.toHaveBeenCalled()
+
     // noteDraftDirty preserves in-progress note typing when SSE/rerender pushes new server props.
     await fireEvent.input(noteInput, {
       target: { value: 'Drafting investigation note...' },
     })
+    expect(
+      within(annotationsTable).getByRole('button', {
+        name: 'Discard note changes',
+      })
+    ).toBeEnabled()
+    expect(
+      within(annotationsTable).getByRole('button', { name: 'Apply note' })
+    ).toBeEnabled()
+
     currentNote = 'Server background update'
     await view.rerender({
       component: EvalDetails,
@@ -3272,7 +3304,7 @@ describe('EvalDetails component', () => {
     })
     expect(noteInput.value).toBe('Drafting investigation note...')
 
-    // Enter commits note and clears empty notes to delete.
+    // Enter commits note and hides Discard/Apply once saved props arrive.
     await fireEvent.keyDown(noteInput, { key: 'Enter' })
     expect(onSaveNote).toHaveBeenCalledWith(
       {
@@ -3291,12 +3323,86 @@ describe('EvalDetails component', () => {
         annotations: { ...annotations },
       },
     })
-    await waitFor(() => {
-      expect(within(annotationsTable).getByText('saved')).toBeVisible()
+    expect(
+      within(annotationsTable).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+    expect(within(annotationsTable).queryByText('saved')).toBeNull()
+
+    // Editing back to baseline hides Discard/Apply immediately without clicking.
+    await fireEvent.input(noteInput, { target: { value: 'Temporary edit' } })
+    expect(
+      within(annotationsTable).getByRole('button', { name: 'Apply note' })
+    ).toBeEnabled()
+    await fireEvent.input(noteInput, {
+      target: { value: 'Drafting investigation note...' },
+    })
+    expect(
+      within(annotationsTable).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+
+    // Shift+Enter does not commit, multiline Ctrl+Enter saves, and IME composing Enter is ignored.
+    await fireEvent.keyDown(noteInput, { key: 'Enter', isComposing: true })
+    expect(onSaveNote).toHaveBeenCalledTimes(1)
+    await fireEvent.keyDown(noteInput, { key: 'Enter', shiftKey: true })
+    expect(onSaveNote).toHaveBeenCalledTimes(1)
+    await fireEvent.input(noteInput, {
+      target: { value: 'Line one\nLine two' },
+    })
+    expect(annotationsTable.querySelector('.eval-note-row')).toHaveClass(
+      'eval-note-row--multiline'
+    )
+    await fireEvent.keyDown(noteInput, { key: 'Enter', ctrlKey: true })
+    expect(onSaveNote).toHaveBeenLastCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'Line one\nLine two'
+    )
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
     })
 
+    // Over-limit client error keeps Discard enabled, disables Apply, and Discard reverts to baseline.
+    await fireEvent.input(noteInput, { target: { value: 'x'.repeat(2005) } })
+    expect(within(annotationsTable).getByRole('alert')).toHaveTextContent(
+      'Notes must be 2000 characters or fewer.'
+    )
+    expect(
+      within(annotationsTable).getByRole('button', {
+        name: 'Discard note changes',
+      })
+    ).toBeEnabled()
+    expect(
+      within(annotationsTable).getByRole('button', { name: 'Apply note' })
+    ).toBeDisabled()
+    await fireEvent.click(
+      within(annotationsTable).getByRole('button', {
+        name: 'Discard note changes',
+      })
+    )
+    expect(noteInput.value).toBe('Line one\nLine two')
+    expect(
+      within(annotationsTable).queryByRole('button', { name: 'Apply note' })
+    ).toBeNull()
+
+    // Clearing note to whitespace is dirty, does NOT auto-save on blur, and commits via Apply or Enter.
     await fireEvent.input(noteInput, { target: { value: '   ' } })
+    expect(
+      within(annotationsTable).getByRole('button', { name: 'Apply note' })
+    ).toBeEnabled()
     await fireEvent.blur(noteInput)
+    expect(onSaveNote).toHaveBeenCalledTimes(2)
+    await fireEvent.click(
+      within(annotationsTable).getByRole('button', { name: 'Apply note' })
+    )
     expect(onSaveNote).toHaveBeenLastCalledWith(
       {
         scopeKind: 'case',
@@ -3331,6 +3437,7 @@ describe('EvalDetails component', () => {
       localNote: 'Run summary note',
     }
     const expAddTag = vi.fn(async () => true)
+    onClearErrors.mockClear()
     await view.rerender({
       component: EvalDetails,
       componentProps: {
@@ -3345,12 +3452,19 @@ describe('EvalDetails component', () => {
             notePending: false,
             tagError: null,
             noteError: null,
-            noteSaved: false,
           }),
           onAddTag: expAddTag,
+          onClearErrors,
         },
       },
     })
+    await waitFor(() =>
+      expect(onClearErrors).toHaveBeenCalledWith({
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      })
+    )
     await fireEvent.click(screen.getByRole('button', { name: 'add tag' }))
     const expTagInput = screen.getByRole('textbox', { name: 'Add local tag' })
     await fireEvent.input(expTagInput, { target: { value: 'candidate' } })
