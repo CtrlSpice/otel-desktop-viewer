@@ -70,6 +70,14 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, mcpserver.AppResourceURI, uiMeta["resourceUri"])
 
+	discover := byName[mcpserver.ToolDiscover]
+	require.NotNil(t, discover)
+	assert.Nil(t, discover.Meta["ui"])
+
+	queryTool := byName[mcpserver.ToolQuery]
+	require.NotNil(t, queryTool)
+	assert.Nil(t, queryTool.Meta["ui"])
+
 	inspectTool := byName[mcpserver.ToolInspectSpan]
 	require.NotNil(t, inspectTool)
 	inspectUI, ok := inspectTool.Meta["ui"].(map[string]any)
@@ -284,4 +292,102 @@ func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
 	decodedHistSummary, err := base64.StdEncoding.DecodeString(bHist.MetricChart.AggregateSummaryFrame)
 	require.NoError(t, err)
 	assert.NotEmpty(t, decodedHistSummary)
+}
+
+func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+
+	trace1 := [16]byte{15: 1}
+	spanData := ptrace.NewTraces()
+	rs := spanData.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(trace1)
+	sp.SetSpanID([8]byte{7: 1})
+	sp.SetName("POST /checkout")
+	sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_250_000_000))
+	sp.Status().SetCode(ptrace.StatusCodeError)
+	sp.Attributes().PutStr("http.route", "/checkout")
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return spans.Ingest(context.Background(), conn, spanData)
+	}))
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout")
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("http.server.requests")
+	sumMetric.SetUnit("{request}")
+	sum := sumMetric.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	dp := sum.DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp.SetTimestamp(pcommon.Timestamp(1_700_000_060_000_000_000))
+	dp.SetIntValue(42)
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(context.Background(), conn, md)
+	}))
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: testServer.URL + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	// Exercise discover_telemetry against real DuckDB spans and metrics.
+	discRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      mcpserver.ToolDiscover,
+		Arguments: map[string]any{"serviceName": "checkout"},
+	})
+	require.NoError(t, err)
+	assert.False(t, discRes.IsError)
+	require.NotEmpty(t, discRes.Content)
+	discText, ok := discRes.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, discText.Text, "1 traces, 1 spans, 1 errors (1 services)")
+	assert.Contains(t, discText.Text, "1 metrics, 1 datapoints")
+	assert.Contains(t, discText.Text, "00000000000000000000000000000001")
+	assert.Contains(t, discText.Text, "POST /checkout")
+	assert.Contains(t, discText.Text, "http.server.requests")
+	assert.Contains(t, discText.Text, "illustrate_telemetry")
+
+	// Exercise query_telemetry read-only SELECT against real DuckDB data.
+	queryRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolQuery,
+		Arguments: map[string]any{
+			"sql": "select service_name, name, otel_value_text(attributes['http.route']) as route from spans",
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, queryRes.IsError)
+	require.NotEmpty(t, queryRes.Content)
+	queryText, ok := queryRes.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, queryText.Text, "service_name")
+	assert.Contains(t, queryText.Text, "checkout")
+	assert.Contains(t, queryText.Text, "POST /checkout")
+	assert.Contains(t, queryText.Text, "/checkout")
+
+	// Confirm mutating SQL is rejected in read-only mode.
+	for _, stmt := range []string{
+		"DROP TABLE spans",
+		"INSERT INTO spans (name) VALUES ('bad')",
+	} {
+		mutRes, mutErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      mcpserver.ToolQuery,
+			Arguments: map[string]any{"sql": stmt},
+		})
+		require.NoError(t, mutErr)
+		assert.True(t, mutRes.IsError, "expected read-only rejection for %s", stmt)
+		require.NotEmpty(t, mutRes.Content)
+		mutText, ok := mutRes.Content[0].(*mcp.TextContent)
+		require.True(t, ok)
+		assert.Contains(t, mutText.Text, "otel://guide")
+	}
 }
