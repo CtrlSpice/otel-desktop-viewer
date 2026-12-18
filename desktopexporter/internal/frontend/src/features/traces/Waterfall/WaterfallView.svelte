@@ -5,7 +5,6 @@
     TraceColumnOption,
   } from '@/types/api-types'
   import { getServiceName } from '@/utils/resource'
-  import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
   import { themeSignal } from '@/state/theme.svelte'
   import type { TimelineRecord } from './timeline-markers'
   import { buildWaterfallRows, getTraceBounds } from './waterfall-layout'
@@ -103,30 +102,42 @@
     spans: SpanNode[]
     /** Retained trace identity, including when no spans can be placed in the view. */
     traceId?: string
+    title?: string
     logs?: TraceLogSummary[]
     columnCatalogue?: TraceColumnOption[]
     onColumnsChange?: (columns: WaterfallColumn[]) => void
     focusedSpanId?: string | null
     selectedSpanId: string | null
+    highlightedSpanIds?: ReadonlySet<string>
     searchActive?: boolean
+    showHeader?: boolean
+    showColumnPicker?: boolean
+    persistLayout?: boolean
     onSelectSpan: (spanId: string, focus?: string | null) => void
     onInspectColumn?: (spanId: string, column: WaterfallColumn) => void
     onSelectTimelineRecord: (spanId: string, record: TimelineRecord) => void
+    headerActions?: Snippet
     footer?: Snippet
   }
 
   let {
     spans: traceSpans,
     traceId: providedTraceId,
+    title: providedTitle,
     logs = [],
     columnCatalogue,
     onColumnsChange,
     selectedSpanId,
     focusedSpanId,
+    highlightedSpanIds,
     searchActive = false,
+    showHeader = true,
+    showColumnPicker = true,
+    persistLayout = true,
     onSelectSpan,
     onInspectColumn,
     onSelectTimelineRecord,
+    headerActions,
     footer,
   }: Props = $props()
 
@@ -238,7 +249,9 @@
   )
   let spanMinWidth = $derived(Math.max(140, (maxTreeDepth + 1) * 22 + 96))
 
-  let selectedColumns = $state(loadColumns())
+  let selectedColumns = $state(
+    untrack(() => (persistLayout ? loadColumns() : []))
+  )
   let availableColumns = $derived(
     columnOptions(spans, selectedColumns, columnCatalogue)
   )
@@ -298,7 +311,7 @@
   }
 
   function loadStoredWidths(): ColumnWidths {
-    if (typeof localStorage === 'undefined') return {}
+    if (!persistLayout || typeof localStorage === 'undefined') return {}
     try {
       const parsed: unknown = JSON.parse(
         localStorage.getItem(COLUMN_WIDTHS_KEY) ?? 'null'
@@ -321,7 +334,7 @@
   }
 
   function saveColumnWidths() {
-    if (typeof localStorage === 'undefined') return
+    if (!persistLayout || typeof localStorage === 'undefined') return
     try {
       localStorage.setItem(
         COLUMN_WIDTHS_KEY,
@@ -364,7 +377,7 @@
     colDrag?.cancel()
     saveColumnWidths()
     selectedColumns = next
-    saveColumns(next)
+    if (persistLayout) saveColumns(next)
   }
 
   function resizeBarPercent(positionPx: number): number {
@@ -496,6 +509,19 @@
     new Set(spans.filter(n => n.matched).map(n => n.spanData.spanId))
   )
 
+  let spotlightIDs = $derived.by((): ReadonlySet<string> | null => {
+    const hasSearch = searchActive && matchedIDs.size > 0
+    const hasHighlights = Boolean(
+      highlightedSpanIds && highlightedSpanIds.size > 0
+    )
+    if (hasSearch && hasHighlights) {
+      return new Set([...matchedIDs, ...highlightedSpanIds!])
+    }
+    if (hasHighlights) return highlightedSpanIds!
+    if (hasSearch) return matchedIDs
+    return null
+  })
+
   // Structural, not parentSpanId-based: collapse, visibility and reveal all
   // operate on the tree as rendered, so orphans and salvaged cycle entries at
   // depth 0 behave as roots instead of being hidden by their own "children".
@@ -525,7 +551,10 @@
    * Span IDs collapsed by row toggles, keyboard arrows, or collapse-all.
    * Refetches, searches, selections, and resizes must not write this state.
    */
-  let userCollapsed = $derived(collapsedForTrace(collapseKey))
+  let localCollapsed = $state<ReadonlySet<string>>(new Set())
+  let userCollapsed = $derived(
+    persistLayout ? collapsedForTrace(collapseKey) : localCollapsed
+  )
 
   // Search uses a response-scoped overlay so clearing it restores user state.
   let searchCollapsedParents = $derived.by((): Set<string> | null =>
@@ -567,7 +596,8 @@
     } else {
       const next = new Set(userCollapsed)
       if (!next.delete(spanId)) next.add(spanId)
-      setCollapsedForTrace(collapseKey, next)
+      if (persistLayout) setCollapsedForTrace(collapseKey, next)
+      else localCollapsed = next
     }
     await clampScroll()
   }
@@ -589,10 +619,9 @@
       for (const id of collapsibleSpanIds) next.set(id, collapsed)
       searchOverrides = next
     } else {
-      setCollapsedForTrace(
-        collapseKey,
-        collapsed ? new Set(collapsibleSpanIds) : new Set()
-      )
+      const next = collapsed ? new Set(collapsibleSpanIds) : new Set<string>()
+      if (persistLayout) setCollapsedForTrace(collapseKey, next)
+      else localCollapsed = next
     }
     void clampScroll()
   }
@@ -961,78 +990,82 @@
     {/if}
   {/snippet}
 
-  <PaneHeader
-    pill
-    mode="title"
-    title={headerName}
-    subrow={subtree ? subtreeBreadcrumb : undefined}
-    subtitleService={headerService || undefined}
-    ariaLabel="Trace waterfall"
-  >
-    {#snippet badge()}
-      <SignalBadges signal="trace" spanCount={spans.length} errorCount={0} />
-    {/snippet}
-    {#snippet metaCenter()}
-      {#if errorSpans.length > 0}
-        <ErrorNavigationBadge
-          count={headerErrorCount}
-          index={selectedErrorIndex >= 0 ? selectedErrorIndex + 1 : null}
-          previous={previousErrorSpanId !== null}
-          next={nextErrorSpanId !== null}
-          onPrevious={selectPreviousError}
-          onNext={selectNextError}
-        />
-      {/if}
-    {/snippet}
-    {#snippet metaRight()}
-      <div
-        class="header-icon-controls"
-        role="group"
-        aria-label="Span disclosure"
-      >
-        <button
-          type="button"
-          class="btn btn-xs chart-header-control tooltip tooltip-left"
-          onclick={() => setAll(true)}
-          disabled={collapsibleSpanIds.length === 0}
-          aria-label="Collapse all spans"
-          data-tip="Collapse all spans"
-        >
-          <HugeiconsIcon
-            icon={UnfoldLessIcon}
-            size="1em"
-            strokeWidth={1.5}
-            class="h-4 w-4"
-            aria-hidden="true"
+  {#if showHeader}
+    <PaneHeader
+      pill
+      mode="title"
+      title={providedTitle?.trim() || headerName}
+      subrow={subtree ? subtreeBreadcrumb : undefined}
+      subtitleService={headerService || undefined}
+      ariaLabel="Trace waterfall"
+    >
+      {#snippet badge()}
+        <SignalBadges signal="trace" spanCount={spans.length} errorCount={0} />
+      {/snippet}
+      {#snippet metaCenter()}
+        {#if errorSpans.length > 0}
+          <ErrorNavigationBadge
+            count={headerErrorCount}
+            index={selectedErrorIndex >= 0 ? selectedErrorIndex + 1 : null}
+            previous={previousErrorSpanId !== null}
+            next={nextErrorSpanId !== null}
+            onPrevious={selectPreviousError}
+            onNext={selectNextError}
           />
-        </button>
-        <button
-          type="button"
-          class="btn btn-xs chart-header-control tooltip tooltip-left"
-          onclick={() => setAll(false)}
-          disabled={collapsibleSpanIds.length === 0}
-          aria-label="Expand all spans"
-          data-tip="Expand all spans"
+        {/if}
+      {/snippet}
+      {#snippet metaRight()}
+        <div
+          class="header-icon-controls"
+          role="group"
+          aria-label="Span disclosure"
         >
-          <HugeiconsIcon
-            icon={UnfoldMoreIcon}
-            size="1em"
-            strokeWidth={1.5}
-            class="h-4 w-4"
-            aria-hidden="true"
+          <button
+            type="button"
+            class="btn btn-xs chart-header-control tooltip tooltip-left"
+            onclick={() => setAll(true)}
+            disabled={collapsibleSpanIds.length === 0}
+            aria-label="Collapse all spans"
+            data-tip="Collapse all spans"
+          >
+            <HugeiconsIcon
+              icon={UnfoldLessIcon}
+              size="1em"
+              strokeWidth={1.5}
+              class="h-4 w-4"
+              aria-hidden="true"
+            />
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs chart-header-control tooltip tooltip-left"
+            onclick={() => setAll(false)}
+            disabled={collapsibleSpanIds.length === 0}
+            aria-label="Expand all spans"
+            data-tip="Expand all spans"
+          >
+            <HugeiconsIcon
+              icon={UnfoldMoreIcon}
+              size="1em"
+              strokeWidth={1.5}
+              class="h-4 w-4"
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+        {#if showColumnPicker}
+          <WaterfallColumnsPicker
+            options={availableColumns}
+            selected={selectedColumns}
+            onchange={setColumns}
           />
-        </button>
-      </div>
-      <WaterfallColumnsPicker
-        options={availableColumns}
-        selected={selectedColumns}
-        onchange={setColumns}
-      />
-      {#key traceId}
-        <ExportButton signal="trace" id={traceId} />
-      {/key}
-    {/snippet}
-  </PaneHeader>
+        {/if}
+        {#if headerActions}
+          {@render headerActions()}
+        {/if}
+      {/snippet}
+    </PaneHeader>
+  {/if}
   <div class="waterfall-view__tree">
     <div
       class="waterfall-view__scroll"
@@ -1134,19 +1167,23 @@
               <WaterfallRow
                 {row}
                 selected={sid === selectedSpanId}
+                highlighted={highlightedSpanIds?.has(sid) ?? false}
+                dimmed={spotlightIDs !== null && !spotlightIDs.has(sid)}
                 tabbable={sid === keyboardAnchorID}
                 visible={true}
                 subtreeCollapsed={effectiveCollapsed.has(sid)}
                 rowIndex={rowIndexBySpanId.get(sid) ?? index + 1}
                 matched={searchActive && matchedIDs.has(sid)}
-                matchBefore={searchActive &&
+                matchBefore={spotlightIDs !== null &&
+                  spotlightIDs.has(sid) &&
                   !!visibleRows[index - 1] &&
-                  matchedIDs.has(
+                  spotlightIDs.has(
                     visibleRows[index - 1]!.spanNode.spanData.spanId
                   )}
-                matchAfter={searchActive &&
+                matchAfter={spotlightIDs !== null &&
+                  spotlightIDs.has(sid) &&
                   !!visibleRows[index + 1] &&
-                  matchedIDs.has(
+                  spotlightIDs.has(
                     visibleRows[index + 1]!.spanNode.spanData.spanId
                   )}
                 {spanColWidth}

@@ -1,0 +1,197 @@
+package mcpserver
+
+import "encoding/json"
+
+const (
+	IRVersion          = 1
+	MaxBlocks          = 8
+	MaxTitleLength     = 160
+	MaxNoteLength      = 240
+	MaxHighlightSpans  = 32
+	MaxOverlayFields   = 6
+	MaxFieldNameLength = 128
+)
+
+type PresentationMode string
+
+const (
+	ModeStack PresentationMode = "stack"
+	ModeTabs  PresentationMode = "tabs"
+)
+
+type Tone string
+
+const (
+	ToneNeutral  Tone = "neutral"
+	TonePositive Tone = "positive"
+	ToneWarning  Tone = "warning"
+	ToneDanger   Tone = "danger"
+	ToneAccent   Tone = "accent"
+)
+
+type BlockKind string
+
+const (
+	KindTraceWaterfall BlockKind = "trace_waterfall"
+)
+
+type BlockStatus string
+
+const (
+	StatusOK        BlockStatus = "ok"
+	StatusEmpty     BlockStatus = "empty"
+	StatusTruncated BlockStatus = "truncated"
+	StatusError     BlockStatus = "error"
+)
+
+type FrameEncoding string
+
+const (
+	EncodingArrowBase64 FrameEncoding = "arrow-ipc-base64"
+	EncodingArrowHandle FrameEncoding = "arrow-handle"
+)
+
+// Authoring IR (received from the agent).
+
+type IllustrationSpec struct {
+	Version int              `json:"version"`
+	Title   string           `json:"title"`
+	Mode    PresentationMode `json:"mode,omitempty"`
+	Blocks  []BlockSpec      `json:"blocks"`
+}
+
+type BlockSpec struct {
+	Kind    BlockKind       `json:"kind"`
+	Title   string          `json:"title,omitempty"`
+	Note    string          `json:"note,omitempty"`
+	Tone    Tone            `json:"tone,omitempty"`
+	Ref     json.RawMessage `json:"ref"`
+	Overlay json.RawMessage `json:"overlay,omitempty"`
+
+	// Parsed and validated references (populated by DecodeAndValidateSpec).
+	TraceRef     *TraceWaterfallRef     `json:"-"`
+	TraceOverlay *TraceWaterfallOverlay `json:"-"`
+}
+
+type TraceWaterfallRef struct {
+	TraceID     string `json:"traceId"`
+	IncludeLogs bool   `json:"includeLogs,omitempty"`
+}
+
+type TraceWaterfallOverlay struct {
+	FocusSpanID      string   `json:"focusSpanId,omitempty"`
+	HighlightSpanIDs []string `json:"highlightSpanIds,omitempty"`
+	Fields           []string `json:"fields,omitempty"`
+}
+
+// Resolved IR (computed by Go from DuckDB, displayed by Svelte and FallbackText).
+
+type ResolvedIllustration struct {
+	Version int              `json:"version"`
+	Title   string           `json:"title"`
+	Mode    PresentationMode `json:"mode"`
+	Blocks  []ResolvedBlock  `json:"blocks"`
+}
+
+type ResolvedBlock struct {
+	ID             string                   `json:"id"`
+	Kind           BlockKind                `json:"kind"`
+	Title          string                   `json:"title,omitempty"`
+	Note           string                   `json:"note,omitempty"`
+	Tone           Tone                     `json:"tone,omitempty"`
+	Status         BlockStatus              `json:"status"`
+	Notice         string                   `json:"notice,omitempty"`
+	Summary        string                   `json:"summary"`
+	Overlay        *TraceWaterfallOverlay   `json:"overlay,omitempty"`
+	TraceWaterfall *TraceWaterfallBlockData `json:"traceWaterfall,omitempty"`
+}
+
+type TraceWaterfallBlockData struct {
+	TraceID       string        `json:"traceId"`
+	SpanCount     int64         `json:"spanCount"`
+	LogCount      int64         `json:"logCount"`
+	DurationNs    string        `json:"durationNs,omitempty"`
+	Encoding      FrameEncoding `json:"encoding"`
+	TraceFrame    string        `json:"traceFrame,omitempty"`
+	LogsFrame     string        `json:"logsFrame,omitempty"`
+	TraceHandleID string        `json:"traceHandleId,omitempty"`
+	LogsHandleID  string        `json:"logsHandleId,omitempty"`
+}
+
+// Compact JSON schemas for the MCP tool definitions.
+
+var illustrateInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "title", "blocks"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "mode": { "type": "string", "enum": ["stack", "tabs"] },
+    "blocks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["kind", "ref"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["trace_waterfall"] },
+          "title": { "type": "string", "maxLength": 160 },
+          "note": { "type": "string", "maxLength": 240 },
+          "tone": { "type": "string", "enum": ["neutral", "positive", "warning", "danger", "accent"] },
+          "ref": { "type": "object" },
+          "overlay": { "type": "object" }
+        }
+      }
+    }
+  }
+}`)
+
+var illustrateOutputSchema = json.RawMessage(`{
+  "type": "object",
+  "required": ["version", "title", "mode", "blocks"],
+  "properties": {
+    "version": { "type": "integer" },
+    "title": { "type": "string" },
+    "mode": { "type": "string", "enum": ["stack", "tabs"] },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "status", "summary"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["trace_waterfall"] },
+          "title": { "type": "string" },
+          "note": { "type": "string" },
+          "tone": { "type": "string" },
+          "status": { "type": "string", "enum": ["ok", "empty", "truncated", "error"] },
+          "notice": { "type": "string" },
+          "summary": { "type": "string" },
+          "overlay": { "type": "object" },
+          "traceWaterfall": { "type": "object" }
+        }
+      }
+    }
+  }
+}`)
+
+var inspectSpanInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["traceId", "spanId"],
+  "properties": {
+    "traceId": { "type": "string", "minLength": 1 },
+    "spanId": { "type": "string", "minLength": 1 }
+  }
+}`)
+
+var fetchArrowFrameInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["handleId"],
+  "properties": {
+    "handleId": { "type": "string", "minLength": 1 }
+  }
+}`)

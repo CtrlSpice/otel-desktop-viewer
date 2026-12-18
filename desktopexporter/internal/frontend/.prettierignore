@@ -1,5 +1,6 @@
 playwright-report/
 test-results/
+dist-mcp/
 tools/oxlint/anti-slop/
 # Pinned upstream sources and distributions copied by generate-madoromi.ts.
 public/licenses/madoromi/

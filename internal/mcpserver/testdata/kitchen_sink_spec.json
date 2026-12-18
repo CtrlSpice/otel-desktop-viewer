@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "title": "Checkout latency regression",
+  "mode": "tabs",
+  "blocks": [
+    {
+      "kind": "trace_waterfall",
+      "title": "Healthy baseline trace",
+      "note": "Normal request duration before deploy",
+      "ref": {
+        "traceId": "00000000000000000000000000000001"
+      }
+    },
+    {
+      "kind": "trace_waterfall",
+      "title": "Slow checkout trace",
+      "note": "Retry span caused tail latency",
+      "ref": {
+        "traceId": "00000000000000000000000000000002",
+        "includeLogs": true
+      },
+      "overlay": {
+        "focusSpanId": "0000000000000001",
+        "highlightSpanIds": ["0000000000000002"],
+        "fields": ["error.type", "server.address"]
+      }
+    },
+    {
+      "kind": "trace_waterfall",
+      "title": "Pruned trace",
+      "ref": {
+        "traceId": "00000000000000000000000000000099"
+      }
+    }
+  ]
+}

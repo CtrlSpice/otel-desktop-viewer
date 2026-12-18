@@ -1189,7 +1189,8 @@ test('Copy span shares the section heading row and copies only the selected span
     .analyze()
   expect(scan.violations).toEqual([])
 
-  // A real trace search uses Highlight High, not the header's Overlay surface.
+  // A real trace search spotlights matches with a monotonic neutral ramp
+  // (low idle -> medium hover -> high selected) and dims non-matches.
   const editor = page.locator('.search-bar .cm-content')
   await editor.fill('name = "selected span"')
   await editor.press('Escape')
@@ -1201,16 +1202,21 @@ test('Copy span shares the section heading row and copies only the selected span
   const match = page.locator('.waterfall-row--matched[aria-selected="false"]')
   await expect(match.locator('td').first()).toHaveCSS(
     'background-color',
-    themeRgb('madoromi-fuyu-yoru', 'highlightHigh')
+    palette['highlight-low']!
+  )
+  await match.hover()
+  await expect(match.locator('td').first()).toHaveCSS(
+    'background-color',
+    themeRgb('madoromi-fuyu-yoru', 'highlightMedium')
   )
   const selected = page.locator('.waterfall-row[aria-selected="true"]')
   await expect(selected.locator('td').first()).toHaveCSS(
     'background-color',
-    themeRgb('madoromi-fuyu-yoru', 'highlightMedium')
+    themeRgb('madoromi-fuyu-yoru', 'highlightHigh')
   )
   await selected.hover()
   await expect(selected.locator('td').first()).toHaveCSS(
     'background-color',
-    palette['highlight-low']!
+    themeRgb('madoromi-fuyu-yoru', 'highlightHigh')
   )
 })

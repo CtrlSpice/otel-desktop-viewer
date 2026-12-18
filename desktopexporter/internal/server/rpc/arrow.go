@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -119,6 +120,21 @@ var arrowDispatch = map[string]arrowMethodHandler{
 // ArrowMethods returns the registered /api/data/{method} method names in sorted order.
 func ArrowMethods() []string {
 	return slices.Sorted(maps.Keys(arrowDispatch))
+}
+
+// ReadArrowBytes runs an Arrow dataset method and buffers the Arrow IPC stream
+// in memory for in-process callers such as the MCP server.
+func (h *Handler) ReadArrowBytes(ctx context.Context, method string, raw json.RawMessage) ([]byte, int64, error) {
+	result, err := h.readArrow(ctx, method, raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer result.Close()
+	var buf bytes.Buffer
+	if err := result.Write(ctx, &buf); err != nil {
+		return nil, 0, err
+	}
+	return buf.Bytes(), result.NumRows(), nil
 }
 
 func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMessage) (*arrowread.Result, error) {

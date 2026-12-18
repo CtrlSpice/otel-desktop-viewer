@@ -219,6 +219,7 @@ func (s *Server) initHandler() error {
 		return err
 	}
 	mux.Handle("GET /llms.txt", apidoc.LLMsTextHandler())
+	mux.Handle("/mcp", s.mcpHandler())
 	mux.HandleFunc("GET /export/{signal}/{id}", s.exportHandler)
 
 	// Single-page app: serve a static asset when one exists at the request path,
@@ -235,9 +236,9 @@ func (s *Server) initHandler() error {
 	// CORS restricted to loopback origins (e.g. the local Vite dev server).
 	c := cors.New(cors.Options{
 		AllowOriginFunc: isLoopbackOrigin,
-		AllowedMethods:  []string{"GET", "POST", "PUT", "OPTIONS"},
+		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"*"},
-		ExposedHeaders:  []string{"X-Arrow-Rows"},
+		ExposedHeaders:  []string{"X-Arrow-Rows", "Mcp-Session-Id"},
 	})
 	s.server.Handler = c.Handler(mux)
 	return nil

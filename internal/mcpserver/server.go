@@ -1,0 +1,253 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	AppResourceURI     = "ui://otel-desktop-viewer/canvas.html"
+	GuideResourceURI   = "otel://guide"
+	IRGuideResourceURI = "otel://ir-guide"
+
+	ToolIllustrate      = "illustrate_telemetry"
+	ToolInspectSpan     = "inspect_span"
+	ToolFetchArrowFrame = "fetch_arrow_frame"
+)
+
+type Option func(*config)
+
+type config struct {
+	version        string
+	maxInlineBytes int
+}
+
+// WithVersion sets the MCP implementation version reported during initialize.
+func WithVersion(version string) Option {
+	return func(c *config) {
+		if strings.TrimSpace(version) != "" {
+			c.version = version
+		}
+	}
+}
+
+// WithMaxInlineBytes overrides the inline base64 spill threshold (used in tests).
+func WithMaxInlineBytes(limit int) Option {
+	return func(c *config) {
+		if limit > 0 {
+			c.maxInlineBytes = limit
+		}
+	}
+}
+
+// NewServer constructs an MCP server wired to the given DataSource.
+// The same server works over both Streamable HTTP (/mcp) and stdio.
+func NewServer(ds DataSource, opts ...Option) *mcp.Server {
+	cfg := config{
+		version:        "dev",
+		maxInlineBytes: defaultMaxInlineBytes,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	cache := newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
+	resolver := NewResolver(ds, cache, cfg.maxInlineBytes)
+
+	server := mcp.NewServer(&mcp.Implementation{
+		Name:    "otel-desktop-viewer",
+		Version: cfg.version,
+	}, nil)
+
+	registerResources(server)
+	registerTools(server, ds, resolver, cache)
+	return server
+}
+
+func registerResources(server *mcp.Server) {
+	server.AddResource(&mcp.Resource{
+		URI:         AppResourceURI,
+		Name:        "otel-desktop-viewer-canvas",
+		Title:       "OTel Desktop Viewer Canvas",
+		Description: "Interactive Svelte MCP App rendering deterministic telemetry visuals.",
+		MIMEType:    "text/html;profile=mcp-app",
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"prefersBorder": false,
+			},
+		},
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/html;profile=mcp-app",
+					Text:     AppHTML(),
+				},
+			},
+		}, nil
+	})
+
+	server.AddResource(&mcp.Resource{
+		URI:         GuideResourceURI,
+		Name:        "otel-desktop-viewer-guide",
+		Title:       "OTel Desktop Viewer Agent Guide",
+		Description: "Compact guide for querying traces, logs, metrics, and evals with OTel Desktop Viewer.",
+		MIMEType:    "text/markdown",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/markdown",
+					Text:     skills.Guide(),
+				},
+			},
+		}, nil
+	})
+
+	server.AddResource(&mcp.Resource{
+		URI:         IRGuideResourceURI,
+		Name:        "otel-desktop-viewer-ir-guide",
+		Title:       "OTel Desktop Viewer Illustration IR Guide",
+		Description: "Reference examples for authoring illustrate_telemetry specs.",
+		MIMEType:    "text/markdown",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/markdown",
+					Text:     IRGuide(),
+				},
+			},
+		}, nil
+	})
+}
+
+func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache *arrowCache) {
+	server.AddTool(&mcp.Tool{
+		Name:         ToolIllustrate,
+		Title:        "Illustrate Telemetry",
+		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall) backed by DuckDB. Pass trace IDs and optional highlights; never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
+		InputSchema:  illustrateInputSchema,
+		OutputSchema: illustrateOutputSchema,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"resourceUri": AppResourceURI,
+			},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		spec, err := DecodeAndValidateSpec(req.Params.Arguments)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		resolved := resolver.Resolve(ctx, spec)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: FormatFallbackText(resolved)},
+			},
+			StructuredContent: resolved,
+		}, nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolInspectSpan,
+		Title:       "Inspect Span",
+		Description: "App-only helper to load full span details on click inside the waterfall.",
+		InputSchema: inspectSpanInputSchema,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"visibility": []string{"app"},
+			},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			TraceID string `json:"traceId"`
+			SpanID  string `json:"spanId"`
+		}
+		if err := decodeStrictJSON(req.Params.Arguments, &args); err != nil {
+			return toolError(fmt.Sprintf("invalid inspect_span arguments: %v", err)), nil
+		}
+		traceID, err := normalizeHexID(args.TraceID, 32)
+		if err != nil {
+			return toolError(fmt.Sprintf("traceId: %v", err)), nil
+		}
+		spanID, err := normalizeHexID(args.SpanID, 16)
+		if err != nil {
+			return toolError(fmt.Sprintf("spanId: %v", err)), nil
+		}
+		arrowBytes, _, err := ds.ReadArrow(ctx, "getSpan", map[string]any{
+			"traceId": traceID,
+			"spanId":  spanID,
+		})
+		if err != nil {
+			return toolError(fmt.Sprintf("inspect_span failed: %v", err)), nil
+		}
+		sc := map[string]any{
+			"traceId": traceID,
+			"spanId":  spanID,
+		}
+		if len(arrowBytes) > resolver.maxInlineBytes {
+			handleID := cache.Put(arrowBytes)
+			sc["encoding"] = string(EncodingArrowHandle)
+			sc["spanHandleId"] = handleID
+		} else {
+			sc["encoding"] = string(EncodingArrowBase64)
+			sc["spanFrame"] = base64.StdEncoding.EncodeToString(arrowBytes)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Loaded span %s in trace %s", shortID(spanID), shortID(traceID))},
+			},
+			StructuredContent: sc,
+		}, nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolFetchArrowFrame,
+		Title:       "Fetch Arrow Frame",
+		Description: "App-only helper to fetch spilled Arrow IPC frames by handleId.",
+		InputSchema: fetchArrowFrameInputSchema,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"visibility": []string{"app"},
+			},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			HandleID string `json:"handleId"`
+		}
+		if err := decodeStrictJSON(req.Params.Arguments, &args); err != nil {
+			return toolError(fmt.Sprintf("invalid fetch_arrow_frame arguments: %v", err)), nil
+		}
+		data, ok := cache.Get(strings.TrimSpace(args.HandleID))
+		if !ok {
+			return toolError(fmt.Sprintf("arrow handle %q not found or evicted", args.HandleID)), nil
+		}
+		encoded := base64.StdEncoding.EncodeToString(data)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Fetched Arrow frame %s (%d bytes)", args.HandleID, len(data))},
+			},
+			StructuredContent: map[string]any{
+				"handleId": args.HandleID,
+				"frame":    encoded,
+			},
+		}, nil
+	})
+}
+
+func toolError(message string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: message},
+		},
+	}
+}

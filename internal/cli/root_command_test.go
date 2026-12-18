@@ -388,7 +388,7 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	wantNames := []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
+	wantNames := []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "mcp", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
 	assert.Equal(t, wantNames, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
 		assert.Nil(t, cmd.Flags().Lookup(forbidden))

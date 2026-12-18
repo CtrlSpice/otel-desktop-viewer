@@ -103,7 +103,12 @@ function persistSelection(
 
 function runViewTransition(update: () => void) {
   if (typeof document !== 'undefined' && document.startViewTransition) {
-    document.startViewTransition(update)
+    try {
+      const transition = document.startViewTransition(update)
+      void transition?.finished?.catch(() => {})
+    } catch {
+      update()
+    }
   } else {
     update()
   }
@@ -142,14 +147,14 @@ const subscribe = createSubscriber(update => {
   }
 })
 
-function setPreference(mode: ThemeMode, season: Season) {
+function setPreference(mode: ThemeMode, season: Season, animate = true) {
   currentMode = mode
   currentSeason = season
   const resolved = currentResolvedTheme()
   persistSelection(mode, season, resolved)
   ensureSystemThemeListener()
   notifyListeners()
-  if (readDataTheme() !== resolved) {
+  if (animate && readDataTheme() !== resolved) {
     runViewTransition(() => applyResolvedDOM(currentResolvedTheme()))
   } else {
     applyResolvedDOM(resolved)
@@ -157,8 +162,8 @@ function setPreference(mode: ThemeMode, season: Season) {
 }
 
 /** Update theme mode (`system`, `light`, or `dark`) while keeping the season. */
-export function setThemeMode(mode: ThemeMode) {
-  setPreference(mode, currentSeason)
+export function setThemeMode(mode: ThemeMode, options?: { animate?: boolean }) {
+  setPreference(mode, currentSeason, options?.animate ?? true)
 }
 
 /** Update theme season while keeping the active mode (`system`, `light`, or `dark`). */
