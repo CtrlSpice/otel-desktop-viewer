@@ -1,1 +1,0 @@
-import{Ei as e,Hi as t,Qi as n,Si as r,Ti as i,Zi as a,ii as o,it as s,nt as c,ri as l,sn as u}from"./index-3dpCrdwR.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){n(p,!0);let m=u(),h=l(p,d);var g=e(),_=t(g),v=e=>{s(e,o(()=>h))},y=e=>{c(e,o(()=>h))};r(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),i(f,g),a()}export{f as default};

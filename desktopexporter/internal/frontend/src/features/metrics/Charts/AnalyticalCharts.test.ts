@@ -1311,7 +1311,8 @@ describe('HistogramHeatmap keyboard model', () => {
       expect(selected.getAttribute(attribute)).toBe(
         cursor.getAttribute(attribute)
       )
-    expect(selected.closest('[clip-path]')).toBeNull()
+    expect(selected.closest('.heatmap-blobs')).toBeNull()
+    expect(selected.closest('[clip-path]')).toHaveClass('heatmap-plot-area')
     const colHighlight = document.querySelector(
       '.heatmap-column-tracks .value-bucket-pin-highlight'
     )!
