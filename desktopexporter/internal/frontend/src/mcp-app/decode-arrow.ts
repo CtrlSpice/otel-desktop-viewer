@@ -3,6 +3,11 @@ import { ArrowFrame } from '@/services/arrow/arrow-data'
 import { traceData, traceWaterfallData } from '@/services/arrow/arrow-traces'
 import { traceLogSummary } from '@/services/arrow/arrow-summaries'
 import { metricAggregateView, metricView } from '@/services/arrow/arrow-metrics'
+import {
+  evalCaseDetail,
+  evalRunSummaries,
+  evalRunView,
+} from '@/services/arrow/arrow-evals'
 import { rowViews } from '@/services/arrow/arrow-values'
 import type {
   MetricAggregateViewData,
@@ -11,6 +16,11 @@ import type {
   TraceLogSummary,
   TraceWaterfallData,
 } from '@/types/api-types'
+import type {
+  EvalCaseDetail,
+  EvalRunDetail,
+  EvalRunSummary,
+} from '@/types/eval-types'
 
 export function decodeBase64ToBytes(encoded: string): Uint8Array {
   const binary = atob(encoded)
@@ -50,4 +60,18 @@ export function decodeMetricAggregateBase64(
   encoded: string
 ): MetricAggregateViewData {
   return metricAggregateView(frameFromBase64(encoded))
+}
+
+export function decodeEvalRunSummariesBase64(
+  encoded: string
+): EvalRunSummary[] {
+  return evalRunSummaries(frameFromBase64(encoded))
+}
+
+export function decodeEvalRunViewBase64(encoded: string): EvalRunDetail {
+  return evalRunView(frameFromBase64(encoded))
+}
+
+export function decodeEvalCaseDetailBase64(encoded: string): EvalCaseDetail {
+  return evalCaseDetail(frameFromBase64(encoded))
 }

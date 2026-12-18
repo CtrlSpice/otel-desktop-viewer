@@ -22,6 +22,7 @@ const (
 	defaultDiscoverLimit        = 10
 	maxDiscoverLimit            = 50
 	minServiceFetchLimit        = 50
+	maxRecentErrorTraces        = 5
 )
 
 const (
@@ -165,12 +166,13 @@ func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMe
 }
 
 func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage) *mcp.CallToolResult {
-	const argsHint = `expected optional {"serviceName": "...", "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50}`
+	const argsHint = `expected optional {"serviceName": "...", "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
 	var args struct {
 		ServiceName string `json:"serviceName"`
 		StartTime   string `json:"startTime"`
 		EndTime     string `json:"endTime"`
 		Limit       *int   `json:"limit"`
+		ErrorsOnly  bool   `json:"errorsOnly"`
 	}
 	trimmed := bytes.TrimSpace(rawArgs)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -223,11 +225,15 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	}
 
 	// 1. Stored totals via getStats.
+	var traceErrorCount uint64
 	b.WriteString("Totals:\n")
 	if statsRaw, statsErr := ds.CallRPC(ctx, "getStats", []any{}); statsErr == nil {
 		var stats discoverStatsPayload
 		if decErr := json.Unmarshal(statsRaw, &stats); decErr == nil {
 			anyOK = true
+			if stats.Traces != nil {
+				traceErrorCount = stats.Traces.ErrorCount
+			}
 			writeStatsSection(&b, stats)
 		} else {
 			fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
@@ -245,21 +251,34 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 
 	// 2. Recent traces via searchTraceSummaries.
 	b.WriteByte('\n')
+	traceHeading := "Recent traces"
+	if args.ErrorsOnly {
+		traceHeading = "Recent error traces"
+	}
 	if serviceName != "" {
-		fmt.Fprintf(&b, "Recent traces (service: %s):\n", serviceName)
+		fmt.Fprintf(&b, "%s (service: %s):\n", traceHeading, serviceName)
 	} else {
-		b.WriteString("Recent traces:\n")
+		fmt.Fprintf(&b, "%s:\n", traceHeading)
 	}
 	traceParams := map[string]any{
 		"startTime": startParam,
 		"endTime":   endParam,
 		"limit":     fetchLimit,
 	}
+	if args.ErrorsOnly {
+		traceParams["query"] = errorSpansQuery()
+	}
+	var shownTraces []discoverTraceSummary
+	traceFetchOK := false
+	traceCount := 0
 	if traceRaw, traceErr := ds.CallRPC(ctx, "searchTraceSummaries", traceParams); traceErr == nil {
 		var traces []discoverTraceSummary
 		if decErr := json.Unmarshal(traceRaw, &traces); decErr == nil {
 			anyOK = true
-			writeTraceSection(&b, traces, serviceName, limit)
+			traceFetchOK = true
+			traceCount = len(traces)
+			shownTraces = filterTraces(traces, serviceName, limit)
+			writeTraceRows(&b, shownTraces)
 		} else {
 			fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
 			recordErr(decErr)
@@ -271,6 +290,35 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 		} else {
 			fmt.Fprintf(&b, "- (unavailable: %v)\n", traceErr)
 			recordErr(traceErr)
+		}
+	}
+
+	// Surface failing traces even when recent traces are all OK.
+	if !args.ErrorsOnly && traceFetchOK && traceCount > 0 && traceErrorCount > 0 && !hasErrorTrace(shownTraces) {
+		errFetchLimit := maxRecentErrorTraces
+		if serviceName != "" {
+			errFetchLimit = max(maxRecentErrorTraces*4, minServiceFetchLimit)
+		}
+		errParams := map[string]any{
+			"startTime": startParam,
+			"endTime":   endParam,
+			"query":     errorSpansQuery(),
+			"limit":     errFetchLimit,
+		}
+		if errRaw, errCall := ds.CallRPC(ctx, "searchTraceSummaries", errParams); errCall == nil {
+			var errTraces []discoverTraceSummary
+			if json.Unmarshal(errRaw, &errTraces) == nil {
+				filteredErrors := filterTraces(errTraces, serviceName, maxRecentErrorTraces)
+				if len(filteredErrors) > 0 {
+					b.WriteByte('\n')
+					if serviceName != "" {
+						fmt.Fprintf(&b, "Recent error traces (service: %s):\n", serviceName)
+					} else {
+						b.WriteString("Recent error traces:\n")
+					}
+					writeTraceRows(&b, filteredErrors)
+				}
+			}
 		}
 	}
 
@@ -386,17 +434,60 @@ func writeStatsSection(b *strings.Builder, stats discoverStatsPayload) {
 	}
 }
 
-func writeTraceSection(b *strings.Builder, traces []discoverTraceSummary, serviceName string, limit int) {
-	shown := 0
+func errorSpansQuery() map[string]any {
+	return map[string]any{
+		"id":   "mcp-error-spans",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        "statusCode",
+				"searchScope": "field",
+				"type":        "string",
+			},
+			"fieldOperator": "=",
+			"value":         "Error",
+		},
+	}
+}
+
+func filterTraces(traces []discoverTraceSummary, serviceName string, limit int) []discoverTraceSummary {
+	out := make([]discoverTraceSummary, 0, min(len(traces), limit))
+	for _, tr := range traces {
+		svc := ""
+		if tr.RootSpan != nil {
+			svc = strings.TrimSpace(tr.RootSpan.ServiceName)
+		}
+		if serviceName != "" && !strings.EqualFold(svc, serviceName) {
+			continue
+		}
+		out = append(out, tr)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func hasErrorTrace(traces []discoverTraceSummary) bool {
+	for _, tr := range traces {
+		if tr.ErrorCount > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeTraceRows(b *strings.Builder, traces []discoverTraceSummary) {
+	if len(traces) == 0 {
+		b.WriteString("- (none)\n")
+		return
+	}
 	for _, tr := range traces {
 		svc := ""
 		rootName := ""
 		if tr.RootSpan != nil {
 			svc = strings.TrimSpace(tr.RootSpan.ServiceName)
 			rootName = strings.TrimSpace(tr.RootSpan.Name)
-		}
-		if serviceName != "" && !strings.EqualFold(svc, serviceName) {
-			continue
 		}
 		if svc == "" {
 			svc = "unknown"
@@ -411,13 +502,6 @@ func writeTraceSection(b *strings.Builder, traces []discoverTraceSummary, servic
 		details = append(details, pluralize(tr.SpanCount, "span", "spans"))
 		details = append(details, pluralize(tr.ErrorCount, "error", "errors"))
 		fmt.Fprintf(b, "- %s | %s | %s | %s\n", tr.TraceID, escapeQueryDisplay(svc), escapeQueryDisplay(rootName), strings.Join(details, ", "))
-		shown++
-		if shown >= limit {
-			break
-		}
-	}
-	if shown == 0 {
-		b.WriteString("- (none)\n")
 	}
 }
 
@@ -733,7 +817,7 @@ func queryToolErrorHint(statement string, err error) string {
 		}
 	}
 	if isVariantJSONOrMapError(msg) || strings.Contains(msg, "VARIANT") {
-		return "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing. " + querySchemaGuideSuffix
+		return "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing, or json_keys(attributes::json) to list attribute keys. " + querySchemaGuideSuffix
 	}
 	if isTimestampMismatchError(statement, msg) {
 		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint. " + querySchemaGuideSuffix

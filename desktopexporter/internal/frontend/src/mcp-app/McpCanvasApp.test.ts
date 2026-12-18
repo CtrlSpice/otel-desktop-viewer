@@ -10,12 +10,21 @@ import {
 import { tick } from 'svelte'
 import { tableToIPC } from 'apache-arrow'
 import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
+import {
+  evalCaseDetailTable,
+  evalRunSummariesTable,
+  evalRunViewTable,
+} from '@/test/fixtures/eval-arrow-fixtures'
 import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
+import { resetEvalCollapseStoreForTests } from '@/features/evals/eval-collapse-store'
 import McpCanvasApp from './McpCanvasApp.svelte'
-import type {
-  AttachedContextItem,
-  ResolvedIllustration,
-  SpanInspectResult,
+import {
+  isEvalCaseInspectResult,
+  isResolvedIllustration,
+  type AttachedContextItem,
+  type EvalCaseInspectResult,
+  type ResolvedIllustration,
+  type SpanInspectResult,
 } from './types'
 
 vi.mock('@humanspeak/svelte-virtual-list', async () => {
@@ -778,5 +787,1759 @@ describe('McpCanvasApp', () => {
     expect(
       screen.queryByRole('button', { name: 'Add reading to chat' })
     ).toBeNull()
+  })
+
+  it('validates eval block payloads and eval case inspect results at runtime', () => {
+    expect(
+      isEvalCaseInspectResult({
+        runIds: ['run-1'],
+        caseId: 'case-1',
+        encoding: 'arrow-ipc-base64',
+        caseFrame: 'abc',
+      })
+    ).toBe(true)
+    expect(
+      isEvalCaseInspectResult({
+        runIds: [123],
+        caseId: 'case-1',
+        encoding: 'arrow-ipc-base64',
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Eval panel',
+        mode: 'tabs',
+        blocks: [
+          {
+            id: 'p1',
+            kind: 'eval_pareto',
+            status: 'ok',
+            summary: '2 runs',
+            evalPareto: {
+              runCount: 2,
+              datasets: ['bench-a'],
+              encoding: 'arrow-ipc-base64',
+              runsFrame: 'abc',
+            },
+          },
+          {
+            id: 't1',
+            kind: 'eval_run_tree',
+            status: 'ok',
+            summary: '1 run',
+            evalRunTree: {
+              baseRunId: 'run-1',
+              encoding: 'arrow-ipc-base64',
+              runFrames: [{ runId: 'run-1', frame: 'abc' }],
+            },
+          },
+          {
+            id: 's1',
+            kind: 'eval_step_chart',
+            status: 'ok',
+            summary: 'case-1',
+            evalStepChart: {
+              runIds: ['run-1'],
+              caseId: 'case-1',
+              encoding: 'arrow-ipc-base64',
+              caseFrame: 'abc',
+            },
+          },
+        ],
+      })
+    ).toBe(true)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid eval block',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-1',
+            kind: 'eval_run_tree',
+            status: 'ok',
+            summary: 'missing runFrames',
+            evalRunTree: {
+              baseRunId: 'run-1',
+              encoding: 'arrow-ipc-base64',
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+  })
+
+  it('uses eval-specific fallback tab labels instead of Trace N', () => {
+    const runsFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalRunSummariesTable([
+            {
+              id: 'run-1',
+              evaluation: 'bench-alpha',
+              name: 'sonnet-run',
+              source: 'harbor',
+              model: 'claude-sonnet-4-6',
+              observedTimestamp: 1_700_000_000_000_000_000n,
+              duration: 12_000_000_000n,
+              totalTokens: 1_200n,
+              totalCost: 0.12,
+              costCurrency: 'USD',
+              caseCount: 2,
+              resultCount: 2,
+              passedCount: 2,
+              failedCount: 0,
+              hasPassRule: true,
+              hasError: false,
+              passRate: 1,
+              toolCallCount: 1,
+              hasToolError: false,
+            },
+          ]),
+          'stream'
+        )
+      )
+    )
+    const illustration: ResolvedIllustration = {
+      version: 1,
+      title: 'Eval tabs',
+      mode: 'tabs',
+      blocks: [
+        {
+          id: 'ep',
+          kind: 'eval_pareto',
+          status: 'ok',
+          summary: 'overview',
+          evalPareto: {
+            runCount: 1,
+            datasets: ['bench-alpha'],
+            encoding: 'arrow-ipc-base64',
+            runsFrame,
+          },
+        },
+        {
+          id: 'er',
+          kind: 'eval_run_tree',
+          status: 'empty',
+          summary: 'empty run',
+          notice: 'No run rows',
+          evalRunTree: {
+            baseRunId: 'run-alpha',
+            encoding: 'arrow-ipc-base64',
+            runFrames: [],
+          },
+        },
+        {
+          id: 'es',
+          kind: 'eval_step_chart',
+          status: 'empty',
+          summary: 'empty case',
+          notice: 'No step rows',
+          evalStepChart: {
+            runIds: ['run-alpha'],
+            caseId: 'case-alpha',
+            encoding: 'arrow-ipc-base64',
+          },
+        },
+      ],
+    }
+
+    render(McpCanvasApp, { props: { initialIllustration: illustration } })
+    const tablist = screen.getByRole('tablist', { name: 'Eval tabs' })
+    expect(
+      within(tablist).getByRole('tab', { name: 'bench-alpha' })
+    ).toBeInTheDocument()
+    expect(
+      within(tablist).getByRole('tab', { name: 'run-alpha' })
+    ).toBeInTheDocument()
+    expect(
+      within(tablist).getByRole('tab', { name: 'case-alpha' })
+    ).toBeInTheDocument()
+    expect(within(tablist).queryByRole('tab', { name: /Trace / })).toBeNull()
+  })
+
+  it('renders eval_pareto with static-dot family filtering and docked run detail attach toggle', async () => {
+    const runsTable = evalRunSummariesTable([
+      {
+        id: 'run-claude',
+        evaluation: 'orca-bench',
+        name: 'sonnet-v2',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_100_000_000_000n,
+        duration: 45_000_000_000n,
+        totalTokens: 12_000n,
+        totalCost: 0.25,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 3,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.75,
+        passAt1: 0.75,
+        passPowK: 0.75,
+        passAtK: 0.75,
+        toolCallCount: 4,
+        hasToolError: false,
+      },
+      {
+        id: 'run-gpt',
+        evaluation: 'orca-bench',
+        name: 'gpt-baseline',
+        source: 'harbor',
+        model: 'gpt-4o',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        duration: 30_000_000_000n,
+        totalTokens: 9_000n,
+        totalCost: 0.18,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 2,
+        failedCount: 2,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.5,
+        passAt1: 0.5,
+        passPowK: 0.5,
+        passAtK: 0.5,
+        toolCallCount: 2,
+        hasToolError: false,
+      },
+      {
+        id: 'run-excluded',
+        evaluation: 'orca-bench',
+        name: 'excluded-run',
+        source: 'harbor',
+        model: 'gemini-2.5-pro',
+        observedTimestamp: 1_700_000_300_000_000_000n,
+        duration: 10_000_000_000n,
+        totalTokens: 3_000n,
+        totalCost: 0.05,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 4,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 1,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ])
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Pareto overview',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'pareto-1',
+              kind: 'eval_pareto',
+              status: 'ok',
+              summary: '2 runs',
+              overlay: {
+                yMetric: 'passPowK',
+                xMetric: 'tokens',
+                xScaleMode: 'linear',
+                highlightRunIds: ['run-claude'],
+                baseRunId: 'run-claude',
+              },
+              evalPareto: {
+                runCount: 2,
+                datasets: ['orca-bench'],
+                runIds: ['run-claude', 'run-gpt'],
+                encoding: 'arrow-ipc-base64',
+                runsFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(runsTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange,
+      },
+    })
+
+    const header = await screen.findByRole('region', {
+      name: 'Evaluation Pareto overview',
+    })
+    expect(within(header).getByText('orca-bench')).toBeInTheDocument()
+    expect(within(header).getByText('2 runs')).toBeInTheDocument()
+    expect(container.querySelector('.series-colour-edit')).toBeNull()
+
+    const families = screen.getByRole('group', { name: 'Model families' })
+    expect(
+      within(families).getByRole('button', { name: /Claude/i })
+    ).toBeTruthy()
+    expect(within(families).getByRole('button', { name: /GPT/i })).toBeTruthy()
+    expect(
+      within(families).queryByRole('button', { name: /Gemini/i })
+    ).toBeNull()
+
+    const claudeBtn = within(families).getByRole('button', { name: /Claude/i })
+    const gptBtn = within(families).getByRole('button', { name: /GPT/i })
+
+    await fireEvent.mouseEnter(gptBtn)
+    expect(
+      container.querySelector('[data-scatter-run-id="run-claude"]')
+    ).toHaveAttribute('data-dimmed', 'true')
+    expect(
+      container.querySelector('[data-scatter-run-id="run-gpt"]')
+    ).not.toHaveAttribute('data-dimmed', 'true')
+    await fireEvent.mouseLeave(gptBtn)
+    expect(
+      container.querySelector('[data-scatter-run-id="run-claude"]')
+    ).not.toHaveAttribute('data-dimmed', 'true')
+    expect(
+      container.querySelector('[data-scatter-run-id="run-gpt"]')
+    ).toHaveAttribute('data-dimmed', 'true')
+
+    await fireEvent.click(claudeBtn)
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(
+      container.querySelector('[data-scatter-run-id="run-gpt"]')
+    ).toBeNull()
+
+    await fireEvent.click(gptBtn)
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
+
+    await fireEvent.click(claudeBtn, { metaKey: true })
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
+
+    await fireEvent.click(gptBtn, { ctrlKey: true })
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
+
+    await fireEvent.click(claudeBtn, { metaKey: true })
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
+
+    const dot = container.querySelector('[data-scatter-run-id="run-claude"]')
+    expect(dot).toBeTruthy()
+    await fireEvent.click(dot!)
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected run details',
+    })
+    expect(within(detail).getByText('sonnet-v2')).toBeInTheDocument()
+    expect(within(detail).getByText('75.0%')).toBeInTheDocument()
+    expect(within(detail).getByText('$0.2500')).toBeInTheDocument()
+    expect(within(detail).getByText('run-claude')).toBeInTheDocument()
+
+    const attachBtn = within(detail).getByRole('button', {
+      name: 'Add run to chat',
+    })
+    await fireEvent.click(attachBtn)
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.text).toContain('runId: run-claude')
+    expect(
+      within(detail).getByRole('button', { name: 'Remove run from chat' })
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    const gptDot = container.querySelector('[data-scatter-run-id="run-gpt"]')
+    expect(gptDot).toBeTruthy()
+    await fireEvent.click(gptDot!)
+    expect(
+      container.querySelector('[data-scatter-active-ring-run-id="run-gpt"]')
+    ).toBeTruthy()
+    expect(
+      container.querySelector('[data-scatter-active-ring-run-id="run-claude"]')
+    ).toBeNull()
+    expect(gptDot?.previousElementSibling).not.toHaveAttribute(
+      'data-dimmed',
+      'true'
+    )
+  })
+
+  it('keeps baseRunId undimmed in compare mode when omitted from highlightRunIds and disables brush without callback', async () => {
+    const runsTable = evalRunSummariesTable([
+      {
+        id: 'run-claude',
+        evaluation: 'orca-bench',
+        name: 'sonnet-v2',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_100_000_000_000n,
+        duration: 20_000_000_000n,
+        totalTokens: 12_000n,
+        totalCost: 0.25,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 3,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.75,
+        toolCallCount: 4,
+        hasToolError: false,
+      },
+      {
+        id: 'run-gpt',
+        evaluation: 'orca-bench',
+        name: 'gpt-baseline',
+        source: 'harbor',
+        model: 'gpt-4o',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        duration: 30_000_000_000n,
+        totalTokens: 9_000n,
+        totalCost: 0.18,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 2,
+        failedCount: 2,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.5,
+        toolCallCount: 2,
+        hasToolError: false,
+      },
+    ])
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Base undimmed check',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'pareto-base',
+              kind: 'eval_pareto',
+              status: 'ok',
+              summary: '2 runs',
+              overlay: {
+                yMetric: 'passAt1',
+                xMetric: 'tokens',
+                xScaleMode: 'linear',
+                baseRunId: 'run-claude',
+                highlightRunIds: ['run-gpt'],
+              },
+              evalPareto: {
+                runCount: 2,
+                datasets: ['orca-bench'],
+                runIds: ['run-claude', 'run-gpt'],
+                encoding: 'arrow-ipc-base64',
+                runsFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(runsTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await screen.findByRole('region', { name: 'Evaluation Pareto overview' })
+    const baseDot = container.querySelector(
+      '[data-scatter-run-id="run-claude"]'
+    )
+    expect(baseDot).toBeTruthy()
+    expect(baseDot?.previousElementSibling).not.toHaveAttribute(
+      'data-dimmed',
+      'true'
+    )
+    expect(container.querySelector('.lc-brush-context')).toBeNull()
+
+    await fireEvent.click(baseDot!)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected run details',
+    })
+    expect(within(detail).getByText('sonnet-v2')).toBeInTheDocument()
+    expect(within(detail).getByText('run-claude')).toBeInTheDocument()
+  })
+
+  it('renders eval_run_tree without trace links, lazily loads steps on expand, and attaches detail', async () => {
+    resetEvalCollapseStoreForTests()
+    const runTable = evalRunViewTable({
+      run: {
+        id: 'run-tree-1',
+        evaluation: 'orca-bench',
+        name: 'sonnet-tree',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_000_000_000_000n,
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 1,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        primaryMetricName: 'reward',
+        primaryMetricMean: 0.5,
+        toolCallCount: 1,
+        hasToolError: false,
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'case-pass',
+          sourceCaseID: 'case-pass',
+          ordinal: 0,
+          name: 'Passing case',
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+        {
+          id: 'case-fail',
+          sourceCaseID: 'case-fail',
+          ordinal: 1,
+          name: 'Failing checkout case',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      results: [
+        {
+          id: 'res-pass',
+          caseID: 'case-pass',
+          ordinal: 0,
+          status: 'passed',
+          hasError: false,
+          stepCount: 1,
+          turnCount: 1,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+        {
+          id: 'res-fail',
+          caseID: 'case-fail',
+          ordinal: 0,
+          status: 'failed',
+          hasError: true,
+          errorMessage: 'Tool timeout',
+          duration: 2_500_000_000n,
+          totalTokens: 1_400n,
+          cost: 0.04,
+          costCurrency: 'USD',
+          traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          stepCount: 1,
+          turnCount: 1,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      grades: [
+        {
+          id: 'g-pass',
+          resultID: 'res-pass',
+          caseID: 'case-pass',
+          name: 'reward',
+          score: 1,
+          passed: true,
+        },
+        {
+          id: 'g-fail',
+          resultID: 'res-fail',
+          caseID: 'case-fail',
+          name: 'reward',
+          score: 0,
+          passed: false,
+        },
+      ],
+      steps: [],
+    })
+
+    const caseDetailBase64 = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalCaseDetailTable({
+            case: {
+              id: 'case-fail',
+              sourceCaseID: 'case-fail',
+              ordinal: 1,
+              name: 'Failing checkout case',
+              metadata: { kind: 'empty', value: null },
+            },
+            runs: [
+              {
+                runID: 'run-tree-1',
+                evaluation: 'orca-bench',
+                name: 'sonnet-tree',
+                source: 'harbor',
+                model: 'claude-sonnet-4-6',
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                costCurrency: 'USD',
+                caseFound: true,
+                caseID: 'case-fail',
+                caseOrdinal: 1,
+                caseName: 'Failing checkout case',
+                hasError: true,
+                toolCallCount: 1,
+                hasToolError: true,
+              },
+            ],
+            results: [
+              {
+                runID: 'run-tree-1',
+                id: 'res-fail',
+                caseID: 'case-fail',
+                ordinal: 0,
+                status: 'failed',
+                hasError: true,
+                errorMessage: 'Tool timeout',
+                duration: 2_500_000_000n,
+                totalTokens: 1_400n,
+                cost: 0.04,
+                costCurrency: 'USD',
+                traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                toolCallCount: 1,
+                hasToolError: true,
+              },
+            ],
+            grades: [
+              {
+                runID: 'run-tree-1',
+                id: 'g-fail',
+                resultID: 'res-fail',
+                caseID: 'case-fail',
+                name: 'reward',
+                score: 0,
+                passed: false,
+              },
+            ],
+            steps: [
+              {
+                runID: 'run-tree-1',
+                id: 'step-lazy-1',
+                resultID: 'res-fail',
+                caseID: 'case-fail',
+                ordinal: 0,
+                kind: 'tool',
+                name: 'sql_query',
+                status: 'error',
+                hasError: true,
+                errorMessage: 'Connection refused',
+                duration: 800_000_000n,
+                totalTokens: 400n,
+                cost: 0.01,
+                costCurrency: 'USD',
+                traceId: 'cccccccccccccccccccccccccccccccc',
+                toolCallCount: 1,
+              },
+            ],
+          }),
+          'stream'
+        )
+      )
+    )
+
+    const onInspectEvalCase = vi.fn(
+      async (
+        runIds: string[],
+        caseId: string
+      ): Promise<EvalCaseInspectResult | null> => ({
+        runIds,
+        caseId,
+        encoding: 'arrow-ipc-base64',
+        caseFrame: caseDetailBase64,
+      })
+    )
+
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Failed cases',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'tree-1',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '1 failed case',
+              overlay: { failedOnly: true },
+              evalRunTree: {
+                baseRunId: 'run-tree-1',
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-tree-1',
+                    frame: encodeBase64(
+                      new Uint8Array(tableToIPC(runTable, 'stream'))
+                    ),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        onInspectEvalCase,
+        onAttachedContextsChange,
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('Failing checkout case')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('Passing case')).toBeNull()
+    expect(container.querySelector('.telemetry-icon-link')).toBeNull()
+
+    const caseRow = container.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-fail"]'
+    )
+    expect(caseRow).toBeTruthy()
+    const expandBtn = within(caseRow!).getByRole('button', {
+      name: /Expand/i,
+    })
+    await fireEvent.click(expandBtn)
+
+    await waitFor(() => {
+      expect(onInspectEvalCase).toHaveBeenCalledTimes(1)
+      expect(onInspectEvalCase).toHaveBeenCalledWith(
+        ['run-tree-1'],
+        'case-fail'
+      )
+      expect(screen.getByText('sql_query')).toBeInTheDocument()
+    })
+
+    // Collapse and re-expand uses the in-memory cache with zero extra RPC calls
+    await fireEvent.click(
+      within(caseRow!).getByRole('button', { name: /Collapse/i })
+    )
+    await fireEvent.click(
+      within(caseRow!).getByRole('button', { name: /Expand/i })
+    )
+    expect(onInspectEvalCase).toHaveBeenCalledTimes(1)
+
+    await fireEvent.click(screen.getByText('sql_query'))
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    expect(within(detail).getByText('sql_query')).toBeInTheDocument()
+    expect(within(detail).getByText('· 1')).toBeInTheDocument()
+    expect(within(detail).queryByText(/Step 1/)).toBeNull()
+    expect(within(detail).getByText('Connection refused')).toBeInTheDocument()
+    expect(within(detail).getByText('step-lazy-1')).toBeInTheDocument()
+
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Add step to chat' })
+    )
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.text).toContain('stepId: step-lazy-1')
+  })
+
+  it('renders eval_run_tree compare mode filtered by overlay.outcomes with zero trace links', async () => {
+    resetEvalCollapseStoreForTests()
+    const makeRun = (
+      id: string,
+      name: string,
+      regressedPassed: boolean,
+      improvedPassed: boolean
+    ) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalRunViewTable({
+              run: {
+                id,
+                evaluation: 'orca-bench',
+                name,
+                source: 'harbor',
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                caseCount: 2,
+                resultCount: 2,
+                passedCount:
+                  (regressedPassed ? 1 : 0) + (improvedPassed ? 1 : 0),
+                failedCount:
+                  (regressedPassed ? 0 : 1) + (improvedPassed ? 0 : 1),
+                hasPassRule: true,
+                hasError: false,
+                toolCallCount: 0,
+                hasToolError: false,
+                traceId: 'dddddddddddddddddddddddddddddddd',
+              },
+              comparableRunIDs: [],
+              graders: ['reward'],
+              cases: [
+                {
+                  id: `${id}-reg`,
+                  sourceCaseID: 'case-reg',
+                  compareKey: 'case-reg',
+                  ordinal: 0,
+                  name: 'Regressed case',
+                  hasError: !regressedPassed,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+                {
+                  id: `${id}-imp`,
+                  sourceCaseID: 'case-imp',
+                  compareKey: 'case-imp',
+                  ordinal: 1,
+                  name: 'Improved case',
+                  hasError: !improvedPassed,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              results: [
+                {
+                  id: `${id}-r-reg`,
+                  caseID: `${id}-reg`,
+                  ordinal: 0,
+                  status: regressedPassed ? 'passed' : 'failed',
+                  hasError: !regressedPassed,
+                  traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+                  stepCount: 0,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+                {
+                  id: `${id}-r-imp`,
+                  caseID: `${id}-imp`,
+                  ordinal: 0,
+                  status: improvedPassed ? 'passed' : 'failed',
+                  hasError: !improvedPassed,
+                  stepCount: 0,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              grades: [
+                {
+                  id: `${id}-g-reg`,
+                  resultID: `${id}-r-reg`,
+                  caseID: `${id}-reg`,
+                  name: 'reward',
+                  score: regressedPassed ? 1 : 0,
+                  passed: regressedPassed,
+                },
+                {
+                  id: `${id}-g-imp`,
+                  resultID: `${id}-r-imp`,
+                  caseID: `${id}-imp`,
+                  name: 'reward',
+                  score: improvedPassed ? 1 : 0,
+                  passed: improvedPassed,
+                },
+              ],
+              steps: [],
+            }),
+            'stream'
+          )
+        )
+      )
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Regression comparison',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'cmp-1',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '2 runs compared',
+              overlay: { outcomes: ['regressed'] },
+              evalRunTree: {
+                baseRunId: 'run-base',
+                compareRunIds: ['run-target'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-base',
+                    frame: makeRun('run-base', 'base', true, false),
+                  },
+                  {
+                    runId: 'run-target',
+                    frame: makeRun('run-target', 'target', false, true),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('Regressed case')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('Improved case')).toBeNull()
+    expect(container.querySelector('.telemetry-icon-link')).toBeNull()
+  })
+
+  it('shows the clicked tool turn row label and kind instead of the paired model step in compare mode', async () => {
+    resetEvalCollapseStoreForTests()
+    const makeRun = (
+      id: string,
+      name: string,
+      model: string,
+      passed: boolean
+    ) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalRunViewTable({
+              run: {
+                id,
+                evaluation: 'orca-bench',
+                name,
+                source: 'harbor',
+                model,
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                caseCount: 1,
+                resultCount: 1,
+                passedCount: passed ? 1 : 0,
+                failedCount: passed ? 0 : 1,
+                hasPassRule: true,
+                hasError: !passed,
+                toolCallCount: 1,
+                hasToolError: !passed,
+                traceId: '11111111111111111111111111111111',
+              },
+              comparableRunIDs: [],
+              graders: ['reward'],
+              cases: [
+                {
+                  id: `${id}-case`,
+                  sourceCaseID: 'case-pair',
+                  compareKey: 'case-pair',
+                  ordinal: 0,
+                  name: 'Paired turn case',
+                  hasError: !passed,
+                  toolCallCount: 1,
+                  hasToolError: !passed,
+                },
+              ],
+              results: [
+                {
+                  id: `${id}-res`,
+                  caseID: `${id}-case`,
+                  ordinal: 0,
+                  status: passed ? 'passed' : 'failed',
+                  hasError: !passed,
+                  stepCount: 2,
+                  turnCount: 1,
+                  toolCallCount: 1,
+                  hasToolError: !passed,
+                },
+              ],
+              grades: [
+                {
+                  id: `${id}-grade`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  name: 'reward',
+                  score: passed ? 1 : 0,
+                  passed,
+                },
+              ],
+              steps: [
+                {
+                  id: `${id}-model`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'openai/gpt-5-mini',
+                  status: 'ok',
+                  hasError: false,
+                  duration: 900_000_000n,
+                  totalTokens: 500n,
+                  cost: 0.01,
+                  costCurrency: 'USD',
+                  toolCallCount: 1,
+                },
+                {
+                  id: `${id}-tool`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  turnStepID: `${id}-model`,
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'read_file',
+                  status: passed ? 'ok' : 'error',
+                  hasError: !passed,
+                  duration: 200_000_000n,
+                  toolCallCount: 1,
+                },
+              ],
+            }),
+            'stream'
+          )
+        )
+      )
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Turn row detail check',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'cmp-turn',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '2 runs compared',
+              evalRunTree: {
+                baseRunId: 'run-base',
+                compareRunIds: ['run-target'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-base',
+                    frame: makeRun(
+                      'run-base',
+                      'orca-claude-sonnet',
+                      'claude-sonnet-4-6',
+                      true
+                    ),
+                  },
+                  {
+                    runId: 'run-target',
+                    frame: makeRun(
+                      'run-target',
+                      'orca-gpt5-mini',
+                      'openai/gpt-5-mini',
+                      false
+                    ),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('Paired turn case')).toBeInTheDocument()
+    })
+
+    const caseRow = screen.getByText('Paired turn case').closest('tr')
+    expect(caseRow).toBeTruthy()
+    const caseExpand = within(caseRow!).queryByRole('button', {
+      name: /Expand/i,
+    })
+    if (caseExpand) {
+      await fireEvent.click(caseExpand)
+    }
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const targetRunRow = await waitFor(() => {
+      const row = within(grid).getByText('orca-gpt5-mini').closest('tr')
+      expect(row).toBeTruthy()
+      return row!
+    })
+    const runExpand = within(targetRunRow).queryByRole('button', {
+      name: /Expand/i,
+    })
+    if (runExpand) {
+      await fireEvent.click(runExpand)
+    }
+
+    const toolLabel = await screen.findByText('read_file')
+    await fireEvent.click(toolLabel)
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    expect(within(detail).getByText('read_file')).toBeInTheDocument()
+    expect(within(detail).getByText('tool')).toBeInTheDocument()
+    expect(within(detail).getByText('· 1')).toBeInTheDocument()
+    expect(within(detail).queryByText('openai/gpt-5-mini')).toBeNull()
+    expect(within(detail).queryByText(/Step 1/)).toBeNull()
+    expect(within(detail).getByText('run-target-tool')).toBeInTheDocument()
+  })
+
+  it('assigns distinct per-run colours with no Family/Run toggle and shows coloured family icons', async () => {
+    const runsTable = evalRunSummariesTable([
+      {
+        id: 'qwen-a',
+        evaluation: 'orca-bench',
+        name: 'qwen3-8b',
+        source: 'harbor',
+        model: 'qwen/qwen3-8b',
+        observedTimestamp: 1_700_000_100_000_000_000n,
+        duration: 20_000_000_000n,
+        totalTokens: 5_000n,
+        totalCost: 0.05,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 2,
+        failedCount: 2,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.5,
+        toolCallCount: 2,
+        hasToolError: false,
+      },
+      {
+        id: 'qwen-b',
+        evaluation: 'orca-bench',
+        name: 'qwen3-32b',
+        source: 'harbor',
+        model: 'qwen/qwen3-32b',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        duration: 30_000_000_000n,
+        totalTokens: 9_000n,
+        totalCost: 0.12,
+        costCurrency: 'USD',
+        caseCount: 4,
+        resultCount: 4,
+        passedCount: 3,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.75,
+        toolCallCount: 3,
+        hasToolError: false,
+      },
+    ])
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Qwen runs',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'pareto-qwen',
+              kind: 'eval_pareto',
+              status: 'ok',
+              summary: '2 runs',
+              evalPareto: {
+                runCount: 2,
+                datasets: ['orca-bench'],
+                runIds: ['qwen-a', 'qwen-b'],
+                encoding: 'arrow-ipc-base64',
+                runsFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(runsTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await screen.findByRole('region', { name: 'Evaluation Pareto overview' })
+    expect(screen.queryByRole('group', { name: 'Colour mode' })).toBeNull()
+
+    const legend = screen.getByRole('group', { name: 'Model families' })
+    expect(legend.querySelector('svg[color]')).toBeTruthy()
+
+    const dotA = container
+      .querySelector('[data-scatter-run-id="qwen-a"]')
+      ?.previousElementSibling?.getAttribute('fill')
+    const dotB = container
+      .querySelector('[data-scatter-run-id="qwen-b"]')
+      ?.previousElementSibling?.getAttribute('fill')
+    expect(dotA).toBeTruthy()
+    expect(dotB).toBeTruthy()
+    expect(dotA).not.toBe(dotB)
+  })
+
+  it('renders tinted multi-run comparison rows for selected compare case and multi-run step slot', async () => {
+    resetEvalCollapseStoreForTests()
+    const makeRun = (
+      id: string,
+      name: string,
+      model: string,
+      score: number,
+      passed: boolean
+    ) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalRunViewTable({
+              run: {
+                id,
+                evaluation: 'orca-bench',
+                name,
+                source: 'harbor',
+                model,
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                caseCount: 1,
+                resultCount: 1,
+                passedCount: passed ? 1 : 0,
+                failedCount: passed ? 0 : 1,
+                hasPassRule: true,
+                hasError: !passed,
+                toolCallCount: 1,
+                hasToolError: !passed,
+              },
+              comparableRunIDs: [],
+              graders: ['reward'],
+              cases: [
+                {
+                  id: `${id}-case`,
+                  sourceCaseID: 'case-rows',
+                  compareKey: 'case-rows',
+                  ordinal: 0,
+                  name: 'Tinted verdict case',
+                  hasError: !passed,
+                  toolCallCount: 1,
+                  hasToolError: !passed,
+                },
+              ],
+              results: [
+                {
+                  id: `${id}-res`,
+                  caseID: `${id}-case`,
+                  ordinal: 0,
+                  status: passed ? 'passed' : 'failed',
+                  hasError: !passed,
+                  cost: passed ? 0.02 : 0.05,
+                  costCurrency: 'USD',
+                  stepCount: 1,
+                  turnCount: 1,
+                  toolCallCount: 1,
+                  hasToolError: !passed,
+                },
+              ],
+              grades: [
+                {
+                  id: `${id}-grade`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  name: 'reward',
+                  score,
+                  passed,
+                },
+              ],
+              steps: [],
+            }),
+            'stream'
+          )
+        )
+      )
+
+    const caseTable = evalCaseDetailTable({
+      case: {
+        id: 'case-rows',
+        sourceCaseID: 'case-rows',
+        ordinal: 0,
+        name: 'Tinted step case',
+        metadata: { kind: 'empty', value: null },
+      },
+      runs: [
+        {
+          runID: 'run-base',
+          evaluation: 'orca-bench',
+          name: 'claude-base',
+          source: 'harbor',
+          model: 'claude-sonnet-4-6',
+          observedTimestamp: 1_700_000_000_000_000_000n,
+          costCurrency: 'USD',
+          caseFound: true,
+          caseID: 'run-base-case',
+          caseOrdinal: 0,
+          caseName: 'Tinted step case',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+        {
+          runID: 'run-target',
+          evaluation: 'orca-bench',
+          name: 'gpt-target',
+          source: 'harbor',
+          model: 'gpt-5',
+          observedTimestamp: 1_700_000_000_000_000_000n,
+          costCurrency: 'USD',
+          caseFound: true,
+          caseID: 'run-target-case',
+          caseOrdinal: 0,
+          caseName: 'Tinted step case',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      results: [
+        {
+          runID: 'run-base',
+          id: 'res-b',
+          caseID: 'run-base-case',
+          status: 'passed',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+        {
+          runID: 'run-target',
+          id: 'res-t',
+          caseID: 'run-target-case',
+          status: 'failed',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      grades: [],
+      steps: [
+        {
+          runID: 'run-base',
+          id: 'step-b1',
+          resultID: 'res-b',
+          caseID: 'run-base-case',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'read_file',
+          status: 'ok',
+          hasError: false,
+          totalTokens: 300n,
+          cost: 0.01,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+        {
+          runID: 'run-target',
+          id: 'step-t1',
+          resultID: 'res-t',
+          caseID: 'run-target-case',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'bash',
+          status: 'error',
+          hasError: true,
+          errorMessage: 'Exit code 1',
+          totalTokens: 800n,
+          cost: 0.03,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Multi-run tinted rows',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'cmp-rows',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '2 runs compared',
+              evalRunTree: {
+                baseRunId: 'run-base',
+                compareRunIds: ['run-target'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-base',
+                    frame: makeRun(
+                      'run-base',
+                      'claude-base',
+                      'claude-sonnet-4-6',
+                      1,
+                      true
+                    ),
+                  },
+                  {
+                    runId: 'run-target',
+                    frame: makeRun(
+                      'run-target',
+                      'gpt-target',
+                      'gpt-5',
+                      0,
+                      false
+                    ),
+                  },
+                ],
+              },
+            },
+            {
+              id: 'sc-rows',
+              kind: 'eval_step_chart',
+              status: 'ok',
+              summary: '2 runs compared',
+              overlay: { metric: 'tokens', activeStepIndex: 0 },
+              evalStepChart: {
+                runIds: ['run-base', 'run-target'],
+                caseId: 'case-rows',
+                encoding: 'arrow-ipc-base64',
+                caseFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(caseTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange,
+      },
+    })
+
+    const caseLabel = await screen.findByText('Tinted verdict case')
+    await fireEvent.click(caseLabel)
+    const caseDetail = await screen.findByRole('region', {
+      name: 'Selected case details',
+    })
+    const caseList = within(caseDetail).getByRole('list', {
+      name: 'Run comparison',
+    })
+    const caseItems = within(caseList).getAllByRole('listitem')
+    expect(caseItems).toHaveLength(2)
+    expect(within(caseItems[0]!).getByText('claude-base')).toBeInTheDocument()
+    expect(within(caseItems[0]!).getByText('· base')).toBeInTheDocument()
+    expect(within(caseItems[1]!).getByText('gpt-target')).toBeInTheDocument()
+    expect(within(caseItems[1]!).getByText('-1.00')).toBeInTheDocument()
+
+    await fireEvent.click(
+      within(caseDetail).getByRole('button', { name: 'Add case to chat' })
+    )
+    expect(latestAttached[0]?.text).toContain('claude-base (base)')
+    expect(latestAttached[0]?.text).toContain('gpt-target')
+
+    const stepDetail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    const stepList = within(stepDetail).getByRole('list', {
+      name: 'Run comparison',
+    })
+    const stepItems = within(stepList).getAllByRole('listitem')
+    expect(stepItems).toHaveLength(2)
+    expect(within(stepItems[0]!).getByText('claude-base')).toBeInTheDocument()
+    expect(within(stepItems[0]!).getAllByText('· base')).toHaveLength(1)
+    expect(stepItems[0]!.textContent).not.toContain('· base · base')
+    expect(within(stepItems[0]!).getByText('read_file')).toBeInTheDocument()
+    expect(within(stepItems[1]!).getByText('bash')).toBeInTheDocument()
+    expect(within(stepItems[1]!).getByText('+500')).toBeInTheDocument()
+    expect(within(stepItems[1]!).getByText('Exit code 1')).toBeInTheDocument()
+
+    await fireEvent.click(
+      within(stepDetail).getByRole('button', { name: 'Add step to chat' })
+    )
+    expect(latestAttached).toHaveLength(2)
+    expect(latestAttached[1]?.text).toContain('read_file')
+    expect(latestAttached[1]?.text).toContain('bash')
+    expect(latestAttached[1]?.text).toContain('Exit code 1')
+  })
+
+  it('switches the compare base run via OverviewCompareBasePicker and preserves the selected case row', async () => {
+    resetEvalCollapseStoreForTests()
+    const makeRun = (
+      id: string,
+      name: string,
+      model: string,
+      passed: boolean
+    ) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalRunViewTable({
+              run: {
+                id,
+                evaluation: 'orca-bench',
+                name,
+                source: 'harbor',
+                model,
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                caseCount: 1,
+                resultCount: 1,
+                passedCount: passed ? 1 : 0,
+                failedCount: passed ? 0 : 1,
+                hasPassRule: true,
+                hasError: !passed,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+              comparableRunIDs: [],
+              graders: ['reward'],
+              cases: [
+                {
+                  id: `${id}-case`,
+                  sourceCaseID: 'case-shared',
+                  compareKey: 'case-shared',
+                  ordinal: 0,
+                  name: 'Shared switch case',
+                  hasError: !passed,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              results: [
+                {
+                  id: `${id}-res`,
+                  caseID: `${id}-case`,
+                  ordinal: 0,
+                  status: passed ? 'passed' : 'failed',
+                  hasError: !passed,
+                  stepCount: 0,
+                  turnCount: 0,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              grades: [
+                {
+                  id: `${id}-grade`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  name: 'reward',
+                  score: passed ? 1 : 0,
+                  passed,
+                },
+              ],
+              steps: [],
+            }),
+            'stream'
+          )
+        )
+      )
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Compare base switch',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'cmp-base',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '2 runs compared',
+              evalRunTree: {
+                baseRunId: 'run-base',
+                compareRunIds: ['run-target'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-base',
+                    frame: makeRun(
+                      'run-base',
+                      'orca-claude-sonnet',
+                      'claude-sonnet-4-6',
+                      true
+                    ),
+                  },
+                  {
+                    runId: 'run-target',
+                    frame: makeRun(
+                      'run-target',
+                      'orca-gpt5-mini',
+                      'openai/gpt-5-mini',
+                      false
+                    ),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    const caseLabel = await screen.findByText('Shared switch case')
+    await fireEvent.click(caseLabel)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected case details',
+    })
+    expect(within(detail).getByText('Shared switch case')).toBeInTheDocument()
+
+    const baseTrigger = screen.getByRole('button', {
+      name: 'Base orca-claude-sonnet',
+    })
+    await fireEvent.click(baseTrigger)
+    const optionsGroup = screen.getByRole('group', { name: 'Base run options' })
+    await fireEvent.click(
+      within(optionsGroup).getByRole('button', { name: 'orca-gpt5-mini' })
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Base orca-gpt5-mini' })
+      ).toBeInTheDocument()
+    })
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const promotedRow = within(grid).getByText('orca-gpt5-mini').closest('tr')
+    expect(promotedRow).toBeTruthy()
+    expect(within(promotedRow!).getByText('· base')).toBeInTheDocument()
+
+    const keptDetail = screen.getByRole('region', {
+      name: 'Selected case details',
+    })
+    expect(
+      within(keptDetail).getByText('Shared switch case')
+    ).toBeInTheDocument()
+  })
+
+  it('renders eval_step_chart with metric tabs, activeStepIndex overlay, and step detail attach toggle', async () => {
+    const caseTable = evalCaseDetailTable({
+      case: {
+        id: 'case-steps-1',
+        sourceCaseID: 'checkout-500',
+        ordinal: 0,
+        name: 'Checkout timeout',
+        metadata: { kind: 'empty', value: null },
+      },
+      runs: [
+        {
+          runID: 'run-s1',
+          evaluation: 'orca-bench',
+          name: 'sonnet',
+          source: 'harbor',
+          model: 'claude-sonnet-4-6',
+          observedTimestamp: 1_700_000_000_000_000_000n,
+          costCurrency: 'USD',
+          caseFound: true,
+          caseID: 'case-steps-1',
+          caseOrdinal: 0,
+          caseName: 'Checkout timeout',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      results: [
+        {
+          runID: 'run-s1',
+          id: 'res-s1',
+          caseID: 'case-steps-1',
+          status: 'failed',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      grades: [],
+      steps: [
+        {
+          runID: 'run-s1',
+          id: 'step-a',
+          resultID: 'res-s1',
+          caseID: 'case-steps-1',
+          ordinal: 0,
+          kind: 'model',
+          name: 'plan_fix',
+          status: 'ok',
+          hasError: false,
+          duration: 1_200_000_000n,
+          totalTokens: 900n,
+          cost: 0.02,
+          costCurrency: 'USD',
+          traceId: '11111111111111111111111111111111',
+          toolCallCount: 0,
+        },
+        {
+          runID: 'run-s1',
+          id: 'step-b',
+          resultID: 'res-s1',
+          caseID: 'case-steps-1',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'run_sql',
+          status: 'error',
+          hasError: true,
+          errorMessage: 'Pool exhausted',
+          duration: 500_000_000n,
+          totalTokens: 300n,
+          cost: 0.005,
+          costCurrency: 'USD',
+          traceId: '22222222222222222222222222222222',
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Step breakdown',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sc-1',
+              kind: 'eval_step_chart',
+              status: 'ok',
+              summary: '2 steps',
+              overlay: { metric: 'cost', activeStepIndex: 1 },
+              evalStepChart: {
+                runIds: ['run-s1'],
+                caseId: 'case-steps-1',
+                encoding: 'arrow-ipc-base64',
+                caseFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(caseTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange,
+      },
+    })
+
+    const header = await screen.findByRole('region', {
+      name: 'Eval step chart',
+    })
+    expect(within(header).getByText('Checkout timeout')).toBeInTheDocument()
+    const tokensTab = within(header).getByRole('tab', { name: 'Tokens' })
+    const costTab = within(header).getByRole('tab', { name: 'Cost' })
+    expect(costTab).toHaveAttribute('aria-selected', 'true')
+    expect(tokensTab).toHaveAttribute('aria-selected', 'false')
+
+    await fireEvent.click(tokensTab)
+    expect(tokensTab).toHaveAttribute('aria-selected', 'true')
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    expect(within(detail).getByText('run_sql')).toBeInTheDocument()
+    expect(within(detail).getByText('· 2')).toBeInTheDocument()
+    expect(within(detail).queryByText(/Step 2/)).toBeNull()
+    expect(within(detail).getByText('Pool exhausted')).toBeInTheDocument()
+    expect(within(detail).getByText('step-b')).toBeInTheDocument()
+
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Add step to chat' })
+    )
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.text).toContain('stepId: step-b')
+    expect(latestAttached[0]?.text).toContain(
+      'traceId: 22222222222222222222222222222222'
+    )
   })
 })

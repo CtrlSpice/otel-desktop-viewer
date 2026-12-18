@@ -28,7 +28,10 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `illustrate_telemetr
 
 - Pass `kind: "trace_waterfall"` with `ref: {"traceId": "<32-hex>", "includeLogs": true}`. Use `overlay.highlightSpanIds` to spotlight key spans and optional `overlay.fields` (at most 6 keys) to surface specific span or resource attributes when the user clicks a span.
 - Pass `kind: "metric_chart"` with `ref: {"metricRef": "<uuid>", "startTime"?: "<ns-or-rfc3339>", "endTime"?: "<ns-or-rfc3339>", "seriesRefs"?: ["<uuid>"]}` (at most 10 series). Use optional `overlay.view` (`"values"`, `"rate"`, `"heatmap"`, or `"histogram"`) to open directly on the relevant chart tab.
-- Discover `metricRef` with `otel-desktop-viewer metrics --all-time` or MCP tool `discover_telemetry`. Read MCP resource `otel://ir-guide` when you need the full IR schema.
+- Pass `kind: "eval_pareto"` with optional `ref: {"datasets"?: ["<name>"], "startTime"?: "<ns-or-rfc3339>", "endTime"?: "<ns-or-rfc3339>", "runIds"?: ["<uuid>"], "limit"?: 1..200}` and optional `overlay: {"yMetric"?: "passPowK"|"passAt1"|"passAtK", "xMetric"?: "cost"|"tokens"|"duration", "xScaleMode"?: "linear"|"log", "highlightRunIds"?: ["<uuid>"], "baseRunId"?: "<uuid>"}`.
+- Pass `kind: "eval_run_tree"` with `ref: {"baseRunId": "<uuid>", "compareRunIds"?: ["<uuid>"]}` (up to 21 compare runs) and optional `overlay: {"failedOnly"?: bool, "outcomes"?: ["regressed"|"improved"|"all_failed"|"all_passed"], "focusCaseId"?: "<case-id>"}`.
+- Pass `kind: "eval_step_chart"` with `ref: {"runIds": ["<uuid>"], "caseId": "<case-id>"}` (1 to 22 runs) and optional `overlay: {"metric"?: "tokens"|"cost", "activeStepIndex"?: 0..N}`.
+- Discover `metricRef` with `otel-desktop-viewer metrics --all-time`, eval run UUIDs with `otel-desktop-viewer evals`, or both with MCP tool `discover_telemetry`. Read MCP resource `otel://ir-guide` when you need the full IR schema.
 
 ## Core rules
 

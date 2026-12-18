@@ -110,6 +110,7 @@
     run: EvalRunDetail
     displayName?: string
     hasActiveSearch?: boolean
+    showTraceLinks?: boolean
     selectedRowID?: string | null
     runColor?: string
     stepErrorFacets?: EvalStepErrorFacets | null
@@ -129,6 +130,7 @@
     run: incomingRun,
     displayName: providedDisplayName,
     hasActiveSearch = false,
+    showTraceLinks = true,
     selectedRowID = $bindable<string | null>(null),
     runColor,
     stepErrorFacets = null,
@@ -1290,7 +1292,7 @@
     ariaLabel="Evaluation results"
   >
     {#snippet titleTrailing()}
-      {#if runTraceRef}
+      {#if showTraceLinks && runTraceRef}
         <span class="ml-1 shrink-0">
           <StepTraceLink
             variant="icon"
@@ -1815,7 +1817,7 @@
                       <span class="truncate">{row.localTags!.join(', ')}</span>
                     </span>
                   {/if}
-                  {#if row.traceRef !== null}
+                  {#if showTraceLinks && row.traceRef !== null}
                     <span class="ml-1 inline-flex shrink-0 items-center">
                       <StepTraceLink
                         variant="icon"

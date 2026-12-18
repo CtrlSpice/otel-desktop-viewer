@@ -211,10 +211,10 @@ export function parseStoredEvalTableColumns(
 }
 
 export function readStoredEvalTableColumns(): EvalTableColumnOverrides {
-  if (typeof localStorage === 'undefined') {
-    return { disabled: [], enabled: [] }
-  }
   try {
+    if (typeof localStorage === 'undefined') {
+      return { disabled: [], enabled: [] }
+    }
     return parseStoredEvalTableColumns(
       localStorage.getItem(EVAL_TABLE_COLUMNS_STORAGE_KEY)
     )
@@ -226,8 +226,8 @@ export function readStoredEvalTableColumns(): EvalTableColumnOverrides {
 export function writeStoredEvalTableColumns(
   overrides: EvalTableColumnOverrides
 ): void {
-  if (typeof localStorage === 'undefined') return
   try {
+    if (typeof localStorage === 'undefined') return
     localStorage.setItem(
       EVAL_TABLE_COLUMNS_STORAGE_KEY,
       JSON.stringify({

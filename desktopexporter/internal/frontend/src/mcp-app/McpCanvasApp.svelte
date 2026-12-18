@@ -8,11 +8,17 @@
   import { setThemeMode } from '@/state/theme.svelte'
   import TraceWaterfallBlock from './TraceWaterfallBlock.svelte'
   import MetricChartBlock from './MetricChartBlock.svelte'
+  import EvalParetoBlock from './EvalParetoBlock.svelte'
+  import EvalRunTreeBlock from './EvalRunTreeBlock.svelte'
+  import EvalStepChartBlock from './EvalStepChartBlock.svelte'
   import {
     isArrowFrameResponse,
+    isEvalCaseInspectResult,
     isResolvedIllustration,
     isSpanInspectResult,
     type AttachedContextItem,
+    type EvalCaseInspectResult,
+    type ResolvedBlock,
     type ResolvedIllustration,
     type SpanInspectResult,
   } from './types'
@@ -24,6 +30,10 @@
       traceId: string,
       spanId: string
     ) => Promise<SpanInspectResult | null>
+    onInspectEvalCase?: (
+      runIds: string[],
+      caseId: string
+    ) => Promise<EvalCaseInspectResult | null>
     onAttachedContextsChange?: (items: AttachedContextItem[]) => void
   }
 
@@ -31,6 +41,7 @@
     initialIllustration = null,
     onFetchArrowFrame,
     onInspectSpan,
+    onInspectEvalCase,
     onAttachedContextsChange,
   }: Props = $props()
 
@@ -127,6 +138,41 @@
       return res.structuredContent
     }
     return null
+  }
+
+  async function inspectEvalCase(
+    runIds: string[],
+    caseId: string
+  ): Promise<EvalCaseInspectResult | null> {
+    if (onInspectEvalCase) return onInspectEvalCase(runIds, caseId)
+    if (!mcpApp) return null
+    const res = await mcpApp.callServerTool({
+      name: 'inspect_eval_case',
+      arguments: { runIds, caseId },
+    })
+    if (isEvalCaseInspectResult(res.structuredContent)) {
+      return res.structuredContent
+    }
+    return null
+  }
+
+  function tabLabel(block: ResolvedBlock, index: number): string {
+    if (block.title) return block.title
+    if (block.kind === 'metric_chart') {
+      return block.metricChart?.name || `Metric ${index + 1}`
+    }
+    if (block.kind === 'eval_pareto') {
+      const datasets = block.evalPareto?.datasets
+      if (datasets && datasets.length > 0) return datasets.join(', ')
+      return `Eval overview ${index + 1}`
+    }
+    if (block.kind === 'eval_run_tree') {
+      return block.evalRunTree?.baseRunId || `Eval run ${index + 1}`
+    }
+    if (block.kind === 'eval_step_chart') {
+      return block.evalStepChart?.caseId || `Eval steps ${index + 1}`
+    }
+    return `Trace ${index + 1}`
   }
 
   async function toggleAttachContext(key: string, label: string, text: string) {
@@ -227,6 +273,49 @@
             onFetchArrowFrame={fetchArrowFrame}
             onToggleAttachContext={toggleAttachContext}
           />
+        {:else if block.kind === 'eval_pareto' && block.evalPareto}
+          <EvalParetoBlock
+            data={block.evalPareto}
+            overlay={block.overlay}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
+            onFetchArrowFrame={fetchArrowFrame}
+            onToggleAttachContext={toggleAttachContext}
+          />
+        {:else if block.kind === 'eval_run_tree' && block.evalRunTree}
+          <EvalRunTreeBlock
+            data={block.evalRunTree}
+            overlay={block.overlay}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
+            onFetchArrowFrame={fetchArrowFrame}
+            onInspectEvalCase={inspectEvalCase}
+            onToggleAttachContext={toggleAttachContext}
+          />
+        {:else if block.kind === 'eval_step_chart' && block.evalStepChart}
+          <EvalStepChartBlock
+            data={block.evalStepChart}
+            overlay={block.overlay}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
+            onFetchArrowFrame={fetchArrowFrame}
+            onToggleAttachContext={toggleAttachContext}
+          />
         {/if}
       </section>
     {/each}
@@ -245,11 +334,7 @@
         bare
         tabs={illustration.blocks.map((block, index) => ({
           id: block.id,
-          label:
-            block.title ||
-            (block.kind === 'metric_chart'
-              ? block.metricChart?.name || `Metric ${index + 1}`
-              : `Trace ${index + 1}`),
+          label: tabLabel(block, index),
         }))}
         activeID={activeBlock?.id ?? ''}
         onSelect={id => {
@@ -283,15 +368,7 @@
     margin: 0;
   }
 
-  :global(html[data-color-scheme='dark']) {
-    --mcp-solid-panel: #1a1816;
-  }
-
-  :global(html[data-color-scheme='light']) {
-    --mcp-solid-panel: #e9e7e6;
-  }
-
-  .mcp-canvas {
+  :global(html) {
     --color-base-100: transparent;
     --color-base-200: var(
       --color-background-secondary,
@@ -301,6 +378,10 @@
       --color-border-primary,
       color-mix(in oklch, currentColor 14%, transparent)
     );
+    --color-border: var(
+      --color-border-primary,
+      color-mix(in oklch, currentColor 12%, transparent)
+    );
     --color-base-content: var(--color-text-primary, inherit);
     --color-subtle: var(
       --color-text-secondary,
@@ -309,23 +390,39 @@
     --color-highlight-low: color-mix(in oklch, currentColor 7%, transparent);
     --color-highlight-med: color-mix(in oklch, currentColor 12%, transparent);
     --color-highlight-high: color-mix(in oklch, currentColor 18%, transparent);
+  }
+
+  :global(html[data-color-scheme='dark']) {
+    --mcp-popover-bg: color-mix(
+      in oklch,
+      var(--color-background-primary, oklch(0.18 0 0)),
+      oklch(1 0 0) 5%
+    );
+  }
+
+  :global(html[data-color-scheme='light']) {
+    --mcp-popover-bg: color-mix(
+      in oklch,
+      var(--color-background-primary, oklch(0.97 0 0)),
+      oklch(1 0 0) 40%
+    );
+  }
+
+  .mcp-canvas {
     @apply flex min-h-0 w-full flex-col gap-3 bg-transparent p-2 text-base-content;
   }
 
-  .mcp-canvas :global(.tooltip) {
-    --tt-bg: var(--color-background-primary, var(--mcp-solid-panel));
+  :global(.tooltip) {
+    --tt-bg: var(--mcp-popover-bg);
   }
 
-  .mcp-canvas :global(.anchor-popover),
-  .mcp-canvas :global(.popover-surface),
-  .mcp-canvas :global(.chart-selection-legend),
-  .mcp-canvas :global(.chart-hover-card),
-  .mcp-canvas :global(.chart-keyboard-readout) {
-    background-color: var(--color-background-primary, var(--mcp-solid-panel));
-  }
-
+  :global(.anchor-popover),
+  :global(.popover-surface),
+  :global(.chart-selection-legend),
+  :global(.chart-hover-card),
+  :global(.chart-keyboard-readout),
   :global(.madoromi-tooltip) {
-    background-color: var(--color-background-primary, var(--mcp-solid-panel));
+    background-color: var(--mcp-popover-bg);
   }
 
   .mcp-canvas__blocks {
