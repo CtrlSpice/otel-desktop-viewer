@@ -12,6 +12,8 @@ Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by c
 1. `otel-desktop-viewer stats` for counts, latest timestamps, and rejections.
 2. `otel-desktop-viewer services --all-time` for service names and `serviceIdentity`.
 
+When the CLI is not available locally, call MCP tools `discover_telemetry` (totals, recent traces, metrics, and eval runs) and `query_telemetry` (one read-only DuckDB query).
+
 | Looking for | List or filter | Inspect |
 | --- | --- | --- |
 | Rates, quantiles | `metrics` | `metric <name> --view` (`--where`, `--by`, `--step`, `--anchor`, `--since`) |
@@ -26,7 +28,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `illustrate_telemetr
 
 - Pass `kind: "trace_waterfall"` with `ref: {"traceId": "<32-hex>", "includeLogs": true}`. Use `overlay.highlightSpanIds` to spotlight key spans and optional `overlay.fields` (at most 6 keys) to surface specific span or resource attributes when the user clicks a span.
 - Pass `kind: "metric_chart"` with `ref: {"metricRef": "<uuid>", "startTime"?: "<ns-or-rfc3339>", "endTime"?: "<ns-or-rfc3339>", "seriesRefs"?: ["<uuid>"]}` (at most 10 series). Use optional `overlay.view` (`"values"`, `"rate"`, `"heatmap"`, or `"histogram"`) to open directly on the relevant chart tab.
-- Discover `metricRef` with `otel-desktop-viewer metrics --all-time`. Read MCP resource `otel://ir-guide` when you need the full IR schema.
+- Discover `metricRef` with `otel-desktop-viewer metrics --all-time` or MCP tool `discover_telemetry`. Read MCP resource `otel://ir-guide` when you need the full IR schema.
 
 ## Core rules
 

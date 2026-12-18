@@ -242,3 +242,24 @@ var fetchArrowFrameInputSchema = json.RawMessage(`{
     "handleId": { "type": "string", "minLength": 1 }
   }
 }`)
+
+var discoverTelemetryInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+  }
+}`)
+
+var queryTelemetryInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sql"],
+  "properties": {
+    "sql": { "type": "string", "minLength": 1 },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+  }
+}`)

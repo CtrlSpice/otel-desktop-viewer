@@ -16,6 +16,8 @@ const (
 	GuideResourceURI   = "otel://guide"
 	IRGuideResourceURI = "otel://ir-guide"
 
+	ToolDiscover        = "discover_telemetry"
+	ToolQuery           = "query_telemetry"
 	ToolIllustrate      = "illustrate_telemetry"
 	ToolInspectSpan     = "inspect_span"
 	ToolFetchArrowFrame = "fetch_arrow_frame"
@@ -148,6 +150,24 @@ func registerResources(server *mcp.Server) {
 }
 
 func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache *arrowCache) {
+	server.AddTool(&mcp.Tool{
+		Name:        ToolDiscover,
+		Title:       "Discover Telemetry",
+		Description: "Return stored telemetry totals, recent traces (with traceId), metrics (with metricRef), and evaluation runs (with runId) for quick orientation and follow-up SQL or visualization.",
+		InputSchema: discoverTelemetryInputSchema,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolQuery,
+		Title:       "Query Telemetry",
+		Description: "Run one read-only DuckDB SQL query (SELECT, SHOW, or DESCRIBE) against stored telemetry and evaluation tables. Read resource otel://guide for table schemas and DuckDB helpers.",
+		InputSchema: queryTelemetryInputSchema,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleQueryTelemetry(ctx, ds, req.Params.Arguments), nil
+	})
+
 	server.AddTool(&mcp.Tool{
 		Name:         ToolIllustrate,
 		Title:        "Illustrate Telemetry",

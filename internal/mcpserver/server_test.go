@@ -14,6 +14,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type errStubDataSource struct {
+	stubDataSource
+	rpcErr map[string]error
+}
+
+func (e *errStubDataSource) CallRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	key := stubKey(method, params)
+	if err, ok := e.rpcErr[key]; ok {
+		return nil, err
+	}
+	return e.stubDataSource.CallRPC(ctx, method, params)
+}
+
+func textFromCallResult(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	require.NotEmpty(t, res.Content)
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok, "expected TextContent, got %T", res.Content[0])
+	return tc.Text
+}
+
 type stubDataSource struct {
 	arrow map[string][]byte
 	rpc   map[string]json.RawMessage
@@ -442,4 +463,265 @@ func TestResolveScalarMetricChartWithSpillAndBounds(t *testing.T) {
 	gotAgg, ok := cache.Get(b.MetricChart.AggregateHandleID)
 	require.True(t, ok)
 	assert.Equal(t, aggPayload, gotAgg)
+}
+
+func TestListToolsVisibilityAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(&stubDataSource{})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	toolsRes, err := clientSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	var modelVisible []string
+	byName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		byName[tool.Name] = tool
+		uiMeta, hasUI := tool.Meta["ui"].(map[string]any)
+		if hasUI {
+			if vis, ok := uiMeta["visibility"].([]any); ok && len(vis) == 1 && vis[0] == "app" {
+				continue
+			}
+		}
+		modelVisible = append(modelVisible, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery, ToolIllustrate}, modelVisible)
+
+	require.NotNil(t, byName[ToolDiscover])
+	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
+	require.NotNil(t, byName[ToolQuery])
+	assert.Nil(t, byName[ToolQuery].Meta["ui"])
+	require.NotNil(t, byName[ToolIllustrate])
+	assert.NotNil(t, byName[ToolIllustrate].Meta["ui"])
+}
+
+func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
+	statsJSON := json.RawMessage(`{
+		"storage": {"sizeBytes": 4096, "maxSizeBytes": 0},
+		"traces": {"traceCount": 2, "spanCount": 5, "serviceCount": 2, "errorCount": 1, "lastReceived": "1700000000000000000"},
+		"logs": {"logCount": 10, "errorCount": 2, "lastReceived": "1700000001000000000"},
+		"metrics": {"metricCount": 2, "dataPointCount": 18, "lastReceived": "1700000002000000000"},
+		"evals": {"runCount": 1, "caseCount": 20, "resultCount": 20, "errorCount": 1, "lastReceived": "1700000003000000000"},
+		"rejections": [{"signal": "traces", "kind": "invalid_span", "occurrences": 3}]
+	}`)
+	tracesJSON := json.RawMessage(`[
+		{"traceId": "00000000000000000000000000000001", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /checkout"}, "startTime": "1700000000000000000", "durationNs": "250000000", "spanCount": 3, "errorCount": 1},
+		{"traceId": "00000000000000000000000000000002", "hasRootSpan": true, "rootSpan": {"serviceName": "billing", "name": "POST /charge"}, "startTime": "1700000000000000000", "durationNs": "45000000", "spanCount": 1, "errorCount": 0}
+	]`)
+	metricsJSON := json.RawMessage(`[
+		{"metricRef": "11111111-2222-3333-4444-555555555555", "name": "http.server.requests", "unit": "{request}", "metricType": "Sum", "aggregationTemporality": "Cumulative", "serviceName": "checkout", "seriesCount": 2, "dataPointCount": 12},
+		{"metricRef": "66666666-7777-8888-9999-000000000000", "name": "billing.charges", "unit": "{charge}", "metricType": "Sum", "aggregationTemporality": "Delta", "serviceName": "billing", "seriesCount": 1, "dataPointCount": 6}
+	]`)
+	evalsJSON := json.RawMessage(`[
+		{"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "evaluation": "orca-bench", "name": "baseline", "model": "claude-sonnet", "caseCount": 20, "passRate": 0.85}
+	]`)
+
+	ds := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("getStats", []any{}): statsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                       tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                      metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                     evalsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                     tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                    metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5}):                                      evalsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):   tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):  metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}): evalsJSON,
+		},
+	}
+
+	ctx := context.Background()
+	srv := NewServer(ds)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	// Default empty arguments return all sections.
+	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolDiscover,
+		Arguments: map[string]any{},
+	})
+	require.NoError(t, err)
+	assert.False(t, res.IsError)
+	text := textFromCallResult(t, res)
+	assert.Contains(t, text, "2 traces, 5 spans, 1 errors (2 services)")
+	assert.Contains(t, text, "10 logs, 2 errors")
+	assert.Contains(t, text, "2 metrics, 18 datapoints")
+	assert.Contains(t, text, "1 runs, 20 cases, 1 errors")
+	assert.Contains(t, text, "traces/invalid_span (3)")
+	assert.Contains(t, text, "00000000000000000000000000000001 | checkout | POST /checkout | 250 ms, 3 spans, 1 error")
+	assert.Contains(t, text, "00000000000000000000000000000002 | billing | POST /charge | 45.0 ms, 1 span, 0 errors")
+	assert.Contains(t, text, "11111111-2222-3333-4444-555555555555 | http.server.requests (Sum, Cumulative, {request}) | checkout | 2 series, 12 datapoints")
+	assert.Contains(t, text, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee | orca-bench | baseline (claude-sonnet) | 20 cases, 85.0% pass")
+	assert.Contains(t, text, discoverNextLine)
+
+	// Case-insensitive serviceName filtering keeps only matching traces and metrics.
+	filteredRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolDiscover,
+		Arguments: map[string]any{"serviceName": "CHECKOUT", "limit": 5},
+	})
+	require.NoError(t, err)
+	assert.False(t, filteredRes.IsError)
+	filteredText := textFromCallResult(t, filteredRes)
+	assert.Contains(t, filteredText, "Recent traces (service: CHECKOUT):")
+	assert.Contains(t, filteredText, "00000000000000000000000000000001")
+	assert.NotContains(t, filteredText, "00000000000000000000000000000002")
+	assert.Contains(t, filteredText, "Metrics (service: CHECKOUT):")
+	assert.Contains(t, filteredText, "http.server.requests")
+	assert.NotContains(t, filteredText, "billing.charges")
+
+	// Valid nanosecond bounds forward normalized strings.
+	windowRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: ToolDiscover,
+		Arguments: map[string]any{
+			"startTime": "2023-11-14T22:13:20Z",
+			"endTime":   "2023-11-14T22:23:20Z",
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, windowRes.IsError)
+	assert.Contains(t, textFromCallResult(t, windowRes), "POST /checkout")
+
+	// Invalid startTime, endTime, and inverted bounds return crisp errors.
+	badCases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{name: "bad startTime", args: map[string]any{"startTime": "not-a-time"}, want: "startTime:"},
+		{name: "bad endTime", args: map[string]any{"endTime": "yesterday"}, want: "endTime:"},
+		{name: "start after end", args: map[string]any{"startTime": "2026-10-02T09:00:00Z", "endTime": "2026-10-02T08:00:00Z"}, want: "endTime must be greater than or equal to startTime"},
+		{name: "limit too low", args: map[string]any{"limit": 0}, want: "limit must be between 1 and 50"},
+		{name: "limit too high", args: map[string]any{"limit": 51}, want: "limit must be between 1 and 50"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, tc.args))
+			assert.True(t, res.IsError)
+			assert.Contains(t, textFromCallResult(t, res), tc.want)
+		})
+	}
+}
+
+func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
+	ctx := context.Background()
+	ds := &errStubDataSource{
+		stubDataSource: stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("query", map[string]any{"sql": "select service_name, count(*) as n from spans group by 1", "limit": uint64(25)}): json.RawMessage(`{
+					"columns": [{"name": "service_name", "type": "VARCHAR"}, {"name": "n", "type": "BIGINT"}],
+					"rows": [["checkout\nweb", 12], ["api", 3]],
+					"truncated": true
+				}`),
+				stubKey("query", map[string]any{"sql": "select trace_id from spans where 1 = 0", "limit": uint64(10)}): json.RawMessage(`{
+					"columns": [{"name": "trace_id", "type": "VARCHAR"}],
+					"rows": [],
+					"truncated": false
+				}`),
+			},
+		},
+		rpcErr: map[string]error{
+			stubKey("query", map[string]any{"sql": "select attributes->>'http.method' from spans", "limit": uint64(25)}):                   errors.New("Binder Error: Cannot cast VARIANT to VARCHAR"),
+			stubKey("query", map[string]any{"sql": "select * from spans where start_time >= '2026-10-02T08:00:00Z'", "limit": uint64(25)}): errors.New("Conversion Error: Could not convert string '2026-10-02T08:00:00Z' to UINT64"),
+			stubKey("query", map[string]any{"sql": "select 1; select 2", "limit": uint64(25)}):                                             errors.New("Parser Error: Cannot execute multiple statements"),
+			stubKey("query", map[string]any{"sql": "select * from nope", "limit": uint64(25)}):                                             errors.New("Catalog Error: Table with name nope does not exist!"),
+		},
+	}
+
+	// Aligned columns, control-character escaping, and truncation notice.
+	res := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{
+		"sql": "select service_name, count(*) as n from spans group by 1",
+	}))
+	assert.False(t, res.IsError)
+	text := textFromCallResult(t, res)
+	assert.Contains(t, text, "service_name   n ")
+	assert.Contains(t, text, "checkout\\nweb  12")
+	assert.Contains(t, text, "api            3 ")
+	assert.Contains(t, text, "[2 rows shown. Pass a higher limit (up to 500) or narrow with WHERE to see more.]")
+
+	// Zero rows render headers plus (0 rows).
+	emptyRes := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{
+		"sql":   "select trace_id from spans where 1 = 0",
+		"limit": 10,
+	}))
+	assert.False(t, emptyRes.IsError)
+	emptyText := textFromCallResult(t, emptyRes)
+	assert.Contains(t, emptyText, "trace_id")
+	assert.Contains(t, emptyText, "--------")
+	assert.Contains(t, emptyText, "(0 rows)")
+
+	// Validation bounds on sql and limit.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{name: "blank sql", args: map[string]any{"sql": "   "}, want: "sql must be a non-empty string"},
+		{name: "limit zero", args: map[string]any{"sql": "select 1", "limit": 0}, want: "limit must be between 1 and 500"},
+		{name: "limit too high", args: map[string]any{"sql": "select 1", "limit": 501}, want: "limit must be between 1 and 500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badRes := handleQueryTelemetry(ctx, ds, mustJSON(t, tc.args))
+			assert.True(t, badRes.IsError)
+			assert.Contains(t, textFromCallResult(t, badRes), tc.want)
+		})
+	}
+
+	// Targeted DuckDB recovery hints.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "VARIANT hint",
+			sql:  "select attributes->>'http.method' from spans",
+			want: []string{"otel_value_text(attributes['key'])", "otel://guide"},
+		},
+		{
+			name: "timestamp mismatch hint",
+			sql:  "select * from spans where start_time >= '2026-10-02T08:00:00Z'",
+			want: []string{"epoch_ns(timestamptz", "otel://guide"},
+		},
+		{
+			name: "multiple statements hint",
+			sql:  "select 1; select 2",
+			want: []string{"one SELECT, SHOW, or DESCRIBE", "otel://guide"},
+		},
+		{
+			name: "missing table hint lists core and eval tables",
+			sql:  "select * from nope",
+			want: []string{"spans, logs, metrics", "eval_experiments, eval_cases, eval_results, eval_grades, eval_steps", "otel://guide"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errRes := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{"sql": tc.sql}))
+			assert.True(t, errRes.IsError)
+			errText := textFromCallResult(t, errRes)
+			for _, sub := range tc.want {
+				assert.Contains(t, errText, sub)
+			}
+		})
+	}
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	require.NoError(t, err)
+	return raw
 }
