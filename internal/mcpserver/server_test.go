@@ -50,12 +50,15 @@ func TestDecodeAndValidateSpecKitchenSink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, spec.Version)
 	assert.Equal(t, ModeTabs, spec.Mode)
-	require.Len(t, spec.Blocks, 3)
+	require.Len(t, spec.Blocks, 4)
 	assert.Equal(t, KindTraceWaterfall, spec.Blocks[0].Kind)
 	assert.Equal(t, KindTraceWaterfall, spec.Blocks[1].Kind)
 	assert.Equal(t, "0000000000000001", spec.Blocks[1].TraceOverlay.FocusSpanID)
 	assert.Equal(t, []string{"0000000000000002"}, spec.Blocks[1].TraceOverlay.HighlightSpanIDs)
 	assert.Equal(t, []string{"error.type", "server.address"}, spec.Blocks[1].TraceOverlay.Fields)
+	assert.Equal(t, KindMetricChart, spec.Blocks[2].Kind)
+	assert.Equal(t, "11111111-2222-3333-4444-555555555555", spec.Blocks[2].MetricRef.MetricRef)
+	assert.Equal(t, MetricViewHeatmap, spec.Blocks[2].MetricOverlay.View)
 }
 
 func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
@@ -114,6 +117,26 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"trace_waterfall","ref":{"traceId":"00000000000000000000000000000001"},"overlay":{"fields":["error.type","  "]}}]}`,
 			wantHint: `trace_waterfall expects ref:`,
 		},
+		{
+			name:     "invalid metricRef UUID",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"not-a-uuid"}}]}`,
+			wantHint: `otel-desktop-viewer metrics --all-time`,
+		},
+		{
+			name:     "metric endTime before startTime",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"11111111-2222-3333-4444-555555555555","startTime":"2026-10-02T09:00:00Z","endTime":"2026-10-02T08:00:00Z"}}]}`,
+			wantHint: `metric_chart expects ref:`,
+		},
+		{
+			name:     "too many metric seriesRefs",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"11111111-2222-3333-4444-555555555555","seriesRefs":["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000003","00000000-0000-0000-0000-000000000004","00000000-0000-0000-0000-000000000005","00000000-0000-0000-0000-000000000006","00000000-0000-0000-0000-000000000007","00000000-0000-0000-0000-000000000008","00000000-0000-0000-0000-000000000009","00000000-0000-0000-0000-000000000010","00000000-0000-0000-0000-000000000011"]}}]}`,
+			wantHint: `metric_chart expects ref:`,
+		},
+		{
+			name:     "invalid metric overlay view",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"11111111-2222-3333-4444-555555555555"},"overlay":{"view":"pie"}}]}`,
+			wantHint: `allowed views: "values", "rate", "heatmap", "histogram"`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -130,11 +153,46 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	trace1 := "00000000000000000000000000000001"
 	trace2 := "00000000000000000000000000000002"
+	metricRef := "11111111-2222-3333-4444-555555555555"
+	series1 := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1"
 	ds := &stubDataSource{
 		arrow: map[string][]byte{
 			stubKey("getTraceView", []any{trace1}):         []byte("fake-arrow-trace-1"),
 			stubKey("getTraceView", []any{trace2}):         []byte("fake-arrow-trace-2"),
 			stubKey("getTraceLogSummaries", []any{trace2}): []byte("fake-arrow-logs-2"),
+			stubKey("getMetricView", map[string]any{
+				"metricRef":            metricRef,
+				"startTime":            nil,
+				"endTime":              nil,
+				"targetBuckets":        heatmapBucketTarget,
+				"quantiles":            defaultHistogramQuantiles,
+				"tzOffsetNs":           int64(0),
+				"viewBuckets":          scalarViewBuckets,
+				"sparklineBuckets":     int64(0),
+				"datapointSeriesRefs":  []string{series1},
+				"datapointSeriesLimit": int64(1),
+			}): []byte("fake-arrow-metric-view"),
+			stubKey("getMetricAggregateView", map[string]any{
+				"metricRef":          metricRef,
+				"startTime":          nil,
+				"endTime":            nil,
+				"targetBuckets":      heatmapBucketTarget,
+				"seriesRefs":         []string{series1},
+				"quantiles":          defaultHistogramQuantiles,
+				"tzOffsetNs":         int64(0),
+				"viewBuckets":        scalarViewBuckets,
+				"selectedSeriesRefs": []string{},
+			}): []byte("fake-arrow-metric-agg"),
+			stubKey("getMetricAggregateView", map[string]any{
+				"metricRef":     metricRef,
+				"startTime":     nil,
+				"endTime":       nil,
+				"targetBuckets": int64(1),
+				"seriesRefs":    []string{series1},
+				"quantiles":     defaultHistogramQuantiles,
+				"tzOffsetNs":    int64(0),
+				"viewBuckets":   int64(0),
+			}): []byte("fake-arrow-metric-summary"),
 		},
 		rpc: map[string]json.RawMessage{
 			stubKey("getTraceOverview", []any{trace1}): json.RawMessage(`{
@@ -142,6 +200,15 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 			}`),
 			stubKey("getTraceOverview", []any{trace2}): json.RawMessage(`{
 				"trace": {"traceId":"` + trace2 + `","spanCount":5,"logCount":2,"startTime":"2000","durationNs":"800000000"}
+			}`),
+			stubKey("getMetric", []any{metricRef}): json.RawMessage(`{
+				"metricRef":"` + metricRef + `",
+				"name":"http.server.request.duration",
+				"unit":"ms",
+				"metricType":"Histogram",
+				"aggregationTemporalityCode":1,
+				"resource":{"attributes":{"service.name":"checkout"}},
+				"series":[{"seriesRef":"` + series1 + `","datapointCount":42}]
 			}`),
 		},
 	}
@@ -152,7 +219,7 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	require.NoError(t, err)
 
 	resolved := NewResolver(ds, nil, defaultMaxInlineBytes).Resolve(context.Background(), spec)
-	require.Len(t, resolved.Blocks, 3)
+	require.Len(t, resolved.Blocks, 4)
 
 	// Block 1: baseline trace_waterfall
 	b1 := resolved.Blocks[0]
@@ -169,15 +236,28 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-trace-2")), b2.TraceWaterfall.TraceFrame)
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-logs-2")), b2.TraceWaterfall.LogsFrame)
 
-	// Block 3: missing trace degrades cleanly to empty
+	// Block 3: histogram metric_chart with bucketed and whole-window aggregates
 	b3 := resolved.Blocks[2]
-	assert.Equal(t, StatusEmpty, b3.Status)
-	assert.Contains(t, b3.Notice, "not found")
+	assert.Equal(t, StatusOK, b3.Status)
+	require.NotNil(t, b3.MetricChart)
+	assert.Equal(t, EncodingArrowBase64, b3.MetricChart.Encoding)
+	assert.Equal(t, "http.server.request.duration", b3.MetricChart.Name)
+	assert.Equal(t, "checkout", b3.MetricChart.ServiceName)
+	assert.Equal(t, "Delta", b3.MetricChart.AggregationTemporality)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-metric-view")), b3.MetricChart.MetricFrame)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-metric-agg")), b3.MetricChart.AggregateFrame)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-metric-summary")), b3.MetricChart.AggregateSummaryFrame)
+
+	// Block 4: missing trace degrades cleanly to empty
+	b4 := resolved.Blocks[3]
+	assert.Equal(t, StatusEmpty, b4.Status)
+	assert.Contains(t, b4.Notice, "not found")
 
 	fallback := FormatFallbackText(resolved)
-	assert.Contains(t, fallback, "Checkout latency regression (tabs, 3 blocks)")
+	assert.Contains(t, fallback, "Checkout latency regression (tabs, 4 blocks)")
 	assert.Contains(t, fallback, "3 spans, 200 ms")
 	assert.Contains(t, fallback, "5 spans, 800 ms, 2 logs, 1 highlighted")
+	assert.Contains(t, fallback, "http.server.request.duration (Histogram, Delta, ms), checkout, 1 series, 42 datapoints, view: heatmap")
 	assert.Contains(t, fallback, "empty:")
 }
 
@@ -277,4 +357,89 @@ func TestServerSpillCacheAndFetchArrowFrame(t *testing.T) {
 	fetchSpanMap, ok := fetchSpanRes.StructuredContent.(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, base64.StdEncoding.EncodeToString(payload), fetchSpanMap["frame"])
+}
+
+func TestResolveScalarMetricChartWithSpillAndBounds(t *testing.T) {
+	metricRef := "22222222-3333-4444-5555-666666666666"
+	series1 := "bbbbbbbb-0000-0000-0000-000000000001"
+	series2 := "bbbbbbbb-0000-0000-0000-000000000002"
+	metricPayload := []byte("scalar-metric-arrow-bytes-exceeding-inline-budget")
+	aggPayload := []byte("scalar-aggregate-arrow-bytes")
+
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("getMetricView", map[string]any{
+				"metricRef":            metricRef,
+				"startTime":            "1700000000000000000",
+				"endTime":              "1700000600000000000",
+				"targetBuckets":        metricBucketTarget,
+				"tzOffsetNs":           int64(0),
+				"viewBuckets":          scalarViewBuckets,
+				"sparklineBuckets":     int64(0),
+				"datapointSeriesRefs":  []string{series1, series2},
+				"datapointSeriesLimit": int64(2),
+			}): metricPayload,
+			stubKey("getMetricAggregateView", map[string]any{
+				"metricRef":          metricRef,
+				"startTime":          "1700000000000000000",
+				"endTime":            "1700000600000000000",
+				"targetBuckets":      heatmapBucketTarget,
+				"seriesRefs":         []string{series1, series2},
+				"quantiles":          defaultHistogramQuantiles,
+				"tzOffsetNs":         int64(0),
+				"viewBuckets":        scalarViewBuckets,
+				"selectedSeriesRefs": []string{},
+			}): aggPayload,
+		},
+		rpc: map[string]json.RawMessage{
+			stubKey("getMetric", []any{metricRef}): json.RawMessage(`{
+				"metricRef":"` + metricRef + `",
+				"name":"http.server.requests",
+				"unit":"{request}",
+				"metricType":"Sum",
+				"aggregationTemporalityCode":2,
+				"isMonotonic":true,
+				"resource":{"attributes":{"service.name":"api-gateway"}},
+				"series":[
+					{"seriesRef":"` + series1 + `","datapointCount":10},
+					{"seriesRef":"` + series2 + `","datapointCount":15}
+				]
+			}`),
+		},
+	}
+
+	rawSpec := json.RawMessage(`{
+		"version": 1,
+		"title": "Request rate",
+		"blocks": [{
+			"kind": "metric_chart",
+			"ref": {
+				"metricRef": "22222222333344445555666666666666",
+				"startTime": "1700000000000000000",
+				"endTime": "1700000600000000000"
+			},
+			"overlay": {"view": "rate"}
+		}]
+	}`)
+	spec, err := DecodeAndValidateSpec(rawSpec)
+	require.NoError(t, err)
+	assert.Equal(t, metricRef, spec.Blocks[0].MetricRef.MetricRef)
+
+	cache := newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
+	resolved := NewResolver(ds, cache, 16).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 1)
+	b := resolved.Blocks[0]
+	assert.Equal(t, StatusOK, b.Status)
+	require.NotNil(t, b.MetricChart)
+	assert.Equal(t, EncodingArrowHandle, b.MetricChart.Encoding)
+	assert.NotEmpty(t, b.MetricChart.MetricHandleID)
+	assert.NotEmpty(t, b.MetricChart.AggregateHandleID)
+	assert.Empty(t, b.MetricChart.AggregateSummaryHandleID)
+
+	gotMetric, ok := cache.Get(b.MetricChart.MetricHandleID)
+	require.True(t, ok)
+	assert.Equal(t, metricPayload, gotMetric)
+	gotAgg, ok := cache.Get(b.MetricChart.AggregateHandleID)
+	require.True(t, ok)
+	assert.Equal(t, aggPayload, gotAgg)
 }

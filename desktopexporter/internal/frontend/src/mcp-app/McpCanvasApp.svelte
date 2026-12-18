@@ -7,6 +7,7 @@
   import { createReadonlyTimeContext } from '@/contexts/time-context.svelte'
   import { setThemeMode } from '@/state/theme.svelte'
   import TraceWaterfallBlock from './TraceWaterfallBlock.svelte'
+  import MetricChartBlock from './MetricChartBlock.svelte'
   import {
     isArrowFrameResponse,
     isResolvedIllustration,
@@ -212,6 +213,20 @@
             onInspectSpan={inspectSpan}
             onToggleAttachContext={toggleAttachContext}
           />
+        {:else if block.kind === 'metric_chart' && block.metricChart}
+          <MetricChartBlock
+            data={block.metricChart}
+            overlay={block.overlay}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
+            onFetchArrowFrame={fetchArrowFrame}
+            onToggleAttachContext={toggleAttachContext}
+          />
         {/if}
       </section>
     {/each}
@@ -230,7 +245,11 @@
         bare
         tabs={illustration.blocks.map((block, index) => ({
           id: block.id,
-          label: block.title || `Trace ${index + 1}`,
+          label:
+            block.title ||
+            (block.kind === 'metric_chart'
+              ? block.metricChart?.name || `Metric ${index + 1}`
+              : `Trace ${index + 1}`),
         }))}
         activeID={activeBlock?.id ?? ''}
         onSelect={id => {
@@ -298,7 +317,10 @@
   }
 
   .mcp-canvas :global(.anchor-popover),
-  .mcp-canvas :global(.popover-surface) {
+  .mcp-canvas :global(.popover-surface),
+  .mcp-canvas :global(.chart-selection-legend),
+  .mcp-canvas :global(.chart-hover-card),
+  .mcp-canvas :global(.chart-keyboard-readout) {
     background-color: var(--color-background-primary, var(--mcp-solid-panel));
   }
 

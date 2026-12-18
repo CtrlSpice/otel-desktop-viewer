@@ -26,6 +26,16 @@
       }
     },
     {
+      "kind": "metric_chart",
+      "title": "Checkout request latency",
+      "ref": {
+        "metricRef": "11111111-2222-3333-4444-555555555555"
+      },
+      "overlay": {
+        "view": "heatmap"
+      }
+    },
+    {
       "kind": "trace_waterfall",
       "title": "Pruned trace",
       "ref": {

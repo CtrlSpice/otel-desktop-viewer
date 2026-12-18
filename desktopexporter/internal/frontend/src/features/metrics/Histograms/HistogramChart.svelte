@@ -936,6 +936,10 @@
             <ChartSelectionLegend
               timestamp={formatBucketRange(pinnedBucket)}
               rows={valuePinLegendRows}
+              onClear={() => {
+                pinnedBucketKey = null
+                onClearSelection?.()
+              }}
             />
           </div>
         </ChartSticky>
