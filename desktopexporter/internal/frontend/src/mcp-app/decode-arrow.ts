@@ -2,8 +2,11 @@ import { tableFromIPC } from 'apache-arrow'
 import { ArrowFrame } from '@/services/arrow/arrow-data'
 import { traceData, traceWaterfallData } from '@/services/arrow/arrow-traces'
 import { traceLogSummary } from '@/services/arrow/arrow-summaries'
+import { metricAggregateView, metricView } from '@/services/arrow/arrow-metrics'
 import { rowViews } from '@/services/arrow/arrow-values'
 import type {
+  MetricAggregateViewData,
+  MetricViewData,
   SpanData,
   TraceLogSummary,
   TraceWaterfallData,
@@ -18,23 +21,33 @@ export function decodeBase64ToBytes(encoded: string): Uint8Array {
   return out
 }
 
+function frameFromBase64(encoded: string): ArrowFrame {
+  const bytes = decodeBase64ToBytes(encoded)
+  const table = tableFromIPC(bytes)
+  return new ArrowFrame(table)
+}
+
 export function decodeTraceWaterfallBase64(
   encoded: string
 ): TraceWaterfallData {
-  const bytes = decodeBase64ToBytes(encoded)
-  const table = tableFromIPC(bytes)
-  return traceWaterfallData(new ArrowFrame(table))
+  return traceWaterfallData(frameFromBase64(encoded))
 }
 
 export function decodeTraceLogsBase64(encoded: string): TraceLogSummary[] {
-  const bytes = decodeBase64ToBytes(encoded)
-  const table = tableFromIPC(bytes)
-  return rowViews(new ArrowFrame(table), traceLogSummary)
+  return rowViews(frameFromBase64(encoded), traceLogSummary)
 }
 
 export function decodeSpanBase64(encoded: string): SpanData | null {
-  const bytes = decodeBase64ToBytes(encoded)
-  const table = tableFromIPC(bytes)
-  const frame = new ArrowFrame(table)
+  const frame = frameFromBase64(encoded)
   return frame.length ? (traceData(frame).spans[0]?.spanData ?? null) : null
+}
+
+export function decodeMetricViewBase64(encoded: string): MetricViewData {
+  return metricView(frameFromBase64(encoded))
+}
+
+export function decodeMetricAggregateBase64(
+  encoded: string
+): MetricAggregateViewData {
+  return metricAggregateView(frameFromBase64(encoded))
 }

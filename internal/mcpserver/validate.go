@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 // ValidationError carries a crisp error message plus a targeted recovery hint
@@ -26,8 +30,9 @@ func (e *ValidationError) Error() string {
 }
 
 const (
-	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall"`
+	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall", "metric_chart"`
 	traceWaterfallHint = `trace_waterfall expects ref: {"traceId": "<32-hex>", "includeLogs": bool?} and optional overlay: {"focusSpanId": "<16-hex>", "highlightSpanIds": ["<16-hex>", ...], "fields": ["<field-or-attr-key>", ...]} (at most 6 fields)`
+	metricChartHint    = `metric_chart expects ref: {"metricRef": "<uuid>", "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "seriesRefs": ["<uuid>", ...]?} (at most 10 seriesRefs) and optional overlay: {"view": "values"|"rate"|"heatmap"|"histogram"}`
 )
 
 // DecodeAndValidateSpec strictly decodes raw JSON into an IllustrationSpec,
@@ -236,11 +241,105 @@ func validateBlock(index int, block *BlockSpec) error {
 		}
 		return nil
 
+	case KindMetricChart:
+		var ref MetricChartRef
+		if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+			return &ValidationError{
+				Field:   prefix + ".ref",
+				Message: err.Error(),
+				Hint:    metricChartHint,
+			}
+		}
+		metricRef, err := normalizeUUIDID(ref.MetricRef)
+		if err != nil {
+			return &ValidationError{
+				Field:   prefix + ".ref.metricRef",
+				Message: err.Error(),
+				Hint:    `run "otel-desktop-viewer metrics --all-time" to find a valid metricRef UUID`,
+			}
+		}
+		ref.MetricRef = metricRef
+
+		startStr, startNs, err := normalizeTimestampBound(ref.StartTime)
+		if err != nil {
+			return &ValidationError{
+				Field:   prefix + ".ref.startTime",
+				Message: err.Error(),
+				Hint:    metricChartHint,
+			}
+		}
+		ref.StartTime = startStr
+
+		endStr, endNs, err := normalizeTimestampBound(ref.EndTime)
+		if err != nil {
+			return &ValidationError{
+				Field:   prefix + ".ref.endTime",
+				Message: err.Error(),
+				Hint:    metricChartHint,
+			}
+		}
+		ref.EndTime = endStr
+		if ref.StartTime != "" && ref.EndTime != "" && startNs > endNs {
+			return &ValidationError{
+				Field:   prefix + ".ref.endTime",
+				Message: "endTime must be greater than or equal to startTime",
+				Hint:    metricChartHint,
+			}
+		}
+
+		if len(ref.SeriesRefs) > MaxMetricSeriesRefs {
+			return &ValidationError{
+				Field:   prefix + ".ref.seriesRefs",
+				Message: fmt.Sprintf("at most %d seriesRefs allowed (got %d)", MaxMetricSeriesRefs, len(ref.SeriesRefs)),
+				Hint:    metricChartHint,
+			}
+		}
+		if len(ref.SeriesRefs) > 0 {
+			seenSeries := make(map[string]struct{}, len(ref.SeriesRefs))
+			cleanedSeries := make([]string, 0, len(ref.SeriesRefs))
+			for j, rawSeries := range ref.SeriesRefs {
+				seriesID, err := normalizeUUIDID(rawSeries)
+				if err != nil {
+					return &ValidationError{
+						Field:   fmt.Sprintf("%s.ref.seriesRefs[%d]", prefix, j),
+						Message: err.Error(),
+						Hint:    metricChartHint,
+					}
+				}
+				if _, dup := seenSeries[seriesID]; !dup {
+					seenSeries[seriesID] = struct{}{}
+					cleanedSeries = append(cleanedSeries, seriesID)
+				}
+			}
+			ref.SeriesRefs = cleanedSeries
+		}
+		block.MetricRef = &ref
+
+		if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+			var overlay MetricChartOverlay
+			if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+				return &ValidationError{
+					Field:   prefix + ".overlay",
+					Message: err.Error(),
+					Hint:    metricChartHint,
+				}
+			}
+			if !isValidMetricView(overlay.View) {
+				return &ValidationError{
+					Field:   prefix + ".overlay.view",
+					Message: fmt.Sprintf("unsupported view %q", overlay.View),
+					Hint:    `allowed views: "values", "rate", "heatmap", "histogram"`,
+				}
+			}
+			block.MetricOverlay = &overlay
+		}
+		return nil
+
 	default:
 		return &ValidationError{
 			Field:   prefix + ".kind",
 			Message: fmt.Sprintf("unsupported block kind %q", block.Kind),
-			Hint:    `allowed kinds: "trace_waterfall". Read resource "otel://ir-guide" for examples`,
+			Hint:    `allowed kinds: "trace_waterfall", "metric_chart". Read resource "otel://ir-guide" for examples`,
 		}
 	}
 }
@@ -249,9 +348,63 @@ func hintForKind(kind BlockKind) string {
 	switch kind {
 	case KindTraceWaterfall:
 		return traceWaterfallHint
+	case KindMetricChart:
+		return metricChartHint
 	default:
 		return rootHint
 	}
+}
+
+func isValidMetricView(v MetricChartViewMode) bool {
+	switch v {
+	case "", MetricViewValues, MetricViewRate, MetricViewHeatmap, MetricViewHistogram:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeUUIDID(raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if len(cleaned) != 32 && len(cleaned) != 36 {
+		return "", fmt.Errorf("expected 32-char hex or dashed UUID, got %d chars", len(cleaned))
+	}
+	id, err := uuid.Parse(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("must be a valid UUID: %w", err)
+	}
+	return id.String(), nil
+}
+
+func normalizeTimestampBound(raw string) (string, uint64, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", 0, nil
+	}
+	isDigits := true
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] < '0' || cleaned[i] > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if isDigits {
+		parsed, err := strconv.ParseUint(cleaned, 10, 64)
+		if err != nil {
+			return "", 0, fmt.Errorf("invalid nanosecond timestamp %q: %w", cleaned, err)
+		}
+		return strconv.FormatUint(parsed, 10), parsed, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, cleaned)
+	if err != nil {
+		return "", 0, fmt.Errorf("must be unsigned Unix nanoseconds or RFC3339 timestamp: %w", err)
+	}
+	ns := t.UnixNano()
+	if ns < 0 {
+		return "", 0, errors.New("timestamp must not be before Unix epoch")
+	}
+	u := uint64(ns)
+	return strconv.FormatUint(u, 10), u, nil
 }
 
 func isValidTone(t Tone) bool {

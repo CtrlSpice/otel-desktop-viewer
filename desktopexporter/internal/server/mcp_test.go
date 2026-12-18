@@ -2,17 +2,20 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
@@ -150,4 +153,135 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	decodedSpanArrow, err := base64.StdEncoding.DecodeString(spanFrame)
 	require.NoError(t, err)
 	assert.NotEmpty(t, decodedSpanArrow)
+}
+
+func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	// Scalar Sum with two series.
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("http.server.requests")
+	sumMetric.SetUnit("{request}")
+	sum := sumMetric.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	for i := range 3 {
+		for _, route := range []string{"/checkout", "/cart"} {
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + uint64(i+1)*60_000_000_000))
+			dp.SetIntValue(int64((i + 1) * 20))
+			dp.Attributes().PutStr("http.route", route)
+		}
+	}
+
+	// Histogram with explicit buckets.
+	histMetric := sm.Metrics().AppendEmpty()
+	histMetric.SetName("http.server.request.duration")
+	histMetric.SetUnit("ms")
+	hist := histMetric.SetEmptyHistogram()
+	hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	for i := range 3 {
+		dp := hist.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + uint64(i)*60_000_000_000))
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + uint64(i+1)*60_000_000_000))
+		dp.ExplicitBounds().FromRaw([]float64{50, 100, 250})
+		dp.BucketCounts().FromRaw([]uint64{4, 8, 3, 1})
+		dp.SetCount(16)
+		dp.SetSum(1620)
+		dp.SetMin(12)
+		dp.SetMax(310)
+		dp.Attributes().PutStr("http.route", "/checkout")
+	}
+
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(context.Background(), conn, md)
+	}))
+
+	// Look up minted metricRefs from the store via SQL in test.
+	var sumRef, histRef string
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRow(`select id::varchar from metrics where name = 'http.server.requests'`).Scan(&sumRef); err != nil {
+			return err
+		}
+		return db.QueryRow(`select id::varchar from metrics where name = 'http.server.request.duration'`).Scan(&histRef)
+	}))
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: testServer.URL + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolIllustrate,
+		Arguments: map[string]any{
+			"version": 1,
+			"title":   "Checkout traffic and latency",
+			"mode":    "tabs",
+			"blocks": []any{
+				map[string]any{
+					"kind":    "metric_chart",
+					"title":   "Request rate",
+					"ref":     map[string]any{"metricRef": sumRef},
+					"overlay": map[string]any{"view": "rate"},
+				},
+				map[string]any{
+					"kind":    "metric_chart",
+					"title":   "Latency heatmap",
+					"ref":     map[string]any{"metricRef": histRef},
+					"overlay": map[string]any{"view": "heatmap"},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, callRes.IsError)
+
+	rawSC, err := json.Marshal(callRes.StructuredContent)
+	require.NoError(t, err)
+	var resolved mcpserver.ResolvedIllustration
+	require.NoError(t, json.Unmarshal(rawSC, &resolved))
+	require.Len(t, resolved.Blocks, 2)
+
+	// Block 1: scalar Sum with 2 series has both metricFrame and aggregateFrame.
+	bSum := resolved.Blocks[0]
+	require.Equal(t, mcpserver.StatusOK, bSum.Status, "sum notice: %s", bSum.Notice)
+	require.NotNil(t, bSum.MetricChart)
+	assert.Equal(t, "http.server.requests", bSum.MetricChart.Name)
+	assert.Equal(t, "Sum", bSum.MetricChart.MetricType)
+	assert.Equal(t, "Cumulative", bSum.MetricChart.AggregationTemporality)
+	assert.Equal(t, "checkout", bSum.MetricChart.ServiceName)
+	assert.Equal(t, 2, bSum.MetricChart.SeriesCount)
+	decodedSum, err := base64.StdEncoding.DecodeString(bSum.MetricChart.MetricFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, decodedSum)
+	decodedSumAgg, err := base64.StdEncoding.DecodeString(bSum.MetricChart.AggregateFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, decodedSumAgg)
+
+	// Block 2: Histogram has metricFrame, bucketed aggregateFrame, and whole-window aggregateSummaryFrame.
+	bHist := resolved.Blocks[1]
+	assert.Equal(t, mcpserver.StatusOK, bHist.Status)
+	require.NotNil(t, bHist.MetricChart)
+	assert.Equal(t, "http.server.request.duration", bHist.MetricChart.Name)
+	assert.Equal(t, "Histogram", bHist.MetricChart.MetricType)
+	assert.Equal(t, "Delta", bHist.MetricChart.AggregationTemporality)
+	decodedHist, err := base64.StdEncoding.DecodeString(bHist.MetricChart.MetricFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, decodedHist)
+	decodedHistAgg, err := base64.StdEncoding.DecodeString(bHist.MetricChart.AggregateFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, decodedHistAgg)
+	decodedHistSummary, err := base64.StdEncoding.DecodeString(bHist.MetricChart.AggregateSummaryFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, decodedHistSummary)
 }

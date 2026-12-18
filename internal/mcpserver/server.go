@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -25,6 +26,14 @@ type Option func(*config)
 type config struct {
 	version        string
 	maxInlineBytes int
+	useLocalTZ     bool
+}
+
+// WithLocalTimezone aligns store-side metric buckets to the viewer host's local timezone.
+func WithLocalTimezone() Option {
+	return func(c *config) {
+		c.useLocalTZ = true
+	}
 }
 
 // WithVersion sets the MCP implementation version reported during initialize.
@@ -58,6 +67,14 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 
 	cache := newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
 	resolver := NewResolver(ds, cache, cfg.maxInlineBytes)
+	if cfg.useLocalTZ {
+		_, offsetSec := time.Now().Zone()
+		tzName := time.Local.String()
+		if tzName == "Local" || tzName == "UTC" {
+			tzName = ""
+		}
+		resolver.SetTimezone(tzName, int64(offsetSec)*1_000_000_000)
+	}
 
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "otel-desktop-viewer",
@@ -134,7 +151,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:         ToolIllustrate,
 		Title:        "Illustrate Telemetry",
-		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall) backed by DuckDB. Pass trace IDs and optional highlights; never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
+		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart) backed by DuckDB. Pass trace IDs or metric refs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
 		InputSchema:  illustrateInputSchema,
 		OutputSchema: illustrateOutputSchema,
 		Meta: mcp.Meta{

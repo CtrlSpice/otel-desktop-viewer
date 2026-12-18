@@ -1,6 +1,6 @@
 ---
 name: otel
-description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with OTel Desktop Viewer, and render deterministic trace waterfalls inline in chat via illustrate_telemetry.
+description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with OTel Desktop Viewer, and render deterministic trace waterfalls and metric charts inline in chat via illustrate_telemetry.
 ---
 
 # Inspect and illustrate telemetry with OTel Desktop Viewer
@@ -22,11 +22,11 @@ Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by c
 
 ## Inline visuals (`illustrate_telemetry`)
 
-Keep prose, log excerpts, and Markdown tables in chat. Call `illustrate_telemetry` (`version: 1`, `mode: "stack" | "tabs"`) when a visual shows structure or timing better than text, such as trace waterfalls, critical paths, or before/after trace tabs.
+Keep prose, log excerpts, and Markdown tables in chat. Call `illustrate_telemetry` (`version: 1`, `mode: "stack" | "tabs"`) when a visual shows structure, timing, or distributions better than text, such as trace waterfalls, rate spikes, latency heatmaps, or before/after tabs.
 
-- Pass `kind: "trace_waterfall"` with `ref: {"traceId": "<32-hex>", "includeLogs": true}`.
-- Use `overlay.highlightSpanIds` to spotlight key spans and optional `overlay.fields` (at most 6 keys) to surface specific span or resource attributes when the user clicks a span.
-- Waterfall table columns stay focused on `name` and timeline bars. Read MCP resource `otel://ir-guide` when you need the full IR schema.
+- Pass `kind: "trace_waterfall"` with `ref: {"traceId": "<32-hex>", "includeLogs": true}`. Use `overlay.highlightSpanIds` to spotlight key spans and optional `overlay.fields` (at most 6 keys) to surface specific span or resource attributes when the user clicks a span.
+- Pass `kind: "metric_chart"` with `ref: {"metricRef": "<uuid>", "startTime"?: "<ns-or-rfc3339>", "endTime"?: "<ns-or-rfc3339>", "seriesRefs"?: ["<uuid>"]}` (at most 10 series). Use optional `overlay.view` (`"values"`, `"rate"`, `"heatmap"`, or `"histogram"`) to open directly on the relevant chart tab.
+- Discover `metricRef` with `otel-desktop-viewer metrics --all-time`. Read MCP resource `otel://ir-guide` when you need the full IR schema.
 
 ## Core rules
 

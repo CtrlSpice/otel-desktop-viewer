@@ -1060,7 +1060,26 @@
               variant="columns"
               timestamp={columnSelectionTimestamp}
               rowColumns={columnSelectionRowColumns}
+              metaRows={selectedCell
+                ? [
+                    {
+                      label: 'bucket',
+                      valueText: `${selectedCell.bucketLabel}${
+                        selectedCell.bucketLabel !== 'all values' &&
+                        unit.trim() &&
+                        unit.trim() !== '1'
+                          ? ` ${unit.trim()}`
+                          : ''
+                      }`,
+                    },
+                    {
+                      label: 'count',
+                      valueText: formatMetricCount(selectedCell.count),
+                    },
+                  ]
+                : []}
               onDismiss={onClearSelection ? dismissSelection : undefined}
+              onClear={onClearSelection ? dismissSelection : undefined}
             >
               {#snippet leading()}
                 {#if selectedCell}

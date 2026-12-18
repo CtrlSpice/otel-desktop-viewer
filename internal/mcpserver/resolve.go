@@ -10,6 +10,15 @@ import (
 	"strings"
 )
 
+const (
+	metricBucketTarget       int64 = 500
+	heatmapBucketTarget      int64 = 100
+	scalarViewBuckets        int64 = 120
+	defaultVisibleTimeseries       = 10
+)
+
+var defaultHistogramQuantiles = []float64{0.5, 0.95, 0.99}
+
 type traceOverviewPayload struct {
 	Trace struct {
 		TraceID    string `json:"traceId"`
@@ -20,11 +29,35 @@ type traceOverviewPayload struct {
 	} `json:"trace"`
 }
 
+type metricMetaPayload struct {
+	MetricRef                  string `json:"metricRef"`
+	Name                       string `json:"name"`
+	Description                string `json:"description"`
+	Unit                       string `json:"unit"`
+	MetricType                 string `json:"metricType"`
+	AggregationTemporalityCode int    `json:"aggregationTemporalityCode"`
+	IsMonotonic                *bool  `json:"isMonotonic"`
+	Resource                   struct {
+		Attributes json.RawMessage `json:"attributes"`
+	} `json:"resource"`
+	Series []struct {
+		SeriesRef      string      `json:"seriesRef"`
+		DatapointCount json.Number `json:"datapointCount"`
+	} `json:"series"`
+}
+
 // Resolver hydrates Authoring IR into Resolved IR using a DataSource.
 type Resolver struct {
 	ds             DataSource
 	cache          *arrowCache
 	maxInlineBytes int
+	tzName         string
+	tzOffsetNs     int64
+}
+
+func (r *Resolver) SetTimezone(tzName string, tzOffsetNs int64) {
+	r.tzName = strings.TrimSpace(tzName)
+	r.tzOffsetNs = tzOffsetNs
 }
 
 func NewResolver(ds DataSource, cache *arrowCache, maxInlineBytes int) *Resolver {
@@ -54,6 +87,8 @@ func (r *Resolver) Resolve(ctx context.Context, spec *IllustrationSpec) *Resolve
 		switch spec.Blocks[i].Kind {
 		case KindTraceWaterfall:
 			out.Blocks[i] = r.resolveTraceWaterfall(ctx, blockID, &spec.Blocks[i], &remainingInline)
+		case KindMetricChart:
+			out.Blocks[i] = r.resolveMetricChart(ctx, blockID, &spec.Blocks[i], &remainingInline)
 		default:
 			out.Blocks[i] = ResolvedBlock{
 				ID:      blockID,
@@ -151,6 +186,312 @@ func (r *Resolver) resolveTraceWaterfall(
 	block.TraceWaterfall = data
 	block.Summary = formatTraceSummary(ref.TraceID, spanCount, logCount, durationNs, spec.TraceOverlay)
 	return block
+}
+
+func (r *Resolver) resolveMetricChart(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+	remainingInline *int,
+) ResolvedBlock {
+	ref := spec.MetricRef
+	block := ResolvedBlock{
+		ID:      blockID,
+		Kind:    KindMetricChart,
+		Title:   spec.Title,
+		Note:    spec.Note,
+		Tone:    spec.Tone,
+		Overlay: spec.MetricOverlay,
+	}
+
+	metaRaw, err := r.ds.CallRPC(ctx, "getMetric", []any{ref.MetricRef})
+	if err != nil {
+		if isNotFoundError(err) {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("Metric %s was not found in the active session.", shortID(ref.MetricRef))
+			block.Summary = fmt.Sprintf("Metric %s: not found", shortID(ref.MetricRef))
+			return block
+		}
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("Metric %s: error (%s)", shortID(ref.MetricRef), err.Error())
+		return block
+	}
+
+	var meta metricMetaPayload
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		block.Status = StatusError
+		block.Notice = fmt.Sprintf("failed to decode metric metadata: %v", err)
+		block.Summary = fmt.Sprintf("Metric %s: error (%v)", shortID(ref.MetricRef), err)
+		return block
+	}
+
+	isHistogram := meta.MetricType == "Histogram" || meta.MetricType == "ExponentialHistogram"
+	seriesDatapoints := make(map[string]int64, len(meta.Series))
+	allSeriesRefs := make([]string, 0, len(meta.Series))
+	var totalDatapoints int64
+	for _, s := range meta.Series {
+		count, _ := s.DatapointCount.Int64()
+		seriesDatapoints[s.SeriesRef] = count
+		allSeriesRefs = append(allSeriesRefs, s.SeriesRef)
+		totalDatapoints += count
+	}
+
+	var visibleSeriesRefs []string
+	var scopedSeriesRefs []string
+	if len(ref.SeriesRefs) > 0 {
+		totalDatapoints = 0
+		for _, id := range ref.SeriesRefs {
+			if count, exists := seriesDatapoints[id]; exists {
+				visibleSeriesRefs = append(visibleSeriesRefs, id)
+				totalDatapoints += count
+			}
+		}
+		if len(visibleSeriesRefs) == 0 {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("None of the requested seriesRefs were found on metric %s.", meta.Name)
+			block.Summary = fmt.Sprintf("%s: requested series not found", meta.Name)
+			return block
+		}
+		scopedSeriesRefs = visibleSeriesRefs
+	} else if isHistogram {
+		visibleSeriesRefs = allSeriesRefs
+	} else {
+		limit := min(len(allSeriesRefs), defaultVisibleTimeseries)
+		visibleSeriesRefs = allSeriesRefs[:limit]
+		if len(allSeriesRefs) > len(visibleSeriesRefs) {
+			scopedSeriesRefs = visibleSeriesRefs
+		}
+	}
+
+	var startParam, endParam any
+	if ref.StartTime != "" {
+		startParam = ref.StartTime
+	}
+	if ref.EndTime != "" {
+		endParam = ref.EndTime
+	}
+
+	viewParams := map[string]any{
+		"metricRef":            ref.MetricRef,
+		"startTime":            startParam,
+		"endTime":              endParam,
+		"targetBuckets":        metricBucketTarget,
+		"tzOffsetNs":           r.tzOffsetNs,
+		"viewBuckets":          scalarViewBuckets,
+		"sparklineBuckets":     int64(0),
+		"datapointSeriesRefs":  visibleSeriesRefs,
+		"datapointSeriesLimit": int64(len(visibleSeriesRefs)),
+	}
+	if r.tzName != "" {
+		viewParams["tzName"] = r.tzName
+	}
+	if isHistogram {
+		viewParams["targetBuckets"] = heatmapBucketTarget
+		viewParams["quantiles"] = defaultHistogramQuantiles
+	}
+	if len(scopedSeriesRefs) > 0 {
+		viewParams["seriesRefs"] = scopedSeriesRefs
+	}
+
+	metricBytes, _, err := r.ds.ReadArrow(ctx, "getMetricView", viewParams)
+	if err != nil {
+		if isNotFoundError(err) {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("Metric %s has no datapoints in the requested window.", meta.Name)
+			block.Summary = fmt.Sprintf("%s: no datapoints", meta.Name)
+			return block
+		}
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("%s: error (%s)", meta.Name, err.Error())
+		return block
+	}
+
+	var aggregateBytes []byte
+	var aggregateSummaryBytes []byte
+	if isHistogram && len(visibleSeriesRefs) > 0 {
+		aggParams := map[string]any{
+			"metricRef":          ref.MetricRef,
+			"startTime":          startParam,
+			"endTime":            endParam,
+			"targetBuckets":      heatmapBucketTarget,
+			"seriesRefs":         visibleSeriesRefs,
+			"quantiles":          defaultHistogramQuantiles,
+			"tzOffsetNs":         r.tzOffsetNs,
+			"viewBuckets":        scalarViewBuckets,
+			"selectedSeriesRefs": []string{},
+		}
+		if r.tzName != "" {
+			aggParams["tzName"] = r.tzName
+		}
+		if ab, _, aerr := r.ds.ReadArrow(ctx, "getMetricAggregateView", aggParams); aerr == nil {
+			aggregateBytes = ab
+		}
+		summaryParams := map[string]any{
+			"metricRef":     ref.MetricRef,
+			"startTime":     startParam,
+			"endTime":       endParam,
+			"targetBuckets": int64(1),
+			"seriesRefs":    visibleSeriesRefs,
+			"quantiles":     defaultHistogramQuantiles,
+			"tzOffsetNs":    r.tzOffsetNs,
+			"viewBuckets":   int64(0),
+		}
+		if r.tzName != "" {
+			summaryParams["tzName"] = r.tzName
+		}
+		if sb, _, serr := r.ds.ReadArrow(ctx, "getMetricAggregateView", summaryParams); serr == nil {
+			aggregateSummaryBytes = sb
+		}
+	} else if !isHistogram && len(visibleSeriesRefs) >= 2 {
+		aggParams := map[string]any{
+			"metricRef":          ref.MetricRef,
+			"startTime":          startParam,
+			"endTime":            endParam,
+			"targetBuckets":      heatmapBucketTarget,
+			"seriesRefs":         visibleSeriesRefs,
+			"quantiles":          defaultHistogramQuantiles,
+			"tzOffsetNs":         r.tzOffsetNs,
+			"viewBuckets":        scalarViewBuckets,
+			"selectedSeriesRefs": []string{},
+		}
+		if r.tzName != "" {
+			aggParams["tzName"] = r.tzName
+		}
+		if ab, _, aerr := r.ds.ReadArrow(ctx, "getMetricAggregateView", aggParams); aerr == nil {
+			aggregateBytes = ab
+		}
+	}
+
+	totalEncoded := base64.StdEncoding.EncodedLen(len(metricBytes)) +
+		base64.StdEncoding.EncodedLen(len(aggregateBytes)) +
+		base64.StdEncoding.EncodedLen(len(aggregateSummaryBytes))
+
+	temporality := temporalityLabel(meta.MetricType, meta.AggregationTemporalityCode)
+	serviceName := extractServiceName(meta.Resource.Attributes)
+	data := &MetricChartBlockData{
+		MetricRef:              ref.MetricRef,
+		Name:                   meta.Name,
+		Description:            meta.Description,
+		Unit:                   meta.Unit,
+		MetricType:             meta.MetricType,
+		AggregationTemporality: temporality,
+		IsMonotonic:            meta.IsMonotonic,
+		ServiceName:            serviceName,
+		SeriesCount:            len(meta.Series),
+		VisibleSeriesCount:     len(visibleSeriesRefs),
+		DatapointCount:         totalDatapoints,
+	}
+
+	if totalEncoded <= *remainingInline {
+		data.Encoding = EncodingArrowBase64
+		data.MetricFrame = base64.StdEncoding.EncodeToString(metricBytes)
+		if len(aggregateBytes) > 0 {
+			data.AggregateFrame = base64.StdEncoding.EncodeToString(aggregateBytes)
+		}
+		if len(aggregateSummaryBytes) > 0 {
+			data.AggregateSummaryFrame = base64.StdEncoding.EncodeToString(aggregateSummaryBytes)
+		}
+		*remainingInline -= totalEncoded
+	} else {
+		data.Encoding = EncodingArrowHandle
+		data.MetricHandleID = r.cache.Put(metricBytes)
+		if len(aggregateBytes) > 0 {
+			data.AggregateHandleID = r.cache.Put(aggregateBytes)
+		}
+		if len(aggregateSummaryBytes) > 0 {
+			data.AggregateSummaryHandleID = r.cache.Put(aggregateSummaryBytes)
+		}
+	}
+
+	block.Status = StatusOK
+	block.MetricChart = data
+	block.Summary = formatMetricSummary(data, spec.MetricOverlay)
+	return block
+}
+
+func temporalityLabel(metricType string, code int) string {
+	if metricType == "Gauge" || code == 0 {
+		return ""
+	}
+	switch code {
+	case 1:
+		return "Delta"
+	case 2:
+		return "Cumulative"
+	default:
+		return "Unspecified"
+	}
+}
+
+func extractServiceName(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var entries []struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		}
+		if json.Unmarshal(raw, &entries) == nil {
+			for _, entry := range entries {
+				if entry.Key == "service.name" {
+					return attributeStringValue(entry.Value)
+				}
+			}
+		}
+		return ""
+	}
+	var attrs map[string]any
+	if json.Unmarshal(raw, &attrs) == nil {
+		if val, ok := attrs["service.name"]; ok {
+			return attributeStringValue(val)
+		}
+	}
+	return ""
+}
+
+func attributeStringValue(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	if obj, ok := raw.(map[string]any); ok {
+		for _, k := range []string{"value", "stringValue"} {
+			if s, ok := obj[k].(string); ok {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func formatMetricSummary(data *MetricChartBlockData, overlay *MetricChartOverlay) string {
+	qualifiers := []string{data.MetricType}
+	if data.AggregationTemporality != "" {
+		qualifiers = append(qualifiers, data.AggregationTemporality)
+	}
+	if data.Unit != "" {
+		qualifiers = append(qualifiers, data.Unit)
+	}
+	parts := []string{fmt.Sprintf("%s (%s)", data.Name, strings.Join(qualifiers, ", "))}
+	if data.ServiceName != "" {
+		parts = append(parts, data.ServiceName)
+	}
+	if data.SeriesCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d series", data.SeriesCount))
+	}
+	if data.DatapointCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d datapoints", data.DatapointCount))
+	}
+	if overlay != nil && overlay.View != "" {
+		parts = append(parts, fmt.Sprintf("view: %s", overlay.View))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func formatTraceSummary(traceID string, spanCount, logCount int64, durationNs string, overlay *TraceWaterfallOverlay) string {

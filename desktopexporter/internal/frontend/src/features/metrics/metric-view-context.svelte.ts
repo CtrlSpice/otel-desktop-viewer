@@ -403,8 +403,11 @@ export function createMetricViewContext(
     seriesKey: string,
     source?: MetricViewData
   ) => DataPoint[] | undefined = () => undefined,
-  getAggregateVisibleKeys: () => readonly string[] | undefined = () => undefined
+  getAggregateVisibleKeys: () => readonly string[] | undefined = () =>
+    undefined,
+  options: { syncUrl?: boolean } = {}
 ): MetricViewContext {
+  const syncUrl = options.syncUrl ?? true
   // The only mutable per-metric state cell.
   const view = $state<MetricViewState>({
     previewSeriesKey: null,
@@ -479,6 +482,12 @@ export function createMetricViewContext(
 
   /** Parse the route while allowing a datapoint whose named series is loading. */
   function parseMetricUrl(): ParsedMetricUrl {
+    if (!syncUrl) {
+      return {
+        query: parseMetricViewQuery({}, metricParseContext()),
+        pending: null,
+      }
+    }
     const routeQuery = readRoute().query
     const parsed = parseMetricViewQuery(routeQuery, metricParseContext())
     const requestedID = routeQuery.dp || null
@@ -599,6 +608,7 @@ export function createMetricViewContext(
     view.selectedSeriesKey = q.series
 
     // Capture defaults without changing unrelated URL selections or local preferences.
+    if (!syncUrl) return
     const route = readRoute()
     if (
       metric &&
@@ -626,6 +636,7 @@ export function createMetricViewContext(
   }
 
   function writeMetricUrl(mode: HistoryMode): void {
+    if (!syncUrl) return
     // Retained controls still operate on the displayed metric. They must not
     // attach its series, datapoint or view choices to a different requested ID.
     if (
@@ -1612,6 +1623,7 @@ export function createMetricViewContext(
 
   // Apply external route changes without echoing this context's writes.
   $effect(() => {
+    if (!syncUrl) return
     const unsubscribe = subscribeToRoute(() => {
       // Registration invokes synchronously; keep callback reads untracked.
       untrack(() => {

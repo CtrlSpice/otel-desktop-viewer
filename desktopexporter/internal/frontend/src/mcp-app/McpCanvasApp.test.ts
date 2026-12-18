@@ -409,4 +409,374 @@ describe('McpCanvasApp', () => {
     expect(detail.querySelectorAll('tr[data-field]')).toHaveLength(0)
     expect(within(detail).queryByText('PaymentDeclinedError')).toBeNull()
   })
+
+  it('renders scalar Sum metric_chart opening on Rate and toggles attaching a pinned reading', async () => {
+    const t0 = 1_700_000_000_000_000_000n
+    const t1 = 1_700_000_010_000_000_000n
+    const metricTable = telemetryDataset('getMetricView', {
+      metricRef: 'metric-sum-1',
+      name: 'http.server.requests',
+      description: 'Total HTTP requests',
+      unit: '1',
+      metricType: 'Sum',
+      aggregationTemporalityCode: 2,
+      isMonotonic: true,
+      lastSeenNs: t1.toString(),
+      datapointCount: 2,
+      resource: {
+        attributes: [
+          {
+            key: 'service.name',
+            value: { kind: 'string', value: 'checkout' },
+          },
+        ],
+      },
+      scope: { name: 'http', version: '1.0' },
+      window: {
+        requested: { startNs: t0.toString(), endNs: t1.toString() },
+        effective: { startNs: t0.toString(), endNs: t1.toString() },
+      },
+      timeseries: [
+        {
+          seriesRef: 'series-a',
+          attributes: [
+            {
+              key: 'http.route',
+              value: { kind: 'string', value: '/checkout' },
+            },
+          ],
+          datapointCount: 2,
+          lastSeenNs: t1.toString(),
+          datapoints: [
+            {
+              id: 'dp-1',
+              metricType: 'Sum',
+              timestamp: t0.toString(),
+              startTime: t0.toString(),
+              flags: 0,
+              valueType: 'Double',
+              doubleValue: 10,
+              intValue: null,
+              aggregationTemporalityCode: 2,
+              isMonotonic: true,
+              delta: 0,
+              isReset: false,
+            },
+            {
+              id: 'dp-2',
+              metricType: 'Sum',
+              timestamp: t1.toString(),
+              startTime: t0.toString(),
+              flags: 0,
+              valueType: 'Double',
+              doubleValue: 30,
+              intValue: null,
+              aggregationTemporalityCode: 2,
+              isMonotonic: true,
+              delta: 20,
+              isReset: false,
+            },
+          ],
+          stats: { count: 2, min: 10, max: 30, sum: 40, avg: 20 },
+          rateStats: { min: 2, max: 2, avg: 2 },
+          views: [
+            {
+              bucketStart: t0.toString(),
+              sampleCount: 1,
+              sum: 10,
+              avg: 10,
+              rate: 1,
+              slope: null,
+              hasReset: false,
+            },
+            {
+              bucketStart: t1.toString(),
+              sampleCount: 1,
+              sum: 30,
+              avg: 30,
+              rate: 2,
+              slope: 0.1,
+              hasReset: false,
+            },
+          ],
+          sparkline: null,
+        },
+      ],
+    })
+    const aggTable = telemetryDataset('getMetricAggregateView', {
+      aggregate: null,
+      scalarAggregate: {
+        selected: [
+          {
+            bucketStart: t0.toString(),
+            sampleCount: 1,
+            sum: 10,
+            avg: 10,
+            rate: 1,
+            slope: null,
+            hasReset: false,
+          },
+          {
+            bucketStart: t1.toString(),
+            sampleCount: 1,
+            sum: 30,
+            avg: 30,
+            rate: 2,
+            slope: 0.1,
+            hasReset: false,
+          },
+        ],
+        all: [
+          {
+            bucketStart: t0.toString(),
+            sampleCount: 1,
+            sum: 10,
+            avg: 10,
+            rate: 1,
+            slope: null,
+            hasReset: false,
+          },
+          {
+            bucketStart: t1.toString(),
+            sampleCount: 1,
+            sum: 30,
+            avg: 30,
+            rate: 2,
+            slope: 0.1,
+            hasReset: false,
+          },
+        ],
+      },
+    })
+
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const illustration: ResolvedIllustration = {
+      version: 1,
+      title: 'Request rate spike',
+      mode: 'stack',
+      blocks: [
+        {
+          id: 'm1',
+          kind: 'metric_chart',
+          status: 'ok',
+          summary: 'http.server.requests',
+          overlay: { view: 'rate' },
+          metricChart: {
+            metricRef: 'metric-sum-1',
+            name: 'http.server.requests',
+            unit: '1',
+            metricType: 'Sum',
+            aggregationTemporality: 'Cumulative',
+            isMonotonic: true,
+            serviceName: 'checkout',
+            seriesCount: 1,
+            visibleSeriesCount: 1,
+            datapointCount: 2,
+            encoding: 'arrow-ipc-base64',
+            metricFrame: encodeBase64(
+              new Uint8Array(tableToIPC(metricTable, 'stream'))
+            ),
+            aggregateFrame: encodeBase64(
+              new Uint8Array(tableToIPC(aggTable, 'stream'))
+            ),
+          },
+        },
+      ],
+    }
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: illustration,
+        onAttachedContextsChange,
+      },
+    })
+
+    const header = await screen.findByRole('region', { name: 'Metric chart' })
+    expect(within(header).getByText('http.server.requests')).toBeInTheDocument()
+    const valuesTab = within(header).getByRole('tab', { name: 'Values' })
+    const rateTab = within(header).getByRole('tab', { name: 'Rate' })
+    expect(rateTab).toHaveAttribute('aria-selected', 'true')
+    expect(valuesTab).toHaveAttribute('aria-selected', 'false')
+
+    // Focus the chart and press Enter to pin a reading into the docked DetailBubble
+    const surface = await screen.findByRole('application', {
+      name: 'Metric time series chart',
+    })
+    await fireEvent.focus(surface)
+    await tick()
+    await fireEvent.keyDown(surface, { key: 'Enter' })
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected chart reading',
+    })
+    expect(detail).toHaveClass('mcp-metric-detail')
+    expect(document.querySelector('.chart-selection-legend')).toBeNull()
+
+    const addBtn = within(detail).getByRole('button', {
+      name: 'Add reading to chat',
+    })
+    expect(addBtn).toHaveAttribute('aria-pressed', 'false')
+    const initialSvg = addBtn.querySelector('svg')?.innerHTML
+    await fireEvent.click(addBtn)
+
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.label).toContain('http.server.requests')
+    expect(latestAttached[0]?.text).toContain('Metric: http.server.requests')
+    expect(latestAttached[0]?.text).toContain('View: rate')
+
+    const removeBtn = within(detail).getByRole('button', {
+      name: 'Remove reading from chat',
+    })
+    expect(removeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(removeBtn.querySelector('svg')?.innerHTML).not.toBe(initialSvg)
+
+    await fireEvent.click(removeBtn)
+    expect(latestAttached).toHaveLength(0)
+    expect(
+      within(detail).getByRole('button', { name: 'Add reading to chat' })
+    ).toHaveAttribute('aria-pressed', 'false')
+
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Close selection details' })
+    )
+    expect(
+      screen.queryByRole('region', { name: 'Selected chart reading' })
+    ).toBeNull()
+  })
+
+  it('renders Histogram metric_chart with Heatmap and Histogram tabs opening directly on Histogram', async () => {
+    const t0 = 1_700_000_000_000_000_000n
+    const t1 = 1_700_000_010_000_000_000n
+    const quantiles = { '0.5': 30, '0.95': 80, '0.99': 88 }
+    const bucket = {
+      timestamp: t1.toString(),
+      startTime: t0.toString(),
+      count: '6',
+      sum: 210,
+      min: 5,
+      max: 90,
+      explicitBounds: [10, 50, 100],
+      bucketCounts: ['1', '3', '2', '0'],
+      quantiles,
+    }
+    const metricTable = telemetryDataset('getMetricView', {
+      metricRef: 'metric-hist-1',
+      name: 'http.server.duration',
+      description: 'HTTP latency histogram',
+      unit: 'ms',
+      metricType: 'Histogram',
+      aggregationTemporalityCode: 2,
+      lastSeenNs: t1.toString(),
+      datapointCount: 1,
+      resource: {
+        attributes: [
+          {
+            key: 'service.name',
+            value: { kind: 'string', value: 'checkout' },
+          },
+        ],
+      },
+      scope: { name: 'http', version: '1.0' },
+      window: {
+        requested: { startNs: t0.toString(), endNs: t1.toString() },
+        effective: { startNs: t0.toString(), endNs: t1.toString() },
+      },
+      timeseries: [
+        {
+          seriesRef: 'hist-series-1',
+          attributes: [],
+          datapointCount: 1,
+          lastSeenNs: t1.toString(),
+          datapoints: [
+            {
+              id: 'hdp-1',
+              metricType: 'Histogram',
+              timestamp: t1.toString(),
+              startTime: t0.toString(),
+              flags: 0,
+              valueType: 'Empty',
+              aggregationTemporalityCode: 2,
+              count: '6',
+              sum: 210,
+              min: 5,
+              max: 90,
+              explicitBounds: [10, 50, 100],
+              bucketCounts: ['1', '3', '2', '0'],
+              quantiles,
+            },
+          ],
+          stats: null,
+          rateStats: null,
+          views: null,
+          sparkline: null,
+        },
+      ],
+    })
+    const aggTable = telemetryDataset('getMetricAggregateView', {
+      aggregate: [bucket],
+      scalarAggregate: null,
+    })
+    const summaryTable = telemetryDataset('getMetricAggregateView', {
+      aggregate: [bucket],
+      scalarAggregate: null,
+    })
+
+    const illustration: ResolvedIllustration = {
+      version: 1,
+      title: 'Checkout latency distribution',
+      mode: 'stack',
+      blocks: [
+        {
+          id: 'h1',
+          kind: 'metric_chart',
+          status: 'ok',
+          summary: 'http.server.duration',
+          overlay: { view: 'histogram' },
+          metricChart: {
+            metricRef: 'metric-hist-1',
+            name: 'http.server.duration',
+            unit: 'ms',
+            metricType: 'Histogram',
+            aggregationTemporality: 'Cumulative',
+            serviceName: 'checkout',
+            seriesCount: 1,
+            visibleSeriesCount: 1,
+            datapointCount: 1,
+            encoding: 'arrow-ipc-base64',
+            metricFrame: encodeBase64(
+              new Uint8Array(tableToIPC(metricTable, 'stream'))
+            ),
+            aggregateFrame: encodeBase64(
+              new Uint8Array(tableToIPC(aggTable, 'stream'))
+            ),
+            aggregateSummaryFrame: encodeBase64(
+              new Uint8Array(tableToIPC(summaryTable, 'stream'))
+            ),
+          },
+        },
+      ],
+    }
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: illustration,
+      },
+    })
+
+    const header = await screen.findByRole('region', { name: 'Metric chart' })
+    expect(within(header).getByText('http.server.duration')).toBeInTheDocument()
+    const heatmapTab = within(header).getByRole('tab', { name: 'Heatmap' })
+    const histogramTab = within(header).getByRole('tab', { name: 'Histogram' })
+    expect(histogramTab).toHaveAttribute('aria-selected', 'true')
+    expect(heatmapTab).toHaveAttribute('aria-selected', 'false')
+
+    // When onAttachedContextsChange is absent, attach controls stay hidden
+    expect(
+      screen.queryByRole('button', { name: 'Add reading to chat' })
+    ).toBeNull()
+  })
 })

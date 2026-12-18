@@ -66,7 +66,7 @@ func isRPCNotFound(err error) bool {
 
 func (s *Server) mcpHandler() http.Handler {
 	ds := &serverDataSource{handler: s.jsonrpcHandler}
-	srv := mcpserver.NewServer(ds)
+	srv := mcpserver.NewServer(ds, mcpserver.WithLocalTimezone())
 	return mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return srv
 	}, &mcp.StreamableHTTPOptions{
