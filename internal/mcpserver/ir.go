@@ -3,14 +3,21 @@ package mcpserver
 import "encoding/json"
 
 const (
-	IRVersion           = 1
-	MaxBlocks           = 8
-	MaxTitleLength      = 160
-	MaxNoteLength       = 240
-	MaxHighlightSpans   = 32
-	MaxOverlayFields    = 6
-	MaxFieldNameLength  = 128
-	MaxMetricSeriesRefs = 10
+	IRVersion              = 1
+	MaxBlocks              = 8
+	MaxTitleLength         = 160
+	MaxNoteLength          = 240
+	MaxHighlightSpans      = 32
+	MaxOverlayFields       = 6
+	MaxFieldNameLength     = 128
+	MaxMetricSeriesRefs    = 10
+	MaxEvalParetoDatasets  = 16
+	MaxEvalParetoRunIDs    = 64
+	DefaultEvalParetoLimit = 100
+	MaxEvalParetoLimit     = 200
+	MaxEvalCompareRunIDs   = 21
+	MaxEvalStepChartRunIDs = 22
+	MaxEvalCaseIDLength    = 256
 )
 
 type PresentationMode string
@@ -35,6 +42,48 @@ type BlockKind string
 const (
 	KindTraceWaterfall BlockKind = "trace_waterfall"
 	KindMetricChart    BlockKind = "metric_chart"
+	KindEvalPareto     BlockKind = "eval_pareto"
+	KindEvalRunTree    BlockKind = "eval_run_tree"
+	KindEvalStepChart  BlockKind = "eval_step_chart"
+)
+
+type EvalParetoYMetric string
+
+const (
+	EvalParetoYPassPowK EvalParetoYMetric = "passPowK"
+	EvalParetoYPassAt1  EvalParetoYMetric = "passAt1"
+	EvalParetoYPassAtK  EvalParetoYMetric = "passAtK"
+)
+
+type EvalParetoXMetric string
+
+const (
+	EvalParetoXCost     EvalParetoXMetric = "cost"
+	EvalParetoXTokens   EvalParetoXMetric = "tokens"
+	EvalParetoXDuration EvalParetoXMetric = "duration"
+)
+
+type EvalParetoXScaleMode string
+
+const (
+	EvalParetoXScaleLinear EvalParetoXScaleMode = "linear"
+	EvalParetoXScaleLog    EvalParetoXScaleMode = "log"
+)
+
+type EvalRunOutcomeFilter string
+
+const (
+	EvalOutcomeRegressed EvalRunOutcomeFilter = "regressed"
+	EvalOutcomeImproved  EvalRunOutcomeFilter = "improved"
+	EvalOutcomeAllFailed EvalRunOutcomeFilter = "all_failed"
+	EvalOutcomeAllPassed EvalRunOutcomeFilter = "all_passed"
+)
+
+type EvalStepChartMetric string
+
+const (
+	EvalStepMetricTokens EvalStepChartMetric = "tokens"
+	EvalStepMetricCost   EvalStepChartMetric = "cost"
 )
 
 type MetricChartViewMode string
@@ -80,10 +129,16 @@ type BlockSpec struct {
 	Overlay json.RawMessage `json:"overlay,omitempty"`
 
 	// Parsed and validated references (populated by DecodeAndValidateSpec).
-	TraceRef      *TraceWaterfallRef     `json:"-"`
-	TraceOverlay  *TraceWaterfallOverlay `json:"-"`
-	MetricRef     *MetricChartRef        `json:"-"`
-	MetricOverlay *MetricChartOverlay    `json:"-"`
+	TraceRef             *TraceWaterfallRef     `json:"-"`
+	TraceOverlay         *TraceWaterfallOverlay `json:"-"`
+	MetricRef            *MetricChartRef        `json:"-"`
+	MetricOverlay        *MetricChartOverlay    `json:"-"`
+	EvalParetoRef        *EvalParetoRef         `json:"-"`
+	EvalParetoOverlay    *EvalParetoOverlay     `json:"-"`
+	EvalRunTreeRef       *EvalRunTreeRef        `json:"-"`
+	EvalRunTreeOverlay   *EvalRunTreeOverlay    `json:"-"`
+	EvalStepChartRef     *EvalStepChartRef      `json:"-"`
+	EvalStepChartOverlay *EvalStepChartOverlay  `json:"-"`
 }
 
 type TraceWaterfallRef struct {
@@ -108,6 +163,43 @@ type MetricChartOverlay struct {
 	View MetricChartViewMode `json:"view,omitempty"`
 }
 
+type EvalParetoRef struct {
+	Datasets  []string `json:"datasets,omitempty"`
+	StartTime string   `json:"startTime,omitempty"`
+	EndTime   string   `json:"endTime,omitempty"`
+	RunIDs    []string `json:"runIds,omitempty"`
+	Limit     *int     `json:"limit,omitempty"`
+}
+
+type EvalParetoOverlay struct {
+	YMetric         EvalParetoYMetric    `json:"yMetric,omitempty"`
+	XMetric         EvalParetoXMetric    `json:"xMetric,omitempty"`
+	XScaleMode      EvalParetoXScaleMode `json:"xScaleMode,omitempty"`
+	HighlightRunIDs []string             `json:"highlightRunIds,omitempty"`
+	BaseRunID       string               `json:"baseRunId,omitempty"`
+}
+
+type EvalRunTreeRef struct {
+	BaseRunID     string   `json:"baseRunId"`
+	CompareRunIDs []string `json:"compareRunIds,omitempty"`
+}
+
+type EvalRunTreeOverlay struct {
+	FailedOnly  bool                   `json:"failedOnly,omitempty"`
+	Outcomes    []EvalRunOutcomeFilter `json:"outcomes,omitempty"`
+	FocusCaseID string                 `json:"focusCaseId,omitempty"`
+}
+
+type EvalStepChartRef struct {
+	RunIDs []string `json:"runIds"`
+	CaseID string   `json:"caseId"`
+}
+
+type EvalStepChartOverlay struct {
+	Metric          EvalStepChartMetric `json:"metric,omitempty"`
+	ActiveStepIndex *int                `json:"activeStepIndex,omitempty"`
+}
+
 // Resolved IR (computed by Go from DuckDB, displayed by Svelte and FallbackText).
 
 type ResolvedIllustration struct {
@@ -129,6 +221,9 @@ type ResolvedBlock struct {
 	Overlay        any                      `json:"overlay,omitempty"`
 	TraceWaterfall *TraceWaterfallBlockData `json:"traceWaterfall,omitempty"`
 	MetricChart    *MetricChartBlockData    `json:"metricChart,omitempty"`
+	EvalPareto     *EvalParetoBlockData     `json:"evalPareto,omitempty"`
+	EvalRunTree    *EvalRunTreeBlockData    `json:"evalRunTree,omitempty"`
+	EvalStepChart  *EvalStepChartBlockData  `json:"evalStepChart,omitempty"`
 }
 
 type TraceWaterfallBlockData struct {
@@ -164,6 +259,36 @@ type MetricChartBlockData struct {
 	AggregateSummaryHandleID string        `json:"aggregateSummaryHandleId,omitempty"`
 }
 
+type EvalParetoBlockData struct {
+	RunCount     int64         `json:"runCount"`
+	Datasets     []string      `json:"datasets,omitempty"`
+	RunIDs       []string      `json:"runIds,omitempty"`
+	Encoding     FrameEncoding `json:"encoding"`
+	RunsFrame    string        `json:"runsFrame,omitempty"`
+	RunsHandleID string        `json:"runsHandleId,omitempty"`
+}
+
+type EvalRunFrame struct {
+	RunID    string `json:"runId"`
+	Frame    string `json:"frame,omitempty"`
+	HandleID string `json:"handleId,omitempty"`
+}
+
+type EvalRunTreeBlockData struct {
+	BaseRunID     string         `json:"baseRunId"`
+	CompareRunIDs []string       `json:"compareRunIds,omitempty"`
+	Encoding      FrameEncoding  `json:"encoding"`
+	RunFrames     []EvalRunFrame `json:"runFrames"`
+}
+
+type EvalStepChartBlockData struct {
+	RunIDs       []string      `json:"runIds"`
+	CaseID       string        `json:"caseId"`
+	Encoding     FrameEncoding `json:"encoding"`
+	CaseFrame    string        `json:"caseFrame,omitempty"`
+	CaseHandleID string        `json:"caseHandleId,omitempty"`
+}
+
 // Compact JSON schemas for the MCP tool definitions.
 
 var illustrateInputSchema = json.RawMessage(`{
@@ -182,12 +307,20 @@ var illustrateInputSchema = json.RawMessage(`{
         "type": "object",
         "required": ["kind", "ref"],
         "properties": {
-          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart"] },
+          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
           "title": { "type": "string", "maxLength": 160 },
           "note": { "type": "string", "maxLength": 240 },
           "tone": { "type": "string", "enum": ["neutral", "positive", "warning", "danger", "accent"] },
           "ref": { "type": "object" },
-          "overlay": { "type": "object" }
+          "overlay": {
+            "type": "object",
+            "properties": {
+              "focusSpanId": {
+                "type": "string",
+                "description": "trace_waterfall only: crops the waterfall to that span's subtree. Omit and use highlightSpanIds to show the full trace with spans spotlighted."
+              }
+            }
+          }
         }
       }
     }
@@ -208,7 +341,7 @@ var illustrateOutputSchema = json.RawMessage(`{
         "required": ["id", "kind", "status", "summary"],
         "properties": {
           "id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart"] },
+          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
           "title": { "type": "string" },
           "note": { "type": "string" },
           "tone": { "type": "string" },
@@ -217,7 +350,10 @@ var illustrateOutputSchema = json.RawMessage(`{
           "summary": { "type": "string" },
           "overlay": { "type": "object" },
           "traceWaterfall": { "type": "object" },
-          "metricChart": { "type": "object" }
+          "metricChart": { "type": "object" },
+          "evalPareto": { "type": "object" },
+          "evalRunTree": { "type": "object" },
+          "evalStepChart": { "type": "object" }
         }
       }
     }
@@ -231,6 +367,21 @@ var inspectSpanInputSchema = json.RawMessage(`{
   "properties": {
     "traceId": { "type": "string", "minLength": 1 },
     "spanId": { "type": "string", "minLength": 1 }
+  }
+}`)
+
+var inspectEvalCaseInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runIds", "caseId"],
+  "properties": {
+    "runIds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 22,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "caseId": { "type": "string", "minLength": 1 }
   }
 }`)
 
@@ -250,7 +401,8 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
     "serviceName": { "type": "string" },
     "startTime": { "type": "string" },
     "endTime": { "type": "string" },
-    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "errorsOnly": { "type": "boolean", "description": "When true, filter Recent traces to traces containing error spans." }
   }
 }`)
 

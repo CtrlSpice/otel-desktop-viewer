@@ -53,6 +53,7 @@
 
   let selectedSpanId = $state<string | null>(null)
   let focusedSpanId = $state<string | null>(null)
+  let visibleRowCount = $state<number | null>(null)
 
   const spanRead = createRead<SpanData | null>()
 
@@ -64,10 +65,14 @@
 
   const requestedFields = $derived(overlay?.fields ?? [])
 
+  const effectiveRowCount = $derived(
+    Math.max(1, visibleRowCount ?? waterfall?.spans.length ?? 1)
+  )
+
   const canvasHeightPx = $derived(
     waterfall
-      ? Math.min(468, Math.max(176, waterfall.spans.length * 40 + 96))
-      : 176
+      ? Math.min(468, effectiveRowCount * 40 + (focusedSpanId ? 124 : 92))
+      : 132
   )
 
   const traceStartTime = $derived(
@@ -97,6 +102,7 @@
     const initialFocus = overlay?.focusSpanId ?? null
     focusedSpanId = initialFocus
     selectedSpanId = null
+    visibleRowCount = null
     spanRead.clear()
     decodeError = ''
 
@@ -216,6 +222,9 @@
         showHeader={true}
         showColumnPicker={false}
         persistLayout={false}
+        onVisibleRowCountChange={count => {
+          visibleRowCount = count
+        }}
         onSelectSpan={handleSelectSpan}
         onSelectTimelineRecord={handleSelectTimelineRecord}
       />
@@ -247,7 +256,7 @@
   }
 
   .mcp-waterfall-block__canvas {
-    min-height: 11rem;
+    min-height: 0;
   }
 
   .mcp-waterfall-block__state {

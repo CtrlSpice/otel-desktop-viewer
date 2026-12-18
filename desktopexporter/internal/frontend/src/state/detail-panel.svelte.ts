@@ -1,8 +1,8 @@
 const STORAGE_KEY = 'signal-detail:open'
 
 function loadInitialOpen(): boolean {
-  if (typeof localStorage === 'undefined') return true
   try {
+    if (typeof localStorage === 'undefined') return true
     return localStorage.getItem(STORAGE_KEY) !== 'false'
   } catch {
     return true
@@ -14,8 +14,8 @@ let revealRequest = $state(0)
 
 function setOpen(value: boolean) {
   open = value
-  if (typeof localStorage === 'undefined') return
   try {
+    if (typeof localStorage === 'undefined') return
     localStorage.setItem(STORAGE_KEY, String(open))
   } catch {
     // A full or blocked store costs persistence, not panel interaction.

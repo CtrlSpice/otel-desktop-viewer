@@ -30,9 +30,13 @@ func (e *ValidationError) Error() string {
 }
 
 const (
-	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall", "metric_chart"`
+	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"`
 	traceWaterfallHint = `trace_waterfall expects ref: {"traceId": "<32-hex>", "includeLogs": bool?} and optional overlay: {"focusSpanId": "<16-hex>", "highlightSpanIds": ["<16-hex>", ...], "fields": ["<field-or-attr-key>", ...]} (at most 6 fields)`
 	metricChartHint    = `metric_chart expects ref: {"metricRef": "<uuid>", "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "seriesRefs": ["<uuid>", ...]?} (at most 10 seriesRefs) and optional overlay: {"view": "values"|"rate"|"heatmap"|"histogram"}`
+	evalParetoHint     = `eval_pareto expects ref: {"datasets": ["<name>", ...]?, "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "runIds": ["<uuid>", ...]?, "limit": 1..200?} and optional overlay: {"yMetric": "passPowK"|"passAt1"|"passAtK", "xMetric": "cost"|"tokens"|"duration", "xScaleMode": "linear"|"log", "highlightRunIds": ["<uuid>", ...]?, "baseRunId": "<uuid>"?}`
+	evalRunTreeHint    = `eval_run_tree expects ref: {"baseRunId": "<uuid>", "compareRunIds": ["<uuid>", ...]?} (at most 21 compareRunIds) and optional overlay: {"failedOnly": bool?, "outcomes": ["regressed"|"improved"|"all_failed"|"all_passed", ...]?, "focusCaseId": "<case-id>"?}`
+	evalStepChartHint  = `eval_step_chart expects ref: {"runIds": ["<uuid>", ...], "caseId": "<case-id>"} (1 to 22 runIds, caseId up to 256 chars) and optional overlay: {"metric": "tokens"|"cost", "activeStepIndex": 0..N?}`
+	evalRunIDHint      = `run "otel-desktop-viewer evals" or call MCP tool "discover_telemetry" to find valid eval run UUIDs`
 )
 
 // DecodeAndValidateSpec strictly decodes raw JSON into an IllustrationSpec,
@@ -335,13 +339,335 @@ func validateBlock(index int, block *BlockSpec) error {
 		}
 		return nil
 
+	case KindEvalPareto:
+		return validateEvalParetoBlock(prefix, block)
+
+	case KindEvalRunTree:
+		return validateEvalRunTreeBlock(prefix, block)
+
+	case KindEvalStepChart:
+		return validateEvalStepChartBlock(prefix, block)
+
 	default:
 		return &ValidationError{
 			Field:   prefix + ".kind",
 			Message: fmt.Sprintf("unsupported block kind %q", block.Kind),
-			Hint:    `allowed kinds: "trace_waterfall", "metric_chart". Read resource "otel://ir-guide" for examples`,
+			Hint:    `allowed kinds: "trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart". Read resource "otel://ir-guide" for examples`,
 		}
 	}
+}
+
+func validateEvalParetoBlock(prefix string, block *BlockSpec) error {
+	var ref EvalParetoRef
+	if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref",
+			Message: err.Error(),
+			Hint:    evalParetoHint,
+		}
+	}
+	if len(ref.Datasets) > MaxEvalParetoDatasets {
+		return &ValidationError{
+			Field:   prefix + ".ref.datasets",
+			Message: fmt.Sprintf("at most %d datasets allowed (got %d)", MaxEvalParetoDatasets, len(ref.Datasets)),
+			Hint:    evalParetoHint,
+		}
+	}
+	if len(ref.Datasets) > 0 {
+		seen := make(map[string]struct{}, len(ref.Datasets))
+		cleaned := make([]string, 0, len(ref.Datasets))
+		for j, raw := range ref.Datasets {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				return &ValidationError{
+					Field:   fmt.Sprintf("%s.ref.datasets[%d]", prefix, j),
+					Message: "dataset name must be non-empty",
+					Hint:    evalParetoHint,
+				}
+			}
+			if _, dup := seen[name]; !dup {
+				seen[name] = struct{}{}
+				cleaned = append(cleaned, name)
+			}
+		}
+		ref.Datasets = cleaned
+	}
+
+	startStr, startNs, err := normalizeTimestampBound(ref.StartTime)
+	if err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref.startTime",
+			Message: err.Error(),
+			Hint:    evalParetoHint,
+		}
+	}
+	ref.StartTime = startStr
+
+	endStr, endNs, err := normalizeTimestampBound(ref.EndTime)
+	if err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref.endTime",
+			Message: err.Error(),
+			Hint:    evalParetoHint,
+		}
+	}
+	ref.EndTime = endStr
+	if ref.StartTime != "" && ref.EndTime != "" && startNs > endNs {
+		return &ValidationError{
+			Field:   prefix + ".ref.endTime",
+			Message: "endTime must be greater than or equal to startTime",
+			Hint:    evalParetoHint,
+		}
+	}
+
+	if len(ref.RunIDs) > 0 {
+		cleaned, err := normalizeUUIDList(ref.RunIDs, prefix+".ref.runIds", MaxEvalParetoRunIDs, evalRunIDHint)
+		if err != nil {
+			return err
+		}
+		ref.RunIDs = cleaned
+	}
+
+	if ref.Limit == nil {
+		limit := DefaultEvalParetoLimit
+		ref.Limit = &limit
+	} else if *ref.Limit < 1 || *ref.Limit > MaxEvalParetoLimit {
+		return &ValidationError{
+			Field:   prefix + ".ref.limit",
+			Message: fmt.Sprintf("must be between 1 and %d (got %d)", MaxEvalParetoLimit, *ref.Limit),
+			Hint:    evalParetoHint,
+		}
+	}
+	block.EvalParetoRef = &ref
+
+	if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+		var overlay EvalParetoOverlay
+		if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+			return &ValidationError{
+				Field:   prefix + ".overlay",
+				Message: err.Error(),
+				Hint:    evalParetoHint,
+			}
+		}
+		if !isValidEvalParetoYMetric(overlay.YMetric) {
+			return &ValidationError{
+				Field:   prefix + ".overlay.yMetric",
+				Message: fmt.Sprintf("unsupported yMetric %q", overlay.YMetric),
+				Hint:    `allowed yMetric values: "passPowK", "passAt1", "passAtK"`,
+			}
+		}
+		if !isValidEvalParetoXMetric(overlay.XMetric) {
+			return &ValidationError{
+				Field:   prefix + ".overlay.xMetric",
+				Message: fmt.Sprintf("unsupported xMetric %q", overlay.XMetric),
+				Hint:    `allowed xMetric values: "cost", "tokens", "duration"`,
+			}
+		}
+		if !isValidEvalParetoXScaleMode(overlay.XScaleMode) {
+			return &ValidationError{
+				Field:   prefix + ".overlay.xScaleMode",
+				Message: fmt.Sprintf("unsupported xScaleMode %q", overlay.XScaleMode),
+				Hint:    `allowed xScaleMode values: "linear", "log"`,
+			}
+		}
+		if len(overlay.HighlightRunIDs) > 0 {
+			cleaned, err := normalizeUUIDList(overlay.HighlightRunIDs, prefix+".overlay.highlightRunIds", MaxEvalParetoRunIDs, evalRunIDHint)
+			if err != nil {
+				return err
+			}
+			overlay.HighlightRunIDs = cleaned
+		}
+		if strings.TrimSpace(overlay.BaseRunID) != "" {
+			baseID, err := normalizeUUIDID(overlay.BaseRunID)
+			if err != nil {
+				return &ValidationError{
+					Field:   prefix + ".overlay.baseRunId",
+					Message: err.Error(),
+					Hint:    evalRunIDHint,
+				}
+			}
+			overlay.BaseRunID = baseID
+		} else {
+			overlay.BaseRunID = ""
+		}
+		block.EvalParetoOverlay = &overlay
+	}
+	return nil
+}
+
+func validateEvalRunTreeBlock(prefix string, block *BlockSpec) error {
+	var ref EvalRunTreeRef
+	if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref",
+			Message: err.Error(),
+			Hint:    evalRunTreeHint,
+		}
+	}
+	baseRunID, err := normalizeUUIDID(ref.BaseRunID)
+	if err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref.baseRunId",
+			Message: err.Error(),
+			Hint:    evalRunIDHint,
+		}
+	}
+	ref.BaseRunID = baseRunID
+
+	if len(ref.CompareRunIDs) > 0 {
+		seen := map[string]struct{}{baseRunID: {}}
+		cleaned := make([]string, 0, len(ref.CompareRunIDs))
+		for j, rawID := range ref.CompareRunIDs {
+			id, err := normalizeUUIDID(rawID)
+			if err != nil {
+				return &ValidationError{
+					Field:   fmt.Sprintf("%s.ref.compareRunIds[%d]", prefix, j),
+					Message: err.Error(),
+					Hint:    evalRunIDHint,
+				}
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+		}
+		if len(cleaned) > MaxEvalCompareRunIDs {
+			return &ValidationError{
+				Field:   prefix + ".ref.compareRunIds",
+				Message: fmt.Sprintf("at most %d compareRunIds allowed (got %d)", MaxEvalCompareRunIDs, len(cleaned)),
+				Hint:    evalRunTreeHint,
+			}
+		}
+		ref.CompareRunIDs = cleaned
+	}
+	block.EvalRunTreeRef = &ref
+
+	if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+		var overlay EvalRunTreeOverlay
+		if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+			return &ValidationError{
+				Field:   prefix + ".overlay",
+				Message: err.Error(),
+				Hint:    evalRunTreeHint,
+			}
+		}
+		if len(overlay.Outcomes) > 0 {
+			seen := make(map[EvalRunOutcomeFilter]struct{}, len(overlay.Outcomes))
+			cleaned := make([]EvalRunOutcomeFilter, 0, len(overlay.Outcomes))
+			for j, raw := range overlay.Outcomes {
+				if !isValidEvalRunOutcome(raw) {
+					return &ValidationError{
+						Field:   fmt.Sprintf("%s.overlay.outcomes[%d]", prefix, j),
+						Message: fmt.Sprintf("unsupported outcome %q", raw),
+						Hint:    `allowed outcomes: "regressed", "improved", "all_failed", "all_passed"`,
+					}
+				}
+				if _, dup := seen[raw]; !dup {
+					seen[raw] = struct{}{}
+					cleaned = append(cleaned, raw)
+				}
+			}
+			overlay.Outcomes = cleaned
+		}
+		overlay.FocusCaseID = strings.TrimSpace(overlay.FocusCaseID)
+		if len(overlay.FocusCaseID) > MaxEvalCaseIDLength {
+			return &ValidationError{
+				Field:   prefix + ".overlay.focusCaseId",
+				Message: fmt.Sprintf("exceeds %d characters", MaxEvalCaseIDLength),
+				Hint:    evalRunTreeHint,
+			}
+		}
+		block.EvalRunTreeOverlay = &overlay
+	}
+	return nil
+}
+
+func validateEvalStepChartBlock(prefix string, block *BlockSpec) error {
+	var ref EvalStepChartRef
+	if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+		return &ValidationError{
+			Field:   prefix + ".ref",
+			Message: err.Error(),
+			Hint:    evalStepChartHint,
+		}
+	}
+	if len(ref.RunIDs) == 0 {
+		return &ValidationError{
+			Field:   prefix + ".ref.runIds",
+			Message: "at least 1 runId is required",
+			Hint:    evalRunIDHint,
+		}
+	}
+	cleanedRunIDs, err := normalizeUUIDList(ref.RunIDs, prefix+".ref.runIds", MaxEvalStepChartRunIDs, evalRunIDHint)
+	if err != nil {
+		return err
+	}
+	ref.RunIDs = cleanedRunIDs
+
+	ref.CaseID = strings.TrimSpace(ref.CaseID)
+	if ref.CaseID == "" || len(ref.CaseID) > MaxEvalCaseIDLength {
+		return &ValidationError{
+			Field:   prefix + ".ref.caseId",
+			Message: fmt.Sprintf("must be 1 to %d characters", MaxEvalCaseIDLength),
+			Hint:    evalStepChartHint,
+		}
+	}
+	block.EvalStepChartRef = &ref
+
+	if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+		var overlay EvalStepChartOverlay
+		if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+			return &ValidationError{
+				Field:   prefix + ".overlay",
+				Message: err.Error(),
+				Hint:    evalStepChartHint,
+			}
+		}
+		if !isValidEvalStepChartMetric(overlay.Metric) {
+			return &ValidationError{
+				Field:   prefix + ".overlay.metric",
+				Message: fmt.Sprintf("unsupported metric %q", overlay.Metric),
+				Hint:    `allowed metrics: "tokens", "cost"`,
+			}
+		}
+		if overlay.ActiveStepIndex != nil && *overlay.ActiveStepIndex < 0 {
+			return &ValidationError{
+				Field:   prefix + ".overlay.activeStepIndex",
+				Message: "must be greater than or equal to 0",
+				Hint:    evalStepChartHint,
+			}
+		}
+		block.EvalStepChartOverlay = &overlay
+	}
+	return nil
+}
+
+func normalizeUUIDList(raw []string, field string, maxLen int, hint string) ([]string, error) {
+	if len(raw) > maxLen {
+		return nil, &ValidationError{
+			Field:   field,
+			Message: fmt.Sprintf("at most %d UUIDs allowed (got %d)", maxLen, len(raw)),
+			Hint:    hint,
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	cleaned := make([]string, 0, len(raw))
+	for i, entry := range raw {
+		id, err := normalizeUUIDID(entry)
+		if err != nil {
+			return nil, &ValidationError{
+				Field:   fmt.Sprintf("%s[%d]", field, i),
+				Message: err.Error(),
+				Hint:    hint,
+			}
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+		}
+	}
+	return cleaned, nil
 }
 
 func hintForKind(kind BlockKind) string {
@@ -350,8 +676,59 @@ func hintForKind(kind BlockKind) string {
 		return traceWaterfallHint
 	case KindMetricChart:
 		return metricChartHint
+	case KindEvalPareto:
+		return evalParetoHint
+	case KindEvalRunTree:
+		return evalRunTreeHint
+	case KindEvalStepChart:
+		return evalStepChartHint
 	default:
 		return rootHint
+	}
+}
+
+func isValidEvalParetoYMetric(v EvalParetoYMetric) bool {
+	switch v {
+	case "", EvalParetoYPassPowK, EvalParetoYPassAt1, EvalParetoYPassAtK:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidEvalParetoXMetric(v EvalParetoXMetric) bool {
+	switch v {
+	case "", EvalParetoXCost, EvalParetoXTokens, EvalParetoXDuration:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidEvalParetoXScaleMode(v EvalParetoXScaleMode) bool {
+	switch v {
+	case "", EvalParetoXScaleLinear, EvalParetoXScaleLog:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidEvalRunOutcome(v EvalRunOutcomeFilter) bool {
+	switch v {
+	case EvalOutcomeRegressed, EvalOutcomeImproved, EvalOutcomeAllFailed, EvalOutcomeAllPassed:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidEvalStepChartMetric(v EvalStepChartMetric) bool {
+	switch v {
+	case "", EvalStepMetricTokens, EvalStepMetricCost:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -2,7 +2,12 @@ export type PresentationMode = 'stack' | 'tabs'
 
 export type Tone = 'neutral' | 'positive' | 'warning' | 'danger' | 'accent'
 
-export type BlockKind = 'trace_waterfall' | 'metric_chart'
+export type BlockKind =
+  | 'trace_waterfall'
+  | 'metric_chart'
+  | 'eval_pareto'
+  | 'eval_run_tree'
+  | 'eval_step_chart'
 
 export type BlockStatus = 'ok' | 'empty' | 'truncated' | 'error'
 
@@ -53,6 +58,74 @@ export interface TraceWaterfallBlockData {
   logsHandleId?: string
 }
 
+export type EvalParetoYMetric = 'passPowK' | 'passAt1' | 'passAtK'
+
+export type EvalParetoXMetric = 'cost' | 'tokens' | 'duration'
+
+export type EvalParetoXScaleMode = 'linear' | 'log'
+
+export type EvalParetoOverlay = {
+  yMetric?: EvalParetoYMetric
+  xMetric?: EvalParetoXMetric
+  xScaleMode?: EvalParetoXScaleMode
+  highlightRunIds?: string[]
+  baseRunId?: string
+}
+
+export type EvalRunTreeOutcome =
+  'regressed' | 'improved' | 'all_failed' | 'all_passed'
+
+export type EvalRunTreeOverlay = {
+  failedOnly?: boolean
+  outcomes?: EvalRunTreeOutcome[]
+  focusCaseId?: string
+}
+
+export type EvalStepChartOverlayMetric = 'tokens' | 'cost'
+
+export type EvalStepChartOverlay = {
+  metric?: EvalStepChartOverlayMetric
+  activeStepIndex?: number
+}
+
+export type EvalParetoBlockData = {
+  runCount: number
+  datasets?: string[]
+  runIds?: string[]
+  encoding: FrameEncoding
+  runsFrame?: string
+  runsHandleId?: string
+}
+
+export type EvalRunFrameRef = {
+  runId: string
+  frame?: string
+  handleId?: string
+}
+
+export type EvalRunTreeBlockData = {
+  baseRunId: string
+  compareRunIds?: string[]
+  encoding: FrameEncoding
+  runFrames: EvalRunFrameRef[]
+}
+
+export type EvalStepChartBlockData = {
+  runIds: string[]
+  caseId: string
+  encoding: FrameEncoding
+  caseFrame?: string
+  caseHandleId?: string
+}
+
+export type EvalCaseInspectResult = {
+  runIds: string[]
+  caseId: string
+  encoding: FrameEncoding
+  caseFrame?: string
+  caseHandleId?: string
+}
+
 export interface ResolvedBlock {
   id: string
   kind: BlockKind
@@ -62,9 +135,16 @@ export interface ResolvedBlock {
   status: BlockStatus
   notice?: string
   summary: string
-  overlay?: TraceWaterfallOverlay & MetricChartOverlay
+  overlay?: TraceWaterfallOverlay &
+    MetricChartOverlay &
+    EvalParetoOverlay &
+    EvalRunTreeOverlay &
+    EvalStepChartOverlay
   traceWaterfall?: TraceWaterfallBlockData
   metricChart?: MetricChartBlockData
+  evalPareto?: EvalParetoBlockData
+  evalRunTree?: EvalRunTreeBlockData
+  evalStepChart?: EvalStepChartBlockData
 }
 
 export interface ResolvedIllustration {
@@ -132,8 +212,111 @@ export function isArrowFrameResponse(
   )
 }
 
+function isString(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || isString(value)
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isString)
+}
+
+function isOptionalStringArray(value: unknown): value is string[] | undefined {
+  return value === undefined || isStringArray(value)
+}
+
+function isEvalRunFrameRef(value: unknown): value is EvalRunFrameRef {
+  if (typeof value !== 'object' || value === null) return false
+  if (!('runId' in value) || typeof value.runId !== 'string') return false
+  if ('frame' in value && !isOptionalString(value.frame)) return false
+  if ('handleId' in value && !isOptionalString(value.handleId)) return false
+  return true
+}
+
+export function isEvalCaseInspectResult(
+  value: unknown
+): value is EvalCaseInspectResult {
+  if (typeof value !== 'object' || value === null) return false
+  if (!('runIds' in value) || !('caseId' in value) || !('encoding' in value)) {
+    return false
+  }
+  if (!isStringArray(value.runIds) || typeof value.caseId !== 'string') {
+    return false
+  }
+  if (!isFrameEncoding(value.encoding)) return false
+  if ('caseFrame' in value && !isOptionalString(value.caseFrame)) return false
+  if ('caseHandleId' in value && !isOptionalString(value.caseHandleId)) {
+    return false
+  }
+  return true
+}
+
 function isFrameEncoding(value: unknown): value is FrameEncoding {
   return value === 'arrow-ipc-base64' || value === 'arrow-handle'
+}
+
+function isValidEvalParetoData(value: unknown): value is EvalParetoBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('runCount' in value) ||
+    typeof value.runCount !== 'number' ||
+    !('encoding' in value) ||
+    !isFrameEncoding(value.encoding)
+  ) {
+    return false
+  }
+  if ('datasets' in value && !isOptionalStringArray(value.datasets)) {
+    return false
+  }
+  if ('runIds' in value && !isOptionalStringArray(value.runIds)) return false
+  if ('runsFrame' in value && !isOptionalString(value.runsFrame)) return false
+  if ('runsHandleId' in value && !isOptionalString(value.runsHandleId)) {
+    return false
+  }
+  return true
+}
+
+function isValidEvalRunTreeData(value: unknown): value is EvalRunTreeBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('baseRunId' in value) ||
+    typeof value.baseRunId !== 'string' ||
+    !('encoding' in value) ||
+    !isFrameEncoding(value.encoding) ||
+    !('runFrames' in value) ||
+    !Array.isArray(value.runFrames) ||
+    !value.runFrames.every(isEvalRunFrameRef)
+  ) {
+    return false
+  }
+  if ('compareRunIds' in value && !isOptionalStringArray(value.compareRunIds)) {
+    return false
+  }
+  return true
+}
+
+function isValidEvalStepChartData(
+  value: unknown
+): value is EvalStepChartBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('runIds' in value) ||
+    !isStringArray(value.runIds) ||
+    !('caseId' in value) ||
+    typeof value.caseId !== 'string' ||
+    !('encoding' in value) ||
+    !isFrameEncoding(value.encoding)
+  ) {
+    return false
+  }
+  if ('caseFrame' in value && !isOptionalString(value.caseFrame)) return false
+  if ('caseHandleId' in value && !isOptionalString(value.caseHandleId)) {
+    return false
+  }
+  return true
 }
 
 function isResolvedBlock(value: unknown): value is ResolvedBlock {
@@ -153,7 +336,13 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   ) {
     return false
   }
-  if (value.kind !== 'trace_waterfall' && value.kind !== 'metric_chart') {
+  if (
+    value.kind !== 'trace_waterfall' &&
+    value.kind !== 'metric_chart' &&
+    value.kind !== 'eval_pareto' &&
+    value.kind !== 'eval_run_tree' &&
+    value.kind !== 'eval_step_chart'
+  ) {
     return false
   }
   if (value.kind === 'metric_chart' && value.status === 'ok') {
@@ -192,6 +381,27 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
       typeof wf.traceId !== 'string' ||
       !('encoding' in wf) ||
       !isFrameEncoding(wf.encoding)
+    ) {
+      return false
+    }
+  }
+  if (value.kind === 'eval_pareto' && value.status === 'ok') {
+    if (!('evalPareto' in value) || !isValidEvalParetoData(value.evalPareto)) {
+      return false
+    }
+  }
+  if (value.kind === 'eval_run_tree' && value.status === 'ok') {
+    if (
+      !('evalRunTree' in value) ||
+      !isValidEvalRunTreeData(value.evalRunTree)
+    ) {
+      return false
+    }
+  }
+  if (value.kind === 'eval_step_chart' && value.status === 'ok') {
+    if (
+      !('evalStepChart' in value) ||
+      !isValidEvalStepChartData(value.evalStepChart)
     ) {
       return false
     }

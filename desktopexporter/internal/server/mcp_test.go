@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -390,4 +393,236 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 		require.True(t, ok)
 		assert.Contains(t, mutText.Text, "otel://guide")
 	}
+}
+
+func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+
+	redactor, err := redaction.Default()
+	require.NoError(t, err)
+
+	sharedCaseID := "case-shared"
+	ingestRun := func(evalID, name, model string, score float64, passed bool, cost float64, tokens uint64) string {
+		status := "failed"
+		if passed {
+			status = "passed"
+		}
+		batch := evals.ExperimentBatch{
+			Evaluation:        "orca-bench",
+			Name:              name,
+			Source:            "harbor",
+			SourceEvalID:      strPtrEval(evalID),
+			Model:             strPtrEval(model),
+			ObservedTimestamp: 1700000000000000000,
+			StartTime:         u64PtrEval(1700000000000000000),
+			EndTime:           u64PtrEval(1700000005000000000),
+			Duration:          u64PtrEval(5000000000),
+			CostCurrency:      strPtrEval("USD"),
+			Results: []evals.ResultInput{
+				{
+					Case: evals.CaseInput{
+						SourceCaseID: &sharedCaseID,
+						Ordinal:      u64PtrEval(1),
+						Name:         strPtrEval("Shared Case"),
+						Input:        evals.MapValue(map[string]evals.Value{"prompt": evals.StringValue("Investigate error")}),
+						Target:       evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("oom")}),
+					},
+					SourceResultID:    strPtrEval("res-1"),
+					RepeatIndex:       u64PtrEval(0),
+					Ordinal:           u64PtrEval(1),
+					Status:            strPtrEval(status),
+					ObservedTimestamp: u64PtrEval(1700000000000000000),
+					StartTime:         u64PtrEval(1700000001000000000),
+					EndTime:           u64PtrEval(1700000004000000000),
+					Duration:          u64PtrEval(3000000000),
+					InputTokens:       u64PtrEval(tokens),
+					OutputTokens:      u64PtrEval(40),
+					TotalTokens:       u64PtrEval(tokens + 40),
+					Cost:              f64PtrEval(cost),
+					CostCurrency:      strPtrEval("USD"),
+					Output:            evals.StringValue("done"),
+					Grades: []evals.GradeInput{
+						{
+							Name:   strPtrEval("accuracy"),
+							Grader: strPtrEval("judge"),
+							Passed: boolPtrEval(passed),
+							Score:  f64PtrEval(score),
+						},
+					},
+					Steps: []evals.StepInput{
+						{
+							SourceStepID:      strPtrEval("step-1"),
+							Ordinal:           u64PtrEval(1),
+							Kind:              strPtrEval("tool"),
+							Name:              strPtrEval("grep_logs"),
+							Status:            strPtrEval("ok"),
+							ObservedTimestamp: u64PtrEval(1700000002000000000),
+							StartTime:         u64PtrEval(1700000002000000000),
+							EndTime:           u64PtrEval(1700000002500000000),
+							Duration:          u64PtrEval(500000000),
+							InputTokens:       u64PtrEval(20),
+							OutputTokens:      u64PtrEval(10),
+							TotalTokens:       u64PtrEval(30),
+							Cost:              f64PtrEval(0.002),
+							CostCurrency:      strPtrEval("USD"),
+						},
+					},
+				},
+			},
+		}
+		out, inErr := evals.IngestExperiment(t.Context(), str, batch, redactor)
+		require.NoError(t, inErr)
+		return ingest.FormatUUID(out.ExperimentID)
+	}
+
+	run1 := ingestRun("eval-mcp-1", "Baseline", "claude-sonnet", 0.0, false, 0.01, 100)
+	run2 := ingestRun("eval-mcp-2", "Candidate", "claude-opus", 1.0, true, 0.05, 250)
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: testServer.URL + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	// Confirm inspect_eval_case is registered as app-only.
+	toolsRes, err := session.ListTools(ctx, nil)
+	require.NoError(t, err)
+	var inspectEvalTool *mcp.Tool
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == mcpserver.ToolInspectEvalCase {
+			inspectEvalTool = tool
+			break
+		}
+	}
+	require.NotNil(t, inspectEvalTool)
+	uiMeta, ok := inspectEvalTool.Meta["ui"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"app"}, uiMeta["visibility"])
+
+	// Call illustrate_telemetry for pareto, single run tree, compare run tree, step chart, and missing targets.
+	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolIllustrate,
+		Arguments: map[string]any{
+			"version": 1,
+			"title":   "Eval comparison",
+			"mode":    "tabs",
+			"blocks": []any{
+				map[string]any{
+					"kind":    "eval_pareto",
+					"title":   "Cost vs pass",
+					"ref":     map[string]any{"datasets": []any{"orca-bench"}, "limit": 50},
+					"overlay": map[string]any{"yMetric": "passPowK", "xMetric": "cost"},
+				},
+				map[string]any{
+					"kind":  "eval_run_tree",
+					"title": "Single run",
+					"ref":   map[string]any{"baseRunId": run1},
+				},
+				map[string]any{
+					"kind":  "eval_run_tree",
+					"title": "Compare runs",
+					"ref":   map[string]any{"baseRunId": run1, "compareRunIds": []any{run2}},
+				},
+				map[string]any{
+					"kind":    "eval_step_chart",
+					"title":   "Step tokens",
+					"ref":     map[string]any{"runIds": []any{run1, run2}, "caseId": sharedCaseID},
+					"overlay": map[string]any{"metric": "tokens", "activeStepIndex": 0},
+				},
+				map[string]any{
+					"kind":  "eval_run_tree",
+					"title": "Missing run",
+					"ref":   map[string]any{"baseRunId": "99999999-9999-9999-9999-999999999999"},
+				},
+				map[string]any{
+					"kind":  "eval_step_chart",
+					"title": "Missing case",
+					"ref":   map[string]any{"runIds": []any{run1}, "caseId": "does-not-exist"},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, callRes.IsError)
+
+	rawSC, err := json.Marshal(callRes.StructuredContent)
+	require.NoError(t, err)
+	var resolved mcpserver.ResolvedIllustration
+	require.NoError(t, json.Unmarshal(rawSC, &resolved))
+	require.Len(t, resolved.Blocks, 6)
+
+	// Block 1: eval_pareto
+	bPareto := resolved.Blocks[0]
+	require.Equal(t, mcpserver.StatusOK, bPareto.Status, "pareto notice: %s", bPareto.Notice)
+	require.NotNil(t, bPareto.EvalPareto)
+	assert.Equal(t, int64(2), bPareto.EvalPareto.RunCount)
+	assert.Equal(t, mcpserver.EncodingArrowBase64, bPareto.EvalPareto.Encoding)
+	paretoBytes, err := base64.StdEncoding.DecodeString(bPareto.EvalPareto.RunsFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, paretoBytes)
+
+	// Block 2: single eval_run_tree
+	bSingle := resolved.Blocks[1]
+	require.Equal(t, mcpserver.StatusOK, bSingle.Status, "single tree notice: %s", bSingle.Notice)
+	require.NotNil(t, bSingle.EvalRunTree)
+	assert.Equal(t, run1, bSingle.EvalRunTree.BaseRunID)
+	assert.Empty(t, bSingle.EvalRunTree.CompareRunIDs)
+	require.Len(t, bSingle.EvalRunTree.RunFrames, 1)
+	assert.Equal(t, run1, bSingle.EvalRunTree.RunFrames[0].RunID)
+	singleBytes, err := base64.StdEncoding.DecodeString(bSingle.EvalRunTree.RunFrames[0].Frame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, singleBytes)
+
+	// Block 3: compare eval_run_tree
+	bCompare := resolved.Blocks[2]
+	require.Equal(t, mcpserver.StatusOK, bCompare.Status, "compare tree notice: %s", bCompare.Notice)
+	require.NotNil(t, bCompare.EvalRunTree)
+	assert.Equal(t, run1, bCompare.EvalRunTree.BaseRunID)
+	assert.Equal(t, []string{run2}, bCompare.EvalRunTree.CompareRunIDs)
+	require.Len(t, bCompare.EvalRunTree.RunFrames, 2)
+	assert.Equal(t, run1, bCompare.EvalRunTree.RunFrames[0].RunID)
+	assert.Equal(t, run2, bCompare.EvalRunTree.RunFrames[1].RunID)
+	for _, rf := range bCompare.EvalRunTree.RunFrames {
+		frameBytes, decErr := base64.StdEncoding.DecodeString(rf.Frame)
+		require.NoError(t, decErr)
+		assert.NotEmpty(t, frameBytes)
+	}
+
+	// Block 4: eval_step_chart
+	bStep := resolved.Blocks[3]
+	require.Equal(t, mcpserver.StatusOK, bStep.Status, "step chart notice: %s", bStep.Notice)
+	require.NotNil(t, bStep.EvalStepChart)
+	assert.Equal(t, sharedCaseID, bStep.EvalStepChart.CaseID)
+	assert.Equal(t, []string{run1, run2}, bStep.EvalStepChart.RunIDs)
+	stepBytes, err := base64.StdEncoding.DecodeString(bStep.EvalStepChart.CaseFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, stepBytes)
+
+	// Blocks 5 and 6: missing run and missing case map via isRPCNotFound to StatusEmpty.
+	assert.Equal(t, mcpserver.StatusEmpty, resolved.Blocks[4].Status)
+	assert.Equal(t, mcpserver.StatusEmpty, resolved.Blocks[5].Status)
+
+	// Call app-only inspect_eval_case tool against real DuckDB rows.
+	caseRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolInspectEvalCase,
+		Arguments: map[string]any{
+			"runIds": []any{run1, run2},
+			"caseId": sharedCaseID,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, caseRes.IsError)
+	caseMap, ok := caseRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(mcpserver.EncodingArrowBase64), caseMap["encoding"])
+	assert.Equal(t, sharedCaseID, caseMap["caseId"])
+	assert.Equal(t, []any{run1, run2}, caseMap["runIds"])
+	caseFrame, ok := caseMap["caseFrame"].(string)
+	require.True(t, ok)
+	caseBytes, err := base64.StdEncoding.DecodeString(caseFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, caseBytes)
 }

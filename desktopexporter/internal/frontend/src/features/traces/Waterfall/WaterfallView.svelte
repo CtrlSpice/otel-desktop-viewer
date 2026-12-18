@@ -113,6 +113,7 @@
     showHeader?: boolean
     showColumnPicker?: boolean
     persistLayout?: boolean
+    onVisibleRowCountChange?: (count: number) => void
     onSelectSpan: (spanId: string, focus?: string | null) => void
     onInspectColumn?: (spanId: string, column: WaterfallColumn) => void
     onSelectTimelineRecord: (spanId: string, record: TimelineRecord) => void
@@ -134,6 +135,7 @@
     showHeader = true,
     showColumnPicker = true,
     persistLayout = true,
+    onVisibleRowCountChange,
     onSelectSpan,
     onInspectColumn,
     onSelectTimelineRecord,
@@ -633,6 +635,10 @@
       row => rowVisibilityBySpanId.get(row.spanNode.spanData.spanId) ?? true
     )
   )
+
+  $effect(() => {
+    onVisibleRowCountChange?.(visibleRows.length)
+  })
 
   let rowBySpanId = $derived.by(
     () => new Map(rows.map(row => [row.spanNode.spanData.spanId, row]))

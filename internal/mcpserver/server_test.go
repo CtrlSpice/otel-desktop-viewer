@@ -71,7 +71,7 @@ func TestDecodeAndValidateSpecKitchenSink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, spec.Version)
 	assert.Equal(t, ModeTabs, spec.Mode)
-	require.Len(t, spec.Blocks, 4)
+	require.Len(t, spec.Blocks, 7)
 	assert.Equal(t, KindTraceWaterfall, spec.Blocks[0].Kind)
 	assert.Equal(t, KindTraceWaterfall, spec.Blocks[1].Kind)
 	assert.Equal(t, "0000000000000001", spec.Blocks[1].TraceOverlay.FocusSpanID)
@@ -80,6 +80,21 @@ func TestDecodeAndValidateSpecKitchenSink(t *testing.T) {
 	assert.Equal(t, KindMetricChart, spec.Blocks[2].Kind)
 	assert.Equal(t, "11111111-2222-3333-4444-555555555555", spec.Blocks[2].MetricRef.MetricRef)
 	assert.Equal(t, MetricViewHeatmap, spec.Blocks[2].MetricOverlay.View)
+	assert.Equal(t, KindEvalPareto, spec.Blocks[4].Kind)
+	assert.Equal(t, []string{"orca-bench"}, spec.Blocks[4].EvalParetoRef.Datasets)
+	require.NotNil(t, spec.Blocks[4].EvalParetoRef.Limit)
+	assert.Equal(t, 50, *spec.Blocks[4].EvalParetoRef.Limit)
+	assert.Equal(t, EvalParetoYPassPowK, spec.Blocks[4].EvalParetoOverlay.YMetric)
+	assert.Equal(t, EvalParetoXCost, spec.Blocks[4].EvalParetoOverlay.XMetric)
+	assert.Equal(t, KindEvalRunTree, spec.Blocks[5].Kind)
+	assert.Equal(t, "33333333-3333-3333-3333-333333333331", spec.Blocks[5].EvalRunTreeRef.BaseRunID)
+	assert.Equal(t, []string{"33333333-3333-3333-3333-333333333332"}, spec.Blocks[5].EvalRunTreeRef.CompareRunIDs)
+	assert.Equal(t, []EvalRunOutcomeFilter{EvalOutcomeRegressed}, spec.Blocks[5].EvalRunTreeOverlay.Outcomes)
+	assert.Equal(t, KindEvalStepChart, spec.Blocks[6].Kind)
+	assert.Equal(t, "case-shared", spec.Blocks[6].EvalStepChartRef.CaseID)
+	assert.Equal(t, EvalStepMetricTokens, spec.Blocks[6].EvalStepChartOverlay.Metric)
+	require.NotNil(t, spec.Blocks[6].EvalStepChartOverlay.ActiveStepIndex)
+	assert.Equal(t, 0, *spec.Blocks[6].EvalStepChartOverlay.ActiveStepIndex)
 }
 
 func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
@@ -158,6 +173,96 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"11111111-2222-3333-4444-555555555555"},"overlay":{"view":"pie"}}]}`,
 			wantHint: `allowed views: "values", "rate", "heatmap", "histogram"`,
 		},
+		{
+			name:     "eval_pareto empty dataset name",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"datasets":["orca-bench","  "]}}]}`,
+			wantHint: `eval_pareto expects ref:`,
+		},
+		{
+			name:     "eval_pareto too many datasets",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"datasets":["d1","d2","d3","d4","d5","d6","d7","d8","d9","d10","d11","d12","d13","d14","d15","d16","d17"]}}]}`,
+			wantHint: `eval_pareto expects ref:`,
+		},
+		{
+			name:     "eval_pareto inverted time bounds",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"startTime":"2026-10-02T09:00:00Z","endTime":"2026-10-02T08:00:00Z"}}]}`,
+			wantHint: `eval_pareto expects ref:`,
+		},
+		{
+			name:     "eval_pareto limit zero",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"limit":0}}]}`,
+			wantHint: `eval_pareto expects ref:`,
+		},
+		{
+			name:     "eval_pareto limit above max",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"limit":201}}]}`,
+			wantHint: `eval_pareto expects ref:`,
+		},
+		{
+			name:     "eval_pareto invalid runId",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"runIds":["bad-uuid"]}}]}`,
+			wantHint: `otel-desktop-viewer evals`,
+		},
+		{
+			name:     "eval_pareto invalid yMetric",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"yMetric":"f1"}}]}`,
+			wantHint: `allowed yMetric values:`,
+		},
+		{
+			name:     "eval_pareto invalid xMetric",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"xMetric":"latency"}}]}`,
+			wantHint: `allowed xMetric values:`,
+		},
+		{
+			name:     "eval_pareto invalid xScaleMode",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"xScaleMode":"symlog"}}]}`,
+			wantHint: `allowed xScaleMode values:`,
+		},
+		{
+			name:     "eval_pareto invalid highlightRunIds",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"highlightRunIds":["nope"]}}]}`,
+			wantHint: `discover_telemetry`,
+		},
+		{
+			name:     "eval_pareto invalid baseRunId",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"baseRunId":"nope"}}]}`,
+			wantHint: `otel-desktop-viewer evals`,
+		},
+		{
+			name:     "eval_run_tree invalid baseRunId",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_run_tree","ref":{"baseRunId":"nope"}}]}`,
+			wantHint: `otel-desktop-viewer evals`,
+		},
+		{
+			name:     "eval_run_tree invalid compareRunId",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_run_tree","ref":{"baseRunId":"33333333-3333-3333-3333-333333333331","compareRunIds":["nope"]}}]}`,
+			wantHint: `discover_telemetry`,
+		},
+		{
+			name:     "eval_run_tree invalid outcome",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_run_tree","ref":{"baseRunId":"33333333-3333-3333-3333-333333333331"},"overlay":{"outcomes":["unknown"]}}]}`,
+			wantHint: `allowed outcomes:`,
+		},
+		{
+			name:     "eval_step_chart empty runIds",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_step_chart","ref":{"runIds":[],"caseId":"case-1"}}]}`,
+			wantHint: `otel-desktop-viewer evals`,
+		},
+		{
+			name:     "eval_step_chart empty caseId",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_step_chart","ref":{"runIds":["33333333-3333-3333-3333-333333333331"],"caseId":"   "}}]}`,
+			wantHint: `eval_step_chart expects ref:`,
+		},
+		{
+			name:     "eval_step_chart invalid metric",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_step_chart","ref":{"runIds":["33333333-3333-3333-3333-333333333331"],"caseId":"case-1"},"overlay":{"metric":"duration"}}]}`,
+			wantHint: `allowed metrics: "tokens", "cost"`,
+		},
+		{
+			name:     "eval_step_chart negative activeStepIndex",
+			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_step_chart","ref":{"runIds":["33333333-3333-3333-3333-333333333331"],"caseId":"case-1"},"overlay":{"activeStepIndex":-1}}]}`,
+			wantHint: `eval_step_chart expects ref:`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -176,11 +281,17 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	trace2 := "00000000000000000000000000000002"
 	metricRef := "11111111-2222-3333-4444-555555555555"
 	series1 := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1"
+	evalRun1 := "33333333-3333-3333-3333-333333333331"
+	evalRun2 := "33333333-3333-3333-3333-333333333332"
 	ds := &stubDataSource{
 		arrow: map[string][]byte{
-			stubKey("getTraceView", []any{trace1}):         []byte("fake-arrow-trace-1"),
-			stubKey("getTraceView", []any{trace2}):         []byte("fake-arrow-trace-2"),
-			stubKey("getTraceLogSummaries", []any{trace2}): []byte("fake-arrow-logs-2"),
+			stubKey("getTraceView", []any{trace1}):                                                   []byte("fake-arrow-trace-1"),
+			stubKey("getTraceView", []any{trace2}):                                                   []byte("fake-arrow-trace-2"),
+			stubKey("getTraceLogSummaries", []any{trace2}):                                           []byte("fake-arrow-logs-2"),
+			stubKey("searchEvalRunSummaries", []any{nil, nil, nil, []string{"orca-bench"}, 50, nil}): []byte("fake-arrow-eval-pareto"),
+			stubKey("getEvalRunView", []any{evalRun1, nil}):                                          []byte("fake-arrow-eval-run-1"),
+			stubKey("getEvalRunView", []any{evalRun2, nil}):                                          []byte("fake-arrow-eval-run-2"),
+			stubKey("getEvalCase", []any{[]string{evalRun1, evalRun2}, "case-shared"}):               []byte("fake-arrow-eval-case"),
 			stubKey("getMetricView", map[string]any{
 				"metricRef":            metricRef,
 				"startTime":            nil,
@@ -240,7 +351,7 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	require.NoError(t, err)
 
 	resolved := NewResolver(ds, nil, defaultMaxInlineBytes).Resolve(context.Background(), spec)
-	require.Len(t, resolved.Blocks, 4)
+	require.Len(t, resolved.Blocks, 7)
 
 	// Block 1: baseline trace_waterfall
 	b1 := resolved.Blocks[0]
@@ -274,12 +385,46 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	assert.Equal(t, StatusEmpty, b4.Status)
 	assert.Contains(t, b4.Notice, "not found")
 
+	// Block 5: eval_pareto
+	b5 := resolved.Blocks[4]
+	assert.Equal(t, StatusOK, b5.Status)
+	require.NotNil(t, b5.EvalPareto)
+	assert.Equal(t, EncodingArrowBase64, b5.EvalPareto.Encoding)
+	assert.Equal(t, int64(1), b5.EvalPareto.RunCount)
+	assert.Equal(t, []string{"orca-bench"}, b5.EvalPareto.Datasets)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-eval-pareto")), b5.EvalPareto.RunsFrame)
+
+	// Block 6: eval_run_tree with comparison run ordered base first
+	b6 := resolved.Blocks[5]
+	assert.Equal(t, StatusOK, b6.Status)
+	require.NotNil(t, b6.EvalRunTree)
+	assert.Equal(t, EncodingArrowBase64, b6.EvalRunTree.Encoding)
+	assert.Equal(t, evalRun1, b6.EvalRunTree.BaseRunID)
+	assert.Equal(t, []string{evalRun2}, b6.EvalRunTree.CompareRunIDs)
+	require.Len(t, b6.EvalRunTree.RunFrames, 2)
+	assert.Equal(t, evalRun1, b6.EvalRunTree.RunFrames[0].RunID)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-eval-run-1")), b6.EvalRunTree.RunFrames[0].Frame)
+	assert.Equal(t, evalRun2, b6.EvalRunTree.RunFrames[1].RunID)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-eval-run-2")), b6.EvalRunTree.RunFrames[1].Frame)
+
+	// Block 7: eval_step_chart
+	b7 := resolved.Blocks[6]
+	assert.Equal(t, StatusOK, b7.Status)
+	require.NotNil(t, b7.EvalStepChart)
+	assert.Equal(t, EncodingArrowBase64, b7.EvalStepChart.Encoding)
+	assert.Equal(t, "case-shared", b7.EvalStepChart.CaseID)
+	assert.Equal(t, []string{evalRun1, evalRun2}, b7.EvalStepChart.RunIDs)
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-arrow-eval-case")), b7.EvalStepChart.CaseFrame)
+
 	fallback := FormatFallbackText(resolved)
-	assert.Contains(t, fallback, "Checkout latency regression (tabs, 4 blocks)")
+	assert.Contains(t, fallback, "Checkout latency regression (tabs, 7 blocks)")
 	assert.Contains(t, fallback, "3 spans, 200 ms")
 	assert.Contains(t, fallback, "5 spans, 800 ms, 2 logs, 1 highlighted")
 	assert.Contains(t, fallback, "http.server.request.duration (Histogram, Delta, ms), checkout, 1 series, 42 datapoints, view: heatmap")
 	assert.Contains(t, fallback, "empty:")
+	assert.Contains(t, fallback, "Eval pareto: 1 run, datasets: orca-bench, passPowK vs cost")
+	assert.Contains(t, fallback, "Eval run 33333333, compared with 1 run, outcomes: regressed, focus: case-shared")
+	assert.Contains(t, fallback, "Eval case case-shared, 2 runs, metric: tokens, step 0")
 }
 
 func TestServerSpillCacheAndFetchArrowFrame(t *testing.T) {
@@ -496,10 +641,28 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
+	discoverSchemaRaw, err := json.Marshal(byName[ToolDiscover].InputSchema)
+	require.NoError(t, err)
+	assert.Contains(t, string(discoverSchemaRaw), `"errorsOnly"`)
+
 	require.NotNil(t, byName[ToolQuery])
 	assert.Nil(t, byName[ToolQuery].Meta["ui"])
+	assert.Contains(t, byName[ToolQuery].Description, "trace_id_wire(trace_id)")
+	assert.Contains(t, byName[ToolQuery].Description, "span_id_wire(span_id)")
+	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(attributes['key'])")
+
 	require.NotNil(t, byName[ToolIllustrate])
 	assert.NotNil(t, byName[ToolIllustrate].Meta["ui"])
+	illustrateSchemaRaw, err := json.Marshal(byName[ToolIllustrate].InputSchema)
+	require.NoError(t, err)
+	assert.Contains(t, string(illustrateSchemaRaw), `"focusSpanId"`)
+	assert.Contains(t, string(illustrateSchemaRaw), "crops the waterfall")
+	assert.Contains(t, string(illustrateSchemaRaw), "highlightSpanIds")
+
+	require.NotNil(t, byName[ToolInspectEvalCase])
+	inspectEvalUI, ok := byName[ToolInspectEvalCase].Meta["ui"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"app"}, inspectEvalUI["visibility"])
 }
 
 func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
@@ -617,6 +780,71 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 	}
 }
 
+func TestDiscoverTelemetryErrorTraces(t *testing.T) {
+	ctx := context.Background()
+	statsWithErrors := json.RawMessage(`{
+		"traces": {"traceCount": 8, "spanCount": 20, "serviceCount": 2, "errorCount": 6, "lastReceived": "1700000000000000000"},
+		"logs": {"logCount": 0, "errorCount": 0},
+		"metrics": {"metricCount": 0, "dataPointCount": 0}
+	}`)
+	recentOKTraces := json.RawMessage(`[
+		{"traceId": "00000000000000000000000000000010", "hasRootSpan": true, "rootSpan": {"serviceName": "billing", "name": "GET /health"}, "startTime": "1700000000000000000", "durationNs": "5000000", "spanCount": 1, "errorCount": 0}
+	]`)
+	errorTraces := json.RawMessage(`[
+		{"traceId": "000000000000000000000000000000e1", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "1699999900000000000", "durationNs": "120000000", "spanCount": 3, "errorCount": 1},
+		{"traceId": "000000000000000000000000000000e2", "hasRootSpan": true, "rootSpan": {"serviceName": "billing", "name": "POST /charge"}, "startTime": "1699999800000000000", "durationNs": "80000000", "spanCount": 2, "errorCount": 1},
+		{"traceId": "000000000000000000000000000000e3", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "1699999700000000000", "durationNs": "90000000", "spanCount": 2, "errorCount": 1},
+		{"traceId": "000000000000000000000000000000e4", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "1699999600000000000", "durationNs": "95000000", "spanCount": 2, "errorCount": 1},
+		{"traceId": "000000000000000000000000000000e5", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "1699999500000000000", "durationNs": "99000000", "spanCount": 2, "errorCount": 1},
+		{"traceId": "000000000000000000000000000000e6", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "1699999400000000000", "durationNs": "100000000", "spanCount": 2, "errorCount": 1}
+	]`)
+	emptyJSON := json.RawMessage(`[]`)
+
+	ds := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("getStats", []any{}): statsWithErrors,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                               recentOKTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5, "query": errorSpansQuery()}):                    errorTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10, "query": errorSpansQuery()}):                   errorTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                             recentOKTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": errorSpansQuery()}): errorTraces,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                              emptyJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                            emptyJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                             emptyJSON,
+		},
+	}
+
+	// Auto-surfaces up to 5 failing traces when recent traces are all OK.
+	res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{}))
+	assert.False(t, res.IsError)
+	text := textFromCallResult(t, res)
+	assert.Contains(t, text, "Recent traces:\n- 00000000000000000000000000000010 | billing | GET /health")
+	assert.Contains(t, text, "Recent error traces:\n")
+	assert.Contains(t, text, "000000000000000000000000000000e1 | checkout | POST /pay | 120 ms, 3 spans, 1 error")
+	assert.Contains(t, text, "000000000000000000000000000000e5")
+	assert.NotContains(t, text, "000000000000000000000000000000e6")
+
+	// Auto-surfaced error traces respect serviceName filter.
+	svcRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"serviceName": "CHECKOUT"}))
+	assert.False(t, svcRes.IsError)
+	svcText := textFromCallResult(t, svcRes)
+	assert.Contains(t, svcText, "Recent traces (service: CHECKOUT):\n- (none)\n")
+	assert.Contains(t, svcText, "Recent error traces (service: CHECKOUT):\n")
+	assert.Contains(t, svcText, "000000000000000000000000000000e1")
+	assert.NotContains(t, svcText, "000000000000000000000000000000e2")
+	assert.Contains(t, svcText, "000000000000000000000000000000e6")
+
+	// errorsOnly: true queries error spans directly as the main trace section.
+	errOnlyRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"errorsOnly": true}))
+	assert.False(t, errOnlyRes.IsError)
+	errOnlyText := textFromCallResult(t, errOnlyRes)
+	assert.NotContains(t, errOnlyText, "Recent traces:")
+	assert.Contains(t, errOnlyText, "Recent error traces:\n")
+	assert.Contains(t, errOnlyText, "000000000000000000000000000000e1")
+	assert.Contains(t, errOnlyText, "000000000000000000000000000000e6")
+	assert.NotContains(t, errOnlyText, "00000000000000000000000000000010")
+}
+
 func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 	ctx := context.Background()
 	ds := &errStubDataSource{
@@ -636,6 +864,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 		},
 		rpcErr: map[string]error{
 			stubKey("query", map[string]any{"sql": "select attributes->>'http.method' from spans", "limit": uint64(25)}):                   errors.New("Binder Error: Cannot cast VARIANT to VARCHAR"),
+			stubKey("query", map[string]any{"sql": "select map_keys(attributes) from spans", "limit": uint64(25)}):                         errors.New("Binder Error: No function matches the given name and argument types 'map_keys(VARIANT)'"),
 			stubKey("query", map[string]any{"sql": "select * from spans where start_time >= '2026-10-02T08:00:00Z'", "limit": uint64(25)}): errors.New("Conversion Error: Could not convert string '2026-10-02T08:00:00Z' to UINT64"),
 			stubKey("query", map[string]any{"sql": "select 1; select 2", "limit": uint64(25)}):                                             errors.New("Parser Error: Cannot execute multiple statements"),
 			stubKey("query", map[string]any{"sql": "select * from nope", "limit": uint64(25)}):                                             errors.New("Catalog Error: Table with name nope does not exist!"),
@@ -690,7 +919,12 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 		{
 			name: "VARIANT hint",
 			sql:  "select attributes->>'http.method' from spans",
-			want: []string{"otel_value_text(attributes['key'])", "otel://guide"},
+			want: []string{"otel_value_text(attributes['key'])", "json_keys(attributes::json)", "otel://guide"},
+		},
+		{
+			name: "map_keys VARIANT hint",
+			sql:  "select map_keys(attributes) from spans",
+			want: []string{"otel_value_text(attributes['key'])", "json_keys(attributes::json)", "otel://guide"},
 		},
 		{
 			name: "timestamp mismatch hint",
@@ -717,6 +951,211 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEvalBlocksEmptySpillAndCompareDedupe(t *testing.T) {
+	run1 := "44444444-4444-4444-4444-444444444441"
+	run2 := "44444444-4444-4444-4444-444444444442"
+	runMissing := "44444444-4444-4444-4444-444444444499"
+	paretoPayload := []byte("eval-pareto-payload-exceeding-inline")
+	run1Payload := []byte("run-one-arrow")
+	run2Payload := []byte("run-two-arrow")
+	casePayload := []byte("case-payload-exceeding-inline")
+
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("searchEvalRunSummaries", []any{nil, nil, nil, nil, 100, nil}): paretoPayload,
+			stubKey("getEvalRunView", []any{run1, nil}):                            run1Payload,
+			stubKey("getEvalRunView", []any{run2, nil}):                            run2Payload,
+			stubKey("getEvalCase", []any{[]string{run1, run2}, "case-1"}):          casePayload,
+		},
+	}
+
+	// Dedupe excludes baseRunId from compareRunIds and normalizes UUID format.
+	rawSpec := json.RawMessage(`{
+		"version": 1,
+		"title": "Eval spill and edge cases",
+		"blocks": [
+			{
+				"kind": "eval_pareto",
+				"ref": {}
+			},
+			{
+				"kind": "eval_run_tree",
+				"ref": {
+					"baseRunId": "44444444444444444444444444444441",
+					"compareRunIds": ["` + run1 + `", "` + run2 + `", "` + run2 + `", "` + runMissing + `"]
+				}
+			},
+			{
+				"kind": "eval_step_chart",
+				"ref": {
+					"runIds": ["44444444444444444444444444444441", "` + run2 + `"],
+					"caseId": " case-1 "
+				}
+			},
+			{
+				"kind": "eval_run_tree",
+				"ref": {"baseRunId": "` + runMissing + `"}
+			},
+			{
+				"kind": "eval_step_chart",
+				"ref": {"runIds": ["` + run1 + `"], "caseId": "missing-case"}
+			}
+		]
+	}`)
+	spec, err := DecodeAndValidateSpec(rawSpec)
+	require.NoError(t, err)
+	assert.Equal(t, []string{run2, runMissing}, spec.Blocks[1].EvalRunTreeRef.CompareRunIDs)
+	assert.Equal(t, "case-1", spec.Blocks[2].EvalStepChartRef.CaseID)
+
+	cache := newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
+	// Budget allows neither full frame set nor large pareto/case frames to inline.
+	resolved := NewResolver(ds, cache, 24).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 5)
+
+	// Pareto spills cleanly.
+	bPareto := resolved.Blocks[0]
+	assert.Equal(t, StatusOK, bPareto.Status)
+	require.NotNil(t, bPareto.EvalPareto)
+	assert.Equal(t, EncodingArrowHandle, bPareto.EvalPareto.Encoding)
+	gotPareto, ok := cache.Get(bPareto.EvalPareto.RunsHandleID)
+	require.True(t, ok)
+	assert.Equal(t, paretoPayload, gotPareto)
+
+	// Run tree spills all frames together when combined base64 exceeds budget, and notes missing compare run.
+	bTree := resolved.Blocks[1]
+	assert.Equal(t, StatusOK, bTree.Status)
+	assert.Contains(t, bTree.Notice, "44444444")
+	require.NotNil(t, bTree.EvalRunTree)
+	assert.Equal(t, EncodingArrowHandle, bTree.EvalRunTree.Encoding)
+	assert.Equal(t, []string{run2}, bTree.EvalRunTree.CompareRunIDs)
+	require.Len(t, bTree.EvalRunTree.RunFrames, 2)
+	assert.Empty(t, bTree.EvalRunTree.RunFrames[0].Frame)
+	assert.Empty(t, bTree.EvalRunTree.RunFrames[1].Frame)
+	gotRun1, ok := cache.Get(bTree.EvalRunTree.RunFrames[0].HandleID)
+	require.True(t, ok)
+	assert.Equal(t, run1Payload, gotRun1)
+	gotRun2, ok := cache.Get(bTree.EvalRunTree.RunFrames[1].HandleID)
+	require.True(t, ok)
+	assert.Equal(t, run2Payload, gotRun2)
+
+	// Step chart spills cleanly.
+	bCase := resolved.Blocks[2]
+	assert.Equal(t, StatusOK, bCase.Status)
+	require.NotNil(t, bCase.EvalStepChart)
+	assert.Equal(t, EncodingArrowHandle, bCase.EvalStepChart.Encoding)
+	gotCase, ok := cache.Get(bCase.EvalStepChart.CaseHandleID)
+	require.True(t, ok)
+	assert.Equal(t, casePayload, gotCase)
+
+	// Missing base run and missing case degrade cleanly to StatusEmpty.
+	assert.Equal(t, StatusEmpty, resolved.Blocks[3].Status)
+	assert.Equal(t, StatusEmpty, resolved.Blocks[4].Status)
+
+	// Zero-row Arrow frames for pareto and step chart also return StatusEmpty.
+	emptyDS := &zeroRowStubDataSource{
+		arrow: map[string][]byte{
+			stubKey("searchEvalRunSummaries", []any{nil, nil, nil, nil, 100, nil}): []byte("empty-schema"),
+			stubKey("getEvalCase", []any{[]string{run1}, "case-empty"}):            []byte("empty-schema"),
+		},
+	}
+	emptySpec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "Empty evals",
+		"blocks": [
+			{"kind": "eval_pareto", "ref": {}},
+			{"kind": "eval_step_chart", "ref": {"runIds": ["` + run1 + `"], "caseId": "case-empty"}}
+		]
+	}`))
+	require.NoError(t, err)
+	emptyResolved := NewResolver(emptyDS, nil, defaultMaxInlineBytes).Resolve(context.Background(), emptySpec)
+	assert.Equal(t, StatusEmpty, emptyResolved.Blocks[0].Status)
+	assert.Equal(t, StatusEmpty, emptyResolved.Blocks[1].Status)
+}
+
+type zeroRowStubDataSource struct {
+	arrow map[string][]byte
+}
+
+func (z *zeroRowStubDataSource) ReadArrow(_ context.Context, method string, params any) ([]byte, int64, error) {
+	data, ok := z.arrow[stubKey(method, params)]
+	if !ok {
+		return nil, 0, ErrNotFound
+	}
+	return data, 0, nil
+}
+
+func (z *zeroRowStubDataSource) CallRPC(_ context.Context, _ string, _ any) (json.RawMessage, error) {
+	return nil, ErrNotFound
+}
+
+func TestServerInspectEvalCaseInlineAndSpill(t *testing.T) {
+	run1 := "55555555-5555-5555-5555-555555555551"
+	run2 := "55555555-5555-5555-5555-555555555552"
+	smallCase := []byte("small-case")         // len 10, base64 len 16
+	boundaryCase := []byte("012345678901234") // len 15, base64 len 20 (> maxInlineBytes 16)
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("getEvalCase", []any{[]string{run1}, "case-small"}):          smallCase,
+			stubKey("getEvalCase", []any{[]string{run1, run2}, "case-boundary"}): boundaryCase,
+		},
+	}
+
+	ctx := context.Background()
+	srv := NewServer(ds, WithMaxInlineBytes(16))
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	inlineRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalCase,
+		Arguments: map[string]any{"runIds": []any{"55555555555555555555555555555551"}, "caseId": "case-small"},
+	})
+	require.NoError(t, err)
+	assert.False(t, inlineRes.IsError)
+	inlineMap, ok := inlineRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowBase64), inlineMap["encoding"])
+	assert.Equal(t, []any{run1}, inlineMap["runIds"])
+	assert.Equal(t, "case-small", inlineMap["caseId"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString(smallCase), inlineMap["caseFrame"])
+
+	spilledRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalCase,
+		Arguments: map[string]any{"runIds": []any{run1, run2}, "caseId": "case-boundary"},
+	})
+	require.NoError(t, err)
+	assert.False(t, spilledRes.IsError)
+	spilledMap, ok := spilledRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowHandle), spilledMap["encoding"])
+	handleID, ok := spilledMap["caseHandleId"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, handleID)
+
+	fetchRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolFetchArrowFrame,
+		Arguments: map[string]any{"handleId": handleID},
+	})
+	require.NoError(t, err)
+	assert.False(t, fetchRes.IsError)
+	fetchMap, ok := fetchRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(boundaryCase), fetchMap["frame"])
+
+	missingRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalCase,
+		Arguments: map[string]any{"runIds": []any{run1}, "caseId": "missing"},
+	})
+	require.NoError(t, err)
+	assert.True(t, missingRes.IsError)
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {

@@ -20,6 +20,7 @@ const (
 	ToolQuery           = "query_telemetry"
 	ToolIllustrate      = "illustrate_telemetry"
 	ToolInspectSpan     = "inspect_span"
+	ToolInspectEvalCase = "inspect_eval_case"
 	ToolFetchArrowFrame = "fetch_arrow_frame"
 )
 
@@ -153,7 +154,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
-		Description: "Return stored telemetry totals, recent traces (with traceId), metrics (with metricRef), and evaluation runs (with runId) for quick orientation and follow-up SQL or visualization.",
+		Description: "Return stored telemetry totals, recent traces (with traceId; set errorsOnly: true for failing traces), metrics (with metricRef), and evaluation runs (with runId) for quick orientation and follow-up SQL or visualization.",
 		InputSchema: discoverTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments), nil
@@ -162,7 +163,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "Run one read-only DuckDB SQL query (SELECT, SHOW, or DESCRIBE) against stored telemetry and evaluation tables. Read resource otel://guide for table schemas and DuckDB helpers.",
+		Description: "Run one read-only DuckDB SQL query (SELECT, SHOW, or DESCRIBE) against stored telemetry and evaluation tables. Use trace_id_wire(trace_id) and span_id_wire(span_id) for hex IDs, and otel_value_text(attributes['key']) for VARIANT attributes. Read resource otel://guide for table schemas and DuckDB helpers.",
 		InputSchema: queryTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleQueryTelemetry(ctx, ds, req.Params.Arguments), nil
@@ -171,7 +172,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:         ToolIllustrate,
 		Title:        "Illustrate Telemetry",
-		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart) backed by DuckDB. Pass trace IDs or metric refs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
+		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart, eval_pareto, eval_run_tree, eval_step_chart) backed by DuckDB. Pass trace IDs, metric refs, eval run IDs, or case IDs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
 		InputSchema:  illustrateInputSchema,
 		OutputSchema: illustrateOutputSchema,
 		Meta: mcp.Meta{
@@ -241,6 +242,59 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("Loaded span %s in trace %s", shortID(spanID), shortID(traceID))},
+			},
+			StructuredContent: sc,
+		}, nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolInspectEvalCase,
+		Title:       "Inspect Eval Case",
+		Description: "App-only helper to load full evaluation case details and steps on click inside the eval run tree.",
+		InputSchema: inspectEvalCaseInputSchema,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"visibility": []string{"app"},
+			},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			RunIDs []string `json:"runIds"`
+			CaseID string   `json:"caseId"`
+		}
+		if err := decodeStrictJSON(req.Params.Arguments, &args); err != nil {
+			return toolError(fmt.Sprintf("invalid inspect_eval_case arguments: %v", err)), nil
+		}
+		if len(args.RunIDs) == 0 {
+			return toolError("runIds: at least 1 runId is required"), nil
+		}
+		runIDs, err := normalizeUUIDList(args.RunIDs, "runIds", MaxEvalStepChartRunIDs, evalRunIDHint)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		caseID := strings.TrimSpace(args.CaseID)
+		if caseID == "" {
+			return toolError("caseId: must be a non-empty string"), nil
+		}
+		arrowBytes, _, err := ds.ReadArrow(ctx, "getEvalCase", []any{runIDs, caseID})
+		if err != nil {
+			return toolError(fmt.Sprintf("inspect_eval_case failed: %v", err)), nil
+		}
+		sc := map[string]any{
+			"runIds": runIDs,
+			"caseId": caseID,
+		}
+		if base64.StdEncoding.EncodedLen(len(arrowBytes)) > resolver.maxInlineBytes {
+			handleID := cache.Put(arrowBytes)
+			sc["encoding"] = string(EncodingArrowHandle)
+			sc["caseHandleId"] = handleID
+		} else {
+			sc["encoding"] = string(EncodingArrowBase64)
+			sc["caseFrame"] = base64.StdEncoding.EncodeToString(arrowBytes)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Loaded eval case %s across %d run(s)", caseID, len(runIDs))},
 			},
 			StructuredContent: sc,
 		}, nil

@@ -61,7 +61,10 @@ func (d *serverDataSource) CallRPC(ctx context.Context, method string, params an
 func isRPCNotFound(err error) bool {
 	return errors.Is(err, rpc.ErrTraceNotFound) ||
 		errors.Is(err, rpc.ErrLogsNotFound) ||
-		errors.Is(err, rpc.ErrMetricNotFound)
+		errors.Is(err, rpc.ErrMetricNotFound) ||
+		errors.Is(err, rpc.ErrEvalRunNotFound) ||
+		errors.Is(err, rpc.ErrEvalCaseNotFound) ||
+		errors.Is(err, rpc.ErrEvalStepNotFound)
 }
 
 func (s *Server) mcpHandler() http.Handler {

@@ -89,6 +89,12 @@ func (r *Resolver) Resolve(ctx context.Context, spec *IllustrationSpec) *Resolve
 			out.Blocks[i] = r.resolveTraceWaterfall(ctx, blockID, &spec.Blocks[i], &remainingInline)
 		case KindMetricChart:
 			out.Blocks[i] = r.resolveMetricChart(ctx, blockID, &spec.Blocks[i], &remainingInline)
+		case KindEvalPareto:
+			out.Blocks[i] = r.resolveEvalPareto(ctx, blockID, &spec.Blocks[i], &remainingInline)
+		case KindEvalRunTree:
+			out.Blocks[i] = r.resolveEvalRunTree(ctx, blockID, &spec.Blocks[i], &remainingInline)
+		case KindEvalStepChart:
+			out.Blocks[i] = r.resolveEvalStepChart(ctx, blockID, &spec.Blocks[i], &remainingInline)
 		default:
 			out.Blocks[i] = ResolvedBlock{
 				ID:      blockID,
@@ -411,6 +417,246 @@ func (r *Resolver) resolveMetricChart(
 	return block
 }
 
+func (r *Resolver) resolveEvalPareto(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+	remainingInline *int,
+) ResolvedBlock {
+	ref := spec.EvalParetoRef
+	block := ResolvedBlock{
+		ID:      blockID,
+		Kind:    KindEvalPareto,
+		Title:   spec.Title,
+		Note:    spec.Note,
+		Tone:    spec.Tone,
+		Overlay: spec.EvalParetoOverlay,
+	}
+
+	var startParam, endParam, datasetsParam any
+	if ref.StartTime != "" {
+		startParam = ref.StartTime
+	}
+	if ref.EndTime != "" {
+		endParam = ref.EndTime
+	}
+	if len(ref.Datasets) > 0 {
+		datasetsParam = ref.Datasets
+	}
+	limitParam := int64(DefaultEvalParetoLimit)
+	if ref.Limit != nil {
+		limitParam = int64(*ref.Limit)
+	}
+
+	runsBytes, numRows, err := r.ds.ReadArrow(ctx, "searchEvalRunSummaries", []any{
+		startParam,
+		endParam,
+		nil,
+		datasetsParam,
+		limitParam,
+		nil,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			block.Status = StatusEmpty
+			block.Notice = "No evaluation runs matched the requested filters."
+			block.Summary = "Eval pareto: no runs found"
+			return block
+		}
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("Eval pareto: error (%s)", err.Error())
+		return block
+	}
+	if numRows == 0 {
+		block.Status = StatusEmpty
+		block.Notice = "No evaluation runs matched the requested filters."
+		block.Summary = "Eval pareto: no runs found"
+		return block
+	}
+
+	data := &EvalParetoBlockData{
+		RunCount: numRows,
+		Datasets: ref.Datasets,
+		RunIDs:   ref.RunIDs,
+	}
+	encodedLen := base64.StdEncoding.EncodedLen(len(runsBytes))
+	if encodedLen <= *remainingInline {
+		data.Encoding = EncodingArrowBase64
+		data.RunsFrame = base64.StdEncoding.EncodeToString(runsBytes)
+		*remainingInline -= encodedLen
+	} else {
+		data.Encoding = EncodingArrowHandle
+		data.RunsHandleID = r.cache.Put(runsBytes)
+	}
+
+	block.Status = StatusOK
+	block.EvalPareto = data
+	block.Summary = formatEvalParetoSummary(data, spec.EvalParetoOverlay)
+	return block
+}
+
+func (r *Resolver) resolveEvalRunTree(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+	remainingInline *int,
+) ResolvedBlock {
+	ref := spec.EvalRunTreeRef
+	block := ResolvedBlock{
+		ID:      blockID,
+		Kind:    KindEvalRunTree,
+		Title:   spec.Title,
+		Note:    spec.Note,
+		Tone:    spec.Tone,
+		Overlay: spec.EvalRunTreeOverlay,
+	}
+
+	baseBytes, baseRows, err := r.ds.ReadArrow(ctx, "getEvalRunView", []any{ref.BaseRunID, nil})
+	if err != nil {
+		if isNotFoundError(err) {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("Evaluation run %s was not found in the active session.", shortID(ref.BaseRunID))
+			block.Summary = fmt.Sprintf("Eval run %s: not found", shortID(ref.BaseRunID))
+			return block
+		}
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("Eval run %s: error (%s)", shortID(ref.BaseRunID), err.Error())
+		return block
+	}
+	if baseRows == 0 {
+		block.Status = StatusEmpty
+		block.Notice = fmt.Sprintf("Evaluation run %s has no rows in the active session.", shortID(ref.BaseRunID))
+		block.Summary = fmt.Sprintf("Eval run %s: not found", shortID(ref.BaseRunID))
+		return block
+	}
+
+	type loadedRunFrame struct {
+		runID string
+		bytes []byte
+	}
+	loaded := make([]loadedRunFrame, 0, 1+len(ref.CompareRunIDs))
+	loaded = append(loaded, loadedRunFrame{runID: ref.BaseRunID, bytes: baseBytes})
+	totalEncoded := base64.StdEncoding.EncodedLen(len(baseBytes))
+	resolvedCompareIDs := make([]string, 0, len(ref.CompareRunIDs))
+	missingCompareIDs := make([]string, 0)
+
+	for _, compareID := range ref.CompareRunIDs {
+		cmpBytes, cmpRows, cmpErr := r.ds.ReadArrow(ctx, "getEvalRunView", []any{compareID, nil})
+		if cmpErr != nil {
+			if isNotFoundError(cmpErr) {
+				missingCompareIDs = append(missingCompareIDs, shortID(compareID))
+				continue
+			}
+			block.Status = StatusError
+			block.Notice = cmpErr.Error()
+			block.Summary = fmt.Sprintf("Eval run %s: error (%s)", shortID(ref.BaseRunID), cmpErr.Error())
+			return block
+		}
+		if cmpRows == 0 {
+			missingCompareIDs = append(missingCompareIDs, shortID(compareID))
+			continue
+		}
+		loaded = append(loaded, loadedRunFrame{runID: compareID, bytes: cmpBytes})
+		resolvedCompareIDs = append(resolvedCompareIDs, compareID)
+		totalEncoded += base64.StdEncoding.EncodedLen(len(cmpBytes))
+	}
+
+	frames := make([]EvalRunFrame, len(loaded))
+	encoding := EncodingArrowHandle
+	if totalEncoded <= *remainingInline {
+		encoding = EncodingArrowBase64
+		for i, entry := range loaded {
+			frames[i] = EvalRunFrame{
+				RunID: entry.runID,
+				Frame: base64.StdEncoding.EncodeToString(entry.bytes),
+			}
+		}
+		*remainingInline -= totalEncoded
+	} else {
+		for i, entry := range loaded {
+			frames[i] = EvalRunFrame{
+				RunID:    entry.runID,
+				HandleID: r.cache.Put(entry.bytes),
+			}
+		}
+	}
+
+	data := &EvalRunTreeBlockData{
+		BaseRunID: ref.BaseRunID,
+		Encoding:  encoding,
+		RunFrames: frames,
+	}
+	if len(resolvedCompareIDs) > 0 {
+		data.CompareRunIDs = resolvedCompareIDs
+	}
+
+	block.Status = StatusOK
+	if len(missingCompareIDs) > 0 {
+		block.Notice = fmt.Sprintf("Comparison runs not found: %s.", strings.Join(missingCompareIDs, ", "))
+	}
+	block.EvalRunTree = data
+	block.Summary = formatEvalRunTreeSummary(data, spec.EvalRunTreeOverlay)
+	return block
+}
+
+func (r *Resolver) resolveEvalStepChart(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+	remainingInline *int,
+) ResolvedBlock {
+	ref := spec.EvalStepChartRef
+	block := ResolvedBlock{
+		ID:      blockID,
+		Kind:    KindEvalStepChart,
+		Title:   spec.Title,
+		Note:    spec.Note,
+		Tone:    spec.Tone,
+		Overlay: spec.EvalStepChartOverlay,
+	}
+
+	caseBytes, numRows, err := r.ds.ReadArrow(ctx, "getEvalCase", []any{ref.RunIDs, ref.CaseID})
+	if err != nil {
+		if isNotFoundError(err) {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("Evaluation case %s was not found across the requested runs.", ref.CaseID)
+			block.Summary = fmt.Sprintf("Eval case %s: not found", ref.CaseID)
+			return block
+		}
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("Eval case %s: error (%s)", ref.CaseID, err.Error())
+		return block
+	}
+	if numRows == 0 {
+		block.Status = StatusEmpty
+		block.Notice = fmt.Sprintf("Evaluation case %s has no rows across the requested runs.", ref.CaseID)
+		block.Summary = fmt.Sprintf("Eval case %s: not found", ref.CaseID)
+		return block
+	}
+
+	data := &EvalStepChartBlockData{
+		RunIDs: ref.RunIDs,
+		CaseID: ref.CaseID,
+	}
+	encodedLen := base64.StdEncoding.EncodedLen(len(caseBytes))
+	if encodedLen <= *remainingInline {
+		data.Encoding = EncodingArrowBase64
+		data.CaseFrame = base64.StdEncoding.EncodeToString(caseBytes)
+		*remainingInline -= encodedLen
+	} else {
+		data.Encoding = EncodingArrowHandle
+		data.CaseHandleID = r.cache.Put(caseBytes)
+	}
+
+	block.Status = StatusOK
+	block.EvalStepChart = data
+	block.Summary = formatEvalStepChartSummary(data, spec.EvalStepChartOverlay)
+	return block
+}
+
 func temporalityLabel(metricType string, code int) string {
 	if metricType == "Gauge" || code == 0 {
 		return ""
@@ -507,6 +753,87 @@ func formatTraceSummary(traceID string, spanCount, logCount int64, durationNs st
 	}
 	if overlay != nil && len(overlay.HighlightSpanIDs) > 0 {
 		parts = append(parts, fmt.Sprintf("%d highlighted", len(overlay.HighlightSpanIDs)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatEvalParetoSummary(data *EvalParetoBlockData, overlay *EvalParetoOverlay) string {
+	runWord := "runs"
+	if data.RunCount == 1 {
+		runWord = "run"
+	}
+	parts := []string{fmt.Sprintf("Eval pareto: %d %s", data.RunCount, runWord)}
+	if len(data.Datasets) > 0 {
+		parts = append(parts, fmt.Sprintf("datasets: %s", strings.Join(data.Datasets, ", ")))
+	}
+	if len(data.RunIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("%d filtered", len(data.RunIDs)))
+	}
+	if overlay != nil {
+		if overlay.YMetric != "" || overlay.XMetric != "" {
+			yLabel := string(overlay.YMetric)
+			if yLabel == "" {
+				yLabel = "passPowK"
+			}
+			xLabel := string(overlay.XMetric)
+			if xLabel == "" {
+				xLabel = "cost"
+			}
+			parts = append(parts, fmt.Sprintf("%s vs %s", yLabel, xLabel))
+		}
+		if overlay.XScaleMode != "" {
+			parts = append(parts, fmt.Sprintf("xScale: %s", overlay.XScaleMode))
+		}
+		if len(overlay.HighlightRunIDs) > 0 {
+			parts = append(parts, fmt.Sprintf("%d highlighted", len(overlay.HighlightRunIDs)))
+		}
+		if overlay.BaseRunID != "" {
+			parts = append(parts, fmt.Sprintf("base: %s", shortID(overlay.BaseRunID)))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatEvalRunTreeSummary(data *EvalRunTreeBlockData, overlay *EvalRunTreeOverlay) string {
+	parts := []string{fmt.Sprintf("Eval run %s", shortID(data.BaseRunID))}
+	if len(data.CompareRunIDs) > 0 {
+		word := "runs"
+		if len(data.CompareRunIDs) == 1 {
+			word = "run"
+		}
+		parts = append(parts, fmt.Sprintf("compared with %d %s", len(data.CompareRunIDs), word))
+	}
+	if overlay != nil {
+		if overlay.FailedOnly {
+			parts = append(parts, "failed only")
+		}
+		if len(overlay.Outcomes) > 0 {
+			labels := make([]string, len(overlay.Outcomes))
+			for i, outcome := range overlay.Outcomes {
+				labels[i] = string(outcome)
+			}
+			parts = append(parts, fmt.Sprintf("outcomes: %s", strings.Join(labels, ", ")))
+		}
+		if overlay.FocusCaseID != "" {
+			parts = append(parts, fmt.Sprintf("focus: %s", overlay.FocusCaseID))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatEvalStepChartSummary(data *EvalStepChartBlockData, overlay *EvalStepChartOverlay) string {
+	runWord := "runs"
+	if len(data.RunIDs) == 1 {
+		runWord = "run"
+	}
+	parts := []string{fmt.Sprintf("Eval case %s", data.CaseID), fmt.Sprintf("%d %s", len(data.RunIDs), runWord)}
+	if overlay != nil {
+		if overlay.Metric != "" {
+			parts = append(parts, fmt.Sprintf("metric: %s", overlay.Metric))
+		}
+		if overlay.ActiveStepIndex != nil {
+			parts = append(parts, fmt.Sprintf("step %d", *overlay.ActiveStepIndex))
+		}
 	}
 	return strings.Join(parts, ", ")
 }
