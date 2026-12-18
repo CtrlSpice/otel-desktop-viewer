@@ -27,6 +27,8 @@
   type Props = {
     row: WaterfallRowData
     selected: boolean
+    highlighted?: boolean
+    dimmed?: boolean
     tabbable: boolean
     visible: boolean
     subtreeCollapsed: boolean
@@ -52,6 +54,8 @@
   let {
     row,
     selected,
+    highlighted = false,
+    dimmed = false,
     tabbable,
     visible,
     subtreeCollapsed,
@@ -114,10 +118,13 @@
   role="row"
   class="waterfall-row item-state"
   class:table-row--selected={selected}
+  class:waterfall-row--highlighted={highlighted}
   class:waterfall-row--matched={matched}
-  class:waterfall-row--joined-before={matched && matchBefore}
-  class:waterfall-row--joined-after={matched && matchAfter}
+  class:waterfall-row--dimmed={dimmed}
+  class:waterfall-row--joined-before={(matched || highlighted) && matchBefore}
+  class:waterfall-row--joined-after={(matched || highlighted) && matchAfter}
   data-span-id={span.spanId}
+  data-highlighted={highlighted ? 'true' : undefined}
   style:visibility={visible ? 'visible' : 'collapse'}
   tabindex={tabbable && visible ? 0 : -1}
   onclick={() => {
@@ -314,8 +321,48 @@
     color: var(--color-base-content);
   }
 
-  .waterfall-row--matched {
-    --item-idle-bg: var(--color-highlight-high);
+  .waterfall-row--matched,
+  .waterfall-row--highlighted {
+    --item-idle-bg: var(--color-highlight-low);
+    --item-hover-bg: var(--color-highlight-med);
+    --item-selected-bg: var(--color-highlight-high);
+  }
+
+  .waterfall-row--matched.table-row--selected,
+  .waterfall-row--highlighted.table-row--selected {
+    --item-hover-bg: var(--color-highlight-high);
+  }
+
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    ) {
+    color: var(--color-subtle);
+  }
+
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    )
+    :global(.waterfall-row__title),
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    )
+    .waterfall-row__bar-label {
+    color: var(--color-subtle);
+  }
+
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    )
+    :global(.span-bar),
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    )
+    .waterfall-row__markers,
+  .waterfall-row--dimmed:not(:hover):not(:focus-within):not(
+      .table-row--selected
+    )
+    :global(.gutter__dot:not(.gutter__dot--hub)) {
+    opacity: 0.35;
   }
 
   .waterfall-row--joined-before,

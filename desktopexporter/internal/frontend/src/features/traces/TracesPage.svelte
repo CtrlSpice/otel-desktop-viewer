@@ -124,6 +124,7 @@
   import TraceCard from '@/features/traces/TraceCard.svelte'
   import DetailView from '@/features/traces/Detail/TraceDetailView.svelte'
   import WaterfallView from '@/features/traces/Waterfall/WaterfallView.svelte'
+  import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
   import type { WaterfallColumn } from '@/features/traces/Waterfall/waterfall-columns'
   import type { DetailFieldTarget } from '@/components/shared/Detail/reveal-detail-field'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
@@ -1180,7 +1181,13 @@
         onSelectSpan={handleSelectSpan}
         onInspectColumn={handleInspectColumn}
         onSelectTimelineRecord={handleSelectTimelineRecord}
-      />
+      >
+        {#snippet headerActions()}
+          {#key currentTraceData?.traceId ?? ''}
+            <ExportButton signal="trace" id={currentTraceData?.traceId ?? ''} />
+          {/key}
+        {/snippet}
+      </WaterfallView>
     {:else if detailLoading || detailError}
       <div class="traces-page__placeholder traces-empty"></div>
     {:else}

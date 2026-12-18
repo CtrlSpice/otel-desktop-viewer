@@ -3,7 +3,9 @@
 FRONTEND := desktopexporter/internal/frontend
 DESKTOP := desktop
 FRONTEND_DIST := $(FRONTEND)/dist
+FRONTEND_MCP_DIST := $(FRONTEND)/dist-mcp
 STATIC := desktopexporter/internal/server/static
+MCP_ASSETS := internal/mcpserver/assets
 
 OTLP_DATASET ?= $(CURDIR)/testdata/otlp/small
 OTLP_ENDPOINT ?= http://localhost:4318
@@ -18,19 +20,25 @@ build: build-ts
 	go build -o otel-desktop-viewer
 
 build-ts:
-	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
+	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build && npm run build:mcp
 	rm -rf $(STATIC)/*
 	mkdir -p $(STATIC)
 	cp -R $(FRONTEND_DIST)/. $(STATIC)/
+	mkdir -p $(MCP_ASSETS)
+	cp $(FRONTEND_MCP_DIST)/mcp-app.html $(MCP_ASSETS)/mcp-app.html
 
 # Used by CI and `make test`.
 build-ts-check:
-	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
+	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build && npm run build:mcp
 	@diff -r --exclude=.gitkeep \
 		$(FRONTEND_DIST) \
 		$(STATIC) \
 		|| (echo ""; \
 		    echo "$(STATIC) is stale. Run 'make build-ts' and commit the result."; \
+		    exit 1)
+	@diff -u $(FRONTEND_MCP_DIST)/mcp-app.html $(MCP_ASSETS)/mcp-app.html \
+		|| (echo ""; \
+		    echo "$(MCP_ASSETS)/mcp-app.html is stale. Run 'make build-ts' and commit the result."; \
 		    exit 1)
 
 run-go:

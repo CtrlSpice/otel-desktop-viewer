@@ -1,9 +1,15 @@
 const STORAGE_KEY = 'signal-detail:open'
 
-let open = $state(
-  typeof localStorage === 'undefined' ||
-    localStorage.getItem(STORAGE_KEY) !== 'false'
-)
+function loadInitialOpen(): boolean {
+  if (typeof localStorage === 'undefined') return true
+  try {
+    return localStorage.getItem(STORAGE_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+
+let open = $state(loadInitialOpen())
 let revealRequest = $state(0)
 
 function setOpen(value: boolean) {

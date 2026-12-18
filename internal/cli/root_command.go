@@ -192,6 +192,7 @@ func newRootCommandWithDefaults(
 		newSettingsCommand(client),
 		newSkillsCommand(),
 		newStatsCommand(client),
+		newMCPCommand(client, set.BuildInfo.Version),
 	}
 	commands = append(commands, evalsCommands(client, now)...)
 	for _, command := range commands {
