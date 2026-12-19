@@ -1,3 +1,5 @@
+import AxeBuilder from '@axe-core/playwright'
+import type { Page } from '@playwright/test'
 import { routeTelemetry } from './telemetry-fixtures'
 import { mockDataChanges, notifyDataChanged } from './data-changes'
 import { expect, test } from './test-fixtures'
@@ -467,6 +469,15 @@ test('Details pins enriched trace context above scrolling fields', async ({
         },
       })
     }
+    if (method === 'getTraceView') {
+      return route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32000, message: 'not found' },
+        },
+      })
+    }
     if (method === 'searchTraceSummaries') {
       return route.fulfill({
         json: {
@@ -501,28 +512,39 @@ test('Details pins enriched trace context above scrolling fields', async ({
   await page.reload()
   const panel = page.locator('.log-detail-panel')
   const headings = panel.locator('summary.detail-bubble__heading')
-  await expect(headings).toHaveCount(1)
+  await expect(headings).toHaveCount(2)
   await expect(headings.first()).toContainText('Log')
+  await expect(headings.nth(1)).toContainText('Trace context')
+  const traceContext = panel.getByRole('region', { name: 'Trace context' })
+  await expect(traceContext).toBeVisible()
   await expect(
-    panel.getByRole('region', { name: 'Trace context' })
+    panel
+      .locator('[data-detail-section="log"] .detail-bubble__action')
+      .getByRole('link')
   ).toHaveCount(0)
-  const traceLink = panel
-    .locator('[data-detail-section="log"] .detail-bubble__action')
-    .getByRole('link', {
-      name: `Open span ${spanId} in trace ${traceId}`,
-      exact: true,
-    })
+  const traceLink = traceContext.getByRole('link', {
+    name: `Open span ${spanId} in trace ${traceId}`,
+    exact: true,
+  })
   await expect(traceLink).toHaveAttribute(
     'href',
     `/traces/${traceId}?time=all&span=${spanId}`
   )
+  await expect(traceContext.locator('[data-field="traceId"]')).toContainText(
+    traceId
+  )
+  await expect(traceContext.locator('[data-field="spanId"]')).toContainText(
+    spanId
+  )
   expect(waterfallFetches).toBe(0)
   expect(associatedFetches).toBe(1)
   const pinnedY = (await headings.first().boundingBox())!.y
+  const contextPinnedY = (await traceContext.boundingBox())!.y
   const scroll = panel.locator('.log-detail-panel__scroll')
   await scroll.evaluate(element => (element.scrollTop = element.scrollHeight))
   expect(await scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
   expect((await headings.first().boundingBox())!.y).toBeCloseTo(pinnedY, 0)
+  expect((await traceContext.boundingBox())!.y).toBeCloseTo(contextPinnedY, 0)
   await expect(panel.locator('table [data-field="traceId"]')).toHaveCount(0)
   await panel.getByRole('tab', { name: 'JSON', exact: true }).click()
   await expect(traceLink).toBeVisible()
@@ -531,7 +553,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
   await expect(traceLink).toBeVisible()
   const exportButton = panel.getByRole('button', { name: 'Download log' })
   const logSection = panel.locator('[data-detail-section="log"]')
-  const header = logSection.locator('.detail-bubble__heading')
+  const header = logSection.locator('.detail-bubble__heading').first()
   const tabs = logSection.getByRole('tablist', { name: 'Detail view' })
   await expect(tabs).toBeVisible()
   await expect(logSection.getByLabel('Log timestamp')).toHaveCount(0)
@@ -2864,4 +2886,212 @@ test('header error navigation crosses pages within the current result', async ({
   await expect(
     header.getByRole('button', { name: 'Columns', exact: true })
   ).toBeVisible()
+})
+
+test('Trace context column migrates legacy keys, links rows safely, and passes dark-mode axe', async ({
+  page,
+  context,
+}) => {
+  await expect(page.getByRole('table', { name: 'Log fields' })).toBeVisible()
+  const thirdID = '00000000-0000-0000-0000-000000000003'
+  const traceId = '00000000000000000000000000000011'
+  const spanId = '0000000000000001'
+  const requestedColumns: LogColumn[][] = []
+  const records: LogFixture[] = [
+    { ...logs[0]!, logRef: firstID, traceId, spanId },
+    { ...logs[1]!, logRef: secondID, traceId, spanId: null },
+    { ...logs[1]!, logRef: thirdID, traceId: null, spanId },
+  ]
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'logs-table-columns',
+      JSON.stringify([
+        'severity',
+        'timestamp',
+        JSON.stringify(['field', 'log', 'traceId']),
+        JSON.stringify(['field', 'log', 'spanId']),
+        'body',
+      ])
+    )
+  })
+  await routeTelemetry(page, async route => {
+    const { id, method, params } = route.request().postDataJSON()
+    if (method === 'getLog') {
+      return route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id,
+          result: records.find(record => record.logRef === params.logRef),
+        },
+      })
+    }
+    if (method === 'searchLogPage') {
+      requestedColumns.push(params.columns ?? [])
+      return route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            total: records.length,
+            logs: records.map((record, index) => ({
+              logRef: record.logRef,
+              timestamp:
+                record.timestamp === '0'
+                  ? record.observedTimestamp
+                  : record.timestamp,
+              severityText: record.severityText,
+              severityNumber: record.severityNumber,
+              serviceName: index === 0 ? 'api' : 'worker',
+              bodyPreview: `Full body ${index}…`,
+              bodyType: 'string',
+              eventName: '',
+              columnValues: [
+                {
+                  source: 'log',
+                  kind: 'field',
+                  key: 'traceId',
+                  present: record.traceId !== null,
+                  valueType: 'bytes',
+                  preview: record.traceId ?? '',
+                },
+                {
+                  source: 'log',
+                  kind: 'field',
+                  key: 'spanId',
+                  present: record.spanId !== null,
+                  valueType: 'bytes',
+                  preview: record.spanId ?? '',
+                },
+              ],
+            })),
+          },
+        },
+      })
+    }
+    if (
+      method === 'query' &&
+      params.sql.includes('with requested(trace_id, span_id)')
+    ) {
+      return route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            rows: [
+              [
+                traceId,
+                spanId,
+                'POST /checkout',
+                'api',
+                '1700000000000000000',
+                '1700000001000000000',
+                0,
+              ],
+            ],
+            truncated: false,
+          },
+        },
+      })
+    }
+    if (method === 'getTraceView') {
+      return route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32000, message: 'not found' },
+        },
+      })
+    }
+    if (method === 'searchTraceSummaries') {
+      return route.fulfill({
+        json: { jsonrpc: '2.0', id, result: [] },
+      })
+    }
+    if (method === 'getTrace') {
+      return route.fulfill({ json: { jsonrpc: '2.0', id, result: null } })
+    }
+    if (method === 'getSpanTimings') {
+      return route.fulfill({ json: { jsonrpc: '2.0', id, result: [] } })
+    }
+    return route.fallback()
+  })
+  await page.reload()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-aki-yoru'
+  )
+  await expect(
+    page.getByRole('columnheader').filter({ hasText: 'Trace context' })
+  ).toHaveCount(1)
+  expect(requestedColumns.at(-1)).toEqual([
+    { source: 'log', kind: 'field', key: 'traceId' },
+    { source: 'log', kind: 'field', key: 'spanId' },
+  ])
+  const firstRow = page.locator(`[data-log-ref="${firstID}"]`)
+  const secondRow = page.locator(`[data-log-ref="${secondID}"]`)
+  const thirdRow = page.locator(`[data-log-ref="${thirdID}"]`)
+  const firstLink = firstRow.getByRole('link', {
+    name: `Open span ${spanId} in trace ${traceId}`,
+  })
+  const secondLink = secondRow.getByRole('link', {
+    name: `Open trace ${traceId}`,
+  })
+  await expect(firstLink).toHaveAttribute(
+    'href',
+    `/traces/${traceId}?time=all&span=${spanId}`
+  )
+  await expect(secondLink).toHaveAttribute(
+    'href',
+    `/traces/${traceId}?time=all`
+  )
+  await expect(thirdRow.getByRole('link')).toHaveCount(0)
+  await expect(thirdRow).toContainText('0000…0001')
+
+  const traceRegion = page.getByRole('region', { name: 'Trace context' })
+  await expect(traceRegion.getByText('POST /checkout')).toBeVisible()
+
+  // Pre-existing table inspect buttons and truncated identifier links include full IDs in aria-label.
+  const scan = await new AxeBuilder({ page })
+    .include('.log-table')
+    .include('.log-detail-panel')
+    .disableRules(['label-content-name-mismatch'])
+    .analyze()
+  expect(scan.violations).toEqual([])
+
+  await secondLink.evaluate(anchor => {
+    const record: boolean[] = []
+    Object.assign(window, { appPreventedClicks: record })
+    const onActivate = (event: Event) => {
+      record.push(event.defaultPrevented)
+      event.preventDefault()
+    }
+    anchor.addEventListener('click', onActivate)
+    anchor.addEventListener('auxclick', onActivate)
+  })
+  const openedPages: Promise<void>[] = []
+  const onPage = (popup: Page) => {
+    openedPages.push(popup.close())
+  }
+  context.on('page', onPage)
+  try {
+    await secondLink.click({ modifiers: ['Meta'] })
+    await secondLink.click({ modifiers: ['Shift'] })
+    await secondLink.click({ button: 'middle' })
+  } finally {
+    context.off('page', onPage)
+    await Promise.all(openedPages)
+  }
+  const prevented = await page.evaluate(
+    () =>
+      (window as Window & { appPreventedClicks?: boolean[] })
+        .appPreventedClicks ?? []
+  )
+  expect(prevented).toEqual([false, false, false])
+  await expect(firstRow).toHaveAttribute('aria-selected', 'true')
+  await expect(secondRow).toHaveAttribute('aria-selected', 'false')
+  await expect(page).toHaveURL(`/logs/${firstID}?time=all`)
+
+  await firstLink.click()
+  await expect(page).toHaveURL(`/traces/${traceId}?time=all&span=${spanId}`)
 })

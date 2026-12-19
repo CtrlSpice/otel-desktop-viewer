@@ -47,6 +47,13 @@
   } from '@/components/shared/Tables/table-keyboard-nav'
   import { getTimeContext } from '@/contexts/time-context.svelte'
   import {
+    isPlainLeftClick,
+    itemHref,
+    navigateToItem,
+    SPAN_PARAM,
+  } from '@/route'
+  import { detailPanel } from '@/state/detail-panel.svelte'
+  import {
     formatTimestamp,
     formatTimestampParts,
     formatTimezoneLabel,
@@ -55,9 +62,11 @@
   import LogSeverity from './LogSeverity.svelte'
   import {
     LOG_COLUMN_SOURCES,
+    TRACE_CONTEXT_COLUMN_ID,
     logColumnOptions,
     logColumnLabel,
     logColumnCell,
+    logTraceContext,
     type LogColumnOption,
     LOG_SEVERITY_MIN_WIDTH,
     loadLogColumns,
@@ -468,8 +477,40 @@
     () => loadingRequestKey
   )
 
+  function openTrace(
+    event: MouseEvent,
+    traceId: string,
+    spanId: string | null
+  ) {
+    event.stopPropagation()
+    if (!isPlainLeftClick(event)) return
+    event.preventDefault()
+    detailPanel.reveal()
+    navigateToItem(
+      'traces',
+      traceId,
+      'push',
+      spanId ? { [SPAN_PARAM]: spanId } : undefined
+    )
+  }
+
+  function traceContextHref(traceId: string, spanId: string | null): string {
+    return itemHref(
+      'traces',
+      traceId,
+      spanId ? { [SPAN_PARAM]: spanId } : undefined
+    )
+  }
+
   function text(log: LogTableRow, column: LogColumnOption) {
     const id = column.id
+    if (id === TRACE_CONTEXT_COLUMN_ID) {
+      const context = logTraceContext(log)
+      if (context.status === 'linked' || context.status === 'span-only')
+        return context.text
+      if (context.status === 'empty') return '—'
+      return loading ? (loadingNotice.visible ? 'Loading…' : '') : 'Unavailable'
+    }
     if (column.projection)
       return (
         logColumnCell(log, column)?.text ??
@@ -709,6 +750,10 @@
                   {@const cell = column.projection
                     ? logColumnCell(log, column)
                     : null}
+                  {@const traceContext =
+                    column.id === TRACE_CONTEXT_COLUMN_ID
+                      ? logTraceContext(log)
+                      : null}
                   <div
                     role="gridcell"
                     class="log-table__cell"
@@ -719,28 +764,76 @@
                     class:log-table__pin-severity={column.id === 'severity'}
                     class:log-table__pin-body={column.id === 'body'}
                   >
-                    <TableValueCell
-                      label={`${column.source.toLowerCase()}${column.projection ? ` ${column.target.kind}` : ''}: ${column.key || '(empty key)'}`}
-                      text={text(log, column)}
-                      numeric={cell?.numeric}
-                      onInspect={() => onInspect(log.logRef, column.target)}
-                    >
-                      {#snippet children()}{#if column.id === 'severity'}<LogSeverity
-                            number={log.severityNumber}
-                            text={log.severityText}
-                          />{:else if column.id === 'timestamp'}{formatTimestampParts(
-                            log.timestamp,
-                            time.tz,
-                            'milliseconds'
-                          )
-                            .value}{:else if (cell?.string || (column.id === 'body' && log.bodyType === 'string')) && valuePresentation.isShell(valuePresentationKey(column.target.source, column.target.kind, column.target.key))}<ShellSyntax
-                            text={text(log, column)}
-                          />{:else if column.id === 'body' && (log.bodyType === 'map' || log.bodyType === 'array' || /^\s*[[{]/.test(log.bodyPreview))}<ValueSyntax
-                            tokens={compactValueTokens(log.bodyPreview, true)}
-                          />{:else if column.identifier && cell?.present}<Identifier
-                            value={cell.text}
-                          />{:else}{text(log, column)}{/if}{/snippet}
-                    </TableValueCell>
+                    {#if traceContext?.status === 'linked'}
+                      <TableValueCell
+                        label="log: Trace context"
+                        text={traceContext.text}
+                      >
+                        {#snippet children()}<a
+                            class="log-table__trace-link link link-primary"
+                            href={traceContextHref(
+                              traceContext.traceId,
+                              traceContext.spanId
+                            )}
+                            aria-label={traceContext.spanId
+                              ? `Open span ${traceContext.spanId} in trace ${traceContext.traceId}`
+                              : `Open trace ${traceContext.traceId}`}
+                            onclick={event =>
+                              openTrace(
+                                event,
+                                traceContext.traceId,
+                                traceContext.spanId
+                              )}
+                          >
+                            <Identifier
+                              value={traceContext.traceId}
+                            />{#if traceContext.spanId}<span
+                                class="log-table__trace-sep"
+                                aria-hidden="true"
+                              >
+                                {' / '}
+                              </span><Identifier
+                                value={traceContext.spanId}
+                              />{/if}
+                          </a>{/snippet}
+                      </TableValueCell>
+                    {:else if traceContext?.status === 'span-only'}
+                      <TableValueCell
+                        label="log field: spanId"
+                        text={traceContext.spanId}
+                        onInspect={() =>
+                          onInspect(log.logRef, {
+                            source: 'log',
+                            key: 'spanId',
+                            kind: 'field',
+                          })}
+                      >
+                        {#snippet children()}<Identifier
+                            value={traceContext.spanId}
+                          />{/snippet}
+                      </TableValueCell>
+                    {:else}
+                      <TableValueCell
+                        label={`${column.source.toLowerCase()}${column.projection ? ` ${column.target.kind}` : ''}: ${column.key || '(empty key)'}`}
+                        text={text(log, column)}
+                        numeric={cell?.numeric}
+                        onInspect={() => onInspect(log.logRef, column.target)}
+                      >
+                        {#snippet children()}{#if column.id === 'severity'}<LogSeverity
+                              number={log.severityNumber}
+                              text={log.severityText}
+                            />{:else if column.id === 'timestamp'}{formatTimestampParts(
+                              log.timestamp,
+                              time.tz,
+                              'milliseconds'
+                            )
+                              .value}{:else if (cell?.string || (column.id === 'body' && log.bodyType === 'string')) && valuePresentation.isShell(valuePresentationKey(column.target.source, column.target.kind, column.target.key))}<ShellSyntax
+                              text={text(log, column)}
+                            />{:else if column.id === 'body' && (log.bodyType === 'map' || log.bodyType === 'array' || /^\s*[[{]/.test(log.bodyPreview))}<ValueSyntax
+                              tokens={compactValueTokens(log.bodyPreview, true)}
+                            />{:else}{text(log, column)}{/if}{/snippet}
+                      </TableValueCell>
+                    {/if}
                   </div>
                 {/each}
               </div>
@@ -817,6 +910,15 @@
   }
   .log-table__cell > :global(.table-value-cell) {
     @apply w-full;
+  }
+  .log-table__trace-link {
+    @apply inline-block max-w-full truncate align-bottom tabular-nums;
+  }
+  .log-table__trace-link:focus-visible {
+    outline-offset: -1px;
+  }
+  .log-table__trace-sep {
+    @apply text-subtle;
   }
   .log-table--pinned .log-table__pin-left,
   .log-table--pinned .log-table__pin-body,

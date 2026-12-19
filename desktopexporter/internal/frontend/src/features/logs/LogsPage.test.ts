@@ -136,7 +136,7 @@ describe('LogsPage refresh', () => {
     await advance(200)
     expect(screen.getByText('Loading…', { exact: true })).toBeInTheDocument()
     await fireEvent.click(
-      screen.getByRole('checkbox', { name: 'Log field: traceId', hidden: true })
+      screen.getByRole('checkbox', { name: 'Log: Trace context', hidden: true })
     )
     await tick()
     expect(requests).toHaveLength(2)
@@ -165,8 +165,16 @@ describe('LogsPage refresh', () => {
               source: 'log',
               key: 'traceId',
               present: true,
-              valueType: 'string',
+              valueType: 'bytes',
               preview: 'trace-new',
+            },
+            {
+              kind: 'field',
+              source: 'log',
+              key: 'spanId',
+              present: true,
+              valueType: 'bytes',
+              preview: 'span-new',
             },
           ],
         },
@@ -176,7 +184,11 @@ describe('LogsPage refresh', () => {
     await vi.waitFor(() =>
       expect(screen.queryAllByText('Loading…', { exact: true })).toHaveLength(0)
     )
-    expect(screen.getByText('trace-new')).toBeInTheDocument()
+    expect(
+      screen.getByRole('link', {
+        name: 'Open span span-new in trace trace-new',
+      })
+    ).toHaveAttribute('href', '/traces/trace-new?span=span-new')
     await advance(300)
     expect(screen.queryByText('Loading…', { exact: true })).toBeNull()
   })
