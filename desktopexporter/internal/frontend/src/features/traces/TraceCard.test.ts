@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, within } from '@testing-library/svelte'
+import { describe, expect, it, vi } from 'vitest'
+import { screen, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'svelte'
 import TraceCard from './TraceCard.svelte'
@@ -35,28 +35,44 @@ function cardButton() {
 }
 
 describe('TraceCard', () => {
-  it('shows a single service as a bar with its count in the shared tooltip', () => {
+  it('shows a single service as a colour dot and name with no breakdown bar', () => {
     renderCard({ trace: makeTrace() })
     const button = cardButton()
     expect(within(button).getByText('GET /api/orders')).toBeInTheDocument()
-    const breakdown = screen.getByRole('group', { name: /^Spans by service/ })
+    const service = button.querySelector('.trace-card__service')!
+    expect(service).toBeInTheDocument()
+    expect(service).toHaveTextContent('orders-service')
+    expect(service).toHaveAttribute('title', 'orders-service')
+    expect(service.querySelector('span.rounded-full')).toBeInTheDocument()
+    expect(service.textContent).not.toContain('+')
     expect(
-      within(breakdown).getByRole('img', { name: 'orders-service: 4 spans' })
-    ).toBeInTheDocument()
-    expect(breakdown.querySelectorAll('.breakdown-segment')).toHaveLength(1)
-    expect(
-      breakdown.querySelector('.breakdown-segment__fill')
-    ).toBeInTheDocument()
-    expect(breakdown.querySelector('.breakdown-label')).toBeNull()
-    expect(within(breakdown).queryByRole('button')).not.toBeInTheDocument()
-    expect(breakdown.querySelector('[role="tooltip"]')).toHaveTextContent(
-      'orders-service [4]'
-    )
+      button.querySelector('.breakdown-segment, .breakdown-bar')
+    ).toBeNull()
     expect(within(button).getByText('[4 spans]')).toBeInTheDocument()
     expect(screen.queryByText('(4 spans)')).not.toBeInTheDocument()
   })
 
-  it('falls back to a placeholder title and retains the breakdown row container when the trace has no root span', () => {
+  it('falls back to a placeholder title and the 0th service when the trace has no root span', () => {
+    renderCard({
+      trace: makeTrace({
+        hasRootSpan: false,
+        rootSpan: undefined,
+        serviceBreakdown: [
+          { key: 'service:worker', label: 'worker', count: 2 },
+          { key: 'service:cache', label: 'cache', count: 2 },
+        ],
+      }),
+    })
+    expect(screen.getByText('No root span')).toBeInTheDocument()
+    const service = document.querySelector('.trace-card__service')!
+    expect(service).toBeInTheDocument()
+    expect(service).toHaveTextContent('worker')
+    expect(service.textContent).not.toContain('+')
+    expect(service).toHaveAttribute('title', 'worker: 2 spans · cache: 2 spans')
+    expect(service.querySelector('span.rounded-full')).toBeInTheDocument()
+  })
+
+  it('omits the service row when both root span and serviceBreakdown are empty', () => {
     renderCard({
       trace: makeTrace({
         hasRootSpan: false,
@@ -65,18 +81,13 @@ describe('TraceCard', () => {
       }),
     })
     expect(screen.getByText('No root span')).toBeInTheDocument()
-    const breakdown = screen.getByRole('group', { name: 'Spans by service' })
-    expect(breakdown).toHaveClass('breakdown-root')
-    expect(document.querySelector('.ball-pit')).toBeNull()
+    expect(document.querySelector('.trace-card__service')).toBeNull()
   })
 
-  it('keeps trace IDs out of the segment tooltip and preserves exact selection', async () => {
+  it('keeps trace IDs out of the service row and preserves exact selection', async () => {
     const traceId = '1234567890abcdef1234567890abcdef'
     const onclick = vi.fn()
     renderCard({ trace: makeTrace({ traceId }), onclick })
-    expect(document.querySelector('[role="tooltip"]')).toHaveTextContent(
-      'orders-service [4]'
-    )
     await userEvent.click(cardButton())
     expect(onclick).toHaveBeenCalledWith(traceId)
     expect(screen.queryByText(traceId)).not.toBeInTheDocument()
@@ -194,7 +205,7 @@ describe('TraceCard', () => {
     expect(onclick).toHaveBeenCalledWith('trace-42')
   })
 
-  it('previews service counts and selects the trace once on bar click, not pointerdown', async () => {
+  it('shows the root service dot and full breakdown title on multi-service traces', async () => {
     const user = userEvent.setup()
     const onclick = vi.fn()
     renderCard({
@@ -207,26 +218,23 @@ describe('TraceCard', () => {
       }),
       onclick,
     })
-    const group = screen.getByRole('group', { name: /^Spans by service/ })
-    const bar = within(group).getByRole('img', { name: 'database: 2 spans' })
+    const service = cardButton().querySelector('.trace-card__service')!
+    expect(service).toBeInTheDocument()
+    expect(service).toHaveTextContent('orders-service')
+    expect(service.textContent).not.toContain('+')
+    expect(service).toHaveAttribute(
+      'title',
+      'orders-service: 1 span · database: 2 spans · cache: 1 span'
+    )
     expect(
-      [...group.querySelectorAll('[role="tooltip"]')].map(node =>
-        node.textContent?.trim()
-      )
-    ).toEqual(['orders-service [1]', 'database [2]', 'cache [1]'])
-    expect(group.querySelectorAll('.breakdown-segment')).toHaveLength(3)
-    expect(group.querySelector('.breakdown-label, .legend-rows')).toBeNull()
-    await user.hover(bar)
-    expect(onclick).not.toHaveBeenCalled()
-    await user.pointer({ target: bar, keys: '[MouseLeft>]' })
-    expect(onclick).not.toHaveBeenCalled()
-    await user.pointer({ keys: '[/MouseLeft]' })
-    expect(onclick).toHaveBeenCalledExactlyOnceWith('trace-1')
-    expect(cardButton()).toContainElement(bar)
+      cardButton().querySelector('.breakdown-segment, .breakdown-bar')
+    ).toBeNull()
     expect(document.querySelector('button button')).toBeNull()
+    await user.click(service)
+    expect(onclick).toHaveBeenCalledExactlyOnceWith('trace-1')
   })
 
-  it('exposes service counts on the card without adding keyboard stops', async () => {
+  it('keeps trace selection on one keyboard stop with no extra service focus stops', async () => {
     const user = userEvent.setup()
     const onclick = vi.fn()
     renderCard({
@@ -242,64 +250,13 @@ describe('TraceCard', () => {
       }),
       onclick,
     })
-    const group = screen.getByRole('group', { name: /^Spans by service/ })
-    expect(within(group).queryByRole('button')).not.toBeInTheDocument()
     await user.tab()
     expect(cardButton()).toHaveFocus()
-    expect(cardButton()).toHaveAccessibleName(
-      expect.stringContaining('orders-service: 3 spans')
-    )
     await user.keyboard('{Enter}')
     expect(onclick).toHaveBeenCalledExactlyOnceWith('trace-1')
     await user.keyboard(' ')
     expect(onclick).toHaveBeenCalledTimes(2)
     await user.tab()
     expect(cardButton()).not.toHaveFocus()
-    expect(group).not.toContainElement(document.activeElement as HTMLElement)
-  })
-
-  describe('service breakdown tooltip scroll safety', () => {
-    afterEach(() => {
-      vi.useRealTimers()
-    })
-
-    it('delays tooltip open on pointer transit and dismisses on external scroll without blocking internal tooltip scroll', async () => {
-      vi.useFakeTimers()
-      renderCard({
-        trace: makeTrace({
-          serviceBreakdown: [
-            {
-              key: 'service:orders-service',
-              label: 'orders-service',
-              count: 4,
-            },
-          ],
-        }),
-      })
-      const bar = screen.getByRole('img', { name: 'orders-service: 4 spans' })
-      const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]')!
-
-      // Rapid pointer transit during list scrolling does not open the popover immediately.
-      await fireEvent.pointerEnter(bar)
-      expect(tooltip.style.display).toBe('')
-
-      // Scrolling an external container cancels the pending open timer.
-      window.dispatchEvent(new Event('scroll'))
-      await vi.advanceTimersByTimeAsync(200)
-      expect(tooltip.style.display).toBe('')
-
-      // Intentional hover opens the tooltip after the hover delay.
-      await fireEvent.pointerEnter(bar)
-      await vi.advanceTimersByTimeAsync(150)
-      expect(tooltip.style.display).toBe('block')
-
-      // Scrolling inside the tooltip itself keeps it open.
-      tooltip.dispatchEvent(new Event('scroll'))
-      expect(tooltip.style.display).toBe('block')
-
-      // Scrolling the outer list dismisses the open tooltip immediately.
-      window.dispatchEvent(new Event('scroll'))
-      expect(tooltip.style.display).toBe('')
-    })
   })
 })
