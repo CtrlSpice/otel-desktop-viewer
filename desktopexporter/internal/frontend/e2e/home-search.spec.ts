@@ -57,7 +57,14 @@ test('Home selection, map, telemetry and workspace links share the submitted que
           rejections: [],
         }
       if (method === 'getTracesOverview')
-        return { startTime: null, endTime: null, buckets: [] }
+        return {
+          startTime: null,
+          endTime: null,
+          bucketWidthNs: null,
+          yMinNs: null,
+          yMaxNs: null,
+          buckets: [],
+        }
       if (method === 'searchLogPage') return { total: 0, logs: [] }
       if (method === 'searchLogSummaries')
         return Array.from(

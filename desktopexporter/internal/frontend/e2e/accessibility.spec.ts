@@ -100,7 +100,14 @@ async function interceptRpc(page: Page): Promise<void> {
             ? {
                 jsonrpc: '2.0',
                 id: request.id,
-                result: { startTime: null, endTime: null, buckets: [] },
+                result: {
+                  startTime: null,
+                  endTime: null,
+                  bucketWidthNs: null,
+                  yMinNs: null,
+                  yMaxNs: null,
+                  buckets: [],
+                },
               }
             : request.method === 'discoverTelemetry'
               ? {
