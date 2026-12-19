@@ -282,6 +282,26 @@ export type LogErrorNavigation = {
   next: LogErrorTarget | null
 }
 
+export type LogSeverityCategory =
+  'FATAL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
+
+export type LogsOverviewBucket = {
+  bucketStart: string
+  serviceIdentity: string
+  serviceName: string
+  serviceNamespace: string
+  severityCategory: LogSeverityCategory
+  logCount: number
+  errorCount: number
+}
+
+export type LogsOverview = {
+  startTime: string | null
+  endTime: string | null
+  bucketWidthNs: string | null
+  buckets: LogsOverviewBucket[]
+}
+
 /** Complete trace-scoped log projection used for span correlation. */
 export type TraceLogSummary = LogSummary & {
   spanId: string | null

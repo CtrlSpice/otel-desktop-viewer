@@ -147,6 +147,7 @@ var rpcDispatch = map[string]rpcMethodHandler{
 	"discoverTelemetry":                     (*Handler).discoverTelemetry,
 	"getHomeOverview":                       (*Handler).getHomeOverview,
 	"getTracesOverview":                     (*Handler).getTracesOverview,
+	"getLogsOverview":                       (*Handler).getLogsOverview,
 	"getTraceSpanCount":                     (*Handler).getTraceSpanCount,
 	"query":                                 (*Handler).query,
 }

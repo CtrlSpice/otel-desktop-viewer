@@ -38,6 +38,14 @@ type TracesOverviewQuery struct {
 	SpansSource   string
 }
 
+// LogsOverviewQuery configures the logs severity-by-time overview query.
+type LogsOverviewQuery struct {
+	StartTime     *string
+	EndTime       *string
+	TargetBuckets int
+	LogsSource    string
+}
+
 // ClampOverviewTargetBuckets bounds targetBuckets to a safe chart range.
 func ClampOverviewTargetBuckets(value int) int {
 	if value <= 0 {
@@ -303,4 +311,67 @@ func (b *Builder) TracesOverview(query TracesOverviewQuery) string {
 		"'maxDurationNs', b.max_duration_ns::varchar" +
 		") order by b.bucket_start, b.service_namespace, b.service_name, b.service_identity) from overview_trace_buckets b), [])" +
 		")::varchar from overview_width ow cross join overview_y_bounds yb"
+}
+
+// LogsOverview builds a DuckDB query returning a JSON object with effective
+// time window metadata and per-(bucket, serviceIdentity, severityCategory) log
+// counts.
+func (b *Builder) LogsOverview(query LogsOverviewQuery) string {
+	logsTable := source(query.LogsSource, "logs")
+	baseQuery := Query{StartTime: query.StartTime, EndTime: query.EndTime}
+	logTime := b.logTimeCondition("lg", baseQuery)
+
+	ctes := []string{
+		"overview_logs as (" +
+			"select coalesce(nullif(lg.timestamp, 0), lg.observed_timestamp) as ts, " +
+			"sv.ref as service_identity, " +
+			"case " +
+			"when lg.severity_number >= 21 then 'FATAL' " +
+			"when lg.severity_number between 17 and 20 then 'ERROR' " +
+			"when lg.severity_number between 13 and 16 then 'WARN' " +
+			"when lg.severity_number between 9 and 12 then 'INFO' " +
+			"when lg.severity_number between 5 and 8 then 'DEBUG' " +
+			"else 'TRACE' " +
+			"end as severity_category " +
+			"from " + logsTable + " lg " +
+			"join search_service_resources sr on sr.resource_id = lg.resource.id " +
+			"join search_services sv on sv.ref = sr.service_ref " +
+			"where " + logTime +
+			")",
+		"overview_timestamps as (select ts from overview_logs)",
+		b.OverviewWindowCTEs("overview_timestamps", query.StartTime, query.EndTime, query.TargetBuckets),
+		"overview_log_buckets as (" +
+			"select " + BucketStartExpr("ol.ts", "ow.width_ns") + " as bucket_start, " +
+			"ol.service_identity, " +
+			"ol.severity_category, " +
+			"count(*)::bigint as log_count, " +
+			"count(*) filter (where ol.severity_category in ('ERROR', 'FATAL'))::bigint as error_count " +
+			"from overview_logs ol " +
+			"cross join overview_width ow " +
+			"where ow.width_ns is not null and ol.ts >= ow.start_ns and ol.ts <= ow.end_ns " +
+			"group by 1, 2, 3" +
+			")",
+		"overview_buckets as (" +
+			"select lb.bucket_start, lb.service_identity, sv.name as service_name, sv.namespace as service_namespace, " +
+			"lb.severity_category, lb.log_count, lb.error_count " +
+			"from overview_log_buckets lb " +
+			"join search_services sv on sv.ref = lb.service_identity" +
+			")",
+	}
+
+	return strings.Join(ctes, ", ") + " " +
+		"select json_object(" +
+		"'startTime', case when ow.width_ns is not null then ow.start_ns::varchar end, " +
+		"'endTime', case when ow.width_ns is not null then ow.end_ns::varchar end, " +
+		"'bucketWidthNs', ow.width_ns::varchar, " +
+		"'buckets', coalesce((select list(json_object(" +
+		"'bucketStart', b.bucket_start::varchar, " +
+		"'serviceIdentity', b.service_identity, " +
+		"'serviceName', b.service_name, " +
+		"'serviceNamespace', b.service_namespace, " +
+		"'severityCategory', b.severity_category, " +
+		"'logCount', b.log_count, " +
+		"'errorCount', b.error_count" +
+		") order by b.bucket_start, b.service_namespace, b.service_name, b.service_identity, b.severity_category) from overview_buckets b), [])" +
+		")::varchar from overview_width ow"
 }

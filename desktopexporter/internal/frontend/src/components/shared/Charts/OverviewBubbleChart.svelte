@@ -56,6 +56,7 @@
   const PAD_BOTTOM_Y_AXIS = 30
   const PAD_LEFT_BEESWARM = 24
   const PAD_LEFT_Y_AXIS = 72
+  const PAD_LEFT_CATEGORICAL = 92
   const PAD_RIGHT = 24
   const TOOLTIP_OFFSET_PX = 12
   const TOOLTIP_MARGIN_PX = 8
@@ -99,18 +100,32 @@
   let brushPointerId = $state<number | null>(null)
   let suppressBubbleClick = false
 
-  const padTop = $derived(
-    mode === 'beeswarm' ? PAD_TOP_BEESWARM : PAD_TOP_Y_AXIS
-  )
+  const isBeeswarm = $derived(mode === 'beeswarm')
+  const padTop = $derived(isBeeswarm ? PAD_TOP_BEESWARM : PAD_TOP_Y_AXIS)
   const padBottom = $derived(
-    mode === 'beeswarm' ? PAD_BOTTOM_BEESWARM : PAD_BOTTOM_Y_AXIS
+    isBeeswarm ? PAD_BOTTOM_BEESWARM : PAD_BOTTOM_Y_AXIS
   )
   const padLeft = $derived(
-    mode === 'beeswarm' ? PAD_LEFT_BEESWARM : PAD_LEFT_Y_AXIS
+    isBeeswarm
+      ? PAD_LEFT_BEESWARM
+      : mode === 'categorical'
+        ? PAD_LEFT_CATEGORICAL
+        : PAD_LEFT_Y_AXIS
   )
   const effectiveWidth = $derived(plotWidth > 0 ? plotWidth : DEFAULT_WIDTH)
   const innerWidth = $derived(Math.max(1, effectiveWidth - padLeft - PAD_RIGHT))
   const innerHeight = $derived(Math.max(1, height - padTop - padBottom))
+
+  const categoryLanes = $derived.by(() => {
+    if (mode !== 'categorical' || !categories || categories.length === 0) {
+      return []
+    }
+    const bandHeight = innerHeight / categories.length
+    return categories.map((label, idx) => ({
+      label,
+      y: padTop + (idx + 0.5) * bandHeight,
+    }))
+  })
 
   const visibleItems = $derived.by(() => {
     if (hiddenGroupKeys.size === 0) return items
@@ -201,13 +216,13 @@
       const ms = timeDomain.start + span * ratio
       const x = padLeft + ratio * innerWidth
       const anchor =
-        !mediumSpan && mode === 'beeswarm'
-          ? 'middle'
-          : i === 0
+        !isBeeswarm || mediumSpan
+          ? i === 0
             ? 'start'
             : i === tickCount - 1
               ? 'end'
               : 'middle'
+          : 'middle'
       ticks.push({
         ms,
         x,
@@ -393,6 +408,8 @@
 
   const centerLineY = $derived(padTop + innerHeight / 2)
   const plotBottomY = $derived(padTop + innerHeight)
+  const axisStartX = $derived(isBeeswarm ? 0 : padLeft)
+  const brushSurfaceWidth = $derived(isBeeswarm ? effectiveWidth : innerWidth)
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
@@ -476,7 +493,7 @@
             aria-label={ariaLabel}
           >
             <g class="overview-bubble__grid" aria-hidden="true">
-              {#if mode === 'beeswarm'}
+              {#if isBeeswarm}
                 <line
                   x1={0}
                   x2={effectiveWidth}
@@ -498,8 +515,17 @@
                   {/if}
                 {/each}
               {/if}
+              {#each categoryLanes as lane (lane.label)}
+                <line
+                  x1={padLeft}
+                  x2={effectiveWidth}
+                  y1={lane.y}
+                  y2={lane.y}
+                  class="overview-bubble__grid-line overview-bubble__grid-line--lane"
+                />
+              {/each}
               <line
-                x1={mode === 'beeswarm' ? 0 : padLeft}
+                x1={axisStartX}
                 x2={effectiveWidth}
                 y1={plotBottomY}
                 y2={plotBottomY}
@@ -519,9 +545,9 @@
             <!-- Horizontal drag-to-zoom complements keyboard-focusable bubbles and the time picker. -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <rect
-              x={mode === 'beeswarm' ? 0 : padLeft}
+              x={axisStartX}
               y={padTop}
-              width={mode === 'beeswarm' ? effectiveWidth : innerWidth}
+              width={brushSurfaceWidth}
               height={innerHeight}
               fill="transparent"
               stroke="none"
@@ -617,6 +643,17 @@
             {/if}
 
             <g class="overview-bubble__axis" aria-hidden="true">
+              {#each categoryLanes as lane (lane.label)}
+                <text
+                  x={padLeft - 22}
+                  y={lane.y}
+                  text-anchor="end"
+                  dominant-baseline="middle"
+                  class="overview-bubble__category-label"
+                >
+                  {lane.label}
+                </text>
+              {/each}
               {#each axisTicks as tick (tick.ms)}
                 <text
                   x={tick.x}
@@ -780,6 +817,10 @@
     stroke: color-mix(in srgb, var(--color-muted) 24%, transparent);
   }
 
+  .overview-bubble__grid-line--lane {
+    stroke: color-mix(in srgb, var(--color-muted) 18%, transparent);
+  }
+
   .overview-bubble__brush-range {
     fill: color-mix(in oklch, var(--color-primary) 12%, transparent);
     stroke: color-mix(in oklch, var(--color-primary) 72%, transparent);
@@ -809,7 +850,8 @@
       stroke var(--motion-feedback-duration) var(--motion-settle-easing);
   }
 
-  .overview-bubble__tick-label {
+  .overview-bubble__tick-label,
+  .overview-bubble__category-label {
     fill: var(--color-subtle);
     stroke: none;
     font-size: var(--text-base);

@@ -109,6 +109,17 @@ async function interceptRpc(page: Page): Promise<void> {
                   buckets: [],
                 },
               }
+            : request.method === 'getLogsOverview'
+              ? {
+                  jsonrpc: '2.0',
+                  id: request.id,
+                  result: {
+                    startTime: null,
+                    endTime: null,
+                    bucketWidthNs: null,
+                    buckets: [],
+                  },
+                }
             : request.method === 'discoverTelemetry'
               ? {
                   jsonrpc: '2.0',

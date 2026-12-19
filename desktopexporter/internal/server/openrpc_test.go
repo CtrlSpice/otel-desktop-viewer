@@ -496,6 +496,7 @@ func TestOpenRPCSchemasMatchPopulatedWireResults(t *testing.T) {
 		{"getServiceLabels", []any{refs.Rows[0][3]}},
 		{"getHomeOverview", []any{map[string]any{"targetBuckets": 24}}},
 		{"getTracesOverview", []any{map[string]any{"targetBuckets": 24}}},
+		{"getLogsOverview", []any{map[string]any{"targetBuckets": 24}}},
 		{"getStats", []any{}},
 		{"getTraceSpanCount", []any{testOpenRPCTraceID}},
 		// Mutations run last against this test-owned store only.
