@@ -1,0 +1,1 @@
+import{Fi as e,Pi as t,Zi as n,di as r,dt as i,fi as a,gn as o,ji as s,oa as c,pt as l,sa as u}from"./index-BCths34D.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){u(p,!0);let m=o(),h=r(p,d);var g=e(),_=n(g),v=e=>{l(e,a(()=>h))},y=e=>{i(e,a(()=>h))};s(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),t(f,g),c()}export{f as default};
