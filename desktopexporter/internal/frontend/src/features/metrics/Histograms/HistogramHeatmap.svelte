@@ -81,6 +81,9 @@
   const contributionPatternID = `${blobClipPrefix}-contribution-hatch`
   const occupiedClipID = `${blobClipPrefix}-occupied`
   const contributionClipID = `${blobClipPrefix}-contribution`
+  const plotCornerClipID = `${blobClipPrefix}-plot-corner`
+  // Matches MetricAxes bottom-left corner (--radius-xl = 12px minus 0.5px stroke inset).
+  const PLOT_CORNER_RADIUS_PX = 11.5
 
   // The context owns fetching and state; this component only renders points.
   type Props = {
@@ -407,6 +410,21 @@
     )
   )
   let plotWidth = $derived(heatmapLayout.plotWidth)
+  let plotCornerClipPath = $derived.by(() => {
+    if (
+      !Number.isFinite(plotWidth) ||
+      !Number.isFinite(maxPlotHeight) ||
+      plotWidth <= 0 ||
+      maxPlotHeight <= 0
+    ) {
+      return ''
+    }
+    const radius = Math.max(
+      0,
+      Math.min(PLOT_CORNER_RADIUS_PX, plotWidth, maxPlotHeight)
+    )
+    return `M 0 0 H ${plotWidth} V ${maxPlotHeight} H ${radius} A ${radius} ${radius} 0 0 1 0 ${maxPlotHeight - radius} Z`
+  })
   let quantileLabels = $derived.by(() => {
     const labels = quantilePaths
       .map(line => ({ ...line, labelY: line.end.y }))
@@ -756,139 +774,155 @@
                     />
                   {/each}
                 </clipPath>
+                {#if plotCornerClipPath}
+                  <clipPath
+                    id={plotCornerClipID}
+                    clipPathUnits="userSpaceOnUse"
+                  >
+                    <path d={plotCornerClipPath} />
+                  </clipPath>
+                {/if}
               </defs>
-              <g class="heatmap-column-tracks" aria-hidden="true">
-                {#if selectedColumnX !== null && maxPlotHeight > 0 && columnPitch > 0}
+              <g
+                class="heatmap-filled-layers"
+                clip-path={plotCornerClipPath
+                  ? `url(#${plotCornerClipID})`
+                  : undefined}
+              >
+                <g class="heatmap-column-tracks" aria-hidden="true">
+                  {#if selectedColumnX !== null && maxPlotHeight > 0 && columnPitch > 0}
+                    <rect
+                      x={selectedColumnX}
+                      y={0}
+                      width={columnPitch}
+                      height={maxPlotHeight}
+                      rx={6}
+                      ry={6}
+                      class="value-bucket-pin-highlight"
+                    />
+                  {/if}
+                  {#if hoveredColumnX !== null && hoveredColumnKey !== selectedColumnKey && maxPlotHeight > 0 && columnPitch > 0}
+                    <rect
+                      x={hoveredColumnX}
+                      y={0}
+                      width={columnPitch}
+                      height={maxPlotHeight}
+                      rx={6}
+                      ry={6}
+                      class="histogram-hover-column"
+                    />
+                  {/if}
+                </g>
+                <g
+                  class="heatmap-blobs"
+                  mask={`url(#${quantileChannelID})`}
+                  clip-path={`url(#${occupiedClipID})`}
+                >
+                  {#each renderedContours as contour (contour.band)}
+                    <defs>
+                      <clipPath
+                        id={contour.clipID}
+                        clipPathUnits="userSpaceOnUse"
+                      >
+                        <path d={contour.path} clip-rule="evenodd" />
+                      </clipPath>
+                    </defs>
+                    <g
+                      class="heatmap-count-layer"
+                      clip-path={`url(#${contour.clipID})`}
+                    >
+                      <path
+                        class="heatmap-contour"
+                        d={contour.path}
+                        fill={contour.color}
+                        fill-rule="evenodd"
+                      />
+                      {#each contour.cells as cell (`${cell.datum.columnKey}:${cell.datum.bucketKey}`)}
+                        <rect
+                          x={cell.x}
+                          y={cell.y}
+                          width={columnPitch}
+                          height={keyboardRowHeight}
+                          fill={contour.color}
+                          class="heatmap-cell"
+                          data-hovered={(cell.datum.columnKey ===
+                            hoveredColumnKey &&
+                            cell.datum.bucketKey === hoveredBucketKey) ||
+                            undefined}
+                          data-selected={(cell.datum.columnKey ===
+                            selectedCell?.columnKey &&
+                            cell.datum.bucketKey === selectedCell.bucketKey) ||
+                            undefined}
+                          data-contribution-count={contributionCount(
+                            cell.datum
+                          ) || undefined}
+                        />
+                      {/each}
+                    </g>
+                  {/each}
+                </g>
+                {#if selectedCell?.count === 0 && selectedColumnX !== null}
                   <rect
                     x={selectedColumnX}
-                    y={0}
+                    y={selectedCell.rowIndex * keyboardRowHeight}
                     width={columnPitch}
-                    height={maxPlotHeight}
-                    rx={6}
-                    ry={6}
-                    class="value-bucket-pin-highlight"
+                    height={keyboardRowHeight}
+                    fill="transparent"
+                    class="heatmap-cell"
+                    data-selected
+                    data-hovered={(selectedCell.columnKey ===
+                      hoveredColumnKey &&
+                      selectedCell.bucketKey === hoveredBucketKey) ||
+                      undefined}
                   />
                 {/if}
-                {#if hoveredColumnX !== null && hoveredColumnKey !== selectedColumnKey && maxPlotHeight > 0 && columnPitch > 0}
-                  <rect
-                    x={hoveredColumnX}
-                    y={0}
-                    width={columnPitch}
-                    height={maxPlotHeight}
-                    rx={6}
-                    ry={6}
-                    class="histogram-hover-column"
+                <g
+                  class="heatmap-contributions"
+                  aria-hidden="true"
+                  clip-path={`url(#${occupiedClipID})`}
+                >
+                  {#if contributionFootprint.length > 0}
+                    <g clip-path={`url(#${contributionClipID})`}>
+                      {#each renderedContours as contour (contour.band)}
+                        <HistogramContributionPattern
+                          id={contour.patternID}
+                          color={contour.color}
+                        />
+                        <g clip-path={`url(#${contour.clipID})`}>
+                          <path
+                            d={contour.path}
+                            fill={contour.color}
+                            fill-rule="evenodd"
+                          />
+                          <path
+                            class="heatmap-contribution-texture"
+                            d={contour.path}
+                            fill={`url(#${contour.patternID})`}
+                            fill-rule="evenodd"
+                          />
+                        </g>
+                      {/each}
+                    </g>
+                  {/if}
+                </g>
+              </g>
+              {#if keyboardFocused && activeKeyboardCursor && maxPlotHeight > 0 && columnPitch > 0}
+                {@const kcx =
+                  (activeKeyboardCursor.columnIndex + 0.5) * columnPitch}
+                <g class="chart-keyboard-cursor-band" aria-hidden="true">
+                  <line
+                    x1={kcx}
+                    x2={kcx}
+                    y1={2}
+                    y2={maxPlotHeight}
+                    class="chart-keyboard-cursor-guide"
                   />
-                {/if}
-                {#if keyboardFocused && activeKeyboardCursor && maxPlotHeight > 0 && columnPitch > 0}
-                  {@const kcx =
-                    (activeKeyboardCursor.columnIndex + 0.5) * columnPitch}
-                  <g class="chart-keyboard-cursor-band" aria-hidden="true">
-                    <line
-                      x1={kcx}
-                      x2={kcx}
-                      y1={2}
-                      y2={maxPlotHeight}
-                      class="chart-keyboard-cursor-guide"
-                    />
-                    <polygon
-                      class="chart-keyboard-cursor-caret"
-                      points={`${kcx - 3.5},${maxPlotHeight + 6.5} ${kcx + 3.5},${maxPlotHeight + 6.5} ${kcx},${maxPlotHeight + 2}`}
-                    />
-                  </g>
-                {/if}
-              </g>
-              <g
-                class="heatmap-blobs"
-                mask={`url(#${quantileChannelID})`}
-                clip-path={`url(#${occupiedClipID})`}
-              >
-                {#each renderedContours as contour (contour.band)}
-                  <defs>
-                    <clipPath
-                      id={contour.clipID}
-                      clipPathUnits="userSpaceOnUse"
-                    >
-                      <path d={contour.path} clip-rule="evenodd" />
-                    </clipPath>
-                  </defs>
-                  <g
-                    class="heatmap-count-layer"
-                    clip-path={`url(#${contour.clipID})`}
-                  >
-                    <path
-                      class="heatmap-contour"
-                      d={contour.path}
-                      fill={contour.color}
-                      fill-rule="evenodd"
-                    />
-                    {#each contour.cells as cell (`${cell.datum.columnKey}:${cell.datum.bucketKey}`)}
-                      <rect
-                        x={cell.x}
-                        y={cell.y}
-                        width={columnPitch}
-                        height={keyboardRowHeight}
-                        fill={contour.color}
-                        class="heatmap-cell"
-                        data-hovered={(cell.datum.columnKey ===
-                          hoveredColumnKey &&
-                          cell.datum.bucketKey === hoveredBucketKey) ||
-                          undefined}
-                        data-selected={(cell.datum.columnKey ===
-                          selectedCell?.columnKey &&
-                          cell.datum.bucketKey === selectedCell.bucketKey) ||
-                          undefined}
-                        data-contribution-count={contributionCount(
-                          cell.datum
-                        ) || undefined}
-                      />
-                    {/each}
-                  </g>
-                {/each}
-              </g>
-              {#if selectedCell?.count === 0 && selectedColumnX !== null}
-                <rect
-                  x={selectedColumnX}
-                  y={selectedCell.rowIndex * keyboardRowHeight}
-                  width={columnPitch}
-                  height={keyboardRowHeight}
-                  fill="transparent"
-                  class="heatmap-cell"
-                  data-selected
-                  data-hovered={(selectedCell.columnKey === hoveredColumnKey &&
-                    selectedCell.bucketKey === hoveredBucketKey) ||
-                    undefined}
-                />
+                  <polygon
+                    class="chart-keyboard-cursor-caret"
+                    points={`${kcx - 3.5},${maxPlotHeight + 6.5} ${kcx + 3.5},${maxPlotHeight + 6.5} ${kcx},${maxPlotHeight + 2}`}
+                  />
+                </g>
               {/if}
-              <g
-                class="heatmap-contributions"
-                aria-hidden="true"
-                clip-path={`url(#${occupiedClipID})`}
-              >
-                {#if contributionFootprint.length > 0}
-                  <g clip-path={`url(#${contributionClipID})`}>
-                    {#each renderedContours as contour (contour.band)}
-                      <HistogramContributionPattern
-                        id={contour.patternID}
-                        color={contour.color}
-                      />
-                      <g clip-path={`url(#${contour.clipID})`}>
-                        <path
-                          d={contour.path}
-                          fill={contour.color}
-                          fill-rule="evenodd"
-                        />
-                        <path
-                          class="heatmap-contribution-texture"
-                          d={contour.path}
-                          fill={`url(#${contour.patternID})`}
-                          fill-rule="evenodd"
-                        />
-                      </g>
-                    {/each}
-                  </g>
-                {/if}
-              </g>
               <g class="heatmap-quantile-overlays" aria-hidden="true">
                 {#each quantilePaths as quantile (quantile.key)}
                   <g
