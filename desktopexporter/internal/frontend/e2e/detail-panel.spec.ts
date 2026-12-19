@@ -599,7 +599,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   await page.addInitScript(() =>
     localStorage.setItem('signal-detail:open', 'true')
   )
-  function fixture(method: string) {
+  function fixture(method: string, params?: { sql?: string }) {
     if (method === 'getTraceView')
       return {
         ...trace,
@@ -655,6 +655,25 @@ test('associated logs reuse summary cards and open the full log without losing t
         metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
         rejections: [],
       }
+    if (
+      method === 'query' &&
+      params?.sql?.includes('with requested(trace_id, span_id)')
+    ) {
+      return {
+        rows: [
+          [
+            traceId,
+            spanId,
+            'detail target',
+            'checkout-api',
+            '1700000000000000000',
+            '1700000001000000000',
+            0,
+          ],
+        ],
+        truncated: false,
+      }
+    }
     if (method === 'discoverTelemetry') return { rows: [], truncated: false }
     return []
   }
@@ -662,12 +681,13 @@ test('associated logs reuse summary cards and open the full log without losing t
     const request = route.request().postDataJSON() as {
       id: number
       method: string
+      params?: { sql?: string }
     }
     await route.fulfill({
       json: {
         jsonrpc: '2.0',
         id: request.id,
-        result: fixture(request.method),
+        result: fixture(request.method, request.params),
       },
     })
   })
@@ -834,6 +854,17 @@ test('associated logs reuse summary cards and open the full log without losing t
   await card.focus()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(`/logs/${logRef}?start=0&end=2000000000000`)
+  const traceContext = page.getByRole('region', { name: 'Trace context' })
+  await expect(traceContext).toBeVisible()
+  await expect(traceContext.getByText('detail target')).toBeVisible()
+  await expect(
+    traceContext.getByRole('link', {
+      name: `Open span ${spanId} in trace ${traceId}`,
+    })
+  ).toHaveAttribute(
+    'href',
+    `/traces/${traceId}?start=0&end=2000000000000&span=${spanId}`
+  )
   await expect(page.getByRole('table', { name: 'Log fields' })).toBeVisible()
   const logScroll = page.locator('.log-detail-panel__scroll')
   await logScroll.evaluate(element => {
