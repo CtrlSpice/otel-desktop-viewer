@@ -42,8 +42,11 @@
 
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { ChartScatterIcon } from '@hugeicons/core-free-icons'
   import { createRead } from '@/services/reads'
   import { createPageReadGroup } from '@/contexts/page-read-group.svelte'
+  import { serializeNanoseconds } from '@/services/telemetry-request'
   import { telemetryAPI } from '@/services/telemetry-service'
   import { confirmDeleteAll } from '@/utils/confirm-delete'
   import {
@@ -56,17 +59,38 @@
     LogTableRow,
     LogErrorNavigation,
     LogErrorTarget,
+    LogSeverityCategory,
+    LogsOverview,
+    LogsOverviewBucket,
   } from '@/types/api-types'
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
   import { createDebouncedDetailFetcher } from '@/components/shared/utils/debounced-detail-fetcher.svelte'
+  import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
+  import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
+  import OverviewBubbleChart, {
+    type OverviewLegendGroup,
+  } from '@/components/shared/Charts/OverviewBubbleChart.svelte'
+  import {
+    nsStringToMs,
+    type OverviewBubbleDatum,
+  } from '@/components/shared/Charts/overview-bubble-layout'
   import DrawerSearchPanel from '@/components/shared/Drawer/DrawerSearchPanel.svelte'
   import LogTable from '@/features/logs/LogTable.svelte'
   import { loadLogColumns, logColumnRequests } from '@/features/logs/log-table'
   import LogFilters from '@/features/logs/LogFilters.svelte'
-  import type { FieldDefinition, ParsedSearchRequest } from '@/search/model'
+  import type {
+    FieldDefinition,
+    ParsedSearchRequest,
+    QueryNode,
+  } from '@/search/model'
   import type { DetailFieldTarget } from '@/components/shared/Detail/reveal-detail-field'
   import { detailPanel } from '@/state/detail-panel.svelte'
+  import { overviewPreference } from '@/state/overview-preference.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
+  import { serviceColorIdentity } from '@/utils/colours/service-color-identity'
+  import { formatDateTimeMs } from '@/utils/time'
   import LogDetailPanel from '@/features/logs/LogDetailView.svelte'
   import type { DetailViewMode } from '@/components/shared/Detail/DetailViewTabs.svelte'
   import Pagination from '@/components/shared/Tables/Pagination.svelte'
@@ -82,8 +106,34 @@
     onViewIssue?: (event: MouseEvent) => void
   } = $props()
 
+  const LOG_SEVERITY_CATEGORIES: readonly LogSeverityCategory[] = [
+    'FATAL',
+    'ERROR',
+    'WARN',
+    'INFO',
+    'DEBUG',
+    'TRACE',
+  ]
+
+  type LogsBubbleDatum = OverviewBubbleDatum & {
+    bucket: LogsOverviewBucket
+  }
+
+  type OverviewRequest = {
+    startTime: bigint | null
+    endTime: bigint | null
+    query: QueryNode | null
+  }
+
+  overviewPreference.syncFromStorage()
+  const overviewOpen = $derived(overviewPreference.open)
+
   let timeContext = getTimeContext()
   const readGroup = createPageReadGroup(handleRefresh)
+  const overviewRead = createRead<LogsOverview>({
+    group: readGroup,
+    errorMessage: 'Failed to load logs overview',
+  })
   const statsRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
@@ -135,9 +185,36 @@
     columns: ReturnType<typeof logColumnRequests>
   }
   let displayed = $state<Reading | null>(null)
+  let displayedOverview = $state.raw<LogsOverview | null>(null)
+  let lastOverviewRequest: OverviewRequest | null = null
+  let hiddenServiceIdentities = $state<ReadonlySet<string>>(new Set())
+  let hoveredServiceIdentity = $state<string | null>(null)
   let inspection = $state<{ id: string; target: DetailFieldTarget } | null>(
     null
   )
+
+  function loadOverview(
+    startTime: bigint | null,
+    endTime: bigint | null,
+    queryNode: QueryNode | null
+  ) {
+    lastOverviewRequest = { startTime, endTime, query: queryNode }
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getLogsOverview(
+          {
+            startTime: serializeNanoseconds(startTime),
+            endTime: serializeNanoseconds(endTime),
+            targetBuckets: 48,
+            query: queryNode,
+          },
+          signal
+        ),
+      value => {
+        displayedOverview = value
+      }
+    )
+  }
 
   const page = createSignalListPage<LogTableRow, LogSortColumn>({
     signal: 'logs',
@@ -183,6 +260,11 @@
           columns: logColumnRequests(selectedColumns),
         }
       })
+      void loadOverview(
+        request.startTime,
+        request.endTime,
+        request.query?.predicate ?? null
+      )
       const fetchPage = (number: number) =>
         telemetryAPI.searchLogPage(
           request.startTime,
@@ -261,6 +343,105 @@
     page.selectedID ? (detailFetcher.data ?? undefined) : undefined
   )
   let keyboardDetailID: string | null = null
+
+  const overviewItems = $derived.by((): LogsBubbleDatum[] => {
+    const buckets = displayedOverview?.buckets ?? []
+    const items: LogsBubbleDatum[] = []
+    for (const bucket of buckets) {
+      if (bucket.logCount <= 0) continue
+      items.push({
+        id: `${bucket.serviceIdentity}:${bucket.severityCategory}:${bucket.bucketStart}`,
+        groupKey: bucket.serviceIdentity,
+        groupLabel: bucket.serviceName || 'Unnamed service',
+        timeMs: nsStringToMs(bucket.bucketStart),
+        count: bucket.logCount,
+        errorCount: bucket.errorCount,
+        color: traceServiceColor(bucket.serviceName, themeSignal.value),
+        yCategory: bucket.severityCategory,
+        bucket,
+      })
+    }
+    return items
+  })
+
+  const overviewLegendGroups = $derived.by((): OverviewLegendGroup[] => {
+    const grouped = new Map<string, OverviewLegendGroup>()
+    for (const item of overviewItems) {
+      const existing = grouped.get(item.groupKey)
+      if (existing) {
+        existing.count += item.count
+      } else {
+        grouped.set(item.groupKey, {
+          key: item.groupKey,
+          label: item.groupLabel,
+          color: item.color,
+          count: item.count,
+          colorIdentity: serviceColorIdentity(item.bucket.serviceName),
+        })
+      }
+    }
+    return [...grouped.values()].sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label)
+    )
+  })
+
+  const overviewStartMs = $derived(
+    displayedOverview?.startTime
+      ? nsStringToMs(displayedOverview.startTime)
+      : displayed?.window.startTime !== null &&
+          displayed?.window.startTime !== undefined
+        ? Number(displayed.window.startTime / 1_000_000n)
+        : null
+  )
+  const overviewEndMs = $derived(
+    displayedOverview?.endTime
+      ? nsStringToMs(displayedOverview.endTime)
+      : displayed?.window.endTime !== null &&
+          displayed?.window.endTime !== undefined
+        ? Number(displayed.window.endTime / 1_000_000n)
+        : null
+  )
+  const hasActiveQuery = $derived(
+    Boolean(displayed?.query?.predicate || displayed?.text?.trim())
+  )
+  const overviewHasBuckets = $derived(
+    (displayedOverview?.buckets.length ?? 0) > 0
+  )
+  const hasStoredLogs = $derived(
+    Math.max(baselineLogCount, polledLogCount, total ?? 0) > 0 ||
+      overviewHasBuckets
+  )
+  const showOverview = $derived(
+    overviewOpen &&
+      (overviewHasBuckets ||
+        hasActiveQuery ||
+        Boolean(overviewRead.error) ||
+        (displayedOverview !== null && hasStoredLogs))
+  )
+  const overviewEmptyMessage = $derived(
+    hasActiveQuery
+      ? 'No logs match this query and time range.'
+      : 'No logs in this time range.'
+  )
+
+  function handleZoomRange(startMs: number, endMs: number) {
+    if (endMs > startMs) {
+      timeContext.setSelection({ type: 'custom', start: startMs, end: endMs })
+    }
+  }
+
+  function formatLogBubbleLabel(datum: LogsBubbleDatum): string {
+    const { bucket } = datum
+    const service = bucket.serviceNamespace
+      ? `${bucket.serviceName || 'Unnamed service'} (${bucket.serviceNamespace})`
+      : bucket.serviceName || 'Unnamed service'
+    const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)
+    const errText =
+      bucket.errorCount > 0
+        ? `, ${bucket.errorCount.toLocaleString()} ${bucket.errorCount === 1 ? 'error' : 'errors'}`
+        : ''
+    return `${service}, ${bucket.severityCategory} at ${formatted.dateTime} ${formatted.timezone}: ${bucket.logCount.toLocaleString()} ${bucket.logCount === 1 ? 'log' : 'logs'}${errText}`
+  }
 
   $effect(() => {
     const names = page.items.map(log => log.serviceName).filter(Boolean)
@@ -443,6 +624,98 @@
   }
 </script>
 
+{#snippet navigationLeadingAfter()}
+  <IconButton
+    label="Overview"
+    aria-pressed={overviewOpen}
+    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    onclick={() => overviewPreference.toggle()}
+  >
+    <HugeiconsIcon
+      icon={ChartScatterIcon}
+      size={17}
+      strokeWidth={1.5}
+      class={overviewOpen ? 'text-primary' : undefined}
+      aria-hidden="true"
+    />
+  </IconButton>
+{/snippet}
+
+{#snippet overview()}
+  <OverviewSection open={showOverview} ariaLabel="Logs overview">
+    <OverviewBubbleChart
+      items={overviewItems}
+      mode="categorical"
+      categories={LOG_SEVERITY_CATEGORIES}
+      height={210}
+      legendGroups={overviewLegendGroups}
+      startMs={overviewStartMs}
+      endMs={overviewEndMs}
+      ariaLabel="Logs severity overview"
+      emptyMessage={overviewEmptyMessage}
+      bind:hiddenGroupKeys={hiddenServiceIdentities}
+      bind:hoveredGroupKey={hoveredServiceIdentity}
+      onZoomRange={handleZoomRange}
+      bubbleLabel={formatLogBubbleLabel}
+    >
+      {#snippet controls()}
+        {#if overviewRead.error}
+          <div class="flex items-center gap-2 text-xs text-error" role="alert">
+            <span>{overviewRead.error}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs shrink-0 font-normal"
+              onclick={() => {
+                const req = lastOverviewRequest
+                void loadOverview(
+                  req?.startTime ?? null,
+                  req?.endTime ?? null,
+                  req?.query ?? null
+                )
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        {/if}
+      {/snippet}
+      {#snippet tooltip(datum)}
+        {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+        {@const bucket = datum.bucket}
+        <div class="logs-tooltip__header">
+          <span
+            class="logs-tooltip__dot"
+            style:background-color={datum.color}
+            aria-hidden="true"
+          ></span>
+          <span class="min-w-0 truncate">
+            {bucket.serviceName ||
+              'Unnamed service'}{#if bucket.serviceNamespace}<span
+                class="text-subtle"
+              >
+                · {bucket.serviceNamespace}
+              </span>{/if}
+          </span>
+        </div>
+        <div class="text-xs text-subtle tabular-nums">
+          {bucket.severityCategory} · {formatted.dateTime}
+          {formatted.timezone}
+        </div>
+        <div class="text-xs text-base-content tabular-nums">
+          {bucket.logCount.toLocaleString()}
+          {bucket.logCount === 1 ? 'log' : 'logs'}
+        </div>
+        {#if bucket.errorCount > 0}
+          <div class="text-xs text-error tabular-nums">
+            {bucket.errorCount.toLocaleString()}
+            {bucket.errorCount === 1 ? 'error' : 'errors'}
+          </div>
+        {/if}
+      {/snippet}
+    </OverviewBubbleChart>
+  </OverviewSection>
+{/snippet}
+
 <PageLayout
   mainTitle="Logs"
   hideDrawer
@@ -462,6 +735,8 @@
       ? 'Loading logs…'
       : undefined}
   itemKey={l => l.logRef}
+  {navigationLeadingAfter}
+  {overview}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel
@@ -577,5 +852,14 @@
 
   .logs-page__table {
     @apply min-h-0 min-w-0 flex-1;
+  }
+
+  .logs-tooltip__header {
+    @apply flex items-center gap-1.5;
+    margin-bottom: 0.2rem;
+  }
+
+  .logs-tooltip__dot {
+    @apply size-2 shrink-0 rounded-full;
   }
 </style>

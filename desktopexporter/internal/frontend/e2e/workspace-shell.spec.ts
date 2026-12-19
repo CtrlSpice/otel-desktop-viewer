@@ -35,7 +35,7 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
       route.fulfill({ json: { otlpHttpPort: 4318 } })
     )
     await routeTelemetry(page, async route => {
-      const { id, method } = route.request().postDataJSON()
+      const { id, method, params } = route.request().postDataJSON()
       if (method === 'searchLogPage') {
         await logsGate
         await route.fulfill({
@@ -51,9 +51,9 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
         method === 'getStats'
           ? {
               traces: {
-                traceCount: 0,
-                spanCount: 0,
-                serviceCount: 0,
+                traceCount: 1,
+                spanCount: 1,
+                serviceCount: 1,
                 errorCount: 0,
                 lastReceived: null,
               },
@@ -73,7 +73,35 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
               rejections: [],
             }
           : method === 'discoverTelemetry'
-            ? { rows: [], truncated: false }
+            ? params?.options?.kind === 'services'
+              ? {
+                  rows: [
+                    [
+                      {
+                        serviceName: 'checkout',
+                        serviceNamespace: '',
+                        serviceNameKind: 'string',
+                        serviceNamespaceKind: 'string',
+                        serviceIdentity: JSON.stringify([
+                          { kind: 'string', value: 'checkout' },
+                        ]),
+                        traceCount: 1,
+                        spanCount: 1,
+                        errorSpanCount: 0,
+                        logCount: 0,
+                        errorLogCount: 0,
+                        logSeverityCounts: {},
+                        metricCount: 0,
+                        dataPointCount: 0,
+                        exemplarCount: 0,
+                        lastSeen: null,
+                      },
+                    ],
+                  ],
+                  truncated: false,
+                  totals: { home: 1, traces: 1, metrics: 0, logs: 0 },
+                }
+              : { rows: [], truncated: false }
             : method === 'getEvalStepErrorFacets'
               ? {
                   totalFailingSteps: 0,

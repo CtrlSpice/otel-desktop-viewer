@@ -54,54 +54,63 @@ test.beforeEach(async ({ page }) => {
     const result =
       method === 'getLog'
         ? logs.find(log => log.logRef === params.logRef)
-        : method === 'searchLogPage'
+        : method === 'getLogsOverview'
           ? {
-              total: logs.length,
-              logs: logs.map((log, index) => ({
-                logRef: log.logRef,
-                timestamp:
-                  log.timestamp === '0' ? log.observedTimestamp : log.timestamp,
-                severityText: log.severityText,
-                severityNumber: log.severityNumber,
-                serviceName: index === 0 ? 'api' : 'worker',
-                bodyPreview: `Full body ${index}…`,
-                bodyType: 'string',
-                eventName: index === 0 ? 'payment.declined' : '',
-              })),
+              startTime: null,
+              endTime: null,
+              bucketWidthNs: null,
+              buckets: [],
             }
-          : method === 'getLogErrorNavigation'
+          : method === 'searchLogPage'
             ? {
-                count: 1,
-                index: params.selectedLogRef === firstID ? 1 : null,
-                previous:
-                  params.selectedLogRef === secondID
-                    ? { logRef: firstID, offset: 0 }
-                    : null,
-                next: params.selectedLogRef
-                  ? null
-                  : { logRef: firstID, offset: 0 },
+                total: logs.length,
+                logs: logs.map((log, index) => ({
+                  logRef: log.logRef,
+                  timestamp:
+                    log.timestamp === '0'
+                      ? log.observedTimestamp
+                      : log.timestamp,
+                  severityText: log.severityText,
+                  severityNumber: log.severityNumber,
+                  serviceName: index === 0 ? 'api' : 'worker',
+                  bodyPreview: `Full body ${index}…`,
+                  bodyType: 'string',
+                  eventName: index === 0 ? 'payment.declined' : '',
+                })),
               }
-            : method === 'getStats'
+            : method === 'getLogErrorNavigation'
               ? {
-                  storage: { sizeBytes: 0, maxSizeBytes: 0 },
-                  traces: {
-                    traceCount: 0,
-                    spanCount: 0,
-                    serviceCount: 0,
-                    errorCount: 0,
-                    lastReceived: null,
-                  },
-                  logs: { logCount: 2, errorCount: 1, lastReceived: null },
-                  metrics: {
-                    metricCount: 0,
-                    dataPointCount: 0,
-                    lastReceived: null,
-                  },
-                  rejections: [],
+                  count: 1,
+                  index: params.selectedLogRef === firstID ? 1 : null,
+                  previous:
+                    params.selectedLogRef === secondID
+                      ? { logRef: firstID, offset: 0 }
+                      : null,
+                  next: params.selectedLogRef
+                    ? null
+                    : { logRef: firstID, offset: 0 },
                 }
-              : method === 'discoverTelemetry'
-                ? { rows: [], truncated: false }
-                : []
+              : method === 'getStats'
+                ? {
+                    storage: { sizeBytes: 0, maxSizeBytes: 0 },
+                    traces: {
+                      traceCount: 0,
+                      spanCount: 0,
+                      serviceCount: 0,
+                      errorCount: 0,
+                      lastReceived: null,
+                    },
+                    logs: { logCount: 2, errorCount: 1, lastReceived: null },
+                    metrics: {
+                      metricCount: 0,
+                      dataPointCount: 0,
+                      lastReceived: null,
+                    },
+                    rejections: [],
+                  }
+                : method === 'discoverTelemetry'
+                  ? { rows: [], truncated: false }
+                  : []
     await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
   await page.goto(`/logs/${firstID}?time=all`)

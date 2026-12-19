@@ -40,6 +40,8 @@
     drawerContent?: Snippet
     /** Omit the list pane and its toggle without changing the saved preference. */
     hideDrawer?: boolean
+    /** Omit the main pane header strip (for example, Home's empty state). */
+    hideMainHeader?: boolean
     revealDrawer?: boolean
 
     // ── Content slots ──────────────────────────────────────────────
@@ -108,6 +110,7 @@
     drawerFooter,
     drawerContent,
     hideDrawer,
+    hideMainHeader,
     revealDrawer,
     main,
     navigationLeadingAfter,
@@ -223,11 +226,24 @@
         >
           {#snippet leftPanel()}
             <div class="page-layout__main-chrome">
-              <PaneHeader
-                {...header?.props ?? { mode: 'title', title: '', pill: true }}
-                right={headerControls}
-                inert={mainHeaderInert}
-              />
+              {#if !hideMainHeader || Boolean(loadingMessage)}
+                <PaneHeader
+                  {...hideMainHeader
+                    ? {
+                        mode: 'title',
+                        title: '',
+                        pill: true,
+                        ariaLabel: 'Import status',
+                      }
+                    : (header?.props ?? {
+                        mode: 'title',
+                        title: '',
+                        pill: true,
+                      })}
+                  right={headerControls}
+                  inert={mainHeaderInert}
+                />
+              {/if}
               {@render main()}
             </div>
           {/snippet}

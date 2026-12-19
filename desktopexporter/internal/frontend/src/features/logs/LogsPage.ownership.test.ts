@@ -17,6 +17,7 @@ import { notifyDataChanged, TestEventSource } from '@/test/event-source'
 const api = vi.hoisted(() => ({
   searchLogPage: vi.fn(),
   getLog: vi.fn(),
+  getLogsOverview: vi.fn(),
   getStats: vi.fn(),
   getLogAttributeDefinitions: vi.fn(),
   getLogErrorNavigation: vi.fn(),
@@ -60,6 +61,12 @@ beforeEach(() => {
   Object.values(api).forEach(fn => fn.mockReset())
   api.searchLogPage.mockResolvedValue(result())
   api.getLog.mockImplementation((id: string) => Promise.resolve(detail(id)))
+  api.getLogsOverview.mockResolvedValue({
+    startTime: null,
+    endTime: null,
+    bucketWidthNs: null,
+    buckets: [],
+  })
   api.getStats.mockResolvedValue({ logs: { logCount: 300 } })
   api.getLogAttributeDefinitions.mockResolvedValue([])
   api.getLogErrorNavigation.mockResolvedValue({
