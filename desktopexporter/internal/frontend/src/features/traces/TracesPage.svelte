@@ -832,10 +832,10 @@
       page.items.length > 0 ||
       (displayedOverview?.buckets.length ?? 0) > 0
   )
-  const showOverviewSection = $derived(
-    overviewOpen &&
-      (hasStoredTraces || activeOverviewQuery || Boolean(overviewRead.error))
+  const canToggleOverview = $derived(
+    hasStoredTraces || activeOverviewQuery || Boolean(overviewRead.error)
   )
+  const showOverviewSection = $derived(overviewOpen && canToggleOverview)
 
   const overviewItems = $derived.by((): TraceBubbleDatum[] => {
     const buckets = displayedOverview?.buckets ?? []
@@ -940,16 +940,18 @@
 {#snippet navigationLeadingAfter()}
   <IconButton
     label="Overview"
-    aria-pressed={overviewOpen}
-    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
-    disabled={!hasStoredTraces && !activeOverviewQuery && !overviewRead.error}
+    aria-pressed={canToggleOverview && overviewOpen}
+    tooltip={canToggleOverview && overviewOpen
+      ? 'Hide overview'
+      : 'Show overview'}
+    disabled={!canToggleOverview}
     onclick={() => overviewPreference.toggle()}
   >
     <HugeiconsIcon
       icon={ChartScatterIcon}
       size={17}
       strokeWidth={1.5}
-      class={overviewOpen ? 'text-primary' : undefined}
+      class={canToggleOverview && overviewOpen ? 'text-primary' : undefined}
       aria-hidden="true"
     />
   </IconButton>

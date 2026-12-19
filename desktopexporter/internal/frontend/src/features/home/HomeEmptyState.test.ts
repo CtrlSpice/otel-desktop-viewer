@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { createRawSnippet } from 'svelte'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { vi, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import HomeEmptyState from './HomeEmptyState.svelte'
+import * as dataChangesModule from '@/contexts/data-changes.svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { copyText } from '@/utils/clipboard'
 
@@ -159,5 +160,62 @@ describe('HomeEmptyState', () => {
     })
     expect(screen.getByRole('tab', { name: 'HTTP' })).toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: 'gRPC' })).toBeNull()
+  })
+
+  it('reloads OTLP ports when notifySessionChanged fires without remounting', async () => {
+    const sessionListeners = new Set<() => void>()
+    const mockChanges = {
+      live: false,
+      connected: true,
+      sessionKey: 0,
+      setLive: vi.fn(),
+      subscribe: () => () => true,
+      subscribeLive: () => () => true,
+      subscribeSession(listener: () => void) {
+        sessionListeners.add(listener)
+        return () => sessionListeners.delete(listener)
+      },
+      refreshViews: vi.fn(),
+      notifySessionChanged() {
+        for (const listener of sessionListeners) listener()
+      },
+    }
+    vi.spyOn(dataChangesModule, 'getDataChanges').mockReturnValue(mockChanges)
+    const getImportConfig = vi
+      .spyOn(telemetryAPI, 'getImportConfig')
+      .mockResolvedValueOnce({ otlpHttpPort: 4318, otlpGrpcPort: 4317 })
+      .mockResolvedValueOnce({ otlpHttpPort: 54328, otlpGrpcPort: 54327 })
+
+    render(HomeEmptyState)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('textbox', { name: 'OTLP environment variables' })
+      ).toHaveTextContent('http://localhost:4318')
+    })
+    expect(
+      screen.getByText(
+        'Send a sample multi-service trace with one failing span to http://localhost:4318/v1/traces so I can check my setup.'
+      )
+    ).toBeInTheDocument()
+
+    mockChanges.notifySessionChanged()
+
+    await waitFor(() => {
+      expect(getImportConfig).toHaveBeenCalledTimes(2)
+      expect(
+        screen.getByRole('textbox', { name: 'OTLP environment variables' })
+      ).toHaveTextContent('http://localhost:54328')
+    })
+    expect(
+      screen.getByText(
+        'Send a sample multi-service trace with one failing span to http://localhost:54328/v1/traces so I can check my setup.'
+      )
+    ).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('tab', { name: 'gRPC' }))
+    expect(
+      screen.getByRole('textbox', { name: 'OTLP environment variables' })
+    ).toHaveTextContent('http://localhost:54327')
   })
 })

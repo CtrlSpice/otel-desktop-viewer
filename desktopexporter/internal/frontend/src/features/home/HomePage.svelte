@@ -193,6 +193,7 @@
       stats.logs.logCount === 0 &&
       stats.metrics.metricCount === 0
   )
+  const canToggleOverview = $derived(!storeEmpty)
   const requestKey = $derived(`${listRead.requestKey}:${pageRead.requestKey}`)
   const rejections = $derived(stats?.rejections ?? [])
   const issueCount = $derived(
@@ -543,22 +544,25 @@
 {#snippet navigationLeadingAfter()}
   <IconButton
     label="Overview"
-    aria-pressed={overviewOpen}
-    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    aria-pressed={canToggleOverview && overviewOpen}
+    tooltip={canToggleOverview && overviewOpen
+      ? 'Hide overview'
+      : 'Show overview'}
+    disabled={!canToggleOverview}
     onclick={() => overviewPreference.toggle()}
   >
     <HugeiconsIcon
       icon={ChartScatterIcon}
       size={17}
       strokeWidth={1.5}
-      class={overviewOpen ? 'text-primary' : undefined}
+      class={canToggleOverview && overviewOpen ? 'text-primary' : undefined}
       aria-hidden="true"
     />
   </IconButton>
 {/snippet}
 
 {#snippet overview()}
-  <OverviewSection open={overviewOpen} ariaLabel="Home overview">
+  <OverviewSection open={storeEmpty || overviewOpen} ariaLabel="Home overview">
     {#if storeEmpty}
       <div class="home-empty-hero">
         <div class="home-empty-hero__inner">

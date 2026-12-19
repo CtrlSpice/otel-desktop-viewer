@@ -54,6 +54,7 @@ test('Traces overview hides empty chrome when no traces exist', async ({
   await expect(
     page.getByRole('region', { name: 'Traces overview' })
   ).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Overview' })).toBeDisabled()
   expect(errors).toEqual([])
 })
 

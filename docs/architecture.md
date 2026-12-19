@@ -185,6 +185,10 @@ The server delegates protocol and settings work across these packages:
   [`evals.go`](../desktopexporter/internal/server/rpc/evals.go),
   [`discovery.go`](../desktopexporter/internal/server/rpc/discovery.go),
   [`home_discovery.go`](../desktopexporter/internal/server/rpc/home_discovery.go),
+  [`home_overview.go`](../desktopexporter/internal/server/rpc/home_overview.go),
+  [`traces_overview.go`](../desktopexporter/internal/server/rpc/traces_overview.go),
+  [`logs_overview.go`](../desktopexporter/internal/server/rpc/logs_overview.go),
+  [`metrics_overview.go`](../desktopexporter/internal/server/rpc/metrics_overview.go),
   [`attribute_search.go`](../desktopexporter/internal/server/rpc/attribute_search.go),
   and [`query.go`](../desktopexporter/internal/server/rpc/query.go)).
 - [`server`](../desktopexporter/internal/server/) also handles viewer app

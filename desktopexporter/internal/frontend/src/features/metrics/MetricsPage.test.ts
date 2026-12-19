@@ -3286,7 +3286,7 @@ describe('MetricsPage overview', () => {
     expect(
       screen.queryByRole('region', { name: 'Metrics overview' })
     ).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Overview' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Overview' })).toBeDisabled()
   })
 
   it('renders beeswarm overview with legend, tooltip, toggle persistence, and drag-to-zoom', async () => {

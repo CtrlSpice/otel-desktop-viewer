@@ -411,13 +411,13 @@
     Math.max(baselineLogCount, polledLogCount, total ?? 0) > 0 ||
       overviewHasBuckets
   )
-  const showOverview = $derived(
-    overviewOpen &&
-      (overviewHasBuckets ||
-        hasActiveQuery ||
-        Boolean(overviewRead.error) ||
-        (displayedOverview !== null && hasStoredLogs))
+  const canToggleOverview = $derived(
+    overviewHasBuckets ||
+      hasActiveQuery ||
+      Boolean(overviewRead.error) ||
+      (displayedOverview !== null && hasStoredLogs)
   )
+  const showOverview = $derived(overviewOpen && canToggleOverview)
   const overviewEmptyMessage = $derived(
     hasActiveQuery
       ? 'No logs match this query and time range.'
@@ -627,15 +627,18 @@
 {#snippet navigationLeadingAfter()}
   <IconButton
     label="Overview"
-    aria-pressed={overviewOpen}
-    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    aria-pressed={canToggleOverview && overviewOpen}
+    tooltip={canToggleOverview && overviewOpen
+      ? 'Hide overview'
+      : 'Show overview'}
+    disabled={!canToggleOverview}
     onclick={() => overviewPreference.toggle()}
   >
     <HugeiconsIcon
       icon={ChartScatterIcon}
       size={17}
       strokeWidth={1.5}
-      class={overviewOpen ? 'text-primary' : undefined}
+      class={canToggleOverview && overviewOpen ? 'text-primary' : undefined}
       aria-hidden="true"
     />
   </IconButton>

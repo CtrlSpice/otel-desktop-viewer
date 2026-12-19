@@ -14,6 +14,7 @@
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
+  import { getDataChanges } from '@/contexts/data-changes.svelte'
   import { createRead } from '@/services/reads'
   import { telemetryAPI } from '@/services/telemetry-service'
 
@@ -80,8 +81,39 @@
     },
   ])
 
-  onMount(() => {
+  const changes = getDataChanges()
+  let seenInitialConnect = false
+  let prevConnected = false
+
+  function loadImportConfig() {
     void configRead.load(signal => telemetryAPI.getImportConfig(signal))
+  }
+
+  onMount(() => {
+    loadImportConfig()
+    const unsubscribeSession = changes?.subscribeSession(() => {
+      loadImportConfig()
+    })
+    return () => {
+      unsubscribeSession?.()
+      configRead.cancel()
+    }
+  })
+
+  $effect(() => {
+    const connected = Boolean(changes?.connected)
+    if (!connected) {
+      prevConnected = false
+      return
+    }
+    if (!prevConnected) {
+      prevConnected = true
+      if (!seenInitialConnect) {
+        seenInitialConnect = true
+        return
+      }
+      loadImportConfig()
+    }
   })
 </script>
 

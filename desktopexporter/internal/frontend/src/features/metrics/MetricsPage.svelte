@@ -1320,22 +1320,21 @@
 </script>
 
 {#snippet navigationLeadingAfter()}
-  {#if showOverview}
-    <IconButton
-      label="Overview"
-      aria-pressed={overviewOpen}
-      tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
-      onclick={() => overviewPreference.toggle()}
-    >
-      <HugeiconsIcon
-        icon={ChartScatterIcon}
-        size={17}
-        strokeWidth={1.5}
-        class={overviewOpen ? 'text-primary' : undefined}
-        aria-hidden="true"
-      />
-    </IconButton>
-  {/if}
+  <IconButton
+    label="Overview"
+    aria-pressed={showOverview && overviewOpen}
+    tooltip={showOverview && overviewOpen ? 'Hide overview' : 'Show overview'}
+    disabled={!showOverview}
+    onclick={() => overviewPreference.toggle()}
+  >
+    <HugeiconsIcon
+      icon={ChartScatterIcon}
+      size={17}
+      strokeWidth={1.5}
+      class={showOverview && overviewOpen ? 'text-primary' : undefined}
+      aria-hidden="true"
+    />
+  </IconButton>
 {/snippet}
 
 {#snippet overview()}
