@@ -31,6 +31,12 @@ type JsonRpcParamValue =
         JsonQueryNode | false | null
       >
     })
+  | {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: JsonQueryNode | null
+    }
 
 type JsonRpcNamedParams = Record<string, JsonRpcParamValue | undefined>
 type JsonRpcParams = JsonRpcNamedParams | readonly string[]

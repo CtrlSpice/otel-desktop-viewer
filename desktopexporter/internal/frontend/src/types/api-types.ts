@@ -108,6 +108,26 @@ export type TraceColumnPreview = TraceColumn & {
   values: { valueType: AttributeValue['kind']; preview: string }[]
 }
 
+export type TracesOverviewBucket = {
+  bucketStart: string
+  serviceIdentity: string
+  serviceName: string
+  serviceNamespace: string
+  traceCount: number
+  errorCount: number
+  medianDurationNs: string | null
+  maxDurationNs: string | null
+}
+
+export type TracesOverview = {
+  startTime: string | null
+  endTime: string | null
+  bucketWidthNs: string | null
+  yMinNs: string | null
+  yMaxNs: string | null
+  buckets: TracesOverviewBucket[]
+}
+
 /** Display projection only. No attribute, link or received-record export surface. */
 export type WaterfallEventData = Omit<EventData, 'attributes'> & {
   /** Only tool label/error/timestamp provenance, never full received attributes. */

@@ -7,9 +7,17 @@ import type {
   SettingsSources,
   SettingsValues,
   Stats,
+  TracesOverview,
+  TracesOverviewBucket,
 } from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
-import { callAppAPI, callRPC } from './telemetry-request'
+import type { QueryNode } from '@/search/model'
+import {
+  callAppAPI,
+  callRPC,
+  convertQueryTreeForBackend,
+  named,
+} from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
@@ -219,6 +227,55 @@ function validateDatabaseList(list: DatabaseList): DatabaseList {
   return list
 }
 
+function isNonNegativeCount(value: number): boolean {
+  return Number.isInteger(value) && value >= 0
+}
+
+function isDecimalNanoseconds(value: string): boolean {
+  return isStringValue(value) && /^[0-9]+$/.test(value)
+}
+
+function isNullableDecimalNanoseconds(value: string | null): boolean {
+  return value === null || isDecimalNanoseconds(value)
+}
+
+function isTracesOverviewBucket(bucket: TracesOverviewBucket): boolean {
+  return (
+    Object.prototype.toString.call(bucket) === '[object Object]' &&
+    isDecimalNanoseconds(bucket.bucketStart) &&
+    isStringValue(bucket.serviceIdentity) &&
+    isStringValue(bucket.serviceName) &&
+    isStringValue(bucket.serviceNamespace) &&
+    isNonNegativeCount(bucket.traceCount) &&
+    isNonNegativeCount(bucket.errorCount) &&
+    isNullableDecimalNanoseconds(bucket.medianDurationNs) &&
+    isNullableDecimalNanoseconds(bucket.maxDurationNs)
+  )
+}
+
+function validateTracesOverview(raw: TracesOverview): TracesOverview {
+  if (
+    Object.prototype.toString.call(raw) !== '[object Object]' ||
+    !isNullableDecimalNanoseconds(raw.startTime) ||
+    !isNullableDecimalNanoseconds(raw.endTime) ||
+    !isNullableDecimalNanoseconds(raw.bucketWidthNs) ||
+    !isNullableDecimalNanoseconds(raw.yMinNs) ||
+    !isNullableDecimalNanoseconds(raw.yMaxNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isTracesOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid traces overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    yMinNs: raw.yMinNs,
+    yMaxNs: raw.yMaxNs,
+    buckets: raw.buckets,
+  }
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
@@ -303,5 +360,30 @@ export let telemetryAPI = {
   getStats: async (signal?: AbortSignal): Promise<Stats> => {
     const rawData = await callRPC<JsonStats>('getStats', undefined, signal)
     return statsFromJSON(rawData)
+  },
+
+  getTracesOverview: async (
+    options: {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: QueryNode | null
+    } = {},
+    signal?: AbortSignal
+  ): Promise<TracesOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions =
+      query === undefined
+        ? plainOptions
+        : {
+            ...plainOptions,
+            query: query ? convertQueryTreeForBackend(query) : null,
+          }
+    const raw = await callRPC<TracesOverview>(
+      'getTracesOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return validateTracesOverview(raw)
   },
 }

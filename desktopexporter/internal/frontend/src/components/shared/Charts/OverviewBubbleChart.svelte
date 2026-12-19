@@ -30,6 +30,7 @@
     endMs?: number | null
     yMin?: number
     yMax?: number
+    formatYTick?: (value: number) => string
     categories?: readonly string[]
     ariaLabel?: string
     emptyMessage?: string
@@ -49,9 +50,12 @@
   const MIN_BRUSH_DRAG_PX = 4
   const DEFAULT_HEIGHT = 116
   const DEFAULT_WIDTH = 560
-  const PAD_TOP = 10
-  const PAD_BOTTOM = 24
-  const PAD_LEFT = 24
+  const PAD_TOP_BEESWARM = 10
+  const PAD_TOP_Y_AXIS = 18
+  const PAD_BOTTOM_BEESWARM = 24
+  const PAD_BOTTOM_Y_AXIS = 30
+  const PAD_LEFT_BEESWARM = 24
+  const PAD_LEFT_Y_AXIS = 72
   const PAD_RIGHT = 24
   const TOOLTIP_OFFSET_PX = 12
   const TOOLTIP_MARGIN_PX = 8
@@ -65,6 +69,7 @@
     endMs = null,
     yMin,
     yMax,
+    formatYTick,
     categories,
     ariaLabel = 'Overview timeline',
     emptyMessage = 'No telemetry in this time range.',
@@ -94,11 +99,18 @@
   let brushPointerId = $state<number | null>(null)
   let suppressBubbleClick = false
 
-  const effectiveWidth = $derived(plotWidth > 0 ? plotWidth : DEFAULT_WIDTH)
-  const innerWidth = $derived(
-    Math.max(1, effectiveWidth - PAD_LEFT - PAD_RIGHT)
+  const padTop = $derived(
+    mode === 'beeswarm' ? PAD_TOP_BEESWARM : PAD_TOP_Y_AXIS
   )
-  const innerHeight = $derived(Math.max(1, height - PAD_TOP - PAD_BOTTOM))
+  const padBottom = $derived(
+    mode === 'beeswarm' ? PAD_BOTTOM_BEESWARM : PAD_BOTTOM_Y_AXIS
+  )
+  const padLeft = $derived(
+    mode === 'beeswarm' ? PAD_LEFT_BEESWARM : PAD_LEFT_Y_AXIS
+  )
+  const effectiveWidth = $derived(plotWidth > 0 ? plotWidth : DEFAULT_WIDTH)
+  const innerWidth = $derived(Math.max(1, effectiveWidth - padLeft - PAD_RIGHT))
+  const innerHeight = $derived(Math.max(1, height - padTop - padBottom))
 
   const visibleItems = $derived.by(() => {
     if (hiddenGroupKeys.size === 0) return items
@@ -144,9 +156,9 @@
       height,
       startMs: timeDomain.start,
       endMs: timeDomain.end,
-      padTop: PAD_TOP,
-      padBottom: PAD_BOTTOM,
-      padLeft: PAD_LEFT,
+      padTop,
+      padBottom,
+      padLeft,
       padRight: PAD_RIGHT,
       yMin,
       yMax,
@@ -187,14 +199,15 @@
     for (let i = 0; i < tickCount; i += 1) {
       const ratio = tickCount === 1 ? 0.5 : i / (tickCount - 1)
       const ms = timeDomain.start + span * ratio
-      const x = PAD_LEFT + ratio * innerWidth
-      const anchor = !mediumSpan
-        ? 'middle'
-        : i === 0
-          ? 'start'
-          : i === tickCount - 1
-            ? 'end'
-            : 'middle'
+      const x = padLeft + ratio * innerWidth
+      const anchor =
+        !mediumSpan && mode === 'beeswarm'
+          ? 'middle'
+          : i === 0
+            ? 'start'
+            : i === tickCount - 1
+              ? 'end'
+              : 'middle'
       ticks.push({
         ms,
         x,
@@ -203,6 +216,25 @@
       })
     }
     return ticks
+  })
+
+  const yAxisTicks = $derived.by(() => {
+    if (mode !== 'continuous') return []
+    const minVal = yMin !== undefined && Number.isFinite(yMin) ? yMin : 0
+    const maxVal = yMax !== undefined && Number.isFinite(yMax) ? yMax : 1
+    const span = maxVal - minVal
+    const fmt = formatYTick ?? ((v: number) => v.toLocaleString())
+    if (span <= 0) {
+      return [
+        { value: minVal, y: padTop + innerHeight / 2, label: fmt(minVal) },
+      ]
+    }
+    const midVal = minVal + span / 2
+    return [
+      { value: maxVal, y: padTop, label: fmt(maxVal) },
+      { value: midVal, y: padTop + innerHeight / 2, label: fmt(midVal) },
+      { value: minVal, y: plotBottomY, label: fmt(minVal) },
+    ]
   })
 
   const brushRect = $derived.by(() => {
@@ -259,16 +291,16 @@
   }
 
   function clientXToPlotX(clientX: number): number {
-    if (!svgEl) return PAD_LEFT
+    if (!svgEl) return padLeft
     const rect = svgEl.getBoundingClientRect()
     const scaleX = rect.width > 0 ? effectiveWidth / rect.width : 1
     const raw = (clientX - rect.left) * scaleX
-    return Math.max(PAD_LEFT, Math.min(PAD_LEFT + innerWidth, raw))
+    return Math.max(padLeft, Math.min(padLeft + innerWidth, raw))
   }
 
   function plotXToMs(x: number): number {
     if (!timeDomain) return 0
-    const ratio = (x - PAD_LEFT) / innerWidth
+    const ratio = (x - padLeft) / innerWidth
     const clamped = Math.max(0, Math.min(1, ratio))
     return timeDomain.start + clamped * (timeDomain.end - timeDomain.start)
   }
@@ -359,8 +391,8 @@
     return `${datum.groupLabel} at ${timeLabel}: ${datum.count}${errText}`
   }
 
-  const centerLineY = $derived(PAD_TOP + innerHeight / 2)
-  const plotBottomY = $derived(PAD_TOP + innerHeight)
+  const centerLineY = $derived(padTop + innerHeight / 2)
+  const plotBottomY = $derived(padTop + innerHeight)
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
@@ -440,7 +472,7 @@
             width="100%"
             {height}
             viewBox={`0 0 ${effectiveWidth} ${height}`}
-            role="img"
+            role="group"
             aria-label={ariaLabel}
           >
             <g class="overview-bubble__grid" aria-hidden="true">
@@ -453,8 +485,21 @@
                   class="overview-bubble__grid-line"
                 />
               {/if}
+              {#if mode === 'continuous'}
+                {#each yAxisTicks as tick (tick.y)}
+                  {#if tick.y < plotBottomY - 0.5}
+                    <line
+                      x1={padLeft}
+                      x2={effectiveWidth}
+                      y1={tick.y}
+                      y2={tick.y}
+                      class="overview-bubble__grid-line overview-bubble__grid-line--horizontal"
+                    />
+                  {/if}
+                {/each}
+              {/if}
               <line
-                x1={0}
+                x1={mode === 'beeswarm' ? 0 : padLeft}
                 x2={effectiveWidth}
                 y1={plotBottomY}
                 y2={plotBottomY}
@@ -464,7 +509,7 @@
                 <line
                   x1={tick.x}
                   x2={tick.x}
-                  y1={PAD_TOP}
+                  y1={padTop}
                   y2={plotBottomY}
                   class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
                 />
@@ -474,9 +519,9 @@
             <!-- Horizontal drag-to-zoom complements keyboard-focusable bubbles and the time picker. -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <rect
-              x={0}
-              y={PAD_TOP}
-              width={effectiveWidth}
+              x={mode === 'beeswarm' ? 0 : padLeft}
+              y={padTop}
+              width={mode === 'beeswarm' ? effectiveWidth : innerWidth}
               height={innerHeight}
               fill="transparent"
               stroke="none"
@@ -490,7 +535,7 @@
             {#if brushRect}
               <rect
                 x={brushRect.x}
-                y={PAD_TOP}
+                y={padTop}
                 width={brushRect.width}
                 height={innerHeight}
                 class="overview-bubble__brush-range"
@@ -554,6 +599,22 @@
                 </g>
               {/each}
             </g>
+
+            {#if mode === 'continuous' && yAxisTicks.length > 0}
+              <g class="overview-bubble__y-axis" aria-hidden="true">
+                {#each yAxisTicks as tick (tick.y)}
+                  <text
+                    x={padLeft - 8}
+                    y={tick.y}
+                    text-anchor="end"
+                    dominant-baseline="central"
+                    class="overview-bubble__tick-label overview-bubble__y-tick-label"
+                  >
+                    {tick.label}
+                  </text>
+                {/each}
+              </g>
+            {/if}
 
             <g class="overview-bubble__axis" aria-hidden="true">
               {#each axisTicks as tick (tick.ms)}
@@ -714,7 +775,8 @@
     pointer-events: none;
   }
 
-  .overview-bubble__grid-line--vertical {
+  .overview-bubble__grid-line--vertical,
+  .overview-bubble__grid-line--horizontal {
     stroke: color-mix(in srgb, var(--color-muted) 24%, transparent);
   }
 

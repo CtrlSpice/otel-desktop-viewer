@@ -30,6 +30,14 @@ type HomeOverviewQuery struct {
 	Sources         OverviewSources
 }
 
+// TracesOverviewQuery configures the per-service trace duration overview query.
+type TracesOverviewQuery struct {
+	StartTime     *string
+	EndTime       *string
+	TargetBuckets int
+	SpansSource   string
+}
+
 // ClampOverviewTargetBuckets bounds targetBuckets to a safe chart range.
 func ClampOverviewTargetBuckets(value int) int {
 	if value <= 0 {
@@ -206,4 +214,93 @@ func (b *Builder) HomeOverview(query HomeOverviewQuery) string {
 		"'errorCount', b.error_count" +
 		") order by b.bucket_start, b.service_namespace, b.service_name, b.service_identity) from overview_buckets b), [])" +
 		")::varchar from overview_width ow"
+}
+
+// TracesOverview builds a DuckDB query returning a JSON object with effective
+// time window metadata, duration bounds, and per-(bucket, serviceIdentity)
+// trace counts, error counts, median durations, and max durations.
+func (b *Builder) TracesOverview(query TracesOverviewQuery) string {
+	spansTable := source(query.SpansSource, "spans")
+	traceIDsWhere := "true"
+	if query.SpansSource == "" {
+		traceIDsWhere = b.timeWindowCondition("sp.start_time", Query{StartTime: query.StartTime, EndTime: query.EndTime})
+	}
+
+	ctes := []string{
+		"overview_trace_ids as (" +
+			"select distinct sp.trace_id from " + spansTable + " sp where " + traceIDsWhere +
+			")",
+		"overview_trace_spans as (" +
+			"select sp.trace_id, sp.span_id, sp.parent_span_id, sp.start_time, sp.end_time, sp.status_code, sp.resource " +
+			"from " + spansTable + " sp " +
+			"join overview_trace_ids ti on ti.trace_id = sp.trace_id" +
+			")",
+		"overview_trace_bounds as (" +
+			"select sp.trace_id, " +
+			"min(sp.start_time) as min_start_time, " +
+			"max(sp.end_time) as max_end_time, " +
+			"bool_or(sp.status_code = 2) as has_error " +
+			"from overview_trace_spans sp " +
+			"group by sp.trace_id" +
+			")",
+		"overview_trace_roots as (" +
+			"select distinct on (sp.trace_id) sp.trace_id, sp.start_time as root_start_time, sv.ref as service_identity " +
+			"from overview_trace_spans sp " +
+			"join search_service_resources sr on sr.resource_id = sp.resource.id " +
+			"join search_services sv on sv.ref = sr.service_ref " +
+			"order by sp.trace_id, case when sp.parent_span_id is null then 0 else 1 end, sp.start_time asc nulls last, sp.span_id asc" +
+			")",
+		"overview_traces as (" +
+			"select tb.trace_id, " +
+			"coalesce(tr.root_start_time, tb.min_start_time) as ts, " +
+			"tr.service_identity, " +
+			"coalesce(tb.has_error, false) as has_error, " +
+			"case when tb.min_start_time is not null and tb.max_end_time is not null and tb.max_end_time >= tb.min_start_time " +
+			"then tb.max_end_time::hugeint - tb.min_start_time::hugeint end as duration_ns " +
+			"from overview_trace_bounds tb " +
+			"join overview_trace_roots tr on tr.trace_id = tb.trace_id" +
+			")",
+		"overview_timestamps as (select ts from overview_traces where ts is not null)",
+		b.OverviewWindowCTEs("overview_timestamps", query.StartTime, query.EndTime, query.TargetBuckets),
+		"overview_trace_buckets as (" +
+			"select " + BucketStartExpr("ot.ts", "ow.width_ns") + " as bucket_start, " +
+			"ot.service_identity, " +
+			"sv.name as service_name, " +
+			"sv.namespace as service_namespace, " +
+			"count(*)::bigint as trace_count, " +
+			"count(*) filter (where ot.has_error)::bigint as error_count, " +
+			"round(median(ot.duration_ns))::hugeint as median_duration_ns, " +
+			"max(ot.duration_ns)::hugeint as max_duration_ns " +
+			"from overview_traces ot " +
+			"join search_services sv on sv.ref = ot.service_identity " +
+			"cross join overview_width ow " +
+			"where ow.width_ns is not null and ot.ts is not null and ot.ts >= ow.start_ns and ot.ts <= ow.end_ns " +
+			"group by 1, 2, 3, 4" +
+			")",
+		"overview_y_bounds as (" +
+			"select " +
+			"case when count(median_duration_ns) > 0 then 0::hugeint end as y_min_ns, " +
+			"max(median_duration_ns) as y_max_ns " +
+			"from overview_trace_buckets" +
+			")",
+	}
+
+	return strings.Join(ctes, ", ") + " " +
+		"select json_object(" +
+		"'startTime', case when ow.width_ns is not null then ow.start_ns::varchar end, " +
+		"'endTime', case when ow.width_ns is not null then ow.end_ns::varchar end, " +
+		"'bucketWidthNs', ow.width_ns::varchar, " +
+		"'yMinNs', yb.y_min_ns::varchar, " +
+		"'yMaxNs', yb.y_max_ns::varchar, " +
+		"'buckets', coalesce((select list(json_object(" +
+		"'bucketStart', b.bucket_start::varchar, " +
+		"'serviceIdentity', b.service_identity, " +
+		"'serviceName', b.service_name, " +
+		"'serviceNamespace', b.service_namespace, " +
+		"'traceCount', b.trace_count, " +
+		"'errorCount', b.error_count, " +
+		"'medianDurationNs', b.median_duration_ns::varchar, " +
+		"'maxDurationNs', b.max_duration_ns::varchar" +
+		") order by b.bucket_start, b.service_namespace, b.service_name, b.service_identity) from overview_trace_buckets b), [])" +
+		")::varchar from overview_width ow cross join overview_y_bounds yb"
 }

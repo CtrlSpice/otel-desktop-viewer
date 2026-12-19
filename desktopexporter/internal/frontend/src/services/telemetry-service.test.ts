@@ -1699,3 +1699,67 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
     expect(withoutEvals.evals).toBeUndefined()
   })
 })
+
+describe('telemetryAPI.getTracesOverview', () => {
+  it('sends converted query options and returns validated buckets', async () => {
+    const response = {
+      startTime: '1700000000000000000',
+      endTime: '1700000060000000000',
+      bucketWidthNs: '1000000000',
+      yMinNs: '0',
+      yMaxNs: '30000000',
+      buckets: [
+        {
+          bucketStart: '1700000000000000000',
+          serviceIdentity: 'svc-api',
+          serviceName: 'api',
+          serviceNamespace: 'prod',
+          traceCount: 2,
+          errorCount: 1,
+          medianDurationNs: '20000000',
+          maxDurationNs: '30000000',
+        },
+      ],
+    }
+    const fetchMock = vi.fn().mockImplementation(async (_url, init) => {
+      const request = JSON.parse(String(init.body)) as { id: number }
+      return {
+        ok: true,
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: request.id,
+          result: response,
+        }),
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const query = parseQuery('statusCode = "Error"', SPAN_FIELDS)
+    const result = await telemetryAPI.getTracesOverview({
+      startTime: '1700000000000000000',
+      endTime: '1700000060000000000',
+      targetBuckets: 48,
+      query,
+    })
+
+    expect(result).toEqual(response)
+    const sent = JSON.parse(String(fetchMock.mock.calls[0]![1].body))
+    expect(sent.method).toBe('getTracesOverview')
+    expect(sent.params.options.targetBuckets).toBe(48)
+    expect(sent.params.options.query.type).toBe('condition')
+  })
+
+  it('rejects malformed traces overview payloads', async () => {
+    stubRpcResult({
+      startTime: null,
+      endTime: null,
+      bucketWidthNs: null,
+      yMinNs: null,
+      yMaxNs: null,
+      buckets: [{ bucketStart: 123 }],
+    })
+    await expect(telemetryAPI.getTracesOverview()).rejects.toThrow(
+      'invalid traces overview payload'
+    )
+  })
+})

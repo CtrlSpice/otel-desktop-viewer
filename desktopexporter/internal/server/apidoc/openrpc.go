@@ -283,6 +283,24 @@ func OpenRPCDocument() map[string]any {
 		"bucketWidthNs": seriesTime,
 		"buckets":       rpcArray(rpcSchemaRef("HomeOverviewBucket")),
 	})
+	schemas["TracesOverviewBucket"] = rpcRecord(map[string]any{
+		"bucketStart":      uintText,
+		"serviceIdentity":  text,
+		"serviceName":      text,
+		"serviceNamespace": text,
+		"traceCount":       count,
+		"errorCount":       count,
+		"medianDurationNs": seriesTime,
+		"maxDurationNs":    seriesTime,
+	})
+	schemas["TracesOverview"] = rpcRecord(map[string]any{
+		"startTime":     seriesTime,
+		"endTime":       seriesTime,
+		"bucketWidthNs": seriesTime,
+		"yMinNs":        seriesTime,
+		"yMaxNs":        seriesTime,
+		"buckets":       rpcArray(rpcSchemaRef("TracesOverviewBucket")),
+	})
 	schemas["DiscoveryRows"] = rpcDiscoveryRows(rpcSchemaRef("DiscoveryService"), rpcRecord(map[string]any{"signal": text, "ownerType": text}), text, count, uintText)
 	registerEvalRPCSchemas(schemas)
 	specs := []rpcMethodSpec{
@@ -291,6 +309,7 @@ func OpenRPCDocument() map[string]any {
 
 		{"discoverTelemetry", "DiscoveryResult", "Find services, connections, spans and attribute values.", "services → connections: reuse serviceIdentity. connections → connection-spans: pass source.serviceIdentity and target.serviceIdentity.", 1},
 		{"getHomeOverview", "HomeOverview", "Bucket retained traces, metric datapoints, and logs by time and service identity.", "Uses DuckDB time-bucketing macros and exact decimal nanosecond strings. Empty or inverted windows return null bounds and buckets: [].", 0},
+		{"getTracesOverview", "TracesOverview", "Bucket retained traces by start time and service identity with duration summaries.", "Uses DuckDB time-bucketing macros and exact decimal nanosecond strings. Empty or inverted windows return null bounds and buckets: [].", 0},
 		{"searchTraceSummaries", "TraceSummaries", "Find matching traces and their IDs.", "Time and query filters select spans. matchedSpans identifies the matches. Counts and time bounds cover the whole retained trace. durationNs is the latest end minus the earliest start, in exact decimal nanoseconds. There is no truncation flag. Request one extra row to detect more matches.", 2},
 		{"getTraceView", "TraceView", "UI view: Read the waterfall hierarchy and search highlights.", "Use spanData.r and spanData.s as keys into resources and scopes. traceStart is the earliest span start. spanData.start is relative to traceStart. dur is end minus start. Both use exact decimal nanoseconds. Replace the whole response when refreshing: offsets share one baseline.\n\nThe viewer computes depth, matched and the kind and status labels. kindCode and statusCodeValue preserve the received signed codes. query highlights matches.", 1},
 		{"getTraceOverview", "TraceOverview", "List a trace’s spans and log previews.", "trace.startTime is the earliest span start. Trace durationNs is the latest end minus that start. Each span’s startOffsetNs is relative to trace.startTime. Its durationNs is end minus start, and selfDurationNs is own time excluding overlapping direct children (or null when durationNs is negative). All times use exact decimal nanoseconds. Counts cover retained records.\n\nlogs.body is a preview. Severity uses received text or a label derived from the severity number. Use getSpan or getLog for the full record.", 1},
@@ -371,6 +390,14 @@ func OpenRPCDocument() map[string]any {
 						},
 					})
 					description = "Optional time window, target bucket count, service filters, and per-signal Home query predicates."
+				} else if spec.name == "getTracesOverview" {
+					schema = rpcObject(map[string]any{
+						"startTime":     rpcSchemaRef("TimeBound"),
+						"endTime":       rpcSchemaRef("TimeBound"),
+						"targetBuckets": map[string]any{"type": []string{"integer", "null"}, "minimum": 0, "maximum": 200},
+						"query":         rpcSchemaRef("SearchQuery"),
+					})
+					description = "Optional time window, target bucket count, and trace search query predicate."
 				} else {
 					schema = rpcDiscoveryOptions()
 				}
@@ -519,7 +546,7 @@ func OpenRPCDocument() map[string]any {
 		case "getMetric", "getMetricSeries", "getMetricView", "getMetricAggregateView":
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeMetricNotFound, "message": "Metric not found"})
 		}
-		if spec.name == "query" || spec.name == "getHomeOverview" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "aggregateLogs" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
+		if spec.name == "query" || spec.name == "getHomeOverview" || spec.name == "getTracesOverview" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "aggregateLogs" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
 		}
 		method.Errors = appendEvalRPCErrors(spec, names, method.Errors)
