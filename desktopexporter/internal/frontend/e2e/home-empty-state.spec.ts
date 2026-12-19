@@ -2,7 +2,7 @@ import AxeBuilder from '@axe-core/playwright'
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 
-test('empty Home database shows Get started empty state with one featured dropzone and passes dark-mode axe', async ({
+test('empty Home database shows Lulu hero, hides empty chrome, renders env card, prompts, and one featured dropzone, and passes dark-mode axe', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 960 })
@@ -51,17 +51,30 @@ test('empty Home database shows Get started empty state with one featured dropzo
 
   await page.goto('/?time=all')
 
+  const overview = page.getByRole('region', { name: 'Home overview' })
+  await expect(overview.locator('.home-empty-hero')).toBeVisible()
+  await expect(
+    overview.getByRole('heading', { name: 'OTel Desktop Viewer' })
+  ).toBeVisible()
+  await expect(overview).toContainText('We have OpenTelemetry at home')
+
+  await expect(page.locator('#signal-drawer-panel')).toBeHidden()
+  await expect(page.getByRole('region', { name: 'Service map' })).toHaveCount(0)
+
   const emptyState = page.getByRole('region', { name: 'Get started' })
   await expect(emptyState).toBeVisible()
+  await expect(emptyState.getByRole('tab', { name: 'HTTP' })).toBeVisible()
+  await expect(emptyState.getByRole('tab', { name: 'gRPC' })).toBeVisible()
   await expect(
-    emptyState.getByText('http://localhost:54318', { exact: true })
-  ).toBeVisible()
+    emptyState.getByRole('textbox', { name: 'OTLP environment variables' })
+  ).toContainText('export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54318"')
+
+  await emptyState.getByRole('tab', { name: 'gRPC' }).click()
   await expect(
-    emptyState.getByText('http://localhost:54317', { exact: true })
-  ).toBeVisible()
-  await expect(
-    page.getByRole('region', { name: 'Home overview' })
-  ).toContainText('Waiting for telemetry…')
+    emptyState.getByRole('textbox', { name: 'OTLP environment variables' })
+  ).toContainText('export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54317"')
+
+  await emptyState.getByRole('tab', { name: 'HTTP' }).click()
 
   for (const label of [
     'Copy Instrument this repo',
@@ -87,7 +100,7 @@ test('empty Home database shows Get started empty state with one featured dropzo
   expect(errors).toEqual([])
 })
 
-test('populated database with no matching search keeps the filtered empty message', async ({
+test('populated database with no matching search keeps Services, Service map, and the filtered empty message', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 960 })
@@ -126,6 +139,8 @@ test('populated database with no matching search keeps the filtered empty messag
 
   await page.goto('/?time=all&q=missing')
 
+  await expect(page.locator('#signal-drawer-panel')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Service map' })).toBeVisible()
   await expect(
     page.getByText('No services match this search and time range.')
   ).toBeVisible()

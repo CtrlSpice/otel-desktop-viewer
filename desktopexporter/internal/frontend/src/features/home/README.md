@@ -37,11 +37,15 @@ picker, counts, last-seen date, error badge, pagination) above collapsible
 `Ingestion issues`. When telemetry is present, the compact file import dropzone
 renders inside the Overview card (or in the sidebar when Overview is collapsed).
 
-When the database is empty with no active search, the Overview chart switches to
-`Waiting for telemetry…`, the `Service map` pane renders `HomeEmptyState` with
-live OTLP HTTP and gRPC endpoints, a copyable shell environment block, four
-individually copyable agent starter prompts, and the featured file import
-dropzone. Exactly one `ImportFiles` instance stays mounted on Home at any time.
+When the database is empty with no active search, the Overview band renders a
+full-lane hero card with Pixel Lulu (`116px` by `90px`), `OTel Desktop Viewer`,
+and `We have OpenTelemetry at home`. When there are also no ingestion issues (and
+no `#ingestion-issues` hash), Home hides the empty sidebar, `Service map`
+header, and Details pane so `HomeEmptyState` fills the main pane directly with
+HTTP and gRPC environment variable tabs, four stacked starter prompt cards, and
+the flat featured file import dropzone. If ingestion issues exist on an empty
+store, the sidebar and `Service map` frame return while keeping strictly one
+`ImportFiles` instance mounted on Home at any time.
 
 The main pane renders a deterministic layered DAG service map with compact
 service pills, cubic Bezier edges, a `Left to right` / `Top to bottom`

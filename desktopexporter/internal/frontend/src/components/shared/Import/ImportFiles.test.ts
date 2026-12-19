@@ -43,7 +43,7 @@ describe('ImportFiles', () => {
       screen.getByText('Drop telemetry or eval files here')
     ).toBeInTheDocument()
     expect(
-      screen.getByText('Or click to browse from anywhere on the screen')
+      screen.getByText('Click to browse, or drop files anywhere on the screen')
     ).toBeInTheDocument()
     for (const pill of [
       'OTLP .json / .jsonl',

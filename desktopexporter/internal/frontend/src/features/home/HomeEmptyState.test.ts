@@ -18,7 +18,7 @@ afterEach(() => {
 })
 
 describe('HomeEmptyState', () => {
-  it('loads live OTLP ports, interpolates prompts, and copies values', async () => {
+  it('loads live OTLP ports, switches HTTP and gRPC snippets, interpolates prompts, and copies values', async () => {
     vi.spyOn(telemetryAPI, 'getImportConfig').mockResolvedValue({
       otlpHttpPort: 54318,
       otlpGrpcPort: 54317,
@@ -40,13 +40,43 @@ describe('HomeEmptyState', () => {
     const region = screen.getByRole('region', { name: 'Get started' })
     expect(region).toBeInTheDocument()
 
+    const expectedHttpEnv =
+      'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54318"\nexport OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"'
+    const expectedGrpcEnv =
+      'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54317"\nexport OTEL_EXPORTER_OTLP_PROTOCOL="grpc"'
+
     await waitFor(() => {
-      expect(screen.getByText('http://localhost:54318')).toBeInTheDocument()
-      expect(screen.getByText('http://localhost:54317')).toBeInTheDocument()
+      expect(
+        screen.getByRole('textbox', {
+          name: 'OTLP environment variables',
+        })
+      ).toHaveTextContent(
+        'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54318"'
+      )
     })
 
     expect(receivedVariants).toEqual(['featured'])
     expect(screen.getByTestId('featured-import')).toBeInTheDocument()
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Copy OTLP environment variables' })
+    )
+    expect(copyText).toHaveBeenLastCalledWith(expectedHttpEnv)
+
+    await userEvent.click(screen.getByRole('tab', { name: 'gRPC' }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('textbox', {
+          name: 'OTLP environment variables',
+        })
+      ).toHaveTextContent(
+        'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54317"'
+      )
+    })
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Copy OTLP environment variables' })
+    )
+    expect(copyText).toHaveBeenLastCalledWith(expectedGrpcEnv)
 
     const expectedInstrumentPrompt =
       'Instrument this service with OpenTelemetry and export traces, metrics, and logs over OTLP HTTP to http://localhost:54318.'
@@ -61,23 +91,6 @@ describe('HomeEmptyState', () => {
     expect(screen.getByText(expectedTestTracePrompt)).toBeInTheDocument()
     expect(screen.getByText(expectedInspectPrompt)).toBeInTheDocument()
     expect(screen.getByText(expectedEvalPrompt)).toBeInTheDocument()
-
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Copy OTLP HTTP endpoint' })
-    )
-    expect(copyText).toHaveBeenLastCalledWith('http://localhost:54318')
-
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Copy OTLP gRPC endpoint' })
-    )
-    expect(copyText).toHaveBeenLastCalledWith('http://localhost:54317')
-
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Copy OTLP env variables' })
-    )
-    expect(copyText).toHaveBeenLastCalledWith(
-      'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54318"\nexport OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"'
-    )
 
     await userEvent.click(
       screen.getByRole('button', { name: 'Copy Instrument this repo' })
@@ -110,8 +123,41 @@ describe('HomeEmptyState', () => {
     await waitFor(() => {
       expect(telemetryAPI.getImportConfig).toHaveBeenCalledTimes(1)
     })
-    expect(screen.getByText('http://localhost:4318')).toBeInTheDocument()
-    expect(screen.getByText('http://localhost:4317')).toBeInTheDocument()
+    expect(
+      screen.getByRole('textbox', {
+        name: 'OTLP environment variables',
+      })
+    ).toHaveTextContent(
+      'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"'
+    )
+    await userEvent.click(screen.getByRole('tab', { name: 'gRPC' }))
+    expect(
+      screen.getByRole('textbox', {
+        name: 'OTLP environment variables',
+      })
+    ).toHaveTextContent(
+      'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4317"'
+    )
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('hides the gRPC tab when import config succeeds without an OTLP gRPC port', async () => {
+    vi.spyOn(telemetryAPI, 'getImportConfig').mockResolvedValue({
+      otlpHttpPort: 54318,
+    })
+
+    render(HomeEmptyState)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('textbox', {
+          name: 'OTLP environment variables',
+        })
+      ).toHaveTextContent(
+        'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:54318"'
+      )
+    })
+    expect(screen.getByRole('tab', { name: 'HTTP' })).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'gRPC' })).toBeNull()
   })
 })

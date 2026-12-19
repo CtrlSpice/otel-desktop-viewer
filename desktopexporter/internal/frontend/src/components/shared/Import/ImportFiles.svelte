@@ -28,7 +28,7 @@
   <button
     type="button"
     class="import-featured"
-    aria-label={`Import files. Drop telemetry or eval files here Or click to browse from anywhere on the screen ${formats.join(' ')}`}
+    aria-label={`Import files. Drop telemetry or eval files here. Click to browse, or drop files anywhere on the screen. ${formats.join(', ')}`}
     onclick={() => input?.click()}
   >
     <span class="import-featured__medallion" aria-hidden="true">
@@ -44,7 +44,7 @@
         Drop telemetry or eval files here
       </span>
       <span class="import-featured__subtitle">
-        Or click to browse from anywhere on the screen
+        Click to browse, or drop files anywhere on the screen
       </span>
     </span>
     <span class="import-featured__formats">
@@ -57,7 +57,7 @@
   <button
     type="button"
     class="item-state flex min-h-20 w-full flex-1 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dotted border-(--color-highlight-high) p-3 text-center text-sm"
-    aria-label={`Import files. Drop telemetry or eval files here Or click to browse from anywhere on the screen ${formats.join(' ')}`}
+    aria-label={`Import files. ${hint}`}
     onclick={() => input?.click()}
   >
     <HugeiconsIcon
@@ -88,13 +88,7 @@
   .import-featured {
     @apply flex min-h-44 w-full cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl px-6 py-7 text-center font-sans font-normal;
     border: 1.5px dashed var(--color-highlight-high);
-    background:
-      radial-gradient(
-        ellipse 70% 65% at 50% 0%,
-        color-mix(in oklch, var(--color-primary) 7%, var(--color-base-200)),
-        transparent 85%
-      ),
-      var(--color-base-200);
+    background: var(--color-base-100);
     transition:
       border-color var(--motion-feedback-duration) var(--motion-settle-easing),
       background-color var(--motion-feedback-duration)
@@ -103,22 +97,17 @@
   @media (hover: hover) {
     .import-featured:hover {
       border-color: var(--color-primary);
-      background:
-        radial-gradient(
-          ellipse 70% 65% at 50% 0%,
-          color-mix(in oklch, var(--color-primary) 11%, var(--color-base-200)),
-          transparent 85%
-        ),
-        var(--color-base-200);
+      background: var(--item-hover-bg);
     }
   }
   .import-featured:focus-visible {
     border-color: var(--color-primary);
+    background: var(--item-hover-bg);
     outline: var(--focus-ring-width) solid var(--focus-ring-color);
     outline-offset: var(--focus-ring-offset);
   }
   .import-featured__medallion {
-    @apply flex size-10 shrink-0 items-center justify-center rounded-full bg-base-100 text-base-content;
+    @apply flex size-10 shrink-0 items-center justify-center rounded-full bg-base-200 text-base-content;
   }
   .import-featured__copy {
     @apply flex flex-col items-center gap-1;
@@ -133,6 +122,6 @@
     @apply flex flex-wrap items-center justify-center gap-1.5;
   }
   .import-featured__pill {
-    @apply rounded-full bg-base-100 px-2.5 py-0.5 text-xs font-normal text-subtle;
+    @apply rounded-full bg-base-200 px-2.5 py-0.5 text-xs font-normal text-subtle;
   }
 </style>
