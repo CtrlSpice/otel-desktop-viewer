@@ -761,15 +761,15 @@ test('initial service-map failure leaves counts unknown; successful empty discov
       'Discovery unavailable'
     )
     await expect(header).not.toContainText(/\d+ (services|connections)/)
-    await expect(
-      page.getByText('No services match this search and time range.')
-    ).toHaveCount(0)
+    await expect(page.getByRole('region', { name: 'Get started' })).toHaveCount(
+      0
+    )
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
     await expect.poll(() => requests.length).toBe(2)
     requests[1].reply.resolve({ result: { rows: [], truncated: false } })
     await expect(header).toContainText('0 services · 0 connections')
     await expect(
-      page.getByText('No services match this search and time range.')
+      page.getByRole('region', { name: 'Get started' })
     ).toBeVisible()
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
     await expect.poll(() => requests.length).toBe(3)

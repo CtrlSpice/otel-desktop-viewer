@@ -41,6 +41,7 @@
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
   } from '@/components/shared/Import/IngestionIssues.svelte'
+  import HomeEmptyState from '@/features/home/HomeEmptyState.svelte'
   import HomeSidebar from '@/features/home/HomeSidebar.svelte'
   import Lulu from '@/features/home/Lulu.svelte'
   import ServiceCard from '@/features/home/Services/ServiceCard.svelte'
@@ -88,8 +89,10 @@
   let {
     importContent,
     importFailures = [],
-  }: { importContent?: Snippet; importFailures?: readonly ImportFailure[] } =
-    $props()
+  }: {
+    importContent?: Snippet<[variant?: 'compact' | 'featured']>
+    importFailures?: readonly ImportFailure[]
+  } = $props()
 
   overviewPreference.syncFromStorage()
   const overviewOpen = $derived(overviewPreference.open)
@@ -178,6 +181,18 @@
     | { range: typeof range; queries: typeof queries; searchActive: boolean }
     | undefined
   const loading = $derived(listRead.pending || pageRead.pending)
+  const storeEmpty = $derived(
+    loaded &&
+      !loading &&
+      !error &&
+      !pageError &&
+      services.length === 0 &&
+      term.trim() === '' &&
+      stats !== null &&
+      stats.traces.traceCount === 0 &&
+      stats.logs.logCount === 0 &&
+      stats.metrics.metricCount === 0
+  )
   const requestKey = $derived(`${listRead.requestKey}:${pageRead.requestKey}`)
   const rejections = $derived(stats?.rejections ?? [])
   const issueCount = $derived(
@@ -546,7 +561,9 @@
       startMs={overviewStartMs}
       endMs={overviewEndMs}
       ariaLabel="Home telemetry overview"
-      emptyMessage="No telemetry in this time range."
+      emptyMessage={storeEmpty
+        ? 'Waiting for telemetry…'
+        : 'No telemetry in this time range.'}
       bind:hiddenGroupKeys={hiddenServiceIdentities}
       hoveredGroupKey={hoveredServiceIdentity}
       onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
@@ -562,9 +579,9 @@
               <p class="home-brand__subtitle">We have OpenTelemetry at home</p>
             </div>
           </div>
-          {#if importContent}
+          {#if importContent && !storeEmpty}
             <div class="home-brand__import">
-              {@render importContent()}
+              {@render importContent('compact')}
             </div>
           {/if}
         </div>
@@ -625,6 +642,24 @@
       {/snippet}
     </OverviewBubbleChart>
   </OverviewSection>
+{/snippet}
+
+{#snippet compactImportContent()}
+  {#if importContent}{@render importContent('compact')}{/if}
+{/snippet}
+
+{#snippet homeEmptyState()}
+  <HomeEmptyState {importContent} />
+{/snippet}
+
+{#snippet detail()}
+  <DetailStack
+    label="Home details"
+    storageKey="home-details"
+    sections={mapSelection?.kind === 'connection'
+      ? [{ id: 'connection', content: connectionDetails }]
+      : [{ id: 'found-on', content: foundOn }]}
+  />
 {/snippet}
 
 {#snippet foundOn()}
@@ -789,6 +824,7 @@
   loadingRequestKey={String(requestKey)}
   {navigationLeadingAfter}
   {overview}
+  detail={storeEmpty ? undefined : detail}
 >
   {#snippet drawerSearch()}
     <form
@@ -828,7 +864,9 @@
   {/snippet}
   {#snippet drawerContent()}
     <HomeSidebar
-      importContent={overviewOpen ? undefined : importContent}
+      importContent={storeEmpty || overviewOpen || !importContent
+        ? undefined
+        : compactImportContent}
       sections={[
         { id: 'services', content: servicesSection },
         { id: 'issues', content: issues },
@@ -855,15 +893,7 @@
       {hoveredServiceIdentity}
       {hiddenServiceIdentities}
       onHoverServiceChange={id => setHoveredService(id, id ? 'map' : null)}
-    />
-  {/snippet}
-  {#snippet detail()}
-    <DetailStack
-      label="Home details"
-      storageKey="home-details"
-      sections={mapSelection?.kind === 'connection'
-        ? [{ id: 'connection', content: connectionDetails }]
-        : [{ id: 'found-on', content: foundOn }]}
+      emptyState={storeEmpty ? homeEmptyState : undefined}
     />
   {/snippet}
 </PageLayout>

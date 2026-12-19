@@ -34,8 +34,14 @@ hover/focus tooltips showing trace, metric datapoint, log, and error counts.
 
 The left sidebar lists `Services [N]` using `ServiceCard` rows (colour dot and
 picker, counts, last-seen date, error badge, pagination) above collapsible
-`Ingestion issues`, with the compact file import dropzone kept mounted below the
-stack so file selection and drag-and-drop continue to work on empty databases.
+`Ingestion issues`. When telemetry is present, the compact file import dropzone
+renders inside the Overview card (or in the sidebar when Overview is collapsed).
+
+When the database is empty with no active search, the Overview chart switches to
+`Waiting for telemetry…`, the `Service map` pane renders `HomeEmptyState` with
+live OTLP HTTP and gRPC endpoints, a copyable shell environment block, four
+individually copyable agent starter prompts, and the featured file import
+dropzone. Exactly one `ImportFiles` instance stays mounted on Home at any time.
 
 The main pane renders a deterministic layered DAG service map with compact
 service pills, cubic Bezier edges, a `Left to right` / `Top to bottom`
