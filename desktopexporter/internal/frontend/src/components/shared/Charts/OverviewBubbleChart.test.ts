@@ -228,13 +228,13 @@ describe('OverviewBubbleChart', () => {
       ...container.querySelectorAll('.overview-bubble__category-label'),
     ]
     expect(labels.map(el => el.textContent?.trim())).toEqual(categories)
-    expect(Number(labels[0]!.getAttribute('x'))).toBe(62)
+    expect(Number(labels[0]!.getAttribute('x'))).toBe(70)
 
     const lanes = [
       ...container.querySelectorAll('.overview-bubble__grid-line--lane'),
     ]
     expect(lanes).toHaveLength(6)
-    expect(Number(lanes[0]!.getAttribute('x1'))).toBe(72)
+    expect(Number(lanes[0]!.getAttribute('x1'))).toBe(92)
 
     // innerHeight = 180 - 18 - 30 = 132, bandHeight = 22, ERROR is index 1 -> 18 + 1.5 * 22 = 51
     const bubbleCircle = container.querySelector(
@@ -246,7 +246,7 @@ describe('OverviewBubbleChart', () => {
     const verticalLines = [
       ...container.querySelectorAll('.overview-bubble__grid-line--vertical'),
     ]
-    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(72)
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(92)
     expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(18)
     expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(150)
 
