@@ -20,6 +20,7 @@
     runSummaryHasLocalAnnotations,
   } from './eval-annotations'
   import { MAX_COMPARE_RUNS } from './eval-overview'
+  import EvalFamilyIcon from './EvalFamilyIcon.svelte'
   import { themeSignal } from '@/state/theme.svelte'
   import './eval-steps.css'
 
@@ -202,11 +203,14 @@
         class="eval-run-card__hover-compare"
         title={`Compare ${resolvedName}`}
       >
-        <span
-          class="eval-run-card__hover-dot"
-          style:background-color={effectiveColor}
-          aria-hidden="true"
-        ></span>
+        <span class="eval-run-card__hover-dot" aria-hidden="true">
+          <EvalFamilyIcon
+            model={run.model}
+            color={effectiveColor}
+            fallbackDot
+            size={14}
+          />
+        </span>
         <span class="eval-run-card__hover-checkbox">
           <Checkbox
             label={`Compare ${resolvedName}`}
@@ -226,7 +230,16 @@
         compact
         anchor="inward"
         tooltipPosition="right"
-      />
+      >
+        {#snippet glyph(swatchColor)}
+          <EvalFamilyIcon
+            model={run.model}
+            color={swatchColor}
+            fallbackDot
+            size={14}
+          />
+        {/snippet}
+      </GraphColorPicker>
     {/if}
   </div>
 {/snippet}
@@ -401,7 +414,7 @@
   }
 
   .eval-run-card__hover-dot {
-    @apply pointer-events-none size-2 shrink-0 rounded-full;
+    @apply pointer-events-none shrink-0;
     opacity: 0;
     transform: scale(0.6);
   }

@@ -919,8 +919,10 @@ describe('EvalRunCard', () => {
     )
     expect(hoverCompareWrap).not.toBeNull()
     expect(
-      hoverCompareWrap?.querySelector('.eval-run-card__hover-dot')
-    ).toHaveAttribute('style', expect.stringContaining('background-color'))
+      hoverCompareWrap?.querySelector(
+        '.eval-run-card__hover-dot svg[color], .eval-run-card__hover-dot .eval-dot'
+      )
+    ).not.toBeNull()
     const hoverCheckbox = screen.getByRole('checkbox', {
       name: 'Compare gpt-5 + desktop-viewer',
     })
@@ -1274,15 +1276,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     // Single-Run mode assigns and preserves per-run Madoromi colours in card and overview scatter (even across re-sorting).
     const cardSwatchSelector =
-      '[data-run-id="run-gpt5"] button[aria-label^="Colour for"] span'
+      '[data-run-id="run-gpt5"] button[aria-label^="Colour for"] svg[color], [data-run-id="run-gpt5"] button[aria-label^="Colour for"] span'
+    const readSwatchColor = (el: Element | null): string =>
+      el instanceof SVGElement
+        ? (el.getAttribute('color') ?? '')
+        : el instanceof HTMLElement
+          ? el.style.backgroundColor
+          : ''
     const scatterDotSelector = '[data-scatter-run-id="run-gpt5"]'
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       expect(document.querySelector(cardSwatchSelector)).not.toBeNull()
     })
-    const initialCardColor = (
-      document.querySelector(cardSwatchSelector) as HTMLElement
-    ).style.backgroundColor
+    const initialCardColor = readSwatchColor(
+      document.querySelector(cardSwatchSelector)
+    )
     expect(initialCardColor).toBeTruthy()
     expect(initialCardColor).not.toContain('var(--color-primary)')
 
@@ -1291,10 +1299,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(drawerHeader).getByRole('button', { name: 'Sort by: Pass Rate' })
     )
     await fireEvent.click(screen.getByRole('button', { name: 'Dataset' }))
-    expect(
-      (document.querySelector(cardSwatchSelector) as HTMLElement).style
-        .backgroundColor
-    ).toBe(initialCardColor)
+    expect(readSwatchColor(document.querySelector(cardSwatchSelector))).toBe(
+      initialCardColor
+    )
 
     // Overriding per-run colour updates Single-Run card swatch and scatter dot immediately.
     graphColorOverrides.set(
@@ -1303,10 +1310,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       '#4b7535'
     )
     await waitFor(() => {
-      const swatch = document.querySelector(
-        cardSwatchSelector
-      ) as HTMLElement | null
-      expect(swatch?.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      const swatchColor = readSwatchColor(
+        document.querySelector(cardSwatchSelector)
+      )
+      expect(
+        swatchColor === '#4b7535' || swatchColor === 'rgb(75, 117, 53)'
+      ).toBe(true)
       const scatterDot = document.querySelector(scatterDotSelector)
       if (scatterDot) {
         expect(scatterDot.getAttribute('fill')).toBe('#4b7535')
@@ -8526,21 +8535,22 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gptCard = document.querySelector<HTMLElement>(
       '[data-run-id="run-gpt-high"]'
     )!
-    const claudeLowDot = claudeCardLow.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    const claudeHighDot = claudeCardHigh.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    const gptDot = gptCard.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    expect(claudeLowDot.style.backgroundColor).not.toBe(
-      claudeHighDot.style.backgroundColor
-    )
-    expect(claudeLowDot.style.backgroundColor).not.toBe(
-      gptDot.style.backgroundColor
-    )
+    const readCardGlyphColor = (card: HTMLElement): string => {
+      const glyph = card.querySelector(
+        '.series-colour-edit svg[color], .series-colour-edit span, .eval-run-card__hover-dot svg[color], .eval-run-card__hover-dot .eval-dot'
+      )
+      return glyph instanceof SVGElement
+        ? (glyph.getAttribute('color') ?? '')
+        : glyph instanceof HTMLElement
+          ? glyph.style.backgroundColor
+          : ''
+    }
+    const claudeLowColor = readCardGlyphColor(claudeCardLow)
+    const claudeHighColor = readCardGlyphColor(claudeCardHigh)
+    const gptColor = readCardGlyphColor(gptCard)
+    expect(claudeLowColor).toBeTruthy()
+    expect(claudeLowColor).not.toBe(claudeHighColor)
+    expect(claudeLowColor).not.toBe(gptColor)
     expect(familiesGroup.querySelectorAll('button button')).toHaveLength(0)
     const claudeLegendItem = within(familiesGroup)
       .getByRole('button', { name: /^Claude \[2\]$/ })
@@ -8564,9 +8574,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         )
         ?.previousElementSibling?.getAttribute('fill') ?? null
     const probe = document.createElement('span')
+    const claudeCardProbe = document.createElement('span')
+    claudeCardProbe.style.backgroundColor = claudeLowColor
     probe.style.backgroundColor = readScatterFill('run-claude-low') ?? ''
     expect(readClaudeLegendColor()).toBeTruthy()
-    expect(probe.style.backgroundColor).toBe(claudeLowDot.style.backgroundColor)
+    expect(probe.style.backgroundColor).toBe(
+      claudeCardProbe.style.backgroundColor
+    )
 
     // Editing one Claude run's colour picker updates only that run and its scatter dot,
     // leaving sibling Claude runs unchanged, and Reset restores automatic colour.
@@ -8574,8 +8588,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'button',
       { name: /Colour for / }
     )
-    const initialClaudeLowBg = claudeLowDot.style.backgroundColor
-    const initialClaudeHighBg = claudeHighDot.style.backgroundColor
+    const initialClaudeLowBg = readCardGlyphColor(claudeCardLow)
+    const initialClaudeHighBg = readCardGlyphColor(claudeCardHigh)
     const initialClaudeLowFill = readScatterFill('run-claude-low')
     const initialClaudeHighFill = readScatterFill('run-claude-high')
     await fireEvent.click(claudeLowPicker)
@@ -8587,8 +8601,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     await fireEvent.input(hexInput, { target: { value: '#4b7535' } })
     await waitFor(() => {
-      expect(claudeLowDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
-      expect(claudeHighDot.style.backgroundColor).toBe(initialClaudeHighBg)
+      const updatedLow = readCardGlyphColor(claudeCardLow)
+      expect(
+        updatedLow === '#4b7535' || updatedLow === 'rgb(75, 117, 53)'
+      ).toBe(true)
+      expect(readCardGlyphColor(claudeCardHigh)).toBe(initialClaudeHighBg)
       expect(readScatterFill('run-claude-low')).toBe('#4b7535')
       expect(readScatterFill('run-claude-high')).toBe(initialClaudeHighFill)
     })
@@ -8598,8 +8615,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       })
     )
     await waitFor(() => {
-      expect(claudeLowDot.style.backgroundColor).toBe(initialClaudeLowBg)
-      expect(claudeHighDot.style.backgroundColor).toBe(initialClaudeHighBg)
+      expect(readCardGlyphColor(claudeCardLow)).toBe(initialClaudeLowBg)
+      expect(readCardGlyphColor(claudeCardHigh)).toBe(initialClaudeHighBg)
       expect(readScatterFill('run-claude-low')).toBe(initialClaudeLowFill)
       expect(readScatterFill('run-claude-high')).toBe(initialClaudeHighFill)
     })

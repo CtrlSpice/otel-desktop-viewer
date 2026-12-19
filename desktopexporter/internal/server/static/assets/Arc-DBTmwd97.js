@@ -1,0 +1,1 @@
+import{Ji as e,Mi as t,Oi as n,at as r,ci as i,ia as a,ji as o,li as s,ra as c,st as l,un as u}from"./index-BxqcuoGZ.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){a(p,!0);let m=u(),h=i(p,d);var g=t(),_=e(g),v=e=>{l(e,s(()=>h))},y=e=>{r(e,s(()=>h))};n(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),o(f,g),c()}export{f as default};
