@@ -1,18 +1,16 @@
 <script lang="ts">
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
+    BarChartHorizontalIcon,
     CircleIcon,
-    Flag01Icon,
     PlusSignIcon,
   } from '@hugeicons/core-free-icons'
   import { LogIcon } from '@/icons'
-  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
   import {
     createPopoverID,
     setupAnchorPopover,
   } from '@/components/shared/utils/anchor-popover'
-  import LogSeverity from '@/features/logs/LogSeverity.svelte'
-  import { severityLabel } from '@/features/logs/log-severity'
+  import { severityColor, severityLabel } from '@/features/logs/log-severity'
   import { formatSignedDuration } from '@/utils/time'
   import {
     toolEventProvenance,
@@ -61,6 +59,15 @@
     return record.kind === 'event'
       ? toolEventName(record.event)
       : record.log.eventName || record.log.bodyPreview
+  }
+
+  function recordHeading(record: TimelineRecord): string {
+    const name = recordName(record)
+    if (name) return name
+    if (record.kind === 'log') {
+      return `${severityLabel(record.log.severityText, record.log.severityNumber)} (${record.log.severityNumber})`
+    }
+    return record.event.name
   }
 
   function buttonTitle(): string {
@@ -253,6 +260,7 @@
   <div class="activity-popover__list" role="list">
     {#each marker.members as record (record.id)}
       {@const name = recordName(record)}
+      {@const heading = recordHeading(record)}
       <div role="listitem">
         <button
           type="button"
@@ -263,72 +271,69 @@
           }}
         >
           <span class="activity-popover__heading">
-            {#if record.kind !== 'log'}
-              <span class="activity-popover__name">
-                {#if record.kind === 'event' && name === 'exception'}
-                  <span
-                    class="size-2 shrink-0 rounded-full bg-error"
-                    aria-hidden="true"
-                  ></span>
-                {/if}
-                <span class="min-w-0 truncate" title={name}>{name}</span>
-                {#if record.kind === 'event' && toolEventError(record.event)}
-                  <span class="shrink-0"> · Tool error</span>
-                {/if}
-              </span>
-            {:else if name}
-              <LogSeverity
-                number={record.log.severityNumber}
-                text={record.log.severityText}
-              >
-                {name}<span class="sr-only">
-                  · {severityLabel(
-                    record.log.severityText,
-                    record.log.severityNumber
-                  )} ({record.log.severityNumber})
-                </span>
-              </LogSeverity>
-            {:else}
-              <LogSeverity
-                number={record.log.severityNumber}
-                text={record.log.severityText}
-              />
-            {/if}
+            <span class="activity-popover__icon" aria-hidden="true">
+              {#if record.kind === 'log'}
+                <LogIcon width={14} height={14} aria-hidden="true" />
+              {:else}
+                <HugeiconsIcon
+                  icon={BarChartHorizontalIcon}
+                  size={14}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              {/if}
+            </span>
+            <span class="activity-popover__title" title={heading}>
+              {heading}
+            </span>
             <span class="activity-popover__offset">{offsetLabel(record)}</span>
           </span>
-          <span
-            class="activity-popover__metadata text-subtle"
-            class:activity-popover__metadata--with-dot={record.kind === 'log' ||
-              name === 'exception'}
-          >
+          <span class="activity-popover__meta">
             {#if record.kind === 'event'}
               {@const provenance = toolEventProvenance(record.event)}
-              <span class="inline-flex items-center gap-1">
+              <span>Span event</span>
+              {#if name === 'exception'}
+                <span aria-hidden="true">·</span>
                 <span
-                  class="inline-flex shrink-0 items-center text-muted"
-                  use:floatingTooltip={'Span event'}
-                >
-                  <HugeiconsIcon
-                    icon={Flag01Icon}
-                    size={13}
-                    strokeWidth={1.5}
-                    aria-hidden="true"
-                  />
-                  <span class="sr-only">Span event</span>
-                </span>{#if provenance}<span
-                    class="text-secondary"
+                  class="size-2 shrink-0 rounded-full bg-error"
+                  aria-hidden="true"
+                ></span>
+                <span>exception</span>
+              {:else}
+                {#if name !== record.event.name}
+                  <span aria-hidden="true">·</span>
+                  <span class="min-w-0 truncate">{record.event.name}</span>
+                {/if}
+                {#if provenance}
+                  <span aria-hidden="true">·</span>
+                  <span
+                    class="shrink-0 text-secondary"
                     title={provenance.description}
                   >
                     {provenance.source}
-                  </span>{/if}
-              </span>
+                  </span>
+                {/if}
+                {#if toolEventError(record.event)}
+                  <span aria-hidden="true">·</span>
+                  <span class="shrink-0">Tool error</span>
+                {/if}
+              {/if}
             {:else}
+              <span>Log</span>
+              <span aria-hidden="true">·</span>
               <span
-                class="inline-flex shrink-0 items-center text-muted"
-                use:floatingTooltip={'Log'}
-              >
-                <LogIcon width={13} height={13} aria-hidden="true" />
-                <span class="sr-only">Log</span>
+                class="size-2 shrink-0 rounded-full"
+                style:background-color={severityColor(
+                  record.log.severityNumber
+                )}
+                aria-hidden="true"
+              ></span>
+              <span class="min-w-0 truncate">
+                {severityLabel(
+                  record.log.severityText,
+                  record.log.severityNumber
+                )}
+                ({record.log.severityNumber})
               </span>
             {/if}
           </span>
@@ -365,7 +370,7 @@
   }
 
   .activity-popover {
-    @apply pointer-events-auto w-auto min-w-48 max-w-[min(24rem,calc(100vw-1rem))] overflow-y-auto p-1;
+    @apply pointer-events-auto w-auto min-w-64 max-w-[min(22.5rem,calc(100vw-1rem))] overflow-y-auto p-1;
     max-height: min(18rem, calc(100vh - 1rem));
   }
 
@@ -374,27 +379,34 @@
   }
 
   .activity-popover__row {
-    @apply flex w-full cursor-pointer flex-col gap-0 px-3 py-2 text-left text-sm font-normal;
+    @apply flex w-full min-w-0 cursor-pointer flex-col gap-0.5 px-3 py-2 text-left text-sm font-normal;
+    border-radius: 0.5rem;
   }
 
   .activity-popover__heading {
     @apply flex w-full min-w-0 items-center gap-2;
   }
 
-  .activity-popover__offset {
-    @apply ml-auto shrink-0 whitespace-nowrap text-right font-sans tabular-nums;
+  .activity-popover__icon {
+    @apply inline-flex shrink-0 items-center justify-center;
+    width: 0.875rem;
+    height: 0.875rem;
     color: var(--color-subtle);
   }
 
-  .activity-popover__name {
-    @apply flex min-w-0 items-center gap-2 text-base-content;
+  .activity-popover__title {
+    @apply flex-1 min-w-0 truncate text-base-content;
   }
 
-  .activity-popover__metadata {
-    @apply flex w-full min-w-0 items-center gap-2 whitespace-nowrap;
+  .activity-popover__offset {
+    @apply shrink-0 whitespace-nowrap pl-2 text-right font-sans tabular-nums;
+    color: var(--color-subtle);
   }
 
-  .activity-popover__metadata--with-dot {
-    padding-left: 1rem;
+  .activity-popover__meta {
+    @apply flex w-full min-w-0 items-center overflow-hidden whitespace-nowrap text-ellipsis tabular-nums;
+    gap: 0.375rem;
+    padding-left: 1.375rem;
+    color: var(--color-subtle);
   }
 </style>

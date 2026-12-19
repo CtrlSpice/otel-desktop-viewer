@@ -748,46 +748,48 @@ test('associated logs reuse summary cards and open the full log without losing t
       .evaluate(element => getComputedStyle(element).backgroundColor)
   )
   await expect(card).toHaveClass(/signal-row/)
+  await expect(card).toHaveClass(/signal-row--leading-icon/)
   await expect(card).toHaveAttribute('aria-pressed', 'true')
   await expect(card.locator('.signal-row__title-cluster')).toHaveAttribute(
     'title',
-    'order.delayed · checkout-api'
+    'Associated warning'
   )
   await expect(card).toContainText('WARN (13)')
   await expect(card.locator('.signal-row__badge')).toHaveText('WARN (13)')
   await expect(card.locator('.signal-row__title')).toHaveText(
-    /^\s*order\.delayed\s*Log event\s*$/
+    'Associated warning'
+  )
+  await expect(card.locator('.log-card__service')).toHaveText(
+    /^\s*checkout-api\s*order\.delayed\s*$/
   )
   await expect(associated.locator(':scope > div')).toHaveCount(0)
-  const titleRows = await card
-    .locator('.signal-row__title > span')
-    .evaluate(element =>
-      [...element.children].map(child => {
-        const box = child.getBoundingClientRect()
-        return box.y + box.height / 2
-      })
-    )
-  expect(Math.max(...titleRows) - Math.min(...titleRows)).toBeLessThan(1)
+  await expect(card.locator('.signal-row__gutter')).toHaveCount(2)
   await expect(card.locator('.signal-row__date > .signal-date')).toHaveCount(1)
   await expect(card).toContainText('Associated warning')
   await card.evaluate(element => {
     element.style.width = '260px'
   })
-  const wrappedTitle = await card.evaluate(element => {
-    const title = element.querySelector('.signal-row__title > span')!
-    const boxes = [...title.children].map(child =>
-      child.getBoundingClientRect()
-    )
+  const truncatedTitle = await card.evaluate(element => {
+    const header = element.querySelector('.signal-row__header')!
+    const title = element.querySelector('.signal-row__title')!
+    const headerRect = header.getBoundingClientRect()
+    const titleRect = title.getBoundingClientRect()
+    const bodyRect = element
+      .querySelector('.log-card__service')!
+      .getBoundingClientRect()
+    const lineHeight = parseFloat(getComputedStyle(title).lineHeight)
     return {
-      rows: new Set(boxes.map(box => Math.round(box.y + box.height / 2))).size,
-      titleBottom: Math.max(...boxes.map(box => box.bottom)),
-      bodyTop: element
-        .querySelector('.signal-row__body')!
-        .getBoundingClientRect().top,
+      singleLine: titleRect.height <= lineHeight + 1,
+      truncated: title.scrollWidth > title.clientWidth,
+      headerBottom: headerRect.bottom,
+      bodyTop: bodyRect.top,
     }
   })
-  expect(wrappedTitle.rows).toBeGreaterThan(1)
-  expect(wrappedTitle.titleBottom).toBeLessThanOrEqual(wrappedTitle.bodyTop)
+  expect(truncatedTitle.singleLine).toBe(true)
+  expect(truncatedTitle.truncated).toBe(true)
+  expect(truncatedTitle.headerBottom).toBeLessThanOrEqual(
+    truncatedTitle.bodyTop
+  )
   await card.evaluate(element => {
     element.style.removeProperty('width')
   })
@@ -810,7 +812,7 @@ test('associated logs reuse summary cards and open the full log without losing t
     associated.getByText('order.delayed', { exact: true })
   ).toBeVisible()
   await expect(
-    card.locator('.signal-row__date').getByText('(+2.500 s)', { exact: true })
+    card.locator('.signal-row__date-end').getByText('+2.500 s', { exact: true })
   ).toBeVisible()
   await expect(associated.locator('table, details, [data-field]')).toHaveCount(
     0
@@ -824,9 +826,13 @@ test('associated logs reuse summary cards and open the full log without losing t
   await expect(eventsHeading).toHaveText('Events [2]')
   await expect(eventsHeading.getByLabel('2 events')).toHaveText('[2]')
   await expect(eventsHeading.locator('svg')).toHaveCount(1)
+  await expect(eventCard).toHaveClass(/signal-row--leading-icon/)
   await expect(eventCard.locator('.signal-row__title-cluster')).toHaveText(
-    /^\s*target event\s*Span event\s*$/
+    'target event'
   )
+  await expect(
+    eventCard.locator('.signal-row__badge .disclosure-card__chevron')
+  ).toHaveCount(1)
   await expect(eventCard).toHaveAttribute('aria-expanded', 'false')
   await eventCard.click()
   await expect(

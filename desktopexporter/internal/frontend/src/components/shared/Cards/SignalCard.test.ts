@@ -80,4 +80,37 @@ describe('SignalCard', () => {
     expect(onModifiedClick.mock.calls[0]?.[0]).toBe('row-99')
     expect(onclick).not.toHaveBeenCalled()
   })
+
+  it('keeps list cards out of the leading-icon grid when no leadingIcon is given', () => {
+    render(SignalCard, {
+      props: { id: 'row-1', title: 'List card', subtitle: 'orders-api' },
+    })
+    const button = screen.getByRole('button')
+    expect(button).not.toHaveClass('signal-row--leading-icon')
+    expect(button.querySelectorAll('.signal-row__gutter')).toHaveLength(0)
+  })
+
+  it('renders leadingIcon and subtitleIcon in the shared gutter column', () => {
+    const icon = createRawSnippet(() => ({
+      render: () => '<svg data-testid="signal-icon"></svg>',
+    }))
+    const dot = createRawSnippet(() => ({
+      render: () => '<span data-testid="service-dot"></span>',
+    }))
+    render(SignalCard, {
+      props: {
+        id: 'row-2',
+        title: 'Correlated card',
+        subtitle: 'orders-api',
+        leadingIcon: icon,
+        subtitleIcon: dot,
+      },
+    })
+    const button = screen.getByRole('button')
+    expect(button).toHaveClass('signal-row--leading-icon')
+    const gutters = button.querySelectorAll('.signal-row__gutter')
+    expect(gutters).toHaveLength(2)
+    expect(gutters[0]).toContainElement(screen.getByTestId('signal-icon'))
+    expect(gutters[1]).toContainElement(screen.getByTestId('service-dot'))
+  })
 })

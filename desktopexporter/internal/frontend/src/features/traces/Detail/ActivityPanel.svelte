@@ -3,6 +3,7 @@
   import { createRead } from '@/services/reads'
   import type { EventData, TraceLogSummary } from '@/types/api-types'
   import LogCard from '@/features/logs/LogCard.svelte'
+  import { LogIcon } from '@/icons'
   import EventsPanel from './EventsPanel.svelte'
   import { formatSignedDuration } from '@/utils/time'
   import { navigateToItem } from '@/route'
@@ -89,13 +90,17 @@
     <LogCard
       {log}
       activity={{
-        name: provenance?.name || log.eventName || log.bodyPreview,
+        name: provenance?.name || log.bodyPreview || log.eventName,
         ...provenance,
       }}
-      showLogBadge
       offset={formatSignedDuration(log.timestamp - spanStartTime)}
       selected={log.logRef === selectedLogRef}
       onclick={logRef => navigateToItem('logs', logRef, 'push')}
-    />
+    >
+      {#snippet leadingIcon()}
+        <LogIcon class="size-4 shrink-0" aria-hidden="true" />
+        <span class="sr-only">{log.eventName ? 'Log event' : 'Log'}</span>
+      {/snippet}
+    </LogCard>
   </section>
 {/each}
