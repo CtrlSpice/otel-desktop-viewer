@@ -178,5 +178,41 @@ describe('OverviewBubbleChart', () => {
       expect(Number(line.getAttribute('x1'))).toBeLessThan(firstTickX)
       expect(Number(line.getAttribute('x2'))).toBeGreaterThan(lastTickX)
     }
+    expect(container.querySelector('.overview-bubble__y-axis')).toBeNull()
+  })
+
+  it('renders left-gutter Y-axis ticks and horizontal guides only in continuous mode', () => {
+    const continuous = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS.map((item, idx) => ({
+          ...item,
+          yValue: idx === 0 ? 10 : 100,
+        })),
+        mode: 'continuous',
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        yMin: 0,
+        yMax: 100,
+        formatYTick: value => `${value} ms`,
+      },
+    })
+
+    const yLabels = [
+      ...continuous.container.querySelectorAll(
+        '.overview-bubble__y-tick-label'
+      ),
+    ].map(node => node.textContent?.trim())
+    expect(yLabels).toEqual(['100 ms', '50 ms', '0 ms'])
+
+    const hGuides = continuous.container.querySelectorAll(
+      '.overview-bubble__grid-line--horizontal'
+    )
+    expect(hGuides.length).toBe(2)
+
+    const verticalLines = continuous.container.querySelectorAll(
+      '.overview-bubble__grid-line--vertical'
+    )
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(64)
   })
 })

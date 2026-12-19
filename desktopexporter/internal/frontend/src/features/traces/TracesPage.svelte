@@ -43,14 +43,34 @@
         : -cmp
       : a.traceId.localeCompare(b.traceId)
   }
+
+  function nsStringToFloatMs(value: string): number {
+    return Number(BigInt(value)) / 1_000_000
+  }
+
+  function formatDurationTickMs(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '0 ms'
+    if (ms >= 60_000) return `${Number((ms / 60_000).toFixed(1))} m`
+    if (ms >= 1_000) return `${Number((ms / 1_000).toFixed(2))} s`
+    if (ms >= 1) return `${Number(ms.toFixed(1))} ms`
+    const us = ms * 1_000
+    if (us >= 1) return `${Number(us.toFixed(1))} μs`
+    return `${Math.round(ms * 1_000_000)} ns`
+  }
 </script>
 
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { ChartScatterIcon } from '@hugeicons/core-free-icons'
   import { createRead, createReadMap } from '@/services/reads'
   import { createPageReadGroup } from '@/contexts/page-read-group.svelte'
   import { telemetryAPI } from '@/services/telemetry-service'
   import { confirmDeleteAll } from '@/utils/confirm-delete'
+  import { formatDateTimeMs, formatDuration } from '@/utils/time'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
+  import { overviewPreference } from '@/state/overview-preference.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
   import {
     getTimeContext,
     selectionToQueryRangeNs,
@@ -75,6 +95,8 @@
     TraceColumnPreview,
     TraceStats,
     TraceLogSummary,
+    TracesOverview,
+    TracesOverviewBucket,
   } from '@/types/api-types'
   import type {
     FieldDefinition,
@@ -84,7 +106,16 @@
   import type { TimelineRecord } from '@/features/traces/Waterfall/timeline-markers'
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
 
+  import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
+  import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
+  import OverviewBubbleChart, {
+    type OverviewLegendGroup,
+  } from '@/components/shared/Charts/OverviewBubbleChart.svelte'
+  import {
+    nsStringToMs,
+    type OverviewBubbleDatum,
+  } from '@/components/shared/Charts/overview-bubble-layout'
   import DrawerSearchPanel from '@/components/shared/Drawer/DrawerSearchPanel.svelte'
   import DrawerSortControl from '@/components/shared/Drawer/DrawerSortControl.svelte'
   import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
@@ -113,9 +144,52 @@
     onViewIssue?: (event: MouseEvent) => void
   } = $props()
 
+  type TraceBubbleDatum = OverviewBubbleDatum & {
+    bucket: TracesOverviewBucket
+  }
+
   let timeContext = getTimeContext()
   const routeContext = getRouteContext()
   const readGroup = createPageReadGroup(() => page.handleRefresh())
+  overviewPreference.syncFromStorage()
+  const overviewOpen = $derived(overviewPreference.open)
+  const overviewRead = createRead<TracesOverview>({
+    group: readGroup,
+    formatError: String,
+  })
+  let displayedOverview = $state.raw<TracesOverview | null>(null)
+  let hiddenServiceIdentities = $state<ReadonlySet<string>>(new Set())
+  let hoveredServiceIdentity = $state<string | null>(null)
+  let lastOverviewRequest = $state<{
+    startTime: string | null
+    endTime: string | null
+    query: QueryNode | null
+  }>({ startTime: null, endTime: null, query: null })
+  let activeOverviewQuery = $state(false)
+
+  function loadOverview(
+    startTime: string | null,
+    endTime: string | null,
+    queryTree: QueryNode | null
+  ) {
+    lastOverviewRequest = { startTime, endTime, query: queryTree }
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getTracesOverview(
+          {
+            startTime,
+            endTime,
+            targetBuckets: 48,
+            query: queryTree,
+          },
+          signal
+        ),
+      value => {
+        displayedOverview = value
+      }
+    )
+  }
+
   const statsRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
@@ -153,6 +227,7 @@
       if (listStarted || request?.predicate)
         traceRefreshKey = untrack(() => traceRefreshKey) + 1
       requestedQueryTree = request?.predicate ?? undefined
+      activeOverviewQuery = Boolean(request?.predicate)
       listStarted = true
       statsRead.clear()
       const stats = statsRead.load(signal => telemetryAPI.getStats(signal))
@@ -163,6 +238,11 @@
           presetAnchor: timeContext.presetAnchor,
           latestDataMs: timeContext.latestDataMs,
         }
+      )
+      void loadOverview(
+        startTime?.toString() ?? null,
+        endTime?.toString() ?? null,
+        request?.predicate ?? null
       )
       try {
         const results = await telemetryAPI.searchTraceSummaries(
@@ -747,9 +827,216 @@
     })
   })
 
+  const hasStoredTraces = $derived(
+    (polledStats?.traceCount ?? baselineStats?.traceCount ?? 0) > 0 ||
+      page.items.length > 0 ||
+      (displayedOverview?.buckets.length ?? 0) > 0
+  )
+  const showOverviewSection = $derived(
+    overviewOpen &&
+      (hasStoredTraces || activeOverviewQuery || Boolean(overviewRead.error))
+  )
+
+  const overviewItems = $derived.by((): TraceBubbleDatum[] => {
+    const buckets = displayedOverview?.buckets ?? []
+    const items: TraceBubbleDatum[] = []
+    for (const bucket of buckets) {
+      if (bucket.traceCount <= 0 || bucket.medianDurationNs === null) continue
+      const label = bucket.serviceName || 'Unnamed service'
+      items.push({
+        id: `${bucket.serviceIdentity}:${bucket.bucketStart}`,
+        groupKey: bucket.serviceIdentity,
+        groupLabel: label,
+        timeMs: nsStringToMs(bucket.bucketStart),
+        count: bucket.traceCount,
+        errorCount: bucket.errorCount,
+        yValue: nsStringToFloatMs(bucket.medianDurationNs),
+        color: traceServiceColor(bucket.serviceName, themeSignal.value),
+        bucket,
+      })
+    }
+    return items
+  })
+
+  const overviewLegendGroups = $derived.by((): OverviewLegendGroup[] => {
+    const grouped = new Map<string, OverviewLegendGroup>()
+    for (const item of overviewItems) {
+      const existing = grouped.get(item.groupKey)
+      if (existing) {
+        existing.count += item.count
+      } else {
+        grouped.set(item.groupKey, {
+          key: item.groupKey,
+          label: item.groupLabel,
+          color: item.color,
+          count: item.count,
+        })
+      }
+    }
+    return [...grouped.values()].sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label)
+    )
+  })
+
+  const overviewStartMs = $derived(
+    displayedOverview?.startTime
+      ? nsStringToMs(displayedOverview.startTime)
+      : lastOverviewRequest.startTime
+        ? nsStringToMs(lastOverviewRequest.startTime)
+        : null
+  )
+  const overviewEndMs = $derived(
+    displayedOverview?.endTime
+      ? nsStringToMs(displayedOverview.endTime)
+      : lastOverviewRequest.endTime
+        ? nsStringToMs(lastOverviewRequest.endTime)
+        : null
+  )
+  const overviewYMinMs = $derived(
+    displayedOverview?.yMinNs !== null &&
+      displayedOverview?.yMinNs !== undefined
+      ? nsStringToFloatMs(displayedOverview.yMinNs)
+      : 0
+  )
+  const overviewYMaxMs = $derived(
+    displayedOverview?.yMaxNs !== null &&
+      displayedOverview?.yMaxNs !== undefined
+      ? nsStringToFloatMs(displayedOverview.yMaxNs)
+      : 1
+  )
+
+  function handleZoomRange(startMs: number, endMs: number) {
+    if (endMs > startMs) {
+      timeContext.setSelection({ type: 'custom', start: startMs, end: endMs })
+    }
+  }
+
+  function formatTraceBubbleLabel(datum: TraceBubbleDatum): string {
+    const bucket = datum.bucket
+    const timeLabel = formatDateTimeMs(datum.timeMs, timeContext.tz)
+    const parts = [
+      bucket.serviceName || 'Unnamed service',
+      `at ${timeLabel.dateTime} ${timeLabel.timezone}`,
+      `${bucket.traceCount.toLocaleString()} ${bucket.traceCount === 1 ? 'trace' : 'traces'}`,
+    ]
+    if (bucket.errorCount > 0) {
+      parts.push(
+        `${bucket.errorCount.toLocaleString()} ${bucket.errorCount === 1 ? 'error trace' : 'error traces'}`
+      )
+    }
+    if (bucket.medianDurationNs !== null) {
+      parts.push(`median ${formatDuration(BigInt(bucket.medianDurationNs))}`)
+    }
+    if (bucket.maxDurationNs !== null) {
+      parts.push(`max ${formatDuration(BigInt(bucket.maxDurationNs))}`)
+    }
+    return parts.join(', ')
+  }
+
   // Activate the new reading before consulting its within-activation cache.
   $effect.pre(() => spanDetails.select(detailIdentity))
 </script>
+
+{#snippet navigationLeadingAfter()}
+  <IconButton
+    label="Overview"
+    aria-pressed={overviewOpen}
+    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    disabled={!hasStoredTraces && !activeOverviewQuery && !overviewRead.error}
+    onclick={() => overviewPreference.toggle()}
+  >
+    <HugeiconsIcon
+      icon={ChartScatterIcon}
+      size={17}
+      strokeWidth={1.5}
+      class={overviewOpen ? 'text-primary' : undefined}
+      aria-hidden="true"
+    />
+  </IconButton>
+{/snippet}
+
+{#snippet overview()}
+  <OverviewSection open={showOverviewSection} ariaLabel="Traces overview">
+    <OverviewBubbleChart
+      items={overviewItems}
+      mode="continuous"
+      legendGroups={overviewLegendGroups}
+      startMs={overviewStartMs}
+      endMs={overviewEndMs}
+      yMin={overviewYMinMs}
+      yMax={overviewYMaxMs}
+      formatYTick={formatDurationTickMs}
+      ariaLabel="Traces duration overview"
+      emptyMessage={activeOverviewQuery
+        ? 'No traces match the active filters.'
+        : 'No traces in this time range.'}
+      bind:hiddenGroupKeys={hiddenServiceIdentities}
+      bind:hoveredGroupKey={hoveredServiceIdentity}
+      onZoomRange={handleZoomRange}
+      bubbleLabel={formatTraceBubbleLabel}
+    >
+      {#snippet controls()}
+        {#if overviewRead.error}
+          <div class="flex items-center gap-2 text-xs text-error" role="alert">
+            <span>{overviewRead.error}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs shrink-0 font-normal"
+              onclick={() =>
+                void loadOverview(
+                  lastOverviewRequest.startTime,
+                  lastOverviewRequest.endTime,
+                  lastOverviewRequest.query
+                )}
+            >
+              Retry
+            </button>
+          </div>
+        {/if}
+      {/snippet}
+      {#snippet tooltip(datum)}
+        {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+        {@const bucket = datum.bucket}
+        <div class="traces-tooltip__header">
+          <span
+            class="traces-tooltip__dot"
+            style:background-color={datum.color}
+            aria-hidden="true"
+          ></span>
+          <span class="min-w-0 truncate">
+            {bucket.serviceName ||
+              'Unnamed service'}{#if bucket.serviceNamespace}<span
+                class="text-subtle"
+              >
+                · {bucket.serviceNamespace}
+              </span>{/if}
+          </span>
+        </div>
+        <div class="text-xs text-subtle tabular-nums">
+          {formatted.dateTime}
+          {formatted.timezone}
+        </div>
+        <div class="text-xs text-base-content tabular-nums">
+          {bucket.traceCount.toLocaleString()}
+          {bucket.traceCount === 1
+            ? 'trace'
+            : 'traces'}{#if bucket.errorCount > 0}<span class="text-error">
+              {' '}· {bucket.errorCount.toLocaleString()}
+              {bucket.errorCount === 1 ? 'error trace' : 'error traces'}
+            </span>{/if}
+        </div>
+        {#if bucket.medianDurationNs !== null || bucket.maxDurationNs !== null}
+          <div class="text-xs text-subtle tabular-nums">
+            {#if bucket.medianDurationNs !== null}median {formatDuration(
+                BigInt(bucket.medianDurationNs)
+              )}{/if}{#if bucket.medianDurationNs !== null && bucket.maxDurationNs !== null}{' · '}{/if}{#if bucket.maxDurationNs !== null}max
+              {formatDuration(BigInt(bucket.maxDurationNs))}{/if}
+          </div>
+        {/if}
+      {/snippet}
+    </OverviewBubbleChart>
+  </OverviewSection>
+{/snippet}
 
 <PageLayout
   mainSurface="base"
@@ -775,6 +1062,8 @@
         : undefined}
   itemKey={t => t.traceId}
   sortKey={`${page.sortColumn}:${page.sortDirection}`}
+  {navigationLeadingAfter}
+  {overview}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel
@@ -952,5 +1241,14 @@
   .traces-empty {
     @apply px-4 py-12 text-center;
     color: var(--color-subtle);
+  }
+
+  .traces-tooltip__header {
+    @apply flex items-center gap-1.5;
+    margin-bottom: 0.2rem;
+  }
+
+  .traces-tooltip__dot {
+    @apply size-2 shrink-0 rounded-full;
   }
 </style>
