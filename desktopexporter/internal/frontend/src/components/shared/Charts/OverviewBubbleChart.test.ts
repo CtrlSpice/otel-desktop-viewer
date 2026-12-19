@@ -178,5 +178,85 @@ describe('OverviewBubbleChart', () => {
       expect(Number(line.getAttribute('x1'))).toBeLessThan(firstTickX)
       expect(Number(line.getAttribute('x2'))).toBeGreaterThan(lastTickX)
     }
+
+    const svg = container.querySelector('svg.overview-bubble__svg')!
+    expect(svg).toHaveAttribute('role', 'group')
+    const tickLabels = [
+      ...container.querySelectorAll('.overview-bubble__tick-label'),
+    ]
+    expect(tickLabels[0]).toHaveAttribute('text-anchor', 'middle')
+    expect(tickLabels[tickLabels.length - 1]).toHaveAttribute(
+      'text-anchor',
+      'middle'
+    )
+    expect(firstTickX).toBe(24)
+    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(10)
+    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(92)
+  })
+
+  it('uses Y-axis gutters, start/end x-tick anchors, lane guides, and category labels in categorical mode', () => {
+    const categories = ['FATAL', 'ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE']
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        mode: 'categorical',
+        categories,
+        height: 180,
+        items: [
+          {
+            id: 'log-err',
+            groupKey: 'api',
+            groupLabel: 'api',
+            timeMs: 1_700_000_000_000,
+            count: 5,
+            errorCount: 5,
+            color: 'rgb(255, 0, 0)',
+            yCategory: 'ERROR',
+          },
+        ],
+        legendGroups: [
+          { key: 'api', label: 'api', color: 'rgb(255, 0, 0)', count: 5 },
+        ],
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+      },
+    })
+
+    const svg = container.querySelector('svg.overview-bubble__svg')!
+    expect(svg).toHaveAttribute('role', 'group')
+
+    const labels = [
+      ...container.querySelectorAll('.overview-bubble__category-label'),
+    ]
+    expect(labels.map(el => el.textContent?.trim())).toEqual(categories)
+    expect(Number(labels[0]!.getAttribute('x'))).toBe(62)
+
+    const lanes = [
+      ...container.querySelectorAll('.overview-bubble__grid-line--lane'),
+    ]
+    expect(lanes).toHaveLength(6)
+    expect(Number(lanes[0]!.getAttribute('x1'))).toBe(72)
+
+    // innerHeight = 180 - 18 - 30 = 132, bandHeight = 22, ERROR is index 1 -> 18 + 1.5 * 22 = 51
+    const bubbleCircle = container.querySelector(
+      '[data-bubble-id="log-err"] .overview-bubble__circle'
+    )!
+    expect(Number(bubbleCircle.getAttribute('cy'))).toBeCloseTo(51, 3)
+    expect(Number(lanes[1]!.getAttribute('y1'))).toBeCloseTo(51, 3)
+
+    const verticalLines = [
+      ...container.querySelectorAll('.overview-bubble__grid-line--vertical'),
+    ]
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(72)
+    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(18)
+    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(150)
+
+    const tickLabels = [
+      ...container.querySelectorAll('.overview-bubble__tick-label'),
+    ]
+    expect(tickLabels[0]).toHaveAttribute('text-anchor', 'start')
+    expect(tickLabels[tickLabels.length - 1]).toHaveAttribute(
+      'text-anchor',
+      'end'
+    )
   })
 })
