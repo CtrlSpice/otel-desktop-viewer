@@ -655,7 +655,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     )!
     const familyBtn = familyItem.querySelector('.eval-overview-legend__family')!
     const familyDot = familyItem.querySelector(
-      '.series-colour-edit > span, .eval-overview-legend__dot'
+      '.eval-overview-legend__glyph, .eval-overview-legend__dot'
     )!
     const nameEl = familyBtn.querySelector('.eval-overview-legend__name')!
     const cardStyle = getComputedStyle(cardEl)
@@ -1220,13 +1220,19 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(roundnessGeom.detailTabCount).toBe(0)
   expect(roundnessGeom.navTabRadius).toBe(8)
 
-  // Single-family runs retain identical family colour across legend, scatter, Base picker, tree gutter, and Detail swatches,
-  // while Base and Target tinted cards share the same --eval-run-tint-pct in both light and dark schemes.
+  // Single-family runs get distinct automatic run colours while keeping matching
+  // icon/dot/gutter/swatch colours per run and shared --eval-run-tint-pct values.
   const readCompareColorAndTint = async () =>
     page.evaluate(
       ({ baseID, targetID, thirdID }) => {
+        const readGlyphColor = (el: Element | null) =>
+          el instanceof SVGElement
+            ? getComputedStyle(el).color
+            : el
+              ? getComputedStyle(el).backgroundColor
+              : ''
         const legendDot = document.querySelector(
-          '.eval-overview-legend__family-item .series-colour-edit > span, .eval-overview-legend__family-item .eval-overview-legend__dot'
+          '.eval-overview-legend__family-item .eval-overview-legend__glyph, .eval-overview-legend__family-item .eval-overview-legend__dot'
         )
         const readDotFill = (id: string) => {
           const hit = document.querySelector(
@@ -1246,7 +1252,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
             : style.backgroundColor
         }
         const basePickerDot = document.querySelector(
-          '.eval-overview-base-picker__dot'
+          '.eval-overview-base-picker__trigger svg, .eval-overview-base-picker__trigger .eval-dot'
         )
         const baseGrade = document.querySelector(
           '[aria-label="Evaluation comparison details"] .compare-grade-item[data-is-base="true"]'
@@ -1261,15 +1267,11 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
         return {
           scheme:
             document.documentElement.getAttribute('data-color-scheme') ?? '',
-          legendColor: legendDot
-            ? getComputedStyle(legendDot).backgroundColor
-            : '',
+          legendColor: readGlyphColor(legendDot),
           dotAFill: readDotFill(thirdID),
           dotBFill: readDotFill(baseID),
           dotCFill: readDotFill(targetID),
-          basePickerColor: basePickerDot
-            ? getComputedStyle(basePickerDot).backgroundColor
-            : '',
+          basePickerColor: readGlyphColor(basePickerDot),
           baseGutter: readGutter(baseID),
           targetGutter: readGutter(targetID),
           baseSwatch: baseSwatch
@@ -1299,23 +1301,30 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
 
   const initialColorAndTint = await readCompareColorAndTint()
   expect(initialColorAndTint.legendColor).not.toBe('')
-  expect(initialColorAndTint.dotAFill).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.dotBFill).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.dotCFill).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.basePickerColor).toBe(
-    initialColorAndTint.legendColor
-  )
-  expect(initialColorAndTint.baseGutter).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.targetGutter).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.baseSwatch).toBe(initialColorAndTint.legendColor)
-  expect(initialColorAndTint.targetSwatch).toBe(initialColorAndTint.legendColor)
+  expect(
+    new Set([
+      initialColorAndTint.dotAFill,
+      initialColorAndTint.dotBFill,
+      initialColorAndTint.dotCFill,
+    ]).size
+  ).toBe(3)
+  expect([
+    initialColorAndTint.dotAFill,
+    initialColorAndTint.dotBFill,
+    initialColorAndTint.dotCFill,
+  ]).toContain(initialColorAndTint.legendColor)
+  expect(initialColorAndTint.basePickerColor).toBe(initialColorAndTint.dotBFill)
+  expect(initialColorAndTint.baseGutter).toBe(initialColorAndTint.dotBFill)
+  expect(initialColorAndTint.targetGutter).toBe(initialColorAndTint.dotCFill)
+  expect(initialColorAndTint.baseSwatch).toBe(initialColorAndTint.dotBFill)
+  expect(initialColorAndTint.targetSwatch).toBe(initialColorAndTint.dotCFill)
   expect(initialColorAndTint.baseTintPct).toBe(
     initialColorAndTint.scheme === 'light' ? '6.25%' : '7.5%'
   )
   expect(initialColorAndTint.targetTintPct).toBe(
     initialColorAndTint.scheme === 'light' ? '6.25%' : '7.5%'
   )
-  expect(initialColorAndTint.baseBg).toBe(initialColorAndTint.targetBg)
+  expect(initialColorAndTint.baseBg).not.toBe(initialColorAndTint.targetBg)
 
   const flippedScheme =
     initialColorAndTint.scheme === 'light' ? 'dark' : 'light'
@@ -1328,7 +1337,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(flippedColorAndTint.targetTintPct).toBe(
     flippedScheme === 'light' ? '6.25%' : '7.5%'
   )
-  expect(flippedColorAndTint.baseBg).toBe(flippedColorAndTint.targetBg)
+  expect(flippedColorAndTint.baseBg).not.toBe(flippedColorAndTint.targetBg)
   await page.emulateMedia({
     colorScheme: initialColorAndTint.scheme === 'light' ? 'light' : 'dark',
   })
@@ -1428,16 +1437,16 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     page.getByRole('treegrid', { name: 'heavy-run test cases' })
   ).toBeVisible()
   await expect(
-    heavyRunCard.getByRole('button', { name: 'Colour for Claude' })
+    heavyRunCard.getByRole('button', { name: 'Colour for heavy-run' })
   ).toBeVisible()
   await expect(heavyRunCard.getByRole('checkbox')).toHaveCount(0)
 
-  // Move pointer off midRunCard onto heavyRunCard: resting unselected compatible card shows dot (not checkbox) with zero inline Compare text.
+  // Move pointer off midRunCard onto heavyRunCard: resting unselected compatible card shows icon (not checkbox) with zero inline Compare text.
   await heavyRunCard.hover()
   await expect(
     midRunCard.getByRole('button', { name: 'Compare mid-run' })
   ).toHaveCount(0)
-  const midHoverDot = midRunCard.locator('.eval-run-card__hover-dot')
+  const midHoverDot = midRunCard.locator('.eval-run-card__hover-glyph')
   const midHoverCheckboxWrap = midRunCard.locator(
     '.eval-run-card__hover-checkbox'
   )
@@ -3229,8 +3238,8 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await expect(overview).not.toContainText('Variant')
   await expect(overview.locator('.eval-overview-legend__footer')).toHaveCount(0)
 
-  // Verify the two Claude runs share the exact same model-family swatch colour as the Claude legend dot,
-  // distinct from GPT / Gemini / DeepSeek, and free of heatmap anchor colours.
+  // Verify each run receives a distinct swatch colour, with the legend icon matching
+  // the first run of each family and free of heatmap anchor colours.
   const dotColors = await overview.evaluate(() => {
     const readFill = (id: string) => {
       const hit = document.querySelector(
@@ -3245,9 +3254,13 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
       ].find(node => node.textContent?.includes(label))
       const item = btn?.closest('.eval-overview-legend__family-item')
       const dot = item?.querySelector(
-        '.series-colour-edit > span, .eval-overview-legend__dot'
+        '.eval-overview-legend__glyph, .eval-overview-legend__dot'
       )
-      return dot ? getComputedStyle(dot).backgroundColor : ''
+      return dot instanceof SVGElement
+        ? getComputedStyle(dot).color
+        : dot
+          ? getComputedStyle(dot).backgroundColor
+          : ''
     }
     return {
       claude1: readFill('0195e000-0000-7000-8000-000000000001'),
@@ -3277,17 +3290,20 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ).toBeVisible()
   }
   expect(dotColors.claude1).not.toBe('')
-  expect(dotColors.claude1).toBe(dotColors.claude2)
-  expect(dotColors.claude1).toBe(dotColors.legendClaude)
+  expect(dotColors.claude1).not.toBe(dotColors.claude2)
+  expect([dotColors.claude1, dotColors.claude2]).toContain(
+    dotColors.legendClaude
+  )
   expect(dotColors.gpt).toBe(dotColors.legendGpt)
   expect(
     new Set([
       dotColors.claude1,
+      dotColors.claude2,
       dotColors.gpt,
       dotColors.gemini,
       dotColors.deepseek,
     ]).size
-  ).toBe(4)
+  ).toBe(5)
 
   // Pure Overview header places horizontal model families on the left and axes on the right above the plot (zero filter pills or funnel button).
   await expect(overview.locator('.eval-overview-legend__heading')).toHaveCount(
@@ -3407,13 +3423,15 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
 
   await claudeHighChip.click()
-  await expect(claudeHighChip).toHaveAttribute('aria-pressed', 'false')
-  await expect(claudeHighChip).toHaveCSS('opacity', '0.48')
-  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
-  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(2)
+  await expect(claudeHighChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'false')
+  await expect(gptChip).toHaveCSS('opacity', '0.48')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(1)
 
   await claudeHighChip.click()
   await expect(claudeHighChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
   await page.getByRole('button', { name: 'Filters [1]' }).click()
   await page.getByRole('button', { name: 'Clear filters' }).click()
   await expect(page.getByRole('button', { name: 'Filters' })).toBeVisible()
@@ -3421,80 +3439,122 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 
-  // Plain clicking Claude turns only Claude OFF (5 -> 3 runs), and clicking Claude again turns it back ON (3 -> 5).
+  // Plain clicking Claude isolates Claude (5 -> 2 runs), and clicking it again restores all 5.
   const claudeChip = overview.getByRole('button', { name: /^Claude \[2\]/ })
   await claudeChip.click()
-  await expect(claudeChip).toHaveAttribute('aria-pressed', 'false')
-  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
-  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'false')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(2)
   await claudeChip.click()
   await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
 
-  // Editing Colour for Claude from Overview legend updates legend dot, scatter dots, and sibling drawer cards together,
-  // with zero nested <button> controls and full Reset support.
+  // Editing colour for the legend-matched Claude run from the drawer card updates that
+  // run dot, its card icon, and the Claude legend icon while leaving the sibling run untouched.
   const nestedButtons = await overview
     .locator('.eval-overview-legend button button')
     .count()
   expect(nestedButtons).toBe(0)
   const initialClaudeColor = dotColors.legendClaude
-  const claudeColourPicker = overview.getByRole('button', {
-    name: 'Colour for Claude',
-  })
-  await claudeColourPicker.click()
+  const targetClaude =
+    dotColors.legendClaude === dotColors.claude1
+      ? {
+          id: '0195e000-0000-7000-8000-000000000001',
+          name: 'claude-low-concise',
+          otherID: '0195e000-0000-7000-8000-000000000002',
+          otherColor: dotColors.claude2,
+        }
+      : {
+          id: '0195e000-0000-7000-8000-000000000002',
+          name: 'claude-high-step',
+          otherID: '0195e000-0000-7000-8000-000000000001',
+          otherColor: dotColors.claude1,
+        }
+  const claudeCard = page.locator(`[data-run-id="${targetClaude.id}"]`)
+  await claudeCard
+    .getByRole('button', { name: new RegExp(`^${targetClaude.name} `) })
+    .click()
+  await page
+    .getByRole('button', { name: `Colour for ${targetClaude.name}` })
+    .click()
   const hexInput = page.getByRole('textbox', { name: 'Colour value' })
   await expect(hexInput).toBeVisible()
   await hexInput.fill('#4b7535')
   await hexInput.dispatchEvent('input')
   await expect(async () => {
-    const updated = await page.evaluate(() => {
-      const claudeItem = [
-        ...document.querySelectorAll('.eval-overview-legend__family'),
-      ]
-        .find(node => node.textContent?.includes('Claude'))
-        ?.closest('.eval-overview-legend__family-item')
-      const legendDot = claudeItem?.querySelector('.series-colour-edit > span')
-      const dot1 = document.querySelector(
-        '.eval-pareto-dot__hit[data-scatter-run-id="0195e000-0000-7000-8000-000000000001"]'
-      )?.previousElementSibling
-      const dot2 = document.querySelector(
-        '.eval-pareto-dot__hit[data-scatter-run-id="0195e000-0000-7000-8000-000000000002"]'
-      )?.previousElementSibling
-      const card1Dot = document
-        .querySelector('[data-run-id="0195e000-0000-7000-8000-000000000001"]')
-        ?.querySelector('.eval-run-card__hover-dot, .series-colour-edit > span')
-      const card2Dot = document
-        .querySelector('[data-run-id="0195e000-0000-7000-8000-000000000002"]')
-        ?.querySelector('.eval-run-card__hover-dot, .series-colour-edit > span')
-      return {
-        legendBg: legendDot ? getComputedStyle(legendDot).backgroundColor : '',
-        dot1Fill: dot1 instanceof SVGElement ? getComputedStyle(dot1).fill : '',
-        dot2Fill: dot2 instanceof SVGElement ? getComputedStyle(dot2).fill : '',
-        card1Bg: card1Dot ? getComputedStyle(card1Dot).backgroundColor : '',
-        card2Bg: card2Dot ? getComputedStyle(card2Dot).backgroundColor : '',
-      }
-    })
-    expect(updated.legendBg).toBe('rgb(75, 117, 53)')
-    expect(updated.dot1Fill).toBe('rgb(75, 117, 53)')
-    expect(updated.dot2Fill).toBe('rgb(75, 117, 53)')
-    expect(updated.card1Bg).toBe('rgb(75, 117, 53)')
-    expect(updated.card2Bg).toBe('rgb(75, 117, 53)')
+    const updated = await page.evaluate(
+      ({ targetID, otherID }) => {
+        const claudeItem = [
+          ...document.querySelectorAll('.eval-overview-legend__family'),
+        ]
+          .find(node => node.textContent?.includes('Claude'))
+          ?.closest('.eval-overview-legend__family-item')
+        const legendDot = claudeItem?.querySelector(
+          '.eval-overview-legend__glyph, .eval-overview-legend__dot'
+        )
+        const targetDot = document.querySelector(
+          `.eval-pareto-dot__hit[data-scatter-run-id="${targetID}"]`
+        )?.previousElementSibling
+        const otherDot = document.querySelector(
+          `.eval-pareto-dot__hit[data-scatter-run-id="${otherID}"]`
+        )?.previousElementSibling
+        const cardIcon = document
+          .querySelector(`[data-run-id="${targetID}"]`)
+          ?.querySelector('svg, .eval-dot')
+        return {
+          legendColor:
+            legendDot instanceof SVGElement
+              ? getComputedStyle(legendDot).color
+              : legendDot
+                ? getComputedStyle(legendDot).backgroundColor
+                : '',
+          targetFill:
+            targetDot instanceof SVGElement
+              ? getComputedStyle(targetDot).fill
+              : '',
+          otherFill:
+            otherDot instanceof SVGElement
+              ? getComputedStyle(otherDot).fill
+              : '',
+          cardIconColor:
+            cardIcon instanceof SVGElement
+              ? getComputedStyle(cardIcon).color
+              : cardIcon
+                ? getComputedStyle(cardIcon).backgroundColor
+                : '',
+        }
+      },
+      { targetID: targetClaude.id, otherID: targetClaude.otherID }
+    )
+    expect(updated.legendColor).toBe('rgb(75, 117, 53)')
+    expect(updated.targetFill).toBe('rgb(75, 117, 53)')
+    expect(updated.cardIconColor).toBe('rgb(75, 117, 53)')
+    expect(updated.otherFill).toBe(targetClaude.otherColor)
   }).toPass()
   await page
-    .getByRole('button', { name: 'Reset colour for claude to automatic' })
+    .getByRole('button', {
+      name: `Reset colour for ${targetClaude.name} to automatic`,
+    })
     .click()
   await page.keyboard.press('Escape')
   await expect(async () => {
-    const restoredLegendBg = await overview.evaluate(() => {
+    const restoredLegendColor = await overview.evaluate(() => {
       const claudeItem = [
         ...document.querySelectorAll('.eval-overview-legend__family'),
       ]
         .find(node => node.textContent?.includes('Claude'))
         ?.closest('.eval-overview-legend__family-item')
-      const legendDot = claudeItem?.querySelector('.series-colour-edit > span')
-      return legendDot ? getComputedStyle(legendDot).backgroundColor : ''
+      const legendDot = claudeItem?.querySelector(
+        '.eval-overview-legend__glyph, .eval-overview-legend__dot'
+      )
+      return legendDot instanceof SVGElement
+        ? getComputedStyle(legendDot).color
+        : legendDot
+          ? getComputedStyle(legendDot).backgroundColor
+          : ''
     })
-    expect(restoredLegendBg).toBe(initialClaudeColor)
+    expect(restoredLegendColor).toBe(initialClaudeColor)
   }).toPass()
 
   const axeResult = await new AxeBuilder({ page }).include('#app').analyze()

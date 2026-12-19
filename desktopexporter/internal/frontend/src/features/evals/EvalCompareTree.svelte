@@ -42,6 +42,7 @@
   import WaterfallTimeRuler from '@/features/traces/Waterfall/WaterfallTimeRuler.svelte'
   import WaterfallTimeGuides from '@/features/traces/Waterfall/WaterfallTimeGuides.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
+  import EvalFamilyIcon from './EvalFamilyIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
   import {
     buildCombinedErrorTicks,
@@ -75,6 +76,7 @@
   import {
     buildRowColumnSpans,
     computeTreeAriaPositions,
+    defaultEvalTreeSortDirection,
     evalColumnOverrideToken,
     resolveTreeRowKeyAction,
     resultHasStepError,
@@ -303,6 +305,7 @@
         color:
           runColors.get(run.id) ??
           defaultEvalRunColor(run.id, themeSignal.value, run.model),
+        model: run.model,
       }))
     }
   )
@@ -317,6 +320,13 @@
   )
 
   let model = $derived(buildEvalComparison(baseRun, targetRuns))
+  let modelsByRunID = $derived.by(() => {
+    const map = new Map<string, string | null>([[baseRun.id, baseRun.model]])
+    for (const run of targetRuns) {
+      map.set(run.id, run.model)
+    }
+    return map
+  })
   let catalog = $derived(buildEvalCompareColumnCatalog(model))
   let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
 
@@ -557,7 +567,8 @@
       openInnerKeys,
       runColors,
       themeSignal.value,
-      collapsedStepKeys
+      collapsedStepKeys,
+      effectiveSort
     )
   )
 
@@ -986,7 +997,7 @@
         direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
       }
     } else {
-      userSort = { key, direction: 'asc' }
+      userSort = { key, direction: defaultEvalTreeSortDirection(key) }
     }
   }
 
@@ -2090,9 +2101,7 @@
               ? defaultEvalRunColor(
                   row.runID,
                   themeSignal.value,
-                  row.runID === baseRun.id
-                    ? baseRun.model
-                    : targetRuns.find(t => t.id === row.runID)?.model
+                  modelsByRunID.get(row.runID)
                 )
               : baseRunColor)}
           {@const rowColor =
@@ -2174,6 +2183,17 @@
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
+                  {#if row.kind === 'run'}
+                    {@const runModel =
+                      (row.runID ? modelsByRunID.get(row.runID) : undefined) ??
+                      row.modelLabel}
+                    <EvalFamilyIcon
+                      model={runModel}
+                      color={rowColor}
+                      size={13}
+                      class="mr-1.5"
+                    />
+                  {/if}
                   <span
                     class="min-w-0 truncate"
                     class:eval-compare-tree__case-label={row.kind === 'case'}
@@ -2491,10 +2511,7 @@
                                 defaultEvalRunColor(
                                   bar.runID,
                                   themeSignal.value,
-                                  bar.runID === baseRun.id
-                                    ? baseRun.model
-                                    : targetRuns.find(t => t.id === bar.runID)
-                                        ?.model
+                                  modelsByRunID.get(bar.runID)
                                 )}
                               groupLabel={row.kind === 'repeat'
                                 ? `Steps for ${barcodeRunLabel} ${row.label}`

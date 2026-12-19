@@ -5,6 +5,38 @@ export type EvalSemanticDot = 'pass' | 'warn' | 'fail' | 'none'
 export type EvalRunSortColumn = 'started' | 'dataset' | 'duration' | 'passRate'
 export type EvalSortDirection = 'asc' | 'desc'
 
+export function defaultEvalRunSortDirection(
+  column: EvalRunSortColumn
+): EvalSortDirection {
+  return column === 'dataset' ? 'asc' : 'desc'
+}
+
+export function compareNullableNumbers(
+  left: number | null,
+  right: number | null,
+  mult: number
+): number {
+  const l = left !== null && Number.isFinite(left) ? left : null
+  const r = right !== null && Number.isFinite(right) ? right : null
+  if (l === null && r === null) return 0
+  if (l === null) return 1
+  if (r === null) return -1
+  if (l === r) return 0
+  return (l < r ? -1 : 1) * mult
+}
+
+export function compareNullableBigInts(
+  left: bigint | null,
+  right: bigint | null,
+  mult: number
+): number {
+  if (left === null && right === null) return 0
+  if (left === null) return 1
+  if (right === null) return -1
+  if (left === right) return 0
+  return (left < right ? -1 : 1) * mult
+}
+
 export type EvalCurrencyMode =
   | { readonly kind: 'single'; readonly currency: string }
   | { readonly kind: 'none' }

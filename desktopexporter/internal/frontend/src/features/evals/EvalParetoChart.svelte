@@ -14,6 +14,7 @@
   } from '@/features/metrics/Charts/chart-keyboard-cursor'
   import { createOrderedChartKeyboardCursor } from '@/features/metrics/Charts/chart-keyboard-state.svelte'
   import { formatEvalCost, formatEvalTokens } from './eval-format'
+  import EvalFamilyIcon, { hasEvalFamilyIcon } from './EvalFamilyIcon.svelte'
   import {
     EVAL_OVERVIEW_Y_OPTIONS,
     computeParetoLinearTicks,
@@ -25,6 +26,7 @@
     formatOverviewDuration,
     formatOverviewPercent,
     resolveNearestParetoPointID,
+    resolveOverviewRunFamily,
     resolveSymlogConstant,
     type EvalOverviewXMetric,
     type EvalOverviewXScaleMode,
@@ -60,6 +62,7 @@
     compareBaseRunID?: string | null
     comparedRunIDs?: readonly string[]
     hoveredRunID?: string | null
+    hoveredFamilyKey?: string | null
     filteredByLegend?: boolean
     legend?: Snippet
     onChangeYMetric: (next: EvalOverviewYMetric) => void
@@ -97,6 +100,7 @@
     compareBaseRunID = null,
     comparedRunIDs = [],
     hoveredRunID: externalHoveredRunID = null,
+    hoveredFamilyKey = null,
     filteredByLegend = false,
     legend,
     onChangeYMetric,
@@ -953,6 +957,8 @@
                 {#snippet points({ context })}
                   {@const hasHoverFocus = activeHoverPoint !== null}
                   {@const hasBrushPreview = brushedRunIDs.size > 0}
+                  {@const activeFamilySpotlight =
+                    !isBrushing && !hasBrushPreview ? hoveredFamilyKey : null}
                   {#if crosshairPoint}
                     {@const cx = context.xScale(crosshairPoint.x)}
                     {@const cy = context.yScale(crosshairPoint.y)}
@@ -994,11 +1000,17 @@
                       {@const isActive =
                         isHovered ||
                         (keyboardFocused && keyboardPoint?.runID === pt.runID)}
+                      {@const matchesHoveredFamily =
+                        activeFamilySpotlight !== null &&
+                        resolveOverviewRunFamily(pt.run).key ===
+                          activeFamilySpotlight}
                       {@const isDimmed = hasBrushPreview
                         ? !isBrushed
-                        : compareMode
-                          ? !isCompared && !isHovered
-                          : hasHoverFocus && !isHovered}
+                        : activeFamilySpotlight !== null
+                          ? !matchesHoveredFamily && !isHovered
+                          : compareMode
+                            ? !isCompared && !isHovered
+                            : hasHoverFocus && !isHovered}
                       {@const isEmphasized =
                         isHighlighted || isActive || isBrushed}
                       {@const showActiveRing = compareMode
@@ -1014,6 +1026,7 @@
                           stroke-width="1.25"
                           pointer-events="none"
                           class="eval-pareto-dot__active-ring"
+                          data-dimmed={isDimmed ? 'true' : undefined}
                           data-scatter-active-ring-run-id={pt.runID}
                         />
                       {/if}
@@ -1061,11 +1074,20 @@
                     {#snippet children()}
                       {#if pt}
                         <Tooltip.Header>
-                          {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
-                            <span class="font-normal text-subtle">
-                              · base
+                          <span class="inline-flex items-center gap-1.5">
+                            <EvalFamilyIcon
+                              model={pt.run.model}
+                              color={pt.color}
+                              size={14}
+                            />
+                            <span>
+                              {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
+                                <span class="font-normal text-subtle">
+                                  · base
+                                </span>
+                              {/if}
                             </span>
-                          {/if}
+                          </span>
                         </Tooltip.Header>
                         <Tooltip.List>
                           {#if scatter.hasRepeats}
@@ -1074,7 +1096,9 @@
                               value={pt.passPowK !== null
                                 ? `${formatOverviewPercent(pt.passPowK)}${pt.repeatBadge ? ` (${pt.repeatBadge})` : ''}`
                                 : ''}
-                              color={pt.color}
+                              color={hasEvalFamilyIcon(pt.run.model)
+                                ? undefined
+                                : pt.color}
                               valueAlign="right"
                             />
                             {#if pt.passAt1 !== null}
@@ -1088,7 +1112,9 @@
                             <Tooltip.Item
                               label="Pass rate"
                               value={formatOverviewPercent(pt.yRatio)}
-                              color={pt.color}
+                              color={hasEvalFamilyIcon(pt.run.model)
+                                ? undefined
+                                : pt.color}
                               valueAlign="right"
                             />
                           {/if}
@@ -1262,6 +1288,7 @@
       opacity 120ms ease;
   }
 
+  .eval-pareto-dot__active-ring[data-dimmed='true'],
   .eval-pareto-dot[data-dimmed='true'] {
     opacity: 0.32;
   }

@@ -5165,3 +5165,366 @@ describe('EvalDetails component', () => {
     }
   })
 })
+
+describe('EvalDetails referenced_traces row', () => {
+  const REF_A = '11111111111111111111111111111111'
+  const REF_B = '22222222222222222222222222222222'
+  const OWN_ID = '33333333333333333333333333333333'
+
+  function makeSummary(traceId: string, name: string): TraceSummary {
+    return {
+      ...defaultTraceSummary,
+      traceId,
+      rootSpan: { name, serviceName: 'checkout-api' },
+    }
+  }
+
+  function makeLog(logRef: string): LogSummary {
+    return {
+      logRef,
+      timestamp: 1_700_000_000_000_000_000n,
+      severityText: 'ERROR',
+      severityNumber: 17,
+      serviceName: 'checkout-api',
+      bodyPreview: 'payment failed',
+    }
+  }
+
+  it('renders referenced_traces directly below output across case, repeat, step, and tool outputs with correlated log icons', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseResult = baseCase.results[0]!
+    const modelStep: EvalStep = {
+      ...baseResult.steps[0]!,
+      traceId: OWN_ID,
+      output: {
+        kind: 'string',
+        value: `self ${OWN_ID.toUpperCase()} cited ${REF_A}`,
+      },
+    }
+    const toolStep: EvalStep = {
+      ...baseResult.steps[1]!,
+      traceId: OWN_ID,
+      output: {
+        kind: 'string',
+        value: `tool saw ${OWN_ID} and ${REF_B}`,
+      },
+    }
+    const modifiedRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseResult,
+              traceId: OWN_ID,
+              output: {
+                kind: 'string',
+                value: `own=${OWN_ID.toUpperCase()} ref=${REF_A}`,
+              },
+              steps: [modelStep, toolStep],
+            },
+          ],
+        },
+      ],
+    }
+
+    getTraceSummary.mockImplementation(async (id: string) => {
+      if (id === REF_A) return makeSummary(REF_A, 'POST /orders')
+      if (id === REF_B) return makeSummary(REF_B, 'GET /inventory')
+      return null
+    })
+    getTraceLogSummaries.mockImplementation(async (id: string) => {
+      if (id === REF_A) return [makeLog('log-a')]
+      return []
+    })
+
+    // Single-result case output
+    const caseView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(modifiedRun, 'case:case-1'),
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByText('referenced_traces')).toBeVisible()
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+    })
+    const outputLabel = screen.getByText('output')
+    const refLabel = screen.getByText('referenced_traces')
+    expect(outputLabel.closest('tr')?.nextElementSibling).toBe(
+      refLabel.closest('tr')
+    )
+    expect(
+      screen.getByRole('link', {
+        name: `Open 1 trace log for trace ${REF_A}`,
+      })
+    ).toBeVisible()
+    expect(getTraceSummary).not.toHaveBeenCalledWith(OWN_ID, expect.anything())
+    caseView.unmount()
+
+    // Repeat selection output
+    getTraceSummary.mockClear()
+    const repeatRun: EvalRunDetail = {
+      ...modifiedRun,
+      cases: [
+        {
+          ...modifiedRun.cases[0]!,
+          results: [
+            { ...modifiedRun.cases[0]!.results[0]!, repeatIndex: 0 },
+            {
+              ...modifiedRun.cases[0]!.results[0]!,
+              id: 'res-2',
+              repeatIndex: 1,
+            },
+          ],
+        },
+      ],
+    }
+    const repeatView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(repeatRun, 'case:case-1:rep:res-1'),
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByText('referenced_traces')).toBeVisible()
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+    })
+    repeatView.unmount()
+
+    // Step and paired tool call outputs
+    const modelSelection = resolveEvalSelection(
+      modifiedRun,
+      'case:case-1:step:st-model'
+    )
+    if (modelSelection?.kind !== 'step') {
+      throw new Error('expected step selection')
+    }
+    const stepView = renderWithContexts(EvalDetails, {
+      selection: { ...modelSelection, turnSteps: [toolStep] },
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+      expect(
+        screen.getByRole('link', { name: /GET \/inventory/ })
+      ).toBeVisible()
+    })
+    const refRows = screen.getAllByText('referenced_traces')
+    expect(refRows).toHaveLength(2)
+    for (const refLabel of refRows) {
+      const refRow = refLabel.closest('tr')
+      const prevRow = refRow?.previousElementSibling
+      expect(prevRow?.textContent).toContain('output')
+      expect(refRow?.textContent).not.toContain(OWN_ID)
+    }
+    stepView.unmount()
+  })
+
+  it('defers referenced trace lookups inside collapsed multi-tool DisclosureSignalCards until expanded', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseResult = baseCase.results[0]!
+    const modelStep: EvalStep = {
+      ...baseResult.steps[0]!,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: 'calling tools' },
+    }
+    const openTool: EvalStep = {
+      ...baseResult.steps[1]!,
+      id: 'tool-open',
+      name: 'read_open',
+      status: 'ok',
+      errorMessage: null,
+      hasError: false,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: `saw ${REF_A}` },
+    }
+    const collapsedTool: EvalStep = {
+      ...baseResult.steps[1]!,
+      id: 'tool-collapsed',
+      name: 'read_collapsed',
+      status: 'ok',
+      errorMessage: null,
+      hasError: false,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: `saw ${REF_B}` },
+    }
+    const multiToolRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseResult,
+              steps: [modelStep, openTool, collapsedTool],
+            },
+          ],
+        },
+      ],
+    }
+
+    getTraceSummary.mockImplementation(async (id: string) => {
+      if (id === REF_A) return makeSummary(REF_A, 'POST /orders')
+      if (id === REF_B) return makeSummary(REF_B, 'GET /inventory')
+      return null
+    })
+
+    const modelSelection = resolveEvalSelection(
+      multiToolRun,
+      'case:case-1:step:st-model'
+    )
+    if (modelSelection?.kind !== 'step') {
+      throw new Error('expected step selection')
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: { ...modelSelection, turnSteps: [openTool, collapsedTool] },
+      loading: false,
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+    })
+    expect(getTraceSummary).toHaveBeenCalledWith(REF_A, expect.anything())
+    expect(getTraceSummary).not.toHaveBeenCalledWith(REF_B, expect.anything())
+
+    const collapsedSection = screen.getByRole('region', {
+      name: /read_collapsed #2/,
+    })
+    await fireEvent.click(
+      within(collapsedSection).getByRole('button', { name: /read_collapsed/ })
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', { name: /GET \/inventory/ })
+      ).toBeVisible()
+    })
+    expect(getTraceSummary).toHaveBeenCalledWith(REF_B, expect.anything())
+    view.unmount()
+  })
+
+  it('hides missing and rejected lookups with no unavailable placeholder while keeping valid siblings', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseResult = baseCase.results[0]!
+    const missingRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseResult,
+              output: {
+                kind: 'string',
+                value: `missing=${REF_A} err=${REF_B}`,
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    let rejectCount = 0
+    getTraceSummary.mockImplementation(async (id: string) => {
+      if (id === REF_B) {
+        rejectCount += 1
+        throw new Error('rpc failed')
+      }
+      return null
+    })
+
+    const hiddenView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(missingRun, 'case:case-1'),
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(getTraceSummary).toHaveBeenCalledWith(REF_A, expect.anything())
+      expect(getTraceSummary).toHaveBeenCalledWith(REF_B, expect.anything())
+      expect(rejectCount).toBe(1)
+    })
+    await Promise.resolve()
+    await tick()
+    expect(screen.queryByText('referenced_traces')).toBeNull()
+    expect(screen.queryByText(/Trace unavailable/i)).toBeNull()
+    hiddenView.unmount()
+
+    clearEvalTelemetryCache()
+    getTraceSummary.mockReset().mockImplementation(async (id: string) => {
+      if (id === REF_A) return makeSummary(REF_A, 'POST /orders')
+      throw new Error('rpc failed')
+    })
+
+    const partialView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(missingRun, 'case:case-1'),
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByText('referenced_traces')).toBeVisible()
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+    })
+    expect(screen.queryByText(/Trace unavailable/i)).toBeNull()
+    partialView.unmount()
+  })
+
+  it('discards stale lookups when switching selections before an earlier lookup resolves', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseResult = baseCase.results[0]!
+    const runWithTwoCases: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseResult,
+              output: { kind: 'string', value: `caseA=${REF_A}` },
+            },
+          ],
+        },
+        {
+          ...run.cases[1]!,
+          results: [
+            {
+              ...run.cases[1]!.results[0]!,
+              output: { kind: 'string', value: 'no traces here' },
+            },
+          ],
+        },
+      ],
+    }
+
+    let resolveStale!: (value: TraceSummary | null) => void
+    const deferred = new Promise<TraceSummary | null>(resolve => {
+      resolveStale = resolve
+    })
+    getTraceSummary.mockImplementation(async (id: string) => {
+      if (id === REF_A) return deferred
+      return null
+    })
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(runWithTwoCases, 'case:case-1'),
+      loading: false,
+    })
+    await waitFor(() => {
+      expect(getTraceSummary).toHaveBeenCalledWith(REF_A, expect.anything())
+    })
+
+    await view.rerender({
+      componentProps: {
+        selection: resolveEvalSelection(runWithTwoCases, 'case:case-2'),
+        loading: false,
+      },
+    })
+    resolveStale(makeSummary(REF_A, 'STALE /trace'))
+    await tick()
+    await waitFor(() => {
+      expect(screen.queryByText('referenced_traces')).toBeNull()
+      expect(screen.queryByRole('link', { name: /STALE \/trace/ })).toBeNull()
+    })
+    view.unmount()
+  })
+})

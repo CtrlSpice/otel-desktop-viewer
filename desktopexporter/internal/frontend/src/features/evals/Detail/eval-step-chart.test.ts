@@ -409,6 +409,7 @@ describe('eval-step-chart pure helpers', () => {
           key: 'case-1:run-base:1:a1-s2',
           label: 'qwen #1 · base',
           color: 'var(--color-error)',
+          model: null,
           valueText: 'error',
           isError: true,
           isSubtle: false,
@@ -417,6 +418,7 @@ describe('eval-step-chart pure helpers', () => {
           key: 'case-1:run-base:2:a2-s2',
           label: 'qwen #2 · base',
           color: '#68a5d5',
+          model: null,
           valueText: 'bash',
           isError: false,
           isSubtle: true,
@@ -425,6 +427,7 @@ describe('eval-step-chart pure helpers', () => {
           key: 'case-1:run-target:1:t1-s2',
           label: 'haiku #1',
           color: '#caace5',
+          model: null,
           valueText: '3,900',
           isError: false,
           isSubtle: false,
@@ -495,5 +498,41 @@ describe('eval-step-chart pure helpers', () => {
       'cost'
     )
     expect(formatStepChartYAxisControlLabel(costModel)).toBe('Cost (USD)')
+  })
+
+  it('propagates runModel into chart bars and hover rows when modelLabel is null', () => {
+    const model = buildEvalStepChartModel(
+      [
+        {
+          ...makeGroup([makeStep({ id: 's1', ordinal: 0, totalTokens: 30n })]),
+          runID: 'run-a',
+          groupKey: 'run-a:case-1',
+          name: 'Alpha',
+          modelLabel: null,
+          runModel: 'anthropic/claude-sonnet-4',
+          isBase: true,
+        },
+        {
+          ...makeGroup([makeStep({ id: 's2', ordinal: 0, totalTokens: 30n })]),
+          runID: 'run-b',
+          groupKey: 'run-b:case-1',
+          name: 'Beta',
+          modelLabel: null,
+          runModel: 'openai/gpt-5',
+          isBase: false,
+        },
+      ],
+      'tokens'
+    )
+    const slot = model.slotByKey.get('1')!
+    expect(slot.bars.map(bar => bar.model)).toEqual([
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-5',
+    ])
+    const hover = buildStepScatterHoverDetails(slot, model, true, true)
+    expect(hover?.rows.map(row => row.model)).toEqual([
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-5',
+    ])
   })
 })
