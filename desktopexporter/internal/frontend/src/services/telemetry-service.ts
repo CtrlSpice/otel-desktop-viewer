@@ -1,5 +1,8 @@
 import type {
   DatabaseList,
+  LogSeverityCategory,
+  LogsOverview,
+  LogsOverviewBucket,
   SavedSettings,
   SettingField,
   SettingSource,
@@ -9,7 +12,13 @@ import type {
   Stats,
 } from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
-import { callAppAPI, callRPC } from './telemetry-request'
+import {
+  callAppAPI,
+  callRPC,
+  convertQueryTreeForBackend,
+  named,
+  type LogsOverviewOptions,
+} from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
@@ -91,12 +100,74 @@ function isPlainObject(
   value:
     | DatabaseList
     | DatabaseList['databases'][number]
+    | LogsOverview
+    | LogsOverviewBucket
     | SettingsSnapshot
     | SettingsValues
     | SavedSettings
     | SettingsSources
 ): boolean {
   return Object.prototype.toString.call(value) === '[object Object]'
+}
+
+const UNSIGNED_DECIMAL_NS_PATTERN = /^[0-9]+$/
+const LOG_SEVERITY_CATEGORIES: readonly LogSeverityCategory[] = [
+  'FATAL',
+  'ERROR',
+  'WARN',
+  'INFO',
+  'DEBUG',
+  'TRACE',
+]
+
+function isUnsignedDecimalNs(value: string): boolean {
+  return isStringValue(value) && UNSIGNED_DECIMAL_NS_PATTERN.test(value)
+}
+
+function isNullableUnsignedDecimalNs(value: string | null): boolean {
+  return value === null || isUnsignedDecimalNs(value)
+}
+
+function isNonNegativeInteger(value: number): boolean {
+  return Number.isInteger(value) && value >= 0
+}
+
+function isLogSeverityCategory(
+  value: LogSeverityCategory
+): value is LogSeverityCategory {
+  return LOG_SEVERITY_CATEGORIES.includes(value)
+}
+
+function isLogsOverviewBucket(bucket: LogsOverviewBucket): boolean {
+  return (
+    isPlainObject(bucket) &&
+    isUnsignedDecimalNs(bucket.bucketStart) &&
+    isStringValue(bucket.serviceIdentity) &&
+    isStringValue(bucket.serviceName) &&
+    isStringValue(bucket.serviceNamespace) &&
+    isLogSeverityCategory(bucket.severityCategory) &&
+    isNonNegativeInteger(bucket.logCount) &&
+    isNonNegativeInteger(bucket.errorCount)
+  )
+}
+
+function validateLogsOverview(raw: LogsOverview): LogsOverview {
+  if (
+    !isPlainObject(raw) ||
+    !isNullableUnsignedDecimalNs(raw.startTime) ||
+    !isNullableUnsignedDecimalNs(raw.endTime) ||
+    !isNullableUnsignedDecimalNs(raw.bucketWidthNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isLogsOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid logs overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    buckets: raw.buckets,
+  }
 }
 
 function isStringValue(value: string): boolean {
@@ -303,5 +374,27 @@ export let telemetryAPI = {
   getStats: async (signal?: AbortSignal): Promise<Stats> => {
     const rawData = await callRPC<JsonStats>('getStats', undefined, signal)
     return statsFromJSON(rawData)
+  },
+
+  getLogsOverview: async (
+    options: LogsOverviewOptions = {},
+    signal?: AbortSignal
+  ): Promise<LogsOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions = {
+      ...plainOptions,
+      query:
+        query === undefined
+          ? undefined
+          : query === null
+            ? null
+            : convertQueryTreeForBackend(query),
+    }
+    const raw = await callRPC<LogsOverview>(
+      'getLogsOverview',
+      named({ options: named(wireOptions) }),
+      signal
+    )
+    return validateLogsOverview(raw)
   },
 }

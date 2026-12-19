@@ -1698,4 +1698,98 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
     const withoutEvals = await telemetryAPI.getStats()
     expect(withoutEvals.evals).toBeUndefined()
   })
+
+  it('calls getLogsOverview with named options and rejects invalid decimal nanosecond payloads', async () => {
+    const valid = {
+      startTime: '1700000000000000000',
+      endTime: '1700000060000000000',
+      bucketWidthNs: '1000000000',
+      buckets: [
+        {
+          bucketStart: '1700000000000000000',
+          serviceIdentity: 'a'.repeat(64),
+          serviceName: 'api',
+          serviceNamespace: 'prod',
+          severityCategory: 'ERROR',
+          logCount: 4,
+          errorCount: 4,
+        },
+      ],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: valid }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const originalRandom = Math.random
+    Math.random = () => 0.000001
+    try {
+      const result = await telemetryAPI.getLogsOverview({
+        startTime: '1700000000000000000',
+        endTime: null,
+        targetBuckets: 48,
+        query: {
+          id: 'q1',
+          type: 'text',
+          query: {
+            operator: { label: 'contains', symbol: 'CONTAINS' },
+            value: 'boom',
+          },
+        },
+      })
+      expect(result).toEqual(valid)
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
+      expect(body.method).toBe('getLogsOverview')
+      expect(body.params).toEqual({
+        options: {
+          startTime: '1700000000000000000',
+          endTime: null,
+          targetBuckets: 48,
+          query: {
+            id: 'q1',
+            type: 'text',
+            query: { fieldOperator: 'CONTAINS', value: 'boom' },
+          },
+        },
+      })
+    } finally {
+      Math.random = originalRandom
+    }
+
+    const invalidPayloads = [
+      { ...valid, startTime: 1700000000000000000 },
+      { ...valid, startTime: '-1' },
+      { ...valid, endTime: '1.5' },
+      { ...valid, bucketWidthNs: '1e9' },
+      { ...valid, buckets: 'nope' },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0], bucketStart: '' }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0], bucketStart: '123abc' }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0], severityCategory: 'OTHER' }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0], logCount: -1 }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0], errorCount: 1.2 }],
+      },
+    ]
+    for (const payload of invalidPayloads) {
+      stubRpcResult(payload)
+      await expect(telemetryAPI.getLogsOverview()).rejects.toThrow(
+        'The viewer returned an invalid logs overview payload'
+      )
+    }
+  })
 })
