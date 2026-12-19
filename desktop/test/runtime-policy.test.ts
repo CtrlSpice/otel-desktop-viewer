@@ -8,6 +8,8 @@ import {
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
   sameOrigin,
+  shouldOpenInitialWindow,
+  shouldQuitOnLastWindowClosed,
   verifyViewerOriginRequest,
 } from '../src/runtime-policy.ts'
 
@@ -325,4 +327,35 @@ test('verifyViewerOriginRequest validates import-config payloads, cancels non-OK
     }),
     (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
   )
+})
+
+test('ordinary and headless startup create a window without a tray', () => {
+  const createTray = (): never => assert.fail('unexpected tray creation')
+  assert.ok(
+    shouldOpenInitialWindow({ headless: false, startInTray: false, createTray })
+  )
+  assert.ok(
+    shouldOpenInitialWindow({ headless: true, startInTray: true, createTray })
+  )
+})
+
+test('tray startup opens a window only if tray creation fails', () => {
+  const options = { headless: false, startInTray: true }
+  assert.equal(
+    shouldOpenInitialWindow({ ...options, createTray: () => true }),
+    false
+  )
+  assert.equal(
+    shouldOpenInitialWindow({ ...options, createTray: () => false }),
+    true
+  )
+})
+
+test('last window close keeps the app running on macOS or with a tray', () => {
+  for (const platform of ['linux', 'win32'] as const) {
+    assert.equal(shouldQuitOnLastWindowClosed(platform, false), true)
+    assert.equal(shouldQuitOnLastWindowClosed(platform, true), false)
+  }
+  assert.equal(shouldQuitOnLastWindowClosed('darwin', false), false)
+  assert.equal(shouldQuitOnLastWindowClosed('darwin', true), false)
 })

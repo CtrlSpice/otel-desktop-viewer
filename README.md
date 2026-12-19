@@ -33,6 +33,12 @@ brew tap ctrlspice/otel-desktop-viewer
 brew install --cask otel-desktop-viewer
 ```
 
+#### Start in the system tray
+
+Append `--start-in-tray` to your desktop app startup shortcut to collect telemetry without opening a window. Choose **Open Viewer** from the tray menu to open or focus the viewer. Closing the window keeps the collector running. Choose **Quit** to stop the collector and release its ports.
+
+This flag applies only to the desktop app. On Linux, use a desktop environment with system tray support. If the app cannot create the tray icon, it opens the viewer instead.
+
 ### CLI and container options
 
 <details>
