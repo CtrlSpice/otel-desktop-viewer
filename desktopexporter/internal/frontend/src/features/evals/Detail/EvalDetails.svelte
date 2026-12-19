@@ -37,6 +37,7 @@
   } from '../eval-steps'
   import EvalStepIcon from '../EvalStepIcon.svelte'
   import StepTraceLink from '../StepTraceLink.svelte'
+  import ReferencedTracesRow from './ReferencedTracesRow.svelte'
   import SharedPromptValue from './SharedPromptValue.svelte'
   import EvalAnnotationRows from './EvalAnnotationRows.svelte'
   import CompareDetailRunPicker, {
@@ -85,6 +86,7 @@
     readonly id: string
     readonly qualifier?: string
     readonly value: AttributeValue
+    readonly traceId?: string | null
   }
 
   type ErrorEntry = {
@@ -472,14 +474,20 @@
     }
     if (current.kind === 'repeat') {
       return isPresentAttributeValue(current.result.output)
-        ? [{ id: current.result.id, value: current.result.output }]
+        ? [
+            {
+              id: current.result.id,
+              value: current.result.output,
+              traceId: current.result.traceId,
+            },
+          ]
         : []
     }
     const results = current.evalCase.results
     if (results.length === 1) {
       const only = results[0]
       return isPresentAttributeValue(only.output)
-        ? [{ id: only.id, value: only.output }]
+        ? [{ id: only.id, value: only.output, traceId: only.traceId }]
         : []
     }
     return []
@@ -936,6 +944,10 @@
                       clampValue={false}
                       sourceKey={activeSelection}
                     />
+                    <ReferencedTracesRow
+                      output={stepOutput}
+                      excludeTraceId={step.traceId}
+                    />
                   {/if}
 
                   {#if stepPayloadPending}
@@ -1151,6 +1163,10 @@
                     clampValue={false}
                     markdown={true}
                     sourceKey={sourceSel}
+                  />
+                  <ReferencedTracesRow
+                    output={entry.value}
+                    excludeTraceId={entry.traceId}
                   />
                 {/each}
               {/snippet}
@@ -1412,6 +1428,10 @@
           preformatted={true}
           clampValue={false}
           sourceKey={activeSelection}
+        />
+        <ReferencedTracesRow
+          output={toolOutput}
+          excludeTraceId={toolStep.traceId}
         />
       {/if}
 
