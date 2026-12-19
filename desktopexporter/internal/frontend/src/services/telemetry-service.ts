@@ -3,6 +3,8 @@ import type {
   LogSeverityCategory,
   LogsOverview,
   LogsOverviewBucket,
+  MetricsOverview,
+  MetricsOverviewBucket,
   SavedSettings,
   SettingField,
   SettingSource,
@@ -21,6 +23,7 @@ import {
   convertQueryTreeForBackend,
   named,
   type LogsOverviewOptions,
+  type MetricsOverviewWireOptions,
 } from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
@@ -99,12 +102,23 @@ const SETTING_FIELDS: SettingField[] = [
   'blockedValues',
 ]
 
+export type MetricsOverviewOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  query?: QueryNode | null
+}
+
+const DECIMAL_NS_PATTERN = /^[0-9]+$/
+
 function isPlainObject(
   value:
     | DatabaseList
     | DatabaseList['databases'][number]
     | LogsOverview
     | LogsOverviewBucket
+    | MetricsOverview
+    | MetricsOverviewBucket
     | SettingsSnapshot
     | SettingsValues
     | SavedSettings
@@ -129,6 +143,14 @@ function isUnsignedDecimalNs(value: string): boolean {
 
 function isNullableUnsignedDecimalNs(value: string | null): boolean {
   return value === null || isUnsignedDecimalNs(value)
+}
+
+function isDecimalNs(value: string): boolean {
+  return isStringValue(value) && DECIMAL_NS_PATTERN.test(value)
+}
+
+function isNullableDecimalNs(value: string | null): boolean {
+  return value === null || isDecimalNs(value)
 }
 
 function isNonNegativeInteger(value: number): boolean {
@@ -164,6 +186,37 @@ function validateLogsOverview(raw: LogsOverview): LogsOverview {
     !raw.buckets.every(isLogsOverviewBucket)
   ) {
     throw new Error('The viewer returned an invalid logs overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    buckets: raw.buckets,
+  }
+}
+
+function isMetricsOverviewBucket(entry: MetricsOverviewBucket): boolean {
+  return (
+    isPlainObject(entry) &&
+    isDecimalNs(entry.bucketStart) &&
+    isStringValue(entry.serviceIdentity) &&
+    isStringValue(entry.serviceName) &&
+    isStringValue(entry.serviceNamespace) &&
+    isNonNegativeInteger(entry.metricCount) &&
+    isNonNegativeInteger(entry.datapointCount)
+  )
+}
+
+function validateMetricsOverview(raw: MetricsOverview): MetricsOverview {
+  if (
+    !isPlainObject(raw) ||
+    !isNullableDecimalNs(raw.startTime) ||
+    !isNullableDecimalNs(raw.endTime) ||
+    !isNullableDecimalNs(raw.bucketWidthNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isMetricsOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid metrics overview payload')
   }
   return {
     startTime: raw.startTime,
@@ -473,5 +526,30 @@ export let telemetryAPI = {
       signal
     )
     return validateLogsOverview(raw)
+  },
+
+  getMetricsOverview: async (
+    options: {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: QueryNode | null
+    } = {},
+    signal?: AbortSignal
+  ): Promise<MetricsOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions: MetricsOverviewWireOptions =
+      query !== undefined
+        ? {
+            ...plainOptions,
+            query: query ? convertQueryTreeForBackend(query) : null,
+          }
+        : plainOptions
+    const raw = await callRPC<MetricsOverview>(
+      'getMetricsOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return validateMetricsOverview(raw)
   },
 }

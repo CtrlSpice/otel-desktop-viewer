@@ -38,6 +38,7 @@ var MethodParamNames = map[string][]string{
 	"getHomeOverview":        {"options"},
 	"getTracesOverview":      {"options"},
 	"getLogsOverview":        {"options"},
+	"getMetricsOverview":     {"options"},
 	"searchTraceSummaries":   {"startTime", "endTime", "query", "limit", "sort"},
 	"getTraceView":           {"traceId", "query", "spanIds", "columns"},
 	"getTraceColumnPreviews": {"traceId", "columns"},

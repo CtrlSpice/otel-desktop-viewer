@@ -747,6 +747,22 @@ export type MetricStats = {
   lastReceived: bigint | null
 }
 
+export type MetricsOverviewBucket = {
+  bucketStart: string
+  serviceIdentity: string
+  serviceName: string
+  serviceNamespace: string
+  metricCount: number
+  datapointCount: number
+}
+
+export type MetricsOverview = {
+  startTime: string | null
+  endTime: string | null
+  bucketWidthNs: string | null
+  buckets: MetricsOverviewBucket[]
+}
+
 export type EvalStats = {
   runCount: number
   caseCount: number

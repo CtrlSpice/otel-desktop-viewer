@@ -65,7 +65,7 @@ test('Home selection, map, telemetry and workspace links share the submitted que
           yMaxNs: null,
           buckets: [],
         }
-      if (method === 'getLogsOverview')
+      if (method === 'getLogsOverview' || method === 'getMetricsOverview')
         return {
           startTime: null,
           endTime: null,

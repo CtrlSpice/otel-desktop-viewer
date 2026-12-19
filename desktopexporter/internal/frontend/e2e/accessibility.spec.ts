@@ -120,12 +120,23 @@ async function interceptRpc(page: Page): Promise<void> {
                     buckets: [],
                   },
                 }
-            : request.method === 'discoverTelemetry'
-              ? {
-                  jsonrpc: '2.0',
-                  id: request.id,
-                  result: { rows: [], truncated: false },
-                }
+              : request.method === 'getMetricsOverview'
+                ? {
+                    jsonrpc: '2.0',
+                    id: request.id,
+                    result: {
+                      startTime: null,
+                      endTime: null,
+                      bucketWidthNs: null,
+                      buckets: [],
+                    },
+                  }
+                : request.method === 'discoverTelemetry'
+                  ? {
+                      jsonrpc: '2.0',
+                      id: request.id,
+                      result: { rows: [], truncated: false },
+                    }
               : EMPTY_LIST_METHODS.has(request.method)
                 ? { jsonrpc: '2.0', id: request.id, result: [] }
                 : {

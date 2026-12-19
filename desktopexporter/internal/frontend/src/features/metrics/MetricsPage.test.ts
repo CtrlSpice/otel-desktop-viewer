@@ -40,6 +40,7 @@ vi.mock('@/services/files/export-service', () => ({
 const {
   searchMetricSummaries,
   getStats,
+  getMetricsOverview,
   getMetricView,
   getMetric,
   getMetricSeries,
@@ -50,6 +51,7 @@ const {
 } = vi.hoisted(() => ({
   searchMetricSummaries: vi.fn(),
   getStats: vi.fn(),
+  getMetricsOverview: vi.fn(),
   getMetricView: vi.fn(),
   getMetric: vi.fn(),
   getMetricSeries: vi.fn(),
@@ -68,6 +70,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       ...actual.telemetryAPI,
       searchMetricSummaries,
       getStats,
+      getMetricsOverview,
       getMetricView,
       getMetric,
       getMetricSeries,
@@ -211,6 +214,13 @@ beforeEach(() => {
   vi.mocked(readOTLPText).mockResolvedValue('{"asInt":"9007199254740993"}')
   searchMetricSummaries.mockReset()
   getStats.mockReset()
+  getMetricsOverview.mockReset()
+  getMetricsOverview.mockResolvedValue({
+    startTime: null,
+    endTime: null,
+    bucketWidthNs: null,
+    buckets: [],
+  })
   getMetricView.mockReset()
   getMetric.mockReset()
   getMetricSeries.mockReset()
@@ -3248,6 +3258,153 @@ describe('MetricsPage raw series fetching', () => {
     await user.click(section.querySelector('summary')!)
     await waitFor(() =>
       expect(section).toHaveAttribute('data-detail-group', 'open')
+    )
+  })
+})
+
+describe('MetricsPage overview', () => {
+  afterEach(() => {
+    localStorage.removeItem('odv.overviewOpen')
+  })
+
+  it('hides overview chrome when zero metrics are stored and there is no query or error', async () => {
+    localStorage.setItem('odv.overviewOpen', 'true')
+    searchMetricSummaries.mockResolvedValue([])
+    getStats.mockResolvedValue({
+      ...makeStats(),
+      metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+    })
+    getMetricsOverview.mockResolvedValue({
+      startTime: null,
+      endTime: null,
+      bucketWidthNs: null,
+      buckets: [],
+    })
+    setTestUrl('/metrics')
+    renderWithContexts(MetricsPage)
+    await screen.findByText('No metrics in this time range')
+    expect(
+      screen.queryByRole('region', { name: 'Metrics overview' })
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Overview' })).toBeNull()
+  })
+
+  it('renders beeswarm overview with legend, tooltip, toggle persistence, and drag-to-zoom', async () => {
+    localStorage.setItem('odv.overviewOpen', 'true')
+    searchMetricSummaries.mockResolvedValue([makeSummary('Gauge')])
+    getStats.mockResolvedValue(makeStats())
+    getMetricsOverview.mockResolvedValue({
+      startTime: '1700000000000000000',
+      endTime: '1700000120000000000',
+      bucketWidthNs: '60000000000',
+      buckets: [
+        {
+          bucketStart: '1700000000000000000',
+          serviceIdentity: 'svc-api',
+          serviceName: 'checkout-api',
+          serviceNamespace: 'prod',
+          metricCount: 2,
+          datapointCount: 9,
+        },
+        {
+          bucketStart: '1700000060000000000',
+          serviceIdentity: 'svc-worker',
+          serviceName: 'billing-worker',
+          serviceNamespace: '',
+          metricCount: 1,
+          datapointCount: 3,
+        },
+      ],
+    })
+    setTestUrl('/metrics')
+    const { container } = renderWithContexts(MetricsPage)
+
+    const region = await screen.findByRole('region', {
+      name: 'Metrics overview',
+    })
+    expect(
+      within(region).getByRole('button', { name: /checkout-api \[9\]/i })
+    ).toBeInTheDocument()
+    expect(
+      within(region).getByRole('button', { name: /billing-worker \[3\]/i })
+    ).toBeInTheDocument()
+
+    const svg = region.querySelector('svg.overview-bubble__svg')!
+    expect(svg).toHaveAttribute('role', 'group')
+
+    const bubble = region.querySelector(
+      '[data-bubble-id="svc-api:1700000000000000000"]'
+    )!
+    await fireEvent.focus(bubble)
+    const tip = screen.getByRole('tooltip')
+    expect(tip).toHaveTextContent('checkout-api')
+    expect(tip).toHaveTextContent('prod')
+    expect(tip).toHaveTextContent('2 metrics')
+    expect(tip).toHaveTextContent('9 datapoints')
+
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 560,
+      bottom: 116,
+      width: 560,
+      height: 116,
+      toJSON: () => ({}),
+    })
+    const surface = region.querySelector('.overview-bubble__brush-surface')!
+    await fireEvent.pointerDown(surface, {
+      button: 0,
+      pointerId: 1,
+      clientX: 120,
+    })
+    await fireEvent.pointerMove(surface, { pointerId: 1, clientX: 320 })
+    await fireEvent.pointerUp(surface, { pointerId: 1, clientX: 320 })
+    await waitFor(() =>
+      expect(getMetricsOverview.mock.calls.length).toBeGreaterThanOrEqual(2)
+    )
+
+    const toggle = screen.getByRole('button', { name: 'Overview' })
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    expect(localStorage.getItem('odv.overviewOpen')).toBe('false')
+    expect(
+      screen.queryByRole('region', { name: 'Metrics overview' })
+    ).toBeNull()
+    expect(container.querySelector('.overview-bubble')).toBeNull()
+  })
+
+  it('shows overview section with error and retry when getMetricsOverview fails on an empty store', async () => {
+    localStorage.setItem('odv.overviewOpen', 'true')
+    searchMetricSummaries.mockResolvedValue([])
+    getStats.mockResolvedValue({
+      ...makeStats(),
+      metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+    })
+    getMetricsOverview.mockRejectedValueOnce(new Error('boom'))
+    setTestUrl('/metrics')
+    renderWithContexts(MetricsPage)
+
+    const region = await screen.findByRole('region', {
+      name: 'Metrics overview',
+    })
+    expect(
+      within(region).getByText('Could not load the metrics overview.')
+    ).toBeInTheDocument()
+
+    getMetricsOverview.mockResolvedValueOnce({
+      startTime: null,
+      endTime: null,
+      bucketWidthNs: null,
+      buckets: [],
+    })
+    await fireEvent.click(within(region).getByRole('button', { name: 'Retry' }))
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('region', { name: 'Metrics overview' })
+      ).toBeNull()
     )
   })
 })

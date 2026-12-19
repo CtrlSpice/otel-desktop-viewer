@@ -497,6 +497,7 @@ func TestOpenRPCSchemasMatchPopulatedWireResults(t *testing.T) {
 		{"getHomeOverview", []any{map[string]any{"targetBuckets": 24}}},
 		{"getTracesOverview", []any{map[string]any{"targetBuckets": 24}}},
 		{"getLogsOverview", []any{map[string]any{"targetBuckets": 24}}},
+		{"getMetricsOverview", []any{map[string]any{"targetBuckets": 24}}},
 		{"getStats", []any{}},
 		{"getTraceSpanCount", []any{testOpenRPCTraceID}},
 		// Mutations run last against this test-owned store only.
@@ -701,6 +702,13 @@ func TestOpenRPCCapsAndQueryValidation(t *testing.T) {
 	}
 	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, deep}))
 	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
+
+	doc := apidoc.OpenRPCDocument()
+	for _, method := range doc["methods"].([]apidoc.RPCMethodDescription) {
+		if method.Name == "getMetricsOverview" {
+			assert.Contains(t, method.Errors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
+		}
+	}
 }
 
 func TestOpenRPCSplitsTraceColumnFromLogColumn(t *testing.T) {
