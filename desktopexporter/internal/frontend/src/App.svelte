@@ -221,8 +221,8 @@
   {#key changes.sessionKey}
     {#if Page === HomePage}
       <HomePage importFailures={allImportFailures}>
-        {#snippet importContent()}
-          <ImportFiles onFiles={handleImportFiles} />
+        {#snippet importContent(variant = 'compact')}
+          <ImportFiles {variant} onFiles={handleImportFiles} />
         {/snippet}
       </HomePage>
     {:else}

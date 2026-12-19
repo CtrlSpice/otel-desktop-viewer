@@ -121,6 +121,11 @@ describe('AssociatedTrace', () => {
       '0000000000000001'
     )
     expect(within(link).getByText('database')).toHaveClass('text-subtle')
+    expect(link).toHaveClass('signal-row--correlated')
+    const gutters = link.querySelectorAll('.signal-row__gutter')
+    expect(gutters).toHaveLength(2)
+    expect(gutters[0]!.querySelector('svg')).not.toBeNull()
+    expect(gutters[1]!.querySelector('.rounded-full')).not.toBeNull()
     expect(within(link).getByText('[error]')).toBeVisible()
     expect(within(link).getByText('span')).toHaveClass('text-secondary')
     expect(link).not.toHaveTextContent('1 span')
@@ -271,6 +276,11 @@ describe('AssociatedTrace', () => {
     })
     expect(await screen.findByText('[unavailable]')).toBeVisible()
     expect(screen.getByText('Trace unavailable')).toBeVisible()
+    const unavailableRow = document.querySelector('.signal-row--unavailable')!
+    expect(unavailableRow).toHaveClass('signal-row--correlated')
+    expect(
+      unavailableRow.querySelector('.signal-row__gutter--muted svg')
+    ).not.toBeNull()
     expect(screen.queryByText('Start:')).toBeNull()
     expect(screen.queryAllByRole('link')).toHaveLength(0)
     expect(screen.getByTitle(summary.traceId)).toBeVisible()

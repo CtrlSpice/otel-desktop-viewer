@@ -1,16 +1,15 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import type { LogSummary } from '@/types/api-types'
   import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
-  import { LogIcon } from '@/icons'
-  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
 
   type Props = {
     log: LogSummary
     selected?: boolean
-    showLogBadge?: boolean
+    leadingIcon?: Snippet
     offset?: string
     onclick?: (id: string) => void
     href?: string
@@ -25,7 +24,7 @@
   let {
     log,
     selected = false,
-    showLogBadge = false,
+    leadingIcon,
     offset,
     onclick,
     href,
@@ -34,56 +33,67 @@
 
   let serviceTitle = $derived(log.serviceName?.trim() || '(unknown service)')
   let bodyPreview = $derived((log.bodyPreview ?? '').trim())
-  let displayTitle = $derived(activity?.name || serviceTitle)
+  let eventName = $derived((log.eventName ?? '').trim())
+  let displayTitle = $derived(
+    activity?.name?.trim() || bodyPreview || eventName || serviceTitle
+  )
+  let showEventName = $derived(
+    Boolean(!activity?.source && eventName && eventName !== displayTitle)
+  )
 </script>
+
+{#snippet serviceDot()}
+  <ServiceDot service={log.serviceName ?? ''} />
+{/snippet}
+
+{#snippet offsetEnd()}
+  <span class="shrink-0 whitespace-nowrap text-subtle tabular-nums">
+    {offset}
+  </span>
+{/snippet}
 
 <SignalCard
   id={log.logRef}
   {selected}
-  wrapTitle
-  title={activity ? `${displayTitle} · ${serviceTitle}` : serviceTitle}
-  description={bodyPreview && bodyPreview !== activity?.name
-    ? bodyPreview
-    : undefined}
-  singleLineDescription
+  title={displayTitle}
+  {leadingIcon}
+  subtitleIcon={leadingIcon ? serviceDot : undefined}
+  dateEnd={offset ? offsetEnd : undefined}
   {onclick}
   {href}
 >
-  {#snippet date()}<SignalDate
-      label="Recorded"
-      timestamp={log.timestamp}
-      suffix={offset ? `(${offset})` : undefined}
-    />{/snippet}
-  {#snippet titleContent()}
-    <span
-      class="inline-flex max-w-full flex-wrap items-center gap-x-2 text-base-content"
-    >
-      <ServiceDot service={log.serviceName ?? ''} />
-      <span class="truncate">{displayTitle}</span>
-      {#if showLogBadge}
-        {@const badgeLabel = activity && log.eventName ? 'Log event' : 'Log'}
-        <span
-          class="inline-flex shrink-0 items-center text-muted"
-          use:floatingTooltip={badgeLabel}
-        >
-          <LogIcon width={14} height={14} aria-hidden="true" />
-          <span class="sr-only">{badgeLabel}</span>
-        </span>
+  {#snippet subtitleContent()}
+    <div class="log-card__service">
+      {#if !leadingIcon}
+        <ServiceDot service={log.serviceName ?? ''} />
+      {/if}
+      <span class="min-w-0 truncate text-subtle" title={serviceTitle}>
+        {serviceTitle}
+      </span>
+      {#if activity?.toolError}
+        <span class="shrink-0 text-subtle">· Tool error</span>
       {/if}
       {#if activity?.source}
-        <span class="shrink-0 text-sm text-subtle" aria-hidden="true">·</span>
         <span
-          class="shrink-0 text-sm text-secondary"
+          class="ml-auto shrink-0 text-secondary"
           title={activity.description}
         >
           {activity.source}
         </span>
+      {:else if showEventName}
+        <span
+          class="ml-auto max-w-[60%] shrink-0 truncate text-secondary"
+          title={eventName}
+        >
+          {eventName}
+        </span>
       {/if}
-      {#if activity?.toolError}<span class="shrink-0 text-sm">
-          · Tool error
-        </span>{/if}
-    </span>
+    </div>
   {/snippet}
+  {#snippet date()}<SignalDate
+      label="Recorded"
+      timestamp={log.timestamp}
+    />{/snippet}
   {#snippet badge()}
     <SignalBadges
       signal="log"
@@ -92,3 +102,13 @@
     />
   {/snippet}
 </SignalCard>
+
+<style lang="postcss">
+  @reference "../../app.css";
+
+  .log-card__service {
+    @apply flex min-w-0 items-center text-sm;
+    min-height: var(--signal-card-row-h);
+    gap: var(--header-gap);
+  }
+</style>

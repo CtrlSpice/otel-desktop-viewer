@@ -6,6 +6,19 @@ export type LogSortColumn =
   'timestamp' | 'severity' | 'service' | 'body' | 'name'
 export type LogSortDirection = 'asc' | 'desc'
 export const LOG_SEVERITY_MIN_WIDTH = 160
+export const TRACE_CONTEXT_COLUMN_ID = 'traceContext'
+
+const TRACE_ID_COLUMN: LogColumn = {
+  source: 'log',
+  kind: 'field',
+  key: 'traceId',
+}
+const SPAN_ID_COLUMN: LogColumn = {
+  source: 'log',
+  kind: 'field',
+  key: 'spanId',
+}
+const LEGACY_TRACE_KEYS = new Set(['traceId', 'spanId'])
 
 export type LogColumnOption = {
   id: string
@@ -15,7 +28,16 @@ export type LogColumnOption = {
   target: DetailFieldTarget
   sort?: LogSortColumn
   projection?: LogColumn
-  identifier?: boolean
+  projections?: readonly LogColumn[]
+}
+
+const TRACE_CONTEXT_COLUMN: LogColumnOption = {
+  id: TRACE_CONTEXT_COLUMN_ID,
+  key: 'Trace context',
+  source: 'Log',
+  min: 320,
+  target: { source: 'log', key: 'traceId', kind: 'field' },
+  projections: [TRACE_ID_COLUMN, SPAN_ID_COLUMN],
 }
 
 export const LOG_COLUMNS: LogColumnOption[] = [
@@ -51,6 +73,7 @@ export const LOG_COLUMNS: LogColumnOption[] = [
     min: 160,
     target: { source: 'log', key: 'eventName', kind: 'field' },
   },
+  TRACE_CONTEXT_COLUMN,
   {
     id: 'body',
     sort: 'body',
@@ -68,8 +91,6 @@ const FIELD_KEYS: Record<LogColumn['source'], readonly string[]> = {
     'observedTimeUnixNano',
     'severityText',
     'severityNumber',
-    'traceId',
-    'spanId',
     'eventName',
     'body',
     'flags',
@@ -91,10 +112,6 @@ function optionFor(column: LogColumn): LogColumnOption {
       option.target.key === column.key
   )
   if (existing) return existing
-  const identifier =
-    column.kind === 'field' &&
-    column.source === 'log' &&
-    ['traceId', 'spanId'].includes(column.key)
   return {
     id: logColumnID(column),
     key: column.key,
@@ -102,12 +119,9 @@ function optionFor(column: LogColumn): LogColumnOption {
     min:
       column.key === 'timeUnixNano' || column.key === 'observedTimeUnixNano'
         ? 240
-        : identifier
-          ? 180
-          : 160,
+        : 160,
     target: column,
     projection: column,
-    identifier,
   }
 }
 
@@ -130,6 +144,9 @@ function columnFromID(id: string): LogColumnOption | null {
     const parts: unknown = JSON.parse(id)
     if (!isSavedColumn(parts)) return null
     const [kind, source, key] = parts
+    // Map legacy standalone traceId/spanId selections to the paired column.
+    if (kind === 'field' && source === 'log' && LEGACY_TRACE_KEYS.has(key))
+      return TRACE_CONTEXT_COLUMN
     if (kind === 'field' && !FIELD_KEYS[source].includes(key)) return null
     return optionFor({ kind, source, key })
   } catch {
@@ -179,10 +196,54 @@ export function logColumnLabel(column: LogColumnOption): string {
 }
 
 export function logColumnRequests(selected: string[]): LogColumn[] {
-  return selected.flatMap(id => {
+  const seen = new Set<string>()
+  const requests: LogColumn[] = []
+  for (const id of selected) {
     const column = columnFromID(id)
-    return column?.projection ? [column.projection] : []
-  })
+    const columns =
+      column?.projections ?? (column?.projection ? [column.projection] : [])
+    for (const item of columns) {
+      const key = logColumnID(item)
+      if (seen.has(key)) continue
+      seen.add(key)
+      requests.push(item)
+    }
+  }
+  return requests
+}
+
+export type LogTraceContextCell =
+  | { status: 'missing' }
+  | { status: 'empty' }
+  | { status: 'linked'; traceId: string; spanId: string | null; text: string }
+  | { status: 'span-only'; spanId: string; text: string }
+
+export function logTraceContext(log: LogTableRow): LogTraceContextCell {
+  const traceValue = log.columnValues?.find(
+    value =>
+      value.source === 'log' &&
+      value.kind === 'field' &&
+      value.key === 'traceId'
+  )
+  const spanValue = log.columnValues?.find(
+    value =>
+      value.source === 'log' && value.kind === 'field' && value.key === 'spanId'
+  )
+  if (!traceValue || !spanValue) return { status: 'missing' }
+  const traceId = traceValue.present ? traceValue.preview.trim() : ''
+  const spanId = spanValue.present ? spanValue.preview.trim() : ''
+  if (traceId) {
+    return {
+      status: 'linked',
+      traceId,
+      spanId: spanId || null,
+      text: spanId ? `${traceId} / ${spanId}` : traceId,
+    }
+  }
+  if (spanId) {
+    return { status: 'span-only', spanId, text: spanId }
+  }
+  return { status: 'empty' }
 }
 
 export function logColumnCell(log: LogTableRow, column: LogColumnOption) {
@@ -225,6 +286,8 @@ export function loadLogColumns(): string[] {
     /* Defaults remain usable when storage is unavailable. */
   }
   return LOG_COLUMNS.flatMap(column =>
-    column.id === 'name' ? [] : [column.id]
+    column.id === 'name' || column.id === TRACE_CONTEXT_COLUMN_ID
+      ? []
+      : [column.id]
   )
 }

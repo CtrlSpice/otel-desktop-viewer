@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { Download01Icon } from '@hugeicons/core-free-icons'
+  import { Download01Icon, TestTube01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
@@ -625,6 +625,14 @@
   )
 </script>
 
+{#snippet evalIcon()}<HugeiconsIcon
+    icon={TestTube01Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />{/snippet}
+
 <div
   bind:this={panelEl}
   class="eval-detail-panel"
@@ -632,7 +640,13 @@
 >
   {#if !displayedSelection}
     {#if error}
-      <PaneHeader pill mode="title" title="Details" ariaLabel={regionLabel} />
+      <PaneHeader
+        pill
+        mode="title"
+        title="Details"
+        leading={evalIcon}
+        ariaLabel={regionLabel}
+      />
       <div
         class="flex items-center justify-between gap-2 p-4 text-sm text-error"
         role="alert"
@@ -657,6 +671,7 @@
       {#snippet runSummarySection()}
         <DetailBubble
           label={evalRunDisplayName(run)}
+          icon={evalIcon}
           layoutKey="Run"
           initialOpen={true}
         >
@@ -688,7 +703,13 @@
         sections={[{ id: 'run', content: runSummarySection }]}
       />
     {:else}
-      <PaneHeader pill mode="title" title="Details" ariaLabel={regionLabel} />
+      <PaneHeader
+        pill
+        mode="title"
+        title="Details"
+        leading={evalIcon}
+        ariaLabel={regionLabel}
+      />
       {#if !loading}
         <p class="eval-details__empty">
           Select a test case or step to view details
@@ -778,6 +799,7 @@
     {#snippet mainDetailSection()}
       <DetailBubble
         label={primaryHeadingLabel}
+        icon={evalIcon}
         layoutKey={activeSelection.kind === 'step' ? 'Step' : 'Result'}
         labelSuffix={headerSuffixText !== null ? detailMetaLeft : undefined}
         titleAction={hasComparePicker ? detailRunPicker : undefined}

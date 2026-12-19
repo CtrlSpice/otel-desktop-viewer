@@ -38,6 +38,7 @@ const EMPTY_LIST_METHODS = new Set([
   'getMetricAttributeDefinitions',
   'searchTraceSummaries',
   'searchMetricSummaries',
+  'searchLogSummaries',
   'getTraceLogSummaries',
 ])
 
@@ -83,6 +84,35 @@ const NATIVE_NEUTRALS = {
   'madoromi-fuyu-yoru': ['#bec3db', '#7e8294'],
 } as const
 
+const POPULATED_HOME_SERVICE = {
+  serviceName: 'checkout',
+  serviceNamespace: '',
+  serviceNameKind: 'string',
+  serviceNamespaceKind: 'string',
+  serviceIdentity: JSON.stringify([{ kind: 'string', value: 'checkout' }]),
+  traceCount: 1,
+  spanCount: 1,
+  errorSpanCount: 0,
+  logCount: 0,
+  errorLogCount: 0,
+  logSeverityCounts: {},
+  metricCount: 0,
+  dataPointCount: 0,
+  exemplarCount: 0,
+  lastSeen: null,
+}
+
+const POPULATED_HOME_STATS = {
+  ...EMPTY_STATS,
+  traces: {
+    traceCount: 1,
+    spanCount: 1,
+    serviceCount: 1,
+    errorCount: 0,
+    lastReceived: null,
+  },
+}
+
 async function interceptRpc(page: Page): Promise<void> {
   await page.route('**/api/import-config', route =>
     route.fulfill({ json: { otlpHttpPort: 4318 } })
@@ -90,28 +120,75 @@ async function interceptRpc(page: Page): Promise<void> {
   await routeTelemetry(page, async route => {
     // SAFETY: This page's /rpc requests come from callRPC, which supplies a
     // numeric request-correlation id and a string method.
-    const request = route.request().postDataJSON() as RpcRequest
+    const request = route.request().postDataJSON() as RpcRequest & {
+      params?: { options?: { kind?: string } }
+    }
     const response =
       request.method === 'getStats'
-        ? { jsonrpc: '2.0', id: request.id, result: EMPTY_STATS }
+        ? { jsonrpc: '2.0', id: request.id, result: POPULATED_HOME_STATS }
         : request.method === 'getServiceCount'
-          ? { jsonrpc: '2.0', id: request.id, result: 0 }
-          : request.method === 'discoverTelemetry'
+          ? { jsonrpc: '2.0', id: request.id, result: 1 }
+          : request.method === 'getTracesOverview'
             ? {
                 jsonrpc: '2.0',
                 id: request.id,
-                result: { rows: [], truncated: false },
+                result: {
+                  startTime: null,
+                  endTime: null,
+                  bucketWidthNs: null,
+                  yMinNs: null,
+                  yMaxNs: null,
+                  buckets: [],
+                },
               }
-            : EMPTY_LIST_METHODS.has(request.method)
-              ? { jsonrpc: '2.0', id: request.id, result: [] }
-              : {
+            : request.method === 'getLogsOverview'
+              ? {
                   jsonrpc: '2.0',
                   id: request.id,
-                  error: {
-                    code: -32601,
-                    message: `No accessibility-test fixture for ${request.method}`,
+                  result: {
+                    startTime: null,
+                    endTime: null,
+                    bucketWidthNs: null,
+                    buckets: [],
                   },
                 }
+              : request.method === 'getMetricsOverview'
+                ? {
+                    jsonrpc: '2.0',
+                    id: request.id,
+                    result: {
+                      startTime: null,
+                      endTime: null,
+                      bucketWidthNs: null,
+                      buckets: [],
+                    },
+                  }
+                : request.method === 'discoverTelemetry'
+                  ? request.params?.options?.kind === 'services'
+                    ? {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        result: {
+                          rows: [[POPULATED_HOME_SERVICE]],
+                          truncated: false,
+                          totals: { home: 1, traces: 1, metrics: 0, logs: 0 },
+                        },
+                      }
+                    : {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        result: { rows: [], truncated: false },
+                      }
+                  : EMPTY_LIST_METHODS.has(request.method)
+                    ? { jsonrpc: '2.0', id: request.id, result: [] }
+                    : {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        error: {
+                          code: -32601,
+                          message: `No accessibility-test fixture for ${request.method}`,
+                        },
+                      }
 
     await route.fulfill({
       status: 200,
@@ -891,6 +968,9 @@ test.describe('home page accessibility', () => {
       )
     })
     const scan = await new AxeBuilder({ page })
+      // Native Usuzumi 1 subtle role on selected highlight-med is documented at 3.88:1 above.
+      .exclude('.signal-row--selected .badge-count')
+      .exclude('.signal-row--selected .signal-date__label')
       .withTags([
         'wcag2a',
         'wcag2aa',
@@ -1577,7 +1657,7 @@ test.describe('home page accessibility', () => {
               counterStyle.fontWeight === '400' &&
               counterStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
               counterStyle.borderWidth === '0px' &&
-              /^Stored (services|traces|metrics|logs|evals): \[0\]$/.test(
+              /^Stored (services|traces|metrics|logs|evals): \[\d+\]$/.test(
                 counter.textContent?.trim() ?? ''
               ),
             centred:

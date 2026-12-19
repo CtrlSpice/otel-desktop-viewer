@@ -1,5 +1,10 @@
 import type {
   DatabaseList,
+  LogSeverityCategory,
+  LogsOverview,
+  LogsOverviewBucket,
+  MetricsOverview,
+  MetricsOverviewBucket,
   SavedSettings,
   SettingField,
   SettingSource,
@@ -7,9 +12,19 @@ import type {
   SettingsSources,
   SettingsValues,
   Stats,
+  TracesOverview,
+  TracesOverviewBucket,
 } from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
-import { callAppAPI, callRPC } from './telemetry-request'
+import type { QueryNode } from '@/search/model'
+import {
+  callAppAPI,
+  callRPC,
+  convertQueryTreeForBackend,
+  named,
+  type LogsOverviewOptions,
+  type MetricsOverviewWireOptions,
+} from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
@@ -87,16 +102,128 @@ const SETTING_FIELDS: SettingField[] = [
   'blockedValues',
 ]
 
+export type MetricsOverviewOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  query?: QueryNode | null
+}
+
+const DECIMAL_NS_PATTERN = /^[0-9]+$/
+
 function isPlainObject(
   value:
     | DatabaseList
     | DatabaseList['databases'][number]
+    | LogsOverview
+    | LogsOverviewBucket
+    | MetricsOverview
+    | MetricsOverviewBucket
     | SettingsSnapshot
     | SettingsValues
     | SavedSettings
     | SettingsSources
 ): boolean {
   return Object.prototype.toString.call(value) === '[object Object]'
+}
+
+const UNSIGNED_DECIMAL_NS_PATTERN = /^[0-9]+$/
+const LOG_SEVERITY_CATEGORIES: readonly LogSeverityCategory[] = [
+  'FATAL',
+  'ERROR',
+  'WARN',
+  'INFO',
+  'DEBUG',
+  'TRACE',
+]
+
+function isUnsignedDecimalNs(value: string): boolean {
+  return isStringValue(value) && UNSIGNED_DECIMAL_NS_PATTERN.test(value)
+}
+
+function isNullableUnsignedDecimalNs(value: string | null): boolean {
+  return value === null || isUnsignedDecimalNs(value)
+}
+
+function isDecimalNs(value: string): boolean {
+  return isStringValue(value) && DECIMAL_NS_PATTERN.test(value)
+}
+
+function isNullableDecimalNs(value: string | null): boolean {
+  return value === null || isDecimalNs(value)
+}
+
+function isNonNegativeInteger(value: number): boolean {
+  return Number.isInteger(value) && value >= 0
+}
+
+function isLogSeverityCategory(
+  value: LogSeverityCategory
+): value is LogSeverityCategory {
+  return LOG_SEVERITY_CATEGORIES.includes(value)
+}
+
+function isLogsOverviewBucket(bucket: LogsOverviewBucket): boolean {
+  return (
+    isPlainObject(bucket) &&
+    isUnsignedDecimalNs(bucket.bucketStart) &&
+    isStringValue(bucket.serviceIdentity) &&
+    isStringValue(bucket.serviceName) &&
+    isStringValue(bucket.serviceNamespace) &&
+    isLogSeverityCategory(bucket.severityCategory) &&
+    isNonNegativeInteger(bucket.logCount) &&
+    isNonNegativeInteger(bucket.errorCount)
+  )
+}
+
+function validateLogsOverview(raw: LogsOverview): LogsOverview {
+  if (
+    !isPlainObject(raw) ||
+    !isNullableUnsignedDecimalNs(raw.startTime) ||
+    !isNullableUnsignedDecimalNs(raw.endTime) ||
+    !isNullableUnsignedDecimalNs(raw.bucketWidthNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isLogsOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid logs overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    buckets: raw.buckets,
+  }
+}
+
+function isMetricsOverviewBucket(entry: MetricsOverviewBucket): boolean {
+  return (
+    isPlainObject(entry) &&
+    isDecimalNs(entry.bucketStart) &&
+    isStringValue(entry.serviceIdentity) &&
+    isStringValue(entry.serviceName) &&
+    isStringValue(entry.serviceNamespace) &&
+    isNonNegativeInteger(entry.metricCount) &&
+    isNonNegativeInteger(entry.datapointCount)
+  )
+}
+
+function validateMetricsOverview(raw: MetricsOverview): MetricsOverview {
+  if (
+    !isPlainObject(raw) ||
+    !isNullableDecimalNs(raw.startTime) ||
+    !isNullableDecimalNs(raw.endTime) ||
+    !isNullableDecimalNs(raw.bucketWidthNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isMetricsOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid metrics overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    buckets: raw.buckets,
+  }
 }
 
 function isStringValue(value: string): boolean {
@@ -219,6 +346,55 @@ function validateDatabaseList(list: DatabaseList): DatabaseList {
   return list
 }
 
+function isNonNegativeCount(value: number): boolean {
+  return Number.isInteger(value) && value >= 0
+}
+
+function isDecimalNanoseconds(value: string): boolean {
+  return isStringValue(value) && /^[0-9]+$/.test(value)
+}
+
+function isNullableDecimalNanoseconds(value: string | null): boolean {
+  return value === null || isDecimalNanoseconds(value)
+}
+
+function isTracesOverviewBucket(bucket: TracesOverviewBucket): boolean {
+  return (
+    Object.prototype.toString.call(bucket) === '[object Object]' &&
+    isDecimalNanoseconds(bucket.bucketStart) &&
+    isStringValue(bucket.serviceIdentity) &&
+    isStringValue(bucket.serviceName) &&
+    isStringValue(bucket.serviceNamespace) &&
+    isNonNegativeCount(bucket.traceCount) &&
+    isNonNegativeCount(bucket.errorCount) &&
+    isNullableDecimalNanoseconds(bucket.medianDurationNs) &&
+    isNullableDecimalNanoseconds(bucket.maxDurationNs)
+  )
+}
+
+function validateTracesOverview(raw: TracesOverview): TracesOverview {
+  if (
+    Object.prototype.toString.call(raw) !== '[object Object]' ||
+    !isNullableDecimalNanoseconds(raw.startTime) ||
+    !isNullableDecimalNanoseconds(raw.endTime) ||
+    !isNullableDecimalNanoseconds(raw.bucketWidthNs) ||
+    !isNullableDecimalNanoseconds(raw.yMinNs) ||
+    !isNullableDecimalNanoseconds(raw.yMaxNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isTracesOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid traces overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    yMinNs: raw.yMinNs,
+    yMaxNs: raw.yMaxNs,
+    buckets: raw.buckets,
+  }
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
@@ -303,5 +479,77 @@ export let telemetryAPI = {
   getStats: async (signal?: AbortSignal): Promise<Stats> => {
     const rawData = await callRPC<JsonStats>('getStats', undefined, signal)
     return statsFromJSON(rawData)
+  },
+
+  getTracesOverview: async (
+    options: {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: QueryNode | null
+    } = {},
+    signal?: AbortSignal
+  ): Promise<TracesOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions =
+      query === undefined
+        ? plainOptions
+        : {
+            ...plainOptions,
+            query: query ? convertQueryTreeForBackend(query) : null,
+          }
+    const raw = await callRPC<TracesOverview>(
+      'getTracesOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return validateTracesOverview(raw)
+  },
+
+  getLogsOverview: async (
+    options: LogsOverviewOptions = {},
+    signal?: AbortSignal
+  ): Promise<LogsOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions = {
+      ...plainOptions,
+      query:
+        query === undefined
+          ? undefined
+          : query === null
+            ? null
+            : convertQueryTreeForBackend(query),
+    }
+    const raw = await callRPC<LogsOverview>(
+      'getLogsOverview',
+      named({ options: named(wireOptions) }),
+      signal
+    )
+    return validateLogsOverview(raw)
+  },
+
+  getMetricsOverview: async (
+    options: {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: QueryNode | null
+    } = {},
+    signal?: AbortSignal
+  ): Promise<MetricsOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions: MetricsOverviewWireOptions =
+      query !== undefined
+        ? {
+            ...plainOptions,
+            query: query ? convertQueryTreeForBackend(query) : null,
+          }
+        : plainOptions
+    const raw = await callRPC<MetricsOverview>(
+      'getMetricsOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return validateMetricsOverview(raw)
   },
 }

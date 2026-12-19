@@ -44,13 +44,20 @@ jobs:
             echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           fi
 
+      - name: Prepare drift directories
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/drift-work" "${RUNNER_TEMP}/drift-artifacts" "${RUNNER_TEMP}/drift-summary"
+
       - name: Generate Promptfoo SQLite, JSON, and JSONL outputs
         id: promptfoo
+        continue-on-error: true
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/drift-work"
           DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
-          mkdir -p "${WORK_DIR}/promptfoo-home" "${DRIFT_DIR}"
+          LOG_FILE="${RUNNER_TEMP}/drift-summary/promptfoo.log"
+          mkdir -p "${WORK_DIR}/promptfoo-home" "${DRIFT_DIR}" "${RUNNER_TEMP}/drift-summary"
 
           cat > "${WORK_DIR}/promptfoo.yaml" <<'EOF'
           description: Weekly Promptfoo Drift Check
@@ -67,41 +74,52 @@ jobs:
 
           export PROMPTFOO_CONFIG_DIR="${WORK_DIR}/promptfoo-home"
           export PROMPTFOO_DISABLE_TELEMETRY=1
+
+          PROMPTFOO_VERSION=$(npx --yes promptfoo@latest --version 2>/dev/null | tail -n 1 || echo "unknown")
+          echo "version=${PROMPTFOO_VERSION}" >> "${GITHUB_OUTPUT}"
+
           npx --yes promptfoo@latest eval \
             --no-cache \
             -c "${WORK_DIR}/promptfoo.yaml" \
             -o "${DRIFT_DIR}/promptfoo.json" \
-            -o "${DRIFT_DIR}/promptfoo.jsonl"
+            -o "${DRIFT_DIR}/promptfoo.jsonl" 2>&1 | tee "${LOG_FILE}"
 
           cp "${WORK_DIR}/promptfoo-home/promptfoo.db" "${DRIFT_DIR}/promptfoo.db"
 
       - name: Generate Inspect AI .eval archive
         id: inspect
+        continue-on-error: true
         run: |
           set -euo pipefail
           DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
           INSPECT_LOGS="${RUNNER_TEMP}/inspect-logs"
-          mkdir -p "${DRIFT_DIR}" "${INSPECT_LOGS}"
+          LOG_FILE="${RUNNER_TEMP}/drift-summary/inspect.log"
+          mkdir -p "${DRIFT_DIR}" "${INSPECT_LOGS}" "${RUNNER_TEMP}/drift-summary"
 
-          uv tool install --force inspect-ai --with inspect-evals
+          uv tool install --force inspect-ai --with inspect-evals 2>&1 | tee "${LOG_FILE}"
           export PATH="${HOME}/.local/bin:${PATH}"
+
+          INSPECT_VERSION=$(inspect --version 2>/dev/null | head -n 1 || echo "unknown")
+          echo "version=${INSPECT_VERSION}" >> "${GITHUB_OUTPUT}"
 
           inspect eval inspect_evals/arc_easy \
             --model mockllm/model \
             --limit 2 \
-            --log-dir "${INSPECT_LOGS}"
+            --log-dir "${INSPECT_LOGS}" 2>&1 | tee -a "${LOG_FILE}"
 
           cp "${INSPECT_LOGS}"/*.eval "${DRIFT_DIR}/"
 
       - name: Generate Harbor trial and job outputs
         id: harbor
+        continue-on-error: true
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/drift-work"
           DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
           TASK_DIR="${WORK_DIR}/harbor-tasks/smoke-check"
           HARBOR_JOBS="${RUNNER_TEMP}/harbor-jobs"
-          mkdir -p "${TASK_DIR}/environment" "${TASK_DIR}/tests" "${TASK_DIR}/solution" "${HARBOR_JOBS}"
+          LOG_FILE="${RUNNER_TEMP}/drift-summary/harbor.log"
+          mkdir -p "${TASK_DIR}/environment" "${TASK_DIR}/tests" "${TASK_DIR}/solution" "${HARBOR_JOBS}" "${RUNNER_TEMP}/drift-summary"
 
           cat > "${TASK_DIR}/task.toml" <<'EOF'
           version = "1.0"
@@ -148,94 +166,126 @@ jobs:
           EOF
           chmod +x "${TASK_DIR}/solution/solve.sh"
 
-          uv tool install --force harbor
+          uv tool install --force harbor 2>&1 | tee "${LOG_FILE}"
           export PATH="${HOME}/.local/bin:${PATH}"
 
-          harbor run -p "${TASK_DIR}" --agent nop --jobs-dir "${HARBOR_JOBS}"
+          HARBOR_VERSION=$(harbor --version 2>/dev/null | head -n 1 || echo "unknown")
+          echo "version=${HARBOR_VERSION}" >> "${GITHUB_OUTPUT}"
+
+          harbor run -p "${TASK_DIR}" --agent nop --jobs-dir "${HARBOR_JOBS}" 2>&1 | tee -a "${LOG_FILE}"
 
           mkdir -p "${DRIFT_DIR}/harbor-job"
           cp -R "${HARBOR_JOBS}"/. "${DRIFT_DIR}/harbor-job/"
 
       - name: Verify Go Evals ingestion against live CLI outputs
         id: ingest
+        continue-on-error: true
         run: |
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/drift-summary/ingest.log"
+          mkdir -p "${RUNNER_TEMP}/drift-summary"
           export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
-          go test -v -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
+          go test -v -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals 2>&1 | tee "${LOG_FILE}"
 
-      - name: Write drift run summary
+      - name: Write Agent To-Do List summary
         if: always()
         env:
           PROMPTFOO_OUTCOME: ${{ steps.promptfoo.outcome }}
+          PROMPTFOO_VERSION: ${{ steps.promptfoo.outputs.version }}
           INSPECT_OUTCOME: ${{ steps.inspect.outcome }}
+          INSPECT_VERSION: ${{ steps.inspect.outputs.version }}
           HARBOR_OUTCOME: ${{ steps.harbor.outcome }}
+          HARBOR_VERSION: ${{ steps.harbor.outputs.version }}
           INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/drift-summary"
-          cat > "${RUNNER_TEMP}/drift-summary/outcomes.txt" <<EOF
-          - Promptfoo step: ${PROMPTFOO_OUTCOME:-not_run}
-          - Inspect AI step: ${INSPECT_OUTCOME:-not_run}
-          - Harbor step: ${HARBOR_OUTCOME:-not_run}
-          - Go Evals ingestion step: ${INGEST_OUTCOME:-not_run}
-          EOF
+          SUMMARY_DIR="${RUNNER_TEMP}/drift-summary"
+          TODO_FILE="${SUMMARY_DIR}/todo.md"
+          mkdir -p "${SUMMARY_DIR}"
 
-      - name: Upload drift summary artifact
-        if: always()
+          {
+            echo "# Evals Schema Drift Summary"
+            echo ""
+            echo "| Check | Version | Result |"
+            echo "| --- | --- | --- |"
+            echo "| Promptfoo CLI | \`${PROMPTFOO_VERSION:-unknown}\` | ${PROMPTFOO_OUTCOME:-not_run} |"
+            echo "| Inspect AI CLI | \`${INSPECT_VERSION:-unknown}\` | ${INSPECT_OUTCOME:-not_run} |"
+            echo "| Harbor CLI | \`${HARBOR_VERSION:-unknown}\` | ${HARBOR_OUTCOME:-not_run} |"
+            echo "| Go Evals ingestion | repo HEAD | ${INGEST_OUTCOME:-not_run} |"
+            echo ""
+
+            if [ "${PROMPTFOO_OUTCOME:-}" = "success" ] && \
+               [ "${INSPECT_OUTCOME:-}" = "success" ] && \
+               [ "${HARBOR_OUTCOME:-}" = "success" ] && \
+               [ "${INGEST_OUTCOME:-}" = "success" ]
+            then
+              echo "All upstream eval CLI checks passed. No action needed."
+            else
+              echo "## Agent To-Do List"
+              echo ""
+              echo "Download \`evals-drift-failure-bundle\` from [this workflow run](${RUN_URL}) and work through the failing checks below:"
+              echo ""
+
+              if [ "${PROMPTFOO_OUTCOME:-}" != "success" ]
+              then
+                echo "- [ ] Fix Promptfoo generation (\`${PROMPTFOO_VERSION:-unknown}\`, result: \`${PROMPTFOO_OUTCOME:-not_run}\`) in \`.github/workflows/evals-schema-drift.yml\`."
+                if [ -f "${SUMMARY_DIR}/promptfoo.log" ]
+                then
+                  echo '  ```text'
+                  tail -n 10 "${SUMMARY_DIR}/promptfoo.log" | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              fi
+
+              if [ "${INSPECT_OUTCOME:-}" != "success" ]
+              then
+                echo "- [ ] Fix Inspect AI generation (\`${INSPECT_VERSION:-unknown}\`, result: \`${INSPECT_OUTCOME:-not_run}\`) in \`.github/workflows/evals-schema-drift.yml\`."
+                if [ -f "${SUMMARY_DIR}/inspect.log" ]
+                then
+                  echo '  ```text'
+                  tail -n 10 "${SUMMARY_DIR}/inspect.log" | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              fi
+
+              if [ "${HARBOR_OUTCOME:-}" != "success" ]
+              then
+                echo "- [ ] Fix Harbor generation (\`${HARBOR_VERSION:-unknown}\`, result: \`${HARBOR_OUTCOME:-not_run}\`) in \`.github/workflows/evals-schema-drift.yml\`."
+                if [ -f "${SUMMARY_DIR}/harbor.log" ]
+                then
+                  echo '  ```text'
+                  tail -n 10 "${SUMMARY_DIR}/harbor.log" | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              fi
+
+              if [ "${INGEST_OUTCOME:-}" != "success" ]
+              then
+                echo "- [ ] Update Go Evals adapters under \`desktopexporter/internal/store/evals/\` for the drifted upstream output and reproduce with \`OTEL_EVALS_DRIFT_DIR=/path/to/drift-artifacts go test -v -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals\`."
+                if [ -f "${SUMMARY_DIR}/ingest.log" ]
+                then
+                  echo '  ```text'
+                  (grep -E '--- FAIL:|Error:|Messages:|missing ' "${SUMMARY_DIR}/ingest.log" || tail -n 15 "${SUMMARY_DIR}/ingest.log") | head -n 20 | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              fi
+            fi
+          } > "${TODO_FILE}"
+
+          cat "${TODO_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload drift failure bundle
+        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
-          name: evals-drift-summary
-          path: ${{ runner.temp }}/drift-summary/outcomes.txt
+          name: evals-drift-failure-bundle
+          path: |
+            ${{ runner.temp }}/drift-summary/
+            ${{ runner.temp }}/drift-artifacts/
           if-no-files-found: ignore
           retention-days: 7
 
-  report-drift:
-    needs: run-drift
-    if: always() && needs.run-drift.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-
-    steps:
-      - name: Download drift summary artifact
-        uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: evals-drift-summary
-          path: ${{ runner.temp }}/drift-summary
-
-      - name: Open or update schema-drift issue
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RUN_RESULT: ${{ needs.run-drift.result }}
-        run: |
-          set -euo pipefail
-          TITLE="[Evals Schema Drift] Upstream evaluation CLI output drift detected"
-          DETAILS="- Drift job result: ${RUN_RESULT}"
-          if [ -f "${RUNNER_TEMP}/drift-summary/outcomes.txt" ]
-          then
-            DETAILS=$(head -c 2048 "${RUNNER_TEMP}/drift-summary/outcomes.txt")
-          fi
-
-          BODY=$(cat <<EOF
-          Weekly Evals schema-drift verification failed against the latest upstream evaluation CLIs.
-
-          - Workflow run: ${RUN_URL}
-          ${DETAILS}
-          EOF
-          )
-
-          EXISTING_NUMBER=$(gh issue list \
-            --repo "${GITHUB_REPOSITORY}" \
-            --state open \
-            --search "\"${TITLE}\" in:title" \
-            --json number,title \
-            --jq "[.[] | select(.title == \"${TITLE}\") | .number][0] // empty")
-
-          if [ -n "${EXISTING_NUMBER}" ]
-          then
-            gh issue comment "${EXISTING_NUMBER}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
-          else
-            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
-          fi
+      - name: Fail run if any drift check failed
+        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success')
+        run: exit 1

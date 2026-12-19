@@ -74,7 +74,7 @@ async function holdDiscovery(
       method === 'getStats'
         ? {
             traces: {
-              traceCount: 0,
+              traceCount: 1,
               spanCount: 0,
               serviceCount: 0,
               errorCount: 0,

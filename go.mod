@@ -8,7 +8,7 @@ require (
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/duckdb/duckdb-go/v2 v2.20001.0
 	github.com/google/uuid v1.6.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza v0.166.0
 	github.com/open-telemetry/opentelemetry-collector-contrib/receiver/otlpjsonfilereceiver v0.166.0
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c
@@ -50,8 +50,8 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/exp/jsonrpc2 v0.0.0-20260718201538-764159d718ef
 	golang.org/x/sys v0.51.0
-	golang.org/x/text v0.44.0
-	google.golang.org/grpc v1.85.1
+	golang.org/x/text v0.45.0
+	google.golang.org/grpc v1.86.0
 	modernc.org/sqlite v1.64.0
 )
 

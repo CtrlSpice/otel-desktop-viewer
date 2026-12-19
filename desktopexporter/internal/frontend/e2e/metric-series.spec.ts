@@ -150,31 +150,38 @@ test.beforeEach(async ({ page }) => {
     const result =
       request.method === 'getMetricView'
         ? metric
-        : request.method === 'searchMetricSummaries'
-          ? [summary]
-          : request.method === 'getMetricAggregateView'
-            ? { aggregate: null, scalarAggregate: null }
-            : request.method === 'getStats'
-              ? {
-                  storage: { sizeBytes: 0, maxSizeBytes: 0 },
-                  traces: {
-                    traceCount: 0,
-                    spanCount: 0,
-                    serviceCount: 0,
-                    errorCount: 0,
-                    lastReceived: null,
-                  },
-                  logs: { logCount: 0, errorCount: 0, lastReceived: null },
-                  metrics: {
-                    metricCount: 1,
-                    dataPointCount: 80,
-                    lastReceived: null,
-                  },
-                  rejections: [],
-                }
-              : request.method === 'discoverTelemetry'
-                ? { rows: [], truncated: false }
-                : []
+        : request.method === 'getMetricsOverview'
+          ? {
+              startTime: null,
+              endTime: null,
+              bucketWidthNs: null,
+              buckets: [],
+            }
+          : request.method === 'searchMetricSummaries'
+            ? [summary]
+            : request.method === 'getMetricAggregateView'
+              ? { aggregate: null, scalarAggregate: null }
+              : request.method === 'getStats'
+                ? {
+                    storage: { sizeBytes: 0, maxSizeBytes: 0 },
+                    traces: {
+                      traceCount: 0,
+                      spanCount: 0,
+                      serviceCount: 0,
+                      errorCount: 0,
+                      lastReceived: null,
+                    },
+                    logs: { logCount: 0, errorCount: 0, lastReceived: null },
+                    metrics: {
+                      metricCount: 1,
+                      dataPointCount: 80,
+                      lastReceived: null,
+                    },
+                    rejections: [],
+                  }
+                : request.method === 'discoverTelemetry'
+                  ? { rows: [], truncated: false }
+                  : []
     await route.fulfill({ json: { jsonrpc: '2.0', id: request.id, result } })
   })
 })
@@ -3147,7 +3154,7 @@ async function setupHistogramHighlightPage(
     })
   })
   await page.addInitScript(theme => localStorage.setItem('theme', theme), theme)
-  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.setViewportSize({ width: 1440, height: 1200 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
 }
 
@@ -5067,6 +5074,12 @@ test('series selection drives a separate datapoint section with independent attr
     'data-dp-id',
     'first-0'
   )
+  const overviewToggle = page.getByRole('button', {
+    name: 'Overview',
+    exact: true,
+  })
+  await overviewToggle.click()
+  await expect(overviewToggle).toHaveAttribute('aria-pressed', 'false')
   await page.setViewportSize({ width: 1440, height: 720 })
   await expect(nextPage).toBeInViewport({ ratio: 1 })
   await datapointsBubble

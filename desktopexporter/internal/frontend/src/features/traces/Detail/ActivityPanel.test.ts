@@ -77,10 +77,13 @@ describe('ActivityPanel', () => {
     })
     const card = screen.getByRole('button')
     await waitFor(() =>
-      expect(card.querySelector('.signal-row__title')).toHaveTextContent(
-        /^bash\s*Log event\s*·\s*Pi$/
+      expect(card.querySelector('.log-card__service')).toHaveTextContent(
+        /^checkout\s*Pi$/
       )
     )
+    expect(card).toHaveClass('signal-row--leading-icon')
+    expect(card.querySelector('.signal-row__title')).toHaveTextContent(/^bash$/)
+    expect(card.querySelector('.signal-row__gutter svg')).not.toBeNull()
     expect(request).toHaveBeenCalledExactlyOnceWith(
       'trace-1',
       'span-1',
@@ -98,10 +101,6 @@ describe('ActivityPanel', () => {
     expect(
       card.querySelector('.signal-row__date > .signal-date')
     ).not.toBeNull()
-    expect(card.querySelector('.signal-row__title > span')).toHaveClass(
-      'items-center',
-      'gap-x-2'
-    )
   })
 
   it('uses summary cards for events and logs without changing log navigation', async () => {
@@ -122,18 +121,23 @@ describe('ActivityPanel', () => {
       screen
         .getByRole('region', { name: 'Log summary' })
         .querySelector('.signal-row__title')
-    ).toHaveTextContent(/^order\.delayed\s*Log event$/)
+    ).toHaveTextContent(/^preview only$/)
+    expect(
+      screen
+        .getByRole('region', { name: 'Log summary' })
+        .querySelector('.log-card__service')
+    ).toHaveTextContent(/^checkout\s*order\.delayed$/)
     expect(container.querySelectorAll('details, summary')).toHaveLength(0)
     expect(
       screen.getByRole('region', { name: 'Event cache.hit' }).parentElement
     ).toBe(screen.getByRole('region', { name: 'Log summary' }).parentElement)
     const summary = screen.getByRole('region', { name: 'Log summary' })
     const card = within(summary).getByRole('button')
-    expect(card).toHaveClass('signal-row')
+    expect(card).toHaveClass('signal-row', 'signal-row--leading-icon')
     expect(card).toHaveAttribute('aria-pressed', 'true')
     expect(card.querySelector('.signal-row__title-cluster')).toHaveAttribute(
       'title',
-      'order.delayed · checkout'
+      'preview only'
     )
     expect(card).toHaveTextContent('WARN (13)')
     expect(card.querySelector('.signal-row__badge')).toHaveTextContent(
@@ -141,6 +145,7 @@ describe('ActivityPanel', () => {
     )
     expect(within(card).getByText('preview only')).toBeVisible()
     expect(within(summary).getByText('order.delayed')).toBeVisible()
+    expect(card.querySelectorAll('.signal-row__gutter')).toHaveLength(2)
     expect(summary.querySelector('table, [data-field]')).toBeNull()
     await waitFor(() =>
       expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({
@@ -169,13 +174,13 @@ describe('ActivityPanel', () => {
       spanStartTime: 1_000_000_000n,
     })
 
-    expect(screen.getByText('-1.000 s')).toBeVisible()
-    expect(screen.getAllByText('(-1.000 s)')).toHaveLength(1)
+    expect(screen.getAllByText('-1.000 s')).toHaveLength(2)
     const summary = screen.getByRole('region', { name: 'Log summary' })
-    const offset = within(summary).getByText('(-1.000 s)', { exact: true })
-    expect(offset).toHaveClass('text-subtle')
+    const offset = within(summary).getByText('-1.000 s', { exact: true })
+    expect(offset).toHaveClass('text-subtle', 'tabular-nums')
     expect(offset).not.toHaveClass('badge-count')
-    expect(offset.closest('.signal-date')).not.toBeNull()
+    expect(offset.closest('.signal-row__date-end')).not.toBeNull()
+    expect(offset.closest('.signal-date')).toBeNull()
     expect(within(summary).getByRole('button')).toContainElement(offset)
     expect(summary).toHaveTextContent('DEBUG (5)')
     expect(summary).not.toHaveTextContent('TRACE')

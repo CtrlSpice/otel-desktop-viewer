@@ -76,6 +76,17 @@ describe('TimelineMarkers', () => {
     })
     await fireEvent.mouseEnter(trigger)
     expect(screen.getByRole('dialog', { name: 'Span activity' })).toBeVisible()
+    const row = screen.getByRole('button', { name: /Span event/ })
+    expect(row.querySelector('.activity-popover__icon svg')).not.toBeNull()
+    expect(row.querySelector('.activity-popover__title')).toHaveTextContent(
+      'tool.execution'
+    )
+    expect(row.querySelector('.activity-popover__offset')).toHaveTextContent(
+      '+15 ns'
+    )
+    expect(row.querySelector('.activity-popover__meta')).toHaveTextContent(
+      /Span event\s*·\s*OpenCode/
+    )
     expect(screen.getByText('Span event')).toBeVisible()
     expect(screen.getByText('OpenCode')).toBeVisible()
     expect(screen.queryByText('Tool event')).toBeNull()
@@ -159,22 +170,39 @@ describe('TimelineMarkers', () => {
     })
     await fireEvent.click(button)
     const rows = screen.getAllByRole('button', { name: /Span event|Log/ })
-    expect(rows[0]).toHaveTextContent(/exception\s+\+10 ns\s+Span event/)
-    expect(rows[1]).toHaveTextContent(
-      /payment\.failed\s*· ERROR \(17\)\s+\+11 ns\s+Log/
-    )
-    expect(screen.getByText('exception')).toHaveAttribute('title', 'exception')
+    expect(rows[0]!.querySelector('.activity-popover__icon svg')).not.toBeNull()
     expect(
-      screen.getByText('Span event').closest('.activity-popover__metadata')
-    ).toHaveClass('text-subtle')
-    expect(rows[0]!.querySelector('.bg-error')).toHaveAttribute(
-      'aria-hidden',
-      'true'
+      rows[0]!.querySelector('.activity-popover__title')
+    ).toHaveTextContent('exception')
+    expect(
+      rows[0]!.querySelector('.activity-popover__offset')
+    ).toHaveTextContent('+10 ns')
+    expect(rows[0]!.querySelector('.activity-popover__meta')).toHaveTextContent(
+      /Span event\s*·\s*exception/
     )
+    expect(rows[1]!.querySelector('.activity-popover__icon svg')).not.toBeNull()
+    expect(
+      rows[1]!.querySelector('.activity-popover__title')
+    ).toHaveTextContent('payment.failed')
+    expect(
+      rows[1]!.querySelector('.activity-popover__offset')
+    ).toHaveTextContent('+11 ns')
+    expect(rows[1]!.querySelector('.activity-popover__meta')).toHaveTextContent(
+      /Log\s*·\s*ERROR \(17\)/
+    )
+    expect(
+      screen.getByText('exception', { selector: '.activity-popover__title' })
+    ).toHaveAttribute('title', 'exception')
+    expect(
+      screen.getByText('Span event').closest('.activity-popover__meta')
+    ).not.toBeNull()
+    expect(
+      rows[0]!.querySelector('.activity-popover__meta .bg-error')
+    ).toHaveAttribute('aria-hidden', 'true')
     expect(rows[0]!.querySelector('.text-error')).toBeNull()
     expect(
-      screen.getByText('Log').closest('.activity-popover__metadata')
-    ).toHaveClass('text-subtle')
+      screen.getByText('Log').closest('.activity-popover__meta')
+    ).not.toBeNull()
     expect(rows.every(row => !row.querySelector('.badge'))).toBe(true)
 
     await fireEvent.click(rows[1]!)
@@ -202,14 +230,15 @@ describe('TimelineMarkers', () => {
         .querySelector('.timeline-marker__plus')
     ).toBeNull()
     const row = screen.getByRole('button', { name: /Log/ })
-    expect(row).toHaveTextContent(/ERROR \(17\)\s+\+11 ns\s+Log/)
-    expect(row.querySelector('.log-severity__label')).toHaveTextContent(
+    expect(row.querySelector('.activity-popover__title')).toHaveTextContent(
       'failed'
     )
-    expect(row.querySelector('.activity-popover__metadata')).toHaveTextContent(
-      /^Log$/
+    expect(row.querySelector('.activity-popover__offset')).toHaveTextContent(
+      '+11 ns'
     )
-    expect(row.querySelector('.log-severity')).toHaveAttribute('title', 'ERROR')
+    expect(row.querySelector('.activity-popover__meta')).toHaveTextContent(
+      /Log\s*·\s*ERROR \(17\)/
+    )
     expect(row).not.toHaveTextContent('checkout')
     expect(row).not.toHaveTextContent('log-1')
   })

@@ -5527,4 +5527,16 @@ describe('EvalDetails referenced_traces row', () => {
     })
     view.unmount()
   })
+
+  it('renders a decorative beaker icon in the empty Details header without changing its accessible name', () => {
+    const view = renderWithContexts(EvalDetails, {
+      selection: null,
+      loading: false,
+    })
+    const region = screen.getByRole('region', { name: 'Evaluation details' })
+    const icon = region.querySelector('svg[aria-hidden="true"]')
+    expect(icon).not.toBeNull()
+    expect(region).toHaveTextContent('Details')
+    view.unmount()
+  })
 })
