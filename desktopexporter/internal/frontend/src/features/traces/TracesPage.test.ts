@@ -26,6 +26,7 @@ import { saveColumns } from '@/features/traces/Waterfall/waterfall-columns'
 
 const {
   searchTraceSummaries,
+  getTracesOverview,
   getStats,
   getTraceView,
   getSpan,
@@ -36,6 +37,14 @@ const {
   deleteTraces,
 } = vi.hoisted(() => ({
   searchTraceSummaries: vi.fn(),
+  getTracesOverview: vi.fn().mockResolvedValue({
+    startTime: null,
+    endTime: null,
+    bucketWidthNs: null,
+    yMinNs: null,
+    yMaxNs: null,
+    buckets: [],
+  }),
   getStats: vi.fn(),
   getTraceView: vi.fn(),
   getSpan: vi.fn(),
@@ -54,6 +63,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
     telemetryAPI: {
       ...actual.telemetryAPI,
       searchTraceSummaries,
+      getTracesOverview,
       getStats,
       getTraceView,
       getSpan,
@@ -2538,5 +2548,95 @@ describe('TracesPage trace detail lifecycle', () => {
     } finally {
       scrollToSpy.mockRestore()
     }
+  })
+})
+
+describe('TracesPage overview', () => {
+  beforeEach(() => {
+    localStorage.removeItem('odv.overviewOpen')
+    getTracesOverview.mockReset()
+    getTracesOverview.mockResolvedValue({
+      startTime: null,
+      endTime: null,
+      bucketWidthNs: null,
+      yMinNs: null,
+      yMaxNs: null,
+      buckets: [],
+    })
+  })
+
+  it('hides overview chrome when there are zero stored traces and no active query', async () => {
+    searchTraceSummaries.mockResolvedValue([])
+    getStats.mockResolvedValue({
+      traces: {
+        traceCount: 0,
+        spanCount: 0,
+        serviceCount: 0,
+        errorCount: 0,
+        lastReceived: null,
+      },
+      logs: { logCount: 0, errorCount: 0, lastReceived: null },
+      metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+      rejections: [],
+    })
+
+    setTestUrl('/traces?time=all')
+    renderWithContexts(TracesPage)
+    await screen.findByText('No traces in this time range')
+    expect(
+      screen.queryByRole('region', { name: 'Traces overview' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('renders continuous duration bubbles, service legend, tooltip, and zoom wiring', async () => {
+    const startNs = '1700000000000000000'
+    const endNs = '1700000060000000000'
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView.mockResolvedValue(makeTraceData(0))
+    getTraceLogSummaries.mockResolvedValue([])
+    getTracesOverview.mockResolvedValue({
+      startTime: startNs,
+      endTime: endNs,
+      bucketWidthNs: '1000000000',
+      yMinNs: '0',
+      yMaxNs: '40000000',
+      buckets: [
+        {
+          bucketStart: startNs,
+          serviceIdentity: 'svc-api',
+          serviceName: 'api',
+          serviceNamespace: 'prod',
+          traceCount: 3,
+          errorCount: 1,
+          medianDurationNs: '25000000',
+          maxDurationNs: '40000000',
+        },
+      ],
+    })
+
+    setTestUrl('/traces?time=all')
+    const { container } = renderWithContexts(TracesPage)
+
+    const region = await screen.findByRole('region', {
+      name: 'Traces overview',
+    })
+    await within(region).findByRole('button', { name: /api \[3\]/i })
+    expect(
+      container.querySelector('.overview-bubble__y-axis')
+    ).toBeInTheDocument()
+
+    const bubble = region.querySelector(
+      '[data-bubble-id="svc-api:1700000000000000000"]'
+    )!
+    expect(bubble).not.toBeNull()
+    await fireEvent.focus(bubble)
+    const tip = screen.getByRole('tooltip')
+    expect(tip).toHaveTextContent('api')
+    expect(tip).toHaveTextContent('prod')
+    expect(tip).toHaveTextContent('3 traces')
+    expect(tip).toHaveTextContent('1 error trace')
+    expect(tip).toHaveTextContent('median 25.000 ms')
+    expect(tip).toHaveTextContent('max 40.000 ms')
   })
 })
