@@ -31,4 +31,39 @@ describe('ImportFiles', () => {
     await fireEvent.change(input, { target: { files: [] } })
     expect(onFiles).toHaveBeenCalledTimes(2)
   })
+
+  it('renders the featured dropzone variant with format pills and accessible controls', async () => {
+    const onFiles = vi.fn()
+    render(ImportFiles, { onFiles, variant: 'featured' })
+    const button = screen.getByRole('button', {
+      name: /^Import files\./,
+    })
+    expect(button).toHaveClass('import-featured')
+    expect(
+      screen.getByText('Drop telemetry or eval files here')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Click to browse, or drop files anywhere on the screen')
+    ).toBeInTheDocument()
+    for (const pill of [
+      'OTLP .json / .jsonl',
+      '.eval',
+      '.parquet',
+      '.sqlite',
+    ]) {
+      expect(screen.getByText(pill)).toBeInTheDocument()
+    }
+    expect(
+      button.querySelector('button, a, input, select, textarea')
+    ).toBeNull()
+
+    const input = screen.getByLabelText('Choose telemetry JSON files')
+    const open = vi.spyOn(input, 'click')
+    await userEvent.click(button)
+    expect(open).toHaveBeenCalledOnce()
+
+    const file = new File(['{"resourceSpans":[]}'], 'trace.json')
+    await fireEvent.change(input, { target: { files: [file] } })
+    expect(onFiles).toHaveBeenLastCalledWith([file])
+  })
 })

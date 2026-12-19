@@ -1,7 +1,7 @@
 <script lang="ts">
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import type { LoadingRequestKey } from '@/components/shared/utils/loading-notice.svelte'
-  import { tick, untrack } from 'svelte'
+  import { tick, untrack, type Snippet } from 'svelte'
   import { createReadMap } from '@/services/reads'
   import { Chart, Svg, type ChartState } from 'layerchart'
   import { HugeiconsIcon } from '@hugeicons/svelte'
@@ -71,6 +71,7 @@
     hoveredServiceIdentity = null,
     hiddenServiceIdentities,
     onHoverServiceChange,
+    emptyState,
   }: {
     service: ServiceSummary | null
     options: Pick<DiscoveryOptions, 'queries' | 'startTime' | 'endTime'>
@@ -90,6 +91,7 @@
     hoveredServiceIdentity?: string | null
     hiddenServiceIdentities?: ReadonlySet<string>
     onHoverServiceChange?: (identity: string | null) => void
+    emptyState?: Snippet
   } = $props()
 
   serviceMapPreferences.syncFromStorage()
@@ -535,79 +537,81 @@
       >
         More connections
       </button>{/if}
-    <div
-      bind:this={orientationGroupEl}
-      class="service-map-orientation"
-      role="radiogroup"
-      aria-label="Service map orientation"
-      tabindex="-1"
-      onkeydown={event => void handleOrientationKeydown(event)}
-    >
-      {#each ORIENTATION_OPTIONS as option (option.id)}
-        {@const checked = activeOrientation === option.id}
+    {#if !(emptyState && nodes.length === 0)}
+      <div
+        bind:this={orientationGroupEl}
+        class="service-map-orientation"
+        role="radiogroup"
+        aria-label="Service map orientation"
+        tabindex="-1"
+        onkeydown={event => void handleOrientationKeydown(event)}
+      >
+        {#each ORIENTATION_OPTIONS as option (option.id)}
+          {@const checked = activeOrientation === option.id}
+          <button
+            type="button"
+            role="radio"
+            class="service-map-orientation__option tooltip tooltip-bottom"
+            aria-label={option.label}
+            aria-checked={checked}
+            tabindex={checked ? 0 : -1}
+            data-tip={option.label}
+            onclick={() => handleOrientationChange(option.id)}
+          >
+            <span class="flex shrink-0">
+              <HugeiconsIcon
+                icon={option.icon}
+                size={15}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+            </span>
+          </button>
+        {/each}
+      </div>
+      <div
+        class="header-icon-controls ml-1"
+        role="group"
+        aria-label="Service map view"
+      >
         <button
-          type="button"
-          role="radio"
-          class="service-map-orientation__option tooltip tooltip-bottom"
-          aria-label={option.label}
-          aria-checked={checked}
-          tabindex={checked ? 0 : -1}
-          data-tip={option.label}
-          onclick={() => handleOrientationChange(option.id)}
+          class="header-icon-button tooltip tooltip-bottom"
+          aria-label="Zoom out service map"
+          data-tip="Zoom out"
+          disabled={nodes.length === 0}
+          onclick={() => transform?.zoomOut()}
         >
-          <span class="flex shrink-0">
-            <HugeiconsIcon
-              icon={option.icon}
-              size={15}
-              strokeWidth={1.5}
-              aria-hidden="true"
-            />
-          </span>
+          <HugeiconsIcon icon={MinusSignIcon} size={16} />
         </button>
-      {/each}
-    </div>
-    <div
-      class="header-icon-controls ml-1"
-      role="group"
-      aria-label="Service map view"
-    >
-      <button
-        class="header-icon-button tooltip tooltip-bottom"
-        aria-label="Zoom out service map"
-        data-tip="Zoom out"
-        disabled={nodes.length === 0}
-        onclick={() => transform?.zoomOut()}
-      >
-        <HugeiconsIcon icon={MinusSignIcon} size={16} />
-      </button>
-      <button
-        class="header-icon-button tooltip tooltip-bottom"
-        aria-label="Zoom in service map"
-        data-tip="Zoom in"
-        disabled={nodes.length === 0}
-        onclick={() => transform?.zoomIn()}
-      >
-        <HugeiconsIcon icon={Add01Icon} size={16} />
-      </button>
-      <button
-        class="header-icon-button tooltip tooltip-bottom"
-        aria-label="Fit service map view"
-        data-tip="Fit view"
-        disabled={nodes.length === 0}
-        onclick={() => (viewRevision += 1)}
-      >
-        <HugeiconsIcon icon={CenterFocusIcon} size={16} />
-      </button>
-      <button
-        class="header-icon-button tooltip tooltip-bottom"
-        aria-label="Reset service map layout"
-        data-tip="Reset"
-        disabled={nodes.length === 0}
-        onclick={handleResetLayout}
-      >
-        <HugeiconsIcon icon={RefreshIcon} size={16} />
-      </button>
-    </div>
+        <button
+          class="header-icon-button tooltip tooltip-bottom"
+          aria-label="Zoom in service map"
+          data-tip="Zoom in"
+          disabled={nodes.length === 0}
+          onclick={() => transform?.zoomIn()}
+        >
+          <HugeiconsIcon icon={Add01Icon} size={16} />
+        </button>
+        <button
+          class="header-icon-button tooltip tooltip-bottom"
+          aria-label="Fit service map view"
+          data-tip="Fit view"
+          disabled={nodes.length === 0}
+          onclick={() => (viewRevision += 1)}
+        >
+          <HugeiconsIcon icon={CenterFocusIcon} size={16} />
+        </button>
+        <button
+          class="header-icon-button tooltip tooltip-bottom"
+          aria-label="Reset service map layout"
+          data-tip="Reset"
+          disabled={nodes.length === 0}
+          onclick={handleResetLayout}
+        >
+          <HugeiconsIcon icon={RefreshIcon} size={16} />
+        </button>
+      </div>
+    {/if}
   {/snippet}
 </WorkspaceHeader>
 <div class="service-map" aria-busy={busy}>
@@ -860,11 +864,11 @@
         </Svg>
       </Chart>
     </div>
-  {:else if servicesLoaded && !loadingServices && !busy && !servicesError && !Object.keys(failures).length}<p
-      class="p-3 text-subtle"
-    >
-      No services match this search and time range.
-    </p>{/if}
+  {:else if servicesLoaded && !loadingServices && !busy && !servicesError && !Object.keys(failures).length}{#if emptyState}{@render emptyState()}{:else}<p
+        class="p-3 text-subtle"
+      >
+        No services match this search and time range.
+      </p>{/if}{/if}
   {#if moreServices}<SignalFooter label="services" compact>
       {#snippet leading()}<span class="text-subtle">
           {services.length}{totalServices == null ? '' : ` of ${totalServices}`} services

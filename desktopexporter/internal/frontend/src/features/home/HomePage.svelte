@@ -41,6 +41,7 @@
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
   } from '@/components/shared/Import/IngestionIssues.svelte'
+  import HomeEmptyState from '@/features/home/HomeEmptyState.svelte'
   import HomeSidebar from '@/features/home/HomeSidebar.svelte'
   import Lulu from '@/features/home/Lulu.svelte'
   import ServiceCard from '@/features/home/Services/ServiceCard.svelte'
@@ -88,8 +89,10 @@
   let {
     importContent,
     importFailures = [],
-  }: { importContent?: Snippet; importFailures?: readonly ImportFailure[] } =
-    $props()
+  }: {
+    importContent?: Snippet<[variant?: 'compact' | 'featured']>
+    importFailures?: readonly ImportFailure[]
+  } = $props()
 
   overviewPreference.syncFromStorage()
   const overviewOpen = $derived(overviewPreference.open)
@@ -178,6 +181,18 @@
     | { range: typeof range; queries: typeof queries; searchActive: boolean }
     | undefined
   const loading = $derived(listRead.pending || pageRead.pending)
+  const storeEmpty = $derived(
+    loaded &&
+      !loading &&
+      !error &&
+      !pageError &&
+      services.length === 0 &&
+      term.trim() === '' &&
+      stats !== null &&
+      stats.traces.traceCount === 0 &&
+      stats.logs.logCount === 0 &&
+      stats.metrics.metricCount === 0
+  )
   const requestKey = $derived(`${listRead.requestKey}:${pageRead.requestKey}`)
   const rejections = $derived(stats?.rejections ?? [])
   const issueCount = $derived(
@@ -185,6 +200,11 @@
       ? importFailures.length +
           rejections.reduce((sum, entry) => sum + entry.occurrences, 0)
       : undefined
+  )
+  const hideEmptyChrome = $derived(
+    storeEmpty &&
+      (issueCount ?? 0) === 0 &&
+      window.location.hash !== `#${INGESTION_ISSUES_ID}`
   )
 
   const serviceById = $derived.by(() => {
@@ -539,92 +559,129 @@
 
 {#snippet overview()}
   <OverviewSection open={overviewOpen} ariaLabel="Home overview">
-    <OverviewBubbleChart
-      items={overviewItems}
-      mode="beeswarm"
-      legendGroups={overviewLegendGroups}
-      startMs={overviewStartMs}
-      endMs={overviewEndMs}
-      ariaLabel="Home telemetry overview"
-      emptyMessage="No telemetry in this time range."
-      bind:hiddenGroupKeys={hiddenServiceIdentities}
-      hoveredGroupKey={hoveredServiceIdentity}
-      onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
-      onZoomRange={handleZoomRange}
-      onBubbleClick={handleBubbleClick}
-    >
-      {#snippet leading()}
-        <div class="home-brand">
-          <div class="home-brand__row">
-            <div class="home-brand__lulu"><Lulu /></div>
-            <div class="home-brand__wordmark">
-              <h1 class="home-brand__title">OTel Desktop Viewer</h1>
-              <p class="home-brand__subtitle">We have OpenTelemetry at home</p>
-            </div>
+    {#if storeEmpty}
+      <div class="home-empty-hero">
+        <div class="home-empty-hero__inner">
+          <div class="home-empty-hero__lulu"><Lulu /></div>
+          <div class="home-empty-hero__wordmark">
+            <h1 class="home-empty-hero__title">OTel Desktop Viewer</h1>
+            <p class="home-empty-hero__subtitle">
+              We have OpenTelemetry at home
+            </p>
           </div>
-          {#if importContent}
-            <div class="home-brand__import">
-              {@render importContent()}
+        </div>
+      </div>
+    {:else}
+      <OverviewBubbleChart
+        items={overviewItems}
+        mode="beeswarm"
+        legendGroups={overviewLegendGroups}
+        startMs={overviewStartMs}
+        endMs={overviewEndMs}
+        ariaLabel="Home telemetry overview"
+        emptyMessage="No telemetry in this time range."
+        bind:hiddenGroupKeys={hiddenServiceIdentities}
+        hoveredGroupKey={hoveredServiceIdentity}
+        onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
+        onZoomRange={handleZoomRange}
+        onBubbleClick={handleBubbleClick}
+      >
+        {#snippet leading()}
+          <div class="home-brand">
+            <div class="home-brand__row">
+              <div class="home-brand__lulu"><Lulu /></div>
+              <div class="home-brand__wordmark">
+                <h1 class="home-brand__title">OTel Desktop Viewer</h1>
+                <p class="home-brand__subtitle">
+                  We have OpenTelemetry at home
+                </p>
+              </div>
+            </div>
+            {#if importContent}
+              <div class="home-brand__import">
+                {@render importContent('compact')}
+              </div>
+            {/if}
+          </div>
+        {/snippet}
+        {#snippet controls()}
+          {#if overviewRead.error}
+            <div
+              class="flex items-center gap-2 text-xs text-error"
+              role="alert"
+            >
+              <span>{overviewRead.error}</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
+                onclick={() => void loadOverview(range, queries)}
+              >
+                Retry
+              </button>
             </div>
           {/if}
-        </div>
-      {/snippet}
-      {#snippet controls()}
-        {#if overviewRead.error}
-          <div class="flex items-center gap-2 text-xs text-error" role="alert">
-            <span>{overviewRead.error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs shrink-0 font-normal"
-              onclick={() => void loadOverview(range, queries)}
-            >
-              Retry
-            </button>
+        {/snippet}
+        {#snippet tooltip(datum)}
+          {@const formatted = formatDateTimeMs(datum.timeMs, time.tz)}
+          {@const bucket = datum.bucket}
+          {@const hasErrors =
+            bucket.errorSpanCount > 0 || bucket.errorLogCount > 0}
+          <div class="home-tooltip__header">
+            <span
+              class="home-tooltip__dot"
+              style:background-color={datum.color}
+              aria-hidden="true"
+            ></span>
+            <span class="min-w-0 truncate">
+              {bucket.serviceName ||
+                'Unnamed service'}{#if bucket.serviceNamespace}<span
+                  class="text-subtle"
+                >
+                  · {bucket.serviceNamespace}
+                </span>{/if}
+            </span>
           </div>
-        {/if}
-      {/snippet}
-      {#snippet tooltip(datum)}
-        {@const formatted = formatDateTimeMs(datum.timeMs, time.tz)}
-        {@const bucket = datum.bucket}
-        {@const hasErrors =
-          bucket.errorSpanCount > 0 || bucket.errorLogCount > 0}
-        <div class="home-tooltip__header">
-          <span
-            class="home-tooltip__dot"
-            style:background-color={datum.color}
-            aria-hidden="true"
-          ></span>
-          <span class="min-w-0 truncate">
-            {bucket.serviceName ||
-              'Unnamed service'}{#if bucket.serviceNamespace}<span
-                class="text-subtle"
-              >
-                · {bucket.serviceNamespace}
-              </span>{/if}
-          </span>
-        </div>
-        <div class="text-xs text-subtle tabular-nums">
-          {formatted.dateTime}
-          {formatted.timezone}
-        </div>
-        <div class="text-xs text-base-content tabular-nums">
-          {bucket.traceCount.toLocaleString()}
-          {bucket.traceCount === 1 ? 'trace' : 'traces'} · {bucket.metricDatapointCount.toLocaleString()}
-          {bucket.metricDatapointCount === 1 ? 'metric pt' : 'metric pts'} · {bucket.logCount.toLocaleString()}
-          {bucket.logCount === 1 ? 'log' : 'logs'}
-        </div>
-        {#if hasErrors}
-          <div class="text-xs text-error tabular-nums">
-            {#if bucket.errorSpanCount > 0}{bucket.errorSpanCount.toLocaleString()}
-              {bucket.errorSpanCount === 1
-                ? 'error span'
-                : 'error spans'}{/if}{#if bucket.errorSpanCount > 0 && bucket.errorLogCount > 0}{' · '}{/if}{#if bucket.errorLogCount > 0}{bucket.errorLogCount.toLocaleString()}
-              {bucket.errorLogCount === 1 ? 'error log' : 'error logs'}{/if}
+          <div class="text-xs text-subtle tabular-nums">
+            {formatted.dateTime}
+            {formatted.timezone}
           </div>
-        {/if}
-      {/snippet}
-    </OverviewBubbleChart>
+          <div class="text-xs text-base-content tabular-nums">
+            {bucket.traceCount.toLocaleString()}
+            {bucket.traceCount === 1 ? 'trace' : 'traces'} · {bucket.metricDatapointCount.toLocaleString()}
+            {bucket.metricDatapointCount === 1 ? 'metric pt' : 'metric pts'} · {bucket.logCount.toLocaleString()}
+            {bucket.logCount === 1 ? 'log' : 'logs'}
+          </div>
+          {#if hasErrors}
+            <div class="text-xs text-error tabular-nums">
+              {#if bucket.errorSpanCount > 0}{bucket.errorSpanCount.toLocaleString()}
+                {bucket.errorSpanCount === 1
+                  ? 'error span'
+                  : 'error spans'}{/if}{#if bucket.errorSpanCount > 0 && bucket.errorLogCount > 0}{' · '}{/if}{#if bucket.errorLogCount > 0}{bucket.errorLogCount.toLocaleString()}
+                {bucket.errorLogCount === 1 ? 'error log' : 'error logs'}{/if}
+            </div>
+          {/if}
+        {/snippet}
+      </OverviewBubbleChart>
+    {/if}
   </OverviewSection>
+{/snippet}
+
+{#snippet compactImportContent()}
+  {#if importContent}{@render importContent('compact')}{/if}
+{/snippet}
+
+{#snippet homeEmptyState()}
+  <HomeEmptyState {importContent} />
+{/snippet}
+
+{#snippet detail()}
+  <DetailStack
+    label="Home details"
+    storageKey="home-details"
+    sections={mapSelection?.kind === 'connection'
+      ? [{ id: 'connection', content: connectionDetails }]
+      : [{ id: 'found-on', content: foundOn }]}
+  />
 {/snippet}
 
 {#snippet foundOn()}
@@ -782,6 +839,8 @@
   selectedID={null}
   drawerID="signal-drawer"
   drawerLabel="Services"
+  hideDrawer={hideEmptyChrome}
+  hideMainHeader={hideEmptyChrome}
   revealDrawer={window.location.hash === `#${INGESTION_ISSUES_ID}`}
   mainSurface="base"
   onRefresh={refresh}
@@ -789,6 +848,7 @@
   loadingRequestKey={String(requestKey)}
   {navigationLeadingAfter}
   {overview}
+  detail={storeEmpty ? undefined : detail}
 >
   {#snippet drawerSearch()}
     <form
@@ -828,7 +888,9 @@
   {/snippet}
   {#snippet drawerContent()}
     <HomeSidebar
-      importContent={overviewOpen ? undefined : importContent}
+      importContent={storeEmpty || overviewOpen || !importContent
+        ? undefined
+        : compactImportContent}
       sections={[
         { id: 'services', content: servicesSection },
         { id: 'issues', content: issues },
@@ -836,35 +898,31 @@
     />
   {/snippet}
   {#snippet main()}
-    <ServiceMap
-      service={inspectedService}
-      {services}
-      servicesLoaded={loaded}
-      {totalServices}
-      loadingServices={loading}
-      loadingMoreServices={pageRead.pending}
-      servicesRequestKey={requestKey}
-      servicesError={[error, pageError].filter(Boolean).join(' · ')}
-      moreServices={more}
-      onMoreServices={() => load(offset + 100)}
-      options={discoveryScope}
-      {revision}
-      selection={mapSelection}
-      onSelect={inspect}
-      onUpdateSelection={selection => (mapSelection = selection)}
-      {hoveredServiceIdentity}
-      {hiddenServiceIdentities}
-      onHoverServiceChange={id => setHoveredService(id, id ? 'map' : null)}
-    />
-  {/snippet}
-  {#snippet detail()}
-    <DetailStack
-      label="Home details"
-      storageKey="home-details"
-      sections={mapSelection?.kind === 'connection'
-        ? [{ id: 'connection', content: connectionDetails }]
-        : [{ id: 'found-on', content: foundOn }]}
-    />
+    {#if hideEmptyChrome}
+      <HomeEmptyState {importContent} />
+    {:else}
+      <ServiceMap
+        service={inspectedService}
+        {services}
+        servicesLoaded={loaded}
+        {totalServices}
+        loadingServices={loading}
+        loadingMoreServices={pageRead.pending}
+        servicesRequestKey={requestKey}
+        servicesError={[error, pageError].filter(Boolean).join(' · ')}
+        moreServices={more}
+        onMoreServices={() => load(offset + 100)}
+        options={discoveryScope}
+        {revision}
+        selection={mapSelection}
+        onSelect={inspect}
+        onUpdateSelection={selection => (mapSelection = selection)}
+        {hoveredServiceIdentity}
+        {hiddenServiceIdentities}
+        onHoverServiceChange={id => setHoveredService(id, id ? 'map' : null)}
+        emptyState={storeEmpty ? homeEmptyState : undefined}
+      />
+    {/if}
   {/snippet}
 </PageLayout>
 
@@ -874,6 +932,34 @@
   .home-brand {
     @apply flex min-w-0 flex-col;
     gap: 0.625rem;
+  }
+  .home-empty-hero {
+    @apply flex w-full min-w-0 items-center justify-center rounded-xl bg-base-200;
+    padding: var(--header-padding) var(--header-padding-inline);
+  }
+  .home-empty-hero__inner {
+    @apply mx-auto flex w-full items-center justify-center gap-5 py-3;
+    max-width: 44rem;
+  }
+  .home-empty-hero__lulu {
+    width: 116px;
+    height: 90px;
+    flex-shrink: 0;
+  }
+  .home-empty-hero__wordmark {
+    @apply flex min-w-0 flex-col;
+    gap: 0.25rem;
+  }
+  .home-empty-hero__title {
+    @apply font-normal text-base-content;
+    font-size: 1.75rem;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+  }
+  .home-empty-hero__subtitle {
+    @apply font-normal text-subtle;
+    font-size: 0.875rem;
+    line-height: 1.5;
   }
   .home-brand__row {
     @apply flex min-w-0 items-center gap-3;

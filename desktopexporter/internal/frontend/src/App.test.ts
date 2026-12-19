@@ -727,10 +727,11 @@ describe('App real-page composition', () => {
     )
 
     navigate('/')
-    const panel = await screen.findByRole('region', {
-      name: 'Ingestion issues',
-    })
-    expect(within(panel).queryByText('broken.json')).toBeNull()
+    await screen.findByRole('region', { name: 'Get started' })
+    expect(
+      screen.queryByRole('region', { name: 'Ingestion issues' })
+    ).toBeNull()
+    expect(screen.queryByText('broken.json')).toBeNull()
   })
 
   it('triggers OTLP file import from the desktop menu action on non-Home pages', async () => {
