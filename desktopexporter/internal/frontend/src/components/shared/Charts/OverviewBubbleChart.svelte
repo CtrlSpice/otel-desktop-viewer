@@ -440,7 +440,7 @@
             width="100%"
             {height}
             viewBox={`0 0 ${effectiveWidth} ${height}`}
-            role="img"
+            role="group"
             aria-label={ariaLabel}
           >
             <g class="overview-bubble__grid" aria-hidden="true">

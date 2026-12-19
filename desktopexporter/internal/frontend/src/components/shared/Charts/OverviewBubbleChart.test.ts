@@ -179,4 +179,23 @@ describe('OverviewBubbleChart', () => {
       expect(Number(line.getAttribute('x2'))).toBeGreaterThan(lastTickX)
     }
   })
+
+  it('uses role="group" on the svg so interactive bubbles are not nested inside role="img"', () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        ariaLabel: 'Metrics activity over time',
+      },
+    })
+
+    const svg = container.querySelector('svg.overview-bubble__svg')!
+    expect(svg).toHaveAttribute('role', 'group')
+    expect(svg).toHaveAttribute('aria-label', 'Metrics activity over time')
+    expect(
+      screen.getByRole('group', { name: 'Metrics activity over time' })
+    ).toBe(svg)
+  })
 })

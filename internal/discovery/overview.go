@@ -30,6 +30,14 @@ type HomeOverviewQuery struct {
 	Sources         OverviewSources
 }
 
+// MetricsOverviewQuery configures the metrics activity overview query.
+type MetricsOverviewQuery struct {
+	StartTime     *string
+	EndTime       *string
+	TargetBuckets int
+	MetricPoints  string
+}
+
 // ClampOverviewTargetBuckets bounds targetBuckets to a safe chart range.
 func ClampOverviewTargetBuckets(value int) int {
 	if value <= 0 {
@@ -205,5 +213,52 @@ func (b *Builder) HomeOverview(query HomeOverviewQuery) string {
 		"'errorLogCount', b.error_log_count, " +
 		"'errorCount', b.error_count" +
 		") order by b.bucket_start, b.service_namespace, b.service_name, b.service_identity) from overview_buckets b), [])" +
+		")::varchar from overview_width ow"
+}
+
+// MetricsOverview builds a DuckDB query returning a JSON object with effective
+// time window metadata and per-(bucket, serviceIdentity) metric and datapoint counts.
+func (b *Builder) MetricsOverview(query MetricsOverviewQuery) string {
+	metricsTable := source(query.MetricPoints, "metric_points")
+	baseQuery := Query{StartTime: query.StartTime, EndTime: query.EndTime}
+	metricWhere := b.timeWindowCondition("mp.timestamp", baseQuery)
+
+	ctes := []string{
+		"overview_metrics as (" +
+			"select mp.timestamp as ts, mp.metric_id, sv.ref as service_identity " +
+			"from " + metricsTable + " mp " +
+			"join search_service_resources sr on sr.resource_id = mp.resource_id " +
+			"join search_services sv on sv.ref = sr.service_ref " +
+			"where " + metricWhere +
+			")",
+		"overview_timestamps as (select ts from overview_metrics)",
+		b.OverviewWindowCTEs("overview_timestamps", query.StartTime, query.EndTime, query.TargetBuckets),
+		"overview_metric_buckets as (" +
+			"select " + BucketStartExpr("om.ts", "ow.width_ns") + " as bucket_start, " +
+			"om.service_identity, " +
+			"count(distinct om.metric_id)::bigint as metric_count, " +
+			"count(*)::bigint as datapoint_count " +
+			"from overview_metrics om " +
+			"cross join overview_width ow " +
+			"where ow.width_ns is not null and om.ts >= ow.start_ns and om.ts <= ow.end_ns " +
+			"group by 1, 2" +
+			")",
+	}
+
+	return strings.Join(ctes, ", ") + " " +
+		"select json_object(" +
+		"'startTime', case when ow.width_ns is not null then ow.start_ns::varchar end, " +
+		"'endTime', case when ow.width_ns is not null then ow.end_ns::varchar end, " +
+		"'bucketWidthNs', ow.width_ns::varchar, " +
+		"'buckets', coalesce((select list(json_object(" +
+		"'bucketStart', b.bucket_start::varchar, " +
+		"'serviceIdentity', b.service_identity, " +
+		"'serviceName', sv.name, " +
+		"'serviceNamespace', sv.namespace, " +
+		"'metricCount', b.metric_count, " +
+		"'datapointCount', b.datapoint_count" +
+		") order by b.bucket_start, sv.namespace, sv.name, b.service_identity) " +
+		"from overview_metric_buckets b " +
+		"join search_services sv on sv.ref = b.service_identity), [])" +
 		")::varchar from overview_width ow"
 }

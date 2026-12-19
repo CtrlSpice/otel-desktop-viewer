@@ -1,5 +1,7 @@
 import type {
   DatabaseList,
+  MetricsOverview,
+  MetricsOverviewBucket,
   SavedSettings,
   SettingField,
   SettingSource,
@@ -9,7 +11,14 @@ import type {
   Stats,
 } from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
-import { callAppAPI, callRPC } from './telemetry-request'
+import type { QueryNode } from '@/search/model'
+import {
+  callAppAPI,
+  callRPC,
+  convertQueryTreeForBackend,
+  named,
+  type MetricsOverviewWireOptions,
+} from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
@@ -87,16 +96,70 @@ const SETTING_FIELDS: SettingField[] = [
   'blockedValues',
 ]
 
+export type MetricsOverviewOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  query?: QueryNode | null
+}
+
+const DECIMAL_NS_PATTERN = /^[0-9]+$/
+
 function isPlainObject(
   value:
     | DatabaseList
     | DatabaseList['databases'][number]
+    | MetricsOverview
+    | MetricsOverviewBucket
     | SettingsSnapshot
     | SettingsValues
     | SavedSettings
     | SettingsSources
 ): boolean {
   return Object.prototype.toString.call(value) === '[object Object]'
+}
+
+function isDecimalNs(value: string): boolean {
+  return isStringValue(value) && DECIMAL_NS_PATTERN.test(value)
+}
+
+function isNullableDecimalNs(value: string | null): boolean {
+  return value === null || isDecimalNs(value)
+}
+
+function isNonNegativeInteger(value: number): boolean {
+  return Number.isInteger(value) && value >= 0
+}
+
+function isMetricsOverviewBucket(entry: MetricsOverviewBucket): boolean {
+  return (
+    isPlainObject(entry) &&
+    isDecimalNs(entry.bucketStart) &&
+    isStringValue(entry.serviceIdentity) &&
+    isStringValue(entry.serviceName) &&
+    isStringValue(entry.serviceNamespace) &&
+    isNonNegativeInteger(entry.metricCount) &&
+    isNonNegativeInteger(entry.datapointCount)
+  )
+}
+
+function validateMetricsOverview(raw: MetricsOverview): MetricsOverview {
+  if (
+    !isPlainObject(raw) ||
+    !isNullableDecimalNs(raw.startTime) ||
+    !isNullableDecimalNs(raw.endTime) ||
+    !isNullableDecimalNs(raw.bucketWidthNs) ||
+    !Array.isArray(raw.buckets) ||
+    !raw.buckets.every(isMetricsOverviewBucket)
+  ) {
+    throw new Error('The viewer returned an invalid metrics overview payload')
+  }
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    bucketWidthNs: raw.bucketWidthNs,
+    buckets: raw.buckets,
+  }
 }
 
 function isStringValue(value: string): boolean {
@@ -303,5 +366,25 @@ export let telemetryAPI = {
   getStats: async (signal?: AbortSignal): Promise<Stats> => {
     const rawData = await callRPC<JsonStats>('getStats', undefined, signal)
     return statsFromJSON(rawData)
+  },
+
+  getMetricsOverview: async (
+    options: MetricsOverviewOptions = {},
+    signal?: AbortSignal
+  ): Promise<MetricsOverview> => {
+    const { query, ...plainOptions } = options
+    const wireOptions: MetricsOverviewWireOptions =
+      query !== undefined
+        ? {
+            ...plainOptions,
+            query: query ? convertQueryTreeForBackend(query) : null,
+          }
+        : plainOptions
+    const raw = await callRPC<MetricsOverview>(
+      'getMetricsOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return validateMetricsOverview(raw)
   },
 }

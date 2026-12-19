@@ -1698,4 +1698,83 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
     const withoutEvals = await telemetryAPI.getStats()
     expect(withoutEvals.evals).toBeUndefined()
   })
+
+  it('validates decimal nanosecond strings and bucket fields in getMetricsOverview', async () => {
+    const valid = {
+      startTime: '1700000000000000000',
+      endTime: '1700000005000000000',
+      bucketWidthNs: '1000000000',
+      buckets: [
+        {
+          bucketStart: '1700000000000000000',
+          serviceIdentity: 'svc-1',
+          serviceName: 'api',
+          serviceNamespace: 'prod',
+          metricCount: 2,
+          datapointCount: 7,
+        },
+      ],
+    }
+    stubRpcResult(valid)
+    await expect(
+      telemetryAPI.getMetricsOverview({
+        startTime: '1700000000000000000',
+        endTime: '1700000005000000000',
+        targetBuckets: 48,
+        query: {
+          id: 'q1',
+          type: 'text',
+          query: { operator: OPERATORS.CONTAINS, value: 'http' },
+        },
+      })
+    ).resolves.toEqual(valid)
+
+    const [, init] = vi.mocked(fetch).mock.calls[0]!
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      method: 'getMetricsOverview',
+      params: {
+        options: {
+          startTime: '1700000000000000000',
+          endTime: '1700000005000000000',
+          targetBuckets: 48,
+          query: {
+            id: 'q1',
+            type: 'text',
+            query: { fieldOperator: 'CONTAINS', value: 'http' },
+          },
+        },
+      },
+    })
+
+    for (const invalid of [
+      { ...valid, startTime: '1700000000000000000.5' },
+      { ...valid, endTime: '-1' },
+      { ...valid, bucketWidthNs: '1e9' },
+      { ...valid, startTime: '' },
+      { ...valid, startTime: 1700000000000000000 },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0]!, bucketStart: '1700.0' }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0]!, bucketStart: null }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0]!, metricCount: -1 }],
+      },
+      {
+        ...valid,
+        buckets: [{ ...valid.buckets[0]!, datapointCount: 1.5 }],
+      },
+      { ...valid, buckets: 'not-an-array' },
+      null,
+    ]) {
+      stubRpcResult(invalid)
+      await expect(telemetryAPI.getMetricsOverview()).rejects.toThrow(
+        'The viewer returned an invalid metrics overview payload'
+      )
+    }
+  })
 })

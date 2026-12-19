@@ -36,6 +36,7 @@ var MethodParamNames = map[string][]string{
 	"getServiceLabels":       {"serviceRef"},
 	"discoverTelemetry":      {"options"},
 	"getHomeOverview":        {"options"},
+	"getMetricsOverview":     {"options"},
 	"searchTraceSummaries":   {"startTime", "endTime", "query", "limit", "sort"},
 	"getTraceView":           {"traceId", "query", "spanIds", "columns"},
 	"getTraceColumnPreviews": {"traceId", "columns"},
