@@ -59,6 +59,12 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
     telemetryAPI: {
       ...actual.telemetryAPI,
       getServiceCount: vi.fn().mockResolvedValue(0),
+      getHomeOverview: vi.fn().mockResolvedValue({
+        startTime: null,
+        endTime: null,
+        bucketWidthNs: null,
+        buckets: [],
+      }),
       discoverServices: vi
         .fn()
         .mockResolvedValue({ items: [], truncated: false }),

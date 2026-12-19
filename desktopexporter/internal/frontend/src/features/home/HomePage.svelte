@@ -121,6 +121,22 @@
   let mapSelection = $state.raw<MapSelection | null>(null)
   let hiddenServiceIdentities = $state<ReadonlySet<string>>(new Set())
   let hoveredServiceIdentity = $state<string | null>(null)
+  let hoveredServiceSource = $state<'chart' | 'map' | 'list' | null>(null)
+
+  function setHoveredService(
+    identity: string | null,
+    source: 'chart' | 'map' | 'list' | null
+  ) {
+    hoveredServiceIdentity = identity
+    hoveredServiceSource = identity ? source : null
+  }
+
+  function isColorPickerTarget(target: EventTarget | null): boolean {
+    return (
+      target instanceof Element &&
+      target.closest('.series-colour-edit, .anchor-popover') !== null
+    )
+  }
   const inspectedService = $derived(
     mapSelection?.kind === 'service' ? mapSelection.service : null
   )
@@ -532,7 +548,8 @@
       ariaLabel="Home telemetry overview"
       emptyMessage="No telemetry in this time range."
       bind:hiddenGroupKeys={hiddenServiceIdentities}
-      bind:hoveredGroupKey={hoveredServiceIdentity}
+      hoveredGroupKey={hoveredServiceIdentity}
+      onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
       onZoomRange={handleZoomRange}
       onBubbleClick={handleBubbleClick}
     >
@@ -658,6 +675,7 @@
           {@const dimmed =
             hidden ||
             (hoveredServiceIdentity !== null &&
+              hoveredServiceSource !== 'list' &&
               hoveredServiceIdentity !== identity)}
           <!-- Hover and focus mirror spotlighting across the chart and map without changing card semantics. -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -665,16 +683,48 @@
             class="home-services__item"
             class:home-services__item--dimmed={dimmed}
             data-dimmed={dimmed ? 'true' : undefined}
-            onmouseenter={() => (hoveredServiceIdentity = identity)}
-            onmouseleave={() => {
-              if (hoveredServiceIdentity === identity) {
-                hoveredServiceIdentity = null
+            onmouseenter={event => {
+              if (isColorPickerTarget(event.target)) {
+                setHoveredService(null, null)
+              } else {
+                setHoveredService(identity, 'list')
               }
             }}
-            onfocusin={() => (hoveredServiceIdentity = identity)}
-            onfocusout={() => {
+            onmousemove={event => {
+              if (
+                isColorPickerTarget(event.target) &&
+                hoveredServiceIdentity === identity
+              ) {
+                setHoveredService(null, null)
+              }
+            }}
+            onpointerdown={event => {
+              if (
+                isColorPickerTarget(event.target) &&
+                hoveredServiceIdentity === identity
+              ) {
+                setHoveredService(null, null)
+              }
+            }}
+            onmouseleave={() => {
               if (hoveredServiceIdentity === identity) {
-                hoveredServiceIdentity = null
+                setHoveredService(null, null)
+              }
+            }}
+            onfocusin={event => {
+              if (isColorPickerTarget(event.target)) {
+                setHoveredService(null, null)
+              } else {
+                setHoveredService(identity, 'list')
+              }
+            }}
+            onfocusout={event => {
+              if (
+                hoveredServiceIdentity === identity &&
+                (!(event.relatedTarget instanceof Node) ||
+                  !event.currentTarget.contains(event.relatedTarget))
+              ) {
+                setHoveredService(null, null)
               }
             }}
           >
@@ -804,7 +854,7 @@
       onUpdateSelection={selection => (mapSelection = selection)}
       {hoveredServiceIdentity}
       {hiddenServiceIdentities}
-      onHoverServiceChange={id => (hoveredServiceIdentity = id)}
+      onHoverServiceChange={id => setHoveredService(id, id ? 'map' : null)}
     />
   {/snippet}
   {#snippet detail()}
