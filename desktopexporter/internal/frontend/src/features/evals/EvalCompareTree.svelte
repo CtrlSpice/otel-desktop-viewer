@@ -42,6 +42,7 @@
   import WaterfallTimeRuler from '@/features/traces/Waterfall/WaterfallTimeRuler.svelte'
   import WaterfallTimeGuides from '@/features/traces/Waterfall/WaterfallTimeGuides.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
+  import EvalFamilyIcon from './EvalFamilyIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
   import {
     buildCombinedErrorTicks,
@@ -303,6 +304,7 @@
         color:
           runColors.get(run.id) ??
           defaultEvalRunColor(run.id, themeSignal.value, run.model),
+        model: run.model,
       }))
     }
   )
@@ -2174,6 +2176,19 @@
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
+                  {#if row.kind === 'run'}
+                    {@const runModel =
+                      row.runID === baseRun.id
+                        ? baseRun.model
+                        : (targetRuns.find(t => t.id === row.runID)?.model ??
+                          row.modelLabel)}
+                    <EvalFamilyIcon
+                      model={runModel}
+                      color={rowColor}
+                      size={13}
+                      class="mr-1.5"
+                    />
+                  {/if}
                   <span
                     class="min-w-0 truncate"
                     class:eval-compare-tree__case-label={row.kind === 'case'}

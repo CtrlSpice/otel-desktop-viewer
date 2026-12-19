@@ -3,6 +3,7 @@
     readonly id: string
     readonly label: string
     readonly color: string
+    readonly model?: string | null
   }
 </script>
 
@@ -10,6 +11,7 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { ArrowDown01Icon } from '@hugeicons/core-free-icons'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
+  import EvalFamilyIcon from './EvalFamilyIcon.svelte'
   import {
     createPopoverID,
     setupAnchorPopover,
@@ -68,11 +70,12 @@
     popovertarget={popoverID}
   >
     <span class="shrink-0 text-subtle">Base</span>
-    <span
-      class="eval-overview-base-picker__dot"
-      style:background-color={currentBase.color}
-      aria-hidden="true"
-    ></span>
+    <EvalFamilyIcon
+      model={currentBase.model}
+      color={currentBase.color}
+      fallbackDot
+      size={13}
+    />
     <span class="eval-overview-base-picker__name">{currentBase.label}</span>
     <HugeiconsIcon
       icon={ArrowDown01Icon}
@@ -102,11 +105,12 @@
               close()
             }}
           >
-            <span
-              class="eval-overview-base-picker__dot"
-              style:background-color={option.color}
-              aria-hidden="true"
-            ></span>
+            <EvalFamilyIcon
+              model={option.model}
+              color={option.color}
+              fallbackDot
+              size={13}
+            />
             <span class="min-w-0 flex-1 truncate">{option.label}</span>
           </FilterOption>
         {/each}
@@ -145,10 +149,6 @@
   .eval-overview-base-picker__trigger:focus-visible {
     background-color: var(--color-highlight-med);
     color: var(--color-base-content);
-  }
-
-  .eval-overview-base-picker__dot {
-    @apply size-2 shrink-0 rounded-full;
   }
 
   .eval-overview-base-picker__name {

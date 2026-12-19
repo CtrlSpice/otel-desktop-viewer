@@ -9,7 +9,12 @@ import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svel
 import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import { getSeriesPalette } from '@/themes'
+import { GRAPH_SWATCHES } from '@/themes/graph-inks'
 import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
+import {
+  linearToOklab,
+  srgb8ToLinear,
+} from '../../../../../../third_party/madoromi/color'
 import { identityColorSlot } from '@/utils/colours/color-slots'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { formatDuration } from '@/utils/time'
@@ -87,6 +92,88 @@ import {
 
 export const EVAL_FAMILY_COLOR_SCOPE = 'eval-families'
 export const EVAL_FALLBACK_RUN_COLOR_SCOPE = 'eval-runs'
+
+const CANONICAL_FAMILY_TARGETS: readonly (readonly [string, string])[] = [
+  ['claude', '#d97757'],
+  ['qwen', '#7c3aed'],
+  ['gpt', '#10a37f'],
+  ['gemini', '#4285f4'],
+  ['deepseek', '#0284c7'],
+  ['llama', '#1d4ed8'],
+  ['mistral', '#f97316'],
+  ['gemma', '#38bdf8'],
+  ['codex', '#0d9488'],
+  ['minimax', '#ec4899'],
+  ['kimi', '#06b6d4'],
+  ['glm', '#6366f1'],
+  ['nova', '#f59e0b'],
+  ['command', '#fb7185'],
+  ['phi', '#0ea5e9'],
+  ['o3', '#2dd4bf'],
+  ['o4', '#0f766e'],
+  ['o1', '#14b8a6'],
+]
+
+const CANONICAL_FAMILY_TARGET_MAP = new Map<string, string>(
+  CANONICAL_FAMILY_TARGETS
+)
+
+function hexToOklab(hex: string): readonly [number, number, number] {
+  const r = Number.parseInt(hex.slice(1, 3), 16)
+  const g = Number.parseInt(hex.slice(3, 5), 16)
+  const b = Number.parseInt(hex.slice(5, 7), 16)
+  return linearToOklab(srgb8ToLinear(r), srgb8ToLinear(g), srgb8ToLinear(b))
+}
+
+function findClosestSlot(
+  targetLab: readonly [number, number, number],
+  claimedSlots: ReadonlySet<number>,
+  claimedInks: ReadonlySet<string> | null
+): number | null {
+  let bestSlot: number | null = null
+  let bestDist = Infinity
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    if (claimedSlots.has(slot)) continue
+    const swatch = GRAPH_SWATCHES[slot]
+    if (!swatch) continue
+    if (claimedInks && claimedInks.has(swatch.ink)) continue
+    const lab = hexToOklab(swatch.color)
+    const d =
+      (lab[0] - targetLab[0]) ** 2 +
+      (lab[1] - targetLab[1]) ** 2 +
+      (lab[2] - targetLab[2]) ** 2
+    if (d < bestDist) {
+      bestDist = d
+      bestSlot = slot
+    }
+  }
+  return bestSlot
+}
+
+function buildCanonicalFamilySlots() {
+  const slots = new Map<string, number>()
+  const reserved = new Set<number>()
+  const claimedInks = new Set<string>()
+  for (const [familyKey, targetHex] of CANONICAL_FAMILY_TARGETS) {
+    const targetLab = hexToOklab(targetHex)
+    // Prefer an unclaimed ink so canonical families stay distinct, then any unclaimed slot.
+    const bestSlot =
+      findClosestSlot(targetLab, reserved, claimedInks) ??
+      findClosestSlot(targetLab, reserved, null)
+    if (bestSlot === null) continue
+    slots.set(familyKey, bestSlot)
+    reserved.add(bestSlot)
+    const swatch = GRAPH_SWATCHES[bestSlot]
+    if (swatch) claimedInks.add(swatch.ink)
+  }
+  return { slots, reserved }
+}
+
+const CANONICAL_FAMILY_PALETTE = buildCanonicalFamilySlots()
+
+export function evalCanonicalFamilySlot(family: string): number | null {
+  return CANONICAL_FAMILY_PALETTE.slots.get(family.trim().toLowerCase()) ?? null
+}
 
 export function nonErrorRunPalette(theme: string = ''): readonly string[] {
   const palette = getSeriesPalette(theme)
@@ -294,12 +381,21 @@ export function evalRunColorIdentity(
 
 export function evalFamilyColor(family: string, theme: string = ''): string {
   const identity = evalFamilyColorIdentity(family)
-  const slot = identityColorSlot(identity, EVAL_FAMILY_COLOR_SCOPE)
-  const automatic = getSeriesPalette(theme)[slot]!
-  return (
-    graphColorOverrides.get(EVAL_FAMILY_COLOR_SCOPE, identity)?.color ??
-    automatic
-  )
+  const override = graphColorOverrides.get(
+    EVAL_FAMILY_COLOR_SCOPE,
+    identity
+  )?.color
+  if (override) return override
+  const canonicalSlot = evalCanonicalFamilySlot(family)
+  const slot =
+    canonicalSlot ??
+    identityColorSlot(
+      identity,
+      EVAL_FAMILY_COLOR_SCOPE,
+      undefined,
+      CANONICAL_FAMILY_PALETTE.reserved
+    )
+  return getSeriesPalette(theme)[slot]!
 }
 
 export function evalRunIdentityColor(
@@ -322,15 +418,21 @@ export function defaultEvalRunColor(
   theme: string = '',
   model?: string | null
 ): string {
+  const override = graphColorOverrides.get(
+    EVAL_FALLBACK_RUN_COLOR_SCOPE,
+    runID
+  )?.color
+  if (override) return override
   const family = resolveEvalModelFamily(model)
-  return family !== null
-    ? evalFamilyColor(family, theme)
-    : evalRunIdentityColor(runID, null, theme)
+  const canonicalSlot = family !== null ? evalCanonicalFamilySlot(family) : null
+  if (canonicalSlot !== null) {
+    return getSeriesPalette(theme)[canonicalSlot]!
+  }
+  return evalRunIdentityColor(runID, null, theme)
 }
 
 export type EvalColorTarget = {
-  readonly scope:
-    typeof EVAL_FAMILY_COLOR_SCOPE | typeof EVAL_FALLBACK_RUN_COLOR_SCOPE
+  readonly scope: typeof EVAL_FALLBACK_RUN_COLOR_SCOPE
   readonly identity: string
   readonly label: string
 }
@@ -341,18 +443,9 @@ export function resolveEvalColorTarget(options: {
   readonly fallbackIdentityName?: string | null
   readonly displayName: string
 }): EvalColorTarget {
-  const family = resolveEvalModelFamily(options.model)
-  if (family !== null) {
-    return {
-      scope: EVAL_FAMILY_COLOR_SCOPE,
-      identity: evalFamilyColorIdentity(family),
-      label: `Colour for ${family}`,
-    }
-  }
-  const trimmed = options.fallbackIdentityName?.trim() ?? ''
   return {
     scope: EVAL_FALLBACK_RUN_COLOR_SCOPE,
-    identity: trimmed || options.runID,
+    identity: options.runID,
     label: `Colour for ${options.displayName}`,
   }
 }
@@ -388,21 +481,83 @@ export function assignEvalRunColors(
   runIDs: readonly string[],
   theme: string = '',
   modelsByRunID?: ReadonlyMap<string, string | null>,
-  namesByRunID?: ReadonlyMap<string, string | null>
+  _namesByRunID?: ReadonlyMap<string, string | null>
 ): Map<string, string> {
-  const fallbackNames = resolveUniqueEvalRunFallbackNames(runIDs, namesByRunID)
+  const palette = getSeriesPalette(theme)
   const colors = new Map<string, string>()
+  const claimedSlots = new Set<number>()
+  const claimedInks = new Set<string>()
+  const swatchSlotByHex = new Map<string, number>()
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    const swatch = GRAPH_SWATCHES[slot]
+    if (swatch) swatchSlotByHex.set(swatch.color.toLowerCase(), slot)
+  }
 
+  // Respect explicit per-run overrides first and reserve matching palette slots.
+  for (const runID of runIDs) {
+    const override = graphColorOverrides.get(
+      EVAL_FALLBACK_RUN_COLOR_SCOPE,
+      runID
+    )?.color
+    if (!override) continue
+    colors.set(runID, override)
+    const matchedSlot = swatchSlotByHex.get(override.toLowerCase())
+    if (matchedSlot !== undefined) {
+      claimedSlots.add(matchedSlot)
+      const swatch = GRAPH_SWATCHES[matchedSlot]
+      if (swatch) claimedInks.add(swatch.ink)
+    }
+  }
+
+  // First pass: give the first run of each canonical family (in runIDs order)
+  // its closest unused swatch without shifting sibling runs when an override is set.
+  const seenCanonicalFamilies = new Set<string>()
+  const canonicalFirstRunIDs = new Set<string>()
   for (const runID of runIDs) {
     const family = resolveEvalModelFamily(modelsByRunID?.get(runID))
-    if (family !== null) {
-      colors.set(runID, evalFamilyColor(family, theme))
-      continue
+    if (family === null) continue
+    const familyKey = family.toLowerCase()
+    const targetHex = CANONICAL_FAMILY_TARGET_MAP.get(familyKey)
+    if (!targetHex || seenCanonicalFamilies.has(familyKey)) continue
+    seenCanonicalFamilies.add(familyKey)
+    canonicalFirstRunIDs.add(runID)
+    if (colors.has(runID)) continue
+    const defaultCanonicalSlot = evalCanonicalFamilySlot(familyKey)
+    const slot =
+      defaultCanonicalSlot !== null && !claimedSlots.has(defaultCanonicalSlot)
+        ? defaultCanonicalSlot
+        : (findClosestSlot(hexToOklab(targetHex), claimedSlots, claimedInks) ??
+          findClosestSlot(hexToOklab(targetHex), claimedSlots, null))
+    if (slot === null) continue
+    claimedSlots.add(slot)
+    const swatch = GRAPH_SWATCHES[slot]
+    if (swatch) claimedInks.add(swatch.ink)
+    colors.set(runID, palette[slot]!)
+  }
+
+  // Second pass: assign remaining runs distinct unused swatches in palette order,
+  // still consuming the slot for overridden runs so neighbours never shift colour.
+  let paletteIndex = 0
+  let wrapIndex = 0
+  for (const runID of runIDs) {
+    if (canonicalFirstRunIDs.has(runID)) continue
+    let chosenSlot: number | null = null
+    while (paletteIndex < AUTOMATIC_COLOR_SLOTS.length) {
+      const candidate = AUTOMATIC_COLOR_SLOTS[paletteIndex]!
+      paletteIndex += 1
+      if (!claimedSlots.has(candidate)) {
+        chosenSlot = candidate
+        break
+      }
     }
-    colors.set(
-      runID,
-      evalRunIdentityColor(runID, fallbackNames.get(runID) ?? null, theme)
-    )
+    if (chosenSlot === null) {
+      chosenSlot =
+        AUTOMATIC_COLOR_SLOTS[wrapIndex % AUTOMATIC_COLOR_SLOTS.length]!
+      wrapIndex += 1
+    }
+    if (colors.has(runID)) continue
+    claimedSlots.add(chosenSlot)
+    colors.set(runID, palette[chosenSlot]!)
   }
 
   return colors

@@ -12,6 +12,7 @@
     orderedCursorCommandForKey,
   } from '@/features/metrics/Charts/chart-keyboard-cursor'
   import { createOrderedChartKeyboardCursor } from '@/features/metrics/Charts/chart-keyboard-state.svelte'
+  import EvalFamilyIcon from '../EvalFamilyIcon.svelte'
   import {
     EVAL_STEP_CHART_METRICS,
     buildStepScatterHoverDetails,
@@ -94,11 +95,24 @@
   let plotWidth = $derived(
     parentWidth > 0 ? Math.max(180, parentWidth) : DEFAULT_PLOT_WIDTH_PX
   )
+  let plotPadding = $derived.by(() => {
+    let maxTickChars = 0
+    for (const tick of visibleYTicks) {
+      const label = formatStepScatterYAxisTick(tick, model)
+      if (label.length > maxTickChars) maxTickChars = label.length
+    }
+    const left = Math.max(
+      PLOT_PADDING.left,
+      Math.ceil(maxTickChars * 7.5) + PLOT_LEFT_INSET_PX + 10
+    )
+    if (left === PLOT_PADDING.left) return PLOT_PADDING
+    return { ...PLOT_PADDING, left }
+  })
   let innerWidth = $derived(
-    Math.max(80, plotWidth - PLOT_PADDING.left - PLOT_PADDING.right)
+    Math.max(80, plotWidth - plotPadding.left - plotPadding.right)
   )
   let innerHeight = $derived(
-    Math.max(40, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
+    Math.max(40, PLOT_HEIGHT - plotPadding.top - plotPadding.bottom)
   )
 
   function sameNumberArray(
@@ -335,8 +349,8 @@
       return directHit
     }
 
-    const plotX = clientX - rect.left - PLOT_PADDING.left
-    const plotY = clientY - rect.top - PLOT_PADDING.top
+    const plotX = clientX - rect.left - plotPadding.left
+    const plotY = clientY - rect.top - plotPadding.top
     if (rect.width > 0) {
       if (
         plotX < -10 ||
@@ -570,7 +584,7 @@
           class="eval-step-scatter-plot"
           height={PLOT_HEIGHT}
           width={plotWidth}
-          padding={PLOT_PADDING}
+          padding={plotPadding}
         >
           <ScatterChart
             bind:context={chartContext}
@@ -585,7 +599,7 @@
             {yDomain}
             {xRange}
             {yRange}
-            padding={PLOT_PADDING}
+            padding={plotPadding}
             tooltipContext={TOOLTIP_CONTEXT_CONFIG}
             highlight={false}
             brush={false}
@@ -753,11 +767,12 @@
                       >
                         {#each details.rows as row (row.key)}
                           <dt>
-                            <span
-                              class="eval-dot shrink-0"
-                              style:background-color={row.color}
-                              aria-hidden="true"
-                            ></span>
+                            <EvalFamilyIcon
+                              model={row.model}
+                              color={row.color}
+                              fallbackDot
+                              size={13}
+                            />
                             <span class="eval-step-hover-list__name">
                               {row.label}
                             </span>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import 'vanilla-colorful/hex-color-picker.js'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { RefreshIcon } from '@hugeicons/core-free-icons'
@@ -15,6 +16,7 @@
     compact = false,
     anchor = 'below-end',
     tooltipPosition = 'left',
+    glyph,
   }: {
     scope: string
     identity: string
@@ -23,6 +25,7 @@
     compact?: boolean
     anchor?: PopoverAnchor
     tooltipPosition?: 'left' | 'right' | 'top' | 'bottom'
+    glyph?: Snippet<[string]>
   } = $props()
 
   const override = $derived(graphColorOverrides.get(scope, identity))
@@ -55,11 +58,15 @@
   }}
 >
   {#snippet icon()}
-    <span
-      class="size-2 shrink-0 rounded-full"
-      style:background-color={selected}
-      aria-hidden="true"
-    ></span>
+    {#if glyph}
+      {@render glyph(selected)}
+    {:else}
+      <span
+        class="size-2 shrink-0 rounded-full"
+        style:background-color={selected}
+        aria-hidden="true"
+      ></span>
+    {/if}
   {/snippet}
   {#snippet children()}
     <div class="graph-colour-picker">

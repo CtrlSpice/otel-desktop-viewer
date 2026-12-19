@@ -801,44 +801,78 @@ describe('eval-overview', () => {
     ).toEqual({ kind: 'none' })
   })
 
-  it('implements direct per-family ON/OFF legend clicks and unified nearest-dot snapping with deterministic tie-breaking', () => {
+  it('implements Grafana-style isolate and additive legend clicks and unified nearest-dot snapping with deterministic tie-breaking', () => {
     const familyKeys = ['family:gpt', 'family:claude', 'family:gemini']
 
-    // Clicking a visible family turns it OFF; clicking again turns it ON; turning all OFF stays empty.
-    const gptOff = resolveLegendFamilyClick(familyKeys, new Set(), 'family:gpt')
-    expect([...gptOff]).toEqual(['family:gpt'])
-
-    const gptAndGeminiOff = resolveLegendFamilyClick(
+    // Plain click isolates the clicked family; clicking another switches isolation.
+    const claudeSolo = resolveLegendFamilyClick(
       familyKeys,
-      gptOff,
-      'family:gemini'
-    )
-    expect([...gptAndGeminiOff]).toEqual(['family:gpt', 'family:gemini'])
-
-    const allOff = resolveLegendFamilyClick(
-      familyKeys,
-      gptAndGeminiOff,
+      new Set(),
       'family:claude'
     )
-    expect([...allOff]).toEqual([
-      'family:gpt',
-      'family:gemini',
+    expect([...claudeSolo].sort()).toEqual(['family:gemini', 'family:gpt'])
+
+    const gptSolo = resolveLegendFamilyClick(
+      familyKeys,
+      claudeSolo,
+      'family:gpt'
+    )
+    expect([...gptSolo].sort()).toEqual(['family:claude', 'family:gemini'])
+
+    // Clicking the sole visible family resets to show all families.
+    const resetAll = resolveLegendFamilyClick(familyKeys, gptSolo, 'family:gpt')
+    expect([...resetAll]).toEqual([])
+
+    // Additive click adds a hidden family and hides a visible one.
+    const gptAndClaude = resolveLegendFamilyClick(
+      familyKeys,
+      gptSolo,
       'family:claude',
+      { additive: true }
+    )
+    expect([...gptAndClaude]).toEqual(['family:gemini'])
+
+    const claudeOnlyAdditive = resolveLegendFamilyClick(
+      familyKeys,
+      gptAndClaude,
+      'family:gpt',
+      { additive: true }
+    )
+    expect([...claudeOnlyAdditive].sort()).toEqual([
+      'family:gemini',
+      'family:gpt',
     ])
 
-    const claudeBackOn = resolveLegendFamilyClick(
+    // Hiding the last visible family additively resets to show all instead of emptying the chart.
+    const neverEmpty = resolveLegendFamilyClick(
       familyKeys,
-      allOff,
-      'family:claude'
+      claudeOnlyAdditive,
+      'family:claude',
+      { additive: true }
     )
-    expect([...claudeBackOn]).toEqual(['family:gpt', 'family:gemini'])
+    expect([...neverEmpty]).toEqual([])
 
+    // Unknown keys leave state unchanged; single-family lists stay empty.
     const unchangedUnknown = resolveLegendFamilyClick(
       familyKeys,
-      claudeBackOn,
+      claudeSolo,
       'family:unknown'
     )
-    expect([...unchangedUnknown]).toEqual(['family:gpt', 'family:gemini'])
+    expect([...unchangedUnknown].sort()).toEqual([
+      'family:gemini',
+      'family:gpt',
+    ])
+    expect([
+      ...resolveLegendFamilyClick(['family:gpt'], new Set(), 'family:gpt'),
+    ]).toEqual([])
+    expect([
+      ...resolveLegendFamilyClick(
+        ['family:gpt'],
+        new Set(['family:gpt']),
+        'family:gpt',
+        { additive: true }
+      ),
+    ]).toEqual([])
 
     // Unified nearest-dot snap honors 26px radius, prefers active hovered dot on distance ties,
     // and breaks remaining ties cleanly by compared > frontier > highest Y.

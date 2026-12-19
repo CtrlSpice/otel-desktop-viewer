@@ -2006,22 +2006,39 @@ export function filterOverviewRunsByLegend<
 }
 
 /**
- * Updates hidden legend families with direct per-family ON/OFF toggling: clicking a visible family
- * turns it off; clicking a hidden family turns it back on. Unknown keys are ignored.
+ * Updates hidden legend families using Grafana-style click-to-isolate semantics.
+ * Plain clicks isolate the clicked family (or show all if it is already the sole visible family).
+ * Additive clicks (Cmd/Ctrl) toggle the clicked family while resetting to show all rather than hiding every family.
+ * Unknown keys are ignored.
  */
 export function resolveLegendFamilyClick(
   familyKeys: readonly string[],
   hiddenFamilies: ReadonlySet<string>,
-  clickedKey: string
+  clickedKey: string,
+  options?: { readonly additive?: boolean }
 ): Set<string> {
   if (!familyKeys.includes(clickedKey)) return new Set(hiddenFamilies)
-  const next = new Set(hiddenFamilies)
-  if (next.has(clickedKey)) {
-    next.delete(clickedKey)
-  } else {
+  if (familyKeys.length <= 1) return new Set()
+
+  const additive = options?.additive ?? false
+  if (additive) {
+    const next = new Set(hiddenFamilies)
+    if (next.has(clickedKey)) {
+      next.delete(clickedKey)
+      return next
+    }
     next.add(clickedKey)
+    if (familyKeys.every(key => next.has(key))) {
+      return new Set()
+    }
+    return next
   }
-  return next
+
+  const visibleKeys = familyKeys.filter(key => !hiddenFamilies.has(key))
+  if (visibleKeys.length === 1 && visibleKeys[0] === clickedKey) {
+    return new Set()
+  }
+  return new Set(familyKeys.filter(key => key !== clickedKey))
 }
 
 /** Summarizes selected slice levels (Reasoning or Prompt) for compact dropdown triggers. */
