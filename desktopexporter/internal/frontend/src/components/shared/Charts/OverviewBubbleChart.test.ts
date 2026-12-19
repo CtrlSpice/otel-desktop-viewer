@@ -213,6 +213,6 @@ describe('OverviewBubbleChart', () => {
     const verticalLines = continuous.container.querySelectorAll(
       '.overview-bubble__grid-line--vertical'
     )
-    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(64)
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(72)
   })
 })

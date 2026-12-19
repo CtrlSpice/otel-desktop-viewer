@@ -56,6 +56,8 @@ test('Home selection, map, telemetry and workspace links share the submitted que
           metrics: { metricCount: 5, dataPointCount: 20, lastReceived: null },
           rejections: [],
         }
+      if (method === 'getTracesOverview')
+        return { startTime: null, endTime: null, buckets: [] }
       if (method === 'searchLogPage') return { total: 0, logs: [] }
       if (method === 'searchLogSummaries')
         return Array.from(
