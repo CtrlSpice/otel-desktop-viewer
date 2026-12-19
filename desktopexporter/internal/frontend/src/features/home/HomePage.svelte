@@ -540,9 +540,16 @@
         <div class="home-brand">
           <div class="home-brand__row">
             <div class="home-brand__lulu"><Lulu /></div>
-            <h1 class="home-brand__title">OTel Desktop Viewer</h1>
+            <div class="home-brand__wordmark">
+              <h1 class="home-brand__title">OTel Desktop Viewer</h1>
+              <p class="home-brand__subtitle">We have OpenTelemetry at home</p>
+            </div>
           </div>
-          <p class="home-brand__subtitle">We have OpenTelemetry at home</p>
+          {#if importContent}
+            <div class="home-brand__import">
+              {@render importContent()}
+            </div>
+          {/if}
         </div>
       {/snippet}
       {#snippet controls()}
@@ -771,7 +778,7 @@
   {/snippet}
   {#snippet drawerContent()}
     <HomeSidebar
-      {importContent}
+      importContent={overviewOpen ? undefined : importContent}
       sections={[
         { id: 'services', content: servicesSection },
         { id: 'issues', content: issues },
@@ -816,10 +823,14 @@
 
   .home-brand {
     @apply flex min-w-0 flex-col;
-    gap: 0.25rem;
+    gap: 0.625rem;
   }
   .home-brand__row {
     @apply flex min-w-0 items-center gap-3;
+  }
+  .home-brand__wordmark {
+    @apply flex min-w-0 flex-col;
+    gap: 0.125rem;
   }
   .home-brand__lulu {
     width: 76px;
@@ -836,6 +847,9 @@
     @apply text-subtle;
     font-size: 0.75rem;
     line-height: 1rem;
+  }
+  .home-brand__import {
+    @apply flex min-w-0;
   }
   .home-tooltip__header {
     @apply flex items-center gap-1.5;

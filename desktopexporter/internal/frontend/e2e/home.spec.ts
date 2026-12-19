@@ -234,7 +234,7 @@ test('Home service nodes retain card controls and keep incoming imports out of t
   ).toHaveCount(0)
   const left = page.locator('#signal-drawer-panel')
   await expect(
-    left.getByRole('button', { name: /^Import files\./ })
+    page.getByRole('button', { name: /^Import files\./ })
   ).toBeVisible()
   await expect(left.locator('[data-detail-section="guide"]')).toHaveCount(0)
   await expect(left.locator('[data-detail-section="storage"]')).toHaveCount(0)
