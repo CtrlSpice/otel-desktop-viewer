@@ -3,10 +3,10 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     AiChat02Icon,
-    AntennaIcon,
     BarChartHorizontalIcon,
     CodeIcon,
     CommandLineIcon,
+    LiveStreaming02Icon,
     TestTube01Icon,
   } from '@hugeicons/core-free-icons'
   import ReadonlyCodePanel from '@/components/shared/Code/ReadonlyCodePanel.svelte'
@@ -91,7 +91,7 @@
       <div class="home-empty__header">
         <div class="home-empty__heading-row">
           <HugeiconsIcon
-            icon={AntennaIcon}
+            icon={LiveStreaming02Icon}
             size={16}
             strokeWidth={1.5}
             class="shrink-0 text-subtle"

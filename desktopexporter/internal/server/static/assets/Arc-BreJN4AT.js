@@ -1,1 +1,0 @@
-import{Ai as e,Ni as t,Pi as n,Xi as r,aa as i,di as a,ft as o,hn as s,oa as c,ui as l,ut as u}from"./index-DbGnEU-c.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){c(p,!0);let m=s(),h=l(p,d);var g=n(),_=r(g),v=e=>{o(e,a(()=>h))},y=e=>{u(e,a(()=>h))};e(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),t(f,g),i()}export{f as default};
