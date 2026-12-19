@@ -4075,18 +4075,18 @@ describe('EvalCompareTree', () => {
     expect(baseSegs).toHaveLength(2)
     expect(baseSegs[0]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
     expect(baseSegs[1]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(baseSegs[1]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(
+    expect(baseSegs[0]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(
       2
     )
     expect(caseSegs[0]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(
       2
     )
-    expect(baseSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 4 steps')
-    expect(baseSegs[1]).toHaveAttribute(
+    expect(baseSegs[0]).toHaveAttribute(
       'aria-label',
       'Trial 2 · 6 steps (error)'
     )
-    await fireEvent.click(baseSegs[1]!)
+    expect(baseSegs[1]).toHaveAttribute('aria-label', 'Trial 1 · 4 steps')
+    await fireEvent.click(baseSegs[0]!)
     const trial2Row = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="${compareRepeatRowID('c-1', 'run-base', 'r-b-2')}"]`
     )!
@@ -4232,16 +4232,16 @@ describe('EvalCompareTree', () => {
     ]
     expect(segs).toHaveLength(4)
 
-    // Unbroken contiguous bar: only first segment rounds left, only last segment rounds right, zero break-left gaps, and Trial 3 keeps run colour with overlay tick.
+    // Unbroken contiguous bar: only first segment rounds left, only last segment rounds right, zero break-left gaps, and Trial 3 (sorted first) keeps run colour with overlay tick.
+    expect(segs[0]).toHaveClass('eval-steps-bar__seg--error')
     expect(segs[0]).toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[0]).not.toHaveClass('eval-steps-bar__seg--round-right')
+    expect(segs[0]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
+    expect(segs[0]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(1)
     expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--round-right')
-    expect(segs[2]).toHaveClass('eval-steps-bar__seg--error')
     expect(segs[2]).not.toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[2]).not.toHaveClass('eval-steps-bar__seg--round-right')
-    expect(segs[2]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(segs[2]?.querySelectorAll('.eval-steps-bar__tick')).toHaveLength(1)
     expect(segs[3]).not.toHaveClass('eval-steps-bar__seg--round-left')
     expect(segs[3]).toHaveClass('eval-steps-bar__seg--round-right')
     for (const seg of segs) {

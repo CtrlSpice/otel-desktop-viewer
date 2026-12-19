@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalParetoChart from './EvalParetoChart.svelte'
+import EvalFamilyIcon, { hasEvalFamilyIcon } from './EvalFamilyIcon.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import EvalRunTree from './EvalRunTree.svelte'
 import EvalAnnotationRows from './Detail/EvalAnnotationRows.svelte'
@@ -920,7 +921,7 @@ describe('EvalRunCard', () => {
     expect(hoverCompareWrap).not.toBeNull()
     expect(
       hoverCompareWrap?.querySelector(
-        '.eval-run-card__hover-dot svg[color], .eval-run-card__hover-dot .eval-dot'
+        '.eval-run-card__hover-glyph svg[color], .eval-run-card__hover-glyph .eval-dot'
       )
     ).not.toBeNull()
     const hoverCheckbox = screen.getByRole('checkbox', {
@@ -4630,7 +4631,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     ).not.toHaveAttribute('data-dimmed', 'true')
 
-    // Grafana-style isolate: plain click isolates Claude (2 runs, keeping Claude family colour on the first).
+    // Plain click isolates Claude (2 runs, keeping Claude family colour on the first).
     await fireEvent.click(claudeBtn)
     expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
@@ -8537,7 +8538,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )!
     const readCardGlyphColor = (card: HTMLElement): string => {
       const glyph = card.querySelector(
-        '.series-colour-edit svg[color], .series-colour-edit span, .eval-run-card__hover-dot svg[color], .eval-run-card__hover-dot .eval-dot'
+        '.series-colour-edit svg[color], .series-colour-edit span, .eval-run-card__hover-glyph svg[color], .eval-run-card__hover-glyph .eval-dot'
       )
       return glyph instanceof SVGElement
         ? (glyph.getAttribute('color') ?? '')
@@ -10178,16 +10179,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ),
     ]
     expect(trialSegs).toHaveLength(2)
-    expect(trialSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 3 steps')
-    expect(trialSegs[1]).toHaveAttribute(
+    expect(trialSegs[0]).toHaveAttribute(
       'aria-label',
       'Trial 2 · 7 steps (error)'
     )
+    expect(trialSegs[1]).toHaveAttribute('aria-label', 'Trial 1 · 3 steps')
     expect(trialSegs[0]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
     expect(trialSegs[1]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(trialSegs[1]).toHaveClass('eval-steps-bar__seg--error')
+    expect(trialSegs[0]).toHaveClass('eval-steps-bar__seg--error')
     expect(
-      trialSegs[1]!.querySelectorAll('.eval-steps-bar__tick')
+      trialSegs[0]!.querySelectorAll('.eval-steps-bar__tick')
     ).toHaveLength(1)
     expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
       '10'
@@ -10204,7 +10205,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-2"]'
       )
     ).toBeNull()
-    await fireEvent.click(trialSegs[1]!)
+    await fireEvent.click(trialSegs[0]!)
     const trial1Row = grid.querySelector<HTMLElement>(
       'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-1"]'
     )!
@@ -10785,5 +10786,36 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeVisible()
 
     view.unmount()
+  })
+
+  it('resolves icons for grok, kimi, perplexity/sonar, nova, and phi while rendering fallback dots for icon-less models', () => {
+    for (const model of [
+      'xai/grok-4',
+      'moonshot/kimi-k2',
+      'perplexity/sonar-pro',
+      'sonar-reasoning',
+      'amazon/nova-pro',
+      'microsoft/phi-4',
+    ]) {
+      expect(hasEvalFamilyIcon(model)).toBe(true)
+    }
+
+    for (const model of [
+      'minimax/minimax-m2.5',
+      'zhipu/glm-4.7',
+      'cohere/command-r',
+      'acme/custom-model',
+      null,
+    ]) {
+      expect(hasEvalFamilyIcon(model)).toBe(false)
+      const view = renderWithContexts(EvalFamilyIcon, {
+        model,
+        color: '#68a5d5',
+        fallbackDot: true,
+      })
+      const dot = view.container.querySelector('.eval-dot')
+      expect(dot).not.toBeNull()
+      view.unmount()
+    }
   })
 })

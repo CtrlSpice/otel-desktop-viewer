@@ -1,6 +1,7 @@
 import type { AttributeValue } from '@/types/api-types'
 
 export const MAX_REFERENCED_TRACE_CANDIDATES = 10
+const MAX_CONTAINER_CHILDREN = 64
 
 const ZERO_TRACE_ID = '00000000000000000000000000000000'
 const TRACE_ID_PATTERN = /(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])/g
@@ -29,48 +30,44 @@ function collectFromString(
   }
 }
 
-function walkAttributeValue(
-  node: AttributeValue,
-  excluded: string | null,
-  seen: Set<string>,
-  found: string[],
-  maxCandidates: number
+function pushContainerChildren(
+  stack: AttributeValue[],
+  node: Extract<AttributeValue, { kind: 'array' | 'map' }>
 ): void {
-  if (found.length >= maxCandidates) return
-  switch (node.kind) {
-    case 'string':
-      collectFromString(node.value, excluded, seen, found, maxCandidates)
-      return
-    case 'array': {
-      // Walk previewChildren when present so lazy Arrow nodes do not materialize all children.
-      const items = node.previewChildren ?? node.value
-      for (const item of items) {
-        if (found.length >= maxCandidates) return
-        walkAttributeValue(item, excluded, seen, found, maxCandidates)
+  if (node.kind === 'array') {
+    if (node.childAt && node.childCount !== undefined) {
+      // Walk lazy Arrow children beyond previewChildren's 3-item cap without materialising the whole vector.
+      const limit = Math.min(node.childCount, MAX_CONTAINER_CHILDREN)
+      for (let i = limit - 1; i >= 0; i--) {
+        stack.push(node.childAt(i))
       }
       return
     }
-    case 'map': {
-      // Skip map keys and walk previewChildren when present.
-      const entries = node.previewChildren ?? node.value
-      for (const entry of entries) {
-        if (found.length >= maxCandidates) return
-        walkAttributeValue(entry.value, excluded, seen, found, maxCandidates)
-      }
-      return
+    const children = node.previewChildren ?? node.value
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i]
+      if (child) stack.push(child)
     }
-    case 'bytes':
-    case 'int64':
-    case 'double':
-    case 'bool':
-    case 'empty':
-      return
+    return
+  }
+
+  if (node.childAt && node.childCount !== undefined) {
+    const limit = Math.min(node.childCount, MAX_CONTAINER_CHILDREN)
+    for (let i = limit - 1; i >= 0; i--) {
+      stack.push(node.childAt(i).value)
+    }
+    return
+  }
+  const entries = node.previewChildren ?? node.value
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (entry) stack.push(entry.value)
   }
 }
 
 /**
- * Walks an output AttributeValue and returns unique lowercase 32-hex candidate
- * trace IDs in first-seen order, excluding all-zero IDs and the owning traceId.
+ * Returns unique lowercase 32-hex candidate trace IDs in first-seen order,
+ * excluding all-zero IDs and the owning traceId.
  */
 export function extractReferencedTraceIds(
   value: AttributeValue | null | undefined,
@@ -81,6 +78,15 @@ export function extractReferencedTraceIds(
   const excluded = normalizeTraceId(excludeTraceId)
   const seen = new Set<string>()
   const found: string[] = []
-  walkAttributeValue(value, excluded, seen, found, maxCandidates)
+  const stack: AttributeValue[] = [value]
+
+  while (stack.length > 0 && found.length < maxCandidates) {
+    const node = stack.pop()!
+    if (node.kind === 'string') {
+      collectFromString(node.value, excluded, seen, found, maxCandidates)
+    } else if (node.kind === 'array' || node.kind === 'map') {
+      pushContainerChildren(stack, node)
+    }
+  }
   return found
 }

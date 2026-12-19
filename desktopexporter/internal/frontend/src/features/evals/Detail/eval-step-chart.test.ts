@@ -499,4 +499,40 @@ describe('eval-step-chart pure helpers', () => {
     )
     expect(formatStepChartYAxisControlLabel(costModel)).toBe('Cost (USD)')
   })
+
+  it('propagates runModel into chart bars and hover rows when modelLabel is null', () => {
+    const model = buildEvalStepChartModel(
+      [
+        {
+          ...makeGroup([makeStep({ id: 's1', ordinal: 0, totalTokens: 30n })]),
+          runID: 'run-a',
+          groupKey: 'run-a:case-1',
+          name: 'Alpha',
+          modelLabel: null,
+          runModel: 'anthropic/claude-sonnet-4',
+          isBase: true,
+        },
+        {
+          ...makeGroup([makeStep({ id: 's2', ordinal: 0, totalTokens: 30n })]),
+          runID: 'run-b',
+          groupKey: 'run-b:case-1',
+          name: 'Beta',
+          modelLabel: null,
+          runModel: 'openai/gpt-5',
+          isBase: false,
+        },
+      ],
+      'tokens'
+    )
+    const slot = model.slotByKey.get('1')!
+    expect(slot.bars.map(bar => bar.model)).toEqual([
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-5',
+    ])
+    const hover = buildStepScatterHoverDetails(slot, model, true, true)
+    expect(hover?.rows.map(row => row.model)).toEqual([
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-5',
+    ])
+  })
 })

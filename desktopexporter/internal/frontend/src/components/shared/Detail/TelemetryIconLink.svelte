@@ -24,13 +24,20 @@
     spanId?: string | null
     variant: 'icon' | 'named'
     showLogs?: boolean
+    resolvedInfo?: TelemetryCheckResult | null
   }
 
   type TelemetryChecked = TelemetryCheckResult & {
     readonly key: string
   }
 
-  let { traceId, spanId = null, variant, showLogs = true }: Props = $props()
+  let {
+    traceId,
+    spanId = null,
+    variant,
+    showLogs = true,
+    resolvedInfo,
+  }: Props = $props()
 
   const normalizedTraceId = $derived(traceId.trim())
   const normalizedSpanId = $derived(spanId?.trim() || null)
@@ -40,7 +47,8 @@
   let checked = $state<TelemetryChecked | null>(null)
   const reference = createRead<TelemetryCheckResult>()
   const currentCheck = $derived(
-    !reference.pending && checked?.key === refKey ? checked : null
+    resolvedInfo ??
+      (!reference.pending && checked?.key === refKey ? checked : null)
   )
   const patch = $derived(
     normalizedSpanId ? { [SPAN_PARAM]: normalizedSpanId } : undefined
@@ -128,11 +136,16 @@
   const logIconSize = $derived(variant === 'icon' ? 14 : 13)
 
   $effect(() => {
+    const preResolved = resolvedInfo
     const id = normalizedTraceId
     const linkedSpanId = normalizedSpanId
     const key = refKey
     const includeLogs = showLogs
     checked = null
+    if (preResolved) {
+      reference.cancel()
+      return
+    }
     if (!id) {
       reference.cancel()
       return

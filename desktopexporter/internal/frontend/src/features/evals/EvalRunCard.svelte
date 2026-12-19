@@ -203,7 +203,7 @@
         class="eval-run-card__hover-compare"
         title={`Compare ${resolvedName}`}
       >
-        <span class="eval-run-card__hover-dot" aria-hidden="true">
+        <span class="eval-run-card__hover-glyph" aria-hidden="true">
           <EvalFamilyIcon
             model={run.model}
             color={effectiveColor}
@@ -402,7 +402,7 @@
     @apply relative inline-grid size-6 shrink-0 items-center justify-center;
   }
 
-  .eval-run-card__hover-dot,
+  .eval-run-card__hover-glyph,
   .eval-run-card__hover-checkbox {
     grid-area: 1 / 1;
     display: inline-flex;
@@ -413,14 +413,14 @@
       transform 150ms ease-out;
   }
 
-  .eval-run-card__hover-dot {
+  .eval-run-card__hover-glyph {
     @apply pointer-events-none shrink-0;
     opacity: 0;
     transform: scale(0.6);
   }
 
   @media (hover: hover) {
-    .eval-run-card__hover-dot {
+    .eval-run-card__hover-glyph {
       opacity: 1;
       transform: scale(1);
     }
@@ -431,8 +431,8 @@
       pointer-events: none;
     }
 
-    .eval-run-card:hover .eval-run-card__hover-dot,
-    .eval-run-card:focus-within .eval-run-card__hover-dot {
+    .eval-run-card:hover .eval-run-card__hover-glyph,
+    .eval-run-card:focus-within .eval-run-card__hover-glyph {
       opacity: 0;
       transform: scale(0.6);
     }
@@ -460,7 +460,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .eval-run-card__checkbox :global(.selection-checkbox__circle),
-    .eval-run-card__hover-dot,
+    .eval-run-card__hover-glyph,
     .eval-run-card__hover-checkbox {
       animation: none;
       transition: none;

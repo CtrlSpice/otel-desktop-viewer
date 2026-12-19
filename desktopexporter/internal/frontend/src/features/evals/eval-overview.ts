@@ -7,6 +7,8 @@ import type {
 } from '@/types/eval-types'
 import {
   EVAL_METRIC_HELP,
+  compareNullableBigInts,
+  compareNullableNumbers,
   evalRunDisplayNames,
   evalRunModelQualifier,
   formatEvalCompactDuration,
@@ -758,32 +760,6 @@ export function sortHardestCases(
     if (ordTie !== 0) return ordTie
     return left.canonicalCaseKey.localeCompare(right.canonicalCaseKey)
   })
-}
-
-function compareNullableNumbers(
-  a: number | null,
-  b: number | null,
-  mult: number
-): number {
-  const aValid = a !== null && Number.isFinite(a)
-  const bValid = b !== null && Number.isFinite(b)
-  if (!aValid && !bValid) return 0
-  if (!aValid) return 1
-  if (!bValid) return -1
-  if (a === b) return 0
-  return a < b ? -1 * mult : 1 * mult
-}
-
-function compareNullableBigInts(
-  a: bigint | null,
-  b: bigint | null,
-  mult: number
-): number {
-  if (a === null && b === null) return 0
-  if (a === null) return 1
-  if (b === null) return -1
-  if (a === b) return 0
-  return a < b ? -1 * mult : 1 * mult
 }
 
 export function overviewCaseDot(item: EvalOverviewCase): EvalSemanticDot {
@@ -1851,7 +1827,6 @@ function runMatchesOverviewSlice(
   return true
 }
 
-/** Builds clickable model-family rows and conditional slice levels for the overview legend. */
 export function buildOverviewLegendModel(options: {
   readonly runs: readonly (EvalRunSummary & {
     readonly metadata?: AttributeValue | null
@@ -1859,9 +1834,10 @@ export function buildOverviewLegendModel(options: {
   })[]
   readonly yMetric: EvalOverviewYMetric
   readonly sliceFilter?: EvalOverviewSliceFilter
+  readonly runColors?: ReadonlyMap<string, string>
   readonly theme?: string
 }): EvalOverviewLegendModel {
-  const { runs, yMetric, sliceFilter, theme = '' } = options
+  const { runs, yMetric, sliceFilter, runColors, theme = '' } = options
   const sliceActive = Boolean(
     (sliceFilter?.reasoningLevels?.size ?? 0) > 0 ||
     (sliceFilter?.promptVariants?.size ?? 0) > 0
@@ -1871,6 +1847,7 @@ export function buildOverviewLegendModel(options: {
     {
       readonly key: string
       readonly label: string
+      readonly firstRunID: string
       totalRunCount: number
       matchingRunCount: number
       overallBestScore: number | null
@@ -1887,6 +1864,7 @@ export function buildOverviewLegendModel(options: {
       bucket = {
         key,
         label,
+        firstRunID: run.id,
         totalRunCount: 0,
         matchingRunCount: 0,
         overallBestScore: null,
@@ -1927,7 +1905,8 @@ export function buildOverviewLegendModel(options: {
 
   const families: EvalOverviewFamilyLegendRow[] = []
   for (const bucket of familyBuckets.values()) {
-    const color = evalFamilyColor(bucket.label, theme)
+    const color =
+      runColors?.get(bucket.firstRunID) ?? evalFamilyColor(bucket.label, theme)
     const runCount = sliceActive
       ? bucket.matchingRunCount
       : bucket.totalRunCount
@@ -2006,10 +1985,9 @@ export function filterOverviewRunsByLegend<
 }
 
 /**
- * Updates hidden legend families using Grafana-style click-to-isolate semantics.
- * Plain clicks isolate the clicked family (or show all if it is already the sole visible family).
- * Additive clicks (Cmd/Ctrl) toggle the clicked family while resetting to show all rather than hiding every family.
- * Unknown keys are ignored.
+ * Updates hidden legend families with click-to-isolate semantics.
+ * Plain clicks isolate a family (or show all when it is already the only visible one).
+ * Additive clicks toggle a family and reset to show all instead of hiding every family.
  */
 export function resolveLegendFamilyClick(
   familyKeys: readonly string[],

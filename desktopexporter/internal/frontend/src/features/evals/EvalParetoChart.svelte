@@ -1007,7 +1007,7 @@
                       {@const isDimmed = hasBrushPreview
                         ? !isBrushed
                         : activeFamilySpotlight !== null
-                          ? !matchesHoveredFamily
+                          ? !matchesHoveredFamily && !isHovered
                           : compareMode
                             ? !isCompared && !isHovered
                             : hasHoverFocus && !isHovered}
@@ -1026,6 +1026,7 @@
                           stroke-width="1.25"
                           pointer-events="none"
                           class="eval-pareto-dot__active-ring"
+                          data-dimmed={isDimmed ? 'true' : undefined}
                           data-scatter-active-ring-run-id={pt.runID}
                         />
                       {/if}
@@ -1287,6 +1288,7 @@
       opacity 120ms ease;
   }
 
+  .eval-pareto-dot__active-ring[data-dimmed='true'],
   .eval-pareto-dot[data-dimmed='true'] {
     opacity: 0.32;
   }

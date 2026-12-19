@@ -1323,7 +1323,8 @@
       toolName: string,
       toolFailed: boolean,
       showToolIdentityRow: boolean,
-      toolTraceRef: ReturnType<typeof atomicTraceRef>
+      toolTraceRef: ReturnType<typeof atomicTraceRef>,
+      active = true
     )}
       {@const toolError = toolStep.errorMessage?.trim() || null}
       {@const toolInput = isPresentAttributeValue(toolStep.input)
@@ -1432,6 +1433,7 @@
         <ReferencedTracesRow
           output={toolOutput}
           excludeTraceId={toolStep.traceId}
+          {active}
         />
       {/if}
 
@@ -1599,20 +1601,23 @@
                     {/if}
                   </span>
                 {/snippet}
-                <table
-                  class="detail-fields w-full"
-                  aria-label={`${toolName} #${toolIdx + 1} tool step fields`}
-                >
-                  <tbody>
-                    {@render toolFieldsRows(
-                      toolStep,
-                      toolName,
-                      toolFailed,
-                      false,
-                      toolTraceRef
-                    )}
-                  </tbody>
-                </table>
+                {#snippet content(cardOpen)}
+                  <table
+                    class="detail-fields w-full"
+                    aria-label={`${toolName} #${toolIdx + 1} tool step fields`}
+                  >
+                    <tbody>
+                      {@render toolFieldsRows(
+                        toolStep,
+                        toolName,
+                        toolFailed,
+                        false,
+                        toolTraceRef,
+                        cardOpen
+                      )}
+                    </tbody>
+                  </table>
+                {/snippet}
               </DisclosureSignalCard>
             </section>
           {/each}

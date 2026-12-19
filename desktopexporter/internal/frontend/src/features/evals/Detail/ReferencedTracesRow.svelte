@@ -1,65 +1,74 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
-  import { resolveEvalTelemetryInfo } from '../eval-telemetry-links'
+  import {
+    resolveEvalTelemetryInfo,
+    type EvalTelemetryCheckResult,
+  } from '../eval-telemetry-links'
   import StepTraceLink from '../StepTraceLink.svelte'
   import { extractReferencedTraceIds } from './referenced-traces'
 
   type Props = {
     output: AttributeValue | null | undefined
     excludeTraceId?: string | null
+    active?: boolean
+  }
+
+  type VerifiedTraceItem = {
+    readonly id: string
+    readonly info: EvalTelemetryCheckResult
   }
 
   type VerifiedTraces = {
     readonly key: string
-    readonly ids: readonly string[]
+    readonly items: readonly VerifiedTraceItem[]
   }
 
-  let { output, excludeTraceId = null }: Props = $props()
+  let { output, excludeTraceId = null, active = true }: Props = $props()
 
   const candidates = $derived(extractReferencedTraceIds(output, excludeTraceId))
   const candidatesKey = $derived(candidates.join(','))
-  const verifiedRead = createRead<readonly string[]>()
-  let verified = $state<VerifiedTraces | null>(null)
-  const visibleIds = $derived(
-    verified?.key === candidatesKey ? verified.ids : []
+  const verifiedRead = createRead<VerifiedTraces>()
+  const visibleItems = $derived(
+    active && verifiedRead.data?.key === candidatesKey
+      ? verifiedRead.data.items
+      : []
   )
 
   $effect(() => {
-    const ids = candidates
+    const isActive = active
     const key = candidatesKey
-    verified = null
-    if (ids.length === 0) {
+    if (!key) {
       verifiedRead.clear()
       return
     }
-    void verifiedRead.load(
-      async signal => {
-        const settled = await Promise.allSettled(
-          ids.map(async id => {
-            const info = await resolveEvalTelemetryInfo(id, null, signal, true)
-            return info.traceMissing ? null : id
-          })
-        )
-        signal.throwIfAborted()
-        const existing: string[] = []
-        for (const entry of settled) {
-          if (entry.status === 'fulfilled' && entry.value !== null) {
-            existing.push(entry.value)
-          }
+    if (!isActive) return
+    const ids = untrack(() => candidates)
+    if (untrack(() => verifiedRead.data?.key === key)) {
+      return
+    }
+    void verifiedRead.load(async signal => {
+      const settled = await Promise.allSettled(
+        ids.map(async id => {
+          const info = await resolveEvalTelemetryInfo(id, null, signal, true)
+          return info.traceMissing ? null : { id, info }
+        })
+      )
+      const items: VerifiedTraceItem[] = []
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value !== null) {
+          items.push(entry.value)
         }
-        return existing
-      },
-      found => {
-        verified = { key, ids: found }
       }
-    )
+      return { key, items }
+    })
     return () => verifiedRead.cancel()
   })
 </script>
 
-{#if visibleIds.length > 0}
+{#if visibleItems.length > 0}
   <DetailProperty
     fieldName="referenced_traces"
     fieldType=""
@@ -70,8 +79,13 @@
   >
     {#snippet value()}
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-        {#each visibleIds as id (id)}
-          <StepTraceLink variant="named" traceId={id} showLogs={true} />
+        {#each visibleItems as entry (entry.id)}
+          <StepTraceLink
+            variant="named"
+            traceId={entry.id}
+            showLogs={true}
+            resolvedInfo={entry.info}
+          />
         {/each}
       </div>
     {/snippet}

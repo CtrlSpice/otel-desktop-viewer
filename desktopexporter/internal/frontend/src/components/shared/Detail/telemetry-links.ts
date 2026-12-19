@@ -28,6 +28,8 @@ const MAX_CACHE_ENTRIES = 500
 type InFlightEntry = {
   readonly promise: Promise<CachedEntry>
   readonly controller: AbortController
+  readonly flightKey: string
+  waiters: number
 }
 
 const completedCache = new Map<string, CachedEntry>()
@@ -37,7 +39,7 @@ export function telemetryCacheKey(
   traceId: string,
   spanId: string | null
 ): string {
-  const normalizedTrace = traceId.trim()
+  const normalizedTrace = traceId.trim().toLowerCase()
   const normalizedSpan = spanId?.trim() || ''
   return `${normalizedTrace}\0${normalizedSpan}`
 }
@@ -98,15 +100,28 @@ function abortError(): DOMException {
   return new DOMException('Aborted', 'AbortError')
 }
 
+function releaseInFlightWaiter(entry: InFlightEntry): void {
+  entry.waiters = Math.max(0, entry.waiters - 1)
+  if (entry.waiters === 0) {
+    if (inFlightCache.get(entry.flightKey) === entry) {
+      inFlightCache.delete(entry.flightKey)
+    }
+    entry.controller.abort()
+  }
+}
+
 function awaitWithSignal<T>(
   promise: Promise<T>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onAbortWaiter: () => void
 ): Promise<T> {
   if (signal.aborted) {
+    onAbortWaiter()
     return Promise.reject(abortError())
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
+      onAbortWaiter()
       reject(abortError())
     }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -178,28 +193,39 @@ async function lookupCorrelatedLogs(
 ): Promise<{
   readonly logCount: number
   readonly firstLogRef: string | null
+  readonly ok: boolean
 }> {
   try {
     if (spanId) {
       const logs = await telemetryAPI.getSpanLogs(traceId, spanId, signal)
+      signal.throwIfAborted()
       if (!Array.isArray(logs) || logs.length === 0) {
-        return { logCount: 0, firstLogRef: null }
+        return { logCount: 0, firstLogRef: null, ok: true }
       }
       return {
         logCount: logs.length,
         firstLogRef: logs[0]?.logRef ?? null,
+        ok: true,
       }
     }
     const logs = await telemetryAPI.getTraceLogSummaries(traceId, signal)
+    signal.throwIfAborted()
     if (!Array.isArray(logs) || logs.length === 0) {
-      return { logCount: 0, firstLogRef: null }
+      return { logCount: 0, firstLogRef: null, ok: true }
     }
     return {
       logCount: logs.length,
       firstLogRef: logs[0]?.logRef ?? null,
+      ok: true,
     }
-  } catch {
-    return { logCount: 0, firstLogRef: null }
+  } catch (err) {
+    if (
+      signal.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError')
+    ) {
+      throw err
+    }
+    return { logCount: 0, firstLogRef: null, ok: false }
   }
 }
 
@@ -220,7 +246,7 @@ async function fetchTelemetryInfo(
     : lookupTraceAndSpan(traceId, spanId, signal)
   const logsPromise = includeLogs
     ? lookupCorrelatedLogs(traceId, spanId, signal)
-    : Promise.resolve({ logCount: 0, firstLogRef: null })
+    : Promise.resolve({ logCount: 0, firstLogRef: null, ok: false })
   const [traceResult, logResult] = await Promise.all([
     tracePromise,
     logsPromise,
@@ -228,8 +254,9 @@ async function fetchTelemetryInfo(
   signal.throwIfAborted()
   return {
     ...traceResult,
-    ...logResult,
-    logsResolved: includeLogs,
+    logCount: logResult.logCount,
+    firstLogRef: logResult.firstLogRef,
+    logsResolved: includeLogs && logResult.ok,
   }
 }
 
@@ -239,6 +266,9 @@ export async function resolveTelemetryInfo(
   signal: AbortSignal,
   includeLogs = true
 ): Promise<TelemetryCheckResult> {
+  if (signal.aborted) {
+    throw abortError()
+  }
   const normalizedTrace = traceId.trim()
   const normalizedSpan = spanId?.trim() || null
   const key = telemetryCacheKey(normalizedTrace, normalizedSpan)
@@ -255,6 +285,7 @@ export async function resolveTelemetryInfo(
     (!includeLogs ? inFlightCache.get(`${key}\x001`) : undefined)
   if (!entry) {
     const controller = new AbortController()
+    let created: InFlightEntry | undefined
     const promise = fetchTelemetryInfo(
       normalizedTrace,
       normalizedSpan,
@@ -263,22 +294,38 @@ export async function resolveTelemetryInfo(
       controller.signal
     ).then(
       result => {
-        if (inFlightCache.get(flightKey) === entry) {
+        if (created && inFlightCache.get(flightKey) === created) {
           inFlightCache.delete(flightKey)
         }
         setBoundedCache(key, result)
         return result
       },
       err => {
-        if (inFlightCache.get(flightKey) === entry) {
+        if (created && inFlightCache.get(flightKey) === created) {
           inFlightCache.delete(flightKey)
         }
         throw err
       }
     )
-    entry = { promise, controller }
+    created = { promise, controller, flightKey, waiters: 0 }
+    entry = created
     inFlightCache.set(flightKey, entry)
   }
 
-  return awaitWithSignal(entry.promise, signal)
+  const activeEntry = entry
+  activeEntry.waiters += 1
+  let released = false
+  const releaseOnce = () => {
+    if (released) return
+    released = true
+    releaseInFlightWaiter(activeEntry)
+  }
+  return awaitWithSignal(activeEntry.promise, signal, releaseOnce).finally(
+    () => {
+      if (!released) {
+        released = true
+        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1)
+      }
+    }
+  )
 }

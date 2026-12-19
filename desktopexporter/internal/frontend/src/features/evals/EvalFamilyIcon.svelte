@@ -1,14 +1,18 @@
 <script module lang="ts">
   import type { IconSvgElement } from '@hugeicons/svelte'
   import {
+    AmazonIcon,
     ChatGptIcon,
     ClaudeIcon,
     DeepseekIcon,
     GoogleGeminiIcon,
-    GrokIcon,
+    KimiAiIcon,
     MetaIcon,
+    MicrosoftIcon,
     MistralIcon,
+    PerplexityAiIcon,
     QwenIcon,
+    TwitterIcon,
   } from '@hugeicons/core-free-icons'
   import { resolveEvalModelFamily } from './eval-compare'
 
@@ -34,22 +38,38 @@
       case 'mistral':
         return MistralIcon
       case 'grok':
-        return GrokIcon
+        return TwitterIcon
+      case 'kimi':
+        return KimiAiIcon
+      case 'perplexity':
+      case 'sonar':
+        return PerplexityAiIcon
+      case 'nova':
+        return AmazonIcon
+      case 'phi':
+        return MicrosoftIcon
       default:
         return null
     }
+  }
+
+  function resolveFamilyIcon(
+    model?: string | null,
+    family?: string | null
+  ): IconSvgElement | null {
+    const key = (
+      family?.trim() ||
+      resolveEvalModelFamily(model) ||
+      ''
+    ).toLowerCase()
+    return familyIconFor(key)
   }
 
   export function hasEvalFamilyIcon(
     model?: string | null,
     family?: string | null
   ): boolean {
-    const key = (
-      family?.trim() ||
-      resolveEvalModelFamily(model) ||
-      ''
-    ).toLowerCase()
-    return familyIconFor(key) !== null
+    return resolveFamilyIcon(model, family) !== null
   }
 </script>
 
@@ -78,31 +98,38 @@
     class: className = '',
   }: Props = $props()
 
-  const icon = $derived.by((): IconSvgElement | null => {
-    const key = (
-      family?.trim() ||
-      resolveEvalModelFamily(model) ||
-      ''
-    ).toLowerCase()
-    return familyIconFor(key)
-  })
+  const icon = $derived(resolveFamilyIcon(model, family))
+  const iconClass = $derived(
+    ['shrink-0', color ? '' : 'text-subtle', className]
+      .filter(Boolean)
+      .join(' ')
+  )
+  const fallbackClass = $derived(
+    ['eval-dot', dotClass].filter(Boolean).join(' ')
+  )
 </script>
 
 {#if icon}
+  <!-- Re-mount when the icon glyph changes so Hugeicons does not keep stale SVG nodes. -->
   {#key icon}
     <HugeiconsIcon
       {icon}
       {size}
       {strokeWidth}
       {color}
-      class="shrink-0 {color ? '' : 'text-subtle'} {className}"
+      class={iconClass}
       aria-hidden="true"
     />
   {/key}
 {:else if fallbackDot}
-  <span
-    class="eval-dot shrink-0 {dotClass}"
-    style:background-color={color}
-    aria-hidden="true"
+  <span class={fallbackClass} style:background-color={color} aria-hidden="true"
   ></span>
 {/if}
+
+<style lang="postcss">
+  @reference "../../app.css";
+
+  .eval-dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+</style>

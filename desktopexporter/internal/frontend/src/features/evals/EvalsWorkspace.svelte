@@ -320,6 +320,7 @@
   } from './eval-compare'
   import {
     compareEvalRuns,
+    defaultEvalRunSortDirection,
     evalRunDisplayName,
     evalRunDisplayNames,
     type EvalRunSortColumn,
@@ -1083,12 +1084,7 @@
   let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
   let resolvedRunColors = $derived.by(() => {
     const theme = themeSignal.value
-    const next = assignEvalRunColors(
-      colorOrderRunIDs,
-      theme,
-      modelsByRunID,
-      namesByRunID
-    )
+    const next = assignEvalRunColors(colorOrderRunIDs, theme, modelsByRunID)
     if (
       prevResolvedRunColors &&
       prevResolvedRunColors.size === next.size &&
@@ -1128,6 +1124,7 @@
   const hiddenLegendFamilies = new SvelteSet<string>()
   let hoveredLegendFamilyKey = $state<string | null>(null)
   let lastLegendDatasetScope = ''
+  let lastLegendSliceKey = ''
 
   function clearLegendFilters() {
     hiddenLegendFamilies.clear()
@@ -1142,7 +1139,9 @@
     )
     if (!row || row.disabled) return
     const next = resolveLegendFamilyClick(
-      overviewLegendModel.families.map(candidate => candidate.key),
+      overviewLegendModel.families
+        .filter(candidate => !candidate.disabled)
+        .map(candidate => candidate.key),
       hiddenLegendFamilies,
       familyKey,
       { additive }
@@ -1194,6 +1193,7 @@
         reasoningLevels: selectedReasoningLevels,
         promptVariants: selectedPromptVariants,
       },
+      runColors: resolvedRunColors,
       theme: themeSignal.value,
     })
   )
@@ -1202,7 +1202,15 @@
     const scopeTitle = overviewDatasetScope.title
     const model = overviewLegendModel
     const loaded = !(listRead.pending && listRead.data === undefined)
+    const sliceKey = JSON.stringify([
+      [...selectedReasoningLevels].sort(),
+      [...selectedPromptVariants].sort(),
+    ])
     untrack(() => {
+      if (sliceKey !== lastLegendSliceKey) {
+        lastLegendSliceKey = sliceKey
+        hoveredLegendFamilyKey = null
+      }
       if (scopeTitle !== lastLegendDatasetScope) {
         lastLegendDatasetScope = scopeTitle
         hiddenLegendFamilies.clear()
@@ -2859,11 +2867,7 @@
     direction: EvalSortDirection
   ) {
     const nextDirection =
-      column !== sortColumn
-        ? column === 'dataset'
-          ? 'asc'
-          : 'desc'
-        : direction
+      column !== sortColumn ? defaultEvalRunSortDirection(column) : direction
     sortColumn = column
     sortDirection = nextDirection
     persistRunSort(column, nextDirection)
@@ -4574,11 +4578,6 @@
     height: 1.25rem;
   }
 
-  .eval-overview-legend__family-item :global(.series-colour-edit) {
-    transition: opacity var(--motion-feedback-duration)
-      var(--motion-settle-easing);
-  }
-
   .eval-overview-legend__family {
     @apply inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-full border-0 bg-transparent text-left font-sans text-xs font-normal;
     column-gap: 0.375rem;
@@ -4596,27 +4595,12 @@
     }
   }
 
-  .eval-overview-legend__family-item--hidden:not(
-      .eval-overview-legend__family-item--disabled
-    )
-    :global(.eval-overview-legend__dot),
-  .eval-overview-legend__family-item--hidden:not(
-      .eval-overview-legend__family-item--disabled
-    )
-    :global(.eval-overview-legend__glyph),
   .eval-overview-legend__family--hidden:not(:disabled) {
     opacity: 0.48;
   }
 
-  .eval-overview-legend__family-item--disabled
-    :global(.eval-overview-legend__dot),
-  .eval-overview-legend__family-item--disabled
-    :global(.eval-overview-legend__glyph),
   .eval-overview-legend__family:disabled {
     opacity: 0.28;
-  }
-
-  .eval-overview-legend__family:disabled {
     cursor: default;
   }
 

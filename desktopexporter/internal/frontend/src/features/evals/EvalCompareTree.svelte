@@ -320,6 +320,13 @@
   )
 
   let model = $derived(buildEvalComparison(baseRun, targetRuns))
+  let modelsByRunID = $derived.by(() => {
+    const map = new Map<string, string | null>([[baseRun.id, baseRun.model]])
+    for (const run of targetRuns) {
+      map.set(run.id, run.model)
+    }
+    return map
+  })
   let catalog = $derived(buildEvalCompareColumnCatalog(model))
   let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
 
@@ -2094,9 +2101,7 @@
               ? defaultEvalRunColor(
                   row.runID,
                   themeSignal.value,
-                  row.runID === baseRun.id
-                    ? baseRun.model
-                    : targetRuns.find(t => t.id === row.runID)?.model
+                  modelsByRunID.get(row.runID)
                 )
               : baseRunColor)}
           {@const rowColor =
@@ -2180,10 +2185,8 @@
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   {#if row.kind === 'run'}
                     {@const runModel =
-                      row.runID === baseRun.id
-                        ? baseRun.model
-                        : (targetRuns.find(t => t.id === row.runID)?.model ??
-                          row.modelLabel)}
+                      (row.runID ? modelsByRunID.get(row.runID) : undefined) ??
+                      row.modelLabel}
                     <EvalFamilyIcon
                       model={runModel}
                       color={rowColor}
@@ -2508,10 +2511,7 @@
                                 defaultEvalRunColor(
                                   bar.runID,
                                   themeSignal.value,
-                                  bar.runID === baseRun.id
-                                    ? baseRun.model
-                                    : targetRuns.find(t => t.id === bar.runID)
-                                        ?.model
+                                  modelsByRunID.get(bar.runID)
                                 )}
                               groupLabel={row.kind === 'repeat'
                                 ? `Steps for ${barcodeRunLabel} ${row.label}`

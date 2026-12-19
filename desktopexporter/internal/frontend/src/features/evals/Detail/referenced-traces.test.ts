@@ -68,7 +68,7 @@ describe('extractReferencedTraceIds', () => {
       kind: 'array',
       previewChildren: [{ kind: 'string', value: ID_1 }],
       get value(): AttributeValue[] {
-        throw new Error('must not materialize lazy array value')
+        throw new Error('must not materialise lazy array value')
       },
     }
     const lazyMap: AttributeValue = {
@@ -78,10 +78,56 @@ describe('extractReferencedTraceIds', () => {
         { key: 'items', value: lazyArray },
       ],
       get value(): { key: string; value: AttributeValue }[] {
-        throw new Error('must not materialize lazy map value')
+        throw new Error('must not materialise lazy map value')
       },
     }
     expect(extractReferencedTraceIds(lazyMap)).toEqual([ID_2, ID_1])
+  })
+
+  it('walks lazy childAt entries beyond the 3-item previewChildren cap without reading value', () => {
+    const id4 = '44444444444444444444444444444444'
+    const id5 = '55555555555555555555555555555555'
+    const arrayChildren: AttributeValue[] = [
+      { kind: 'string', value: 'skip-0' },
+      { kind: 'string', value: 'skip-1' },
+      { kind: 'string', value: 'skip-2' },
+      { kind: 'string', value: id4 },
+      { kind: 'string', value: id5 },
+    ]
+    const lazyArray: AttributeValue = {
+      kind: 'array',
+      childCount: arrayChildren.length,
+      previewChildren: arrayChildren.slice(0, 3),
+      childAt: index => arrayChildren[index]!,
+      get value(): AttributeValue[] {
+        throw new Error('must not materialise lazy array value')
+      },
+    }
+    const mapEntries: { key: string; value: AttributeValue }[] = [
+      { key: 'a', value: { kind: 'string', value: 'none' } },
+      { key: 'b', value: { kind: 'string', value: 'none' } },
+      { key: 'c', value: { kind: 'string', value: 'none' } },
+      { key: 'd', value: { kind: 'string', value: ID_1 } },
+      { key: 'e', value: lazyArray },
+    ]
+    const lazyMap: AttributeValue = {
+      kind: 'map',
+      childCount: mapEntries.length,
+      previewChildren: mapEntries.slice(0, 3),
+      childAt: index => mapEntries[index]!,
+      get value(): { key: string; value: AttributeValue }[] {
+        throw new Error('must not materialise lazy map value')
+      },
+    }
+    expect(extractReferencedTraceIds(lazyMap)).toEqual([ID_1, id4, id5])
+  })
+
+  it('handles deeply nested containers without overflowing the call stack', () => {
+    let current: AttributeValue = { kind: 'string', value: ID_3 }
+    for (let i = 0; i < 5000; i++) {
+      current = { kind: 'array', value: [current] }
+    }
+    expect(extractReferencedTraceIds(current)).toEqual([ID_3])
   })
 
   it('rejects all-zero IDs and excludes the structured traceId case-insensitively', () => {

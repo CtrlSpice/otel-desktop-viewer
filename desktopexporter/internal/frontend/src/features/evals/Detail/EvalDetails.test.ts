@@ -5310,7 +5310,98 @@ describe('EvalDetails referenced_traces row', () => {
     })
     const refRows = screen.getAllByText('referenced_traces')
     expect(refRows).toHaveLength(2)
+    for (const refLabel of refRows) {
+      const refRow = refLabel.closest('tr')
+      const prevRow = refRow?.previousElementSibling
+      expect(prevRow?.textContent).toContain('output')
+      expect(refRow?.textContent).not.toContain(OWN_ID)
+    }
     stepView.unmount()
+  })
+
+  it('defers referenced trace lookups inside collapsed multi-tool DisclosureSignalCards until expanded', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseResult = baseCase.results[0]!
+    const modelStep: EvalStep = {
+      ...baseResult.steps[0]!,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: 'calling tools' },
+    }
+    const openTool: EvalStep = {
+      ...baseResult.steps[1]!,
+      id: 'tool-open',
+      name: 'read_open',
+      status: 'ok',
+      errorMessage: null,
+      hasError: false,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: `saw ${REF_A}` },
+    }
+    const collapsedTool: EvalStep = {
+      ...baseResult.steps[1]!,
+      id: 'tool-collapsed',
+      name: 'read_collapsed',
+      status: 'ok',
+      errorMessage: null,
+      hasError: false,
+      traceId: OWN_ID,
+      output: { kind: 'string', value: `saw ${REF_B}` },
+    }
+    const multiToolRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseResult,
+              steps: [modelStep, openTool, collapsedTool],
+            },
+          ],
+        },
+      ],
+    }
+
+    getTraceSummary.mockImplementation(async (id: string) => {
+      if (id === REF_A) return makeSummary(REF_A, 'POST /orders')
+      if (id === REF_B) return makeSummary(REF_B, 'GET /inventory')
+      return null
+    })
+
+    const modelSelection = resolveEvalSelection(
+      multiToolRun,
+      'case:case-1:step:st-model'
+    )
+    if (modelSelection?.kind !== 'step') {
+      throw new Error('expected step selection')
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: { ...modelSelection, turnSteps: [openTool, collapsedTool] },
+      loading: false,
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /POST \/orders/ })).toBeVisible()
+    })
+    expect(getTraceSummary).toHaveBeenCalledWith(REF_A, expect.anything())
+    expect(getTraceSummary).not.toHaveBeenCalledWith(REF_B, expect.anything())
+
+    const collapsedSection = screen.getByRole('region', {
+      name: /read_collapsed #2/,
+    })
+    await fireEvent.click(
+      within(collapsedSection).getByRole('button', { name: /read_collapsed/ })
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', { name: /GET \/inventory/ })
+      ).toBeVisible()
+    })
+    expect(getTraceSummary).toHaveBeenCalledWith(REF_B, expect.anything())
+    view.unmount()
   })
 
   it('hides missing and rejected lookups with no unavailable placeholder while keeping valid siblings', async () => {
@@ -5335,8 +5426,12 @@ describe('EvalDetails referenced_traces row', () => {
       ],
     }
 
+    let rejectCount = 0
     getTraceSummary.mockImplementation(async (id: string) => {
-      if (id === REF_B) throw new Error('rpc failed')
+      if (id === REF_B) {
+        rejectCount += 1
+        throw new Error('rpc failed')
+      }
       return null
     })
 
@@ -5347,7 +5442,9 @@ describe('EvalDetails referenced_traces row', () => {
     await waitFor(() => {
       expect(getTraceSummary).toHaveBeenCalledWith(REF_A, expect.anything())
       expect(getTraceSummary).toHaveBeenCalledWith(REF_B, expect.anything())
+      expect(rejectCount).toBe(1)
     })
+    await Promise.resolve()
     await tick()
     expect(screen.queryByText('referenced_traces')).toBeNull()
     expect(screen.queryByText(/Trace unavailable/i)).toBeNull()

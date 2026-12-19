@@ -801,10 +801,10 @@ describe('eval-overview', () => {
     ).toEqual({ kind: 'none' })
   })
 
-  it('implements Grafana-style isolate and additive legend clicks and unified nearest-dot snapping with deterministic tie-breaking', () => {
+  it('supports isolate and additive legend clicks and unified nearest-dot snapping with deterministic tie-breaking', () => {
     const familyKeys = ['family:gpt', 'family:claude', 'family:gemini']
 
-    // Plain click isolates the clicked family; clicking another switches isolation.
+    // Plain click isolates the clicked family and clicking another switches isolation.
     const claudeSolo = resolveLegendFamilyClick(
       familyKeys,
       new Set(),
@@ -852,7 +852,7 @@ describe('eval-overview', () => {
     )
     expect([...neverEmpty]).toEqual([])
 
-    // Unknown keys leave state unchanged; single-family lists stay empty.
+    // Unknown keys leave state unchanged and single-family lists stay empty.
     const unchangedUnknown = resolveLegendFamilyClick(
       familyKeys,
       claudeSolo,
@@ -1403,6 +1403,18 @@ describe('eval-overview', () => {
         theme: 'madoromi-aki-yoru',
       }).families.find(f => f.label === 'Claude')?.color
     ).toBe(originalClaudeColor)
+
+    const runSyncedModel = buildOverviewLegendModel({
+      runs,
+      yMetric: 'passPowK',
+      runColors: new Map([[runs[0]!.id, '#123456']]),
+      theme: 'madoromi-aki-yoru',
+    })
+    expect(
+      runSyncedModel.families.find(
+        f => f.key === evalFamilyColorIdentity('Claude')
+      )?.color
+    ).toBe('#123456')
 
     // Single or absent Reasoning / Prompt levels stay hidden.
     const noSlices = buildOverviewLegendModel({

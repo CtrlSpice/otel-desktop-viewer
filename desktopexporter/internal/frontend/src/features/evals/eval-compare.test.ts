@@ -2981,6 +2981,8 @@ describe('eval-compare pure comparison helpers', () => {
     expect(resolveEvalModelFamily('mistralai/devstral-2')).toBe('Mistral')
     expect(resolveEvalModelFamily('moonshot/kimi-k2')).toBe('Kimi')
     expect(resolveEvalModelFamily('xai/grok-4')).toBe('Grok')
+    expect(resolveEvalModelFamily('perplexity/sonar-pro')).toBe('Perplexity')
+    expect(resolveEvalModelFamily('sonar-reasoning')).toBe('Perplexity')
     expect(resolveEvalModelFamily('openai/o3-mini')).toBe('o3')
     expect(resolveEvalModelFamily('openrouter/acme/solar-v2-instruct')).toBe(
       'acme/solar'
@@ -3055,14 +3057,6 @@ describe('eval-compare pure comparison helpers', () => {
       ['run-missing-a', null],
       ['run-missing-b', ''],
     ])
-    const names = new Map<string, string | null>([
-      ['run-claude-1', 'Claude Sonnet'],
-      ['run-claude-2', 'Claude Haiku'],
-      ['run-gpt-1', 'GPT 5'],
-      ['run-gemini-1', 'Gemini 2.5 Pro'],
-      ['run-missing-a', 'Custom A'],
-      ['run-missing-b', 'Custom B'],
-    ])
     expect(
       resolveUniqueEvalRunFallbackNames(
         ['a', 'b', 'c', 'd'],
@@ -3081,7 +3075,7 @@ describe('eval-compare pure comparison helpers', () => {
         ['d', null],
       ])
     )
-    const colors = assignEvalRunColors(runs, 'madoromi-aki-yoru', models, names)
+    const colors = assignEvalRunColors(runs, 'madoromi-aki-yoru', models)
     expect(new Set(colors.values()).size).toBe(runs.length)
     expect(colors.get('run-claude-1')).not.toBe(colors.get('run-claude-2'))
     expect(colors.get('run-claude-1')).not.toBe(colors.get('run-gpt-1'))
@@ -3102,10 +3096,6 @@ describe('eval-compare pure comparison helpers', () => {
       new Map([
         ['run-gem-1', 'google/gemini-2.5-pro'],
         ['run-gem-2', 'google/gemini-2.5-flash'],
-      ]),
-      new Map([
-        ['run-gem-1', 'Gemini Neon'],
-        ['run-gem-2', 'Gemini Hydrogen'],
       ])
     )
     const geminiFamilyHex = evalFamilyColor('Gemini', 'madoromi-aki-yoru')
@@ -3118,10 +3108,6 @@ describe('eval-compare pure comparison helpers', () => {
       new Map([
         ['run-gem-a', 'gemini-2.5-pro'],
         ['run-gem-b', 'gemini-2.5-pro'],
-      ]),
-      new Map([
-        ['run-gem-a', 'duplicate-run'],
-        ['run-gem-b', 'duplicate-run'],
       ])
     )
     expect(duplicateNamesSameFamily.get('run-gem-a')).toBe(geminiFamilyHex)
@@ -3136,12 +3122,6 @@ describe('eval-compare pure comparison helpers', () => {
         ['run-nomodel-2', ''],
         ['run-nomodel-3', null],
         ['run-nomodel-4', '   '],
-      ]),
-      new Map([
-        ['run-nomodel-1', 'Custom Neon'],
-        ['run-nomodel-2', 'Custom Hydrogen'],
-        ['run-nomodel-3', 'duplicate-run'],
-        ['run-nomodel-4', 'duplicate-run'],
       ])
     )
     expect(new Set(missingModelRuns.values()).size).toBe(4)
@@ -3156,8 +3136,7 @@ describe('eval-compare pure comparison helpers', () => {
       const withRunOverride = assignEvalRunColors(
         runs,
         'madoromi-aki-yoru',
-        models,
-        names
+        models
       )
       expect(withRunOverride.get('run-claude-1')).toBe('#38acc2')
       expect(withRunOverride.get('run-claude-2')).toBe(
@@ -3179,8 +3158,7 @@ describe('eval-compare pure comparison helpers', () => {
       const withMissingOverride = assignEvalRunColors(
         runs,
         'madoromi-aki-yoru',
-        models,
-        names
+        models
       )
       expect(withMissingOverride.get('run-missing-a')).toBe('#4b7535')
       expect(withMissingOverride.get('run-missing-b')).toBe(
@@ -3489,13 +3467,6 @@ describe('eval-compare pure comparison helpers', () => {
       hasError: true,
       segments: [
         {
-          id: 't-r1',
-          stepCount: 1,
-          color: '#caace5',
-          hasError: false,
-          tooltip: 'Trial 1 · 1 step',
-        },
-        {
           id: 't-r2',
           stepCount: 3,
           color: '#caace5',
@@ -3508,6 +3479,13 @@ describe('eval-compare pure comparison helpers', () => {
             },
           ],
           tooltip: 'Trial 2 · 3 steps (error)',
+        },
+        {
+          id: 't-r1',
+          stepCount: 1,
+          color: '#caace5',
+          hasError: false,
+          tooltip: 'Trial 1 · 1 step',
         },
       ],
     })

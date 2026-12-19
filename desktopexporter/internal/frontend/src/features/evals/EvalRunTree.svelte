@@ -315,9 +315,16 @@
       collapsedStepKeys.clear()
       pendingBarcodeReveal = null
       const scope = singleRunCollapseScope(run.id)
+      const nextCatalog = buildEvalColumnCatalog(run)
+      const initialSort =
+        userSort !== null &&
+        (userSort.key === 'name' ||
+          nextCatalog.some(col => col.id === userSort?.key))
+          ? userSort
+          : defaultEvalTreeSort(run)
       const sortedInitial = sortEvalCases(
         run.cases,
-        defaultEvalTreeSort(run),
+        initialSort,
         run.graders[0] ?? null
       )
       const defaultCases = hasActiveSearch

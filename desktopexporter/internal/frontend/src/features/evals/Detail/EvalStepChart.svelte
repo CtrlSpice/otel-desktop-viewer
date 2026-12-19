@@ -7,6 +7,7 @@
   } from '@/components/shared/Charts/ChartAxisControl.svelte'
   import ChartKeyboardSurface from '@/features/metrics/Charts/ChartKeyboardSurface.svelte'
   import MetricChartPlot from '@/features/metrics/Charts/MetricChartPlot.svelte'
+  import { measureChartAxisGutter } from '@/features/metrics/Charts/chart-axis-gutter'
   import {
     isChartActivationKey,
     orderedCursorCommandForKey,
@@ -82,6 +83,7 @@
   const keyboardSurfaceID = `eval-step-chart-keyboard-${safePrefix}`
 
   let parentWidth = $state(0)
+  let yAxisInset = $state<number | null>(null)
   let plotHostEl = $state<HTMLDivElement | undefined>(undefined)
   let chartContext = $state<ChartState<EvalStepScatterPoint> | undefined>(
     undefined
@@ -96,20 +98,12 @@
     parentWidth > 0 ? Math.max(180, parentWidth) : DEFAULT_PLOT_WIDTH_PX
   )
   let plotPadding = $derived.by(() => {
-    let maxTickChars = 0
-    for (const tick of visibleYTicks) {
-      const label = formatStepScatterYAxisTick(tick, model)
-      if (label.length > maxTickChars) maxTickChars = label.length
-    }
-    const left = Math.max(
-      PLOT_PADDING.left,
-      Math.ceil(maxTickChars * 7.5) + PLOT_LEFT_INSET_PX + 10
-    )
+    const left = Math.max(PLOT_PADDING.left, yAxisInset ?? PLOT_PADDING.left)
     if (left === PLOT_PADDING.left) return PLOT_PADDING
     return { ...PLOT_PADDING, left }
   })
   let innerWidth = $derived(
-    Math.max(80, plotWidth - plotPadding.left - plotPadding.right)
+    Math.max(1, plotWidth - plotPadding.left - plotPadding.right)
   )
   let innerHeight = $derived(
     Math.max(40, PLOT_HEIGHT - plotPadding.top - plotPadding.bottom)
@@ -566,12 +560,17 @@
   {/if}
 
   <div class="eval-step-chart__main" bind:clientWidth={parentWidth}>
-    <div class="eval-step-chart__host chart-keyboard-surface-host">
+    <div
+      class="eval-step-chart__host chart-keyboard-surface-host"
+      style:--step-plot-left="{plotPadding.left}px"
+      style:--step-plot-right="{plotPadding.right}px"
+    >
       <!-- Pointer click jumps to any step index 1 .. maxStepCount; ChartKeyboardSurface handles Left/Right/Home/End/Enter -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         bind:this={plotHostEl}
+        use:measureChartAxisGutter={left => (yAxisInset = left)}
         class="eval-step-chart__plot-host"
         style:height="{PLOT_HEIGHT}px"
         style:width="{plotWidth}px"
@@ -839,8 +838,13 @@
   }
 
   .eval-step-chart__host :global(.chart-keyboard-readout) {
-    left: calc(44px + (100% - 56px) / 2);
-    max-width: calc(100% - 64px);
+    left: calc(
+      var(--step-plot-left) +
+        (100% - var(--step-plot-left) - var(--step-plot-right)) / 2
+    );
+    max-width: calc(
+      100% - var(--step-plot-left) - var(--step-plot-right) - 8px
+    );
   }
 
   .eval-step-chart__plot-host {

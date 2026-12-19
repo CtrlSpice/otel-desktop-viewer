@@ -113,6 +113,7 @@ export type EvalStepChartGroupInput = {
   readonly name: string
   readonly trialLabel?: string | null
   readonly modelLabel?: string | null
+  readonly runModel?: string | null
   readonly model?: string | null
   readonly isBase: boolean
   readonly color: string
@@ -777,7 +778,11 @@ export function buildEvalStepChartModel(
         seriesLabel: formatSeriesLabel(group),
         rawName: group.name,
         modelLabel: group.modelLabel?.trim() || null,
-        model: group.model?.trim() || group.modelLabel?.trim() || null,
+        model:
+          group.model?.trim() ||
+          group.runModel?.trim() ||
+          group.modelLabel?.trim() ||
+          null,
         isBase: group.isBase,
         groupColor: group.color,
         stepID: step.id,

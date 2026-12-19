@@ -23,6 +23,8 @@ import {
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
+  compareNullableBigInts,
+  compareNullableNumbers,
   costColumnHeaderLabel,
   EVAL_METRIC_HELP,
   formatEvalCompactDuration,
@@ -407,12 +409,11 @@ export function resultHasStepError(
 }
 
 export function buildTrialStepSegments(
-  results: readonly EvalResult[],
+  results: readonly IndexedEvalResult[],
   runColor: string
 ): StepsAggregateSegment[] {
   const segments: StepsAggregateSegment[] = []
-  for (let rIdx = 0; rIdx < results.length; rIdx++) {
-    const res = results[rIdx]!
+  for (const { result: res, originalIndex: rIdx } of results) {
     const trialSteps = resultTurnCount(res)
     if (trialSteps <= 0) continue
     const ordinal = (res.repeatIndex ?? rIdx) + 1
@@ -1060,21 +1061,25 @@ export type IndexedEvalResult = {
   readonly originalIndex: number
 }
 
-function compareNumberNullable(
-  left: number | null,
-  right: number | null,
+export function compareGraderSortValues(
+  left: Pick<EvalGraderCell, 'sortRank' | 'sortScore'> | undefined,
+  right: Pick<EvalGraderCell, 'sortRank' | 'sortScore'> | undefined,
   mult: number
 ): number {
-  if (left === null && right === null) return 0
-  if (left === null) return 1
-  if (right === null) return -1
-  if (left === right) return 0
-  return (left < right ? -1 : 1) * mult
+  const lr = left?.sortRank ?? null
+  const rr = right?.sortRank ?? null
+  if (lr === null && rr === null) return 0
+  if (lr === null) return 1
+  if (rr === null) return -1
+  if (lr !== rr) return (lr - rr) * mult
+  const ls = left?.sortScore ?? null
+  const rs = right?.sortScore ?? null
+  if (ls !== null && rs !== null && ls !== rs) return (ls - rs) * mult
+  return 0
 }
 
 /**
- * Sorts sibling trial results by the active column while preserving each
- * result's originalIndex so `Trial N` labels stay stable.
+ * Sorts sibling trial results while preserving originalIndex for `Trial N` labels.
  */
 export function sortEvalCaseResults(
   results: readonly EvalResult[],
@@ -1108,22 +1113,14 @@ export function sortEvalCaseResults(
       const hasPassRule = passRuleByGrader.get(graderName) ?? false
       const lc = computeResultGraderCell(lr, graderName, isPrimary, hasPassRule)
       const rc = computeResultGraderCell(rr, graderName, isPrimary, hasPassRule)
-      if (lc.sortRank === null && rc.sortRank === null) {
-        return left.originalIndex - right.originalIndex
-      }
-      if (lc.sortRank === null) return 1
-      if (rc.sortRank === null) return -1
-      const rankDiff = (lc.sortRank - rc.sortRank) * mult
-      if (rankDiff !== 0) return rankDiff
-      const scoreDiff = ((lc.sortScore ?? 0) - (rc.sortScore ?? 0)) * mult
-      if (scoreDiff !== 0) return scoreDiff
-      return left.originalIndex - right.originalIndex
+      const cmp = compareGraderSortValues(lc, rc, mult)
+      return cmp || left.originalIndex - right.originalIndex
     }
 
     if (sort.key === 'steps') {
       const lSteps = resultTurnCount(lr)
       const rSteps = resultTurnCount(rr)
-      const cmp = compareNumberNullable(
+      const cmp = compareNullableNumbers(
         lSteps > 0 ? lSteps : null,
         rSteps > 0 ? rSteps : null,
         mult
@@ -1132,12 +1129,12 @@ export function sortEvalCaseResults(
     }
 
     if (sort.key === 'duration') {
-      const cmp = compareBigIntNullable(lr.duration, rr.duration, mult)
-      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+      const cmp = compareNullableBigInts(lr.duration, rr.duration, mult)
+      return cmp || left.originalIndex - right.originalIndex
     }
 
     if (sort.key === 'tools') {
-      const cmp = compareNumberNullable(
+      const cmp = compareNullableNumbers(
         lr.toolCallCount > 0 || lr.hasToolError ? lr.toolCallCount : null,
         rr.toolCallCount > 0 || rr.hasToolError ? rr.toolCallCount : null,
         mult
@@ -1146,13 +1143,13 @@ export function sortEvalCaseResults(
     }
 
     if (sort.key === 'tokens') {
-      const cmp = compareBigIntNullable(lr.totalTokens, rr.totalTokens, mult)
-      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+      const cmp = compareNullableBigInts(lr.totalTokens, rr.totalTokens, mult)
+      return cmp || left.originalIndex - right.originalIndex
     }
 
     if (sort.key === 'cost') {
       const comparable = currencyMode.kind !== 'mixed'
-      const cmp = compareNumberNullable(
+      const cmp = compareNullableNumbers(
         comparable && isFiniteEvalNumber(lr.cost) ? lr.cost : null,
         comparable && isFiniteEvalNumber(rr.cost) ? rr.cost : null,
         mult
@@ -1175,18 +1172,6 @@ function caseOrdinalTieBreak(
   const ro = right.ordinal ?? rightIdx
   if (lo !== ro) return lo - ro
   return left.id.localeCompare(right.id)
-}
-
-function compareBigIntNullable(
-  left: bigint | null,
-  right: bigint | null,
-  mult: number
-): number | null {
-  if (left === null && right === null) return 0
-  if (left === null) return 1
-  if (right === null) return -1
-  if (left === right) return 0
-  return (left < right ? -1 : 1) * mult
 }
 
 function caseSortStepCount(tc: EvalCase): number | null {
@@ -1290,21 +1275,21 @@ export function sortEvalCases(
     }
 
     if (sort.key === 'duration') {
-      const cmp = compareBigIntNullable(
+      const cmp = compareNullableBigInts(
         sumCaseDuration(left),
         sumCaseDuration(right),
         mult
       )
-      return (cmp ?? 0) || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
     }
 
     if (sort.key === 'tokens') {
-      const cmp = compareBigIntNullable(
+      const cmp = compareNullableBigInts(
         sumCaseTokens(left),
         sumCaseTokens(right),
         mult
       )
-      return (cmp ?? 0) || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
     }
 
     if (sort.key === 'tools') {
@@ -1690,9 +1675,18 @@ export function buildEvalTreeRows(
     for (const sc of caseStepCounts) totalCaseSteps += sc
     const caseHasStepError =
       tc.hasError || tc.hasToolError || tc.results.some(resultHasStepError)
+    const sortedResults = hasRepeats
+      ? sortEvalCaseResults(
+          tc.results,
+          sort,
+          primaryGrader,
+          passRuleByGrader,
+          currencyMode
+        )
+      : []
     const repeatSegments =
       hasRepeats && totalCaseSteps > 0
-        ? buildTrialStepSegments(tc.results, runColor)
+        ? buildTrialStepSegments(sortedResults, runColor)
         : []
 
     drafts.push({
@@ -1778,13 +1772,6 @@ export function buildEvalTreeRows(
     if (directChildCount === 0 || isCollapsed) continue
 
     if (hasRepeats) {
-      const sortedResults = sortEvalCaseResults(
-        tc.results,
-        sort,
-        primaryGrader,
-        passRuleByGrader,
-        currencyMode
-      )
       for (const { result: res, originalIndex: rIdx } of sortedResults) {
         const repKey = evalRepeatRowID(tc.id, res.id)
         const stepCount = resultTurnCount(res)

@@ -1365,14 +1365,6 @@ describe('eval-tree unified outline tree calculations', () => {
     })
     expect(mrRows[0]?.stepsBar?.segments).toEqual([
       {
-        id: 'mr-1',
-        stepCount: 61,
-        color: '#68a5d5',
-        hasError: false,
-        errorTicks: [],
-        tooltip: 'Trial 1 · 61 steps',
-      },
-      {
         id: 'mr-2',
         stepCount: 190,
         color: '#68a5d5',
@@ -1387,6 +1379,14 @@ describe('eval-tree unified outline tree calculations', () => {
           },
         ],
         tooltip: 'Trial 2 · 190 steps (error)',
+      },
+      {
+        id: 'mr-1',
+        stepCount: 61,
+        color: '#68a5d5',
+        hasError: false,
+        errorTicks: [],
+        tooltip: 'Trial 1 · 61 steps',
       },
     ])
     expect(mrRows[1]?.stepsBar?.stepCount).toBe(190)

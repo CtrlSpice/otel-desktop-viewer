@@ -19,6 +19,7 @@
     identity,
     wrapTitle = false,
     children,
+    content,
   }: {
     title: string
     titleContent?: Snippet
@@ -36,7 +37,8 @@
     /** Stable record identity; a different record starts closed without remounting. */
     identity?: string
     wrapTitle?: boolean
-    children: Snippet
+    children?: Snippet
+    content?: Snippet<[boolean]>
   } = $props()
 
   const contentID = $props.id()
@@ -76,6 +78,10 @@
     onclick={() => (open = !open)}
   />
   <div id={contentID} hidden={!open}>
-    {@render children()}
+    {#if content}
+      {@render content(open)}
+    {:else if children}
+      {@render children()}
+    {/if}
   </div>
 </div>
