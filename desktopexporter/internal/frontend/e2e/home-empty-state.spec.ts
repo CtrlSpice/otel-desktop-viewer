@@ -93,11 +93,65 @@ test('empty Home database shows Lulu hero, hides empty chrome, renders env card,
   const axeScan = await new AxeBuilder({ page }).include('#app').analyze()
   expect(axeScan.violations).toEqual([])
 
-  await page.getByRole('button', { name: 'Overview', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Overview', exact: true })
+  ).toBeDisabled()
   await expect(importButtons).toHaveCount(1)
   await expect(importButtons).toHaveClass(/import-featured/)
   await expect(page.getByLabel('Choose telemetry JSON files')).toHaveCount(1)
   expect(errors).toEqual([])
+})
+
+test('empty Home keeps the Lulu header visible even when overviewOpen is false', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 960 })
+  await page.addInitScript(() => {
+    localStorage.setItem('theme-mode', 'dark')
+    localStorage.setItem('theme-season', 'aki')
+    localStorage.setItem('odv.overviewOpen', 'false')
+  })
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 4318, otlpGrpcPort: 4317 } })
+  )
+  await routeTelemetry(page, async route => {
+    const { id, method } = route.request().postDataJSON()
+    const result = (() => {
+      if (method === 'getStats')
+        return {
+          storage: { sizeBytes: 4096, maxSizeBytes: 0 },
+          traces: {
+            traceCount: 0,
+            spanCount: 0,
+            serviceCount: 0,
+            errorCount: 0,
+            lastReceived: null,
+          },
+          logs: { logCount: 0, errorCount: 0, lastReceived: null },
+          metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+          rejections: [],
+        }
+      if (method === 'getHomeOverview')
+        return {
+          startTime: null,
+          endTime: null,
+          bucketWidthNs: null,
+          buckets: [],
+        }
+      if (method === 'discoverTelemetry') return { rows: [], truncated: false }
+      return []
+    })()
+    await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+
+  await page.goto('/')
+  await expect(
+    page.getByRole('heading', { name: 'OTel Desktop Viewer', level: 1 })
+  ).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Get started' })).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: 'Overview', exact: true })
+  ).toBeDisabled()
 })
 
 test('populated database with no matching search keeps Services, Service map, and the filtered empty message', async ({

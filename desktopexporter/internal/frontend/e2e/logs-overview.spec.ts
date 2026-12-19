@@ -113,6 +113,7 @@ test('hides empty logs overview chrome when no logs are stored', async ({
   await expect(page.getByRole('region', { name: 'Logs overview' })).toHaveCount(
     0
   )
+  await expect(page.getByRole('button', { name: 'Overview' })).toBeDisabled()
 })
 
 test('renders dark-mode categorical logs overview with lane labels, legend, tooltip, and zero axe violations', async ({

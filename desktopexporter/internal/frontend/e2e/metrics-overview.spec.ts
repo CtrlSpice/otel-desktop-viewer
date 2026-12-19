@@ -150,7 +150,7 @@ test('hides metrics overview chrome when no metrics are stored', async ({
   await expect(
     page.getByRole('region', { name: 'Metrics overview' })
   ).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Overview' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Overview' })).toBeDisabled()
 })
 
 test('renders dark-mode metrics beeswarm overview with legend, tooltip, and clean axe check', async ({
