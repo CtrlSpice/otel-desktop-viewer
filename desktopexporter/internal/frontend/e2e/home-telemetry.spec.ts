@@ -160,7 +160,7 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   await expect(logsChoice).toBeFocused()
   await expect(logsChoice).toHaveAttribute('aria-selected', 'true')
   await expect(logs.getByRole('link')).toHaveCount(25)
-  await expect(logs.locator('.signal-row__description')).toHaveText(
+  await expect(logs.locator('.signal-row__title')).toHaveText(
     Array.from({ length: 25 }, (_, index) => `Matching log ${index}`)
   )
   await expect(navigation).toContainText('1 / 2 pages')
@@ -181,7 +181,7 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   await expect.poll(() => logs.evaluate(element => element.scrollTop)).toBe(120)
   await navigation.getByRole('button', { name: 'Next page' }).click()
   await expect(logs.getByRole('link')).toHaveCount(5)
-  await expect(logs.locator('.signal-row__description')).toHaveText(
+  await expect(logs.locator('.signal-row__title')).toHaveText(
     Array.from({ length: 5 }, (_, index) => `Matching log ${index + 25}`)
   )
   await expect(navigation).toContainText('2 / 2 pages')
@@ -251,7 +251,7 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(navigation).toContainText('1 / 2 pages')
   await expect(logs.getByRole('link')).toHaveCount(25)
-  await expect(logs.locator('.signal-row__description').first()).toHaveText(
+  await expect(logs.locator('.signal-row__title').first()).toHaveText(
     'Matching log 0'
   )
   await expect(guide.locator('[data-detail-section="services"]')).toBeVisible()

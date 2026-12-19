@@ -14,7 +14,7 @@
   import ScrollToTopButton from '@/components/shared/ScrollToTopButton.svelte'
   import LogField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
-  import TelemetryIconLink from '@/components/shared/Detail/TelemetryIconLink.svelte'
+  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import { severityLabel as buildSeverityLabel } from '@/features/logs/log-severity'
   import LogSeverity from './LogSeverity.svelte'
   import { formatTimestamp } from '@/utils/time'
@@ -109,14 +109,6 @@
   <DetailViewTabs id={detailViewID} bind:view={detailView} />
   {#if actionLog}
     <div class="header-icon-controls" role="group" aria-label="Log actions">
-      {#if actionLog.traceId}
-        <TelemetryIconLink
-          variant="icon"
-          showLogs={false}
-          traceId={actionLog.traceId}
-          spanId={actionLog.spanId}
-        />
-      {/if}
       <ValueCopyButton
         label="log"
         tooltip="Copy log"
@@ -136,6 +128,14 @@
   <DetailBubble label="Log" icon={logIcon} action={logActions} contained>
     {#if error}<p class="p-3" role="alert">Error: {error}</p>{/if}
     {#if log}
+      {#if actionLog?.traceId}
+        <div class="log-detail-panel__trace">
+          <AssociatedTrace
+            traceId={actionLog.traceId}
+            spanId={actionLog.spanId}
+          />
+        </div>
+      {/if}
       <div class="log-detail-panel__body">
         <div class="log-detail-panel__scroll" bind:this={scrollEl}>
           <DetailViews
@@ -329,6 +329,11 @@
   .log-detail-panel__scroll {
     @apply min-h-0 flex-1 overflow-y-auto;
     scrollbar-width: thin;
+  }
+
+  .log-detail-panel__trace {
+    @apply shrink-0;
+    padding-top: calc(var(--header-gap) / 2);
   }
 
   .log-detail-panel__body {
