@@ -4,7 +4,7 @@
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
-  import SummaryBreakdown from '@/components/shared/Visuals/SummaryBreakdown.svelte'
+  import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
 
   type Props = {
     trace: TraceSummary
@@ -25,19 +25,42 @@
   // Not "yet": a promoted-orphan or salvaged-cycle trace has no null-parent
   // span and is not waiting for one.
   let titleLabel = $derived(trace.rootSpan?.name ?? 'No root span')
-  let serviceLabel = $derived(trace.rootSpan?.serviceName)
-  const services = $derived(
-    trace.serviceBreakdown?.some(part => part.count > 0)
-      ? trace.serviceBreakdown
-      : serviceLabel === undefined
-        ? []
-        : [
+  const breakdownParts = $derived(
+    (trace.serviceBreakdown ?? []).filter(part => part.count > 0)
+  )
+  const primaryService = $derived(
+    trace.rootSpan?.serviceName?.trim() ||
+      breakdownParts.find(part => !part.other)?.label.trim() ||
+      breakdownParts[0]?.label.trim() ||
+      null
+  )
+  const orderedServices = $derived(
+    breakdownParts.length > 0
+      ? [...breakdownParts].sort(
+          (a, b) =>
+            Number(b.label.trim() === primaryService) -
+            Number(a.label.trim() === primaryService)
+        )
+      : primaryService
+        ? [
             {
-              key: `service:${serviceLabel}`,
-              label: serviceLabel,
+              key: `service:${primaryService}`,
+              label: primaryService,
               count: trace.spanCount,
             },
           ]
+        : []
+  )
+  const extraServiceCount = $derived(Math.max(0, orderedServices.length - 1))
+  const serviceTitle = $derived(
+    orderedServices.length > 1
+      ? orderedServices
+          .map(
+            part =>
+              `${part.label}: ${part.count.toLocaleString()} ${part.count === 1 ? 'span' : 'spans'}`
+          )
+          .join(' · ')
+      : (primaryService ?? undefined)
   )
 
   let durationParts = $derived.by(() => {
@@ -46,8 +69,18 @@
   })
 </script>
 
-{#snippet serviceBreakdown()}
-  <SummaryBreakdown parts={services} rootService={serviceLabel} tooltipOnly />
+{#snippet serviceSummary()}
+  {#if primaryService}
+    <div class="trace-card__service" title={serviceTitle}>
+      <ServiceDot service={primaryService} />
+      <span class="min-w-0 truncate text-subtle">{primaryService}</span>
+      {#if extraServiceCount > 0}
+        <span class="shrink-0 text-subtle tabular-nums">
+          +{extraServiceCount}
+        </span>
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet matchingSummary()}
@@ -72,8 +105,8 @@
   id={trace.traceId}
   {selected}
   title={titleLabel}
-  subtitle={serviceLabel}
-  subtitleContent={serviceBreakdown}
+  subtitle={primaryService ?? undefined}
+  subtitleContent={primaryService ? serviceSummary : undefined}
   titleContent={!trace.hasRootSpan ? missingRootTitle : undefined}
   meta={matchingSpanCount !== undefined ? matchingSummary : undefined}
   dateEnd={durationParts ? durationSummary : undefined}
@@ -99,3 +132,13 @@
     <span>No root span</span>]
   </span>
 {/snippet}
+
+<style lang="postcss">
+  @reference "../../app.css";
+
+  .trace-card__service {
+    @apply flex min-w-0 items-center text-sm;
+    min-height: var(--signal-card-row-h);
+    gap: var(--header-gap);
+  }
+</style>

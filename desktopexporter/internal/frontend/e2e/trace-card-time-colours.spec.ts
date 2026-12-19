@@ -142,12 +142,12 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
-test('single-service waterfall dots and bars use span names while the singleton summary stays service-coloured', async ({
+test('single-service waterfall dots and bars use span names while the card dot stays service-coloured', async ({
   page,
 }) => {
   await page.goto(`/traces/${traceIds[0]}?span=${spanIds[0]}&time=all`)
   const card = page.getByRole('button', { name: /^Single-service trace/ })
-  const summary = card.locator('.breakdown-segment__fill')
+  const summary = card.locator('.trace-card__service > span.rounded-full')
   await expect(summary).toHaveCount(1)
   const summaryColour = await summary.evaluate(
     element => getComputedStyle(element).backgroundColor
@@ -167,18 +167,14 @@ test('single-service waterfall dots and bars use span names while the singleton 
     'background-color',
     operationColour
   )
-  const geometry = await summary.evaluate(element => ({
-    fill: element.getBoundingClientRect().width,
-    track: element.closest('.breakdown-bar')!.getBoundingClientRect().width,
-  }))
-  expect(geometry.fill).toBeCloseTo(geometry.track, 1)
-  await expect(summary).toHaveCSS('height', '8px')
+  const geometry = await summary.evaluate(element => {
+    const rect = element.getBoundingClientRect()
+    return { width: rect.width, height: rect.height }
+  })
+  expect(geometry.width).toBeCloseTo(8, 1)
+  expect(geometry.height).toBeCloseTo(8, 1)
+  await expect(card.locator('.trace-card__service')).toHaveText('checkout')
   await expect(card.locator('button, a, [tabindex]')).toHaveCount(0)
-  await card.locator('.breakdown-segment').hover()
-  await expect(card.locator('.breakdown-tooltip:popover-open')).toHaveText(
-    'checkout [5]'
-  )
-  await page.keyboard.press('Escape')
 
   for (const theme of THEMES) {
     await page.evaluate(
@@ -250,8 +246,10 @@ test('multi-service waterfall colours stay service-based even when the other ser
 }) => {
   await page.goto(`/traces/${traceIds[1]}?span=${spanIds[0]}&time=all`)
   const card = page.getByRole('button', { name: /^Multi-service trace/ })
-  const summary = card.locator('.breakdown-segment__fill').first()
+  const summary = card.locator('.trace-card__service > span.rounded-full')
   await expect(summary).toBeVisible()
+  await expect(card.locator('.trace-card__service')).toContainText('checkout')
+  await expect(card.locator('.trace-card__service')).toContainText('+1')
   const serviceColour = await summary.evaluate(
     element => getComputedStyle(element).backgroundColor
   )

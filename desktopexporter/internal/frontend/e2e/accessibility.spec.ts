@@ -648,128 +648,8 @@ test('persists season and Day/Night with one fixed interface palette', async ({
   ).toEqual({ theme: 'madoromi-fuyu-yoru' })
 })
 
-test('oversized service tooltips remain scrollable and selectable on a narrow viewport', async ({
-  page,
-}) => {
-  const errors: string[] = []
-  page.on('pageerror', error => errors.push(error.message))
-  await interceptRpc(page)
-  const label = `service-${'recorded-service-segment-'.repeat(240)}end`
-  await routeTelemetry(page, async route => {
-    const { id, method } = route.request().postDataJSON()
-    if (method === 'getTraceLogSummaries')
-      return route.fulfill({ json: { jsonrpc: '2.0', id, result: [] } })
-    if (method === 'getTraceView')
-      return route.fulfill({
-        json: {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            traceId: 'a'.repeat(32),
-            traceStart: '1700000000000000000',
-            unplacedSpanCount: 0,
-            resources: {},
-            scopes: {},
-            spans: [],
-          },
-        },
-      })
-    if (method !== 'searchTraceSummaries') return route.fallback()
-    return route.fulfill({
-      json: {
-        jsonrpc: '2.0',
-        id,
-        result: [
-          {
-            traceId: 'a'.repeat(32),
-            hasRootSpan: true,
-            rootSpan: { name: 'Long service trace', serviceName: label },
-            startTime: '1700000000000000000',
-            durationNs: '1000000000',
-            spanCount: 8,
-            errorCount: 0,
-            serviceBreakdown: [
-              { key: `service:${label}`, label, count: 7 },
-              { key: 'service:other', label: 'other', count: 1 },
-            ],
-          },
-        ],
-      },
-    })
-  })
-  await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('/traces')
-  const segment = page.locator('.breakdown-segment').first()
-  await segment.hover()
-  const tooltip = page.locator('.breakdown-tooltip:popover-open')
-  await expect(tooltip).toBeVisible()
-  await expect(tooltip).toHaveCSS('overflow-y', 'auto')
-  const bounds = (await tooltip.boundingBox())!
-  expect(bounds.x).toBeGreaterThanOrEqual(8)
-  expect(bounds.y).toBeGreaterThanOrEqual(8)
-  expect(bounds.x + bounds.width).toBeLessThanOrEqual(382)
-  expect(bounds.y + bounds.height).toBeLessThanOrEqual(836)
-  expect(
-    await tooltip.evaluate(
-      element => element.scrollHeight > element.clientHeight
-    )
-  ).toBe(true)
-
-  await tooltip.hover()
-  await page.mouse.wheel(0, 100000)
-  await expect
-    .poll(() =>
-      tooltip.evaluate(
-        element =>
-          element.scrollTop + element.clientHeight >= element.scrollHeight - 1
-      )
-    )
-    .toBe(true)
-  const labelNode = tooltip.locator('.breakdown-tooltip__label')
-  const tailVisible = await labelNode.evaluate(element => {
-    const range = document.createRange()
-    const text = element.firstChild!
-    range.setStart(text, text.textContent!.length - 3)
-    range.setEnd(text, text.textContent!.length)
-    const rect = range.getBoundingClientRect()
-    return element.contains(
-      document.elementFromPoint(
-        rect.x + rect.width / 2,
-        rect.y + rect.height / 2
-      )
-    )
-  })
-  expect(tailVisible).toBe(true)
-  const count = tooltip.getByText('[7]', { exact: true })
-  await count.scrollIntoViewIfNeeded()
-  expect(
-    await count.evaluate(element => {
-      const rect = element.getBoundingClientRect()
-      return element.contains(
-        document.elementFromPoint(
-          rect.x + rect.width / 2,
-          rect.y + rect.height / 2
-        )
-      )
-    })
-  ).toBe(true)
-  expect(
-    await labelNode.evaluate(element => {
-      const range = document.createRange()
-      range.selectNodeContents(element)
-      const selection = window.getSelection()!
-      selection.removeAllRanges()
-      selection.addRange(range)
-      return selection.toString()
-    })
-  ).toBe(label)
-  await page.keyboard.press('Escape')
-  await expect(tooltip).toHaveCount(0)
-  expect(errors).toEqual([])
-})
-
 for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
-  test(`card service bars preserve native selection and readable tooltips in ${theme}`, async ({
+  test(`trace cards preserve native selection, service dot alignment, and keyboard focus in ${theme}`, async ({
     page,
   }) => {
     await interceptRpc(page)
@@ -783,23 +663,13 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
     const card = page.getByRole('button', {
       name: /^Inventory trace/,
     })
-    const bar = card.getByRole('group', {
-      name: /Service breakdown by span count/,
-    })
+    const serviceRow = card.locator('.trace-card__service')
     await expect(card).toHaveAttribute('aria-pressed', 'false')
-    const segment = bar.locator('.breakdown-segment').first()
+    await expect(serviceRow).toContainText('checkout')
+    await expect(serviceRow).toContainText('+2')
+    await expect(serviceRow.locator('span.rounded-full')).toHaveCount(1)
     const beforeHover = page.url()
-    await segment.hover()
-    const tooltip = card.locator('.breakdown-tooltip:popover-open')
-    await expect(tooltip).toHaveText('checkout [1]')
-    await expect(tooltip).toHaveCSS('font-size', '14px')
-    await expect(tooltip).toHaveCSS('line-height', '21px')
-    await expect(tooltip).toHaveCSS('font-weight', '400')
-    await expect(tooltip).toHaveCSS(
-      'background-color',
-      themeRgb(theme, 'panel')
-    )
-    await expect(tooltip).toHaveCSS('color', themeRgb(theme, 'text'))
+    await serviceRow.hover()
     await expect(card).toHaveCSS('background-color', low)
     expect(page.url()).toBe(beforeHover)
     await page.mouse.down()
@@ -811,7 +681,6 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
     expect(new URL(page.url()).pathname).toBe(`/traces/${TRACE_IDS[1]}`)
     await page.mouse.move(0, 0)
     await expect(card).toHaveCSS('background-color', selectedColor)
-    await expect(tooltip).toHaveCount(0)
     await expect(card.locator('.signal-row__title')).toHaveText(
       'Inventory trace'
     )
@@ -856,25 +725,23 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
       const body = element
         .querySelector('.signal-row__body')!
         .getBoundingClientRect()
-      const bar = element
-        .querySelector('.breakdown-bar')!
+      const service = element
+        .querySelector('.trace-card__service')!
         .getBoundingClientRect()
       return {
         leftOffset: date.left - header.left,
         bottomOffset: body.bottom - date.bottom,
-        followsBar: date.top >= bar.bottom,
+        followsService: date.top >= service.bottom,
       }
     })
     expect(Math.abs(datePlacement.leftOffset)).toBeLessThan(1)
     expect(Math.abs(datePlacement.bottomOffset)).toBeLessThan(1)
-    expect(datePlacement.followsBar).toBe(true)
-    await expect(card).toHaveAccessibleName(
-      /checkout: 1 span.*payments: 1 span.*database: 1 span/
-    )
+    expect(datePlacement.followsService).toBe(true)
     await expect(
-      card.locator('button, a, [tabindex], .legend-rows')
+      card.locator(
+        'button, a, [tabindex], .legend-rows, .breakdown-segment, .breakdown-bar'
+      )
     ).toHaveCount(0)
-    await expect(card.locator('.breakdown-segment')).toHaveCount(3)
     const other = page
       .locator('button.signal-row')
       .filter({ hasText: 'Checkout trace' })
