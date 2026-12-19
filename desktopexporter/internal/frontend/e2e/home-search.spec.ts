@@ -124,10 +124,13 @@ test('Home selection, map, telemetry and workspace links share the submitted que
     await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
   await page.goto('/?time=all')
-  const serviceCards = page.locator('.service-map__node .signal-row')
+  const serviceCards = page.locator('#signal-drawer-panel .signal-row')
   await expect(serviceCards).toHaveCount(3)
+  await expect(page.locator('.service-map__canvas .service-pill')).toHaveCount(
+    3
+  )
   const typedService = page
-    .locator('.service-map__node')
+    .locator('#signal-drawer-panel')
     .getByRole('button', { name: /^checkout.*int64/ })
   await typedService.focus()
   await typedService.press('Enter')
@@ -146,7 +149,7 @@ test('Home selection, map, telemetry and workspace links share the submitted que
     )
     .toBe(true)
   const stringService = page
-    .locator('.service-map__node')
+    .locator('#signal-drawer-panel')
     .getByRole('button', { name: /^checkout/ })
     .filter({ hasNotText: 'int64' })
   await stringService.focus()

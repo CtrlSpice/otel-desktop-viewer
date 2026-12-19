@@ -232,8 +232,7 @@ describe('Home service discovery', () => {
       })
     setTestUrl('/')
     renderWithContexts(HomePage)
-    await screen.findByText('Loading storage information…')
-    expect(screen.queryByText('Storage information unavailable.')).toBeNull()
+    await waitFor(() => expect(stats).toHaveBeenCalledTimes(1))
     expect(
       screen.getByText('Ingestion issues').closest('summary')
     ).not.toHaveTextContent('[0]')
@@ -256,7 +255,10 @@ describe('Home service discovery', () => {
       rejections: [],
       storage: { sizeBytes: 123, maxSizeBytes: 456 },
     })
-    await screen.findByText('123 bytes')
-    expect(screen.queryByText('Loading storage information…')).toBeNull()
+    await waitFor(() =>
+      expect(
+        screen.getByText('Ingestion issues').closest('button, summary')
+      ).toHaveTextContent('Ingestion issues')
+    )
   })
 })

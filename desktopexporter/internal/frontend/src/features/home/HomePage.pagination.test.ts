@@ -67,7 +67,11 @@ function mountDiscovery() {
   setTestUrl('/?start=1000&end=2000')
   const view = renderWithContexts(HomePage)
   const identities = () =>
-    [...view.container.querySelectorAll('.service-map__node')]
+    [
+      ...view.container.querySelectorAll(
+        '.service-map__canvas [data-service-identity]'
+      ),
+    ]
       .map(node => node.getAttribute('data-service-identity'))
       .sort()
   async function receive(
@@ -155,7 +159,9 @@ it.each(['query', 'time range', 'refresh'])(
     expect(stats.mock.lastCall![0]?.aborted).toBe(false)
 
     requests[3].reject(new Error('Page failed'))
-    await view.findByText('Error: Page failed')
+    await waitFor(() =>
+      expect(view.getAllByText('Error: Page failed').length).toBeGreaterThan(0)
+    )
     expect(button).toBeEnabled()
     expectNodes(['A-first', 'A-second'])
     expect(view.getByText('2 of 300 services loaded')).toBeInTheDocument()
@@ -204,29 +210,55 @@ it('keeps replacement and page failures owned by their respective refresh and Mo
   await more()
   expect(discovery).toHaveBeenCalledTimes(3)
   requests[1].reject(new Error('Replacement failed'))
-  await view.findByText('Error: Replacement failed')
+  await waitFor(() =>
+    expect(
+      view.getAllByText('Error: Replacement failed').length
+    ).toBeGreaterThan(0)
+  )
   expect(discovery.mock.calls[2][1]?.aborted).toBe(false)
   requests[2].reject(new Error('Page failed'))
   await waitFor(() => {
-    expect(view.getByRole('alert')).toHaveTextContent('Replacement failed')
-    expect(view.getByRole('alert')).toHaveTextContent('Page failed')
+    expect(
+      view
+        .getAllByRole('alert')
+        .some(el => el.textContent?.includes('Replacement failed'))
+    ).toBe(true)
+    expect(
+      view
+        .getAllByRole('alert')
+        .some(el => el.textContent?.includes('Page failed'))
+    ).toBe(true)
   })
   await more()
   expect(discovery.mock.calls[3][0]).toEqual(discovery.mock.calls[2][0])
-  expect(view.getByRole('alert')).toHaveTextContent('Replacement failed')
+  expect(
+    view
+      .getAllByRole('alert')
+      .some(el => el.textContent?.includes('Replacement failed'))
+  ).toBe(true)
   expect(view.queryByText(/Page failed/)).toBeNull()
   await receive(3, ['A-second'])
   expectNodes(['A-first', 'A-second'])
-  expect(view.getByRole('alert')).toHaveTextContent('Replacement failed')
+  expect(
+    view
+      .getAllByRole('alert')
+      .some(el => el.textContent?.includes('Replacement failed'))
+  ).toBe(true)
 
   await more()
   requests[4].reject(new Error('Next page failed'))
-  await view.findByText(/Next page failed/)
+  await waitFor(() =>
+    expect(view.getAllByText(/Next page failed/).length).toBeGreaterThan(0)
+  )
   await fireEvent.click(view.getByRole('button', { name: 'Refresh' }))
   await waitFor(() => expect(view.queryByText(/Replacement failed/)).toBeNull())
   expect(discovery.mock.calls[5][0]!.offset).toBe(0)
   expect(JSON.stringify(discovery.mock.calls[5][0]!.queries)).toContain('B')
-  expect(view.getByRole('alert')).toHaveTextContent('Next page failed')
+  expect(
+    view
+      .getAllByRole('alert')
+      .some(el => el.textContent?.includes('Next page failed'))
+  ).toBe(true)
   await receive(5, ['B-first'])
   expectNodes(['B-first'])
   expect(view.queryByRole('alert')).toBeNull()
@@ -314,12 +346,18 @@ it.each(['query', 'time range'])(
     expectNodes(['A-first', 'A-second'])
     expect(publish.mock.lastCall![1]).toEqual(links)
     requests[2].reject(new Error('Replacement failed'))
-    await view.findByText('Error: Replacement failed')
+    await waitFor(() =>
+      expect(
+        view.getAllByText('Error: Replacement failed').length
+      ).toBeGreaterThan(0)
+    )
 
     await more()
     expect(discovery.mock.calls[3][0]).toEqual({ ...initial, offset: 200 })
     requests[3].reject(new Error('Page failed'))
-    await view.findByText(/Page failed/)
+    await waitFor(() =>
+      expect(view.getAllByText(/Page failed/).length).toBeGreaterThan(0)
+    )
     expectNodes(['A-first', 'A-second'])
     await more()
     expect(discovery.mock.calls[4][0]).toEqual({ ...initial, offset: 200 })

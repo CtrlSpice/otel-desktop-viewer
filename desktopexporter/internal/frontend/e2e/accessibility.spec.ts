@@ -904,7 +904,7 @@ test.describe('home page accessibility', () => {
     expect(scan.violations).toEqual([])
   })
 
-  test('keeps Home import and setup guide accessible', async ({ page }) => {
+  test('keeps Home import and overview band accessible', async ({ page }) => {
     const imports = page.getByRole('button', { name: /^Import files\./ })
     await expect(imports).toBeVisible()
     await expect(imports).toHaveText(
@@ -912,14 +912,12 @@ test.describe('home page accessibility', () => {
     )
     await expect(imports).toHaveCSS('border-style', 'dotted')
     await expect(
-      page.getByRole('region', { name: 'Getting started', exact: true })
-    ).toBeVisible()
-    await expect(page.locator('.guide-name')).toHaveText('OTel Desktop Viewer')
-    await expect(
-      page.getByText('Connect an exporter', { exact: true })
+      page.getByRole('region', { name: 'Home overview', exact: true })
     ).toBeVisible()
     await expect(
-      page.getByText('Send a test trace', { exact: true })
+      page
+        .getByRole('region', { name: 'Home overview', exact: true })
+        .getByRole('heading', { name: 'OTel Desktop Viewer' })
     ).toBeVisible()
     await expect(
       page.locator('.page-layout__main-chrome > footer')
@@ -1197,6 +1195,8 @@ test.describe('home page accessibility', () => {
     await expect(
       page.getByRole('button', { name: 'Collapse sidebar' })
     ).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(page.getByRole('button', { name: 'Overview' })).toBeFocused()
     await page.keyboard.press('Tab')
     await expect(
       page.getByRole('link', { name: /^Home(?: \[|$)/ })
@@ -1525,6 +1525,7 @@ test.describe('home page accessibility', () => {
     page,
   }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 1440, height: 900 })
     const navigation = page.getByRole('navigation', { name: 'Primary' })
     await navigation.evaluate(async element => {
       await Promise.all(

@@ -6,46 +6,85 @@
     type ServiceSummary,
     type ServiceConnection,
   } from '@/services/discovery/discovery-types'
+  import type {
+    ServiceMapOffsets,
+    ServiceMapOrientation,
+  } from '@/state/service-map-preferences.svelte'
   import {
+    connectionIdentity,
     serviceGraphLayout,
     serviceGraphBounds,
     fitServiceGraph,
     constrainServiceGraph,
+    STANDALONE_HEADER_HEIGHT,
+    type ServiceBounds,
     type ServiceLayout,
     type ServiceSizes,
     type ServicePoint,
-    SERVICE_CARD_HEIGHT,
   } from './service-map'
 
   let {
     services,
     connections,
     viewRevision,
-    sizes,
+    orientation = 'lr',
+    offsets = new Map(),
+    sizes = new Map(),
     children,
   }: {
     services: ServiceSummary[]
     connections: ServiceConnection[]
     viewRevision: number
-    sizes: ServiceSizes
+    orientation?: ServiceMapOrientation
+    offsets?: ServiceMapOffsets
+    sizes?: ServiceSizes
     children: Snippet<[ServiceLayout]>
   } = $props()
+
   const chart = getChartContext()
-  let layout = $state<ServiceLayout>({ positions: new Map(), paths: new Map() })
-  let previousViewport:
-    { width: number; height: number; sizes: ServiceSizes } | undefined
-  let layoutRevision = $state(0)
-  let retainView = $state(false)
+  let layout = $state<ServiceLayout>({
+    positions: new Map(),
+    paths: new Map(),
+    connectedIds: new Set(),
+    standaloneServices: [],
+    standaloneShelfY: null,
+    standaloneShelfLeft: 0,
+  })
+  let fitRevision = $state(0)
+  let previousTopologyKey = ''
   let camera:
     | {
         width: number
         height: number
         revision: number
-        layoutRevision: number
+        fitRevision: number
         fitted: ReturnType<typeof fitServiceGraph>
       }
     | undefined
-  const bounds = $derived(serviceGraphBounds(layout.positions, sizes))
+
+  function includeShelfHeader(
+    rawBounds: ServiceBounds | undefined,
+    currentLayout: ServiceLayout
+  ): ServiceBounds | undefined {
+    if (!rawBounds) return undefined
+    if (
+      currentLayout.standaloneServices.length === 0 ||
+      currentLayout.standaloneShelfY === null
+    ) {
+      return rawBounds
+    }
+    return {
+      ...rawBounds,
+      top: Math.min(
+        rawBounds.top,
+        currentLayout.standaloneShelfY - STANDALONE_HEADER_HEIGHT
+      ),
+    }
+  }
+
+  const bounds = $derived(
+    includeShelfHeader(serviceGraphBounds(layout.positions, sizes), layout)
+  )
 
   export function constrain(view: { scale: number; translate: ServicePoint }) {
     if (!bounds || chart.width <= 0 || chart.height <= 0) return view
@@ -59,52 +98,42 @@
   }
 
   $effect.pre(() => {
-    const items = services,
-      edges = connections,
-      dimensions = sizes,
-      width = chart.width,
-      height = chart.height
+    const items = services
+    const edges = connections
+    const dimensions = sizes
+    const width = chart.width
+    const height = chart.height
+    const activeOrientation = orientation
+    const activeOffsets = offsets
     if (width <= 0 || height <= 0) return
     untrack(() => {
-      const retain =
-        previousViewport?.width === width &&
-        Math.abs(previousViewport.height - height) < SERVICE_CARD_HEIGHT &&
-        [...previousViewport.sizes].every(
-          ([id, size]) => dimensions.get(id)?.height === size.height
-        )
-      retainView = retain
       layout = serviceGraphLayout(
         items,
         edges,
         dimensions,
         { width, height },
-        retain ? layout.positions : new Map()
+        { orientation: activeOrientation, offsets: activeOffsets }
       )
-      // Loading the final page removes the footer; preserve the existing cards.
-      previousViewport = {
-        width,
-        height: retain ? previousViewport!.height : height,
-        sizes: dimensions,
+      const topologyKey = `${activeOrientation}|${items
+        .map(serviceIdentity)
+        .join(',')}|${edges.map(connectionIdentity).sort().join(';')}`
+      if (topologyKey !== previousTopologyKey) {
+        previousTopologyKey = topologyKey
+        fitRevision += 1
       }
-      layoutRevision++
     })
   })
+
   $effect(() => {
     const content = bounds
     const transform = chart.transform
-    const width = chart.width,
-      height = chart.height
+    const width = chart.width
+    const height = chart.height
     const revision = viewRevision
-    const currentLayoutRevision = layoutRevision
-    const preserve = retainView
-    if (
-      !content ||
-      !services.every(service => sizes.has(serviceIdentity(service))) ||
-      width <= 0 ||
-      height <= 0 ||
-      transform.mode !== 'canvas'
-    )
+    const currentFitRevision = fitRevision
+    if (!content || width <= 0 || height <= 0 || transform.mode !== 'canvas') {
       return
+    }
     const viewport = { width, height }
     const fitted = fitServiceGraph(content, viewport)
     if (
@@ -112,15 +141,16 @@
       camera.width === width &&
       camera.height === height &&
       camera.revision === revision &&
-      camera.layoutRevision === currentLayoutRevision
-    )
+      camera.fitRevision === currentFitRevision
+    ) {
       return
+    }
     untrack(() => {
       if (
         camera &&
         camera.revision === revision &&
-        (preserve ||
-          Math.abs(transform.scale - camera.fitted.scale) > 0.0001 ||
+        camera.fitRevision === currentFitRevision &&
+        (Math.abs(transform.scale - camera.fitted.scale) > 0.0001 ||
           Math.abs(transform.translate.x - camera.fitted.translate.x) > 0.5 ||
           Math.abs(transform.translate.y - camera.fitted.translate.y) > 0.5)
       ) {
@@ -138,7 +168,7 @@
       height,
       revision,
       fitted,
-      layoutRevision: currentLayoutRevision,
+      fitRevision: currentFitRevision,
     }
   })
 </script>

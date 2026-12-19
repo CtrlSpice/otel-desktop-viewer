@@ -1,21 +1,31 @@
 <script lang="ts">
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import type { LoadingRequestKey } from '@/components/shared/utils/loading-notice.svelte'
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { createReadMap } from '@/services/reads'
   import { Chart, Svg, type ChartState } from 'layerchart'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     Add01Icon,
+    CenterFocusIcon,
     MinusSignIcon,
     RefreshIcon,
+    Structure01Icon,
+    Structure04Icon,
   } from '@hugeicons/core-free-icons'
   import WorkspaceHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
-  import ServiceCard from '../Services/ServiceCard.svelte'
   import ServiceLabelsPopover from './ServiceLabelsPopover.svelte'
   import ServiceMapLayout from './ServiceMapLayout.svelte'
   import { telemetryAPI } from '@/services/telemetry-service'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
+  import { themeSignal } from '@/state/theme.svelte'
+  import {
+    serviceMapPreferences,
+    type ServiceMapOffset,
+    type ServiceMapOffsets,
+    type ServiceMapOrientation,
+  } from '@/state/service-map-preferences.svelte'
   import {
     serviceIdentity,
     type ServiceSummary,
@@ -27,11 +37,20 @@
     graphServices,
     type MapSelection,
     type ConnectionReading,
-    SERVICE_CARD_WIDTH,
-    SERVICE_CARD_HEIGHT,
-    type ServiceSizes,
+    SERVICE_PILL_WIDTH,
+    SERVICE_PILL_HEIGHT,
     type ServicePoint,
   } from './service-map'
+
+  const DRAG_THRESHOLD_PX = 4
+  const ORIENTATION_OPTIONS: readonly {
+    readonly id: ServiceMapOrientation
+    readonly label: string
+    readonly icon: typeof Structure04Icon
+  }[] = [
+    { id: 'lr', label: 'Left to right', icon: Structure04Icon },
+    { id: 'tb', label: 'Top to bottom', icon: Structure01Icon },
+  ]
 
   let {
     service,
@@ -49,6 +68,9 @@
     servicesError,
     moreServices,
     onMoreServices,
+    hoveredServiceIdentity = null,
+    hiddenServiceIdentities,
+    onHoverServiceChange,
   }: {
     service: ServiceSummary | null
     options: Pick<DiscoveryOptions, 'queries' | 'startTime' | 'endTime'>
@@ -65,7 +87,13 @@
     servicesError: string
     moreServices: boolean
     onMoreServices: () => void
+    hoveredServiceIdentity?: string | null
+    hiddenServiceIdentities?: ReadonlySet<string>
+    onHoverServiceChange?: (identity: string | null) => void
   } = $props()
+
+  serviceMapPreferences.syncFromStorage()
+
   let received = $state.raw(
     new Map<string, { service: ServiceSummary; items: ServiceConnection[] }>()
   )
@@ -102,8 +130,27 @@
       })
     )
   )
+
   let chart = $state<ChartState>()
   let layoutController = $state<ServiceMapLayout>()
+  let orientationGroupEl = $state<HTMLDivElement | null>(null)
+  let liveDrag = $state<{ identity: string; offset: ServiceMapOffset } | null>(
+    null
+  )
+  let localHoveredIdentity = $state<string | null>(null)
+  let suppressClickIdentity: string | null = null
+
+  const activeOrientation = $derived(serviceMapPreferences.orientation)
+  const effectiveOffsets = $derived.by((): ServiceMapOffsets => {
+    if (!liveDrag) return serviceMapPreferences.offsets
+    const next = new Map(serviceMapPreferences.offsets)
+    next.set(liveDrag.identity, liveDrag.offset)
+    return next
+  })
+  const spotlightIdentity = $derived(
+    hoveredServiceIdentity ?? localHoveredIdentity
+  )
+
   function constrainView(view: { scale: number; translate: ServicePoint }) {
     return layoutController?.constrain(view) ?? view
   }
@@ -115,13 +162,14 @@
     }).translate
   }
   const transform = $derived(chart?.transform)
-  let sizes = $state<ServiceSizes>(new Map())
   let graphRevision = $state(0)
   let viewRevision = $state(0)
   let previousScope: typeof options | undefined
   let previousRevision: number | undefined
   const attempted = new Set<string>()
   const markerID = $props.id()
+  const markerPrimaryID = `${markerID}-primary`
+  const markerErrorID = `${markerID}-error`
   const nodes = $derived(graphServices(services, connections))
   const inspected = $derived(
     selection?.kind === 'service' ? selection.service : service
@@ -152,42 +200,118 @@
     if (connections.length > 0 || complete) connectionsKnown = true
   })
 
-  function measureCard(element: HTMLDivElement, identity: string) {
-    // Card text and colour controls keep their native interactions. Map dragging
-    // starts on the surrounding canvas; an open picker owns its own scrolling.
-    const keepPointer = (event: PointerEvent) => {
-      if (
-        event.pointerType !== 'touch' ||
-        (event.target instanceof Element && event.target.closest('[popover]'))
-      )
-        event.stopPropagation()
+  function setHoveredService(identity: string | null) {
+    localHoveredIdentity = identity
+    onHoverServiceChange?.(identity)
+  }
+
+  function handleOrientationChange(next: ServiceMapOrientation) {
+    if (next === activeOrientation) return
+    liveDrag = null
+    serviceMapPreferences.setOrientation(next)
+  }
+
+  async function handleOrientationKeydown(event: KeyboardEvent) {
+    const currentIndex = ORIENTATION_OPTIONS.findIndex(
+      option => option.id === activeOrientation
+    )
+    const idx = currentIndex === -1 ? 0 : currentIndex
+    let nextIndex = -1
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (idx + 1) % ORIENTATION_OPTIONS.length
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex =
+        (idx - 1 + ORIENTATION_OPTIONS.length) % ORIENTATION_OPTIONS.length
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = ORIENTATION_OPTIONS.length - 1
+    } else {
+      return
     }
-    const keepWheel = (event: WheelEvent) => {
-      if (event.target instanceof Element && event.target.closest('[popover]'))
-        event.stopPropagation()
+    event.preventDefault()
+    const next = ORIENTATION_OPTIONS[nextIndex]
+    if (!next) return
+    handleOrientationChange(next.id)
+    await tick()
+    const radios =
+      orientationGroupEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    radios?.[nextIndex]?.focus()
+  }
+
+  function handleResetLayout() {
+    liveDrag = null
+    serviceMapPreferences.clearOffsets()
+    viewRevision += 1
+  }
+
+  function startNodeDrag(
+    event: PointerEvent,
+    identity: string,
+    draggable: boolean
+  ) {
+    event.stopPropagation()
+    if (!draggable || event.button !== 0) return
+    const startX = event.clientX
+    const startY = event.clientY
+    const baseOffset = serviceMapPreferences.offsets.get(identity) ?? {
+      dx: 0,
+      dy: 0,
     }
-    const keepDoubleClick = (event: MouseEvent) => event.stopPropagation()
-    element.addEventListener('pointerdown', keepPointer)
-    element.addEventListener('wheel', keepWheel)
-    element.addEventListener('dblclick', keepDoubleClick)
-    const observer = new ResizeObserver(() => {
-      const height = element.offsetHeight
-      if (height > 0 && sizes.get(identity)?.height !== height) {
-        sizes = new Map(sizes).set(identity, {
-          width: SERVICE_CARD_WIDTH,
-          height,
-        })
+    const targetWindow = event.view ?? window
+    let moved = false
+    let latestOffset = baseOffset
+
+    const cleanup = () => {
+      targetWindow.removeEventListener('pointermove', onMove)
+      targetWindow.removeEventListener('pointerup', onUp)
+      targetWindow.removeEventListener('pointercancel', onCancel)
+    }
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== event.pointerId) return
+      const dxScreen = moveEvent.clientX - startX
+      const dyScreen = moveEvent.clientY - startY
+      if (!moved && Math.hypot(dxScreen, dyScreen) < DRAG_THRESHOLD_PX) {
+        return
       }
-    })
-    observer.observe(element)
-    return {
-      destroy: () => {
-        observer.disconnect()
-        element.removeEventListener('pointerdown', keepPointer)
-        element.removeEventListener('wheel', keepWheel)
-        element.removeEventListener('dblclick', keepDoubleClick)
-      },
+      moved = true
+      const scale = chart?.transform.scale || 1
+      latestOffset = {
+        dx: baseOffset.dx + dxScreen / scale,
+        dy: baseOffset.dy + dyScreen / scale,
+      }
+      liveDrag = { identity, offset: latestOffset }
     }
+
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== event.pointerId) return
+      cleanup()
+      if (moved) {
+        suppressClickIdentity = identity
+        serviceMapPreferences.setOffset(identity, latestOffset)
+        liveDrag = null
+      }
+    }
+
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== event.pointerId) return
+      cleanup()
+      liveDrag = null
+    }
+
+    targetWindow.addEventListener('pointermove', onMove)
+    targetWindow.addEventListener('pointerup', onUp)
+    targetWindow.addEventListener('pointercancel', onCancel)
+  }
+
+  function handleNodeClick(node: ServiceSummary) {
+    const identity = serviceIdentity(node)
+    if (suppressClickIdentity === identity) {
+      suppressClickIdentity = null
+      return
+    }
+    onSelect({ kind: 'service', service: node })
   }
 
   function panKey(event: KeyboardEvent) {
@@ -395,17 +519,10 @@
   })
 </script>
 
-<WorkspaceHeader
-  mode="title"
-  title="Service map"
-  subtitle={inspected
-    ? `${inspected.serviceName || 'Unnamed service'}${inspected.serviceNamespace ? ` · ${inspected.serviceNamespace}` : ''}`
-    : undefined}
-  subtitleService={inspected?.serviceName}
-  ariaLabel="Service map"
-  pill
->
-  {#snippet metaLeft()}<span class="text-sm text-subtle">
+<WorkspaceHeader mode="title" title="Service map" ariaLabel="Service map" pill>
+  {#snippet metaLeft()}<span
+      class="service-map__counts text-sm text-subtle tabular-nums"
+    >
       {#if serviceCount !== undefined}{serviceCount} services{/if}{#if serviceCount !== undefined && connectionCount !== undefined}{' · '}{/if}{#if connectionCount !== undefined}{connectionCount}
         {connectionCount === 1 ? 'connection' : 'connections'}{/if}
     </span>{/snippet}
@@ -419,12 +536,43 @@
         More connections
       </button>{/if}
     <div
-      class="header-icon-controls"
+      bind:this={orientationGroupEl}
+      class="service-map-orientation"
+      role="radiogroup"
+      aria-label="Service map orientation"
+      tabindex="-1"
+      onkeydown={event => void handleOrientationKeydown(event)}
+    >
+      {#each ORIENTATION_OPTIONS as option (option.id)}
+        {@const checked = activeOrientation === option.id}
+        <button
+          type="button"
+          role="radio"
+          class="service-map-orientation__option tooltip tooltip-bottom"
+          aria-label={option.label}
+          aria-checked={checked}
+          tabindex={checked ? 0 : -1}
+          data-tip={option.label}
+          onclick={() => handleOrientationChange(option.id)}
+        >
+          <span class="flex shrink-0">
+            <HugeiconsIcon
+              icon={option.icon}
+              size={15}
+              strokeWidth={1.5}
+              aria-hidden="true"
+            />
+          </span>
+        </button>
+      {/each}
+    </div>
+    <div
+      class="header-icon-controls ml-1"
       role="group"
       aria-label="Service map view"
     >
       <button
-        class="header-icon-button tooltip tooltip-left"
+        class="header-icon-button tooltip tooltip-bottom"
         aria-label="Zoom out service map"
         data-tip="Zoom out"
         disabled={nodes.length === 0}
@@ -433,7 +581,7 @@
         <HugeiconsIcon icon={MinusSignIcon} size={16} />
       </button>
       <button
-        class="header-icon-button tooltip tooltip-left"
+        class="header-icon-button tooltip tooltip-bottom"
         aria-label="Zoom in service map"
         data-tip="Zoom in"
         disabled={nodes.length === 0}
@@ -442,11 +590,20 @@
         <HugeiconsIcon icon={Add01Icon} size={16} />
       </button>
       <button
-        class="header-icon-button tooltip tooltip-left"
-        aria-label="Reset service map view"
-        data-tip="Fit graph"
+        class="header-icon-button tooltip tooltip-bottom"
+        aria-label="Fit service map view"
+        data-tip="Fit view"
         disabled={nodes.length === 0}
-        onclick={() => viewRevision++}
+        onclick={() => (viewRevision += 1)}
+      >
+        <HugeiconsIcon icon={CenterFocusIcon} size={16} />
+      </button>
+      <button
+        class="header-icon-button tooltip tooltip-bottom"
+        aria-label="Reset service map layout"
+        data-tip="Reset"
+        disabled={nodes.length === 0}
+        onclick={handleResetLayout}
       >
         <HugeiconsIcon icon={RefreshIcon} size={16} />
       </button>
@@ -477,13 +634,6 @@
     class="block p-3 text-subtle"
   />
   {#if nodes.length}
-    <p class="px-[var(--pane-inline-inset)] py-3 text-subtle">
-      Scroll to move. Pinch to zoom.
-      <span class="sr-only">
-        You can also drag empty space to move the map, or use arrow keys with a
-        service or connection focused. Control and scroll zooms.
-      </span>
-    </p>
     <div class="service-map__canvas">
       <Chart
         padding={0}
@@ -497,7 +647,8 @@
         }}
       >
         <Svg title="Service connections">
-          {#snippet defs()}<marker
+          {#snippet defs()}
+            <marker
               id={markerID}
               viewBox="0 0 10 10"
               refX="9"
@@ -506,32 +657,87 @@
               markerHeight="6"
               orient="auto-start-reverse"
             >
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
-            </marker>{/snippet}
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-muted)" />
+            </marker>
+            <marker
+              id={markerPrimaryID}
+              viewBox="0 0 10 10"
+              refX="9"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-primary)" />
+            </marker>
+            <marker
+              id={markerErrorID}
+              viewBox="0 0 10 10"
+              refX="9"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-error)" />
+            </marker>
+          {/snippet}
           <ServiceMapLayout
             bind:this={layoutController}
             services={nodes}
             {connections}
             {viewRevision}
-            {sizes}
+            orientation={activeOrientation}
+            offsets={effectiveOffsets}
           >
-            {#snippet children({ positions, paths })}
+            {#snippet children({
+              positions,
+              paths,
+              connectedIds,
+              standaloneServices,
+              standaloneShelfY,
+              standaloneShelfLeft,
+            })}
               {#each connections as edge (connectionIdentity(edge))}
+                {@const sourceID = serviceIdentity(edge.source)}
+                {@const targetID = serviceIdentity(edge.target)}
                 {@const chosen =
                   selection?.kind === 'connection' &&
                   connectionIdentity(selection.connection) ===
                     connectionIdentity(edge)}
+                {@const hasError = edge.errorSpanCount > 0}
+                {@const hidden =
+                  (hiddenServiceIdentities?.has(sourceID) ?? false) ||
+                  (hiddenServiceIdentities?.has(targetID) ?? false)}
+                {@const spotlit =
+                  spotlightIdentity !== null &&
+                  (sourceID === spotlightIdentity ||
+                    targetID === spotlightIdentity)}
+                {@const dimmed =
+                  hidden || (spotlightIdentity !== null && !spotlit && !chosen)}
+                {@const edgeColor = hasError
+                  ? 'var(--color-error)'
+                  : chosen || spotlit
+                    ? 'var(--color-primary)'
+                    : 'var(--color-muted)'}
+                {@const edgeMarker = hasError
+                  ? markerErrorID
+                  : chosen || spotlit
+                    ? markerPrimaryID
+                    : markerID}
                 {@const path = paths.get(connectionIdentity(edge)) ?? ''}
                 <g
                   class="service-map__edge"
                   class:service-map__edge--selected={chosen}
+                  class:service-map__edge--dimmed={dimmed}
+                  data-dimmed={dimmed ? 'true' : undefined}
                 >
                   <path
                     d={path}
                     fill="none"
-                    stroke="currentColor"
-                    stroke-width={chosen ? 2 : 1}
-                    marker-end={`url(#${markerID})`}
+                    stroke={edgeColor}
+                    stroke-width={chosen ? 2 : hasError || spotlit ? 1.5 : 1}
+                    marker-end={`url(#${edgeMarker})`}
                   />
                   <path
                     class="service-map__edge-target"
@@ -542,7 +748,7 @@
                     role="button"
                     tabindex="0"
                     aria-pressed={chosen}
-                    aria-label={`${edge.source.serviceName || 'Unnamed service'} → ${edge.target.serviceName || 'Unnamed service'}: ${edge.spanCount} parent-child connections in ${edge.traceCount} traces`}
+                    aria-label={`${edge.source.serviceName || 'Unnamed service'} → ${edge.target.serviceName || 'Unnamed service'}: ${edge.spanCount} parent-child connections in ${edge.traceCount} traces${hasError ? `, ${edge.errorSpanCount} error spans` : ''}`}
                     onclick={() => inspectConnection(edge)}
                     onkeydown={event => {
                       panKey(event)
@@ -554,41 +760,99 @@
                   >
                     <title>
                       {edge.spanCount} parent-child connections · {edge.traceCount}
-                      traces
+                      traces{hasError ? ` · ${edge.errorSpanCount} errors` : ''}
                     </title>
                   </path>
                 </g>
               {/each}
+
+              {#if standaloneServices.length > 0 && standaloneShelfY !== null}
+                <text
+                  x={standaloneShelfLeft}
+                  y={standaloneShelfY - 12}
+                  class="service-map__shelf-label"
+                >
+                  Standalone [{standaloneServices.length}]
+                </text>
+              {/if}
+
               {#each nodes as node (serviceIdentity(node))}
                 {@const identity = serviceIdentity(node)}
                 {@const point = positions.get(identity)!}
                 {@const chosen =
                   selection?.kind === 'service' &&
                   serviceIdentity(selection.service) === identity}
+                {@const draggable = connectedIds.has(identity)}
+                {@const errorCount = node.errorSpanCount + node.errorLogCount}
+                {@const hidden =
+                  hiddenServiceIdentities?.has(identity) ?? false}
+                {@const dimmed =
+                  hidden ||
+                  (spotlightIdentity !== null &&
+                    spotlightIdentity !== identity)}
+                {@const dotColor = traceServiceColor(
+                  node.serviceName,
+                  themeSignal.value,
+                  node.serviceColorKey
+                )}
+                {@const displayName = node.serviceName || 'Unnamed service'}
+                {@const fullName = node.serviceNamespace
+                  ? `${displayName} · ${node.serviceNamespace}`
+                  : displayName}
                 <foreignObject
-                  x={point.x - SERVICE_CARD_WIDTH / 2}
-                  y={point.y -
-                    (sizes.get(identity)?.height ?? SERVICE_CARD_HEIGHT) / 2}
-                  width={SERVICE_CARD_WIDTH}
-                  height={sizes.get(identity)?.height ?? SERVICE_CARD_HEIGHT}
+                  x={point.x - SERVICE_PILL_WIDTH / 2}
+                  y={point.y - SERVICE_PILL_HEIGHT / 2}
+                  width={SERVICE_PILL_WIDTH}
+                  height={SERVICE_PILL_HEIGHT}
                   overflow="visible"
                 >
-                  <div
-                    class="service-map__node"
+                  <button
+                    type="button"
+                    class="service-pill"
+                    class:service-pill--selected={chosen}
+                    class:service-pill--draggable={draggable}
+                    class:service-pill--dragging={liveDrag?.identity ===
+                      identity}
+                    class:service-pill--dimmed={dimmed}
                     data-service-identity={identity}
-                    use:measureCard={identity}
+                    data-dimmed={dimmed ? 'true' : undefined}
+                    aria-pressed={chosen}
+                    aria-label={errorCount > 0
+                      ? `${fullName}, ${errorCount.toLocaleString()} errors`
+                      : fullName}
+                    title={fullName}
+                    onpointerdown={event =>
+                      startNodeDrag(event, identity, draggable)}
+                    ondblclick={event => event.stopPropagation()}
+                    onmouseenter={() => setHoveredService(identity)}
+                    onmouseleave={() => {
+                      if (localHoveredIdentity === identity) {
+                        setHoveredService(null)
+                      }
+                    }}
+                    onfocus={() => setHoveredService(identity)}
+                    onblur={() => {
+                      if (localHoveredIdentity === identity) {
+                        setHoveredService(null)
+                      }
+                    }}
+                    onclick={() => handleNodeClick(node)}
+                    onkeydown={panKey}
                   >
-                    <ServiceCard
-                      service={node}
-                      selected={chosen}
-                      onSelect={() =>
-                        onSelect({
-                          kind: 'service',
-                          service: node,
-                        })}
-                      onkeydown={panKey}
-                    />
-                  </div>
+                    <span
+                      class="service-pill__dot"
+                      style:background-color={dotColor}
+                      aria-hidden="true"
+                    ></span>
+                    <span class="service-pill__name">{displayName}</span>
+                    {#if errorCount > 0}
+                      <span
+                        class="service-pill__error-dot"
+                        title={`${errorCount.toLocaleString()} errors`}
+                        aria-hidden="true"
+                      ></span>
+                    {/if}
+                  </button>
                 </foreignObject>
               {/each}
             {/snippet}
@@ -624,18 +888,89 @@
   .service-map__canvas {
     @apply relative min-h-0 flex-1 overflow-hidden;
   }
-  .service-map__node {
-    @apply w-full rounded-xl bg-base-200;
+  .service-map-orientation {
+    @apply inline-grid shrink-0 grid-cols-2 items-center;
+    gap: var(--control-icon-gap);
+  }
+  .service-map-orientation__option {
+    @apply inline-flex cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-colors;
+    width: var(--control-target-size);
+    min-width: var(--control-target-size);
+    height: var(--control-target-size);
+    min-height: var(--control-target-size);
+    color: var(--color-base-content);
+    box-shadow: none;
+  }
+  .service-map-orientation__option[aria-checked='true'] {
+    background: var(--item-selected-bg);
+    color: var(--color-primary);
+  }
+  @media (hover: hover) {
+    .service-map-orientation__option:hover:not([aria-checked='true']) {
+      background-color: var(--item-hover-bg);
+    }
   }
   .service-map__edge {
-    color: var(--color-muted);
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
   }
-  .service-map__edge--selected,
-  .service-map__edge:hover,
-  .service-map__edge:focus-within {
-    color: var(--color-primary);
+  .service-map__edge--dimmed {
+    opacity: 0.2;
   }
   .service-map__edge-target {
     cursor: pointer;
+  }
+  .service-map__shelf-label {
+    fill: var(--color-subtle);
+    stroke: none;
+    font-size: var(--text-base);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+  .service-pill {
+    @apply flex h-full w-full cursor-pointer items-center gap-2 rounded-full bg-base-200 px-3 text-left font-sans text-sm font-normal text-base-content;
+    border: 1px solid var(--color-border);
+    transition:
+      background-color var(--motion-feedback-duration)
+        var(--motion-settle-easing),
+      border-color var(--motion-feedback-duration) var(--motion-settle-easing),
+      opacity var(--motion-feedback-duration) var(--motion-settle-easing);
+    user-select: none;
+  }
+  .service-pill--draggable {
+    cursor: grab;
+  }
+  .service-pill--dragging {
+    cursor: grabbing;
+  }
+  .service-pill--selected {
+    background-color: var(--item-selected-bg);
+    border-color: var(--color-primary);
+  }
+  .service-pill--dimmed {
+    opacity: 0.32;
+  }
+  @media (hover: hover) {
+    .service-pill:hover:not(.service-pill--selected) {
+      background-color: var(--item-hover-bg);
+    }
+  }
+  .service-pill:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+  .service-pill__dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+  .service-pill__name {
+    @apply min-w-0 flex-1 truncate;
+  }
+  .service-pill__error-dot {
+    @apply size-2 shrink-0 rounded-full bg-error;
+  }
+  @container header (width < 36rem) {
+    .service-map__counts {
+      display: none;
+    }
   }
 </style>

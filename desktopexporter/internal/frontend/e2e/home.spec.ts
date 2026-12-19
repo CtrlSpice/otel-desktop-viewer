@@ -37,6 +37,13 @@ test('Home service nodes retain card controls and keep incoming imports out of t
   await routeTelemetry(page, async route => {
     const { id, method, params } = route.request().postDataJSON()
     const result = (() => {
+      if (method === 'getHomeOverview')
+        return {
+          startTime: null,
+          endTime: null,
+          bucketWidthNs: null,
+          buckets: [],
+        }
       if (method === 'getServiceCount') {
         serviceCountReads++
         return services.length
@@ -84,20 +91,27 @@ test('Home service nodes retain card controls and keep incoming imports out of t
   })
   await page.setViewportSize({ width: 1600, height: 1000 })
   await page.goto('/?time=all')
-  const serviceCards = page.locator('.service-map__node .signal-row')
+  const serviceCards = page.locator('#signal-drawer-panel .signal-row')
   await expect(serviceCards).toHaveCount(8)
+  await expect(page.locator('.service-map__canvas .service-pill')).toHaveCount(
+    8
+  )
   const homeTab = page.getByRole('link', { name: /^Home(?: \[|$)/ })
   await expect(homeTab).toHaveAccessibleDescription('Stored services: [8]')
   await expect.poll(() => serviceCountReads).toBe(1)
   expect(serviceReads).toBe(1)
   const card = page
-    .locator('.service-map__node')
+    .locator('#signal-drawer-panel')
     .getByRole('button', { name: /^checkout/ })
   await expect(card).toHaveAttribute('aria-pressed', 'true')
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
+  const orientationControls = page.getByRole('radiogroup', {
+    name: 'Service map orientation',
+  })
+  await expect(orientationControls.getByRole('radio')).toHaveCount(2)
   const mapControls = page.getByRole('group', { name: 'Service map view' })
   await expect(mapControls).toHaveCSS('gap', '2px')
-  expect((await mapControls.boundingBox())!.width).toBeCloseTo(100, 0)
+  await expect(mapControls.getByRole('button')).toHaveCount(4)
   for (const button of await mapControls.getByRole('button').all()) {
     await expect(button).toHaveCSS('width', '32px')
     await expect(button).toHaveCSS('height', '32px')
@@ -209,95 +223,31 @@ test('Home service nodes retain card controls and keep incoming imports out of t
     card.getByLabel('3 error spans · 2 error or fatal logs')
   ).toBeVisible()
   await expect(card.locator('.signal-row__meta-row')).toHaveCount(0)
-  for (const width of [1600, 2400, 3200]) {
-    await page.setViewportSize({ width, height: 1000 })
-    for (const service of await serviceCards.all()) {
-      await expect(service).toHaveCSS('width', '320px')
-    }
-  }
-  await page.setViewportSize({ width: 1600, height: 1000 })
   const serviceHeader = page.getByRole('region', {
     name: 'Service map',
     exact: true,
   })
-  await expect(serviceHeader).toContainText('checkout')
-  await expect(card).toContainText('storefront')
   const details = page.getByRole('region', { name: 'Home details' })
-  // Wait for the default 28rem Details width after restoring the viewport.
   await expect(details).toHaveCSS('width', '448px')
   await expect(
     details.getByRole('grid', { name: 'Attributes', exact: true })
   ).toHaveCount(0)
   const left = page.locator('#signal-drawer-panel')
-  const guide = left.locator('[data-detail-section="guide"]')
-  const guideScroll = guide.locator('.guide-scroll')
-  const guideBox = (await guide.boundingBox())!
-  const detailsBox = (await details.boundingBox())!
-  const drop = (await left
-    .getByRole('button', { name: /^Import files\./ })
-    .boundingBox())!
-  const storage = (await left
-    .locator('[data-detail-section="storage"]')
-    .boundingBox())!
-  const connectBox = (await guideScroll
-    .locator('section')
-    .first()
-    .boundingBox())!
-  expect(connectBox.y).toBeCloseTo(drop.y + drop.height + 16, 0)
-  const terminal = guide.getByRole('tabpanel', { name: 'HTTP' }).locator('..')
-  const terminalBox = (await terminal.boundingBox())!
-  expect(drop.x).toBeCloseTo(terminalBox.x, 0)
-  expect(drop.width).toBeCloseTo(terminalBox.width, 0)
-  await expect(terminal).toHaveCSS('border-width', '0px')
-  expect(drop.height).toBe(80)
-  expect(drop.y + drop.height).toBeLessThanOrEqual(guideBox.y + guideBox.height)
-  expect(guideBox.y + guideBox.height).toBeLessThanOrEqual(storage.y)
-  expect(guideBox.x + guideBox.width).toBeLessThanOrEqual(detailsBox.x)
-  await expect(left.locator('.signal-row')).toHaveCount(0)
-  await expect(guideScroll).toHaveCSS('overflow-y', 'auto')
-  await expect(guide).toContainText('http://localhost:54318')
-  const environment = guide.getByRole('textbox', {
-    name: 'OTLP exporter environment variables',
-  })
-  await expect(environment).toHaveCSS('white-space', 'pre')
-  await expect(environment.locator('.cm-line')).toHaveCount(5)
-  await expect(environment.locator('.cm-line').nth(0)).toHaveText(
-    'export OTEL_EXPORTER_OTLP_ENDPOINT=\\'
-  )
-  await expect(environment.locator('.cm-line').nth(1)).toHaveText(
-    '"http://localhost:54318"'
-  )
-  const headerY = (await serviceHeader.boundingBox())!.y
-  await guideScroll.evaluate(element => {
-    element.scrollTop = element.scrollHeight
-  })
-  await expect
-    .poll(() =>
-      guideScroll.evaluate(
-        element =>
-          element.scrollTop === element.scrollHeight - element.clientHeight
-      )
-    )
-    .toBe(true)
-  expect((await serviceHeader.boundingBox())!.y).toBeCloseTo(headerY, 0)
   await expect(
     left.getByRole('button', { name: /^Import files\./ })
   ).toBeVisible()
-  await guideScroll.evaluate(element => {
-    element.scrollTop = 0
-  })
-  expect(await details.boundingBox()).toEqual(detailsBox)
+  await expect(left.locator('[data-detail-section="guide"]')).toHaveCount(0)
+  await expect(left.locator('[data-detail-section="storage"]')).toHaveCount(0)
   await expect(serviceHeader).toHaveCSS('border-width', '0px')
   const worker = page
-    .locator('.service-map__node')
+    .locator('.service-map__canvas')
     .getByRole('button', { name: /^worker-1(?:\s|·)/ })
   await worker.focus()
   await worker.press('Enter')
-  await expect(serviceHeader).toContainText('worker-1')
   await expect(worker).toHaveAttribute('aria-pressed', 'true')
   await card.focus()
   await card.press('Enter')
-  await expect(serviceHeader).toContainText('checkout')
+  await expect(card).toHaveAttribute('aria-pressed', 'true')
   const imported = page.waitForResponse('http://127.0.0.1:54318/v1/logs')
   services.push({ ...services[0]!, serviceName: 'new-worker' })
   await page.getByLabel('Choose telemetry JSON files').setInputFiles({

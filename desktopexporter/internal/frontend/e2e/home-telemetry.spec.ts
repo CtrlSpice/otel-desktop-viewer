@@ -119,9 +119,7 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   const details = page.getByRole('region', { name: 'Home details' })
   const foundOn = details.locator('[data-detail-section="found-on"]')
   const guide = page.getByRole('region', { name: 'Home sections' })
-  await expect(
-    guide.locator('[data-detail-section="storage"]')
-  ).toHaveAttribute('data-detail-group', 'closed')
+  await expect(guide.locator('[data-detail-section="services"]')).toBeVisible()
   await expect(foundOn.locator('summary')).toHaveText('Telemetry')
   const signals = foundOn.getByRole('tablist', { name: 'Telemetry signals' })
   const tracesChoice = signals.getByRole('tab', { name: /^Traces/ })
@@ -224,10 +222,8 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
       .evaluateAll(elements =>
         elements.map(element => element.getAttribute('data-detail-section'))
       )
-  ).toEqual(['guide', 'storage', 'issues'])
-  await expect(
-    guide.locator('[data-detail-section="storage"]')
-  ).toHaveAttribute('data-detail-group', 'closed')
+  ).toEqual(['services', 'issues'])
+  await expect(guide.locator('[data-detail-section="services"]')).toBeVisible()
   await selectSignal('traces')
   const link = traces.getByRole('link')
   const href = new URL((await link.getAttribute('href'))!, page.url())
@@ -258,8 +254,6 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   await expect(logs.locator('.signal-row__description').first()).toHaveText(
     'Matching log 0'
   )
-  await expect(
-    guide.locator('[data-detail-section="storage"]')
-  ).toHaveAttribute('data-detail-group', 'closed')
+  await expect(guide.locator('[data-detail-section="services"]')).toBeVisible()
   expect(errors).toEqual([])
 })

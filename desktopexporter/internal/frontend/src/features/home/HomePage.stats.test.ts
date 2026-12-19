@@ -55,10 +55,10 @@ function renderPendingHome() {
 }
 
 it.each(['commit', 'manual Refresh'])(
-  'updates storage and ingestion issues on %s with Live off and page reads pending',
+  'updates ingestion issues on %s with Live off and page reads pending',
   async trigger => {
     const { stats, services } = renderPendingHome()
-    const storageValue = await screen.findByText('123 bytes')
+    await waitFor(() => expect(stats).toHaveBeenCalledTimes(1))
     const pageSignal = services.mock.calls[0]![1]!
     expect(screen.getByRole('button', { name: 'Live' })).toHaveAttribute(
       'aria-pressed',
@@ -69,10 +69,11 @@ it.each(['commit', 'manual Refresh'])(
     if (trigger === 'commit') await notifyDataChanged()
     else await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
 
-    expect(await screen.findByText('456 bytes')).toBe(storageValue)
-    expect(
-      screen.getByText('Ingestion issues').closest('summary')
-    ).toHaveTextContent('[3]')
+    await waitFor(() =>
+      expect(
+        screen.getByText('Ingestion issues').closest('summary')
+      ).toHaveTextContent('[3]')
+    )
     expect(stats).toHaveBeenCalledTimes(2)
     expect(services).toHaveBeenCalledTimes(1)
     expect(pageSignal.aborted).toBe(false)
@@ -81,7 +82,7 @@ it.each(['commit', 'manual Refresh'])(
 
 it('coalesces commit and manual refresh requests and discards queued work on unmount', async () => {
   const { stats, services, view } = renderPendingHome()
-  const storageValue = await screen.findByText('123 bytes')
+  await waitFor(() => expect(stats).toHaveBeenCalledTimes(1))
   const current = Promise.withResolvers<Stats>()
   const followUp = Promise.withResolvers<Stats>()
   stats
@@ -95,12 +96,19 @@ it('coalesces commit and manual refresh requests and discards queued work on unm
   await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
   expect(stats).toHaveBeenCalledTimes(2)
   expect(signal.aborted).toBe(false)
-  expect(screen.getByText('123 bytes')).toBe(storageValue)
+  expect(
+    screen.queryByText('Ingestion issues')?.closest('button, summary') ??
+      screen.getByText('Ingestion issues').parentElement
+  ).not.toHaveTextContent('[3]')
   expect(services).toHaveBeenCalledTimes(1)
 
   current.resolve(updated)
   await waitFor(() => expect(stats).toHaveBeenCalledTimes(3))
-  expect(await screen.findByText('456 bytes')).toBe(storageValue)
+  await waitFor(() =>
+    expect(
+      screen.getByText('Ingestion issues').closest('summary')
+    ).toHaveTextContent('[3]')
+  )
   const followUpSignal = stats.mock.calls[2]![0]!
   await notifyDataChanged()
   expect(stats).toHaveBeenCalledTimes(3)

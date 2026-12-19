@@ -93,6 +93,12 @@ export function mockHomeEnvironment() {
   vi.spyOn(telemetryAPI, 'getImportConfig').mockResolvedValue({
     otlpHttpPort: 4318,
   })
+  vi.spyOn(telemetryAPI, 'getHomeOverview').mockResolvedValue({
+    startTime: null,
+    endTime: null,
+    bucketWidthNs: null,
+    buckets: [],
+  })
 }
 
 export function mountServiceMap() {

@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/svelte'
+import OverviewBubbleChart from './OverviewBubbleChart.svelte'
+import type { OverviewBubbleDatum } from './overview-bubble-layout'
+
+const SAMPLE_ITEMS: OverviewBubbleDatum[] = [
+  {
+    id: 'api-1',
+    groupKey: 'api',
+    groupLabel: 'api',
+    timeMs: 1_700_000_000_000,
+    count: 12,
+    errorCount: 2,
+    color: 'rgb(255, 0, 0)',
+  },
+  {
+    id: 'worker-1',
+    groupKey: 'worker',
+    groupLabel: 'worker',
+    timeMs: 1_700_000_060_000,
+    count: 5,
+    errorCount: 0,
+    color: 'rgb(0, 128, 255)',
+  },
+]
+
+const SAMPLE_GROUPS = [
+  { key: 'api', label: 'api', color: 'rgb(255, 0, 0)', count: 12 },
+  { key: 'worker', label: 'worker', color: 'rgb(0, 128, 255)', count: 5 },
+]
+
+describe('OverviewBubbleChart', () => {
+  it('renders clickable legend items with [count] brackets and isolates groups', async () => {
+    const onHiddenGroupKeysChange = vi.fn()
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        onHiddenGroupKeysChange,
+      },
+    })
+
+    const apiButton = screen.getByRole('button', { name: /api \[12\]/i })
+    const workerButton = screen.getByRole('button', { name: /worker \[5\]/i })
+    expect(apiButton).toHaveAttribute('aria-pressed', 'true')
+    expect(workerButton).toHaveAttribute('aria-pressed', 'true')
+    expect(container.querySelectorAll('[data-bubble-id]')).toHaveLength(2)
+
+    await fireEvent.click(apiButton)
+    expect(apiButton).toHaveAttribute('aria-pressed', 'true')
+    expect(workerButton).toHaveAttribute('aria-pressed', 'false')
+    expect(container.querySelectorAll('[data-bubble-id]')).toHaveLength(1)
+    expect(onHiddenGroupKeysChange).toHaveBeenCalledTimes(1)
+
+    await fireEvent.click(apiButton)
+    expect(workerButton).toHaveAttribute('aria-pressed', 'true')
+    expect(container.querySelectorAll('[data-bubble-id]')).toHaveLength(2)
+
+    await fireEvent.click(workerButton, { ctrlKey: true })
+    expect(workerButton).toHaveAttribute('aria-pressed', 'false')
+    expect(apiButton).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('supports keyboard activation and tooltip display on bubbles', async () => {
+    const onBubbleClick = vi.fn()
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        onBubbleClick,
+      },
+    })
+
+    const bubble = container.querySelector('[data-bubble-id="api-1"]')!
+    await fireEvent.focus(bubble)
+    expect(screen.getByRole('tooltip')).toHaveTextContent('api')
+
+    await fireEvent.keyDown(bubble, { key: 'Enter' })
+    expect(onBubbleClick).toHaveBeenCalledWith(SAMPLE_ITEMS[0])
+
+    await fireEvent.keyDown(bubble, { key: ' ' })
+    expect(onBubbleClick).toHaveBeenCalledTimes(2)
+
+    await fireEvent.blur(bubble)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+  })
+
+  it('shows filtered empty state when all bubbles are hidden', async () => {
+    render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        hiddenGroupKeys: new Set(['api', 'worker']),
+        filteredEmptyMessage: 'Nothing visible.',
+      },
+    })
+    expect(screen.getByText('Nothing visible.')).toBeInTheDocument()
+  })
+
+  it('emits onZoomRange after a horizontal brush drag', async () => {
+    const onZoomRange = vi.fn()
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_000,
+        endMs: 11_000,
+        onZoomRange,
+      },
+    })
+
+    const surface = container.querySelector('.overview-bubble__brush-surface')!
+    const svg = container.querySelector('svg')!
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 560,
+      bottom: 116,
+      width: 560,
+      height: 116,
+      toJSON: () => ({}),
+    })
+
+    await fireEvent.pointerDown(surface, {
+      button: 0,
+      pointerId: 1,
+      clientX: 100,
+    })
+    await fireEvent.pointerMove(surface, {
+      pointerId: 1,
+      clientX: 300,
+    })
+    await fireEvent.pointerUp(surface, {
+      pointerId: 1,
+      clientX: 300,
+    })
+
+    expect(onZoomRange).toHaveBeenCalledTimes(1)
+    const [zoomStart, zoomEnd] = onZoomRange.mock.calls[0]!
+    expect(zoomStart).toBeGreaterThanOrEqual(1_000)
+    expect(zoomEnd).toBeLessThanOrEqual(11_000)
+    expect(zoomEnd).toBeGreaterThan(zoomStart)
+  })
+})

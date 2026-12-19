@@ -235,7 +235,7 @@
       selectedID: null,
       drawerID: 'signal-drawer',
       drawerLabel: '',
-      hideDrawer: Page === LogsPage || Page === HomePage,
+      hideDrawer: Page === LogsPage,
       mainSurface: 'base',
       main: emptyPane,
       detail: emptyPane,

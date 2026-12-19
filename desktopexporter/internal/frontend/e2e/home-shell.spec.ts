@@ -1,7 +1,7 @@
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 
-test('Home keeps Getting started in List, service cards in the map and Telemetry in Details', async ({
+test('Home shows overview band with Lulu, Services in List, layered pills in map, and Telemetry in Details', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1800, height: 1100 })
@@ -10,6 +10,7 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
   await page.addInitScript(() => {
     localStorage.setItem('signal-drawer:open', 'true')
     localStorage.setItem('signal-detail:open', 'true')
+    localStorage.setItem('odv.overviewOpen', 'true')
   })
 
   await page.route('**/api/import-config', route =>
@@ -31,6 +32,13 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
           logs: { logCount: 0, errorCount: 0, lastReceived: null },
           metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
           rejections: [],
+        }
+      if (method === 'getHomeOverview')
+        return {
+          startTime: null,
+          endTime: null,
+          bucketWidthNs: null,
+          buckets: [],
         }
       if (method === 'discoverTelemetry') {
         const items =
@@ -61,7 +69,7 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
   await page.goto('/?time=all')
   await expect(
     page
-      .locator('.service-map__node')
+      .locator('.service-map__canvas')
       .getByRole('button', { name: /^shell-service/ })
   ).toBeVisible()
   const layout = await page.evaluate(() => {
@@ -78,9 +86,20 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
   expect(layout.details.y).toBeCloseTo(layout.main.y, 0)
   expect(layout.details.x).toBeGreaterThan(layout.main.x)
   await expect(
-    page.locator('.page-layout__main-chrome .service-map__node .signal-row')
+    page.getByRole('region', { name: 'Home overview' })
+  ).toBeVisible()
+  await expect(
+    page
+      .getByRole('region', { name: 'Home overview' })
+      .getByRole('heading', { name: 'OTel Desktop Viewer' })
+  ).toBeVisible()
+  await expect(
+    page.getByRole('region', { name: 'Home overview' })
+  ).toContainText('We have OpenTelemetry at home')
+  await expect(
+    page.locator('.page-layout__main-chrome .service-map__canvas .service-pill')
   ).toHaveCount(1)
-  await expect(page.locator('#signal-drawer-panel .signal-row')).toHaveCount(0)
+  await expect(page.locator('#signal-drawer-panel .signal-row')).toHaveCount(1)
   await expect(page.locator('#signal-drawer-panel')).toBeVisible()
   await expect(
     page.getByRole('grid', { name: 'Attributes', exact: true })
@@ -97,9 +116,12 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
       .locator('.page-layout__main-chrome')
       .getByRole('tab', { name: 'Traces', exact: true })
   ).toHaveCount(0)
-  await expect(
-    page.getByRole('region', { name: 'Home sections' })
-  ).toContainText('Storage')
+  await expect(page.locator('#signal-drawer-panel')).toContainText('Services')
+  await expect(page.locator('#signal-drawer-panel')).toContainText(
+    'Ingestion issues'
+  )
+  await expect(page.locator('[data-detail-section="storage"]')).toHaveCount(0)
+  await expect(page.locator('[data-detail-section="guide"]')).toHaveCount(0)
   const imports = page.getByRole('button', {
     name: /^Import files\./,
   })
@@ -107,53 +129,5 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
   await expect(imports).toHaveText(
     'Drop telemetry JSON files here or anywhere on the screen.'
   )
-  await expect(
-    page
-      .locator('[data-detail-section="guide"]')
-      .getByRole('heading', { name: 'OTel Desktop Viewer' })
-  ).toBeVisible()
-  await expect(
-    page.getByText('Connect an exporter', { exact: true })
-  ).toBeVisible()
-  await expect(
-    page.getByText('Send a test trace', { exact: true })
-  ).toBeVisible()
-  const guideCode = page.getByRole('tabpanel', { name: 'HTTP', exact: true })
-  await expect(guideCode).toContainText('http://localhost:54318')
-  await page.getByRole('tab', { name: 'gRPC', exact: true }).click()
-  await expect(
-    page.getByRole('tabpanel', { name: 'gRPC', exact: true })
-  ).toContainText('http://localhost:54317')
-  await expect(
-    page.getByText('Port 4317 is the default.', { exact: false })
-  ).toHaveCount(0)
-  await page.getByRole('tab', { name: 'HTTP', exact: true }).click()
-  await expect(page.locator('#signal-drawer-panel')).toContainText(
-    'Ingestion issues'
-  )
-  await expect(
-    page.locator('.home-sidebar').getByRole('button', {
-      name: /^Import files\./,
-      includeHidden: true,
-    })
-  ).toBeAttached()
-  await expect(
-    page.getByRole('region', { name: 'Service map', exact: true })
-  ).toContainText('shell-service')
-  const storage = page.locator('[data-detail-section="storage"]')
-  const guide = page.locator('[data-detail-section="guide"]')
-  await storage.locator('summary').click()
-  await expect(storage).toHaveAttribute('data-detail-group', 'open')
-  await expect(storage).toContainText('DuckDB · On disk')
-  await expect(storage).toContainText('No size limit')
-  expect((await guide.boundingBox())!.height).toBeGreaterThan(
-    (await storage.boundingBox())!.height * 2
-  )
-  await expect(
-    storage.getByRole('table', { name: 'Viewer storage' })
-  ).toBeVisible()
-  await expect(
-    page.getByRole('button', { name: /^Import files\./ })
-  ).toBeVisible()
   expect(errors).toEqual([])
 })

@@ -96,6 +96,37 @@ export type DiscoveryPage<T> = {
   totals?: DiscoveryTotals
 }
 
+export type HomeOverviewOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  serviceName?: string
+  namespace?: string
+  serviceIdentity?: string
+  queries?: HomeQueries
+}
+
+export type HomeOverviewBucket = {
+  bucketStart: string
+  serviceIdentity: string
+  serviceName: string
+  serviceNamespace: string
+  traceCount: number
+  metricDatapointCount: number
+  logCount: number
+  totalCount: number
+  errorSpanCount: number
+  errorLogCount: number
+  errorCount: number
+}
+
+export type HomeOverview = {
+  startTime: string | null
+  endTime: string | null
+  bucketWidthNs: string | null
+  buckets: HomeOverviewBucket[]
+}
+
 export type HomeRecordCounts = Record<DiscoverySignal, number>
 export type HomeCoverageValue = {
   /** Database-scoped exact reference. Never a preview or content hash. */
