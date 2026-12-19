@@ -1,1 +1,0 @@
-import{Hi as e,Ui as t,aa as n,bi as r,dt as i,ha as a,lt as o,ma as s,mn as c,yi as l,zi as u}from"./index-Dwa9M-Ou.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){a(p,!0);let m=c(),h=l(p,d);var g=t(),_=n(g),v=e=>{i(e,r(()=>h))},y=e=>{o(e,r(()=>h))};u(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),e(f,g),s()}export{f as default};

@@ -544,11 +544,11 @@ describe('TraceDetailView detail bubbles', () => {
       screen
         .getByRole('region', { name: 'Log summary' })
         .querySelector('.signal-row__title')
-    ).toHaveTextContent(/^checkout\s*Log$/)
+    ).toHaveTextContent(/^checkout$/)
     expect(
       screen
         .getByRole('region', { name: 'Log summary' })
-        .querySelector('.signal-row__title svg')
+        .querySelector('.signal-row__gutter svg')
     ).not.toBeNull()
     expect(
       screen
