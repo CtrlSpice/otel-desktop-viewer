@@ -9,6 +9,20 @@ import { fetchArrow } from './arrow/arrow-fetch'
 import type { ArrowFrame } from './arrow/arrow-data'
 import { JsonRpcError } from './service-error'
 
+export type LogsOverviewOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  query?: QueryNode | null
+}
+
+export type MetricsOverviewWireOptions = {
+  startTime?: string | null
+  endTime?: string | null
+  targetBuckets?: number
+  query?: JsonQueryNode | null
+}
+
 type JsonRpcParamValue =
   | string
   | number
@@ -19,6 +33,7 @@ type JsonRpcParamValue =
   | readonly (string | number)[]
   | readonly LogColumn[]
   | readonly TraceColumn[]
+  | MetricsOverviewWireOptions
   | (Omit<DiscoveryOptions, 'queries'> & {
       queries?: Record<
         'traces' | 'metrics' | 'logs',
@@ -30,6 +45,15 @@ type JsonRpcParamValue =
         'traces' | 'metrics' | 'logs',
         JsonQueryNode | false | null
       >
+    })
+  | {
+      startTime?: string | null
+      endTime?: string | null
+      targetBuckets?: number
+      query?: JsonQueryNode | null
+    }
+  | (Omit<LogsOverviewOptions, 'query'> & {
+      query?: JsonQueryNode | null
     })
 
 type JsonRpcNamedParams = Record<string, JsonRpcParamValue | undefined>

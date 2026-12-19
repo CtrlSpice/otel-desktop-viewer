@@ -84,23 +84,52 @@
     getTimeContext,
     selectionToQueryRangeNs,
   } from '@/contexts/time-context.svelte'
-  import { resolveTimezoneName, timezoneOffsetMinutes } from '@/utils/time'
+  import {
+    resolveTimezoneName,
+    timezoneOffsetMinutes,
+    formatDateTimeMs,
+  } from '@/utils/time'
   import { navigateToItem, parseMetricVisibleSeries, readRoute } from '@/route'
-  import type { MetricViewData, MetricStats } from '@/types/api-types'
+  import type {
+    MetricViewData,
+    MetricStats,
+    MetricsOverview,
+    MetricsOverviewBucket,
+  } from '@/types/api-types'
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
+  import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
+  import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
+  import OverviewBubbleChart, {
+    type OverviewLegendGroup,
+  } from '@/components/shared/Charts/OverviewBubbleChart.svelte'
+  import {
+    nsStringToMs,
+    type OverviewBubbleDatum,
+  } from '@/components/shared/Charts/overview-bubble-layout'
   import DrawerSearchPanel from '@/components/shared/Drawer/DrawerSearchPanel.svelte'
   import DrawerSortControl from '@/components/shared/Drawer/DrawerSortControl.svelte'
   import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
   import TelemetryListFilters from '@/components/shared/Search/TelemetryListFilters.svelte'
-  import type { FieldDefinition, ParsedSearchRequest } from '@/search/model'
+  import type {
+    FieldDefinition,
+    ParsedSearchRequest,
+    QueryNode,
+  } from '@/search/model'
   import SignalDrawerFooter from '@/components/shared/Drawer/SignalDrawerFooter.svelte'
   import MetricCard from '@/features/metrics/MetricCard.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import MetricChartView from '@/features/metrics/Charts/MetricChartView.svelte'
   import ChartStatOverlaysToggle from '@/features/metrics/Charts/ChartStatOverlaysToggle.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { GridTableIcon, ChartHistogramIcon } from '@hugeicons/core-free-icons'
+  import {
+    GridTableIcon,
+    ChartHistogramIcon,
+    ChartScatterIcon,
+  } from '@hugeicons/core-free-icons'
+  import { overviewPreference } from '@/state/overview-preference.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
   import MetricDetailView from '@/features/metrics/Detail/MetricDetailView.svelte'
   import type { DatapointSeries } from '@/features/metrics/Detail/SeriesDatapointList.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
@@ -132,8 +161,19 @@
 
   const METRIC_CHART_PANEL_ID = 'metric-chart-tabpanel'
 
+  type MetricsBubbleDatum = OverviewBubbleDatum & {
+    bucket: MetricsOverviewBucket
+  }
+
+  overviewPreference.syncFromStorage()
+  const overviewOpen = $derived(overviewPreference.open)
+
   let timeContext = getTimeContext()
   const readGroup = createPageReadGroup(refreshMetrics)
+  const overviewRead = createRead<MetricsOverview>({
+    group: readGroup,
+    formatError: () => 'Could not load the metrics overview.',
+  })
   const statsRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
@@ -164,11 +204,57 @@
 
   let baselineStats = $state<MetricStats | null>(null)
   let polledStats = $state<MetricStats | null>(null)
+  let displayedOverview = $state.raw<MetricsOverview | null>(null)
+  let overviewRange = $state<{
+    startTime: string | null
+    endTime: string | null
+  }>({ startTime: null, endTime: null })
+  let hiddenServiceIdentities = $state<ReadonlySet<string>>(new Set())
+  let hoveredServiceIdentity = $state<string | null>(null)
   let actionError = $state<string | null>(null)
   let query = $state('')
   let submittedText = $state('')
+  let submittedPredicate = $state.raw<QueryNode | null>(null)
   let fields = $state<FieldDefinition[]>([])
   let submittedRequest: ParsedSearchRequest | null = null
+
+  function loadOverview(
+    nextRange: { startTime: string | null; endTime: string | null },
+    nextQuery: QueryNode | null
+  ) {
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getMetricsOverview(
+          {
+            startTime: nextRange.startTime,
+            endTime: nextRange.endTime,
+            targetBuckets: 48,
+            query: nextQuery,
+          },
+          signal
+        ),
+      value => {
+        displayedOverview = value
+      }
+    )
+  }
+
+  function formatMetricBubbleLabel(datum: MetricsBubbleDatum): string {
+    const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)
+    const service = datum.bucket.serviceNamespace
+      ? `${datum.groupLabel} · ${datum.bucket.serviceNamespace}`
+      : datum.groupLabel
+    const metricWord = datum.bucket.metricCount === 1 ? 'metric' : 'metrics'
+    const pointWord =
+      datum.bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'
+    return `${service} at ${formatted.dateTime} ${formatted.timezone}: ${datum.bucket.metricCount.toLocaleString()} ${metricWord}, ${datum.bucket.datapointCount.toLocaleString()} ${pointWord}`
+  }
+
+  function handleOverviewZoomRange(startMs: number, endMs: number) {
+    if (endMs > startMs) {
+      timeContext.setSelection({ type: 'custom', start: startMs, end: endMs })
+    }
+  }
   const page = createSignalListPage<MetricSummary, MetricSortColumn>({
     signal: 'metrics',
     preserveMissingSelection: true,
@@ -188,6 +274,11 @@
           latestDataMs: timeContext.latestDataMs,
         }
       )
+      overviewRange = {
+        startTime: startTime?.toString() ?? null,
+        endTime: endTime?.toString() ?? null,
+      }
+      void loadOverview(overviewRange, submittedPredicate)
       try {
         const results = await telemetryAPI.searchMetricSummaries(
           startTime,
@@ -464,6 +555,107 @@
 
   let hasMetricRows = $derived(page.items.length > 0)
   let displayError = $derived(page.error ?? actionError)
+  const hasActiveMetricQuery = $derived(
+    submittedText.trim().length > 0 || submittedPredicate !== null
+  )
+  const hasStoredMetrics = $derived(
+    (baselineStats?.metricCount ?? 0) > 0 ||
+      page.items.length > 0 ||
+      (displayedOverview?.buckets.length ?? 0) > 0
+  )
+  const showOverview = $derived(
+    hasStoredMetrics || hasActiveMetricQuery || Boolean(overviewRead.error)
+  )
+
+  const overviewItems = $derived.by((): MetricsBubbleDatum[] => {
+    const buckets = displayedOverview?.buckets ?? []
+    const namesWithMultipleNamespaces = new Set<string>()
+    const seenNamespaceByName = new Map<string, string>()
+    for (const bucket of buckets) {
+      const name = bucket.serviceName || 'Unnamed service'
+      const prev = seenNamespaceByName.get(name)
+      if (prev === undefined) {
+        seenNamespaceByName.set(name, bucket.serviceNamespace)
+      } else if (prev !== bucket.serviceNamespace) {
+        namesWithMultipleNamespaces.add(name)
+      }
+    }
+    const items: MetricsBubbleDatum[] = []
+    for (const bucket of buckets) {
+      if (bucket.datapointCount <= 0) continue
+      const baseName = bucket.serviceName || 'Unnamed service'
+      const label =
+        bucket.serviceNamespace && namesWithMultipleNamespaces.has(baseName)
+          ? `${baseName} (${bucket.serviceNamespace})`
+          : baseName
+      items.push({
+        id: `${bucket.serviceIdentity}:${bucket.bucketStart}`,
+        groupKey: bucket.serviceIdentity,
+        groupLabel: label,
+        timeMs: nsStringToMs(bucket.bucketStart),
+        count: bucket.datapointCount,
+        errorCount: 0,
+        color: traceServiceColor(
+          namesWithMultipleNamespaces.has(baseName)
+            ? bucket.serviceIdentity
+            : bucket.serviceName,
+          themeSignal.value
+        ),
+        bucket,
+      })
+    }
+    return items
+  })
+
+  const overviewLegendGroups = $derived.by((): OverviewLegendGroup[] => {
+    const grouped = new Map<string, OverviewLegendGroup>()
+    for (const item of overviewItems) {
+      const existing = grouped.get(item.groupKey)
+      if (existing) {
+        existing.count += item.count
+      } else {
+        grouped.set(item.groupKey, {
+          key: item.groupKey,
+          label: item.groupLabel,
+          color: item.color,
+          count: item.count,
+        })
+      }
+    }
+    return [...grouped.values()].sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label)
+    )
+  })
+
+  $effect(() => {
+    const available = new Set(overviewLegendGroups.map(group => group.key))
+    if (hiddenServiceIdentities.size > 0) {
+      const pruned = new Set(
+        [...hiddenServiceIdentities].filter(key => available.has(key))
+      )
+      if (pruned.size !== hiddenServiceIdentities.size) {
+        hiddenServiceIdentities = pruned
+      }
+    }
+    if (hoveredServiceIdentity && !available.has(hoveredServiceIdentity)) {
+      hoveredServiceIdentity = null
+    }
+  })
+
+  const overviewStartMs = $derived(
+    displayedOverview?.startTime
+      ? nsStringToMs(displayedOverview.startTime)
+      : overviewRange.startTime
+        ? nsStringToMs(overviewRange.startTime)
+        : null
+  )
+  const overviewEndMs = $derived(
+    displayedOverview?.endTime
+      ? nsStringToMs(displayedOverview.endTime)
+      : overviewRange.endTime
+        ? nsStringToMs(overviewRange.endTime)
+        : null
+  )
 
   let chartAggregationTabs = $derived(
     aggregationViewTabs(metricCtx.availableAggregationViews)
@@ -1127,6 +1319,94 @@
   }
 </script>
 
+{#snippet navigationLeadingAfter()}
+  {#if showOverview}
+    <IconButton
+      label="Overview"
+      aria-pressed={overviewOpen}
+      tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+      onclick={() => overviewPreference.toggle()}
+    >
+      <HugeiconsIcon
+        icon={ChartScatterIcon}
+        size={17}
+        strokeWidth={1.5}
+        class={overviewOpen ? 'text-primary' : undefined}
+        aria-hidden="true"
+      />
+    </IconButton>
+  {/if}
+{/snippet}
+
+{#snippet overview()}
+  {#if showOverview}
+    <OverviewSection open={overviewOpen} ariaLabel="Metrics overview">
+      <OverviewBubbleChart
+        items={overviewItems}
+        mode="beeswarm"
+        legendGroups={overviewLegendGroups}
+        startMs={overviewStartMs}
+        endMs={overviewEndMs}
+        ariaLabel="Metrics activity over time"
+        emptyMessage={hasActiveMetricQuery
+          ? 'No metrics match this search and time range.'
+          : 'No metrics in this time range.'}
+        bubbleLabel={formatMetricBubbleLabel}
+        bind:hiddenGroupKeys={hiddenServiceIdentities}
+        bind:hoveredGroupKey={hoveredServiceIdentity}
+        onZoomRange={handleOverviewZoomRange}
+      >
+        {#snippet controls()}
+          {#if overviewRead.error}
+            <div
+              class="flex items-center gap-2 text-xs text-error"
+              role="alert"
+            >
+              <span>{overviewRead.error}</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
+                onclick={() =>
+                  void loadOverview(overviewRange, submittedPredicate)}
+              >
+                Retry
+              </button>
+            </div>
+          {/if}
+        {/snippet}
+        {#snippet tooltip(datum)}
+          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+          {@const bucket = datum.bucket}
+          <div class="metrics-overview-tooltip__header">
+            <span
+              class="metrics-overview-tooltip__dot"
+              style:background-color={datum.color}
+              aria-hidden="true"
+            ></span>
+            <span class="min-w-0 truncate">
+              {bucket.serviceName ||
+                'Unnamed service'}{#if bucket.serviceNamespace}<span
+                  class="text-subtle"
+                >
+                  · {bucket.serviceNamespace}
+                </span>{/if}
+            </span>
+          </div>
+          <div class="text-xs text-subtle tabular-nums">
+            {formatted.dateTime}
+            {formatted.timezone}
+          </div>
+          <div class="text-xs text-base-content tabular-nums">
+            {bucket.metricCount.toLocaleString()}
+            {bucket.metricCount === 1 ? 'metric' : 'metrics'} · {bucket.datapointCount.toLocaleString()}
+            {bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'}
+          </div>
+        {/snippet}
+      </OverviewBubbleChart>
+    </OverviewSection>
+  {/if}
+{/snippet}
+
 <PageLayout
   mainSurface="base"
   items={page.sortedItems}
@@ -1145,6 +1425,8 @@
       : undefined}
   itemKey={metricSummaryKey}
   sortKey={`${page.sortColumn}:${page.sortDirection}`}
+  {navigationLeadingAfter}
+  {overview}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel
@@ -1160,6 +1442,7 @@
       }}
       onSearchRequest={request => {
         submittedRequest = request
+        submittedPredicate = request?.predicate ?? null
         void page.runListFetch()
       }}
     />
@@ -1410,5 +1693,14 @@
   .metrics-empty {
     @apply px-4 py-12 text-center;
     color: var(--color-subtle);
+  }
+
+  .metrics-overview-tooltip__header {
+    @apply flex items-center gap-1.5;
+    margin-bottom: 0.2rem;
+  }
+
+  .metrics-overview-tooltip__dot {
+    @apply size-2 shrink-0 rounded-full;
   }
 </style>

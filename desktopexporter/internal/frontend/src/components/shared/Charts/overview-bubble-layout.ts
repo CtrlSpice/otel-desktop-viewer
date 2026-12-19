@@ -119,8 +119,9 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
     const bandHeight = cats.length > 0 ? innerHeight / cats.length : innerHeight
     const catIndex = new Map<string, number>()
     cats.forEach((cat, idx) => catIndex.set(cat, idx))
-    return items.map(datum => {
-      const r = overviewBubbleRadius(datum.count, maxCount)
+    const placed: OverviewPlacedBubble<T>[] = []
+    const groups = new Map<string, T[]>()
+    for (const datum of items) {
       const idx =
         datum.yCategory !== undefined
           ? (catIndex.get(datum.yCategory) ?? 0)
@@ -128,9 +129,30 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
               0,
               Math.min(cats.length - 1, Math.round(datum.yValue ?? 0))
             )
+      const key = `${idx}:${datum.timeMs}`
+      const group = groups.get(key)
+      if (group) group.push(datum)
+      else groups.set(key, [datum])
+    }
+    for (const [key, group] of groups) {
+      const idx = Number(key.split(':')[0])
       const cy = padTop + (idx + 0.5) * bandHeight
-      return { datum, cx: xFor(datum.timeMs), cy, r }
-    })
+      const ordered = [...group].sort((a, b) => {
+        if (b.count !== a.count) return b.count - a.count
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+      })
+      const baseSpread = ordered.length > 1 ? 8 : 0
+      ordered.forEach((datum, pos) => {
+        const r = overviewBubbleRadius(datum.count, maxCount)
+        const offset = (pos - (ordered.length - 1) / 2) * baseSpread
+        const cx = Math.min(
+          padLeft + innerWidth,
+          Math.max(padLeft, xFor(datum.timeMs) + offset)
+        )
+        placed.push({ datum, cx, cy, r })
+      })
+    }
+    return placed
   }
 
   // Beeswarm mode: sort largest first, then earliest time, then id for stability.

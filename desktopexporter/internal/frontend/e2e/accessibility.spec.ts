@@ -128,32 +128,67 @@ async function interceptRpc(page: Page): Promise<void> {
         ? { jsonrpc: '2.0', id: request.id, result: POPULATED_HOME_STATS }
         : request.method === 'getServiceCount'
           ? { jsonrpc: '2.0', id: request.id, result: 1 }
-          : request.method === 'discoverTelemetry'
-            ? request.params?.options?.kind === 'services'
+          : request.method === 'getTracesOverview'
+            ? {
+                jsonrpc: '2.0',
+                id: request.id,
+                result: {
+                  startTime: null,
+                  endTime: null,
+                  bucketWidthNs: null,
+                  yMinNs: null,
+                  yMaxNs: null,
+                  buckets: [],
+                },
+              }
+            : request.method === 'getLogsOverview'
               ? {
                   jsonrpc: '2.0',
                   id: request.id,
                   result: {
-                    rows: [[POPULATED_HOME_SERVICE]],
-                    truncated: false,
-                    totals: { home: 1, traces: 1, metrics: 0, logs: 0 },
+                    startTime: null,
+                    endTime: null,
+                    bucketWidthNs: null,
+                    buckets: [],
                   },
                 }
-              : {
-                  jsonrpc: '2.0',
-                  id: request.id,
-                  result: { rows: [], truncated: false },
-                }
-            : EMPTY_LIST_METHODS.has(request.method)
-              ? { jsonrpc: '2.0', id: request.id, result: [] }
-              : {
-                  jsonrpc: '2.0',
-                  id: request.id,
-                  error: {
-                    code: -32601,
-                    message: `No accessibility-test fixture for ${request.method}`,
-                  },
-                }
+              : request.method === 'getMetricsOverview'
+                ? {
+                    jsonrpc: '2.0',
+                    id: request.id,
+                    result: {
+                      startTime: null,
+                      endTime: null,
+                      bucketWidthNs: null,
+                      buckets: [],
+                    },
+                  }
+                : request.method === 'discoverTelemetry'
+                  ? request.params?.options?.kind === 'services'
+                    ? {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        result: {
+                          rows: [[POPULATED_HOME_SERVICE]],
+                          truncated: false,
+                          totals: { home: 1, traces: 1, metrics: 0, logs: 0 },
+                        },
+                      }
+                    : {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        result: { rows: [], truncated: false },
+                      }
+                  : EMPTY_LIST_METHODS.has(request.method)
+                    ? { jsonrpc: '2.0', id: request.id, result: [] }
+                    : {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        error: {
+                          code: -32601,
+                          message: `No accessibility-test fixture for ${request.method}`,
+                        },
+                      }
 
     await route.fulfill({
       status: 200,
