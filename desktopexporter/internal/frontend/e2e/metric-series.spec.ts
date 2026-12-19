@@ -2345,7 +2345,9 @@ test.describe('independent histogram aggregate loading', () => {
         )
         return {
           intersects,
-          sameLayer: contributions.parentElement === overlays.parentElement,
+          sameLayer:
+            (contributions.closest('.heatmap-filled-layers') ?? contributions)
+              .parentElement === overlays.parentElement,
           contributionsFirst: Boolean(
             contributions.compareDocumentPosition(overlays) &
             Node.DOCUMENT_POSITION_FOLLOWING
