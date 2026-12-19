@@ -51,7 +51,6 @@
           ]
         : []
   )
-  const extraServiceCount = $derived(Math.max(0, orderedServices.length - 1))
   const serviceTitle = $derived(
     orderedServices.length > 1
       ? orderedServices
@@ -74,11 +73,6 @@
     <div class="trace-card__service" title={serviceTitle}>
       <ServiceDot service={primaryService} />
       <span class="min-w-0 truncate text-subtle">{primaryService}</span>
-      {#if extraServiceCount > 0}
-        <span class="shrink-0 text-subtle tabular-nums">
-          +{extraServiceCount}
-        </span>
-      {/if}
     </div>
   {/if}
 {/snippet}

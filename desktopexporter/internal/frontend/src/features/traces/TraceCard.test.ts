@@ -67,7 +67,7 @@ describe('TraceCard', () => {
     const service = document.querySelector('.trace-card__service')!
     expect(service).toBeInTheDocument()
     expect(service).toHaveTextContent('worker')
-    expect(service).toHaveTextContent('+1')
+    expect(service.textContent).not.toContain('+')
     expect(service).toHaveAttribute('title', 'worker: 2 spans · cache: 2 spans')
     expect(service.querySelector('span.rounded-full')).toBeInTheDocument()
   })
@@ -205,7 +205,7 @@ describe('TraceCard', () => {
     expect(onclick).toHaveBeenCalledWith('trace-42')
   })
 
-  it('shows the root service dot with overflow count and full breakdown title on multi-service traces', async () => {
+  it('shows the root service dot and full breakdown title on multi-service traces', async () => {
     const user = userEvent.setup()
     const onclick = vi.fn()
     renderCard({
@@ -221,7 +221,7 @@ describe('TraceCard', () => {
     const service = cardButton().querySelector('.trace-card__service')!
     expect(service).toBeInTheDocument()
     expect(service).toHaveTextContent('orders-service')
-    expect(service).toHaveTextContent('+2')
+    expect(service.textContent).not.toContain('+')
     expect(service).toHaveAttribute(
       'title',
       'orders-service: 1 span · database: 2 spans · cache: 1 span'

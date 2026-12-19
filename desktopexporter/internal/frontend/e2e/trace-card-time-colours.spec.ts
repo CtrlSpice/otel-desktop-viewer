@@ -248,8 +248,7 @@ test('multi-service waterfall colours stay service-based even when the other ser
   const card = page.getByRole('button', { name: /^Multi-service trace/ })
   const summary = card.locator('.trace-card__service > span.rounded-full')
   await expect(summary).toBeVisible()
-  await expect(card.locator('.trace-card__service')).toContainText('checkout')
-  await expect(card.locator('.trace-card__service')).toContainText('+1')
+  await expect(card.locator('.trace-card__service')).toHaveText('checkout')
   const serviceColour = await summary.evaluate(
     element => getComputedStyle(element).backgroundColor
   )
