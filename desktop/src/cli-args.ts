@@ -18,7 +18,14 @@ const PATTERN_FLAGS = new Set([
 
 const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
 
+const START_IN_TRAY = '--start-in-tray'
+
+export function requestsTray(rawArgs: ReadonlyArray<string>): boolean {
+  return rawArgs.includes(START_IN_TRAY)
+}
+
 const IGNORED_EXACT_ARGS = new Set([
+  START_IN_TRAY,
   '--allow-file-access-from-files',
   '--no-sandbox',
   '--in-process-gpu',

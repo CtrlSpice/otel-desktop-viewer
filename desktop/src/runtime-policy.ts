@@ -47,6 +47,21 @@ const DEFAULT_VIEWER_VERIFY_TIMEOUT_MS = 5_000
 const INVALID_IMPORT_CONFIG_ERROR =
   'The bundled viewer returned an invalid import-config payload.'
 
+export function shouldOpenInitialWindow(options: {
+  headless: boolean
+  startInTray: boolean
+  createTray: () => boolean
+}): boolean {
+  return options.headless || !options.startInTray || !options.createTray()
+}
+
+export function shouldQuitOnLastWindowClosed(
+  platform: NodeJS.Platform,
+  trayActive: boolean
+): boolean {
+  return platform !== 'darwin' && !trayActive
+}
+
 export function isValidImportConfigPayload(
   value: unknown
 ): value is ImportConfigPayload {

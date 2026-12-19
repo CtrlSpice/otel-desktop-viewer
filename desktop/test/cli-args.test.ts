@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildCollectorArgs } from '../src/cli-args.ts'
+import { buildCollectorArgs, requestsTray } from '../src/cli-args.ts'
 
 test('buildCollectorArgs passes only --open-browser=false when no user flags are given', () => {
   assert.deepEqual(buildCollectorArgs([]), ['--open-browser=false'])
@@ -88,5 +88,25 @@ test('buildCollectorArgs rejects out-of-range ports and unknown flags', () => {
   assert.throws(
     () => buildCollectorArgs(['--open-browser-extra']),
     /Unsupported desktop launch flag/
+  )
+})
+
+test('--start-in-tray applies only to the desktop app', () => {
+  assert.equal(requestsTray([]), false)
+  const args = ['--http', '4318', '--start-in-tray', '--grpc=4317']
+  assert.equal(requestsTray(args), true)
+  assert.deepEqual(buildCollectorArgs(args), [
+    '--open-browser=false',
+    '--http',
+    '4318',
+    '--grpc=4317',
+  ])
+  assert.throws(
+    () => buildCollectorArgs(['--redact-key-pattern', '--start-in-tray']),
+    /Missing value for --redact-key-pattern/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--start-in-tray', '--http=0']),
+    /Invalid port/
   )
 })

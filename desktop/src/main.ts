@@ -4,9 +4,11 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   protocol,
   session,
   shell,
+  Tray,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
@@ -16,7 +18,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import { buildCollectorArgs } from './cli-args.js'
+import { buildCollectorArgs, requestsTray } from './cli-args.js'
 import {
   parsePortInUseLine,
   parseViewerReadyLine,
@@ -41,6 +43,8 @@ import {
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
   sameOrigin,
+  shouldOpenInitialWindow,
+  shouldQuitOnLastWindowClosed,
   verifyViewerOriginRequest,
 } from './runtime-policy.js'
 
@@ -92,6 +96,7 @@ const liveCollectors = new Set<RunningCollector>()
 
 let collectorState: CollectorState = { status: 'idle' }
 let trustedWindowOrigin: string | null = null
+let tray: Tray | null = null
 let mainWindow: BrowserWindow | null = null
 let mainWindowLoadingOrigin: string | null = null
 let recoveryWindow: BrowserWindow | null = null
@@ -1026,6 +1031,32 @@ ipcMain.handle('otel-recovery:quit', (event: IpcMainInvokeEvent) => {
   app.quit()
 })
 
+function createTray(): boolean {
+  try {
+    const icon = nativeImage.createFromPath(
+      path.join(import.meta.dirname, 'icon.png')
+    )
+    if (icon.isEmpty()) {
+      return false
+    }
+    const size = process.platform === 'darwin' ? 18 : 16
+    tray = new Tray(icon.resize({ width: size, height: size }))
+    tray.setToolTip(APP_NAME)
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Open Viewer', click: focusActiveSurface },
+        { label: 'Quit', click: () => app.quit() },
+      ])
+    )
+    return true
+  } catch (err) {
+    tray?.destroy()
+    tray = null
+    console.warn(`[${APP_NAME}] Could not create tray icon.`, err)
+    return false
+  }
+}
+
 function focusActiveSurface(): void {
   if (isQuitting()) {
     return
@@ -1077,7 +1108,7 @@ app.on('before-quit', event => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (shouldQuitOnLastWindowClosed(process.platform, tray !== null)) {
     app.quit()
   }
 })
@@ -1123,6 +1154,11 @@ if (!app.requestSingleInstanceLock()) {
         os.homedir()
       )
 
+      const openInitialWindow = shouldOpenInitialWindow({
+        headless: HEADLESS_MODE,
+        startInTray: requestsTray(rawArgs),
+        createTray,
+      })
       const controller = new AbortController()
       const startupPromise = (async (): Promise<void> => {
         try {
@@ -1137,7 +1173,9 @@ if (!app.requestSingleInstanceLock()) {
           }
           collectorState = { status: 'running', collector: started }
           trustedWindowOrigin = started.ready.origin
-          openOrFocusWindow()
+          if (openInitialWindow) {
+            openOrFocusWindow()
+          }
         } catch (err) {
           if (isQuitting() || controller.signal.aborted) {
             return
