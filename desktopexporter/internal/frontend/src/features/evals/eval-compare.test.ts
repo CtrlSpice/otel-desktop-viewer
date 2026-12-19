@@ -50,6 +50,7 @@ import {
   resolveEvalModelFamily,
   scopeEvalCompareModel,
   serializeEvalComparisonJSON,
+  sortCompareCaseSiblingRuns,
   sortCompareRows,
   sortEvalCompareTreeCases,
   swapCompareBase,
@@ -4309,5 +4310,158 @@ describe('eval-compare pure comparison helpers', () => {
     const model = buildEvalComparison(base, [t1, t2])
     expect(resolveCompareTargetRunID(model, 'case:t2-only')).toBe('run-t2')
     expect(resolveCompareTargetRunID(model, 'case:b-shared')).toBe('run-t1')
+  })
+
+  it('pins base run first and sorts sibling target runs and trials by the active column', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'c-base',
+          sourceCaseID: 'shared-sort',
+          results: [
+            makeResult({
+              id: 'b-r1',
+              repeatIndex: 0,
+              duration: 5_000_000_000n,
+              cost: 0.1,
+              costCurrency: 'USD',
+              totalTokens: 100n,
+              toolCallCount: 1,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const targetSlow = makeRun({
+      id: 'run-z',
+      name: 'z-run',
+      cases: [
+        makeCase({
+          id: 'c-z',
+          sourceCaseID: 'shared-sort',
+          results: [
+            makeResult({
+              id: 'z-r1',
+              repeatIndex: 0,
+              duration: 10_000_000_000n,
+              cost: 0.2,
+              costCurrency: 'USD',
+              totalTokens: 300n,
+              toolCallCount: 2,
+              steps: [],
+            }),
+            makeResult({
+              id: 'z-r2',
+              repeatIndex: 1,
+              duration: 40_000_000_000n,
+              cost: 0.5,
+              costCurrency: 'USD',
+              totalTokens: 800n,
+              toolCallCount: 4,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const targetMissing = makeRun({
+      id: 'run-a',
+      name: 'a-run',
+      cases: [
+        makeCase({
+          id: 'c-a',
+          sourceCaseID: 'shared-sort',
+          results: [
+            makeResult({
+              id: 'a-r1',
+              repeatIndex: 0,
+              duration: null,
+              cost: null,
+              costCurrency: 'USD',
+              totalTokens: null,
+              toolCallCount: 0,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const targetFast = makeRun({
+      id: 'run-m',
+      name: 'm-run',
+      cases: [
+        makeCase({
+          id: 'c-m',
+          sourceCaseID: 'shared-sort',
+          results: [
+            makeResult({
+              id: 'm-r1',
+              repeatIndex: 0,
+              duration: 15_000_000_000n,
+              cost: 0.15,
+              costCurrency: 'USD',
+              totalTokens: 200n,
+              toolCallCount: 1,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(base, [
+      targetFast,
+      targetMissing,
+      targetSlow,
+    ])
+    const row = model.rows[0]!
+    const displayNames = new Map([
+      ['run-base', 'base'],
+      ['run-z', 'z-run'],
+      ['run-a', 'a-run'],
+      ['run-m', 'm-run'],
+    ])
+    const present = model.runs
+
+    // Duration desc pins base first, orders slow before fast, nulls last.
+    expect(
+      sortCompareCaseSiblingRuns(
+        present,
+        row,
+        { key: 'duration', direction: 'desc' },
+        model,
+        displayNames
+      ).map(r => r.id)
+    ).toEqual(['run-base', 'run-z', 'run-m', 'run-a'])
+
+    // Name asc pins base first, orders targets alphabetically.
+    expect(
+      sortCompareCaseSiblingRuns(
+        present,
+        row,
+        { key: 'name', direction: 'asc' },
+        model,
+        displayNames
+      ).map(r => r.id)
+    ).toEqual(['run-base', 'run-a', 'run-m', 'run-z'])
+
+    // Expanded Compare run sorts sibling trials by duration desc while preserving Trial N labels.
+    const rows = buildEvalCompareTreeRows(
+      model,
+      [row],
+      new Set(),
+      new Set([`run:${row.caseID}:run-z`]),
+      new Map(),
+      '',
+      new Set(),
+      { key: 'duration', direction: 'desc' }
+    )
+    const trialLabels = rows
+      .filter(r => r.kind === 'repeat' && r.runID === 'run-z')
+      .map(r => r.label)
+    expect(trialLabels).toEqual(['Trial 2', 'Trial 1'])
   })
 })

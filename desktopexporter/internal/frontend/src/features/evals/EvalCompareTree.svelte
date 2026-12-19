@@ -76,6 +76,7 @@
   import {
     buildRowColumnSpans,
     computeTreeAriaPositions,
+    defaultEvalTreeSortDirection,
     evalColumnOverrideToken,
     resolveTreeRowKeyAction,
     resultHasStepError,
@@ -559,7 +560,8 @@
       openInnerKeys,
       runColors,
       themeSignal.value,
-      collapsedStepKeys
+      collapsedStepKeys,
+      effectiveSort
     )
   )
 
@@ -988,7 +990,7 @@
         direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
       }
     } else {
-      userSort = { key, direction: 'asc' }
+      userSort = { key, direction: defaultEvalTreeSortDirection(key) }
     }
   }
 

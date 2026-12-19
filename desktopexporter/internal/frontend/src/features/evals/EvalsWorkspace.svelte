@@ -2858,9 +2858,15 @@
     column: EvalRunSortColumn,
     direction: EvalSortDirection
   ) {
+    const nextDirection =
+      column !== sortColumn
+        ? column === 'dataset'
+          ? 'asc'
+          : 'desc'
+        : direction
     sortColumn = column
-    sortDirection = direction
-    persistRunSort(column, direction)
+    sortDirection = nextDirection
+    persistRunSort(column, nextDirection)
   }
 
   function copyStringSet(

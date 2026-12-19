@@ -4005,10 +4005,10 @@ describe('EvalCompareTree', () => {
     }
 
     await fireEvent.click(stepsSortBtn)
-    expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'descending')
     expect(
       stepsHeader.querySelector('.eval-steps-ruler-sort')
-    ).toHaveTextContent('↑')
+    ).toHaveTextContent('↓')
 
     // Case row renders Level 1 separated run SpanBar pills (base=10, cand=5) and inline count 15 without text-right.
     const caseRow = grid.querySelector<HTMLElement>(

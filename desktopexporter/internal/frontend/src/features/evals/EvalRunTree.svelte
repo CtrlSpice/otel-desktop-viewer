@@ -73,6 +73,7 @@
     columnOptionsForPicker,
     computeTreeAriaPositions,
     defaultEvalTreeSort,
+    defaultEvalTreeSortDirection,
     evalCaseRowID,
     evalColumnOverrideToken,
     evalRepeatRowID,
@@ -302,7 +303,6 @@
     if (run.id !== lastRunID) {
       lastRunID = run.id
       lastHydrationRunRef = run
-      userSort = null
       caseFilter = 'all'
       selectedLocalTags.clear()
       filterHasNote = false
@@ -609,7 +609,14 @@
   })
 
   let rows = $derived(
-    buildEvalTreeRows(run, visibleCases, collapsedKeys, currencyMode)
+    buildEvalTreeRows(
+      run,
+      visibleCases,
+      collapsedKeys,
+      currencyMode,
+      runColor,
+      effectiveSort
+    )
   )
 
   let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
@@ -773,7 +780,7 @@
         direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
       }
     } else {
-      userSort = { key, direction: 'asc' }
+      userSort = { key, direction: defaultEvalTreeSortDirection(key) }
     }
   }
 

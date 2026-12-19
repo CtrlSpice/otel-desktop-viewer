@@ -1139,7 +1139,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toHaveAttribute('aria-level', '2')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
-    ).toHaveAttribute('aria-posinset', '1')
+    ).toHaveAttribute('aria-posinset', '2')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
     ).toHaveAttribute('aria-setsize', '3')
@@ -8215,8 +8215,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Keyboard ArrowDown onto claude-sonnet switches Detail 1-to-1 to claude-sonnet.
-    await fireEvent.keyDown(o3RunRow, { key: 'ArrowDown' })
+    // With active grader sort ascending (fail before pass), claude-sonnet sorts before o3-mini.
+    // Keyboard ArrowUp from o3-mini switches Detail 1-to-1 to claude-sonnet.
+    await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
     await waitFor(() => {
       expect(
         within(compareDetails).getByRole('button', {
@@ -8233,11 +8234,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Keyboard ArrowUp back to o3, then to Base row uses CompareDetailRunPicker instead of bottom SignalFooter.
+    // Keyboard ArrowDown back to o3, then to Base row uses CompareDetailRunPicker instead of bottom SignalFooter.
     const claudeRunRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-claude"]'
     ) as HTMLElement
-    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowUp' })
+    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowDown' })
     await waitFor(() => {
       expect(
         within(compareDetails).getByRole('button', {
@@ -8246,6 +8247,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
     await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
+    await waitFor(() => {
+      expect(
+        within(compareDetails).getByRole('button', {
+          name: 'Selected model claude-sonnet + viewer',
+        })
+      ).toBeVisible()
+    })
+    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowUp' })
     expect(
       screen.queryByRole('group', { name: 'compared run navigation' })
     ).toBeNull()
@@ -10137,7 +10146,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(
       within(stepsHeader).getByRole('button', { name: /steps/i })
     )
-    expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'descending')
 
     const caseRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-row-id="case:case-multi-bar"]'

@@ -1041,6 +1041,130 @@ export function defaultEvalTreeSort(run: EvalRunDetail): EvalTreeSort {
   return { key: 'name', direction: 'asc' }
 }
 
+/** Natural first-click sort direction: numeric magnitude columns open largest-first. */
+export function defaultEvalTreeSortDirection(key: string): EvalSortDirection {
+  if (
+    key === 'steps' ||
+    key === 'duration' ||
+    key === 'tools' ||
+    key === 'tokens' ||
+    key === 'cost'
+  ) {
+    return 'desc'
+  }
+  return 'asc'
+}
+
+export type IndexedEvalResult = {
+  readonly result: EvalResult
+  readonly originalIndex: number
+}
+
+function compareNumberNullable(
+  left: number | null,
+  right: number | null,
+  mult: number
+): number {
+  if (left === null && right === null) return 0
+  if (left === null) return 1
+  if (right === null) return -1
+  if (left === right) return 0
+  return (left < right ? -1 : 1) * mult
+}
+
+/**
+ * Sorts sibling trial results by the active column while preserving each
+ * result's originalIndex so `Trial N` labels stay stable.
+ */
+export function sortEvalCaseResults(
+  results: readonly EvalResult[],
+  sort: EvalTreeSort,
+  primaryGraderName: string | null,
+  passRuleByGrader: ReadonlyMap<string, boolean>,
+  currencyMode: EvalCurrencyMode
+): IndexedEvalResult[] {
+  const indexed: IndexedEvalResult[] = results.map((result, originalIndex) => ({
+    result,
+    originalIndex,
+  }))
+  if (
+    indexed.length <= 1 ||
+    sort.key === 'name' ||
+    sort.key === 'passPowK' ||
+    sort.key === 'passAt1' ||
+    sort.key.startsWith('meta:')
+  ) {
+    return indexed
+  }
+
+  const mult = sort.direction === 'desc' ? -1 : 1
+  indexed.sort((left, right) => {
+    const lr = left.result
+    const rr = right.result
+
+    if (sort.key.startsWith('grader:')) {
+      const graderName = sort.key.slice(7)
+      const isPrimary = graderName === primaryGraderName
+      const hasPassRule = passRuleByGrader.get(graderName) ?? false
+      const lc = computeResultGraderCell(lr, graderName, isPrimary, hasPassRule)
+      const rc = computeResultGraderCell(rr, graderName, isPrimary, hasPassRule)
+      if (lc.sortRank === null && rc.sortRank === null) {
+        return left.originalIndex - right.originalIndex
+      }
+      if (lc.sortRank === null) return 1
+      if (rc.sortRank === null) return -1
+      const rankDiff = (lc.sortRank - rc.sortRank) * mult
+      if (rankDiff !== 0) return rankDiff
+      const scoreDiff = ((lc.sortScore ?? 0) - (rc.sortScore ?? 0)) * mult
+      if (scoreDiff !== 0) return scoreDiff
+      return left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'steps') {
+      const lSteps = resultTurnCount(lr)
+      const rSteps = resultTurnCount(rr)
+      const cmp = compareNumberNullable(
+        lSteps > 0 ? lSteps : null,
+        rSteps > 0 ? rSteps : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'duration') {
+      const cmp = compareBigIntNullable(lr.duration, rr.duration, mult)
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tools') {
+      const cmp = compareNumberNullable(
+        lr.toolCallCount > 0 || lr.hasToolError ? lr.toolCallCount : null,
+        rr.toolCallCount > 0 || rr.hasToolError ? rr.toolCallCount : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tokens') {
+      const cmp = compareBigIntNullable(lr.totalTokens, rr.totalTokens, mult)
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'cost') {
+      const comparable = currencyMode.kind !== 'mixed'
+      const cmp = compareNumberNullable(
+        comparable && isFiniteEvalNumber(lr.cost) ? lr.cost : null,
+        comparable && isFiniteEvalNumber(rr.cost) ? rr.cost : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    return left.originalIndex - right.originalIndex
+  })
+  return indexed
+}
+
 function caseOrdinalTieBreak(
   left: EvalCase,
   leftIdx: number,
@@ -1503,7 +1627,8 @@ export function buildEvalTreeRows(
   sortedCases: readonly EvalCase[],
   collapsedKeys: ReadonlySet<string>,
   currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run),
-  runColor: string = 'var(--color-primary)'
+  runColor: string = 'var(--color-primary)',
+  sort: EvalTreeSort = defaultEvalTreeSort(run)
 ): EvalTreeRow[] {
   const hasRunRepeats = hasEvalRunRepeats(run)
   const primaryGrader = run.graders[0] ?? null
@@ -1653,8 +1778,14 @@ export function buildEvalTreeRows(
     if (directChildCount === 0 || isCollapsed) continue
 
     if (hasRepeats) {
-      for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
-        const res = tc.results[rIdx]
+      const sortedResults = sortEvalCaseResults(
+        tc.results,
+        sort,
+        primaryGrader,
+        passRuleByGrader,
+        currencyMode
+      )
+      for (const { result: res, originalIndex: rIdx } of sortedResults) {
         const repKey = evalRepeatRowID(tc.id, res.id)
         const stepCount = resultTurnCount(res)
         const repCollapsed = stepCount > 0 && collapsedKeys.has(repKey)

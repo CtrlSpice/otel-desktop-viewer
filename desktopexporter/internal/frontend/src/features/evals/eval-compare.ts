@@ -68,8 +68,10 @@ import {
   graderHasPassRule,
   isFiniteEvalNumber,
   resultHasStepError,
+  computeCasePassPowKCell,
   resultOutcomeDot,
   resultTurnCount,
+  sortEvalCaseResults,
   sumCaseCost,
   sumCaseDuration,
   sumCaseTokens,
@@ -2493,9 +2495,6 @@ export function sortEvalCompareTreeCases(
       if (rankDiff !== 0) return rankDiff
       const ld = lc.deltaValue ?? lc.sortScore ?? 0
       const rd = rc.deltaValue ?? rc.sortScore ?? 0
-      if (lc.status === 'improved' && ld !== rd) {
-        return (rd - ld) * mult
-      }
       if (ld !== rd) {
         return (ld - rd) * mult
       }
@@ -2732,6 +2731,128 @@ export function compareRowTopLevelStepCount(
   return totalSteps
 }
 
+/**
+ * Orders sibling runs under a Compare case row by the active column while
+ * pinning the base run first. Preserves input order on ties and metadata sorts.
+ */
+export function sortCompareCaseSiblingRuns(
+  presentRuns: readonly EvalRunDetail[],
+  row: EvalCompareRow,
+  sort: EvalCompareSort,
+  model: EvalCompareModel,
+  displayNames: ReadonlyMap<string, string>
+): EvalRunDetail[] {
+  if (presentRuns.length <= 1 || sort.key.startsWith('meta:')) {
+    return [...presentRuns]
+  }
+  const mult = sort.direction === 'desc' ? -1 : 1
+  const indexed = presentRuns.map((run, originalIndex) => ({
+    run,
+    originalIndex,
+  }))
+  indexed.sort((left, right) => {
+    const leftBase = left.run.id === model.baseRun.id
+    const rightBase = right.run.id === model.baseRun.id
+    if (leftBase !== rightBase) return leftBase ? -1 : 1
+
+    const le = row.entriesByRunID.get(left.run.id)
+    const re = row.entriesByRunID.get(right.run.id)
+    if (!le || !re) return left.originalIndex - right.originalIndex
+
+    if (sort.key === 'name') {
+      const ln = displayNames.get(left.run.id) ?? evalRunDisplayName(left.run)
+      const rn = displayNames.get(right.run.id) ?? evalRunDisplayName(right.run)
+      const cmp = ln.localeCompare(rn, undefined, { numeric: true }) * mult
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key.startsWith('grader:')) {
+      const graderName = sort.key.slice(7)
+      const lc = le.graderCells.get(graderName)
+      const rc = re.graderCells.get(graderName)
+      const lr = lc?.sortRank ?? null
+      const rr = rc?.sortRank ?? null
+      if (lr === null && rr === null) {
+        return left.originalIndex - right.originalIndex
+      }
+      if (lr === null) return 1
+      if (rr === null) return -1
+      const rankDiff = (lr - rr) * mult
+      if (rankDiff !== 0) return rankDiff
+      const scoreDiff = ((lc?.sortScore ?? 0) - (rc?.sortScore ?? 0)) * mult
+      if (scoreDiff !== 0) return scoreDiff
+      return left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'passPowK') {
+      const ls = computeCasePassPowKCell(
+        le.evalCase,
+        model.primaryGraderName
+      ).sortScore
+      const rs = computeCasePassPowKCell(
+        re.evalCase,
+        model.primaryGraderName
+      ).sortScore
+      const cmp = compareMetricNullableNumber(ls, rs, mult)
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'passAt1') {
+      const cmp = compareMetricNullableNumber(
+        le.primaryCell.sortScore,
+        re.primaryCell.sortScore,
+        mult
+      )
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'steps') {
+      const cmp = compareMetricNullableNumber(
+        le.stepCount > 0 ? le.stepCount : null,
+        re.stepCount > 0 ? re.stepCount : null,
+        mult
+      )
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'duration') {
+      const cmp = compareMetricNullableBigInt(le.duration, re.duration, mult)
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tools') {
+      const cmp = compareMetricNullableNumber(
+        le.toolCallCount > 0 || le.hasToolError ? le.toolCallCount : null,
+        re.toolCallCount > 0 || re.hasToolError ? re.toolCallCount : null,
+        mult
+      )
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tokens') {
+      const cmp = compareMetricNullableBigInt(
+        le.totalTokens,
+        re.totalTokens,
+        mult
+      )
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'cost') {
+      const comparable = model.currencyMode.kind !== 'mixed'
+      const cmp = compareMetricNullableNumber(
+        comparable ? le.cost : null,
+        comparable ? re.cost : null,
+        mult
+      )
+      return (cmp ?? 0) || left.originalIndex - right.originalIndex
+    }
+
+    return left.originalIndex - right.originalIndex
+  })
+  return indexed.map(item => item.run)
+}
+
 export function buildEvalCompareTreeRows(
   model: EvalCompareModel,
   visibleCases: readonly EvalCompareRow[],
@@ -2739,7 +2860,8 @@ export function buildEvalCompareTreeRows(
   expandedStepRunKeys: ReadonlySet<string>,
   runColors: ReadonlyMap<string, string>,
   theme: string = '',
-  collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET
+  collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET,
+  sort: EvalCompareSort = defaultEvalCompareTreeSort(model)
 ): EvalCompareTreeRow[] {
   const drafts: DraftCompareTreeRow[] = []
   let maxTopLevelSteps = 0
@@ -2753,7 +2875,13 @@ export function buildEvalCompareTreeRows(
 
   for (const row of visibleCases) {
     const caseKey = compareCaseRowID(row.caseID)
-    const presentRuns = model.runs.filter(run => row.entriesByRunID.has(run.id))
+    const presentRuns = sortCompareCaseSiblingRuns(
+      model.runs.filter(run => row.entriesByRunID.has(run.id)),
+      row,
+      sort,
+      model,
+      displayNames
+    )
     const directChildCount = presentRuns.length
     const isCollapsed = directChildCount > 0 && collapsedCaseKeys.has(caseKey)
 
@@ -3140,8 +3268,14 @@ export function buildEvalCompareTreeRows(
       })
 
       if (runExpanded && hasRepeats) {
-        for (let rIdx = 0; rIdx < results.length; rIdx++) {
-          const res = results[rIdx]!
+        const sortedResults = sortEvalCaseResults(
+          results,
+          sort,
+          model.primaryGraderName,
+          runRules ?? new Map(),
+          model.currencyMode
+        )
+        for (const { result: res, originalIndex: rIdx } of sortedResults) {
           const repKey = compareRepeatRowID(row.caseID, run.id, res.id)
           const repStepCount = resultTurnCount(res)
           const repExpanded =
