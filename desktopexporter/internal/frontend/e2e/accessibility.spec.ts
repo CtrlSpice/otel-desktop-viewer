@@ -137,16 +137,16 @@ async function interceptRpc(page: Page): Promise<void> {
                       id: request.id,
                       result: { rows: [], truncated: false },
                     }
-              : EMPTY_LIST_METHODS.has(request.method)
-                ? { jsonrpc: '2.0', id: request.id, result: [] }
-                : {
-                    jsonrpc: '2.0',
-                    id: request.id,
-                    error: {
-                      code: -32601,
-                      message: `No accessibility-test fixture for ${request.method}`,
-                    },
-                  }
+                  : EMPTY_LIST_METHODS.has(request.method)
+                    ? { jsonrpc: '2.0', id: request.id, result: [] }
+                    : {
+                        jsonrpc: '2.0',
+                        id: request.id,
+                        error: {
+                          code: -32601,
+                          message: `No accessibility-test fixture for ${request.method}`,
+                        },
+                      }
 
     await route.fulfill({
       status: 200,

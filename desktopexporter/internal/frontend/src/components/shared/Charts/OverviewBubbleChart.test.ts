@@ -294,7 +294,6 @@ describe('OverviewBubbleChart', () => {
       'text-anchor',
       'end'
     )
->>>>>>> origin/feat/logs-overview
   })
 
   it('uses role="group" on the svg so interactive bubbles are not nested inside role="img"', () => {
