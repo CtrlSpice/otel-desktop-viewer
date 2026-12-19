@@ -9,12 +9,16 @@ import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svel
 import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import { getSeriesPalette } from '@/themes'
+import { GRAPH_SWATCHES } from '@/themes/graph-inks'
 import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
+import { hexToOklab } from '@/utils/colours/graph-ink-family'
 import { identityColorSlot } from '@/utils/colours/color-slots'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { formatDuration } from '@/utils/time'
 import {
   EVAL_METRIC_HELP,
+  compareNullableBigInts,
+  compareNullableNumbers,
   costColumnHeaderLabel,
   evalRunDisplayName,
   evalRunDisplayNames,
@@ -54,6 +58,7 @@ import {
   buildTrialStepSegments,
   caseDisplayName,
   caseOutcomeDot,
+  compareGraderSortValues,
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
   computeResultGraderCell,
@@ -63,8 +68,10 @@ import {
   graderHasPassRule,
   isFiniteEvalNumber,
   resultHasStepError,
+  computeCasePassPowKCell,
   resultOutcomeDot,
   resultTurnCount,
+  sortEvalCaseResults,
   sumCaseCost,
   sumCaseDuration,
   sumCaseTokens,
@@ -87,6 +94,83 @@ import {
 
 export const EVAL_FAMILY_COLOR_SCOPE = 'eval-families'
 export const EVAL_FALLBACK_RUN_COLOR_SCOPE = 'eval-runs'
+
+const CANONICAL_FAMILY_TARGETS: readonly (readonly [string, string])[] = [
+  ['claude', '#d97757'],
+  ['qwen', '#7c3aed'],
+  ['gpt', '#10a37f'],
+  ['gemini', '#4285f4'],
+  ['deepseek', '#0284c7'],
+  ['llama', '#1d4ed8'],
+  ['mistral', '#f97316'],
+  ['gemma', '#38bdf8'],
+  ['codex', '#0d9488'],
+  ['minimax', '#ec4899'],
+  ['kimi', '#06b6d4'],
+  ['glm', '#6366f1'],
+  ['nova', '#f59e0b'],
+  ['command', '#fb7185'],
+  ['phi', '#0ea5e9'],
+  ['perplexity', '#20b2aa'],
+  ['grok', '#1da1f2'],
+  ['o3', '#2dd4bf'],
+  ['o4', '#0f766e'],
+  ['o1', '#14b8a6'],
+]
+
+const CANONICAL_FAMILY_TARGET_MAP = new Map<string, string>(
+  CANONICAL_FAMILY_TARGETS
+)
+
+function findClosestSlot(
+  targetLab: readonly [number, number, number],
+  claimedSlots: ReadonlySet<number>,
+  claimedInks: ReadonlySet<string> | null
+): number | null {
+  let bestSlot: number | null = null
+  let bestDist = Infinity
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    if (claimedSlots.has(slot)) continue
+    const swatch = GRAPH_SWATCHES[slot]
+    if (!swatch) continue
+    if (claimedInks && claimedInks.has(swatch.ink)) continue
+    const lab = hexToOklab(swatch.color)
+    const d =
+      (lab[0] - targetLab[0]) ** 2 +
+      (lab[1] - targetLab[1]) ** 2 +
+      (lab[2] - targetLab[2]) ** 2
+    if (d < bestDist) {
+      bestDist = d
+      bestSlot = slot
+    }
+  }
+  return bestSlot
+}
+
+function buildCanonicalFamilySlots() {
+  const slots = new Map<string, number>()
+  const reserved = new Set<number>()
+  const claimedInks = new Set<string>()
+  for (const [familyKey, targetHex] of CANONICAL_FAMILY_TARGETS) {
+    const targetLab = hexToOklab(targetHex)
+    // Prefer an unclaimed ink so canonical families stay distinct, then any unclaimed slot.
+    const bestSlot =
+      findClosestSlot(targetLab, reserved, claimedInks) ??
+      findClosestSlot(targetLab, reserved, null)
+    if (bestSlot === null) continue
+    slots.set(familyKey, bestSlot)
+    reserved.add(bestSlot)
+    const swatch = GRAPH_SWATCHES[bestSlot]
+    if (swatch) claimedInks.add(swatch.ink)
+  }
+  return { slots, reserved }
+}
+
+const CANONICAL_FAMILY_PALETTE = buildCanonicalFamilySlots()
+
+export function evalCanonicalFamilySlot(family: string): number | null {
+  return CANONICAL_FAMILY_PALETTE.slots.get(family.trim().toLowerCase()) ?? null
+}
 
 export function nonErrorRunPalette(theme: string = ''): readonly string[] {
   const palette = getSeriesPalette(theme)
@@ -162,6 +246,10 @@ const KNOWN_MODEL_FAMILIES: readonly {
     label: 'Phi',
     match: /(?:^|[-_/.:])phi(?:$|[-_/.:\d])/i,
   },
+  {
+    label: 'Perplexity',
+    match: /(?:^|[-_/.:])(?:perplexity|sonar)(?:$|[-_/.:\d])/i,
+  },
 ]
 
 const HOSTING_PREFIXES = new Set([
@@ -209,6 +297,7 @@ const KNOWN_PROVIDERS = new Set([
   'cohere',
   'amazon',
   'microsoft',
+  'perplexity',
   'nvidia',
 ])
 
@@ -294,12 +383,21 @@ export function evalRunColorIdentity(
 
 export function evalFamilyColor(family: string, theme: string = ''): string {
   const identity = evalFamilyColorIdentity(family)
-  const slot = identityColorSlot(identity, EVAL_FAMILY_COLOR_SCOPE)
-  const automatic = getSeriesPalette(theme)[slot]!
-  return (
-    graphColorOverrides.get(EVAL_FAMILY_COLOR_SCOPE, identity)?.color ??
-    automatic
-  )
+  const override = graphColorOverrides.get(
+    EVAL_FAMILY_COLOR_SCOPE,
+    identity
+  )?.color
+  if (override) return override
+  const canonicalSlot = evalCanonicalFamilySlot(family)
+  const slot =
+    canonicalSlot ??
+    identityColorSlot(
+      identity,
+      EVAL_FAMILY_COLOR_SCOPE,
+      undefined,
+      CANONICAL_FAMILY_PALETTE.reserved
+    )
+  return getSeriesPalette(theme)[slot]!
 }
 
 export function evalRunIdentityColor(
@@ -322,15 +420,21 @@ export function defaultEvalRunColor(
   theme: string = '',
   model?: string | null
 ): string {
+  const override = graphColorOverrides.get(
+    EVAL_FALLBACK_RUN_COLOR_SCOPE,
+    runID
+  )?.color
+  if (override) return override
   const family = resolveEvalModelFamily(model)
-  return family !== null
-    ? evalFamilyColor(family, theme)
-    : evalRunIdentityColor(runID, null, theme)
+  const canonicalSlot = family !== null ? evalCanonicalFamilySlot(family) : null
+  if (canonicalSlot !== null) {
+    return getSeriesPalette(theme)[canonicalSlot]!
+  }
+  return evalRunIdentityColor(runID, null, theme)
 }
 
 export type EvalColorTarget = {
-  readonly scope:
-    typeof EVAL_FAMILY_COLOR_SCOPE | typeof EVAL_FALLBACK_RUN_COLOR_SCOPE
+  readonly scope: typeof EVAL_FALLBACK_RUN_COLOR_SCOPE
   readonly identity: string
   readonly label: string
 }
@@ -341,18 +445,9 @@ export function resolveEvalColorTarget(options: {
   readonly fallbackIdentityName?: string | null
   readonly displayName: string
 }): EvalColorTarget {
-  const family = resolveEvalModelFamily(options.model)
-  if (family !== null) {
-    return {
-      scope: EVAL_FAMILY_COLOR_SCOPE,
-      identity: evalFamilyColorIdentity(family),
-      label: `Colour for ${family}`,
-    }
-  }
-  const trimmed = options.fallbackIdentityName?.trim() ?? ''
   return {
     scope: EVAL_FALLBACK_RUN_COLOR_SCOPE,
-    identity: trimmed || options.runID,
+    identity: options.runID,
     label: `Colour for ${options.displayName}`,
   }
 }
@@ -387,22 +482,87 @@ export function resolveUniqueEvalRunFallbackNames(
 export function assignEvalRunColors(
   runIDs: readonly string[],
   theme: string = '',
-  modelsByRunID?: ReadonlyMap<string, string | null>,
-  namesByRunID?: ReadonlyMap<string, string | null>
+  modelsByRunID?: ReadonlyMap<string, string | null>
 ): Map<string, string> {
-  const fallbackNames = resolveUniqueEvalRunFallbackNames(runIDs, namesByRunID)
+  const palette = getSeriesPalette(theme)
   const colors = new Map<string, string>()
+  const claimedSlots = new Set<number>()
+  const claimedInks = new Set<string>()
+  const swatchSlotByHex = new Map<string, number>()
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    const swatch = GRAPH_SWATCHES[slot]
+    if (swatch) swatchSlotByHex.set(swatch.color.toLowerCase(), slot)
+  }
 
+  // Respect explicit per-run overrides first and reserve matching palette slots.
+  for (const runID of runIDs) {
+    const override = graphColorOverrides.get(
+      EVAL_FALLBACK_RUN_COLOR_SCOPE,
+      runID
+    )?.color
+    if (!override) continue
+    colors.set(runID, override)
+    const matchedSlot = swatchSlotByHex.get(override.toLowerCase())
+    if (matchedSlot !== undefined) {
+      claimedSlots.add(matchedSlot)
+      const swatch = GRAPH_SWATCHES[matchedSlot]
+      if (swatch) claimedInks.add(swatch.ink)
+    }
+  }
+
+  // First pass: give the first run of each canonical family (in runIDs order)
+  // its closest unused swatch without shifting sibling runs when an override is set.
+  const seenCanonicalFamilies = new Set<string>()
+  const canonicalFirstRunIDs = new Set<string>()
   for (const runID of runIDs) {
     const family = resolveEvalModelFamily(modelsByRunID?.get(runID))
-    if (family !== null) {
-      colors.set(runID, evalFamilyColor(family, theme))
-      continue
+    if (family === null) continue
+    const familyKey = family.toLowerCase()
+    const targetHex = CANONICAL_FAMILY_TARGET_MAP.get(familyKey)
+    if (!targetHex || seenCanonicalFamilies.has(familyKey)) continue
+    seenCanonicalFamilies.add(familyKey)
+    canonicalFirstRunIDs.add(runID)
+    if (colors.has(runID)) continue
+    const defaultCanonicalSlot = evalCanonicalFamilySlot(familyKey)
+    const targetLab =
+      defaultCanonicalSlot !== null && !claimedSlots.has(defaultCanonicalSlot)
+        ? null
+        : hexToOklab(targetHex)
+    const slot =
+      targetLab === null
+        ? defaultCanonicalSlot
+        : (findClosestSlot(targetLab, claimedSlots, claimedInks) ??
+          findClosestSlot(targetLab, claimedSlots, null))
+    if (slot === null) continue
+    claimedSlots.add(slot)
+    const swatch = GRAPH_SWATCHES[slot]
+    if (swatch) claimedInks.add(swatch.ink)
+    colors.set(runID, palette[slot]!)
+  }
+
+  // Second pass: assign remaining runs distinct unused swatches in palette order,
+  // still consuming the slot for overridden runs so neighbours never shift colour.
+  let paletteIndex = 0
+  let wrapIndex = 0
+  for (const runID of runIDs) {
+    if (canonicalFirstRunIDs.has(runID)) continue
+    let chosenSlot: number | null = null
+    while (paletteIndex < AUTOMATIC_COLOR_SLOTS.length) {
+      const candidate = AUTOMATIC_COLOR_SLOTS[paletteIndex]!
+      paletteIndex += 1
+      if (!claimedSlots.has(candidate)) {
+        chosenSlot = candidate
+        break
+      }
     }
-    colors.set(
-      runID,
-      evalRunIdentityColor(runID, fallbackNames.get(runID) ?? null, theme)
-    )
+    if (chosenSlot === null) {
+      chosenSlot =
+        AUTOMATIC_COLOR_SLOTS[wrapIndex % AUTOMATIC_COLOR_SLOTS.length]!
+      wrapIndex += 1
+    }
+    if (colors.has(runID)) continue
+    claimedSlots.add(chosenSlot)
+    colors.set(runID, palette[chosenSlot]!)
   }
 
   return colors
@@ -1176,6 +1336,61 @@ type CompareRowCrossRunMetrics = {
   readonly passAt1: number | null
 }
 
+function computeRunCasePassStats(
+  run: EvalRunDetail,
+  entry: EvalCompareCaseEntry,
+  fallbackGraderName: string | null
+): { readonly passedAll: boolean; readonly passAt1: number } | null {
+  const results = entry.evalCase.results
+  if (results.length === 0) return null
+
+  const primaryGrader =
+    run.graders[0] ?? results[0]?.grades[0]?.name ?? fallbackGraderName
+
+  let passedTrials = 0
+  let failedTrials = 0
+  let errorTrials = 0
+
+  for (const result of results) {
+    const statusLower = (result.status ?? '').trim().toLowerCase()
+    const resultError =
+      result.hasError ||
+      Boolean(result.errorMessage?.trim()) ||
+      statusLower === 'error' ||
+      statusLower === 'errored' ||
+      statusLower === 'crashed' ||
+      statusLower === 'timeout'
+
+    if (resultError) {
+      errorTrials++
+      continue
+    }
+
+    const matchedGrade = primaryGrader
+      ? result.grades.find(g => g.name === primaryGrader)
+      : result.grades[0]
+
+    if (matchedGrade?.passed === true) {
+      passedTrials++
+    } else if (matchedGrade?.passed === false) {
+      failedTrials++
+    } else if (statusLower === 'pass' || statusLower === 'passed') {
+      passedTrials++
+    } else if (statusLower === 'fail' || statusLower === 'failed') {
+      failedTrials++
+    }
+  }
+
+  const trialCount = results.length
+  if (trialCount === 0 || passedTrials + failedTrials + errorTrials === 0) {
+    return null
+  }
+  return {
+    passedAll: passedTrials === trialCount && errorTrials === 0,
+    passAt1: passedTrials / trialCount,
+  }
+}
+
 function computeCompareRowCrossRunMetrics(
   runs: readonly EvalRunDetail[],
   entriesByRunID: ReadonlyMap<string, EvalCompareCaseEntry>,
@@ -1188,55 +1403,11 @@ function computeCompareRowCrossRunMetrics(
   for (const run of runs) {
     const entry = entriesByRunID.get(run.id)
     if (!entry) continue
-    const tc = entry.evalCase
-    const results = tc.results
-    if (results.length === 0) continue
-
-    const primaryGrader =
-      run.graders[0] ?? results[0]?.grades[0]?.name ?? fallbackGraderName
-
-    let passedTrials = 0
-    let failedTrials = 0
-    let errorTrials = 0
-
-    for (const result of results) {
-      const statusLower = (result.status ?? '').trim().toLowerCase()
-      const resultError =
-        result.hasError ||
-        Boolean(result.errorMessage?.trim()) ||
-        statusLower === 'error' ||
-        statusLower === 'errored' ||
-        statusLower === 'crashed' ||
-        statusLower === 'timeout'
-
-      if (resultError) {
-        errorTrials++
-        continue
-      }
-
-      const matchedGrade = primaryGrader
-        ? result.grades.find(g => g.name === primaryGrader)
-        : result.grades[0]
-
-      if (matchedGrade?.passed === true) {
-        passedTrials++
-      } else if (matchedGrade?.passed === false) {
-        failedTrials++
-      } else if (statusLower === 'pass' || statusLower === 'passed') {
-        passedTrials++
-      } else if (statusLower === 'fail' || statusLower === 'failed') {
-        failedTrials++
-      }
-    }
-
-    const trialCount = results.length
-    if (trialCount > 0 && passedTrials + failedTrials + errorTrials > 0) {
-      evaluatedRuns++
-      if (passedTrials === trialCount && errorTrials === 0) {
-        passedAllRuns++
-      }
-      passAt1Sum += passedTrials / trialCount
-    }
+    const stats = computeRunCasePassStats(run, entry, fallbackGraderName)
+    if (!stats) continue
+    evaluatedRuns++
+    if (stats.passedAll) passedAllRuns++
+    passAt1Sum += stats.passAt1
   }
 
   if (evaluatedRuns === 0) {
@@ -1479,23 +1650,6 @@ export function defaultEvalCompareTreeSort(
   return { key: 'name', direction: 'asc' }
 }
 
-function compareGraderCells(
-  left: EvalGraderCell | undefined,
-  right: EvalGraderCell | undefined,
-  mult: number
-): number {
-  const ls = left?.sortScore ?? null
-  const lr = left?.sortRank ?? null
-  const rs = right?.sortScore ?? null
-  const rr = right?.sortRank ?? null
-  if (lr === null && rr === null) return 0
-  if (lr === null) return 1
-  if (rr === null) return -1
-  if (lr !== rr) return (lr - rr) * mult
-  if (ls !== null && rs !== null && ls !== rs) return (ls - rs) * mult
-  return 0
-}
-
 export function sortCompareRows(
   rows: readonly EvalCompareRow[],
   baseRunID: string,
@@ -1517,7 +1671,7 @@ export function sortCompareRows(
       if (!le && !re) return left.ordinal - right.ordinal
       if (!le) return 1
       if (!re) return -1
-      const cmp = compareGraderCells(le.primaryCell, re.primaryCell, mult)
+      const cmp = compareGraderSortValues(le.primaryCell, re.primaryCell, mult)
       if (cmp !== 0) return cmp
       return left.ordinal - right.ordinal
     }
@@ -1527,7 +1681,7 @@ export function sortCompareRows(
     }
     const lb = left.entriesByRunID.get(baseRunID)
     const rb = right.entriesByRunID.get(baseRunID)
-    const cmp = compareGraderCells(lb?.primaryCell, rb?.primaryCell, 1)
+    const cmp = compareGraderSortValues(lb?.primaryCell, rb?.primaryCell, 1)
     if (cmp !== 0) return cmp
     return left.ordinal - right.ordinal
   })
@@ -2199,32 +2353,6 @@ export function compareColumnOptionsForPicker(
   return options
 }
 
-function compareMetricNullableNumber(
-  left: number | null,
-  right: number | null,
-  mult: number
-): number | null {
-  const l = isFiniteEvalNumber(left) ? left : null
-  const r = isFiniteEvalNumber(right) ? right : null
-  if (l === null && r === null) return 0
-  if (l === null) return 1
-  if (r === null) return -1
-  if (l === r) return 0
-  return (l < r ? -1 : 1) * mult
-}
-
-function compareMetricNullableBigInt(
-  left: bigint | null,
-  right: bigint | null,
-  mult: number
-): number | null {
-  if (left === null && right === null) return 0
-  if (left === null) return 1
-  if (right === null) return -1
-  if (left === right) return 0
-  return (left < right ? -1 : 1) * mult
-}
-
 function sumPresentBigInt(
   row: EvalCompareRow,
   runs: readonly EvalRunDetail[],
@@ -2338,9 +2466,6 @@ export function sortEvalCompareTreeCases(
       if (rankDiff !== 0) return rankDiff
       const ld = lc.deltaValue ?? lc.sortScore ?? 0
       const rd = rc.deltaValue ?? rc.sortScore ?? 0
-      if (lc.status === 'improved' && ld !== rd) {
-        return (rd - ld) * mult
-      }
       if (ld !== rd) {
         return (ld - rd) * mult
       }
@@ -2348,25 +2473,17 @@ export function sortEvalCompareTreeCases(
     }
 
     if (sort.key === 'passPowK') {
-      const cmp = compareMetricNullableNumber(
-        left.passPowK,
-        right.passPowK,
-        mult
-      )
-      if (cmp !== null && cmp !== 0) return cmp
-      const tie = compareMetricNullableNumber(left.passAt1, right.passAt1, mult)
-      return (tie ?? 0) || left.ordinal - right.ordinal
+      const cmp = compareNullableNumbers(left.passPowK, right.passPowK, mult)
+      if (cmp !== 0) return cmp
+      const tie = compareNullableNumbers(left.passAt1, right.passAt1, mult)
+      return tie || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'passAt1') {
-      const cmp = compareMetricNullableNumber(left.passAt1, right.passAt1, mult)
-      if (cmp !== null && cmp !== 0) return cmp
-      const tie = compareMetricNullableNumber(
-        left.passPowK,
-        right.passPowK,
-        mult
-      )
-      return (tie ?? 0) || left.ordinal - right.ordinal
+      const cmp = compareNullableNumbers(left.passAt1, right.passAt1, mult)
+      if (cmp !== 0) return cmp
+      const tie = compareNullableNumbers(left.passPowK, right.passPowK, mult)
+      return tie || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'steps') {
@@ -2374,37 +2491,37 @@ export function sortEvalCompareTreeCases(
         const total = compareRowTopLevelStepCount(r, model.runs)
         return total > 0 ? total : null
       }
-      const cmp = compareMetricNullableNumber(
+      const cmp = compareNullableNumbers(
         rowTotalSteps(left),
         rowTotalSteps(right),
         mult
       )
-      return (cmp ?? 0) || left.ordinal - right.ordinal
+      return cmp || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'duration') {
-      const cmp = compareMetricNullableBigInt(
+      const cmp = compareNullableBigInts(
         sumPresentBigInt(left, model.runs, e => e.duration),
         sumPresentBigInt(right, model.runs, e => e.duration),
         mult
       )
-      return (cmp ?? 0) || left.ordinal - right.ordinal
+      return cmp || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tools') {
       const lMetric = sumPresentToolCalls(left, model.runs)?.total ?? null
       const rMetric = sumPresentToolCalls(right, model.runs)?.total ?? null
-      const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
-      return (cmp ?? 0) || left.ordinal - right.ordinal
+      const cmp = compareNullableNumbers(lMetric, rMetric, mult)
+      return cmp || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tokens') {
-      const cmp = compareMetricNullableBigInt(
+      const cmp = compareNullableBigInts(
         sumPresentBigInt(left, model.runs, e => e.totalTokens),
         sumPresentBigInt(right, model.runs, e => e.totalTokens),
         mult
       )
-      return (cmp ?? 0) || left.ordinal - right.ordinal
+      return cmp || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'cost') {
@@ -2412,8 +2529,8 @@ export function sortEvalCompareTreeCases(
         sumComparableCost(left, model.runs, model.currencyMode)?.total ?? null
       const rMetric =
         sumComparableCost(right, model.runs, model.currencyMode)?.total ?? null
-      const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
-      return (cmp ?? 0) || left.ordinal - right.ordinal
+      const cmp = compareNullableNumbers(lMetric, rMetric, mult)
+      return cmp || left.ordinal - right.ordinal
     }
 
     return left.ordinal - right.ordinal
@@ -2577,6 +2694,118 @@ export function compareRowTopLevelStepCount(
   return totalSteps
 }
 
+/**
+ * Orders sibling runs under a Compare case row by the active column while
+ * pinning the base run first. Preserves input order on ties and metadata sorts.
+ */
+export function sortCompareCaseSiblingRuns(
+  presentRuns: readonly EvalRunDetail[],
+  row: EvalCompareRow,
+  sort: EvalCompareSort,
+  model: EvalCompareModel,
+  displayNames: ReadonlyMap<string, string>
+): EvalRunDetail[] {
+  if (presentRuns.length <= 1 || sort.key.startsWith('meta:')) {
+    return [...presentRuns]
+  }
+  const mult = sort.direction === 'desc' ? -1 : 1
+  const indexed = presentRuns.map((run, originalIndex) => ({
+    run,
+    originalIndex,
+  }))
+  indexed.sort((left, right) => {
+    const leftBase = left.run.id === model.baseRun.id
+    const rightBase = right.run.id === model.baseRun.id
+    if (leftBase !== rightBase) return leftBase ? -1 : 1
+
+    const le = row.entriesByRunID.get(left.run.id)
+    const re = row.entriesByRunID.get(right.run.id)
+    if (!le || !re) return left.originalIndex - right.originalIndex
+
+    if (sort.key === 'name') {
+      const ln = displayNames.get(left.run.id) ?? evalRunDisplayName(left.run)
+      const rn = displayNames.get(right.run.id) ?? evalRunDisplayName(right.run)
+      const cmp = ln.localeCompare(rn, undefined, { numeric: true }) * mult
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key.startsWith('grader:')) {
+      const graderName = sort.key.slice(7)
+      const cmp = compareGraderSortValues(
+        le.graderCells.get(graderName),
+        re.graderCells.get(graderName),
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'passPowK') {
+      const ls = computeCasePassPowKCell(
+        le.evalCase,
+        model.primaryGraderName
+      ).sortScore
+      const rs = computeCasePassPowKCell(
+        re.evalCase,
+        model.primaryGraderName
+      ).sortScore
+      const cmp = compareNullableNumbers(ls, rs, mult)
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'passAt1') {
+      const ls =
+        computeRunCasePassStats(left.run, le, model.primaryGraderName)
+          ?.passAt1 ?? le.primaryCell.sortScore
+      const rs =
+        computeRunCasePassStats(right.run, re, model.primaryGraderName)
+          ?.passAt1 ?? re.primaryCell.sortScore
+      const cmp = compareNullableNumbers(ls, rs, mult)
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'steps') {
+      const cmp = compareNullableNumbers(
+        le.stepCount > 0 ? le.stepCount : null,
+        re.stepCount > 0 ? re.stepCount : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'duration') {
+      const cmp = compareNullableBigInts(le.duration, re.duration, mult)
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tools') {
+      const cmp = compareNullableNumbers(
+        le.toolCallCount > 0 || le.hasToolError ? le.toolCallCount : null,
+        re.toolCallCount > 0 || re.hasToolError ? re.toolCallCount : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'tokens') {
+      const cmp = compareNullableBigInts(le.totalTokens, re.totalTokens, mult)
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    if (sort.key === 'cost') {
+      const comparable = model.currencyMode.kind !== 'mixed'
+      const cmp = compareNullableNumbers(
+        comparable ? le.cost : null,
+        comparable ? re.cost : null,
+        mult
+      )
+      return cmp || left.originalIndex - right.originalIndex
+    }
+
+    return left.originalIndex - right.originalIndex
+  })
+  return indexed.map(item => item.run)
+}
+
 export function buildEvalCompareTreeRows(
   model: EvalCompareModel,
   visibleCases: readonly EvalCompareRow[],
@@ -2584,7 +2813,8 @@ export function buildEvalCompareTreeRows(
   expandedStepRunKeys: ReadonlySet<string>,
   runColors: ReadonlyMap<string, string>,
   theme: string = '',
-  collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET
+  collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET,
+  sort: EvalCompareSort = defaultEvalCompareTreeSort(model)
 ): EvalCompareTreeRow[] {
   const drafts: DraftCompareTreeRow[] = []
   let maxTopLevelSteps = 0
@@ -2598,7 +2828,13 @@ export function buildEvalCompareTreeRows(
 
   for (const row of visibleCases) {
     const caseKey = compareCaseRowID(row.caseID)
-    const presentRuns = model.runs.filter(run => row.entriesByRunID.has(run.id))
+    const presentRuns = sortCompareCaseSiblingRuns(
+      model.runs.filter(run => row.entriesByRunID.has(run.id)),
+      row,
+      sort,
+      model,
+      displayNames
+    )
     const directChildCount = presentRuns.length
     const isCollapsed = directChildCount > 0 && collapsedCaseKeys.has(caseKey)
 
@@ -2879,6 +3115,16 @@ export function buildEvalCompareTreeRows(
         )
       }
 
+      const sortedResults = hasRepeats
+        ? sortEvalCaseResults(
+            results,
+            sort,
+            model.primaryGraderName,
+            runRules ?? new Map(),
+            model.currencyMode
+          )
+        : []
+
       drafts.push({
         id: runKey,
         kind: 'run',
@@ -2908,7 +3154,9 @@ export function buildEvalCompareTreeRows(
         stepsBar: hasRepeats
           ? (() => {
               const runSegments =
-                stepCount > 0 ? buildTrialStepSegments(results, runColor) : []
+                stepCount > 0
+                  ? buildTrialStepSegments(sortedResults, runColor)
+                  : []
               return stepCount > 0 && runSegments.length > 0
                 ? {
                     stepCount,
@@ -2985,8 +3233,7 @@ export function buildEvalCompareTreeRows(
       })
 
       if (runExpanded && hasRepeats) {
-        for (let rIdx = 0; rIdx < results.length; rIdx++) {
-          const res = results[rIdx]!
+        for (const { result: res, originalIndex: rIdx } of sortedResults) {
           const repKey = compareRepeatRowID(row.caseID, run.id, res.id)
           const repStepCount = resultTurnCount(res)
           const repExpanded =

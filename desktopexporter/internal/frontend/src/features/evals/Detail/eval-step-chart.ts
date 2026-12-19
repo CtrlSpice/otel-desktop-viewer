@@ -113,6 +113,8 @@ export type EvalStepChartGroupInput = {
   readonly name: string
   readonly trialLabel?: string | null
   readonly modelLabel?: string | null
+  readonly runModel?: string | null
+  readonly model?: string | null
   readonly isBase: boolean
   readonly color: string
   readonly currency?: string | null
@@ -131,6 +133,7 @@ export type EvalStepChartBar = {
   readonly seriesLabel: string
   readonly rawName: string
   readonly modelLabel: string | null
+  readonly model: string | null
   readonly isBase: boolean
   readonly groupColor: string
   readonly stepID: string
@@ -224,6 +227,7 @@ export type EvalStepCellHoverDetails = {
 export type EvalStepScatterHoverRow = {
   readonly key: string
   readonly label: string
+  readonly model?: string | null
   readonly color: string
   readonly valueText: string
   readonly isError: boolean
@@ -360,6 +364,7 @@ export function buildStepScatterHoverDetails(
     rows.push({
       key: `${bar.groupKey}:${bar.stepID}`,
       label: isCrossRun ? bar.seriesLabel : (bar.trialLabel ?? bar.seriesLabel),
+      model: bar.model,
       color: bar.hasError ? 'var(--color-error)' : bar.groupColor,
       valueText,
       isError: bar.hasError,
@@ -773,6 +778,11 @@ export function buildEvalStepChartModel(
         seriesLabel: formatSeriesLabel(group),
         rawName: group.name,
         modelLabel: group.modelLabel?.trim() || null,
+        model:
+          group.model?.trim() ||
+          group.runModel?.trim() ||
+          group.modelLabel?.trim() ||
+          null,
         isBase: group.isBase,
         groupColor: group.color,
         stepID: step.id,

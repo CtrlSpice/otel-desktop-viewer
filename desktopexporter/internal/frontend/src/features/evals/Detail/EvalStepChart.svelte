@@ -7,11 +7,13 @@
   } from '@/components/shared/Charts/ChartAxisControl.svelte'
   import ChartKeyboardSurface from '@/features/metrics/Charts/ChartKeyboardSurface.svelte'
   import MetricChartPlot from '@/features/metrics/Charts/MetricChartPlot.svelte'
+  import { measureChartAxisGutter } from '@/features/metrics/Charts/chart-axis-gutter'
   import {
     isChartActivationKey,
     orderedCursorCommandForKey,
   } from '@/features/metrics/Charts/chart-keyboard-cursor'
   import { createOrderedChartKeyboardCursor } from '@/features/metrics/Charts/chart-keyboard-state.svelte'
+  import EvalFamilyIcon from '../EvalFamilyIcon.svelte'
   import {
     EVAL_STEP_CHART_METRICS,
     buildStepScatterHoverDetails,
@@ -81,6 +83,7 @@
   const keyboardSurfaceID = `eval-step-chart-keyboard-${safePrefix}`
 
   let parentWidth = $state(0)
+  let yAxisInset = $state<number | null>(null)
   let plotHostEl = $state<HTMLDivElement | undefined>(undefined)
   let chartContext = $state<ChartState<EvalStepScatterPoint> | undefined>(
     undefined
@@ -94,11 +97,16 @@
   let plotWidth = $derived(
     parentWidth > 0 ? Math.max(180, parentWidth) : DEFAULT_PLOT_WIDTH_PX
   )
+  let plotPadding = $derived.by(() => {
+    const left = Math.max(PLOT_PADDING.left, yAxisInset ?? PLOT_PADDING.left)
+    if (left === PLOT_PADDING.left) return PLOT_PADDING
+    return { ...PLOT_PADDING, left }
+  })
   let innerWidth = $derived(
-    Math.max(80, plotWidth - PLOT_PADDING.left - PLOT_PADDING.right)
+    Math.max(1, plotWidth - plotPadding.left - plotPadding.right)
   )
   let innerHeight = $derived(
-    Math.max(40, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
+    Math.max(40, PLOT_HEIGHT - plotPadding.top - plotPadding.bottom)
   )
 
   function sameNumberArray(
@@ -335,8 +343,8 @@
       return directHit
     }
 
-    const plotX = clientX - rect.left - PLOT_PADDING.left
-    const plotY = clientY - rect.top - PLOT_PADDING.top
+    const plotX = clientX - rect.left - plotPadding.left
+    const plotY = clientY - rect.top - plotPadding.top
     if (rect.width > 0) {
       if (
         plotX < -10 ||
@@ -552,12 +560,17 @@
   {/if}
 
   <div class="eval-step-chart__main" bind:clientWidth={parentWidth}>
-    <div class="eval-step-chart__host chart-keyboard-surface-host">
+    <div
+      class="eval-step-chart__host chart-keyboard-surface-host"
+      style:--step-plot-left="{plotPadding.left}px"
+      style:--step-plot-right="{plotPadding.right}px"
+    >
       <!-- Pointer click jumps to any step index 1 .. maxStepCount; ChartKeyboardSurface handles Left/Right/Home/End/Enter -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         bind:this={plotHostEl}
+        use:measureChartAxisGutter={left => (yAxisInset = left)}
         class="eval-step-chart__plot-host"
         style:height="{PLOT_HEIGHT}px"
         style:width="{plotWidth}px"
@@ -570,7 +583,7 @@
           class="eval-step-scatter-plot"
           height={PLOT_HEIGHT}
           width={plotWidth}
-          padding={PLOT_PADDING}
+          padding={plotPadding}
         >
           <ScatterChart
             bind:context={chartContext}
@@ -585,7 +598,7 @@
             {yDomain}
             {xRange}
             {yRange}
-            padding={PLOT_PADDING}
+            padding={plotPadding}
             tooltipContext={TOOLTIP_CONTEXT_CONFIG}
             highlight={false}
             brush={false}
@@ -753,11 +766,12 @@
                       >
                         {#each details.rows as row (row.key)}
                           <dt>
-                            <span
-                              class="eval-dot shrink-0"
-                              style:background-color={row.color}
-                              aria-hidden="true"
-                            ></span>
+                            <EvalFamilyIcon
+                              model={row.model}
+                              color={row.color}
+                              fallbackDot
+                              size={13}
+                            />
                             <span class="eval-step-hover-list__name">
                               {row.label}
                             </span>
@@ -824,8 +838,13 @@
   }
 
   .eval-step-chart__host :global(.chart-keyboard-readout) {
-    left: calc(44px + (100% - 56px) / 2);
-    max-width: calc(100% - 64px);
+    left: calc(
+      var(--step-plot-left) +
+        (100% - var(--step-plot-left) - var(--step-plot-right)) / 2
+    );
+    max-width: calc(
+      100% - var(--step-plot-left) - var(--step-plot-right) - 8px
+    );
   }
 
   .eval-step-chart__plot-host {

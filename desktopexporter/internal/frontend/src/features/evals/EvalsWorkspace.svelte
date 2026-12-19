@@ -278,7 +278,6 @@
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
-  import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import EvalDetails from '@/features/evals/Detail/EvalDetails.svelte'
@@ -292,6 +291,7 @@
   import type { OverviewCompareBaseOption } from './OverviewCompareBasePicker.svelte'
   import EvalDrawerFacetSection from './EvalDrawerFacetSection.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
+  import EvalFamilyIcon from './EvalFamilyIcon.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
   import EvalCompareTree, {
     type EvalCompareRevealSelectionRequest,
@@ -313,7 +313,6 @@
     resolveCompareTargetRunID,
     resolveUniqueEvalRunFallbackNames,
     assignEvalRunColors,
-    EVAL_FAMILY_COLOR_SCOPE,
     swapCompareBase,
     uncheckCompareRun,
     type EvalCompareModel,
@@ -321,6 +320,7 @@
   } from './eval-compare'
   import {
     compareEvalRuns,
+    defaultEvalRunSortDirection,
     evalRunDisplayName,
     evalRunDisplayNames,
     type EvalRunSortColumn,
@@ -1084,12 +1084,7 @@
   let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
   let resolvedRunColors = $derived.by(() => {
     const theme = themeSignal.value
-    const next = assignEvalRunColors(
-      colorOrderRunIDs,
-      theme,
-      modelsByRunID,
-      namesByRunID
-    )
+    const next = assignEvalRunColors(colorOrderRunIDs, theme, modelsByRunID)
     if (
       prevResolvedRunColors &&
       prevResolvedRunColors.size === next.size &&
@@ -1127,25 +1122,48 @@
   })
 
   const hiddenLegendFamilies = new SvelteSet<string>()
+  let hoveredLegendFamilyKey = $state<string | null>(null)
   let lastLegendDatasetScope = ''
+  let lastLegendSliceKey = ''
 
   function clearLegendFilters() {
     hiddenLegendFamilies.clear()
+    hoveredLegendFamilyKey = null
     selectedReasoningLevels.clear()
     selectedPromptVariants.clear()
   }
 
-  function handleLegendFamilyClick(familyKey: string) {
+  function handleLegendFamilyClick(familyKey: string, additive = false) {
     const row = overviewLegendModel.families.find(
       candidate => candidate.key === familyKey
     )
     if (!row || row.disabled) return
     const next = resolveLegendFamilyClick(
-      overviewLegendModel.families.map(candidate => candidate.key),
+      overviewLegendModel.families
+        .filter(candidate => !candidate.disabled)
+        .map(candidate => candidate.key),
       hiddenLegendFamilies,
-      familyKey
+      familyKey,
+      { additive }
     )
+    if (next.has(familyKey) && hoveredLegendFamilyKey === familyKey) {
+      hoveredLegendFamilyKey = null
+    }
     copyStringSet(next, hiddenLegendFamilies)
+  }
+
+  function handleLegendFamilyEnter(row: {
+    readonly key: string
+    readonly disabled: boolean
+  }) {
+    if (row.disabled || hiddenLegendFamilies.has(row.key)) return
+    hoveredLegendFamilyKey = row.key
+  }
+
+  function handleLegendFamilyLeave(familyKey: string) {
+    if (hoveredLegendFamilyKey === familyKey) {
+      hoveredLegendFamilyKey = null
+    }
   }
 
   let overviewCompareBaseOptions = $derived.by(
@@ -1162,7 +1180,7 @@
         const color =
           resolvedRunColors.get(id) ??
           defaultEvalRunColor(id, themeSignal.value, modelsByRunID.get(id))
-        return { id, label, color }
+        return { id, label, color, model: modelsByRunID.get(id) ?? null }
       })
     }
   )
@@ -1175,6 +1193,7 @@
         reasoningLevels: selectedReasoningLevels,
         promptVariants: selectedPromptVariants,
       },
+      runColors: resolvedRunColors,
       theme: themeSignal.value,
     })
   )
@@ -1183,10 +1202,19 @@
     const scopeTitle = overviewDatasetScope.title
     const model = overviewLegendModel
     const loaded = !(listRead.pending && listRead.data === undefined)
+    const sliceKey = JSON.stringify([
+      [...selectedReasoningLevels].sort(),
+      [...selectedPromptVariants].sort(),
+    ])
     untrack(() => {
+      if (sliceKey !== lastLegendSliceKey) {
+        lastLegendSliceKey = sliceKey
+        hoveredLegendFamilyKey = null
+      }
       if (scopeTitle !== lastLegendDatasetScope) {
         lastLegendDatasetScope = scopeTitle
         hiddenLegendFamilies.clear()
+        hoveredLegendFamilyKey = null
         return
       }
       if (!loaded) return
@@ -1199,6 +1227,16 @@
         hiddenLegendFamilies.delete(key)
       }
     })
+  })
+
+  let effectiveHoveredLegendFamilyKey = $derived.by(() => {
+    if (!hoveredLegendFamilyKey) return null
+    if (hiddenLegendFamilies.has(hoveredLegendFamilyKey)) return null
+    const row = overviewLegendModel.families.find(
+      candidate => candidate.key === hoveredLegendFamilyKey
+    )
+    if (!row || row.disabled) return null
+    return hoveredLegendFamilyKey
   })
 
   let isLegendFiltered = $derived(
@@ -2828,9 +2866,11 @@
     column: EvalRunSortColumn,
     direction: EvalSortDirection
   ) {
+    const nextDirection =
+      column !== sortColumn ? defaultEvalRunSortDirection(column) : direction
     sortColumn = column
-    sortDirection = direction
-    persistRunSort(column, direction)
+    sortDirection = nextDirection
+    persistRunSort(column, nextDirection)
   }
 
   function copyStringSet(
@@ -3624,23 +3664,6 @@
               !isVisible}
             class:eval-overview-legend__family-item--disabled={row.disabled}
           >
-            {#if !row.disabled && row.key !== 'family:__other__'}
-              <GraphColorPicker
-                scope={EVAL_FAMILY_COLOR_SCOPE}
-                identity={row.key}
-                label={`Colour for ${row.label}`}
-                color={row.color}
-                compact
-                anchor="inward"
-                tooltipPosition="right"
-              />
-            {:else}
-              <span
-                class="eval-overview-legend__dot"
-                style:background-color={row.color}
-                aria-hidden="true"
-              ></span>
-            {/if}
             <button
               type="button"
               class="eval-overview-legend__family"
@@ -3651,8 +3674,24 @@
               use:floatingTooltip={row.bestScoreText
                 ? `${row.label} · best ${row.bestScoreText}`
                 : row.label}
-              onclick={() => handleLegendFamilyClick(row.key)}
+              onmouseenter={() => handleLegendFamilyEnter(row)}
+              onmouseleave={() => handleLegendFamilyLeave(row.key)}
+              onfocus={() => handleLegendFamilyEnter(row)}
+              onblur={() => handleLegendFamilyLeave(row.key)}
+              onclick={event =>
+                handleLegendFamilyClick(
+                  row.key,
+                  event.metaKey || event.ctrlKey
+                )}
             >
+              <EvalFamilyIcon
+                family={row.label}
+                color={row.color}
+                fallbackDot
+                size={14}
+                class="eval-overview-legend__glyph"
+                dotClass="eval-overview-legend__dot"
+              />
               <span class="eval-overview-legend__name">
                 {row.label}
               </span>
@@ -3700,6 +3739,7 @@
         : null}
       comparedRunIDs={paretoComparedRunIDs}
       {hoveredRunID}
+      hoveredFamilyKey={effectiveHoveredLegendFamilyKey}
       filteredByLegend={isLegendFiltered}
       legend={overviewRuns.length > 0 || Boolean(overviewRead.error)
         ? evalOverviewLegend
@@ -4538,11 +4578,6 @@
     height: 1.25rem;
   }
 
-  .eval-overview-legend__family-item :global(.series-colour-edit) {
-    transition: opacity var(--motion-feedback-duration)
-      var(--motion-settle-easing);
-  }
-
   .eval-overview-legend__family {
     @apply inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-full border-0 bg-transparent text-left font-sans text-xs font-normal;
     column-gap: 0.375rem;
@@ -4560,24 +4595,12 @@
     }
   }
 
-  .eval-overview-legend__family-item--hidden:not(
-      .eval-overview-legend__family-item--disabled
-    )
-    :global(.series-colour-edit),
-  .eval-overview-legend__family-item--hidden:not(
-      .eval-overview-legend__family-item--disabled
-    )
-    .eval-overview-legend__dot,
   .eval-overview-legend__family--hidden:not(:disabled) {
     opacity: 0.48;
   }
 
-  .eval-overview-legend__family-item--disabled .eval-overview-legend__dot,
   .eval-overview-legend__family:disabled {
     opacity: 0.28;
-  }
-
-  .eval-overview-legend__family:disabled {
     cursor: default;
   }
 
@@ -4586,9 +4609,15 @@
     outline-offset: -1px;
   }
 
-  .eval-overview-legend__dot {
+  :global(.eval-overview-legend__dot) {
     @apply size-2 shrink-0 rounded-full;
     margin-inline: 0.375rem;
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
+  }
+
+  :global(.eval-overview-legend__glyph) {
+    margin-inline: 0.1875rem;
     transition: opacity var(--motion-feedback-duration)
       var(--motion-settle-easing);
   }

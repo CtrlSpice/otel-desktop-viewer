@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalParetoChart from './EvalParetoChart.svelte'
+import EvalFamilyIcon, { hasEvalFamilyIcon } from './EvalFamilyIcon.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import EvalRunTree from './EvalRunTree.svelte'
 import EvalAnnotationRows from './Detail/EvalAnnotationRows.svelte'
@@ -16,7 +17,6 @@ import {
   EVAL_FALLBACK_RUN_COLOR_SCOPE,
   EVAL_FAMILY_COLOR_SCOPE,
   evalFamilyColor,
-  evalFamilyColorIdentity,
 } from './eval-compare'
 import {
   EVAL_OVERVIEW_METRIC_HELP,
@@ -783,7 +783,7 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Duration:')).toBeVisible()
     expect(screen.queryByRole('checkbox')).toBeNull()
     const picker = screen.getByRole('button', {
-      name: 'Colour for GPT',
+      name: 'Colour for gpt-5 + desktop-viewer',
     })
     expect(picker).toHaveClass('tooltip-right')
     first.unmount()
@@ -837,7 +837,9 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Recorded:')).toBeVisible()
     expect(screen.queryByText('Duration:')).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Colour for o3' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeVisible()
     second.unmount()
 
     const comparableInCompare = renderWithContexts(EvalRunCard, {
@@ -849,7 +851,7 @@ describe('EvalRunCard', () => {
     })
     expect(
       screen.queryByRole('button', {
-        name: 'Colour for GPT',
+        name: 'Colour for gpt-5 + desktop-viewer',
       })
     ).toBeNull()
     const compareCheckbox = screen.getByRole('checkbox', {
@@ -868,7 +870,9 @@ describe('EvalRunCard', () => {
       checked: false,
       runColor: '#4b7535',
     })
-    expect(screen.queryByRole('button', { name: 'Colour for o3' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeNull()
     const disabledCheckbox = screen.getByRole('checkbox', {
       name: 'o3-mini leaderboard (no shared test cases)',
     })
@@ -908,7 +912,7 @@ describe('EvalRunCard', () => {
     ).toBeNull()
     expect(
       screen.queryByRole('button', {
-        name: 'Colour for GPT',
+        name: 'Colour for gpt-5 + desktop-viewer',
       })
     ).toBeNull()
     const hoverCompareWrap = hoverCompareCard.container.querySelector(
@@ -916,8 +920,10 @@ describe('EvalRunCard', () => {
     )
     expect(hoverCompareWrap).not.toBeNull()
     expect(
-      hoverCompareWrap?.querySelector('.eval-run-card__hover-dot')
-    ).toHaveAttribute('style', expect.stringContaining('background-color'))
+      hoverCompareWrap?.querySelector(
+        '.eval-run-card__hover-glyph svg[color], .eval-run-card__hover-glyph .eval-dot'
+      )
+    ).not.toBeNull()
     const hoverCheckbox = screen.getByRole('checkbox', {
       name: 'Compare gpt-5 + desktop-viewer',
     })
@@ -954,7 +960,9 @@ describe('EvalRunCard', () => {
       screen.queryByRole('button', { name: 'Compare o3-mini leaderboard' })
     ).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Colour for o3' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeVisible()
     expect(document.querySelector('.eval-run-card--dimmed')).toBeNull()
     incompatibleSingleCard.unmount()
 
@@ -1134,7 +1142,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toHaveAttribute('aria-level', '2')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
-    ).toHaveAttribute('aria-posinset', '1')
+    ).toHaveAttribute('aria-posinset', '2')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
     ).toHaveAttribute('aria-setsize', '3')
@@ -1269,15 +1277,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     // Single-Run mode assigns and preserves per-run Madoromi colours in card and overview scatter (even across re-sorting).
     const cardSwatchSelector =
-      '[data-run-id="run-gpt5"] button[aria-label^="Colour for"] span'
+      '[data-run-id="run-gpt5"] button[aria-label^="Colour for"] svg[color], [data-run-id="run-gpt5"] button[aria-label^="Colour for"] span'
+    const readSwatchColor = (el: Element | null): string =>
+      el instanceof SVGElement
+        ? (el.getAttribute('color') ?? '')
+        : el instanceof HTMLElement
+          ? el.style.backgroundColor
+          : ''
     const scatterDotSelector = '[data-scatter-run-id="run-gpt5"]'
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       expect(document.querySelector(cardSwatchSelector)).not.toBeNull()
     })
-    const initialCardColor = (
-      document.querySelector(cardSwatchSelector) as HTMLElement
-    ).style.backgroundColor
+    const initialCardColor = readSwatchColor(
+      document.querySelector(cardSwatchSelector)
+    )
     expect(initialCardColor).toBeTruthy()
     expect(initialCardColor).not.toContain('var(--color-primary)')
 
@@ -1286,22 +1300,23 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(drawerHeader).getByRole('button', { name: 'Sort by: Pass Rate' })
     )
     await fireEvent.click(screen.getByRole('button', { name: 'Dataset' }))
-    expect(
-      (document.querySelector(cardSwatchSelector) as HTMLElement).style
-        .backgroundColor
-    ).toBe(initialCardColor)
+    expect(readSwatchColor(document.querySelector(cardSwatchSelector))).toBe(
+      initialCardColor
+    )
 
-    // Overriding family colour updates Single-Run card swatch and scatter dot immediately.
+    // Overriding per-run colour updates Single-Run card swatch and scatter dot immediately.
     graphColorOverrides.set(
-      EVAL_FAMILY_COLOR_SCOPE,
-      evalFamilyColorIdentity('GPT'),
+      EVAL_FALLBACK_RUN_COLOR_SCOPE,
+      'run-gpt5',
       '#4b7535'
     )
     await waitFor(() => {
-      const swatch = document.querySelector(
-        cardSwatchSelector
-      ) as HTMLElement | null
-      expect(swatch?.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      const swatchColor = readSwatchColor(
+        document.querySelector(cardSwatchSelector)
+      )
+      expect(
+        swatchColor === '#4b7535' || swatchColor === 'rgb(75, 117, 53)'
+      ).toBe(true)
       const scatterDot = document.querySelector(scatterDotSelector)
       if (scatterDot) {
         expect(scatterDot.getAttribute('fill')).toBe('#4b7535')
@@ -1654,7 +1669,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gpt5SingleCard = document.querySelector('[data-run-id="run-gpt5"]')!
     expect(
       within(gpt5SingleCard as HTMLElement).getByRole('button', {
-        name: 'Colour for GPT',
+        name: 'Colour for gpt-5 + desktop-viewer',
       })
     ).toBeVisible()
     expect(
@@ -1669,7 +1684,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeNull()
     expect(
       within(parquetSingleCard as HTMLElement).getByRole('button', {
-        name: 'Colour for o3',
+        name: 'Colour for o3-mini leaderboard',
       })
     ).toBeVisible()
 
@@ -1963,7 +1978,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).not.toBeInTheDocument()
     expect(
       within(claudeCard).getByRole('button', {
-        name: 'Colour for Claude',
+        name: /^Colour for claude/i,
       })
     ).toBeVisible()
     expect(within(claudeCard).queryByRole('checkbox')).toBeNull()
@@ -4597,8 +4612,27 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
 
-    // Direct ON/OFF legend toggle: all start ON; hiding GPT leaves 2 Claude runs keeping Claude family colour.
-    await fireEvent.click(gptBtn)
+    // Hover spotlights the matching family and dims non-matching dots until leave.
+    await fireEvent.mouseEnter(claudeBtn)
+    expect(
+      overviewRegion.querySelector(
+        `[data-scatter-run-id="${gpt5OverviewRun.id}"]`
+      )
+    ).toHaveAttribute('data-dimmed', 'true')
+    expect(
+      overviewRegion.querySelector(
+        `[data-scatter-run-id="${claudeOverviewRun.id}"]`
+      )
+    ).not.toHaveAttribute('data-dimmed', 'true')
+    await fireEvent.mouseLeave(claudeBtn)
+    expect(
+      overviewRegion.querySelector(
+        `[data-scatter-run-id="${gpt5OverviewRun.id}"]`
+      )
+    ).not.toHaveAttribute('data-dimmed', 'true')
+
+    // Plain click isolates Claude (2 runs, keeping Claude family colour on the first).
+    await fireEvent.click(claudeBtn)
     expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
     expect(
@@ -4611,23 +4645,36 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       .querySelector(`[data-scatter-run-id="${cheapRun.id}"]`)
       ?.previousElementSibling?.getAttribute('fill')
     expect(soloClaudeDotFill).toBe(evalFamilyColor('Claude'))
-    expect(soloHaikuDotFill).toBe(evalFamilyColor('Claude'))
+    expect(soloHaikuDotFill).toBeTruthy()
+    expect(soloHaikuDotFill).not.toBe(soloClaudeDotFill)
     expect(
       within(overviewRegion).queryByRole('button', { name: 'Reset' })
     ).toBeNull()
-    await fireEvent.click(claudeBtn)
-    expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
+
+    // Plain click on a hidden family switches isolation to GPT.
+    await fireEvent.click(gptBtn)
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'false')
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
-    ).toHaveLength(0)
-    expect(
-      within(overviewRegion).getByText(
-        'No runs match the active legend filters.'
-      )
-    ).toBeVisible()
+    ).toHaveLength(1)
+
+    // Plain click on the sole visible family resets to show all 3 runs.
     await fireEvent.click(gptBtn)
-    await fireEvent.click(claudeBtn)
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+    ).toHaveLength(3)
+
+    // Cmd/Ctrl-click toggles additively and resets to show all rather than emptying the chart.
+    await fireEvent.click(gptBtn, { metaKey: true })
+    expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+    ).toHaveLength(2)
+    await fireEvent.click(claudeBtn, { ctrlKey: true })
     expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
     expect(
@@ -4642,7 +4689,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       overviewRegion
         .querySelector(`[data-scatter-run-id="${cheapRun.id}"]`)
         ?.previousElementSibling?.getAttribute('fill')
-    ).toBe(evalFamilyColor('Claude'))
+    ).not.toBe(evalFamilyColor('Claude'))
 
     const mainRegion = document.querySelector('.page-layout__region')!
     const drawerSide = document.querySelector<HTMLElement>('.drawer-side')!
@@ -6970,7 +7017,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     // Hovering a scatter dot displays Reasoning when present and omits it when null.
     await waitFor(() => {
-      expect(document.querySelector('.lc-brush-context')).not.toBeNull()
+      expect(
+        document.querySelector(`[data-scatter-run-id="${midRun.id}"]`)
+      ).not.toBeNull()
     })
     const midHit = document.querySelector<Element>(
       `[data-scatter-run-id="${midRun.id}"]`
@@ -8176,8 +8225,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Keyboard ArrowDown onto claude-sonnet switches Detail 1-to-1 to claude-sonnet.
-    await fireEvent.keyDown(o3RunRow, { key: 'ArrowDown' })
+    // With active grader sort ascending (fail before pass), claude-sonnet sorts before o3-mini.
+    // Keyboard ArrowUp from o3-mini switches Detail 1-to-1 to claude-sonnet.
+    await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
     await waitFor(() => {
       expect(
         within(compareDetails).getByRole('button', {
@@ -8194,11 +8244,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Keyboard ArrowUp back to o3, then to Base row uses CompareDetailRunPicker instead of bottom SignalFooter.
+    // Keyboard ArrowDown back to o3, then to Base row uses CompareDetailRunPicker instead of bottom SignalFooter.
     const claudeRunRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-claude"]'
     ) as HTMLElement
-    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowUp' })
+    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowDown' })
     await waitFor(() => {
       expect(
         within(compareDetails).getByRole('button', {
@@ -8207,6 +8257,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
     await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
+    await waitFor(() => {
+      expect(
+        within(compareDetails).getByRole('button', {
+          name: 'Selected model claude-sonnet + viewer',
+        })
+      ).toBeVisible()
+    })
+    await fireEvent.keyDown(claudeRunRow, { key: 'ArrowUp' })
     expect(
       screen.queryByRole('group', { name: 'compared run navigation' })
     ).toBeNull()
@@ -8478,28 +8536,38 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gptCard = document.querySelector<HTMLElement>(
       '[data-run-id="run-gpt-high"]'
     )!
-    const claudeLowDot = claudeCardLow.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    const claudeHighDot = claudeCardHigh.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    const gptDot = gptCard.querySelector<HTMLElement>(
-      '.series-colour-edit span, .eval-run-card__hover-dot'
-    )!
-    expect(claudeLowDot.style.backgroundColor).toBe(
-      claudeHighDot.style.backgroundColor
-    )
-    expect(claudeLowDot.style.backgroundColor).not.toBe(
-      gptDot.style.backgroundColor
-    )
+    const readCardGlyphColor = (card: HTMLElement): string => {
+      const glyph = card.querySelector(
+        '.series-colour-edit svg[color], .series-colour-edit span, .eval-run-card__hover-glyph svg[color], .eval-run-card__hover-glyph .eval-dot'
+      )
+      return glyph instanceof SVGElement
+        ? (glyph.getAttribute('color') ?? '')
+        : glyph instanceof HTMLElement
+          ? glyph.style.backgroundColor
+          : ''
+    }
+    const claudeLowColor = readCardGlyphColor(claudeCardLow)
+    const claudeHighColor = readCardGlyphColor(claudeCardHigh)
+    const gptColor = readCardGlyphColor(gptCard)
+    expect(claudeLowColor).toBeTruthy()
+    expect(claudeLowColor).not.toBe(claudeHighColor)
+    expect(claudeLowColor).not.toBe(gptColor)
     expect(familiesGroup.querySelectorAll('button button')).toHaveLength(0)
     const claudeLegendItem = within(familiesGroup)
       .getByRole('button', { name: /^Claude \[2\]$/ })
       .closest('.eval-overview-legend__family-item')!
-    const claudeLegendDot = claudeLegendItem.querySelector<HTMLElement>(
-      '.series-colour-edit > span, .eval-overview-legend__dot'
-    )!
+    const readClaudeLegendColor = () => {
+      const glyph = claudeLegendItem.querySelector(
+        'svg[color], .eval-overview-legend__dot'
+      )
+      const p = document.createElement('span')
+      if (glyph instanceof SVGElement) {
+        p.style.backgroundColor = glyph.getAttribute('color') ?? ''
+      } else if (glyph instanceof HTMLElement) {
+        p.style.backgroundColor = glyph.style.backgroundColor
+      }
+      return p.style.backgroundColor
+    }
     const readScatterFill = (runID: string) =>
       overviewRegion
         .querySelector<SVGCircleElement>(
@@ -8507,45 +8575,51 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         )
         ?.previousElementSibling?.getAttribute('fill') ?? null
     const probe = document.createElement('span')
+    const claudeCardProbe = document.createElement('span')
+    claudeCardProbe.style.backgroundColor = claudeLowColor
     probe.style.backgroundColor = readScatterFill('run-claude-low') ?? ''
-    expect(claudeLegendDot.style.backgroundColor).toBe(
-      claudeLowDot.style.backgroundColor
+    expect(readClaudeLegendColor()).toBeTruthy()
+    expect(probe.style.backgroundColor).toBe(
+      claudeCardProbe.style.backgroundColor
     )
-    expect(probe.style.backgroundColor).toBe(claudeLowDot.style.backgroundColor)
 
-    // Editing Colour for Claude from Overview legend updates legend dot, scatter dots, and all sibling Claude run cards,
-    // and Reset restores automatic family colour everywhere.
-    const claudeLegendPicker = within(
-      claudeLegendItem as HTMLElement
-    ).getByRole('button', { name: 'Colour for Claude' })
-    const initialClaudeBg = claudeLegendDot.style.backgroundColor
-    const initialClaudeFill = readScatterFill('run-claude-low')
-    await fireEvent.click(claudeLegendPicker)
+    // Editing one Claude run's colour picker updates only that run and its scatter dot,
+    // leaving sibling Claude runs unchanged, and Reset restores automatic colour.
+    const claudeLowPicker = within(claudeCardLow as HTMLElement).getByRole(
+      'button',
+      { name: /Colour for / }
+    )
+    const initialClaudeLowBg = readCardGlyphColor(claudeCardLow)
+    const initialClaudeHighBg = readCardGlyphColor(claudeCardHigh)
+    const initialClaudeLowFill = readScatterFill('run-claude-low')
+    const initialClaudeHighFill = readScatterFill('run-claude-high')
+    await fireEvent.click(claudeLowPicker)
     const claudePopover = document.getElementById(
-      claudeLegendPicker.getAttribute('popovertarget')!
+      claudeLowPicker.getAttribute('popovertarget')!
     )!
     const hexInput = within(claudePopover).getByRole('textbox', {
       name: 'Colour value',
     })
     await fireEvent.input(hexInput, { target: { value: '#4b7535' } })
     await waitFor(() => {
-      expect(claudeLegendDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
-      expect(claudeLowDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
-      expect(claudeHighDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      const updatedLow = readCardGlyphColor(claudeCardLow)
+      expect(
+        updatedLow === '#4b7535' || updatedLow === 'rgb(75, 117, 53)'
+      ).toBe(true)
+      expect(readCardGlyphColor(claudeCardHigh)).toBe(initialClaudeHighBg)
       expect(readScatterFill('run-claude-low')).toBe('#4b7535')
-      expect(readScatterFill('run-claude-high')).toBe('#4b7535')
+      expect(readScatterFill('run-claude-high')).toBe(initialClaudeHighFill)
     })
     await fireEvent.click(
       within(claudePopover).getByRole('button', {
-        name: 'Reset colour for claude to automatic',
+        name: /Reset .* to automatic/i,
       })
     )
     await waitFor(() => {
-      expect(claudeLegendDot.style.backgroundColor).toBe(initialClaudeBg)
-      expect(claudeLowDot.style.backgroundColor).toBe(initialClaudeBg)
-      expect(claudeHighDot.style.backgroundColor).toBe(initialClaudeBg)
-      expect(readScatterFill('run-claude-low')).toBe(initialClaudeFill)
-      expect(readScatterFill('run-claude-high')).toBe(initialClaudeFill)
+      expect(readCardGlyphColor(claudeCardLow)).toBe(initialClaudeLowBg)
+      expect(readCardGlyphColor(claudeCardHigh)).toBe(initialClaudeHighBg)
+      expect(readScatterFill('run-claude-low')).toBe(initialClaudeLowFill)
+      expect(readScatterFill('run-claude-high')).toBe(initialClaudeHighFill)
     })
 
     // Applying Reasoning = high filters BOTH the Evals drawer run list and Overview scatter,
@@ -9619,7 +9693,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toHaveLength(3)
     })
 
-    // In the multi-family dataset view, both Gemini dots start on Gemini family colour.
+    // In the multi-family dataset view, the first Gemini run gets the canonical Gemini colour
+    // and the second Gemini run gets a distinct automatic palette colour.
     const geminiFamilyHex = evalFamilyColor('Gemini').toLowerCase()
     const getNeonHit = () =>
       overviewRegion.querySelector(
@@ -9629,12 +9704,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       overviewRegion.querySelector(
         `[data-scatter-run-id="${geminiHydrogenSummary.id}"]`
       )!
-    expect(
-      getNeonHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
-    ).toBe(geminiFamilyHex)
-    expect(
-      getHydroHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
-    ).toBe(geminiFamilyHex)
+    const neonInitialFill = getNeonHit()
+      .previousElementSibling?.getAttribute('fill')
+      ?.toLowerCase()
+    const hydroInitialFill = getHydroHit()
+      .previousElementSibling?.getAttribute('fill')
+      ?.toLowerCase()
+    expect(neonInitialFill).toBeTruthy()
+    expect(hydroInitialFill).toBeTruthy()
+    expect(neonInitialFill).not.toBe(hydroInitialFill)
+    expect([neonInitialFill, hydroInitialFill]).toContain(geminiFamilyHex)
 
     // Enter single-family Compare between Gemini Neon and Gemini Hydrogen.
     await fireEvent.click(getNeonHit())
@@ -9656,12 +9735,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       expect(
         getNeonHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
-      ).toBe(geminiFamilyHex)
+      ).toBe(neonInitialFill)
       expect(
         getHydroHit()
           .previousElementSibling?.getAttribute('fill')
           ?.toLowerCase()
-      ).toBe(geminiFamilyHex)
+      ).toBe(hydroInitialFill)
       expect(
         overviewRegion.querySelector(
           `.eval-pareto-dot__active-ring[data-scatter-active-ring-run-id="${geminiNeonSummary.id}"]`
@@ -9675,11 +9754,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const baseTrigger = within(compareHeader).getByRole('button', {
       name: `Base ${geminiNeonSummary.name}`,
     })
-    const baseDot = baseTrigger.querySelector(
-      '.eval-overview-base-picker__dot'
-    ) as HTMLElement
-    expect(baseDot).not.toBeNull()
-    expect(baseDot.style.backgroundColor).toBeTruthy()
+    const baseGlyph = baseTrigger.querySelector('svg[color], .eval-dot')
+    expect(baseGlyph).not.toBeNull()
+    const baseProbe = document.createElement('span')
+    baseProbe.style.backgroundColor =
+      baseGlyph instanceof SVGElement
+        ? (baseGlyph.getAttribute('color') ?? '')
+        : ((baseGlyph as HTMLElement)?.style.backgroundColor ?? '')
+    const baseGlyphColor = baseProbe.style.backgroundColor
+    expect(baseGlyphColor).toBeTruthy()
 
     const compareGrid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
@@ -9691,41 +9774,42 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       `tr[data-eval-compare-row-id="run:case-checkout:${geminiHydrogenSummary.id}"] .gutter`
     )
     expect(neonGutter?.getAttribute('style')?.toLowerCase()).toContain(
-      geminiFamilyHex
+      neonInitialFill!
     )
     expect(hydroGutter?.getAttribute('style')?.toLowerCase()).toContain(
-      geminiFamilyHex
+      hydroInitialFill!
     )
 
     const compareDetails = screen.getByRole('region', {
       name: 'Evaluation comparison details',
     })
-    let geminiColorPickers!: HTMLElement[]
+    let neonPicker!: HTMLElement
+    let hydroPicker!: HTMLElement
     await waitFor(() => {
-      geminiColorPickers = within(compareDetails).getAllByRole('button', {
-        name: 'Colour for Gemini',
-      })
-      expect(geminiColorPickers.length).toBeGreaterThanOrEqual(2)
+      neonPicker = within(compareDetails).getAllByRole('button', {
+        name: `Colour for ${geminiNeonSummary.name}`,
+      })[0]!
+      hydroPicker = within(compareDetails).getAllByRole('button', {
+        name: `Colour for ${geminiHydrogenSummary.name}`,
+      })[0]!
+      expect(neonPicker).toBeTruthy()
+      expect(hydroPicker).toBeTruthy()
     })
     expect(
       within(compareDetails).queryByRole('button', {
-        name: `Colour for ${geminiNeonSummary.name}`,
-      })
-    ).toBeNull()
-    expect(
-      within(compareDetails).queryByRole('button', {
-        name: `Colour for ${geminiHydrogenSummary.name}`,
+        name: 'Colour for Gemini',
       })
     ).toBeNull()
     const neonPickerColor = (
-      geminiColorPickers[0]!.querySelector('span') as HTMLElement | null
+      neonPicker.querySelector('span') as HTMLElement | null
     )?.style.backgroundColor
     const hydroPickerColor = (
-      geminiColorPickers[1]!.querySelector('span') as HTMLElement | null
+      hydroPicker.querySelector('span') as HTMLElement | null
     )?.style.backgroundColor
     expect(neonPickerColor).toBeTruthy()
-    expect(hydroPickerColor).toBe(neonPickerColor)
-    expect(baseDot.style.backgroundColor).toBe(neonPickerColor)
+    expect(hydroPickerColor).toBeTruthy()
+    expect(hydroPickerColor).not.toBe(neonPickerColor)
+    expect(baseGlyphColor).toBe(neonPickerColor)
 
     const baseGradeCard = compareDetails.querySelector(
       '.compare-grade-item[data-is-base="true"]'
@@ -10080,7 +10164,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(
       within(stepsHeader).getByRole('button', { name: /steps/i })
     )
-    expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'descending')
 
     const caseRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-row-id="case:case-multi-bar"]'
@@ -10095,16 +10179,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ),
     ]
     expect(trialSegs).toHaveLength(2)
-    expect(trialSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 3 steps')
-    expect(trialSegs[1]).toHaveAttribute(
+    expect(trialSegs[0]).toHaveAttribute(
       'aria-label',
       'Trial 2 · 7 steps (error)'
     )
+    expect(trialSegs[1]).toHaveAttribute('aria-label', 'Trial 1 · 3 steps')
     expect(trialSegs[0]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
     expect(trialSegs[1]!.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
-    expect(trialSegs[1]).toHaveClass('eval-steps-bar__seg--error')
+    expect(trialSegs[0]).toHaveClass('eval-steps-bar__seg--error')
     expect(
-      trialSegs[1]!.querySelectorAll('.eval-steps-bar__tick')
+      trialSegs[0]!.querySelectorAll('.eval-steps-bar__tick')
     ).toHaveLength(1)
     expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
       '10'
@@ -10121,7 +10205,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-2"]'
       )
     ).toBeNull()
-    await fireEvent.click(trialSegs[1]!)
+    await fireEvent.click(trialSegs[0]!)
     const trial1Row = grid.querySelector<HTMLElement>(
       'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-1"]'
     )!
@@ -10702,5 +10786,36 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeVisible()
 
     view.unmount()
+  })
+
+  it('resolves icons for grok, kimi, perplexity/sonar, nova, and phi while rendering fallback dots for icon-less models', () => {
+    for (const model of [
+      'xai/grok-4',
+      'moonshot/kimi-k2',
+      'perplexity/sonar-pro',
+      'sonar-reasoning',
+      'amazon/nova-pro',
+      'microsoft/phi-4',
+    ]) {
+      expect(hasEvalFamilyIcon(model)).toBe(true)
+    }
+
+    for (const model of [
+      'minimax/minimax-m2.5',
+      'zhipu/glm-4.7',
+      'cohere/command-r',
+      'acme/custom-model',
+      null,
+    ]) {
+      expect(hasEvalFamilyIcon(model)).toBe(false)
+      const view = renderWithContexts(EvalFamilyIcon, {
+        model,
+        color: '#68a5d5',
+        fallbackDot: true,
+      })
+      const dot = view.container.querySelector('.eval-dot')
+      expect(dot).not.toBeNull()
+      view.unmount()
+    }
   })
 })

@@ -73,6 +73,7 @@
     columnOptionsForPicker,
     computeTreeAriaPositions,
     defaultEvalTreeSort,
+    defaultEvalTreeSortDirection,
     evalCaseRowID,
     evalColumnOverrideToken,
     evalRepeatRowID,
@@ -302,7 +303,6 @@
     if (run.id !== lastRunID) {
       lastRunID = run.id
       lastHydrationRunRef = run
-      userSort = null
       caseFilter = 'all'
       selectedLocalTags.clear()
       filterHasNote = false
@@ -315,9 +315,16 @@
       collapsedStepKeys.clear()
       pendingBarcodeReveal = null
       const scope = singleRunCollapseScope(run.id)
+      const nextCatalog = buildEvalColumnCatalog(run)
+      const initialSort =
+        userSort !== null &&
+        (userSort.key === 'name' ||
+          nextCatalog.some(col => col.id === userSort?.key))
+          ? userSort
+          : defaultEvalTreeSort(run)
       const sortedInitial = sortEvalCases(
         run.cases,
-        defaultEvalTreeSort(run),
+        initialSort,
         run.graders[0] ?? null
       )
       const defaultCases = hasActiveSearch
@@ -609,7 +616,14 @@
   })
 
   let rows = $derived(
-    buildEvalTreeRows(run, visibleCases, collapsedKeys, currencyMode)
+    buildEvalTreeRows(
+      run,
+      visibleCases,
+      collapsedKeys,
+      currencyMode,
+      runColor,
+      effectiveSort
+    )
   )
 
   let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
@@ -773,7 +787,7 @@
         direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
       }
     } else {
-      userSort = { key, direction: 'asc' }
+      userSort = { key, direction: defaultEvalTreeSortDirection(key) }
     }
   }
 

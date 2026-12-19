@@ -5951,7 +5951,7 @@ describe('EvalCompareDetails', () => {
     )
     await fireEvent.click(
       within(targetGrade).getByRole('button', {
-        name: 'Colour for GPT',
+        name: 'Colour for claude-target',
       })
     )
     expect(onSelectComparedRun).not.toHaveBeenCalled()
@@ -6025,7 +6025,7 @@ describe('EvalCompareDetails', () => {
 
     view.unmount()
 
-    // Fallback no-model runs target Colour for <displayName> while modeled runs target Colour for <family>.
+    // Every run targets Colour for <displayName> independently.
     const noModelRun = makeRun(
       'run-nomodel',
       'custom-unnamed-run',
@@ -6047,7 +6047,7 @@ describe('EvalCompareDetails', () => {
     })
     expect(
       within(fallbackRewardGroup).getByRole('button', {
-        name: 'Colour for GPT',
+        name: 'Colour for gpt-5-base',
       })
     ).toBeInTheDocument()
     expect(

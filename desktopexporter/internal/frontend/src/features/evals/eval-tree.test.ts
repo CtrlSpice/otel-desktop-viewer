@@ -57,6 +57,8 @@ import {
   EMPTY_GRADER_CELL,
   MAX_EXPAND_ALL_STEPS,
   buildEvalColumnCatalog,
+  defaultEvalTreeSortDirection,
+  sortEvalCaseResults,
   buildEvalTreeRows,
   buildRowColumnSpans,
   buildTreeConnectorMeta,
@@ -1363,14 +1365,6 @@ describe('eval-tree unified outline tree calculations', () => {
     })
     expect(mrRows[0]?.stepsBar?.segments).toEqual([
       {
-        id: 'mr-1',
-        stepCount: 61,
-        color: '#68a5d5',
-        hasError: false,
-        errorTicks: [],
-        tooltip: 'Trial 1 · 61 steps',
-      },
-      {
         id: 'mr-2',
         stepCount: 190,
         color: '#68a5d5',
@@ -1386,11 +1380,19 @@ describe('eval-tree unified outline tree calculations', () => {
         ],
         tooltip: 'Trial 2 · 190 steps (error)',
       },
+      {
+        id: 'mr-1',
+        stepCount: 61,
+        color: '#68a5d5',
+        hasError: false,
+        errorTicks: [],
+        tooltip: 'Trial 1 · 61 steps',
+      },
     ])
-    expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
+    expect(mrRows[1]?.stepsBar?.stepCount).toBe(190)
     expect(mrRows[1]?.stepsBar?.maxSteps).toBe(251)
     expect(mrRows[1]?.stepsBar?.rulerMax).toBe(251)
-    expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
+    expect(mrRows[2]?.stepsBar?.stepCount).toBe(61)
     expect(mrRows[2]?.stepsBar?.maxSteps).toBe(251)
     expect(mrRows[2]?.stepsBar?.rulerMax).toBe(251)
 
@@ -3709,5 +3711,91 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       'cyc3-b',
       'cyc3-c',
     ])
+  })
+})
+
+describe('sibling trial sorting', () => {
+  it('defaults numeric magnitude columns to desc and others to asc', () => {
+    expect(defaultEvalTreeSortDirection('steps')).toBe('desc')
+    expect(defaultEvalTreeSortDirection('duration')).toBe('desc')
+    expect(defaultEvalTreeSortDirection('tools')).toBe('desc')
+    expect(defaultEvalTreeSortDirection('tokens')).toBe('desc')
+    expect(defaultEvalTreeSortDirection('cost')).toBe('desc')
+    expect(defaultEvalTreeSortDirection('name')).toBe('asc')
+    expect(defaultEvalTreeSortDirection('grader:reward')).toBe('asc')
+    expect(defaultEvalTreeSortDirection('meta:difficulty')).toBe('asc')
+    expect(defaultEvalTreeSortDirection('passPowK')).toBe('asc')
+    expect(defaultEvalTreeSortDirection('passAt1')).toBe('asc')
+  })
+
+  it('sorts sibling trials by active column with nulls last and preserves Trial N labels', () => {
+    const r1 = makeResult({
+      id: 't1',
+      repeatIndex: 0,
+      duration: 20_000_000_000n,
+      totalTokens: 500n,
+      cost: 0.2,
+      costCurrency: 'USD',
+      steps: [
+        makeStep({ id: 's1', ordinal: 0, name: 'first' }),
+        makeStep({ id: 's2', ordinal: 1, name: 'second' }),
+      ],
+    })
+    const r2 = makeResult({
+      id: 't2',
+      repeatIndex: 1,
+      duration: null,
+      totalTokens: 1_200n,
+      cost: null,
+      costCurrency: 'USD',
+      steps: [],
+    })
+    const r3 = makeResult({
+      id: 't3',
+      repeatIndex: 2,
+      duration: 50_000_000_000n,
+      totalTokens: 200n,
+      cost: 0.05,
+      costCurrency: 'USD',
+      steps: [],
+    })
+    const multiCase = makeCase({ id: 'c-sort', results: [r1, r2, r3] })
+    const run: EvalRunDetail = {
+      ...makeSummary(),
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [multiCase],
+    }
+    const rowsByDuration = buildEvalTreeRows(
+      run,
+      [multiCase],
+      new Set(),
+      { kind: 'single', currency: 'USD' },
+      '#68a5d5',
+      { key: 'duration', direction: 'desc' }
+    )
+    const trialRows = rowsByDuration.filter(row => row.kind === 'repeat')
+    expect(trialRows.map(row => row.label)).toEqual([
+      'Trial 3',
+      'Trial 1',
+      'Trial 2',
+    ])
+    // Steps under Trial 1 stay chronological even when sorting desc.
+    const stepRows = rowsByDuration.filter(row => row.kind === 'step')
+    expect(stepRows.map(row => row.label)).toEqual(['first', 'second'])
+
+    // Name sort keeps trials in original order.
+    const kept = sortEvalCaseResults(
+      [r1, r2, r3],
+      { key: 'name', direction: 'desc' },
+      'reward',
+      new Map(),
+      { kind: 'single', currency: 'USD' }
+    )
+    expect(kept.map(item => item.result.id)).toEqual(['t1', 't2', 't3'])
   })
 })

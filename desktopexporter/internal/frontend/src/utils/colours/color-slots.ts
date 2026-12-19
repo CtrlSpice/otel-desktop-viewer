@@ -239,7 +239,8 @@ function brightAllocator(scope: string): ColorSlotAllocator {
 export function identityColorSlot(
   identity: string,
   scope: string,
-  size: number = SERIES_COLOR_COUNT
+  size: number = SERIES_COLOR_COUNT,
+  extraReserved?: ReadonlySet<number>
 ): number {
   const allocator = allocatorFor(scope, size)
   if (allocator.has(identity)) return allocator.assign(identity)
@@ -247,11 +248,17 @@ export function identityColorSlot(
   // Another tab may have assigned new identities since this registry was read.
   allocator.restore(loadSlots(key, size))
   if (allocator.has(identity)) return allocator.assign(identity)
-  const slot = allocator.assign(
-    identity,
+  const overrideReserved =
     size === SERIES_COLOR_COUNT
       ? graphColorOverrides.reservedSlots(scope)
-      : undefined,
+      : undefined
+  const reserved =
+    extraReserved && extraReserved.size > 0
+      ? new Set([...(overrideReserved ?? []), ...extraReserved])
+      : overrideReserved
+  const slot = allocator.assign(
+    identity,
+    reserved,
     usesBrightRanking(scope, size) ? AUTOMATIC_COLOR_SLOTS : undefined
   )
   persistSlots(key, allocator)
