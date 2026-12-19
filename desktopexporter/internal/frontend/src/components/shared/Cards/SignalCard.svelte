@@ -17,6 +17,10 @@
     wrapTitle?: boolean
     subtitle?: string
     subtitleContent?: Snippet
+    /** Optional 16px leading signal icon gutter so correlated cards share a 24px text spine. */
+    leadingIcon?: Snippet
+    /** Optional glyph centred in the 16px gutter on the subtitle row (e.g. ServiceDot). */
+    subtitleIcon?: Snippet
     /** Date at the bottom-left, after summary content. */
     date?: Snippet
     /** Optional trailing fact on the date row, such as a duration. */
@@ -68,6 +72,8 @@
     wrapTitle = false,
     subtitle,
     subtitleContent,
+    leadingIcon,
+    subtitleIcon,
     date,
     dateEnd,
     timeLayout = 'plain',
@@ -154,6 +160,9 @@
 {#snippet cardContent()}
   <div class="signal-row__identity">
     {@render beforeTitle?.()}
+    {#if leadingIcon}
+      <span class="signal-row__gutter">{@render leadingIcon()}</span>
+    {/if}
     <div
       class="signal-row__header"
       class:signal-row__header--wrap={wrapTitle}
@@ -194,10 +203,17 @@
       {/if}
     </div>
 
-    {#if subtitleContent}
-      {@render subtitleContent()}
-    {:else if subtitle}
-      <div class="signal-row__subtitle" title={subtitle}>{subtitle}</div>
+    {#if subtitleContent || subtitle}
+      {#if leadingIcon && subtitleIcon}
+        <span class="signal-row__gutter" aria-hidden="true">
+          {@render subtitleIcon()}
+        </span>
+      {/if}
+      {#if subtitleContent}
+        {@render subtitleContent()}
+      {:else if subtitle}
+        <div class="signal-row__subtitle" title={subtitle}>{subtitle}</div>
+      {/if}
     {/if}
   </div>
 
@@ -305,6 +321,7 @@
       aria-disabled={disabled || undefined}
       tabindex={disabled ? -1 : undefined}
       class="signal-row {selected ? 'signal-row--selected' : ''}"
+      class:signal-row--leading-icon={Boolean(leadingIcon)}
       data-selected={selected || undefined}
       class:item-state={!disabled}
     >
@@ -315,6 +332,7 @@
       type="button"
       {disabled}
       class="signal-row item-state {selected ? 'signal-row--selected' : ''}"
+      class:signal-row--leading-icon={Boolean(leadingIcon)}
       data-selected={selected || undefined}
       onclick={event => {
         if (
@@ -430,6 +448,35 @@
     @apply flex w-full flex-col gap-0 rounded-xl py-2.5 text-left text-sm;
     padding-inline: var(--pane-inline-inset);
     cursor: pointer;
+  }
+
+  .signal-row--leading-icon {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr);
+    column-gap: var(--header-gap);
+    row-gap: 0;
+    align-items: center;
+  }
+
+  .signal-row--leading-icon > .signal-row__identity,
+  .signal-row--leading-icon > .signal-row__body {
+    display: contents;
+  }
+
+  .signal-row--leading-icon > .signal-row__identity > :global(*),
+  .signal-row--leading-icon > .signal-row__body > :global(*) {
+    grid-column: 2;
+  }
+
+  .signal-row--leading-icon > .signal-row__identity > .signal-row__gutter {
+    grid-column: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    align-self: start;
+    width: 1rem;
+    height: var(--signal-card-row-h);
+    color: var(--color-subtle);
   }
 
   /* Single-line rows: fixed height + flex centering matches detail-cell

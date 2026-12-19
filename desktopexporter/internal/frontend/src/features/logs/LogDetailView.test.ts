@@ -200,44 +200,55 @@ describe('LogDetailView trace correlation', () => {
     ).toHaveLength(1)
   })
 
-  it('places a quiet inline trace link in the Log header instead of a Trace context card', async () => {
+  it('shows a visible Trace context section below the Log header instead of an icon-only header link', async () => {
     const { container } = renderLog(makeLog())
-    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    const region = screen.getByRole('region', { name: 'Trace context' })
     const headings = container.querySelectorAll(
       'summary.detail-bubble__heading'
     )
-    expect(headings).toHaveLength(1)
+    expect(headings).toHaveLength(2)
     expect(headings[0]).toHaveTextContent('Log')
+    expect(headings[1]).toHaveTextContent('Trace context')
     const actions = container.querySelector<HTMLElement>(
       '[data-detail-section="log"] .detail-bubble__action'
     )!
-    const traceLink = await within(actions).findByRole('link', {
+    expect(within(actions).queryAllByRole('link')).toHaveLength(0)
+    const traceLink = await within(region).findByRole('link', {
       name: 'Open span span-xyz in trace trace-abc',
     })
-    expect(traceLink.closest('summary')).toBeNull()
-    expect(traceLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
-    expect(traceLink.textContent?.trim()).toBe('')
+    expect(traceLink).toHaveAttribute(
+      'href',
+      '/traces/trace-abc?start=0&end=1&span=span-xyz'
+    )
+    expect(region.querySelector('[data-field="traceId"]')).toHaveTextContent(
+      'trace-abc'
+    )
+    expect(region.querySelector('[data-field="spanId"]')).toHaveTextContent(
+      'span-xyz'
+    )
     const fields = screen.getByRole('table', { name: 'Log fields' })
     expect(fields.querySelector('[data-field="traceId"]')).toBeNull()
     expect(container.querySelector('.waterfall-view')).toBeNull()
   })
 
-  it('omits the inline trace icon when the log has no trace ID', () => {
+  it('omits Trace context when the log has no trace ID', () => {
     renderLog(makeLog({ traceId: null, spanId: null }))
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
     expect(screen.queryByRole('link', { name: /^Open trace/ })).toBeNull()
   })
 
-  it('keeps the inline header icon linked to the exact correlated span', async () => {
-    renderLog(makeLog())
-    const spanLink = await screen.findByRole('link', {
-      name: 'Open span span-xyz in trace trace-abc',
+  it('links Trace context directly to the trace when span ID is absent', async () => {
+    renderLog(makeLog({ spanId: null }))
+    const region = screen.getByRole('region', { name: 'Trace context' })
+    const traceLink = await within(region).findByRole('link', {
+      name: 'Open trace trace-abc',
     })
-    expect(spanLink).toHaveAttribute(
-      'href',
-      '/traces/trace-abc?start=0&end=1&span=span-xyz'
+    expect(traceLink).toHaveAttribute('href', '/traces/trace-abc?start=0&end=1')
+    expect(region.querySelector('[data-field="traceId"]')).toHaveTextContent(
+      'trace-abc'
     )
+    expect(region.querySelector('[data-field="spanId"]')).toBeNull()
   })
 
   it('drops stale trace state when navigating to the correlated span', async () => {
@@ -255,21 +266,25 @@ describe('LogDetailView trace correlation', () => {
     expect(window.history.length).toBe(historyLength + 1)
   })
 
-  it('hides the inline trace icon cleanly when the trace is unavailable in storage', async () => {
+  it('shows trace unavailable without a link when the trace is missing from storage', async () => {
     getSpanTimings.mockResolvedValue([])
     getTraceSummary.mockResolvedValue(null)
     renderLog(makeLog())
+    const region = screen.getByRole('region', { name: 'Trace context' })
     await waitFor(() => {
-      expect(
-        screen.getByRole('img', { name: 'Trace unavailable' })
-      ).toBeVisible()
+      expect(within(region).getByText('Trace unavailable')).toBeVisible()
     })
-    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
+    expect(within(region).getByText('[unavailable]')).toBeVisible()
+    expect(within(region).queryAllByRole('link')).toHaveLength(0)
   })
 
-  it('renders span id as plain text when trace id is missing', () => {
+  it('renders span id as plain text in Log fields when trace id is missing', () => {
     renderLog(makeLog({ traceId: null }))
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(screen.queryByRole('link', { name: 'span-xyz' })).toBeNull()
-    expect(screen.getByText('span-xyz')).toBeInTheDocument()
+    const fields = screen.getByRole('table', { name: 'Log fields' })
+    expect(fields.querySelector('[data-field="spanId"]')).toHaveTextContent(
+      'span-xyz'
+    )
   })
 })

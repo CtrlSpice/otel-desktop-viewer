@@ -1,10 +1,13 @@
 <script lang="ts">
   import type { SpanTiming, TraceSummary } from '@/types/api-types'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { BarChartHorizontalIcon } from '@hugeicons/core-free-icons'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
+  import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
   import { telemetryAPI } from '@/services/telemetry-service'
   import { createRead } from '@/services/reads'
   import {
@@ -128,6 +131,16 @@
   }
 </script>
 
+{#snippet traceIcon(muted = false)}
+  <span
+    class="signal-row__gutter"
+    class:signal-row__gutter--muted={muted}
+    aria-hidden="true"
+  >
+    <HugeiconsIcon icon={BarChartHorizontalIcon} size={16} strokeWidth={1.5} />
+  </span>
+{/snippet}
+
 {#snippet startDate()}
   {#if start !== undefined}
     <SignalDate label="Start" timestamp={start} />
@@ -209,8 +222,9 @@
     {/if}
 
     {#if !span && !trace && traceMissing}
-      <div class="signal-row signal-row--unavailable">
+      <div class="signal-row signal-row--correlated signal-row--unavailable">
         <div class="signal-row__identity">
+          {@render traceIcon(true)}
           <div class="signal-row__header">
             <span class="signal-row__title-cluster">
               <span class="signal-row__title signal-row__title--muted">
@@ -242,13 +256,14 @@
       </div>
     {:else}
       <a
-        class="signal-row signal-row--link item-state"
+        class="signal-row signal-row--correlated signal-row--link item-state"
         href={linkHref}
         aria-label={linkLabel}
         onclick={event => openTrace(event, linkSelectsSpan)}
       >
         {#if span}
           <div class="signal-row__identity">
+            {@render traceIcon()}
             <div class="signal-row__header">
               <span class="signal-row__title-cluster" title={spanTitle}>
                 <span class="signal-row__title">{spanTitle}</span>
@@ -265,6 +280,11 @@
                 </span>
               {/if}
             </div>
+            {#if serviceName?.trim()}
+              <span class="signal-row__gutter" aria-hidden="true">
+                <ServiceDot service={serviceName} />
+              </span>
+            {/if}
             <div class="signal-row__subrow">
               <span
                 class="truncate text-subtle"
@@ -286,6 +306,7 @@
           </div>
         {:else if trace}
           <div class="signal-row__identity">
+            {@render traceIcon()}
             <div class="signal-row__header">
               <span
                 class="signal-row__title-cluster"
@@ -313,6 +334,11 @@
                 />
               </span>
             </div>
+            {#if serviceName?.trim()}
+              <span class="signal-row__gutter" aria-hidden="true">
+                <ServiceDot service={serviceName} />
+              </span>
+            {/if}
             <div class="signal-row__subrow">
               <span
                 class="truncate text-subtle"
@@ -339,6 +365,7 @@
             </div>
           </div>
         {:else}
+          {@render traceIcon()}
           <div class="signal-row__body">
             <div class="signal-row__id-line">
               {@render idPair('Trace:', 'traceId', traceId)}
@@ -386,6 +413,43 @@
     padding-inline: var(--pane-inline-inset);
     color: inherit;
     text-decoration: none;
+  }
+
+  .signal-row--correlated {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr);
+    column-gap: var(--header-gap);
+    row-gap: 0;
+    align-items: center;
+  }
+
+  .signal-row--correlated > .signal-row__identity,
+  .signal-row--correlated > .signal-row__body {
+    display: contents;
+  }
+
+  .signal-row--correlated > .signal-row__identity > :global(*),
+  .signal-row--correlated > .signal-row__body > :global(*) {
+    grid-column: 2;
+  }
+
+  .signal-row__gutter {
+    grid-column: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    align-self: start;
+    width: 1rem;
+    height: var(--signal-card-row-h);
+    color: var(--color-subtle);
+  }
+
+  .signal-row--correlated > .signal-row__identity > .signal-row__gutter {
+    grid-column: 1;
+  }
+
+  .signal-row__gutter--muted {
+    color: var(--color-muted);
   }
 
   .signal-row--link {

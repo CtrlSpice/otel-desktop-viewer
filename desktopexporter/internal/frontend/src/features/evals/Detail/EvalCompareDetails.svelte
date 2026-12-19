@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { PaintBucketIcon } from '@hugeicons/core-free-icons'
+  import { PaintBucketIcon, TestTube01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
@@ -1221,6 +1221,14 @@
   </span>
 {/snippet}
 
+{#snippet evalIcon()}<HugeiconsIcon
+    icon={TestTube01Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />{/snippet}
+
 <div
   bind:this={panelEl}
   class="eval-compare-details"
@@ -1232,6 +1240,7 @@
       pill
       mode="title"
       title="Details"
+      leading={evalIcon}
       ariaLabel="Evaluation comparison details"
     />
     {#if error}
@@ -1954,6 +1963,7 @@
     {#snippet compareResultsSection()}
       <DetailBubble
         label="Results"
+        icon={evalIcon}
         layoutKey="Results"
         initialOpen={true}
         titleAction={!showPairBubble &&

@@ -87,17 +87,87 @@ describe('EventsPanel selected event', () => {
     expect(table).toBeVisible()
   })
 
-  it('marks only exception events with a Love dot and keeps their title neutral', () => {
+  it('marks only exception events with an error badge dot beside the chevron and aligns metadata in row 2', () => {
     const { container } = renderWithContexts(EventsPanel, {
-      events: [makeEvent('exception', 0n), makeEvent('checkpoint', 1n)],
+      events: [
+        {
+          ...makeEvent('exception', 0n),
+          attributes: [
+            {
+              key: 'exception.message',
+              value: {
+                kind: 'string',
+                value: 'payment declined: card expired',
+              },
+            },
+          ],
+        },
+        makeEvent('checkpoint', 1n),
+      ],
       spanStartTime: 1_000n,
     })
-    const title = screen.getByText('exception')
-    expect(title.parentElement).toHaveClass('text-base-content')
-    expect(title.previousElementSibling).toHaveClass('bg-error', 'size-2')
-    expect(title.previousElementSibling).toHaveAttribute('aria-hidden', 'true')
+    const exceptionCard = screen
+      .getByRole('region', { name: 'Event exception' })
+      .querySelector('button')!
+    expect(exceptionCard).toHaveClass('signal-row--leading-icon')
+    expect(exceptionCard.querySelector('.signal-row__title')).toHaveTextContent(
+      /^exception$/
+    )
+    expect(exceptionCard.querySelector('.signal-row__badge')).toHaveTextContent(
+      '[error]'
+    )
+    expect(
+      exceptionCard.querySelector('.signal-row__badge .bg-error')
+    ).toHaveAttribute('aria-hidden', 'true')
+    expect(
+      exceptionCard.querySelector(
+        '.signal-row__badge .disclosure-card__chevron'
+      )
+    ).not.toBeNull()
+    expect(
+      exceptionCard.querySelector('.event-card__subrow')
+    ).toHaveTextContent('payment declined: card expired')
+    expect(
+      exceptionCard.querySelector('.signal-row__date-end')
+    ).toHaveTextContent('+0 ns')
     expect(container.querySelectorAll('.bg-error')).toHaveLength(1)
     expect(container.querySelector('.text-error, .badge-error')).toBeNull()
     expect(screen.queryByRole('link', { name: 'API deprecation' })).toBeNull()
+  })
+
+  it('shows tool.execution and provenance on row 2 with leading icon and relative offset on row 3', () => {
+    renderWithContexts(EventsPanel, {
+      events: [
+        {
+          name: 'tool.execution',
+          timestamp: 341_000_000n,
+          droppedAttributesCount: 0,
+          attributes: [
+            {
+              key: 'gen_ai.tool.name',
+              value: { kind: 'string', value: 'read_order' },
+            },
+            {
+              key: 'pi.event.timestamp.source',
+              value: { kind: 'string', value: 'toolResult.timestamp' },
+            },
+          ],
+        },
+      ],
+      spanStartTime: 1_000_000n,
+    })
+    const card = screen.getByRole('button')
+    expect(card).toHaveClass('signal-row--leading-icon')
+    expect(card.querySelector('.signal-row__gutter svg')).not.toBeNull()
+    expect(card.querySelector('.signal-row__title')).toHaveTextContent(
+      /^read_order$/
+    )
+    expect(card.querySelector('.event-card__subrow')).toHaveTextContent(
+      /^tool\.execution\s*Pi$/
+    )
+    expect(card.querySelector('.signal-row__date-end')).toHaveTextContent(
+      '+340.000 ms'
+    )
+    expect(card.querySelector('.signal-date')).toHaveTextContent(/^Recorded:/)
   })
 })

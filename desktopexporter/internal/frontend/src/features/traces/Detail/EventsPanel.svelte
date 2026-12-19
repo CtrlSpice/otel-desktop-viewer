@@ -2,13 +2,12 @@
   import { tick } from 'svelte'
   import type { EventData } from '@/types/api-types'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { Flag01Icon } from '@hugeicons/core-free-icons'
-  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
+  import { BarChartHorizontalIcon } from '@hugeicons/core-free-icons'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
-  import { formatTimestamp } from '@/utils/time'
+  import { formatSignedDuration, formatTimestamp } from '@/utils/time'
   import {
     toolEventProvenance,
     toolEventError,
@@ -50,6 +49,12 @@
   {@const message = event.attributes.find(
     attribute => attribute.key === 'exception.message'
   )?.value}
+  {@const messageText =
+    message?.kind === 'string' && message.value ? message.value : undefined}
+  {@const secondaryLabel =
+    messageText ?? (name !== event.name ? event.name : undefined)}
+  {@const hasToolError = toolEventError(event)}
+  {@const hasSubrow = Boolean(secondaryLabel || provenance || hasToolError)}
   <section
     id={`span-event-${index}`}
     class="w-full"
@@ -64,51 +69,62 @@
         event.timestamp.toString(),
       ])}
       title={name}
-      description={message?.kind === 'string' ? message.value : undefined}
+      showChevron
       reveal={selectedEventIndex === index}
     >
-      {#snippet titleContent()}
-        <span
-          class="inline-flex max-w-full flex-wrap items-center gap-x-2 text-base-content"
-        >
-          {#if exception}<span
+      {#snippet leadingIcon()}
+        <HugeiconsIcon
+          icon={BarChartHorizontalIcon}
+          size={16}
+          strokeWidth={1.5}
+          aria-hidden="true"
+        />
+        <span class="sr-only">Span event</span>
+      {/snippet}
+      {#snippet badge()}
+        {#if exception}
+          <span class="badge-count inline-flex items-center gap-2">
+            <span
               class="size-2 shrink-0 rounded-full bg-error"
               aria-hidden="true"
-            ></span>{/if}
-          <span class="truncate">{name}</span>
-          <span
-            class="inline-flex shrink-0 items-center text-muted"
-            use:floatingTooltip={'Span event'}
-          >
-            <HugeiconsIcon
-              icon={Flag01Icon}
-              size={14}
-              strokeWidth={1.5}
-              aria-hidden="true"
-            />
-            <span class="sr-only">Span event</span>
+            ></span>
+            <span>[error]</span>
           </span>
-          {#if provenance}
-            <span class="shrink-0 text-sm text-subtle" aria-hidden="true">
-              ·
-            </span>
-            <span
-              class="shrink-0 text-sm text-secondary"
-              title={provenance.description}
-            >
-              {provenance.source}
-            </span>
-          {/if}
-          {#if toolEventError(event)}<span class="shrink-0 text-sm">
-              · Tool error
-            </span>{/if}
-        </span>
+        {/if}
+      {/snippet}
+      {#snippet subtitleContent()}
+        {#if hasSubrow}
+          <div class="event-card__subrow">
+            {#if secondaryLabel}
+              <span class="min-w-0 truncate text-subtle" title={secondaryLabel}>
+                {secondaryLabel}
+              </span>
+            {/if}
+            {#if hasToolError}
+              <span class="shrink-0 text-subtle">
+                {secondaryLabel ? '· ' : ''}Tool error
+              </span>
+            {/if}
+            {#if provenance}
+              <span
+                class="ml-auto shrink-0 text-secondary"
+                title={provenance.description}
+              >
+                {provenance.source}
+              </span>
+            {/if}
+          </div>
+        {/if}
       {/snippet}
       {#snippet date()}<SignalDate
           label="Recorded"
           timestamp={event.timestamp}
-          relativeTo={spanStartTime}
         />{/snippet}
+      {#snippet dateEnd()}
+        <span class="shrink-0 whitespace-nowrap text-subtle tabular-nums">
+          {formatSignedDuration(event.timestamp - spanStartTime)}
+        </span>
+      {/snippet}
       <table class="detail-fields w-full" aria-label="Event {event.name}">
         <tbody>
           <SpanField
@@ -145,3 +161,13 @@
     </DisclosureSignalCard>
   </section>
 {/each}
+
+<style lang="postcss">
+  @reference "../../../app.css";
+
+  .event-card__subrow {
+    @apply flex min-w-0 items-center text-sm;
+    min-height: var(--signal-card-row-h);
+    gap: var(--header-gap);
+  }
+</style>
