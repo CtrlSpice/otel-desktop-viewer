@@ -87,7 +87,7 @@ describe('service graph layout', () => {
       expect(bounds.left * scale + translate.x).toBeGreaterThanOrEqual(
         32 - 1e-9
       )
-      expect(bounds.top * scale + translate.y).toBeGreaterThanOrEqual(32 - 1e-9)
+      expect(bounds.top * scale + translate.y).toBeCloseTo(32, 6)
       expect(bounds.right * scale + translate.x).toBeLessThanOrEqual(
         viewport.width - 32 + 1e-9
       )
@@ -101,6 +101,7 @@ describe('service graph layout', () => {
     const bounds = { left: 0, right: 600, top: 0, bottom: 200 }
     const viewport = { width: 800, height: 600 }
     const fit = fitServiceGraph(bounds, viewport)
+    expect(fit.translate).toEqual({ x: 100, y: 32 })
     expect(
       constrainServiceGraph(bounds, viewport, fit.scale, fit.translate)
     ).toEqual(fit.translate)

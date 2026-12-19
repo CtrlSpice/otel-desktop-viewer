@@ -148,4 +148,35 @@ describe('OverviewBubbleChart', () => {
     expect(zoomEnd).toBeLessThanOrEqual(11_000)
     expect(zoomEnd).toBeGreaterThan(zoomStart)
   })
+
+  it('extends the horizontal x-axis past the first and last vertical tick lines', () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+      },
+    })
+
+    const horizontalLines = [
+      ...container.querySelectorAll(
+        '.overview-bubble__grid-line:not(.overview-bubble__grid-line--vertical)'
+      ),
+    ]
+    const verticalLines = [
+      ...container.querySelectorAll('.overview-bubble__grid-line--vertical'),
+    ]
+    expect(horizontalLines.length).toBe(2)
+    expect(verticalLines.length).toBeGreaterThanOrEqual(2)
+
+    const firstTickX = Number(verticalLines[0]!.getAttribute('x1'))
+    const lastTickX = Number(
+      verticalLines[verticalLines.length - 1]!.getAttribute('x1')
+    )
+    for (const line of horizontalLines) {
+      expect(Number(line.getAttribute('x1'))).toBeLessThan(firstTickX)
+      expect(Number(line.getAttribute('x2'))).toBeGreaterThan(lastTickX)
+    }
+  })
 })

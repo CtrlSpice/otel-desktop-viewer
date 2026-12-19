@@ -1075,10 +1075,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
     viewport.x + viewport.width / 2,
     0
   )
-  expect((overview.top + overview.bottom) / 2).toBeCloseTo(
-    viewport.y + viewport.height / 2,
-    0
-  )
+  expect(overview.top).toBeCloseTo(viewport.y + 32, 0)
   await apiNode.focus()
   await apiNode.press('Enter')
   await expect(apiNode).toHaveAttribute('aria-pressed', 'true')

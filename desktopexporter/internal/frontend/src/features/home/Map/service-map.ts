@@ -133,7 +133,7 @@ export function fitServiceGraph(bounds: ServiceBounds, viewport: ServiceSize) {
     scale,
     translate: {
       x: (viewport.width - (bounds.left + bounds.right) * scale) / 2,
-      y: (viewport.height - (bounds.top + bounds.bottom) * scale) / 2,
+      y: SERVICE_MAP_PADDING - bounds.top * scale,
     },
   }
 }

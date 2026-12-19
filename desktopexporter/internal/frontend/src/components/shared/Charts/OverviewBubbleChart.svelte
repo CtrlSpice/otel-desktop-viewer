@@ -51,8 +51,8 @@
   const DEFAULT_WIDTH = 560
   const PAD_TOP = 10
   const PAD_BOTTOM = 24
-  const PAD_LEFT = 14
-  const PAD_RIGHT = 14
+  const PAD_LEFT = 24
+  const PAD_RIGHT = 24
   const TOOLTIP_OFFSET_PX = 12
   const TOOLTIP_MARGIN_PX = 8
 
@@ -188,7 +188,13 @@
       const ratio = tickCount === 1 ? 0.5 : i / (tickCount - 1)
       const ms = timeDomain.start + span * ratio
       const x = PAD_LEFT + ratio * innerWidth
-      const anchor = i === 0 ? 'start' : i === tickCount - 1 ? 'end' : 'middle'
+      const anchor = !mediumSpan
+        ? 'middle'
+        : i === 0
+          ? 'start'
+          : i === tickCount - 1
+            ? 'end'
+            : 'middle'
       ticks.push({
         ms,
         x,
@@ -438,16 +444,18 @@
             aria-label={ariaLabel}
           >
             <g class="overview-bubble__grid" aria-hidden="true">
+              {#if mode === 'beeswarm'}
+                <line
+                  x1={0}
+                  x2={effectiveWidth}
+                  y1={centerLineY}
+                  y2={centerLineY}
+                  class="overview-bubble__grid-line"
+                />
+              {/if}
               <line
-                x1={PAD_LEFT}
-                x2={PAD_LEFT + innerWidth}
-                y1={centerLineY}
-                y2={centerLineY}
-                class="overview-bubble__grid-line"
-              />
-              <line
-                x1={PAD_LEFT}
-                x2={PAD_LEFT + innerWidth}
+                x1={0}
+                x2={effectiveWidth}
                 y1={plotBottomY}
                 y2={plotBottomY}
                 class="overview-bubble__grid-line"
@@ -466,9 +474,9 @@
             <!-- Horizontal drag-to-zoom complements keyboard-focusable bubbles and the time picker. -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <rect
-              x={PAD_LEFT}
+              x={0}
               y={PAD_TOP}
-              width={innerWidth}
+              width={effectiveWidth}
               height={innerHeight}
               fill="transparent"
               stroke="none"
