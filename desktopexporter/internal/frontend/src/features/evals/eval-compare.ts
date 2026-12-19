@@ -112,7 +112,7 @@ const CANONICAL_FAMILY_TARGETS: readonly (readonly [string, string])[] = [
   ['command', '#fb7185'],
   ['phi', '#0ea5e9'],
   ['perplexity', '#20b2aa'],
-  ['grok', '#64748b'],
+  ['grok', '#1da1f2'],
   ['o3', '#2dd4bf'],
   ['o4', '#0f766e'],
   ['o1', '#14b8a6'],
