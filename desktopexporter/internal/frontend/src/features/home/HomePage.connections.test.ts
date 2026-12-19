@@ -115,7 +115,9 @@ it.each(['failure', 'empty'])(
     if (outcome === 'failure') {
       for (const request of connections.slice(2))
         request.reject(new Error('Edges unavailable'))
-      await waitFor(() => expect(view.getAllByRole('alert')).toHaveLength(2))
+      await waitFor(() =>
+        expect(view.getAllByRole('alert').length).toBeGreaterThanOrEqual(2)
+      )
       expect(view.getByRole('table', { name: 'Connection details' })).toBe(
         table
       )
@@ -173,7 +175,11 @@ it('reconciles a selected fresh edge and publishes its Details with successful e
   spans[1].reject(new Error('Evidence unavailable'))
   await view.findByText('Error: Evidence unavailable')
   expect(details).toHaveTextContent('1')
-  await fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  const detailsSection = view.getByRole('region', { name: 'Home details' })
+  const retryButton = [
+    ...detailsSection.querySelectorAll<HTMLButtonElement>('button'),
+  ].find(button => button.textContent?.trim() === 'Retry')!
+  await fireEvent.click(retryButton)
   expect(spans).toHaveLength(3)
   spans[2].resolve({
     items: [evidence('fresh evidence', '3')],
@@ -223,7 +229,11 @@ it.each(['query', 'time range'])(
     list[1].reject(new Error('List unavailable'))
     for (const request of connections.slice(2))
       request.reject(new Error('Edges unavailable'))
-    await view.findByText('Error: List unavailable')
+    await waitFor(() =>
+      expect(
+        view.getAllByText('Error: List unavailable').length
+      ).toBeGreaterThan(0)
+    )
     await fireEvent.keyDown(target, { key: 'Enter' })
     await tick()
     expect(

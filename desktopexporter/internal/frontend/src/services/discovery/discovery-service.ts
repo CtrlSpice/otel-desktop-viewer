@@ -6,6 +6,8 @@ import type {
   ServiceConnectionSpan,
   AttributeKey,
   HomeCoveragePage,
+  HomeOverview,
+  HomeOverviewOptions,
 } from './discovery-types'
 import type { QueryNode } from '@/search/model'
 import { fetchArrow } from '../arrow/arrow-fetch'
@@ -137,4 +139,34 @@ export const discoveryAPI = {
     signal?: AbortSignal
   ) =>
     discover<AttributeKey>({ ...options, kind: 'keys' }, attributeKey, signal),
+
+  getHomeOverview: async (
+    options: HomeOverviewOptions = {},
+    signal?: AbortSignal
+  ): Promise<HomeOverview> => {
+    const convert = (query: QueryNode | false | null) =>
+      query ? convertQueryTreeForBackend(query) : query
+    const { queries, ...plainOptions } = options
+    const wireOptions = queries
+      ? {
+          ...plainOptions,
+          queries: {
+            traces: convert(queries.traces),
+            metrics: convert(queries.metrics),
+            logs: convert(queries.logs),
+          },
+        }
+      : plainOptions
+    const raw = await callRPC<HomeOverview>(
+      'getHomeOverview',
+      named({ options: wireOptions }),
+      signal
+    )
+    return {
+      startTime: raw.startTime,
+      endTime: raw.endTime,
+      bucketWidthNs: raw.bucketWidthNs,
+      buckets: Array.isArray(raw.buckets) ? raw.buckets : [],
+    }
+  },
 }

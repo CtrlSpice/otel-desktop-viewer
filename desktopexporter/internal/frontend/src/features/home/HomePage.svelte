@@ -20,21 +20,30 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { Cancel01Icon } from '@hugeicons/core-free-icons'
+  import { Cancel01Icon, ChartScatterIcon } from '@hugeicons/core-free-icons'
   import { createRefreshCoordinator } from '@/services/refresh-coordinator'
   import { createRead } from '@/services/reads'
   import { createPageReadGroup } from '@/contexts/page-read-group.svelte'
   import { getDataChanges } from '@/contexts/data-changes.svelte'
+  import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
+  import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
+  import OverviewBubbleChart, {
+    type OverviewLegendGroup,
+  } from '@/components/shared/Charts/OverviewBubbleChart.svelte'
+  import {
+    nsStringToMs,
+    type OverviewBubbleDatum,
+  } from '@/components/shared/Charts/overview-bubble-layout'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
-  import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
   } from '@/components/shared/Import/IngestionIssues.svelte'
   import HomeSidebar from '@/features/home/HomeSidebar.svelte'
-  import GettingStarted from '@/features/home/GettingStarted.svelte'
+  import Lulu from '@/features/home/Lulu.svelte'
+  import ServiceCard from '@/features/home/Services/ServiceCard.svelte'
   import ServiceTelemetry from '@/features/home/Services/ServiceTelemetry.svelte'
   import ServiceMap from '@/features/home/Map/ServiceMap.svelte'
   import ServiceConnectionDetails from '@/features/home/Map/ServiceConnectionDetails.svelte'
@@ -51,10 +60,16 @@
   import { readRoute, navigateCurrentRoute, subscribeToRoute } from '@/route'
   import { telemetryAPI } from '@/services/telemetry-service'
   import { detailPanel } from '@/state/detail-panel.svelte'
+  import { overviewPreference } from '@/state/overview-preference.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
+  import { formatDateTimeMs } from '@/utils/time'
   import {
     SIGNAL_ORDER,
     serviceIdentity,
     discoverySignalHref,
+    type HomeOverview,
+    type HomeOverviewBucket,
     type ServiceSummary,
     type DiscoveryOptions,
   } from '@/services/discovery/discovery-types'
@@ -66,11 +81,19 @@
   import type { Stats } from '@/types/api-types'
   import type { FieldDefinition } from '@/search/model'
 
+  type HomeBubbleDatum = OverviewBubbleDatum & {
+    bucket: HomeOverviewBucket
+  }
+
   let {
     importContent,
     importFailures = [],
   }: { importContent?: Snippet; importFailures?: readonly ImportFailure[] } =
     $props()
+
+  overviewPreference.syncFromStorage()
+  const overviewOpen = $derived(overviewPreference.open)
+
   const time = getTimeContext()
   const readGroup = createPageReadGroup(() => void load(0, true))
   const listRead = createRead<
@@ -79,6 +102,10 @@
   const pageRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.discoverServices>>
   >({ formatError: String })
+  const overviewRead = createRead<HomeOverview>({
+    group: readGroup,
+    formatError: String,
+  })
   const statsRead = createRead<Stats>({ group: null, formatError: String })
   const navigation = getNavigationCounts()
   const signals = SIGNAL_ORDER
@@ -90,7 +117,26 @@
   let totalServices = $state<number>()
   let initialized = false
   let services = $state<ServiceSummary[]>([])
+  let displayedOverview = $state.raw<HomeOverview | null>(null)
   let mapSelection = $state.raw<MapSelection | null>(null)
+  let hiddenServiceIdentities = $state<ReadonlySet<string>>(new Set())
+  let hoveredServiceIdentity = $state<string | null>(null)
+  let hoveredServiceSource = $state<'chart' | 'map' | 'list' | null>(null)
+
+  function setHoveredService(
+    identity: string | null,
+    source: 'chart' | 'map' | 'list' | null
+  ) {
+    hoveredServiceIdentity = identity
+    hoveredServiceSource = identity ? source : null
+  }
+
+  function isColorPickerTarget(target: EventTarget | null): boolean {
+    return (
+      target instanceof Element &&
+      target.closest('.series-colour-edit, .anchor-popover') !== null
+    )
+  }
   const inspectedService = $derived(
     mapSelection?.kind === 'service' ? mapSelection.service : null
   )
@@ -106,10 +152,12 @@
   let more = $state(false)
   const loaded = $derived(listRead.data !== undefined)
   let revision = $state(0)
+
   function inspect(selection: MapSelection) {
     mapSelection = selection
     detailPanel.setOpen(true)
   }
+
   let range = $state<Pick<DiscoveryOptions, 'startTime' | 'endTime'>>({
     startTime: null,
     endTime: null,
@@ -139,6 +187,105 @@
       : undefined
   )
 
+  const serviceById = $derived.by(() => {
+    const map = new Map<string, ServiceSummary>()
+    for (const service of services) {
+      map.set(serviceIdentity(service), service)
+    }
+    return map
+  })
+
+  const overviewItems = $derived.by((): HomeBubbleDatum[] => {
+    const buckets = displayedOverview?.buckets ?? []
+    const items: HomeBubbleDatum[] = []
+    for (const bucket of buckets) {
+      if (bucket.totalCount <= 0) continue
+      const colorKey = serviceById.get(bucket.serviceIdentity)?.serviceColorKey
+      const label = bucket.serviceName || 'Unnamed service'
+      items.push({
+        id: `${bucket.serviceIdentity}:${bucket.bucketStart}`,
+        groupKey: bucket.serviceIdentity,
+        groupLabel: label,
+        timeMs: nsStringToMs(bucket.bucketStart),
+        count: bucket.totalCount,
+        errorCount: bucket.errorCount,
+        color: traceServiceColor(
+          bucket.serviceName,
+          themeSignal.value,
+          colorKey
+        ),
+        bucket,
+      })
+    }
+    return items
+  })
+
+  const overviewLegendGroups = $derived.by((): OverviewLegendGroup[] => {
+    const grouped = new Map<string, OverviewLegendGroup>()
+    for (const item of overviewItems) {
+      const existing = grouped.get(item.groupKey)
+      if (existing) {
+        existing.count += item.count
+      } else {
+        const colorKey = serviceById.get(item.groupKey)?.serviceColorKey
+        grouped.set(item.groupKey, {
+          key: item.groupKey,
+          label: item.groupLabel,
+          color: item.color,
+          count: item.count,
+          colorIdentity: colorKey,
+        })
+      }
+    }
+    return [...grouped.values()].sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label)
+    )
+  })
+
+  const overviewStartMs = $derived(
+    displayedOverview?.startTime
+      ? nsStringToMs(displayedOverview.startTime)
+      : range.startTime
+        ? nsStringToMs(range.startTime)
+        : null
+  )
+  const overviewEndMs = $derived(
+    displayedOverview?.endTime
+      ? nsStringToMs(displayedOverview.endTime)
+      : range.endTime
+        ? nsStringToMs(range.endTime)
+        : null
+  )
+
+  const servicesBadgeCount = $derived(
+    totalServices ?? (loaded ? services.length : undefined)
+  )
+
+  function loadOverview(
+    nextRange: Pick<DiscoveryOptions, 'startTime' | 'endTime'>,
+    nextQueries: typeof queries
+  ) {
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getHomeOverview(
+          {
+            ...nextRange,
+            queries: nextQueries,
+            targetBuckets: 48,
+          },
+          signal
+        ),
+      value => {
+        displayedOverview = value
+      }
+    )
+  }
+
+  const overviewRefresh = createRefreshCoordinator(() => {
+    if (!initialized) return Promise.resolve()
+    return loadOverview(range, queries)
+  })
+
   const statsRefresh = createRefreshCoordinator(() =>
     statsRead.load(
       signal => telemetryAPI.getStats(signal),
@@ -166,7 +313,14 @@
     )
   )
   const changes = getDataChanges()
-  if (changes) onDestroy(changes.subscribe(() => void statsRefresh.request()))
+  if (changes) {
+    onDestroy(
+      changes.subscribe(() => {
+        void statsRefresh.request()
+        void overviewRefresh.request()
+      })
+    )
+  }
 
   function refresh() {
     void statsRefresh.request()
@@ -205,6 +359,7 @@
       range = nextRange
       queries = options.queries
       revision++
+      void loadOverview(reading.range, reading.queries)
     }
     await (refresh ? listRead : pageRead).load(
       signal => telemetryAPI.discoverServices(options, signal),
@@ -272,6 +427,7 @@
       }
     )
   }
+
   function ensureFields(): Promise<void> {
     if (!fieldRead.pending && !fieldRead.data)
       void fieldRead.load(
@@ -287,6 +443,7 @@
       )
     return fieldRead.completion
   }
+
   async function submit() {
     const text = draft
     await submissionRead.load(async (signal, publish) => {
@@ -309,6 +466,7 @@
       })
     })
   }
+
   $effect(() => {
     void time.selection
     void time.presetAnchor
@@ -321,6 +479,7 @@
       } else void load(0, true)
     })
   })
+
   onMount(() => {
     void statsRefresh.request()
     return subscribeToRoute(() => {
@@ -333,10 +492,13 @@
       void submit()
     })
   })
+
   onDestroy(() => {
+    overviewRefresh.dispose()
     statsRefresh.dispose()
     navigation?.setHomeCounts(null)
   })
+
   function relative(timestamp: bigint | null | undefined) {
     if (timestamp == null) return 'Unavailable'
     const minutes = Math.max(
@@ -345,16 +507,125 @@
     )
     return minutes === 0 ? 'just now' : `${minutes}m ago`
   }
-  function bytes(value: number) {
-    const units = ['bytes', 'KB', 'MB', 'GB', 'TB']
-    let unit = 0
-    while (value >= 1000 && unit < units.length - 1) {
-      value /= 1000
-      unit++
+
+  function handleBubbleClick(datum: HomeBubbleDatum) {
+    const match = serviceById.get(datum.groupKey)
+    if (match) inspect({ kind: 'service', service: match })
+  }
+
+  function handleZoomRange(startMs: number, endMs: number) {
+    if (endMs > startMs) {
+      time.setSelection({ type: 'custom', start: startMs, end: endMs })
     }
-    return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[unit]}`
   }
 </script>
+
+{#snippet navigationLeadingAfter()}
+  <IconButton
+    label="Overview"
+    aria-pressed={overviewOpen}
+    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    onclick={() => overviewPreference.toggle()}
+  >
+    <HugeiconsIcon
+      icon={ChartScatterIcon}
+      size={17}
+      strokeWidth={1.5}
+      class={overviewOpen ? 'text-primary' : undefined}
+      aria-hidden="true"
+    />
+  </IconButton>
+{/snippet}
+
+{#snippet overview()}
+  <OverviewSection open={overviewOpen} ariaLabel="Home overview">
+    <OverviewBubbleChart
+      items={overviewItems}
+      mode="beeswarm"
+      legendGroups={overviewLegendGroups}
+      startMs={overviewStartMs}
+      endMs={overviewEndMs}
+      ariaLabel="Home telemetry overview"
+      emptyMessage="No telemetry in this time range."
+      bind:hiddenGroupKeys={hiddenServiceIdentities}
+      hoveredGroupKey={hoveredServiceIdentity}
+      onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
+      onZoomRange={handleZoomRange}
+      onBubbleClick={handleBubbleClick}
+    >
+      {#snippet leading()}
+        <div class="home-brand">
+          <div class="home-brand__row">
+            <div class="home-brand__lulu"><Lulu /></div>
+            <div class="home-brand__wordmark">
+              <h1 class="home-brand__title">OTel Desktop Viewer</h1>
+              <p class="home-brand__subtitle">We have OpenTelemetry at home</p>
+            </div>
+          </div>
+          {#if importContent}
+            <div class="home-brand__import">
+              {@render importContent()}
+            </div>
+          {/if}
+        </div>
+      {/snippet}
+      {#snippet controls()}
+        {#if overviewRead.error}
+          <div class="flex items-center gap-2 text-xs text-error" role="alert">
+            <span>{overviewRead.error}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs shrink-0 font-normal"
+              onclick={() => void loadOverview(range, queries)}
+            >
+              Retry
+            </button>
+          </div>
+        {/if}
+      {/snippet}
+      {#snippet tooltip(datum)}
+        {@const formatted = formatDateTimeMs(datum.timeMs, time.tz)}
+        {@const bucket = datum.bucket}
+        {@const hasErrors =
+          bucket.errorSpanCount > 0 || bucket.errorLogCount > 0}
+        <div class="home-tooltip__header">
+          <span
+            class="home-tooltip__dot"
+            style:background-color={datum.color}
+            aria-hidden="true"
+          ></span>
+          <span class="min-w-0 truncate">
+            {bucket.serviceName ||
+              'Unnamed service'}{#if bucket.serviceNamespace}<span
+                class="text-subtle"
+              >
+                · {bucket.serviceNamespace}
+              </span>{/if}
+          </span>
+        </div>
+        <div class="text-xs text-subtle tabular-nums">
+          {formatted.dateTime}
+          {formatted.timezone}
+        </div>
+        <div class="text-xs text-base-content tabular-nums">
+          {bucket.traceCount.toLocaleString()}
+          {bucket.traceCount === 1 ? 'trace' : 'traces'} · {bucket.metricDatapointCount.toLocaleString()}
+          {bucket.metricDatapointCount === 1 ? 'metric pt' : 'metric pts'} · {bucket.logCount.toLocaleString()}
+          {bucket.logCount === 1 ? 'log' : 'logs'}
+        </div>
+        {#if hasErrors}
+          <div class="text-xs text-error tabular-nums">
+            {#if bucket.errorSpanCount > 0}{bucket.errorSpanCount.toLocaleString()}
+              {bucket.errorSpanCount === 1
+                ? 'error span'
+                : 'error spans'}{/if}{#if bucket.errorSpanCount > 0 && bucket.errorLogCount > 0}{' · '}{/if}{#if bucket.errorLogCount > 0}{bucket.errorLogCount.toLocaleString()}
+              {bucket.errorLogCount === 1 ? 'error log' : 'error logs'}{/if}
+          </div>
+        {/if}
+      {/snippet}
+    </OverviewBubbleChart>
+  </OverviewSection>
+{/snippet}
 
 {#snippet foundOn()}
   <ServiceTelemetry
@@ -364,6 +635,7 @@
     {revision}
   />
 {/snippet}
+
 {#snippet connectionDetails()}
   {#if mapSelection?.kind === 'connection'}
     <ServiceConnectionDetails
@@ -373,58 +645,113 @@
     />
   {/if}
 {/snippet}
-{#snippet storage()}
-  <DetailBubble label="Storage" initialOpen={false}>
-    <LoadingStatus
-      pending={statsLoading}
-      requestKey={statsRead.requestKey}
-      label="Loading storage information…"
-      class="block px-3 text-subtle"
-    />
-    {#if statsError}<p class="px-3 text-papaya" role="alert">
-        {statsError}{stats ? ' · Showing the last successful reading.' : ''}
-      </p>{/if}
-    {#if stats?.storage}{@const stored = stats.storage}
-      <table class="detail-fields w-full" aria-label="Viewer storage">
-        <tbody>
-          <DetailProperty
-            fieldName="Database"
-            fieldType="string"
-            showType={false}
-            fieldValue="DuckDB · On disk"
-          />
-          <DetailProperty
-            fieldName="Database size"
-            fieldType="uint64"
-            showType={false}
-            fieldValue={String(stored.sizeBytes)}
+
+{#snippet servicesSection()}
+  <DetailBubble
+    label="Services"
+    count={servicesBadgeCount}
+    contained
+    initialOpen={true}
+  >
+    <div class="home-services">
+      <LoadingStatus
+        pending={loading}
+        requestKey={String(requestKey)}
+        label="Loading services…"
+        class="block px-3 text-subtle"
+      />
+      {#if error || pageError}
+        <p class="px-3 text-papaya" role="alert">
+          {[error, pageError].filter(Boolean).join(' · ')}
+        </p>
+      {/if}
+      <div class="home-services__list">
+        {#each services as service (serviceIdentity(service))}
+          {@const identity = serviceIdentity(service)}
+          {@const selected =
+            mapSelection?.kind === 'service' &&
+            serviceIdentity(mapSelection.service) === identity}
+          {@const hidden = hiddenServiceIdentities.has(identity)}
+          {@const dimmed =
+            hidden ||
+            (hoveredServiceIdentity !== null &&
+              hoveredServiceSource !== 'list' &&
+              hoveredServiceIdentity !== identity)}
+          <!-- Hover and focus mirror spotlighting across the chart and map without changing card semantics. -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="home-services__item"
+            class:home-services__item--dimmed={dimmed}
+            data-dimmed={dimmed ? 'true' : undefined}
+            onmouseenter={event => {
+              if (isColorPickerTarget(event.target)) {
+                setHoveredService(null, null)
+              } else {
+                setHoveredService(identity, 'list')
+              }
+            }}
+            onmousemove={event => {
+              if (
+                isColorPickerTarget(event.target) &&
+                hoveredServiceIdentity === identity
+              ) {
+                setHoveredService(null, null)
+              }
+            }}
+            onpointerdown={event => {
+              if (
+                isColorPickerTarget(event.target) &&
+                hoveredServiceIdentity === identity
+              ) {
+                setHoveredService(null, null)
+              }
+            }}
+            onmouseleave={() => {
+              if (hoveredServiceIdentity === identity) {
+                setHoveredService(null, null)
+              }
+            }}
+            onfocusin={event => {
+              if (isColorPickerTarget(event.target)) {
+                setHoveredService(null, null)
+              } else {
+                setHoveredService(identity, 'list')
+              }
+            }}
+            onfocusout={event => {
+              if (
+                hoveredServiceIdentity === identity &&
+                (!(event.relatedTarget instanceof Node) ||
+                  !event.currentTarget.contains(event.relatedTarget))
+              ) {
+                setHoveredService(null, null)
+              }
+            }}
           >
-            {#snippet value()}<span
-                title={`${stored.sizeBytes.toLocaleString()} bytes`}
-              >
-                {bytes(stored.sizeBytes)}
-              </span>{/snippet}
-          </DetailProperty>
-          <DetailProperty
-            fieldName="Retention limit"
-            fieldType="uint64"
-            showType={false}
-            fieldValue={String(stored.maxSizeBytes)}
+            <ServiceCard
+              {service}
+              {selected}
+              onSelect={() => inspect({ kind: 'service', service })}
+            />
+          </div>
+        {/each}
+      </div>
+      {#if more}
+        <div class="home-services__more">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm font-normal"
+            disabled={pageRead.pending}
+            onclick={() => load(offset + 100)}
           >
-            {#snippet value()}<span
-                title={`${stored.maxSizeBytes.toLocaleString()} bytes`}
-              >
-                {stored.maxSizeBytes === 0
-                  ? 'No size limit'
-                  : bytes(stored.maxSizeBytes)}
-              </span>{/snippet}
-          </DetailProperty>
-        </tbody>
-      </table>{:else if !statsLoading && !statsError}<p class="p-3 text-subtle">
-        Storage information unavailable.
-      </p>{/if}
+            Load more
+          </button>
+        </div>
+      {/if}
+    </div>
   </DetailBubble>
 {/snippet}
+
 {#snippet issues()}
   <DetailBubble
     label="Ingestion issues"
@@ -449,24 +776,19 @@
   </DetailBubble>
 {/snippet}
 
-{#snippet guide()}
-  <DetailBubble label="Getting started" contained headerless>
-    <GettingStarted {importContent} />
-  </DetailBubble>
-{/snippet}
-
 <PageLayout
   mainTitle="Service map"
   items={[]}
-  emptyDrawer
   selectedID={null}
   drawerID="signal-drawer"
-  drawerLabel="Home"
+  drawerLabel="Services"
   revealDrawer={window.location.hash === `#${INGESTION_ISSUES_ID}`}
   mainSurface="base"
   onRefresh={refresh}
   loading={listRead.pending}
   loadingRequestKey={String(requestKey)}
+  {navigationLeadingAfter}
+  {overview}
 >
   {#snippet drawerSearch()}
     <form
@@ -506,9 +828,9 @@
   {/snippet}
   {#snippet drawerContent()}
     <HomeSidebar
+      importContent={overviewOpen ? undefined : importContent}
       sections={[
-        { id: 'guide', content: guide },
-        { id: 'storage', content: storage },
+        { id: 'services', content: servicesSection },
         { id: 'issues', content: issues },
       ]}
     />
@@ -530,6 +852,9 @@
       selection={mapSelection}
       onSelect={inspect}
       onUpdateSelection={selection => (mapSelection = selection)}
+      {hoveredServiceIdentity}
+      {hiddenServiceIdentities}
+      onHoverServiceChange={id => setHoveredService(id, id ? 'map' : null)}
     />
   {/snippet}
   {#snippet detail()}
@@ -542,3 +867,61 @@
     />
   {/snippet}
 </PageLayout>
+
+<style lang="postcss">
+  @reference '../../app.css';
+
+  .home-brand {
+    @apply flex min-w-0 flex-col;
+    gap: 0.625rem;
+  }
+  .home-brand__row {
+    @apply flex min-w-0 items-center gap-3;
+  }
+  .home-brand__wordmark {
+    @apply flex min-w-0 flex-col;
+    gap: 0.125rem;
+  }
+  .home-brand__lulu {
+    width: 76px;
+    height: 59px;
+    flex-shrink: 0;
+  }
+  .home-brand__title {
+    @apply whitespace-nowrap font-normal text-base-content;
+    font-size: 1.5rem;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+  }
+  .home-brand__subtitle {
+    @apply text-subtle;
+    font-size: 0.75rem;
+    line-height: 1rem;
+  }
+  .home-brand__import {
+    @apply flex min-w-0;
+  }
+  .home-tooltip__header {
+    @apply flex items-center gap-1.5;
+    margin-bottom: 0.2rem;
+  }
+  .home-tooltip__dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+  .home-services {
+    @apply flex min-h-0 flex-1 flex-col overflow-hidden;
+  }
+  .home-services__list {
+    @apply min-h-0 flex-1 overflow-y-auto py-1;
+  }
+  .home-services__item {
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
+  }
+  .home-services__item--dimmed {
+    opacity: 0.32;
+  }
+  .home-services__more {
+    @apply flex shrink-0 justify-center px-3 py-2;
+  }
+</style>

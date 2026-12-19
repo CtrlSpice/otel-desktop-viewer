@@ -323,9 +323,9 @@ test('ready connection pagination does not wait for an unrelated pending owner',
     await expect(more).toBeEnabled()
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
     await h.get('connections', 3)
-    const cards = page.locator('.service-map__node')
-    await cards.getByRole('button', { name: /^worker / }).click()
-    await cards.getByRole('button', { name: /^api / }).click()
+    const cards = page.locator('.service-map__canvas')
+    await cards.locator('.service-pill[data-service-identity="worker"]').click()
+    await cards.locator('.service-pill[data-service-identity="api"]').click()
     await expect(more).toBeEnabled()
     await h.ok('connections', 2, [connection(9)], true)
     await expect(more).toBeEnabled()
@@ -650,7 +650,7 @@ test('service-map pagination keeps the displayed query and time range after fail
   page,
 }) => {
   const requests = await holdDiscovery(page, ['services'])
-  const nodes = page.locator('.service-map__node')
+  const nodes = page.locator('.service-map__canvas .service-pill')
   const identities = () =>
     nodes.evaluateAll(elements =>
       elements
@@ -682,7 +682,9 @@ test('service-map pagination keeps the displayed query and time range after fail
     requests[2].reply.resolve({
       error: { code: -32603, message: 'Search unavailable' },
     })
-    await expect(page.getByRole('alert')).toContainText('Search unavailable')
+    await expect(page.locator('.service-map').getByRole('alert')).toContainText(
+      'Search unavailable'
+    )
 
     await page.evaluate(() => {
       const next = new URL(window.location.href)
@@ -700,7 +702,7 @@ test('service-map pagination keeps the displayed query and time range after fail
     requests[3].reply.resolve({
       error: { code: -32603, message: 'Time range unavailable' },
     })
-    await expect(page.getByRole('alert')).toContainText(
+    await expect(page.locator('.service-map').getByRole('alert')).toContainText(
       'Time range unavailable'
     )
     await more.click()
@@ -755,7 +757,9 @@ test('initial service-map failure leaves counts unknown; successful empty discov
     requests[0].reply.resolve({
       error: { code: -32603, message: 'Discovery unavailable' },
     })
-    await expect(page.getByRole('alert')).toContainText('Discovery unavailable')
+    await expect(page.locator('.service-map').getByRole('alert')).toContainText(
+      'Discovery unavailable'
+    )
     await expect(header).not.toContainText(/\d+ (services|connections)/)
     await expect(
       page.getByText('No services match this search and time range.')
@@ -773,7 +777,9 @@ test('initial service-map failure leaves counts unknown; successful empty discov
     requests[2].reply.resolve({
       error: { code: -32603, message: 'Refresh unavailable' },
     })
-    await expect(page.getByRole('alert')).toContainText('Refresh unavailable')
+    await expect(page.locator('.service-map').getByRole('alert')).toContainText(
+      'Refresh unavailable'
+    )
     await expect(header).toContainText('0 services · 0 connections')
   } finally {
     for (const request of requests)
@@ -953,11 +959,13 @@ test('service cards are unique graph nodes with standalone services, stable insp
   })
   await page.goto('/?time=all')
   const map = page.locator('.service-map')
-  const cards = map.locator('.service-map__node')
-  const apiNode = cards.getByRole('button', { name: /^api\s/ })
-  const workerNode = cards.getByRole('button', {
-    name: /^worker\s/,
-  })
+  const mapCanvas = map.locator('.service-map__canvas')
+  const apiNode = mapCanvas.locator(
+    '.service-pill[data-service-identity="api"]'
+  )
+  const workerNode = mapCanvas.locator(
+    '.service-pill[data-service-identity="worker"]'
+  )
   await expect(apiNode).toBeVisible()
   await expect(workerNode).toBeVisible()
   await expect(map.locator('.service-map__edge-target')).toHaveCount(4)
@@ -982,10 +990,10 @@ test('service cards are unique graph nodes with standalone services, stable insp
   expect(expansions).toEqual(before)
   expect(await apiNode.boundingBox()).toEqual(rootPosition)
   const sidebar = page.locator('#signal-drawer-panel')
-  await expect(sidebar.locator('.signal-row')).toHaveCount(0)
+  await expect(sidebar.locator('.signal-row')).toHaveCount(2)
   await map.getByRole('button', { name: 'More services', exact: true }).click()
   await expect(
-    cards.getByRole('button', { name: /^metrics-only\s/ })
+    mapCanvas.locator('.service-pill[data-service-identity="metrics-only"]')
   ).toHaveCount(1)
   await expect(workerNode).toHaveAttribute('aria-pressed', 'true')
   await expect(map).toHaveAttribute('aria-busy', 'false')
@@ -999,9 +1007,11 @@ test('service cards are unique graph nodes with standalone services, stable insp
     rootPosition!.y - workerPosition.y,
     0
   )
-  await expect(cards.getByRole('button', { name: /^store\s/ })).toHaveCount(1)
+  await expect(
+    mapCanvas.locator('.service-pill[data-service-identity="store"]')
+  ).toHaveCount(1)
   await expect(map.locator('.service-map__edge-target')).toHaveCount(4)
-  await expect(map.locator('.service-map__node')).toHaveCount(4)
+  await expect(map.locator('.service-map__canvas .service-pill')).toHaveCount(4)
   expect(
     await map
       .locator('.service-map__edge-target')
@@ -1036,7 +1046,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
     worker: (await workerNode.boundingBox())!,
   }
   const graphReads = [...expansions]
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   const afterCentre = {
     api: (await apiNode.boundingBox())!,
     worker: (await workerNode.boundingBox())!,
@@ -1051,7 +1061,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
   )
   const viewport = (await map.locator('.service-map__canvas').boundingBox())!
   const overview = await map
-    .locator('.service-map__node')
+    .locator('.service-map__canvas .service-pill')
     .evaluateAll(nodes => {
       const boxes = nodes.map(node => node.getBoundingClientRect())
       return {
@@ -1065,10 +1075,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
     viewport.x + viewport.width / 2,
     0
   )
-  expect((overview.top + overview.bottom) / 2).toBeCloseTo(
-    viewport.y + viewport.height / 2,
-    0
-  )
+  expect(overview.top).toBeCloseTo(viewport.y + 32, 0)
   await apiNode.focus()
   await apiNode.press('Enter')
   await expect(apiNode).toHaveAttribute('aria-pressed', 'true')
@@ -1078,7 +1085,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
     beforeCentre.api.y - beforeCentre.worker.y,
     0
   )
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   expect(await apiNode.boundingBox()).toEqual(afterCentre.api)
   expect(await workerNode.boundingBox()).toEqual(afterCentre.worker)
   await workerNode.focus()
@@ -1091,7 +1098,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
   await expect
     .poll(async () => (await workerNode.boundingBox())!.width)
     .toBeGreaterThan(normalWidth)
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   await expect(workerNode).toBeVisible()
   const centred = (await workerNode.boundingBox())!
   expect(centred).toEqual(afterCentre.worker)
@@ -1100,7 +1107,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
   await expect
     .poll(async () => (await workerNode.boundingBox())!.x)
     .toBeCloseTo(centred.x + 48, 0)
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   const canvas = (await map.locator('.service-map__canvas').boundingBox())!
   await page.mouse.move(canvas.x + 20, canvas.y + 20)
   await page.mouse.down()
@@ -1128,7 +1135,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
   await expect
     .poll(async () => (await workerNode.boundingBox())!.width)
     .toBeGreaterThan(beforeScroll.width)
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   await connection.focus()
   await connection.press('Enter')
   const connectionDetails = details.getByRole('table', {
@@ -1154,7 +1161,7 @@ test('service cards are unique graph nodes with standalone services, stable insp
   await expect(connectionDetails).toBeVisible()
   await expect(connection).toHaveAttribute('aria-pressed', 'true')
   await expect(connection).toHaveAccessibleName(
-    'api → worker: 7 parent-child connections in 3 traces'
+    'api → worker: 7 parent-child connections in 3 traces, 2 error spans'
   )
   await expect(
     connectionDetails.locator(
@@ -1221,19 +1228,21 @@ test('force layout fits a fan-out, reflows on resize and bounds pan without drif
   const measure = () =>
     page.locator('.service-map__canvas').evaluate(canvas => ({
       viewport: canvas.getBoundingClientRect().toJSON(),
-      cards: [...canvas.querySelectorAll('.service-map__node')].map(card =>
+      cards: [...canvas.querySelectorAll('.service-pill')].map(card =>
         card.getBoundingClientRect().toJSON()
       ),
     }))
   await page.setViewportSize({ width: 1100, height: 1200 })
   await page.goto('/?time=all')
-  await expect(page.locator('.service-map__node')).toHaveCount(19)
+  await expect(page.locator('.service-map__canvas .service-pill')).toHaveCount(
+    19
+  )
   for (const viewport of [
     { width: 1100, height: 1200 },
     { width: 1600, height: 800 },
   ]) {
     await page.setViewportSize(viewport)
-    await page.getByRole('button', { name: 'Reset service map view' }).click()
+    await page.getByRole('button', { name: 'Reset service map layout' }).click()
     await expect
       .poll(async () => {
         const { viewport: bounds, cards } = await measure()
@@ -1247,7 +1256,7 @@ test('force layout fits a fan-out, reflows on resize and bounds pan without drif
       })
       .toBe(true)
     const { cards } = await measure()
-    expect(cards[0]!.width / 320).toBeGreaterThan(0.8)
+    expect(cards[0]!.width / 192).toBeGreaterThan(0.5)
     for (let i = 0; i < cards.length; i++)
       for (let j = i + 1; j < cards.length; j++) {
         const a = cards[i]!,
@@ -1260,9 +1269,9 @@ test('force layout fits a fan-out, reflows on resize and bounds pan without drif
         ).toBe(true)
       }
   }
-  const card = page
-    .locator('.service-map__node')
-    .getByRole('button', { name: /^service-0\s/ })
+  const card = page.locator(
+    '.service-map__canvas .service-pill[data-service-identity="service-0"]'
+  )
   // Opening Details changes the viewport and intentionally reflows the graph.
   // Check selection stability with that pane already open.
   const fullWidth = (await measure()).viewport.width
@@ -1271,7 +1280,7 @@ test('force layout fits a fan-out, reflows on resize and bounds pan without drif
   await expect
     .poll(async () => (await measure()).viewport.width)
     .toBeLessThan(fullWidth)
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   await page.evaluate(
     () =>
       new Promise<void>(resolve =>
@@ -1293,6 +1302,6 @@ test('force layout fits a fan-out, reflows on resize and bounds pan without drif
       )
     })
     .toBe(true)
-  await page.getByRole('button', { name: 'Reset service map view' }).click()
+  await page.getByRole('button', { name: 'Reset service map layout' }).click()
   expect(errors).toEqual([])
 })

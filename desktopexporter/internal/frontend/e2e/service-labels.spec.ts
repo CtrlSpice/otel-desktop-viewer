@@ -66,7 +66,7 @@ test('bounded service labels keep exact references and load complete text only f
   })
   await page.goto('/?time=all')
   await page
-    .locator(`[data-service-identity="${ref}"] button.signal-row`)
+    .locator(`.service-map__canvas button[data-service-identity="${ref}"]`)
     .click()
   await page
     .getByRole('button', { name: 'Service labels', exact: true })

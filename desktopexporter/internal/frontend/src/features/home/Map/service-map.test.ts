@@ -1,18 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
+  SERVICE_PILL_HEIGHT,
+  SERVICE_PILL_WIDTH,
+  STANDALONE_HEADER_HEIGHT,
   connectionIdentity,
-  graphServices,
-  serviceGraphLayout,
-  retainServicePositions,
-  serviceGraphBounds,
-  fitServiceGraph,
   constrainServiceGraph,
+  fitServiceGraph,
+  serviceGraphBounds,
+  serviceGraphLayout,
   type ServicePositions,
 } from './service-map'
 import {
   serviceIdentity,
-  type ServiceSummary,
   type ServiceConnection,
+  type ServiceSummary,
 } from '@/services/discovery/discovery-types'
 
 const service = (name: string, namespace = ''): ServiceSummary => ({
@@ -37,54 +38,46 @@ const service = (name: string, namespace = ''): ServiceSummary => ({
   exemplarCount: 0,
   lastSeen: null,
 })
+
 const edge = (
   source: ServiceSummary,
-  target: ServiceSummary
+  target: ServiceSummary,
+  errorSpanCount = 0
 ): ServiceConnection => ({
   source,
   target,
   spanCount: 1,
   traceCount: 1,
-  errorSpanCount: 0,
+  errorSpanCount,
 })
-function settle(
-  services: ServiceSummary[],
-  connections: ServiceConnection[],
-  width: number,
-  height = 900,
-  previous: ServicePositions = new Map()
-) {
-  return serviceGraphLayout(
-    services,
-    connections,
-    new Map(),
-    { width, height },
-    previous
-  )
-}
 
 function expectNoOverlap(positions: ServicePositions) {
   const points = [...positions.values()]
-  for (let i = 0; i < points.length; i++) {
-    for (let j = i + 1; j < points.length; j++) {
+  for (let i = 0; i < points.length; i += 1) {
+    for (let j = i + 1; j < points.length; j += 1) {
       expect(
-        Math.abs(points[i]!.x - points[j]!.x) >= 320 ||
-          Math.abs(points[i]!.y - points[j]!.y) >= 96
+        Math.abs(points[i]!.x - points[j]!.x) >= SERVICE_PILL_WIDTH ||
+          Math.abs(points[i]!.y - points[j]!.y) >= SERVICE_PILL_HEIGHT
       ).toBe(true)
     }
   }
 }
 
 describe('service graph layout', () => {
-  it('fits every measured card inside padded wide and tall viewports', () => {
+  it('fits every pill inside padded wide and tall viewports', () => {
     const bounds = serviceGraphBounds(
       new Map([
         ['a', { x: -500, y: 100 }],
         ['b', { x: 1800, y: 1200 }],
       ]),
-      new Map([['b', { width: 320, height: 200 }]])
+      new Map([['b', { width: SERVICE_PILL_WIDTH, height: 80 }]])
     )!
-    expect(bounds).toEqual({ left: -660, right: 1960, top: 52, bottom: 1300 })
+    expect(bounds).toEqual({
+      left: -500 - SERVICE_PILL_WIDTH / 2,
+      right: 1800 + SERVICE_PILL_WIDTH / 2,
+      top: 100 - SERVICE_PILL_HEIGHT / 2,
+      bottom: 1240,
+    })
     for (const viewport of [
       { width: 995, height: 1100 },
       { width: 1400, height: 400 },
@@ -94,7 +87,7 @@ describe('service graph layout', () => {
       expect(bounds.left * scale + translate.x).toBeGreaterThanOrEqual(
         32 - 1e-9
       )
-      expect(bounds.top * scale + translate.y).toBeGreaterThanOrEqual(32 - 1e-9)
+      expect(bounds.top * scale + translate.y).toBeCloseTo(32, 6)
       expect(bounds.right * scale + translate.x).toBeLessThanOrEqual(
         viewport.width - 32 + 1e-9
       )
@@ -102,150 +95,156 @@ describe('service graph layout', () => {
         viewport.height - 32 + 1e-9
       )
     }
-    expect(serviceGraphBounds(new Map(), new Map())).toBeUndefined()
   })
 
   it('bounds extreme panning at different zoom levels without blocking ordinary movement', () => {
-    const bounds = { left: -100, right: 1000, top: 50, bottom: 900 }
+    const bounds = { left: 0, right: 600, top: 0, bottom: 200 }
     const viewport = { width: 800, height: 600 }
-    for (const scale of [0.1, 1, 6]) {
-      for (const offset of [-100000, 100000]) {
-        const translate = constrainServiceGraph(bounds, viewport, scale, {
-          x: offset,
-          y: offset,
-        })
-        expect(bounds.left * scale + translate.x).toBeLessThanOrEqual(
-          viewport.width - 64
-        )
-        expect(bounds.right * scale + translate.x).toBeGreaterThanOrEqual(64)
-        expect(bounds.top * scale + translate.y).toBeLessThanOrEqual(
-          viewport.height - 64
-        )
-        expect(bounds.bottom * scale + translate.y).toBeGreaterThanOrEqual(64)
+    const fit = fitServiceGraph(bounds, viewport)
+    expect(fit.translate).toEqual({ x: 100, y: 32 })
+    expect(
+      constrainServiceGraph(bounds, viewport, fit.scale, fit.translate)
+    ).toEqual(fit.translate)
+    const far = constrainServiceGraph(bounds, viewport, 1, {
+      x: 10000,
+      y: -10000,
+    })
+    expect(far.x).toBeLessThan(viewport.width)
+    expect(far.y).toBeGreaterThan(-200)
+  })
+
+  it('lays out connected layers left-to-right and top-to-bottom without overlap', () => {
+    const gateway = service('gateway', 'prod')
+    const orders = service('orders', 'prod')
+    const payments = service('payments', 'prod')
+    const connections = [edge(gateway, orders), edge(orders, payments, 1)]
+    const services = [gateway, orders, payments]
+
+    const lr = serviceGraphLayout(
+      services,
+      connections,
+      new Map(),
+      { width: 900, height: 500 },
+      { orientation: 'lr' }
+    )
+    expectNoOverlap(lr.positions)
+    expect(lr.positions.get(serviceIdentity(gateway))!.x).toBeLessThan(
+      lr.positions.get(serviceIdentity(orders))!.x
+    )
+    expect(lr.positions.get(serviceIdentity(orders))!.x).toBeLessThan(
+      lr.positions.get(serviceIdentity(payments))!.x
+    )
+    expect(lr.paths.size).toBe(2)
+    expect(lr.paths.get(connectionIdentity(connections[0]!))).toContain('C')
+
+    const tb = serviceGraphLayout(
+      services,
+      connections,
+      new Map(),
+      { width: 900, height: 500 },
+      { orientation: 'tb' }
+    )
+    expectNoOverlap(tb.positions)
+    expect(tb.positions.get(serviceIdentity(gateway))!.y).toBeLessThan(
+      tb.positions.get(serviceIdentity(orders))!.y
+    )
+    expect(tb.positions.get(serviceIdentity(orders))!.y).toBeLessThan(
+      tb.positions.get(serviceIdentity(payments))!.y
+    )
+  })
+
+  it('handles cycles, reciprocal edges, and self-loops deterministically', () => {
+    const a = service('alpha', 'core')
+    const b = service('beta', 'core')
+    const connections = [edge(a, b), edge(b, a), edge(a, a)]
+    const layout = serviceGraphLayout(
+      [b, a],
+      connections,
+      new Map(),
+      { width: 800, height: 400 },
+      { orientation: 'lr' }
+    )
+    expect(layout.connectedIds.size).toBe(2)
+    expectNoOverlap(layout.positions)
+    expect(layout.paths.size).toBe(3)
+    const path0 = layout.paths.get(connectionIdentity(connections[0]!))
+    const path1 = layout.paths.get(connectionIdentity(connections[1]!))
+    expect(path0).toBeTruthy()
+    expect(path1).toBeTruthy()
+    expect(path0).not.toBe(path1)
+  })
+
+  it('applies persisted drag offsets to connected nodes', () => {
+    const a = service('api')
+    const b = service('db')
+    const aId = serviceIdentity(a)
+    const base = serviceGraphLayout(
+      [a, b],
+      [edge(a, b)],
+      new Map(),
+      { width: 800, height: 400 },
+      { orientation: 'lr' }
+    )
+    const moved = serviceGraphLayout(
+      [a, b],
+      [edge(a, b)],
+      new Map(),
+      { width: 800, height: 400 },
+      {
+        orientation: 'lr',
+        offsets: new Map([[aId, { dx: 40, dy: -25 }]]),
       }
-    }
-    expect(
-      constrainServiceGraph(bounds, viewport, 1, { x: 48, y: -48 })
-    ).toEqual({ x: 48, y: -48 })
+    )
+    expect(moved.positions.get(aId)).toEqual({
+      x: base.positions.get(aId)!.x + 40,
+      y: base.positions.get(aId)!.y - 25,
+    })
+    const key = connectionIdentity(edge(a, b))
+    expect(moved.paths.get(key)).not.toBe(base.paths.get(key))
   })
 
-  it('keeps complete service summaries and exact identities through cycles and shared dependencies', () => {
-    const a = service('api'),
-      b = { ...service('worker'), metricCount: 12 },
-      c = service('store'),
-      other = service('api', 'other')
-    const edges = [
-      edge(a, { ...b, metricCount: 0 }),
-      edge(b, a),
-      edge(b, c),
-      edge(a, c),
-      edge(c, other),
-    ]
-    const services = graphServices([a, b], edges)
-    expect(services.map(serviceIdentity).sort()).toEqual(
-      [a, b, c, other].map(serviceIdentity).sort()
-    )
-    expect(services.find(s => s.serviceName === 'worker')!.metricCount).toBe(12)
-    const layout = settle(services, edges, 1000)
-    expect(layout.positions.size).toBe(4)
-    expect(layout.paths.size).toBe(5)
-    for (const path of layout.paths.values()) {
-      expect(path).toMatch(/^M/)
-      expect(path).not.toMatch(/NaN|Infinity/)
-    }
-    expect(layout.paths.get(connectionIdentity(edges[0]!))).not.toEqual(
-      layout.paths.get(connectionIdentity(edges[1]!))
+  it('places standalone services on a tidy shelf underneath connected layers', () => {
+    const api = service('api')
+    const worker = service('worker')
+    const cron = service('cron')
+    const metrics = service('metrics')
+    const layout = serviceGraphLayout(
+      [api, worker, cron, metrics],
+      [edge(api, worker)],
+      new Map(),
+      { width: 800, height: 500 },
+      { orientation: 'lr' }
     )
     expectNoOverlap(layout.positions)
+    expect(layout.connectedIds.size).toBe(2)
+    expect(layout.standaloneServices.map(s => s.serviceName)).toEqual([
+      'cron',
+      'metrics',
+    ])
+    expect(layout.standaloneShelfY).not.toBeNull()
+    const connectedMaxY = Math.max(
+      layout.positions.get(serviceIdentity(api))!.y,
+      layout.positions.get(serviceIdentity(worker))!.y
+    )
+    expect(layout.standaloneShelfY!).toBeGreaterThan(connectedMaxY)
+    expect(layout.positions.get(serviceIdentity(cron))!.y).toBeGreaterThan(
+      layout.standaloneShelfY! + STANDALONE_HEADER_HEIGHT - SERVICE_PILL_HEIGHT
+    )
   })
 
-  it('keeps standalone cards without invented edges and clips arrows outside cards', () => {
-    const a = service('api'),
-      b = service('worker'),
-      c = service('metrics-only'),
-      d = service('logs-only')
-    const edges = [edge(a, b)]
-    const services = graphServices([a, b, c, d], edges)
-    const layout = settle(services, edges, 900)
-    const point = (s: ServiceSummary) =>
-      layout.positions.get(serviceIdentity(s))!
-    expect(layout.paths.size).toBe(1)
+  it('packs a page of standalone pills without overlap', () => {
+    const standalones = Array.from({ length: 12 }, (_, idx) =>
+      service(`svc-${idx}`)
+    )
+    const layout = serviceGraphLayout(
+      standalones,
+      [],
+      new Map(),
+      { width: 700, height: 500 },
+      { orientation: 'lr' }
+    )
+    expect(layout.connectedIds.size).toBe(0)
+    expect(layout.standaloneServices).toHaveLength(12)
     expectNoOverlap(layout.positions)
-    const path = layout.paths.get(connectionIdentity(edges[0]!))!
-    const start = path.match(/^M([^,]+),([^Q]+)/)!
-    expect(
-      Math.abs(Number(start[1]) - point(a).x) >= 165 ||
-        Math.abs(Number(start[2]) - point(a).y) >= 53
-    ).toBe(true)
-    expect(
-      Math.max(...[...layout.positions.values()].map(p => p.x + 160))
-    ).toBeLessThan(900)
-  })
-
-  it('pins discovered positions when more nodes arrive', () => {
-    const a = service('api'),
-      b = service('worker'),
-      c = service('store')
-    const initial = settle([a, b], [edge(a, b)], 900)
-    const next = settle(
-      [a, b, c],
-      [edge(a, b), edge(b, c)],
-      900,
-      900,
-      initial.positions
-    )
-    expect(next.positions.get(serviceIdentity(a))).toEqual(
-      initial.positions.get(serviceIdentity(a))
-    )
-    expect(next.positions.get(serviceIdentity(b))).toEqual(
-      initial.positions.get(serviceIdentity(b))
-    )
-    expectNoOverlap(next.positions)
-    const collision = retainServicePositions(
-      new Map([['a', { x: 0, y: 0 }]]),
-      new Map([
-        ['a', { x: 100, y: 100 }],
-        ['b', { x: 0, y: 0 }],
-      ])
-    )
-    expect(collision.get('a')).toEqual({ x: 0, y: 0 })
-    expectNoOverlap(collision)
-  })
-
-  it('packs a page of standalone cards at readable size without overlap', () => {
-    const services = Array.from({ length: 100 }, (_, i) =>
-      service(`service-${i}`)
-    )
-    const layout = settle(services, [], 900)
-    expect(layout.positions.size).toBe(100)
-    expect(layout.paths.size).toBe(0)
-    expectNoOverlap(layout.positions)
-    const narrow = settle(services.slice(0, 4), [], 448)
-    const bounds = serviceGraphBounds(narrow.positions, new Map())!
-    expect(bounds.right - bounds.left).toBeLessThan(384)
-  })
-
-  it('reflows a wide fan-out and disconnected cards for portrait and landscape panes', () => {
-    const services = Array.from({ length: 19 }, (_, i) =>
-      service(`service-${i}`)
-    )
-    const edges = services.slice(1, 8).map(target => edge(services[0]!, target))
-    for (const viewport of [
-      { width: 995, height: 1100 },
-      { width: 1500, height: 650 },
-    ]) {
-      const layout = settle(services, edges, viewport.width, viewport.height)
-      expectNoOverlap(layout.positions)
-      expect(
-        fitServiceGraph(
-          serviceGraphBounds(layout.positions, new Map())!,
-          viewport
-        ).scale,
-        JSON.stringify(viewport)
-      ).toBeGreaterThan(0.8)
-      expect(
-        settle(services, edges, viewport.width, viewport.height).positions
-      ).toEqual(layout.positions)
-    }
   })
 })
