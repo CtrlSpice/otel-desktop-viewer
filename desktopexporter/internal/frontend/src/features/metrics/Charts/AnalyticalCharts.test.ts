@@ -1312,7 +1312,37 @@ describe('HistogramHeatmap keyboard model', () => {
         cursor.getAttribute(attribute)
       )
     expect(selected.closest('.heatmap-blobs')).toBeNull()
-    expect(selected.closest('[clip-path]')).toHaveClass('heatmap-plot-area')
+    expect(selected.closest('[clip-path]')).toHaveClass('heatmap-filled-layers')
+    expect(cursor.closest('[clip-path]')).toBeNull()
+    expect(
+      document
+        .querySelector('.chart-keyboard-cursor-guide')
+        ?.closest('[clip-path]')
+    ).toBeNull()
+    expect(
+      document
+        .querySelector('.chart-keyboard-cursor-caret')
+        ?.closest('[clip-path]')
+    ).toBeNull()
+    expect(
+      document
+        .querySelector('.heatmap-cell-selected-frame')
+        ?.closest('[clip-path]')
+    ).toBeNull()
+    expect(
+      document
+        .querySelector('.heatmap-quantile-overlays')
+        ?.closest('[clip-path]')
+    ).toBeNull()
+    expect(
+      document.querySelector('.heatmap-column-tracks')?.closest('[clip-path]')
+    ).toHaveClass('heatmap-filled-layers')
+    expect(document.querySelector('.heatmap-blobs')?.parentElement).toHaveClass(
+      'heatmap-filled-layers'
+    )
+    expect(
+      document.querySelector('.heatmap-contributions')?.parentElement
+    ).toHaveClass('heatmap-filled-layers')
     const colHighlight = document.querySelector(
       '.heatmap-column-tracks .value-bucket-pin-highlight'
     )!
@@ -1399,5 +1429,57 @@ describe('HistogramHeatmap keyboard model', () => {
 
     await fireEvent.focus(surface)
     expect(readout()).toContain('Row 1 of 1, bucket all values')
+  })
+
+  it('builds matching plot-corner clip paths, clamps small radii, and assigns distinct IDs across heatmaps', () => {
+    const point: HistogramSlicePoint = {
+      kind: 'histogram',
+      timestamp: BASE_NS,
+      seriesRef: '',
+      bounds: [1, 2],
+      counts: [1, 2, 1],
+      totals: { count: 4, sum: 6, min: 0.5, max: 3 },
+    }
+    const metric = metricWithDatapoints('Histogram', [
+      histogramDatapoint('clip-a', [1, 2], [1, 2, 1]),
+    ])
+    const first = renderChart(HistogramHeatmap, { points: [point] }, metric)
+    const second = renderChart(
+      HistogramHeatmap,
+      { points: [point], height: 24 },
+      metric
+    )
+
+    const filledLayers = [
+      ...document.querySelectorAll<SVGGElement>('.heatmap-filled-layers'),
+    ]
+    expect(filledLayers).toHaveLength(2)
+    const clipIds: string[] = []
+    for (const layer of filledLayers) {
+      const clipRef = layer.getAttribute('clip-path')
+      expect(clipRef).toMatch(/^url\(#.+-plot-corner\)$/)
+      const clipId = clipRef!.slice(5, -1)
+      clipIds.push(clipId)
+      const clipEl = document.getElementById(clipId)
+      expect(clipEl?.tagName.toLowerCase()).toBe('clippath')
+      const pathD = clipEl?.querySelector('path')?.getAttribute('d') ?? ''
+      expect(pathD).toMatch(
+        /^M 0 0 H [\d.]+ V [\d.]+ H [\d.]+ A [\d.]+ [\d.]+ 0 0 1 0 [\d.]+ Z$/
+      )
+    }
+    expect(clipIds[0]).not.toBe(clipIds[1])
+
+    const smallClipPath = document
+      .getElementById(clipIds[1]!)
+      ?.querySelector('path')
+      ?.getAttribute('d')
+    const arcMatch = /A ([\d.]+) ([\d.]+)/.exec(smallClipPath ?? '')
+    expect(arcMatch).not.toBeNull()
+    const radius = Number(arcMatch![1])
+    expect(radius).toBeGreaterThan(0)
+    expect(radius).toBeLessThanOrEqual(11.5)
+
+    first.unmount()
+    second.unmount()
   })
 })

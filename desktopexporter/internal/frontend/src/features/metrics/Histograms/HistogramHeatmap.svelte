@@ -81,7 +81,9 @@
   const contributionPatternID = `${blobClipPrefix}-contribution-hatch`
   const occupiedClipID = `${blobClipPrefix}-occupied`
   const contributionClipID = `${blobClipPrefix}-contribution`
-  const plotCornerClipID = `${blobClipPrefix}-plot-corner-clip`
+  const plotCornerClipID = `${blobClipPrefix}-plot-corner`
+  // Matches MetricAxes bottom-left corner (--radius-xl = 12px minus 0.5px stroke inset).
+  const PLOT_CORNER_RADIUS_PX = 11.5
 
   // The context owns fetching and state; this component only renders points.
   type Props = {
@@ -409,9 +411,19 @@
   )
   let plotWidth = $derived(heatmapLayout.plotWidth)
   let plotCornerClipPath = $derived.by(() => {
-    if (plotWidth <= 0 || maxPlotHeight <= 0) return ''
-    const r = Math.max(0, Math.min(11.5, plotWidth, maxPlotHeight))
-    return `M 0 0 H ${plotWidth} V ${maxPlotHeight} H ${r} A ${r} ${r} 0 0 1 0 ${maxPlotHeight - r} Z`
+    if (
+      !Number.isFinite(plotWidth) ||
+      !Number.isFinite(maxPlotHeight) ||
+      plotWidth <= 0 ||
+      maxPlotHeight <= 0
+    ) {
+      return ''
+    }
+    const radius = Math.max(
+      0,
+      Math.min(PLOT_CORNER_RADIUS_PX, plotWidth, maxPlotHeight)
+    )
+    return `M 0 0 H ${plotWidth} V ${maxPlotHeight} H ${radius} A ${radius} ${radius} 0 0 1 0 ${maxPlotHeight - radius} Z`
   })
   let quantileLabels = $derived.by(() => {
     const labels = quantilePaths
@@ -762,12 +774,17 @@
                     />
                   {/each}
                 </clipPath>
-                <clipPath id={plotCornerClipID} clipPathUnits="userSpaceOnUse">
-                  <path d={plotCornerClipPath} />
-                </clipPath>
+                {#if plotCornerClipPath}
+                  <clipPath
+                    id={plotCornerClipID}
+                    clipPathUnits="userSpaceOnUse"
+                  >
+                    <path d={plotCornerClipPath} />
+                  </clipPath>
+                {/if}
               </defs>
               <g
-                class="heatmap-plot-area"
+                class="heatmap-filled-layers"
                 clip-path={plotCornerClipPath
                   ? `url(#${plotCornerClipID})`
                   : undefined}
@@ -794,19 +811,6 @@
                       ry={6}
                       class="histogram-hover-column"
                     />
-                  {/if}
-                  {#if keyboardFocused && activeKeyboardCursor && maxPlotHeight > 0 && columnPitch > 0}
-                    {@const kcx =
-                      (activeKeyboardCursor.columnIndex + 0.5) * columnPitch}
-                    <g class="chart-keyboard-cursor-band" aria-hidden="true">
-                      <line
-                        x1={kcx}
-                        x2={kcx}
-                        y1={2}
-                        y2={maxPlotHeight}
-                        class="chart-keyboard-cursor-guide"
-                      />
-                    </g>
                   {/if}
                 </g>
                 <g
@@ -901,94 +905,99 @@
                     </g>
                   {/if}
                 </g>
-                <g class="heatmap-quantile-overlays" aria-hidden="true">
-                  {#each quantilePaths as quantile (quantile.key)}
-                    <g
-                      class:chart-overlay--emphasized={emphasis.has(
-                        quantile.key
-                      )}
-                    >
-                      <path d={quantile.path} class="quantile-line-backing" />
-                      <path
-                        d={quantile.path}
-                        class="heatmap-quantile-line"
-                        style:--quantile-color={histogramQuantileColor(
-                          quantile.key
-                        )}
-                        stroke-dasharray={quantile.dash}
-                        data-quantile={quantile.key}
-                      >
-                        <title>
-                          {quantile.label}: bucket-derived estimate of the
-                          combined checked series
-                        </title>
-                      </path>
-                    </g>
-                  {/each}
-                </g>
-                {#if hoveredCellGeom && !isHoveredSameAsSelected && columnPitch > 2 && keyboardRowHeight > 2}
-                  <rect
-                    class="heatmap-cell-hover-frame"
-                    x={hoveredCellGeom.x + 0.75}
-                    y={hoveredCellGeom.y + 0.75}
-                    width={columnPitch - 1.5}
-                    height={keyboardRowHeight - 1.5}
-                    rx={2}
-                    ry={2}
-                  />
-                {/if}
-                {#if selectedCell && selectedColumnX !== null && columnPitch > 3 && keyboardRowHeight > 3}
-                  {@const selY = selectedCell.rowIndex * keyboardRowHeight}
-                  <g class="heatmap-cell-selected-frame" aria-hidden="true">
-                    <rect
-                      class="heatmap-cell-selected-frame__inner"
-                      x={selectedColumnX + 1.5}
-                      y={selY + 1.5}
-                      width={columnPitch - 3}
-                      height={keyboardRowHeight - 3}
-                      rx={2}
-                      ry={2}
-                    />
-                    <rect
-                      class="heatmap-cell-selected-frame__outer"
-                      x={selectedColumnX + 0.5}
-                      y={selY + 0.5}
-                      width={columnPitch - 1}
-                      height={keyboardRowHeight - 1}
-                      rx={2.5}
-                      ry={2.5}
-                    />
-                  </g>
-                {/if}
-                {#if keyboardFocused && activeKeyboardCursor && keyboardRowHeight > 0}
-                  {@const kX = activeKeyboardCursor.columnIndex * columnPitch}
-                  {@const kY =
-                    activeKeyboardCursor.rowIndex * keyboardRowHeight}
-                  {#if columnPitch > 2 && keyboardRowHeight > 2}
-                    <rect
-                      x={kX + 1}
-                      y={kY + 1}
-                      width={columnPitch - 2}
-                      height={keyboardRowHeight - 2}
-                      class="chart-keyboard-cursor-cell-halo"
-                    />
-                  {/if}
-                  <Rect
-                    x={kX}
-                    y={kY}
-                    width={columnPitch}
-                    height={keyboardRowHeight}
-                    class="chart-keyboard-cursor-cell"
-                  />
-                {/if}
               </g>
               {#if keyboardFocused && activeKeyboardCursor && maxPlotHeight > 0 && columnPitch > 0}
                 {@const kcx =
                   (activeKeyboardCursor.columnIndex + 0.5) * columnPitch}
-                <polygon
-                  class="chart-keyboard-cursor-caret"
-                  aria-hidden="true"
-                  points={`${kcx - 3.5},${maxPlotHeight + 6.5} ${kcx + 3.5},${maxPlotHeight + 6.5} ${kcx},${maxPlotHeight + 2}`}
+                <g class="chart-keyboard-cursor-band" aria-hidden="true">
+                  <line
+                    x1={kcx}
+                    x2={kcx}
+                    y1={2}
+                    y2={maxPlotHeight}
+                    class="chart-keyboard-cursor-guide"
+                  />
+                  <polygon
+                    class="chart-keyboard-cursor-caret"
+                    points={`${kcx - 3.5},${maxPlotHeight + 6.5} ${kcx + 3.5},${maxPlotHeight + 6.5} ${kcx},${maxPlotHeight + 2}`}
+                  />
+                </g>
+              {/if}
+              <g class="heatmap-quantile-overlays" aria-hidden="true">
+                {#each quantilePaths as quantile (quantile.key)}
+                  <g
+                    class:chart-overlay--emphasized={emphasis.has(quantile.key)}
+                  >
+                    <path d={quantile.path} class="quantile-line-backing" />
+                    <path
+                      d={quantile.path}
+                      class="heatmap-quantile-line"
+                      style:--quantile-color={histogramQuantileColor(
+                        quantile.key
+                      )}
+                      stroke-dasharray={quantile.dash}
+                      data-quantile={quantile.key}
+                    >
+                      <title>
+                        {quantile.label}: bucket-derived estimate of the
+                        combined checked series
+                      </title>
+                    </path>
+                  </g>
+                {/each}
+              </g>
+              {#if hoveredCellGeom && !isHoveredSameAsSelected && columnPitch > 2 && keyboardRowHeight > 2}
+                <rect
+                  class="heatmap-cell-hover-frame"
+                  x={hoveredCellGeom.x + 0.75}
+                  y={hoveredCellGeom.y + 0.75}
+                  width={columnPitch - 1.5}
+                  height={keyboardRowHeight - 1.5}
+                  rx={2}
+                  ry={2}
+                />
+              {/if}
+              {#if selectedCell && selectedColumnX !== null && columnPitch > 3 && keyboardRowHeight > 3}
+                {@const selY = selectedCell.rowIndex * keyboardRowHeight}
+                <g class="heatmap-cell-selected-frame" aria-hidden="true">
+                  <rect
+                    class="heatmap-cell-selected-frame__inner"
+                    x={selectedColumnX + 1.5}
+                    y={selY + 1.5}
+                    width={columnPitch - 3}
+                    height={keyboardRowHeight - 3}
+                    rx={2}
+                    ry={2}
+                  />
+                  <rect
+                    class="heatmap-cell-selected-frame__outer"
+                    x={selectedColumnX + 0.5}
+                    y={selY + 0.5}
+                    width={columnPitch - 1}
+                    height={keyboardRowHeight - 1}
+                    rx={2.5}
+                    ry={2.5}
+                  />
+                </g>
+              {/if}
+              {#if keyboardFocused && activeKeyboardCursor && keyboardRowHeight > 0}
+                {@const kX = activeKeyboardCursor.columnIndex * columnPitch}
+                {@const kY = activeKeyboardCursor.rowIndex * keyboardRowHeight}
+                {#if columnPitch > 2 && keyboardRowHeight > 2}
+                  <rect
+                    x={kX + 1}
+                    y={kY + 1}
+                    width={columnPitch - 2}
+                    height={keyboardRowHeight - 2}
+                    class="chart-keyboard-cursor-cell-halo"
+                  />
+                {/if}
+                <Rect
+                  x={kX}
+                  y={kY}
+                  width={columnPitch}
+                  height={keyboardRowHeight}
+                  class="chart-keyboard-cursor-cell"
                 />
               {/if}
             </Layer>
