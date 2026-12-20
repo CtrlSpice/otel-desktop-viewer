@@ -15,6 +15,10 @@
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import {
+    setDetailPropertyAttachContext,
+    type DetailPropertyAttachPayload,
+  } from '@/components/shared/Detail/detail-property-attach-context'
   import { attributeValueCopy } from '@/components/shared/Detail/detail-value'
   import UnavailableTelemetryReference from '@/components/shared/Detail/UnavailableTelemetryReference.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
@@ -73,6 +77,7 @@
     error: string
     requestKey?: string | number
     canAttachContext: boolean
+    attachedKeys: ReadonlySet<string>
     isAttached: boolean
     onSelectSpan?: (spanId: string) => void
     onToggleAttach: (key: string, label: string, text: string) => void
@@ -92,6 +97,7 @@
     error,
     requestKey,
     canAttachContext,
+    attachedKeys,
     isAttached,
     onSelectSpan,
     onToggleAttach,
@@ -127,6 +133,40 @@
   const durationParts = $derived(
     formatDurationParts(summarySpan.endTime - summarySpan.startTime)
   )
+
+  function fieldContextKey(payload: DetailPropertyAttachPayload): string {
+    return `span-field:${summarySpan.traceId}:${summarySpan.spanId}:${payload.origin ?? ''}:${payload.fieldName}:${payload.valueText}`
+  }
+
+  function fieldContextLabel(payload: DetailPropertyAttachPayload): string {
+    return `${summarySpan.name || summarySpan.spanId} · ${payload.fieldName}`
+  }
+
+  function fieldContextText(payload: DetailPropertyAttachPayload): string {
+    const typeSuffix = payload.fieldType ? ` (${payload.fieldType})` : ''
+    const originSuffix = payload.origin ? ` [${payload.origin}]` : ''
+    const spanTitle = summarySpan.name || 'Unnamed span'
+    const serviceSuffix = serviceName ? ` (${serviceName})` : ''
+    return [
+      `Span field: ${payload.fieldName}${typeSuffix}${originSuffix}`,
+      `Span: ${spanTitle}${serviceSuffix}`,
+      `trace_id=${summarySpan.traceId} span_id=${summarySpan.spanId}`,
+      `${payload.fieldName}=${payload.valueText}`,
+    ].join('\n')
+  }
+
+  setDetailPropertyAttachContext({
+    get canAttach() {
+      return canAttachContext
+    },
+    isAttached: payload => attachedKeys.has(fieldContextKey(payload)),
+    toggleAttach: payload =>
+      onToggleAttach(
+        fieldContextKey(payload),
+        fieldContextLabel(payload),
+        fieldContextText(payload)
+      ),
+  })
 
   function canSelectTargetSpan(targetSpanId: string): boolean {
     if (!onSelectSpan) return false

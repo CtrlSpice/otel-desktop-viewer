@@ -267,6 +267,7 @@
         error={spanRead.error ?? ''}
         requestKey={spanRead.requestKey}
         {canAttachContext}
+        {attachedKeys}
         isAttached={attachedKeys.has(selectedContextKey)}
         onSelectSpan={spanId => handleSelectSpan(spanId)}
         onToggleAttach={onToggleAttachContext}

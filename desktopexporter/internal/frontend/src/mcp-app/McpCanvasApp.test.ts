@@ -17,6 +17,7 @@ import {
 } from '@/test/fixtures/eval-arrow-fixtures'
 import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
 import { resetEvalCollapseStoreForTests } from '@/features/evals/eval-collapse-store'
+import { SERVICE_MAP_ARROW_PATH } from '@/features/home/Map/service-map'
 import type { ServiceSummary } from '@/services/discovery/discovery-types'
 import McpCanvasApp from './McpCanvasApp.svelte'
 import {
@@ -3132,6 +3133,16 @@ describe('McpCanvasApp', () => {
     expect(checkoutPill.querySelector('.service-pill__error-dot')).toBeTruthy()
     expect(checkoutPill.querySelector('.service-pill__error-badge')).toBeNull()
 
+    // Markers use Hugeicons chevron with userSpaceOnUse and fill="none"
+    const markers = [...container.querySelectorAll('defs marker')]
+    expect(markers).toHaveLength(3)
+    for (const marker of markers) {
+      expect(marker).toHaveAttribute('markerUnits', 'userSpaceOnUse')
+      const markerPath = marker.querySelector('path')!
+      expect(markerPath).toHaveAttribute('fill', 'none')
+      expect(markerPath).toHaveAttribute('d', SERVICE_MAP_ARROW_PATH)
+    }
+
     // Active hover dims unrelated nodes, mouse leave restores them
     await vi.dynamicImportSettled()
     const liveCheckoutPill = container.querySelector(
@@ -3256,6 +3267,10 @@ describe('McpCanvasApp', () => {
                 name: 'exception',
                 timestamp: '2150000000',
                 attributes: [
+                  {
+                    key: 'exception.type',
+                    value: { kind: 'string', value: 'CardDeclinedError' },
+                  },
                   {
                     key: 'exception.message',
                     value: { kind: 'string', value: 'card declined' },
@@ -3585,5 +3600,160 @@ describe('McpCanvasApp', () => {
     const parentRow = detail.querySelector('tr[data-field="parentSpanId"]')!
     expect(parentRow.textContent).toContain('eeeeeeeeeeeeeeee')
     expect(parentRow.querySelector('button.link-primary')).toBeNull()
+  })
+
+  it('toggles per-field Add to chat on span attributes and EventsPanel event fields', async () => {
+    const richFixture: TraceFixture = {
+      ...buildTraceFixture(),
+      spans: [
+        {
+          ...buildTraceFixture().spans[0]!,
+          spanData: {
+            ...buildTraceFixture().spans[0]!.spanData,
+            attributes: [
+              {
+                key: 'http.response.status_code',
+                value: { kind: 'int64', value: 500n },
+              },
+            ],
+            events: [
+              {
+                name: 'exception',
+                timestamp: '2150000000',
+                attributes: [
+                  {
+                    key: 'exception.type',
+                    value: { kind: 'string', value: 'CardDeclinedError' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+              },
+            ],
+          },
+        },
+      ],
+    }
+
+    const traceFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(telemetryDataset('getTraceView', richFixture), 'stream')
+      )
+    )
+    const onInspectSpan = vi.fn(
+      (traceId: string, spanId: string): Promise<SpanInspectResult> =>
+        Promise.resolve({
+          traceId,
+          spanId,
+          encoding: 'arrow-ipc-base64',
+          spanFrame: encodeBase64(
+            new Uint8Array(
+              tableToIPC(telemetryDataset('getSpan', richFixture), 'stream')
+            )
+          ),
+        })
+    )
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Field attach test',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf-field-attach',
+              kind: 'trace_waterfall',
+              status: 'ok',
+              summary: 'Trace with span and event attributes',
+              overlay: { fields: ['http.response.status_code'] },
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 1,
+                logCount: 0,
+                encoding: 'arrow-ipc-base64',
+                traceFrame,
+              },
+            },
+          ],
+        },
+        onInspectSpan,
+        onAttachedContextsChange,
+      },
+    })
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000001"]')
+      ).toBeInTheDocument()
+    })
+    await fireEvent.click(
+      container.querySelector('tr[data-span-id="0000000000000001"]')!
+    )
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    await waitFor(() => {
+      expect(
+        detail.querySelector('tr[data-field="http.response.status_code"]')
+      ).toBeInTheDocument()
+    })
+
+    const statusBtn = within(detail).getByRole('button', {
+      name: 'Add http.response.status_code to chat',
+    })
+    await fireEvent.click(statusBtn)
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.key).toBe(
+      `span-field:${TRACE_ID}:0000000000000001::http.response.status_code:500`
+    )
+    expect(latestAttached[0]?.label).toBe(
+      'POST /checkout · http.response.status_code'
+    )
+    expect(latestAttached[0]?.text).toContain(
+      'Span field: http.response.status_code (int64)'
+    )
+    expect(latestAttached[0]?.text).toContain('Span: POST /checkout (checkout)')
+    expect(latestAttached[0]?.text).toContain(
+      `trace_id=${TRACE_ID} span_id=0000000000000001`
+    )
+    expect(latestAttached[0]?.text).toContain('http.response.status_code=500')
+
+    // Expand exception event and toggle exception.type
+    const eventSection = detail.querySelector<HTMLElement>('#span-event-0')!
+    await fireEvent.click(
+      within(eventSection).getByRole('button', {
+        name: /Span event exception/i,
+      })
+    )
+    const excBtn = await within(eventSection).findByRole('button', {
+      name: 'Add exception.type to chat',
+    })
+    await fireEvent.click(excBtn)
+    expect(latestAttached).toHaveLength(2)
+    expect(latestAttached[1]?.key).toBe(
+      `span-field:${TRACE_ID}:0000000000000001::exception.type:CardDeclinedError`
+    )
+    expect(latestAttached[1]?.label).toBe('POST /checkout · exception.type')
+    expect(latestAttached[1]?.text).toContain(
+      'exception.type=CardDeclinedError'
+    )
+
+    // Toggle both off
+    await fireEvent.click(
+      within(eventSection).getByRole('button', {
+        name: 'Remove exception.type from chat',
+      })
+    )
+    expect(latestAttached).toHaveLength(1)
+    await fireEvent.click(
+      within(detail).getByRole('button', {
+        name: 'Remove http.response.status_code from chat',
+      })
+    )
+    expect(latestAttached).toHaveLength(0)
   })
 })

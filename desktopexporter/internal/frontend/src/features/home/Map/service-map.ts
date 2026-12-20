@@ -1,3 +1,4 @@
+import { ChevronRightIcon } from '@hugeicons/core-free-icons'
 import {
   serviceIdentity,
   type ServiceConnection,
@@ -46,6 +47,22 @@ export type ServiceBounds = {
 }
 export const SERVICE_MAP_PADDING = 32
 export const STANDALONE_HEADER_HEIGHT = 28
+
+function extractChevronPath(): string {
+  const entry = ChevronRightIcon.find(([tag]) => tag === 'path')
+  const d = entry?.[1].d
+  if (d === undefined) {
+    throw new Error('ChevronRightIcon is missing its path data')
+  }
+  return String(d)
+}
+
+export const SERVICE_MAP_ARROW_PATH = extractChevronPath()
+export const SERVICE_MAP_ARROW_VIEWBOX = '0 0 24 24'
+export const SERVICE_MAP_ARROW_REF_X = 14.5
+export const SERVICE_MAP_ARROW_REF_Y = 12
+export const SERVICE_MAP_ARROW_SIZE = 15
+export const SERVICE_MAP_ARROW_STROKE_WIDTH = 2.4
 
 const LAYER_GAP_LR = 76
 const CROSS_GAP_LR = 20
@@ -390,6 +407,42 @@ function positionLayeredNodes(
   return positions
 }
 
+function routeHorizontalEdge(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  dir: 1 | -1,
+  bow: number,
+  straightBend: number
+): string {
+  if (bow === 0) {
+    return `M${startX},${startY} C${startX + dir * straightBend},${startY} ${endX - dir * straightBend},${endY} ${endX},${endY}`
+  }
+  const midX = (startX + endX) / 2
+  const midY = (startY + endY) / 2 + bow * 0.78
+  const handle = Math.min(28, Math.abs(endX - startX) * 0.22)
+  return `M${startX},${startY} C${startX + dir * handle},${startY} ${midX - dir * handle},${midY} ${midX},${midY} C${midX + dir * handle},${midY} ${endX - dir * handle},${endY} ${endX},${endY}`
+}
+
+function routeVerticalEdge(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  dir: 1 | -1,
+  bow: number,
+  straightBend: number
+): string {
+  if (bow === 0) {
+    return `M${startX},${startY} C${startX},${startY + dir * straightBend} ${endX},${endY - dir * straightBend} ${endX},${endY}`
+  }
+  const midX = (startX + endX) / 2 + bow * 0.78
+  const midY = (startY + endY) / 2
+  const handle = Math.min(28, Math.abs(endY - startY) * 0.22)
+  return `M${startX},${startY} C${startX},${startY + dir * handle} ${midX},${midY - dir * handle} ${midX},${midY} C${midX},${midY + dir * handle} ${endX},${endY - dir * handle} ${endX},${endY}`
+}
+
 function routeEdgePath(
   sourceID: string,
   targetID: string,
@@ -403,7 +456,7 @@ function routeEdgePath(
   if (sourceID === targetID) {
     const startX = source.x + sourceSize.width / 2 + EDGE_CLEARANCE
     const y = source.y
-    return `M${startX},${y - 7} C${startX + 34},${y - 36} ${startX + 34},${y + 36} ${startX},${y + 7}`
+    return `M${startX},${y - 7} C${startX + 20},${y - 7} ${startX + 34},${y - 18} ${startX + 34},${y} C${startX + 34},${y + 18} ${startX + 20},${y + 7} ${startX},${y + 7}`
   }
 
   const pairSign = sourceID < targetID ? -1 : 1
@@ -420,7 +473,7 @@ function routeEdgePath(
       const endY = target.y + portOffset
       const bend = Math.max(28, Math.abs(endX - startX) * 0.45)
       const bow = reciprocal ? pairSign * RECIPROCAL_BOW_OFFSET : 0
-      return `M${startX},${startY} C${startX + bend},${startY + bow} ${endX - bend},${endY + bow} ${endX},${endY}`
+      return routeHorizontalEdge(startX, startY, endX, endY, 1, bow, bend)
     }
     if (-dx >= minHorizontalSpan * 0.45) {
       const startX = source.x - sourceSize.width / 2 - EDGE_CLEARANCE
@@ -434,7 +487,7 @@ function routeEdgePath(
         : Math.abs(dy) < SERVICE_PILL_HEIGHT * 1.4
           ? -Math.min(68, 28 + span * 0.08)
           : 0
-      return `M${startX},${startY} C${startX - bend},${startY + bow} ${endX + bend},${endY + bow} ${endX},${endY}`
+      return routeHorizontalEdge(startX, startY, endX, endY, -1, bow, bend)
     }
     // Nodes overlap horizontally, so route cleanly between top and bottom ports.
     const startY =
@@ -451,7 +504,7 @@ function routeEdgePath(
     const bend = Math.max(24, Math.abs(endY - startY) * 0.45)
     const dir = dy >= 0 ? 1 : -1
     const bow = reciprocal ? pairSign * 18 : 0
-    return `M${startX},${startY} C${startX + bow},${startY + dir * bend} ${endX + bow},${endY - dir * bend} ${endX},${endY}`
+    return routeVerticalEdge(startX, startY, endX, endY, dir, bow, bend)
   }
 
   // Top-to-bottom orientation mirrors left-to-right routing.
@@ -464,7 +517,7 @@ function routeEdgePath(
     const endY = target.y - targetSize.height / 2 - EDGE_CLEARANCE
     const bend = Math.max(24, Math.abs(endY - startY) * 0.45)
     const bow = reciprocal ? pairSign * RECIPROCAL_BOW_OFFSET : 0
-    return `M${startX},${startY} C${startX + bow},${startY + bend} ${endX + bow},${endY - bend} ${endX},${endY}`
+    return routeVerticalEdge(startX, startY, endX, endY, 1, bow, bend)
   }
   if (-dy >= minVerticalSpan * 0.45) {
     const startX = source.x + portOffset
@@ -478,7 +531,7 @@ function routeEdgePath(
       : Math.abs(dx) < SERVICE_PILL_WIDTH * 1.1
         ? -Math.min(72, 28 + span * 0.08)
         : 0
-    return `M${startX},${startY} C${startX + bow},${startY - bend} ${endX + bow},${endY + bend} ${endX},${endY}`
+    return routeVerticalEdge(startX, startY, endX, endY, -1, bow, bend)
   }
   const startX =
     dx >= 0
@@ -494,7 +547,7 @@ function routeEdgePath(
   const bend = Math.max(28, Math.abs(endX - startX) * 0.45)
   const dir = dx >= 0 ? 1 : -1
   const bow = reciprocal ? pairSign * 16 : 0
-  return `M${startX},${startY} C${startX + dir * bend},${startY + bow} ${endX - dir * bend},${endY + bow} ${endX},${endY}`
+  return routeHorizontalEdge(startX, startY, endX, endY, dir, bow, bend)
 }
 
 /**

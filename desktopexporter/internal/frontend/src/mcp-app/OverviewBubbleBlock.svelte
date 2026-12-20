@@ -421,6 +421,7 @@
   </PaneHeader>
 
   <OverviewBubbleChart
+    bare
     items={overviewItems}
     mode={chartMode}
     categories={data.signal === 'logs' ? LOG_SEVERITY_CATEGORIES : undefined}

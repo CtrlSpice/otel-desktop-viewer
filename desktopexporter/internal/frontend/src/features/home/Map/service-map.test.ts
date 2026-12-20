@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { ChevronRightIcon } from '@hugeicons/core-free-icons'
 import {
+  SERVICE_MAP_ARROW_PATH,
   SERVICE_PILL_HEIGHT,
   SERVICE_PILL_WIDTH,
   STANDALONE_HEADER_HEIGHT,
@@ -63,7 +65,210 @@ function expectNoOverlap(positions: ServicePositions) {
   }
 }
 
+function parseTerminalCubic(path: string) {
+  const match = path.match(/^M(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s+(.*)$/)
+  if (!match) throw new Error(`Invalid SVG path: ${path}`)
+  let x0 = Number(match[1])
+  let y0 = Number(match[2])
+  const cubics = [
+    ...match[3]!.matchAll(
+      /C(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g
+    ),
+  ]
+  if (cubics.length === 0) throw new Error(`No cubic segment in path: ${path}`)
+  const last = cubics[cubics.length - 1]!
+  if (cubics.length > 1) {
+    const prev = cubics[cubics.length - 2]!
+    x0 = Number(prev[5])
+    y0 = Number(prev[6])
+  }
+  const c1x = Number(last[1])
+  const c1y = Number(last[2])
+  const c2x = Number(last[3])
+  const c2y = Number(last[4])
+  const x3 = Number(last[5])
+  const y3 = Number(last[6])
+  return {
+    startX: Number(match[1]),
+    startY: Number(match[2]),
+    x0,
+    y0,
+    c1x,
+    c1y,
+    c2x,
+    c2y,
+    x3,
+    y3,
+    dx: x3 - c2x,
+    dy: y3 - c2y,
+    cubics,
+  }
+}
+
 describe('service graph layout', () => {
+  it('derives the service map arrowhead path directly from ChevronRightIcon', () => {
+    const pathEntry = ChevronRightIcon.find(([tag]) => tag === 'path')
+    expect(SERVICE_MAP_ARROW_PATH).toBe(String(pathEntry?.[1].d))
+  })
+
+  it('lands every routeEdgePath branch straight into its target port', () => {
+    const a = service('alpha', 'core')
+    const b = service('beta', 'core')
+    const c = service('gamma', 'core')
+    const aId = serviceIdentity(a)
+    const bId = serviceIdentity(b)
+    const viewport = { width: 900, height: 500 }
+
+    // Forward, reciprocal, backward cycle, and self-loop in LR and TB
+    for (const orientation of ['lr', 'tb'] as const) {
+      const cycleLayout = serviceGraphLayout(
+        [a, b, c],
+        [edge(a, b), edge(b, a), edge(b, c), edge(c, a), edge(a, a)],
+        new Map(),
+        viewport,
+        { orientation }
+      )
+      const ab = parseTerminalCubic(
+        cycleLayout.paths.get(connectionIdentity(edge(a, b)))!
+      )
+      const ba = parseTerminalCubic(
+        cycleLayout.paths.get(connectionIdentity(edge(b, a)))!
+      )
+      const bc = parseTerminalCubic(
+        cycleLayout.paths.get(connectionIdentity(edge(b, c)))!
+      )
+      const ca = parseTerminalCubic(
+        cycleLayout.paths.get(connectionIdentity(edge(c, a)))!
+      )
+      const aa = parseTerminalCubic(
+        cycleLayout.paths.get(connectionIdentity(edge(a, a)))!
+      )
+
+      if (orientation === 'lr') {
+        expect(ab.dy).toBeCloseTo(0, 6)
+        expect(ab.dx).toBeGreaterThan(0)
+        expect(ba.dy).toBeCloseTo(0, 6)
+        expect(ba.dx).toBeLessThan(0)
+        expect(bc.dy).toBeCloseTo(0, 6)
+        expect(bc.dx).toBeGreaterThan(0)
+        expect(ca.dy).toBeCloseTo(0, 6)
+        expect(ca.dx).toBeLessThan(0)
+        // Bowed reciprocal handles remain monotonic (handle <= span / 4)
+        for (const [edgeInfo, dir] of [
+          [ab, 1],
+          [ba, -1],
+        ] as const) {
+          expect(edgeInfo.cubics).toHaveLength(2)
+          const [first, second] = edgeInfo.cubics
+          const span = Math.abs(edgeInfo.x3 - edgeInfo.startX)
+          const handle = Math.abs(Number(first![1]) - edgeInfo.startX)
+          expect(handle).toBeLessThanOrEqual(span / 4)
+          expect((Number(first![3]) - Number(first![1])) * dir).toBeGreaterThan(0)
+          expect(
+            (Number(second![3]) - Number(second![1])) * dir
+          ).toBeGreaterThan(0)
+        }
+      } else {
+        expect(ab.dx).toBeCloseTo(0, 6)
+        expect(ab.dy).toBeGreaterThan(0)
+        expect(ba.dx).toBeCloseTo(0, 6)
+        expect(ba.dy).toBeLessThan(0)
+        expect(bc.dx).toBeCloseTo(0, 6)
+        expect(bc.dy).toBeGreaterThan(0)
+        expect(ca.dx).toBeCloseTo(0, 6)
+        expect(ca.dy).toBeLessThan(0)
+        // Bowed reciprocal handles remain monotonic (handle <= span / 4)
+        for (const [edgeInfo, dir] of [
+          [ab, 1],
+          [ba, -1],
+        ] as const) {
+          expect(edgeInfo.cubics).toHaveLength(2)
+          const [first, second] = edgeInfo.cubics
+          const span = Math.abs(edgeInfo.y3 - edgeInfo.startY)
+          const handle = Math.abs(Number(first![2]) - edgeInfo.startY)
+          expect(handle).toBeLessThanOrEqual(span / 4)
+          expect((Number(first![4]) - Number(first![2])) * dir).toBeGreaterThan(0)
+          expect(
+            (Number(second![4]) - Number(second![2])) * dir
+          ).toBeGreaterThan(0)
+        }
+      }
+
+      // Self-loop always exits horizontally rightward and arrives horizontally leftward
+      expect(aa.cubics).toHaveLength(2)
+      expect(Number(aa.cubics[0]![2]) - aa.startY).toBeCloseTo(0, 6)
+      expect(Number(aa.cubics[0]![1]) - aa.startX).toBeGreaterThan(0)
+      expect(aa.dy).toBeCloseTo(0, 6)
+      expect(aa.dx).toBeLessThan(0)
+    }
+
+    // Diagonal forward edges arrive flat straight into target port
+    const diagLr = serviceGraphLayout(
+      [a, b],
+      [edge(a, b)],
+      new Map(),
+      viewport,
+      { orientation: 'lr', offsets: new Map([[bId, { dx: 0, dy: 120 }]]) }
+    )
+    const diagLrEnd = parseTerminalCubic(
+      diagLr.paths.get(connectionIdentity(edge(a, b)))!
+    )
+    expect(diagLrEnd.dy).toBeCloseTo(0, 6)
+    expect(diagLrEnd.dx).toBeGreaterThan(0)
+
+    const diagTb = serviceGraphLayout(
+      [a, b],
+      [edge(a, b)],
+      new Map(),
+      viewport,
+      { orientation: 'tb', offsets: new Map([[bId, { dx: 180, dy: 0 }]]) }
+    )
+    const diagTbEnd = parseTerminalCubic(
+      diagTb.paths.get(connectionIdentity(edge(a, b)))!
+    )
+    expect(diagTbEnd.dx).toBeCloseTo(0, 6)
+    expect(diagTbEnd.dy).toBeGreaterThan(0)
+
+    // Overlapping fallbacks (LR vertical fallback, TB side fallback)
+    const lrFallback = serviceGraphLayout(
+      [a, b],
+      [edge(a, b), edge(b, a)],
+      new Map(),
+      viewport,
+      {
+        orientation: 'lr',
+        offsets: new Map([
+          [aId, { dx: 0, dy: -60 }],
+          [bId, { dx: -268, dy: 60 }],
+        ]),
+      }
+    )
+    const lrFbEnd = parseTerminalCubic(
+      lrFallback.paths.get(connectionIdentity(edge(a, b)))!
+    )
+    expect(lrFbEnd.dx).toBeCloseTo(0, 6)
+    expect(lrFbEnd.dy).toBeGreaterThan(0)
+
+    const tbFallback = serviceGraphLayout(
+      [a, b],
+      [edge(a, b), edge(b, a)],
+      new Map(),
+      viewport,
+      {
+        orientation: 'tb',
+        offsets: new Map([
+          [aId, { dx: -160, dy: 0 }],
+          [bId, { dx: 160, dy: -92 }],
+        ]),
+      }
+    )
+    const tbFbEnd = parseTerminalCubic(
+      tbFallback.paths.get(connectionIdentity(edge(a, b)))!
+    )
+    expect(tbFbEnd.dy).toBeCloseTo(0, 6)
+    expect(tbFbEnd.dx).toBeGreaterThan(0)
+  })
+
   it('fits every pill inside padded wide and tall viewports', () => {
     const bounds = serviceGraphBounds(
       new Map([

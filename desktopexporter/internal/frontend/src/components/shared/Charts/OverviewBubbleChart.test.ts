@@ -363,5 +363,36 @@ describe('OverviewBubbleChart', () => {
     expect(healthyNode.querySelector('.overview-bubble__error-moat')).toBeNull()
     expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-200)')
     expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
+    expect(container.querySelector('.overview-bubble__card--bare')).toBeNull()
+  })
+
+  it('uses a transparent card without error moat or base-200 bubble halo when bare is true', async () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        bare: true,
+      },
+    })
+
+    expect(
+      container.querySelector('.overview-bubble__card--bare')
+    ).not.toBeNull()
+    expect(container.querySelector('.overview-bubble__error-moat')).toBeNull()
+
+    const errorNode = container.querySelector('[data-bubble-id="api-1"]')!
+    const errorRing = errorNode.querySelector('.overview-bubble__error-ring')!
+    expect(errorRing).toHaveAttribute('stroke', 'var(--color-error)')
+
+    const healthyNode = container.querySelector('[data-bubble-id="worker-1"]')!
+    const healthyCircle = healthyNode.querySelector('.overview-bubble__circle')!
+    expect(healthyCircle).toHaveAttribute('stroke', 'none')
+    expect(healthyCircle).toHaveAttribute('stroke-width', '0')
+
+    await fireEvent.focus(healthyNode)
+    expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-content)')
+    expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
   })
 })

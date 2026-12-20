@@ -42,6 +42,7 @@
     onZoomRange?: (startMs: number, endMs: number) => void
     onBubbleClick?: (datum: T) => void
     bubbleLabel?: (datum: T) => string
+    bare?: boolean
     leading?: Snippet
     controls?: Snippet
     tooltip?: Snippet<[datum: T]>
@@ -82,6 +83,7 @@
     onZoomRange,
     onBubbleClick,
     bubbleLabel,
+    bare = false,
     leading,
     controls,
     tooltip,
@@ -413,7 +415,10 @@
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
-  <div class="overview-bubble__card">
+  <div
+    class="overview-bubble__card"
+    class:overview-bubble__card--bare={bare}
+  >
     {#if leading}
       <div class="overview-bubble__leading">
         {@render leading()}
@@ -619,15 +624,17 @@
                       class="overview-bubble__error-ring"
                       aria-hidden="true"
                     />
-                    <circle
-                      cx={bubble.cx}
-                      cy={bubble.cy}
-                      r={bubble.r + 1.5}
-                      fill="var(--color-base-200)"
-                      stroke="none"
-                      class="overview-bubble__error-moat"
-                      aria-hidden="true"
-                    />
+                    {#if !bare}
+                      <circle
+                        cx={bubble.cx}
+                        cy={bubble.cy}
+                        r={bubble.r + 1.5}
+                        fill="var(--color-base-200)"
+                        stroke="none"
+                        class="overview-bubble__error-moat"
+                        aria-hidden="true"
+                      />
+                    {/if}
                   {/if}
                   <circle
                     cx={bubble.cx}
@@ -641,8 +648,18 @@
                         : 'none'
                       : isActive
                         ? 'var(--color-base-content)'
-                        : 'var(--color-base-200)'}
-                    stroke-width={hasError ? (isActive ? 1.5 : 0) : 1.5}
+                        : bare
+                          ? 'none'
+                          : 'var(--color-base-200)'}
+                    stroke-width={hasError
+                      ? isActive
+                        ? 1.5
+                        : 0
+                      : isActive
+                        ? 1.5
+                        : bare
+                          ? 0
+                          : 1.5}
                     class="overview-bubble__circle"
                   />
                 </g>
@@ -741,6 +758,12 @@
     @apply flex w-full min-w-0 flex-wrap items-center rounded-xl bg-base-200;
     padding: var(--header-padding) var(--header-padding-inline);
     gap: 0.75rem 1.25rem;
+  }
+
+  .overview-bubble__card--bare {
+    background-color: transparent;
+    border-radius: 0;
+    padding: 0.25rem var(--header-padding-inline);
   }
 
   .overview-bubble__leading {

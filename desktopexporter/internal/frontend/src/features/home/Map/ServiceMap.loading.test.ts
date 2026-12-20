@@ -10,7 +10,7 @@ import {
   type ServiceConnection,
 } from '@/services/discovery/discovery-types'
 import { renderWithContexts } from '@/test/render-helpers'
-import type { MapSelection } from './service-map'
+import { SERVICE_MAP_ARROW_PATH, type MapSelection } from './service-map'
 
 afterEach(() => {
   cleanup()
@@ -581,3 +581,58 @@ it.each(['empty', 'connection'])(
     expect(view.container.querySelector('.service-map__canvas')).toBe(canvas)
   }
 )
+
+it('renders Hugeicons chevron markers with userSpaceOnUse and fill="none"', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900)
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800)
+  const service: ServiceSummary = {
+    serviceName: 'ready',
+    serviceNamespace: '',
+    traceCount: 1,
+    spanCount: 1,
+    errorSpanCount: 0,
+    logCount: 0,
+    errorLogCount: 0,
+    logSeverityCounts: {
+      trace: 0,
+      debug: 0,
+      info: 0,
+      warn: 0,
+      error: 0,
+      fatal: 0,
+      other: 0,
+    },
+    metricCount: 0,
+    dataPointCount: 0,
+    exemplarCount: 0,
+    lastSeen: null,
+  }
+  vi.spyOn(telemetryAPI, 'discoverServiceConnections').mockResolvedValue({
+    items: [],
+    truncated: false,
+  })
+  const view = renderWithContexts(ServiceMap, {
+    service,
+    services: [service],
+    servicesLoaded: true,
+    options: {},
+    revision: 0,
+    selection: null,
+    onSelect: vi.fn(),
+    loadingServices: false,
+    servicesError: '',
+    moreServices: false,
+    onMoreServices: vi.fn(),
+  })
+
+  await waitFor(() => {
+    const markers = [...view.container.querySelectorAll('defs marker')]
+    expect(markers).toHaveLength(3)
+    for (const marker of markers) {
+      expect(marker).toHaveAttribute('markerUnits', 'userSpaceOnUse')
+      const path = marker.querySelector('path')!
+      expect(path).toHaveAttribute('fill', 'none')
+      expect(path).toHaveAttribute('d', SERVICE_MAP_ARROW_PATH)
+    }
+  })
+})
