@@ -8,6 +8,8 @@
   import { setThemeMode } from '@/state/theme.svelte'
   import TraceWaterfallBlock from './TraceWaterfallBlock.svelte'
   import MetricChartBlock from './MetricChartBlock.svelte'
+  import OverviewBubbleBlock from './OverviewBubbleBlock.svelte'
+  import ServiceMapBlock from './ServiceMapBlock.svelte'
   import EvalParetoBlock from './EvalParetoBlock.svelte'
   import EvalRunTreeBlock from './EvalRunTreeBlock.svelte'
   import EvalStepChartBlock from './EvalStepChartBlock.svelte'
@@ -161,6 +163,18 @@
     if (block.kind === 'metric_chart') {
       return block.metricChart?.name || `Metric ${index + 1}`
     }
+    if (block.kind === 'overview_bubble') {
+      const signal = block.overviewBubble?.signal
+      if (signal === 'traces') return 'Traces overview'
+      if (signal === 'logs') return 'Logs overview'
+      if (signal === 'metrics') return 'Metrics overview'
+      return 'Telemetry overview'
+    }
+    if (block.kind === 'service_map') {
+      return block.serviceMap?.scopedService
+        ? `Service map (${block.serviceMap.scopedService})`
+        : 'Service map'
+    }
     if (block.kind === 'eval_pareto') {
       const datasets = block.evalPareto?.datasets
       if (datasets && datasets.length > 0) return datasets.join(', ')
@@ -271,6 +285,33 @@
             {canAttachContext}
             {attachedKeys}
             onFetchArrowFrame={fetchArrowFrame}
+            onToggleAttachContext={toggleAttachContext}
+          />
+        {:else if block.kind === 'overview_bubble' && block.overviewBubble}
+          <OverviewBubbleBlock
+            blockId={block.id}
+            data={block.overviewBubble}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
+            onToggleAttachContext={toggleAttachContext}
+          />
+        {:else if block.kind === 'service_map' && block.serviceMap}
+          <ServiceMapBlock
+            blockId={block.id}
+            data={block.serviceMap}
+            overlay={block.overlay}
+            stackTitle={illustration &&
+            illustration.mode === 'stack' &&
+            illustration.blocks.length > 1
+              ? block.title
+              : undefined}
+            {canAttachContext}
+            {attachedKeys}
             onToggleAttachContext={toggleAttachContext}
           />
         {:else if block.kind === 'eval_pareto' && block.evalPareto}

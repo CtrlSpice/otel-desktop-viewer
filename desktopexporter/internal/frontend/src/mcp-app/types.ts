@@ -1,3 +1,14 @@
+import type {
+  HomeOverview,
+  ServiceConnection,
+  ServiceSummary,
+} from '@/services/discovery/discovery-types'
+import type {
+  LogsOverview,
+  MetricsOverview,
+  TracesOverview,
+} from '@/types/api-types'
+
 export type PresentationMode = 'stack' | 'tabs'
 
 export type Tone = 'neutral' | 'positive' | 'warning' | 'danger' | 'accent'
@@ -5,6 +16,8 @@ export type Tone = 'neutral' | 'positive' | 'warning' | 'danger' | 'accent'
 export type BlockKind =
   | 'trace_waterfall'
   | 'metric_chart'
+  | 'overview_bubble'
+  | 'service_map'
   | 'eval_pareto'
   | 'eval_run_tree'
   | 'eval_step_chart'
@@ -56,6 +69,49 @@ export interface TraceWaterfallBlockData {
   logsFrame?: string
   traceHandleId?: string
   logsHandleId?: string
+}
+
+export type OverviewBubbleSignal = 'home' | 'traces' | 'logs' | 'metrics'
+
+export type OverviewBubbleBlockData =
+  | {
+      signal: 'home'
+      serviceName?: string
+      bucketCount: number
+      overview: HomeOverview
+    }
+  | {
+      signal: 'traces'
+      serviceName?: string
+      bucketCount: number
+      overview: TracesOverview
+    }
+  | {
+      signal: 'logs'
+      serviceName?: string
+      bucketCount: number
+      overview: LogsOverview
+    }
+  | {
+      signal: 'metrics'
+      serviceName?: string
+      bucketCount: number
+      overview: MetricsOverview
+    }
+
+export type ServiceMapOrientation = 'lr' | 'tb'
+
+export interface ServiceMapOverlay {
+  focusService?: string
+  orientation?: ServiceMapOrientation
+}
+
+export interface ServiceMapBlockData {
+  services: ServiceSummary[]
+  connections: ServiceConnection[]
+  totalServices: number
+  truncated?: boolean
+  scopedService?: string
 }
 
 export type EvalParetoYMetric = 'passPowK' | 'passAt1' | 'passAtK'
@@ -137,11 +193,14 @@ export interface ResolvedBlock {
   summary: string
   overlay?: TraceWaterfallOverlay &
     MetricChartOverlay &
+    ServiceMapOverlay &
     EvalParetoOverlay &
     EvalRunTreeOverlay &
     EvalStepChartOverlay
   traceWaterfall?: TraceWaterfallBlockData
   metricChart?: MetricChartBlockData
+  overviewBubble?: OverviewBubbleBlockData
+  serviceMap?: ServiceMapBlockData
   evalPareto?: EvalParetoBlockData
   evalRunTree?: EvalRunTreeBlockData
   evalStepChart?: EvalStepChartBlockData
@@ -319,6 +378,243 @@ function isValidEvalStepChartData(
   return true
 }
 
+const DECIMAL_NS_RE = /^\d+$/
+
+function isDecimalNsString(value: unknown): value is string {
+  return isString(value) && DECIMAL_NS_RE.test(value)
+}
+
+function isNullableDecimalNsString(value: unknown): value is string | null {
+  return value === null || isDecimalNsString(value)
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === 'boolean'
+}
+
+function isOverviewEnvelope(value: unknown): value is { buckets: unknown[] } {
+  if (typeof value !== 'object' || value === null) return false
+  if (!('buckets' in value) || !Array.isArray(value.buckets)) return false
+  if ('startTime' in value && !isNullableDecimalNsString(value.startTime)) {
+    return false
+  }
+  if ('endTime' in value && !isNullableDecimalNsString(value.endTime)) {
+    return false
+  }
+  if (
+    'bucketWidthNs' in value &&
+    !isNullableDecimalNsString(value.bucketWidthNs)
+  ) {
+    return false
+  }
+  return true
+}
+
+type OverviewBucketBase = {
+  bucketStart: string
+  serviceIdentity: string
+  serviceName: string
+  serviceNamespace: string
+}
+
+function isOverviewBucketBase(value: unknown): value is OverviewBucketBase {
+  if (typeof value !== 'object' || value === null) return false
+  return (
+    'bucketStart' in value &&
+    isDecimalNsString(value.bucketStart) &&
+    'serviceIdentity' in value &&
+    isString(value.serviceIdentity) &&
+    'serviceName' in value &&
+    isString(value.serviceName) &&
+    'serviceNamespace' in value &&
+    isString(value.serviceNamespace)
+  )
+}
+
+function isLogSeverityCategory(
+  value: unknown
+): value is LogsOverview['buckets'][number]['severityCategory'] {
+  return (
+    value === 'FATAL' ||
+    value === 'ERROR' ||
+    value === 'WARN' ||
+    value === 'INFO' ||
+    value === 'DEBUG' ||
+    value === 'TRACE'
+  )
+}
+
+function isHomeOverviewBucket(
+  value: unknown
+): value is HomeOverview['buckets'][number] {
+  if (!isOverviewBucketBase(value)) return false
+  return (
+    'traceCount' in value &&
+    typeof value.traceCount === 'number' &&
+    'metricDatapointCount' in value &&
+    typeof value.metricDatapointCount === 'number' &&
+    'logCount' in value &&
+    typeof value.logCount === 'number' &&
+    'totalCount' in value &&
+    typeof value.totalCount === 'number' &&
+    'errorSpanCount' in value &&
+    typeof value.errorSpanCount === 'number' &&
+    'errorLogCount' in value &&
+    typeof value.errorLogCount === 'number' &&
+    'errorCount' in value &&
+    typeof value.errorCount === 'number'
+  )
+}
+
+function isTracesOverviewBucket(
+  value: unknown
+): value is TracesOverview['buckets'][number] {
+  if (!isOverviewBucketBase(value)) return false
+  return (
+    'traceCount' in value &&
+    typeof value.traceCount === 'number' &&
+    'errorCount' in value &&
+    typeof value.errorCount === 'number' &&
+    'medianDurationNs' in value &&
+    isNullableDecimalNsString(value.medianDurationNs) &&
+    'maxDurationNs' in value &&
+    isNullableDecimalNsString(value.maxDurationNs)
+  )
+}
+
+function isLogsOverviewBucket(
+  value: unknown
+): value is LogsOverview['buckets'][number] {
+  if (!isOverviewBucketBase(value)) return false
+  return (
+    'severityCategory' in value &&
+    isLogSeverityCategory(value.severityCategory) &&
+    'logCount' in value &&
+    typeof value.logCount === 'number' &&
+    'errorCount' in value &&
+    typeof value.errorCount === 'number'
+  )
+}
+
+function isMetricsOverviewBucket(
+  value: unknown
+): value is MetricsOverview['buckets'][number] {
+  if (!isOverviewBucketBase(value)) return false
+  return (
+    'metricCount' in value &&
+    typeof value.metricCount === 'number' &&
+    'datapointCount' in value &&
+    typeof value.datapointCount === 'number'
+  )
+}
+
+function isValidOverviewBubbleData(
+  value: unknown
+): value is OverviewBubbleBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('signal' in value) ||
+    !('bucketCount' in value) ||
+    !('overview' in value) ||
+    typeof value.bucketCount !== 'number'
+  ) {
+    return false
+  }
+  if ('serviceName' in value && !isOptionalString(value.serviceName)) {
+    return false
+  }
+  if (!isOverviewEnvelope(value.overview)) return false
+  if (value.signal === 'home') {
+    return value.overview.buckets.every(isHomeOverviewBucket)
+  }
+  if (value.signal === 'traces') {
+    if (
+      ('yMinNs' in value.overview &&
+        !isNullableDecimalNsString(value.overview.yMinNs)) ||
+      ('yMaxNs' in value.overview &&
+        !isNullableDecimalNsString(value.overview.yMaxNs))
+    ) {
+      return false
+    }
+    return value.overview.buckets.every(isTracesOverviewBucket)
+  }
+  if (value.signal === 'logs') {
+    return value.overview.buckets.every(isLogsOverviewBucket)
+  }
+  if (value.signal === 'metrics') {
+    return value.overview.buckets.every(isMetricsOverviewBucket)
+  }
+  return false
+}
+
+function isServiceSummaryNode(value: unknown): value is ServiceSummary {
+  if (typeof value !== 'object' || value === null) return false
+  return (
+    'serviceName' in value &&
+    isString(value.serviceName) &&
+    'serviceNamespace' in value &&
+    isString(value.serviceNamespace) &&
+    'traceCount' in value &&
+    typeof value.traceCount === 'number' &&
+    'spanCount' in value &&
+    typeof value.spanCount === 'number' &&
+    'errorSpanCount' in value &&
+    typeof value.errorSpanCount === 'number' &&
+    'logCount' in value &&
+    typeof value.logCount === 'number' &&
+    'errorLogCount' in value &&
+    typeof value.errorLogCount === 'number' &&
+    'metricCount' in value &&
+    typeof value.metricCount === 'number' &&
+    'dataPointCount' in value &&
+    typeof value.dataPointCount === 'number'
+  )
+}
+
+function isServiceConnectionEdge(value: unknown): value is ServiceConnection {
+  if (typeof value !== 'object' || value === null) return false
+  return (
+    'source' in value &&
+    isServiceSummaryNode(value.source) &&
+    'target' in value &&
+    isServiceSummaryNode(value.target) &&
+    'spanCount' in value &&
+    typeof value.spanCount === 'number' &&
+    'traceCount' in value &&
+    typeof value.traceCount === 'number' &&
+    'errorSpanCount' in value &&
+    typeof value.errorSpanCount === 'number'
+  )
+}
+
+function isValidServiceMapData(value: unknown): value is ServiceMapBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('services' in value) ||
+    !Array.isArray(value.services) ||
+    !value.services.every(isServiceSummaryNode)
+  ) {
+    return false
+  }
+  if (
+    !('connections' in value) ||
+    !Array.isArray(value.connections) ||
+    !value.connections.every(isServiceConnectionEdge)
+  ) {
+    return false
+  }
+  if (!('totalServices' in value) || typeof value.totalServices !== 'number') {
+    return false
+  }
+  if ('truncated' in value && !isOptionalBoolean(value.truncated)) {
+    return false
+  }
+  if ('scopedService' in value && !isOptionalString(value.scopedService)) {
+    return false
+  }
+  return true
+}
+
 function isResolvedBlock(value: unknown): value is ResolvedBlock {
   if (typeof value !== 'object' || value === null) return false
   if (
@@ -339,6 +635,8 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   if (
     value.kind !== 'trace_waterfall' &&
     value.kind !== 'metric_chart' &&
+    value.kind !== 'overview_bubble' &&
+    value.kind !== 'service_map' &&
     value.kind !== 'eval_pareto' &&
     value.kind !== 'eval_run_tree' &&
     value.kind !== 'eval_step_chart'
@@ -382,6 +680,19 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
       !('encoding' in wf) ||
       !isFrameEncoding(wf.encoding)
     ) {
+      return false
+    }
+  }
+  if (value.kind === 'overview_bubble' && value.status === 'ok') {
+    if (
+      !('overviewBubble' in value) ||
+      !isValidOverviewBubbleData(value.overviewBubble)
+    ) {
+      return false
+    }
+  }
+  if (value.kind === 'service_map' && value.status === 'ok') {
+    if (!('serviceMap' in value) || !isValidServiceMapData(value.serviceMap)) {
       return false
     }
   }

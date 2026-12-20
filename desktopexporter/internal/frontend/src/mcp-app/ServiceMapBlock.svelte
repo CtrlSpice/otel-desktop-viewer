@@ -1,0 +1,928 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte'
+  import { Chart, Svg, type ChartState } from 'layerchart'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    BubbleChatAddIcon,
+    BubbleChatDoneIcon,
+    Cancel01Icon,
+    CenterFocusIcon,
+    Structure01Icon,
+    Structure04Icon,
+  } from '@hugeicons/core-free-icons'
+  import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
+  import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
+  import ServiceMapLayout from '@/features/home/Map/ServiceMapLayout.svelte'
+  import {
+    connectionIdentity,
+    graphServices,
+    SERVICE_PILL_HEIGHT,
+    SERVICE_PILL_WIDTH,
+    type ServicePoint,
+  } from '@/features/home/Map/service-map'
+  import {
+    serviceIdentity,
+    type ServiceConnection,
+    type ServiceSummary,
+  } from '@/services/discovery/discovery-types'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { traceServiceColor } from '@/utils/colours/trace-service-color'
+  import type {
+    ServiceMapBlockData,
+    ServiceMapOrientation,
+    ServiceMapOverlay,
+  } from './types'
+
+  type LocalSelection =
+    | { kind: 'service'; service: ServiceSummary }
+    | { kind: 'connection'; connection: ServiceConnection }
+
+  type Props = {
+    blockId: string
+    data: ServiceMapBlockData
+    overlay?: ServiceMapOverlay
+    stackTitle?: string
+    canAttachContext: boolean
+    attachedKeys: ReadonlySet<string>
+    onToggleAttachContext: (key: string, label: string, text: string) => void
+  }
+
+  const ORIENTATION_OPTIONS: readonly {
+    readonly id: ServiceMapOrientation
+    readonly label: string
+    readonly icon: typeof Structure04Icon
+  }[] = [
+    { id: 'lr', label: 'Left to right', icon: Structure04Icon },
+    { id: 'tb', label: 'Top to bottom', icon: Structure01Icon },
+  ]
+
+  let {
+    blockId,
+    data,
+    overlay,
+    stackTitle,
+    canAttachContext,
+    attachedKeys,
+    onToggleAttachContext,
+  }: Props = $props()
+
+  const markerID = $props.id()
+  const markerPrimaryID = `${markerID}-primary`
+  const markerErrorID = `${markerID}-error`
+
+  let chart = $state<ChartState>()
+  let layoutController = $state<ServiceMapLayout>()
+  let orientationGroupEl = $state<HTMLDivElement | null>(null)
+  let activeOrientation = $state<ServiceMapOrientation>('lr')
+  let selected = $state.raw<LocalSelection | null>(null)
+  let hoveredIdentity = $state<string | null>(null)
+  let viewRevision = $state(0)
+
+  const nodes = $derived(graphServices(data.services, data.connections))
+  const spotlightIdentity = $derived(hoveredIdentity)
+  const headerTitle = $derived(stackTitle || 'Service map')
+  const mapContextKey = $derived(
+    `service-map:${blockId}:${data.scopedService ?? ''}:${data.services.length}:${data.connections.length}`
+  )
+  const isMapAttached = $derived(attachedKeys.has(mapContextKey))
+
+  const canvasHeightPx = $derived(
+    nodes.length > 8 ? 360 : nodes.length > 4 ? 260 : 220
+  )
+
+  const connectedToSpotlight = $derived.by((): ReadonlySet<string> => {
+    const out = new Set<string>()
+    if (!spotlightIdentity) return out
+    out.add(spotlightIdentity)
+    for (const edge of data.connections) {
+      const sourceID = serviceIdentity(edge.source)
+      const targetID = serviceIdentity(edge.target)
+      if (sourceID === spotlightIdentity || targetID === spotlightIdentity) {
+        out.add(sourceID)
+        out.add(targetID)
+      }
+    }
+    return out
+  })
+
+  function displayServiceName(service: ServiceSummary): string {
+    return service.serviceName || 'Unnamed service'
+  }
+
+  function fullServiceName(service: ServiceSummary): string {
+    const name = displayServiceName(service)
+    return service.serviceNamespace
+      ? `${name} · ${service.serviceNamespace}`
+      : name
+  }
+
+  function constrainView(view: { scale: number; translate: ServicePoint }) {
+    return layoutController?.constrain(view) ?? view
+  }
+
+  function panView(x: number, y: number, deltaX: number, deltaY: number) {
+    return constrainView({
+      scale: chart?.transform.scale ?? 1,
+      translate: { x: x + deltaX, y: y + deltaY },
+    }).translate
+  }
+
+  function findFocusService(
+    items: readonly ServiceSummary[],
+    focus: string | undefined
+  ): ServiceSummary | null {
+    const trimmed = focus?.trim()
+    if (!trimmed) return null
+    const lower = trimmed.toLowerCase()
+    for (const node of items) {
+      if (serviceIdentity(node) === trimmed) return node
+      if (node.serviceName.toLowerCase() === lower) return node
+    }
+    return null
+  }
+
+  $effect(() => {
+    const current = data
+    const nextOrientation = overlay?.orientation ?? 'lr'
+    const focus = overlay?.focusService
+    activeOrientation = nextOrientation
+    hoveredIdentity = null
+    const match = findFocusService(
+      graphServices(current.services, current.connections),
+      focus
+    )
+    untrack(() => {
+      if (match) {
+        selected = { kind: 'service', service: match }
+      } else {
+        selected = null
+      }
+      viewRevision += 1
+    })
+  })
+
+  function handleOrientationChange(next: ServiceMapOrientation) {
+    if (next === activeOrientation) return
+    activeOrientation = next
+    viewRevision += 1
+  }
+
+  async function handleOrientationKeydown(event: KeyboardEvent) {
+    const currentIndex = ORIENTATION_OPTIONS.findIndex(
+      option => option.id === activeOrientation
+    )
+    const idx = currentIndex === -1 ? 0 : currentIndex
+    let nextIndex = -1
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (idx + 1) % ORIENTATION_OPTIONS.length
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex =
+        (idx - 1 + ORIENTATION_OPTIONS.length) % ORIENTATION_OPTIONS.length
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = ORIENTATION_OPTIONS.length - 1
+    } else {
+      return
+    }
+    event.preventDefault()
+    const next = ORIENTATION_OPTIONS[nextIndex]
+    if (!next) return
+    handleOrientationChange(next.id)
+    await tick()
+    const radios =
+      orientationGroupEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    radios?.[nextIndex]?.focus()
+  }
+
+  function handleSelectService(service: ServiceSummary) {
+    const identity = serviceIdentity(service)
+    if (
+      selected?.kind === 'service' &&
+      serviceIdentity(selected.service) === identity
+    ) {
+      selected = null
+      return
+    }
+    selected = { kind: 'service', service }
+  }
+
+  function handleSelectConnection(edge: ServiceConnection) {
+    const key = connectionIdentity(edge)
+    if (
+      selected?.kind === 'connection' &&
+      connectionIdentity(selected.connection) === key
+    ) {
+      selected = null
+      return
+    }
+    selected = { kind: 'connection', connection: edge }
+  }
+
+  function closeSelection() {
+    selected = null
+  }
+
+  function panKey(event: KeyboardEvent) {
+    const transform = chart?.transform
+    if (!transform) return
+    let x = 0
+    let y = 0
+    switch (event.key) {
+      case 'ArrowLeft':
+        x = -48
+        break
+      case 'ArrowRight':
+        x = 48
+        break
+      case 'ArrowUp':
+        y = -48
+        break
+      case 'ArrowDown':
+        y = 48
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    transform.translate = constrainView({
+      scale: transform.scale,
+      translate: {
+        x: transform.translate.x + x,
+        y: transform.translate.y + y,
+      },
+    }).translate
+  }
+
+  const selectedContextItem = $derived.by(() => {
+    if (!selected) return null
+    if (selected.kind === 'service') {
+      const s = selected.service
+      const name = displayServiceName(s)
+      const lines = [
+        `Service: ${fullServiceName(s)}`,
+        `Traces: ${s.traceCount}`,
+        `Spans: ${s.spanCount}`,
+        `Error spans: ${s.errorSpanCount}`,
+        `Logs: ${s.logCount}`,
+        `Error logs: ${s.errorLogCount}`,
+        `Metrics: ${s.metricCount}`,
+        `Data points: ${s.dataPointCount}`,
+      ]
+      return {
+        key: `service:${blockId}:${serviceIdentity(s)}`,
+        label: `${name} (service)`,
+        text: lines.join('\n'),
+      }
+    }
+    const edge = selected.connection
+    const src = displayServiceName(edge.source)
+    const dst = displayServiceName(edge.target)
+    const lines = [
+      `Connection: ${src} → ${dst}`,
+      `Parent service: ${fullServiceName(edge.source)}`,
+      `Child service: ${fullServiceName(edge.target)}`,
+      `Parent-child spans: ${edge.spanCount}`,
+      `Traces: ${edge.traceCount}`,
+      `Error child spans: ${edge.errorSpanCount}`,
+    ]
+    return {
+      key: `connection:${blockId}:${connectionIdentity(edge)}`,
+      label: `${src} → ${dst}`,
+      text: lines.join('\n'),
+    }
+  })
+
+  function handleToggleMapAttach() {
+    const lines = [
+      headerTitle,
+      `Observed span dependencies (${data.services.length} of ${data.totalServices} services, ${data.connections.length} connections)`,
+    ]
+    if (data.scopedService) {
+      lines.push(`Scoped service: ${data.scopedService}`)
+    }
+    for (const edge of data.connections) {
+      const src = displayServiceName(edge.source)
+      const dst = displayServiceName(edge.target)
+      lines.push(
+        `${src} → ${dst}: ${edge.spanCount} parent-child spans, ${edge.traceCount} traces, ${edge.errorSpanCount} error child spans`
+      )
+    }
+    onToggleAttachContext(mapContextKey, headerTitle, lines.join('\n'))
+  }
+</script>
+
+{#snippet selectedServiceDot()}
+  {#if selected?.kind === 'service'}
+    <span
+      class="mcp-service-map__dot"
+      style:background-color={traceServiceColor(
+        selected.service.serviceName,
+        themeSignal.value,
+        selected.service.serviceColorKey
+      )}
+      aria-hidden="true"
+    ></span>
+  {/if}
+{/snippet}
+
+<div class="mcp-service-map-block">
+  <PaneHeader pill mode="title" title={headerTitle} ariaLabel="Service map">
+    {#snippet metaLeft()}
+      <span class="mcp-service-map__meta">
+        <span class="mcp-service-map__subtitle">
+          Observed span dependencies
+        </span>
+        {#if data.truncated}
+          <span class="badge-count tabular-nums">
+            [{data.services.length.toLocaleString()} of {data.totalServices.toLocaleString()}
+            services]
+          </span>
+        {/if}
+      </span>
+    {/snippet}
+    {#snippet metaRight()}
+      <div
+        bind:this={orientationGroupEl}
+        class="service-map-orientation"
+        role="radiogroup"
+        aria-label="Service map orientation"
+        tabindex="-1"
+        onkeydown={event => void handleOrientationKeydown(event)}
+      >
+        {#each ORIENTATION_OPTIONS as option (option.id)}
+          {@const checked = activeOrientation === option.id}
+          <button
+            type="button"
+            role="radio"
+            class="service-map-orientation__option tooltip tooltip-bottom"
+            aria-label={option.label}
+            aria-checked={checked}
+            tabindex={checked ? 0 : -1}
+            data-tip={option.label}
+            onclick={() => handleOrientationChange(option.id)}
+          >
+            <span class="flex shrink-0">
+              <HugeiconsIcon
+                icon={option.icon}
+                size={15}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+            </span>
+          </button>
+        {/each}
+      </div>
+      <button
+        type="button"
+        class="header-icon-button tooltip tooltip-bottom"
+        aria-label="Fit service map view"
+        data-tip="Fit view"
+        onclick={() => (viewRevision += 1)}
+      >
+        <HugeiconsIcon
+          icon={CenterFocusIcon}
+          size={15}
+          strokeWidth={1.5}
+          aria-hidden="true"
+        />
+      </button>
+      {#if canAttachContext}
+        <button
+          type="button"
+          class="header-icon-button mcp-attach-btn tooltip tooltip-left"
+          class:mcp-attach-btn--active={isMapAttached}
+          aria-pressed={isMapAttached}
+          aria-label={isMapAttached
+            ? 'Remove service map from chat'
+            : 'Add service map to chat'}
+          data-tip={isMapAttached ? 'Remove from chat' : 'Add to chat'}
+          onclick={handleToggleMapAttach}
+        >
+          <HugeiconsIcon
+            icon={BubbleChatAddIcon}
+            altIcon={BubbleChatDoneIcon}
+            showAlt={isMapAttached}
+            size={16}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        </button>
+      {/if}
+    {/snippet}
+  </PaneHeader>
+
+  <div class="mcp-service-map__canvas" style:height="{canvasHeightPx}px">
+    <Chart
+      padding={0}
+      bind:context={chart}
+      transform={{
+        mode: 'canvas',
+        scrollMode: 'translate',
+        motion: 'none',
+        constrain: constrainView,
+        processTranslate: panView,
+      }}
+    >
+      <Svg title="Service dependencies">
+        {#snippet defs()}
+          <marker
+            id={markerID}
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-muted)" />
+          </marker>
+          <marker
+            id={markerPrimaryID}
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-primary)" />
+          </marker>
+          <marker
+            id={markerErrorID}
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-error)" />
+          </marker>
+        {/snippet}
+        <ServiceMapLayout
+          bind:this={layoutController}
+          services={nodes}
+          connections={data.connections}
+          {viewRevision}
+          orientation={activeOrientation}
+        >
+          {#snippet children({
+            positions,
+            paths,
+            standaloneServices,
+            standaloneShelfY,
+            standaloneShelfLeft,
+          })}
+            {#each data.connections as edge (connectionIdentity(edge))}
+              {@const sourceID = serviceIdentity(edge.source)}
+              {@const targetID = serviceIdentity(edge.target)}
+              {@const chosen =
+                selected?.kind === 'connection' &&
+                connectionIdentity(selected.connection) ===
+                  connectionIdentity(edge)}
+              {@const hasError = edge.errorSpanCount > 0}
+              {@const spotlit =
+                spotlightIdentity !== null &&
+                (sourceID === spotlightIdentity ||
+                  targetID === spotlightIdentity)}
+              {@const dimmed =
+                spotlightIdentity !== null && !spotlit && !chosen}
+              {@const edgeColor = hasError
+                ? 'var(--color-error)'
+                : chosen || spotlit
+                  ? 'var(--color-primary)'
+                  : 'var(--color-muted)'}
+              {@const edgeMarker = hasError
+                ? markerErrorID
+                : chosen || spotlit
+                  ? markerPrimaryID
+                  : markerID}
+              {@const path = paths.get(connectionIdentity(edge)) ?? ''}
+              <g
+                class="service-map__edge"
+                class:service-map__edge--selected={chosen}
+                class:service-map__edge--dimmed={dimmed}
+                data-dimmed={dimmed ? 'true' : undefined}
+                data-edge-error={hasError ? 'true' : undefined}
+              >
+                <path
+                  d={path}
+                  fill="none"
+                  stroke={edgeColor}
+                  stroke-width={chosen ? 2 : hasError || spotlit ? 1.5 : 1}
+                  marker-end={`url(#${edgeMarker})`}
+                />
+                <path
+                  class="service-map__edge-target"
+                  d={path}
+                  fill="none"
+                  stroke="transparent"
+                  stroke-width="16"
+                  role="button"
+                  tabindex="0"
+                  aria-pressed={chosen}
+                  aria-label={`${displayServiceName(edge.source)} → ${displayServiceName(edge.target)}: ${edge.spanCount.toLocaleString()} spans in ${edge.traceCount.toLocaleString()} traces${hasError ? `, ${edge.errorSpanCount.toLocaleString()} error spans` : ''}`}
+                  onclick={() => handleSelectConnection(edge)}
+                  onkeydown={event => {
+                    panKey(event)
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      handleSelectConnection(edge)
+                    }
+                  }}
+                >
+                  <title>
+                    {edge.spanCount.toLocaleString()} spans · {edge.traceCount.toLocaleString()}
+                    traces{hasError
+                      ? ` · ${edge.errorSpanCount.toLocaleString()} error spans`
+                      : ''}
+                  </title>
+                </path>
+              </g>
+            {/each}
+
+            {#if standaloneServices.length > 0 && standaloneShelfY !== null}
+              <text
+                x={standaloneShelfLeft}
+                y={standaloneShelfY - 12}
+                class="service-map__shelf-label"
+              >
+                Standalone [{standaloneServices.length}]
+              </text>
+            {/if}
+
+            {#each nodes as node (serviceIdentity(node))}
+              {@const identity = serviceIdentity(node)}
+              {@const point = positions.get(identity)!}
+              {@const chosen =
+                selected?.kind === 'service' &&
+                serviceIdentity(selected.service) === identity}
+              {@const errorCount = node.errorSpanCount + node.errorLogCount}
+              {@const dimmed =
+                spotlightIdentity !== null &&
+                !connectedToSpotlight.has(identity) &&
+                !(
+                  selected?.kind === 'connection' &&
+                  (serviceIdentity(selected.connection.source) === identity ||
+                    serviceIdentity(selected.connection.target) === identity)
+                )}
+              {@const dotColor = traceServiceColor(
+                node.serviceName,
+                themeSignal.value,
+                node.serviceColorKey
+              )}
+              {@const displayName = displayServiceName(node)}
+              {@const fullName = fullServiceName(node)}
+              <foreignObject
+                x={point.x - SERVICE_PILL_WIDTH / 2}
+                y={point.y - SERVICE_PILL_HEIGHT / 2}
+                width={SERVICE_PILL_WIDTH}
+                height={SERVICE_PILL_HEIGHT}
+                overflow="visible"
+              >
+                <button
+                  type="button"
+                  class="service-pill"
+                  class:service-pill--selected={chosen}
+                  class:service-pill--dimmed={dimmed}
+                  data-service-identity={identity}
+                  data-dimmed={dimmed ? 'true' : undefined}
+                  aria-pressed={chosen}
+                  aria-label={errorCount > 0
+                    ? `${fullName}, ${errorCount.toLocaleString()} errors`
+                    : fullName}
+                  title={fullName}
+                  onmouseenter={() => (hoveredIdentity = identity)}
+                  onmouseleave={() => {
+                    if (hoveredIdentity === identity) hoveredIdentity = null
+                  }}
+                  onfocus={() => (hoveredIdentity = identity)}
+                  onblur={() => {
+                    if (hoveredIdentity === identity) hoveredIdentity = null
+                  }}
+                  onclick={() => handleSelectService(node)}
+                  onkeydown={panKey}
+                >
+                  <span
+                    class="mcp-service-map__dot"
+                    style:background-color={dotColor}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="service-pill__name">{displayName}</span>
+                  {#if errorCount > 0}
+                    <span
+                      class="service-pill__error-dot"
+                      title={`${errorCount.toLocaleString()} errors`}
+                      aria-hidden="true"
+                    ></span>
+                  {/if}
+                </button>
+              </foreignObject>
+            {/each}
+          {/snippet}
+        </ServiceMapLayout>
+      </Svg>
+    </Chart>
+  </div>
+
+  {#if selected && selectedContextItem}
+    <section
+      class="mcp-service-map__detail"
+      aria-label={selected.kind === 'service'
+        ? 'Selected service details'
+        : 'Selected connection details'}
+    >
+      <DetailBubble
+        label={selected.kind === 'service'
+          ? displayServiceName(selected.service)
+          : `${displayServiceName(selected.connection.source)} → ${displayServiceName(selected.connection.target)}`}
+        icon={selected.kind === 'service' ? selectedServiceDot : undefined}
+      >
+        {#snippet labelSuffix()}
+          {#if selected?.kind === 'service' && selected.service.serviceNamespace}
+            <span class="text-subtle">
+              · {selected.service.serviceNamespace}
+            </span>
+          {/if}
+        {/snippet}
+        {#snippet action()}
+          <div
+            class="header-icon-controls"
+            role="group"
+            aria-label={selected?.kind === 'service'
+              ? 'Service actions'
+              : 'Connection actions'}
+          >
+            {#if canAttachContext}
+              {@const itemAttached = attachedKeys.has(selectedContextItem.key)}
+              <button
+                type="button"
+                class="header-icon-button mcp-attach-btn tooltip tooltip-left"
+                class:mcp-attach-btn--active={itemAttached}
+                aria-pressed={itemAttached}
+                aria-label={itemAttached
+                  ? 'Remove selection from chat'
+                  : 'Add selection to chat'}
+                data-tip={itemAttached ? 'Remove from chat' : 'Add to chat'}
+                onclick={() =>
+                  onToggleAttachContext(
+                    selectedContextItem.key,
+                    selectedContextItem.label,
+                    selectedContextItem.text
+                  )}
+              >
+                <HugeiconsIcon
+                  icon={BubbleChatAddIcon}
+                  altIcon={BubbleChatDoneIcon}
+                  showAlt={itemAttached}
+                  size={16}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="header-icon-button tooltip tooltip-left"
+              aria-label="Close selection details"
+              data-tip="Close selection details"
+              onclick={closeSelection}
+            >
+              <HugeiconsIcon
+                icon={Cancel01Icon}
+                size={16}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        {/snippet}
+
+        <div
+          class="mcp-service-map__summary"
+          aria-label={selected.kind === 'service'
+            ? 'Service counts'
+            : 'Connection counts'}
+        >
+          {#if selected.kind === 'service'}
+            {@const s = selected.service}
+            {@const serviceStats = [
+              { label: 'Traces', value: s.traceCount, isError: false },
+              { label: 'Spans', value: s.spanCount, isError: false },
+              {
+                label: 'Error spans',
+                value: s.errorSpanCount,
+                isError: s.errorSpanCount > 0,
+              },
+              { label: 'Logs', value: s.logCount, isError: false },
+              {
+                label: 'Error logs',
+                value: s.errorLogCount,
+                isError: s.errorLogCount > 0,
+              },
+              { label: 'Metrics', value: s.metricCount, isError: false },
+              {
+                label: 'Data points',
+                value: s.dataPointCount,
+                isError: false,
+              },
+            ]}
+            <div class="mcp-service-map__stats">
+              {#each serviceStats as stat (stat.label)}
+                <span class="inline-flex items-center gap-1.5">
+                  {#if stat.isError}
+                    <span class="service-pill__error-dot" aria-hidden="true"
+                    ></span>
+                  {/if}
+                  <span class="text-subtle">{stat.label}</span>
+                  <span
+                    class={stat.isError ? 'text-error' : 'text-base-content'}
+                  >
+                    {stat.value.toLocaleString()}
+                  </span>
+                </span>
+              {/each}
+            </div>
+          {:else}
+            {@const edge = selected.connection}
+            <div class="mcp-service-map__stats">
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="text-subtle">Parent service</span>
+                <span class="text-base-content">
+                  {fullServiceName(edge.source)}
+                </span>
+              </span>
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="text-subtle">Child service</span>
+                <span class="text-base-content">
+                  {fullServiceName(edge.target)}
+                </span>
+              </span>
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="text-subtle">Parent-child spans</span>
+                <span class="text-base-content">
+                  {edge.spanCount.toLocaleString()}
+                </span>
+              </span>
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="text-subtle">Traces</span>
+                <span class="text-base-content">
+                  {edge.traceCount.toLocaleString()}
+                </span>
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                {#if edge.errorSpanCount > 0}
+                  <span class="service-pill__error-dot" aria-hidden="true"
+                  ></span>
+                {/if}
+                <span class="text-subtle">Error child spans</span>
+                <span
+                  class={edge.errorSpanCount > 0
+                    ? 'text-error'
+                    : 'text-base-content'}
+                >
+                  {edge.errorSpanCount.toLocaleString()}
+                </span>
+              </span>
+            </div>
+          {/if}
+        </div>
+      </DetailBubble>
+    </section>
+  {/if}
+</div>
+
+<style lang="postcss">
+  @reference "../app.css";
+
+  .mcp-service-map-block {
+    @apply flex flex-col gap-2 bg-transparent;
+  }
+
+  .mcp-service-map__meta {
+    @apply inline-flex min-w-0 items-center gap-2 text-sm text-subtle;
+  }
+
+  .mcp-service-map__canvas {
+    @apply relative min-h-0 w-full overflow-hidden rounded-xl bg-transparent;
+  }
+
+  .mcp-service-map__detail {
+    @apply flex flex-col gap-2;
+  }
+
+  .mcp-service-map__detail :global(.detail-bubble__disclosure) {
+    overflow: visible;
+  }
+
+  .mcp-service-map__summary {
+    @apply flex flex-col gap-1.5 py-2.5 text-sm font-normal;
+    padding-inline: var(--pane-inline-inset);
+  }
+
+  .mcp-service-map__stats {
+    @apply flex flex-wrap items-baseline gap-x-4 gap-y-1.5 tabular-nums;
+  }
+
+  .mcp-service-map__dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+
+  .service-map-orientation {
+    @apply inline-grid shrink-0 grid-cols-2 items-center;
+    gap: var(--control-icon-gap);
+  }
+
+  .service-map-orientation__option {
+    @apply inline-flex cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-colors;
+    width: var(--control-target-size);
+    min-width: var(--control-target-size);
+    height: var(--control-target-size);
+    min-height: var(--control-target-size);
+    color: var(--color-base-content);
+    box-shadow: none;
+  }
+
+  .service-map-orientation__option[aria-checked='true'] {
+    background: var(--item-selected-bg);
+    color: var(--color-primary);
+  }
+
+  @media (hover: hover) {
+    .service-map-orientation__option:hover:not([aria-checked='true']) {
+      background-color: var(--item-hover-bg);
+    }
+  }
+
+  .service-map__edge {
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
+  }
+
+  .service-map__edge--dimmed {
+    opacity: 0.2;
+  }
+
+  .service-map__edge-target {
+    cursor: pointer;
+  }
+
+  .service-map__shelf-label {
+    fill: var(--color-subtle);
+    stroke: none;
+    font-size: var(--text-base);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .service-pill {
+    @apply flex h-full w-full cursor-pointer items-center gap-2 rounded-full bg-base-200 px-3 text-left font-sans text-sm font-normal text-base-content;
+    border: 1px solid var(--color-border);
+    transition:
+      background-color var(--motion-feedback-duration)
+        var(--motion-settle-easing),
+      border-color var(--motion-feedback-duration) var(--motion-settle-easing),
+      opacity var(--motion-feedback-duration) var(--motion-settle-easing);
+    user-select: none;
+  }
+
+  .service-pill--selected {
+    background-color: var(--item-selected-bg);
+    border-color: var(--color-primary);
+  }
+
+  .service-pill--dimmed {
+    opacity: 0.32;
+  }
+
+  @media (hover: hover) {
+    .service-pill:hover:not(.service-pill--selected) {
+      background-color: var(--item-hover-bg);
+    }
+  }
+
+  .service-pill:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .service-pill__name {
+    @apply min-w-0 flex-1 truncate;
+  }
+
+  .service-pill__error-dot {
+    @apply size-2 shrink-0 rounded-full bg-error;
+  }
+
+  .mcp-attach-btn--active {
+    background-color: var(--item-selected-bg);
+    color: var(--color-primary);
+  }
+
+  @container header (width < 36rem) {
+    .mcp-service-map__subtitle {
+      display: none;
+    }
+  }
+</style>

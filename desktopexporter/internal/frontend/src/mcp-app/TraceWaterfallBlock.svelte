@@ -53,6 +53,8 @@
 
   let selectedSpanId = $state<string | null>(null)
   let focusedSpanId = $state<string | null>(null)
+  let selectedEventIndex = $state<number | null>(null)
+  let selectedLogRef = $state<string | null>(null)
   let visibleRowCount = $state<number | null>(null)
 
   const spanRead = createRead<SpanData | null>()
@@ -79,6 +81,12 @@
     waterfall ? getTraceBounds(waterfall.spans).start : 0n
   )
 
+  const availableSpanIds = $derived(
+    waterfall
+      ? new Set(waterfall.spans.map(node => node.spanData.spanId))
+      : new Set<string>()
+  )
+
   const selectedSpanNode = $derived.by((): WaterfallSpanNode | null => {
     if (!selectedSpanId || !waterfall) return null
     for (const node of waterfall.spans) {
@@ -89,6 +97,10 @@
 
   const displayedSpan = $derived(
     spanRead.data?.spanId === selectedSpanId ? spanRead.data : null
+  )
+
+  const selectedSpanLogs = $derived(
+    selectedSpanId ? logs.filter(log => log.spanId === selectedSpanId) : []
   )
 
   const selectedContextKey = $derived(
@@ -102,6 +114,8 @@
     const initialFocus = overlay?.focusSpanId ?? null
     focusedSpanId = initialFocus
     selectedSpanId = null
+    selectedEventIndex = null
+    selectedLogRef = null
     visibleRowCount = null
     spanRead.clear()
     decodeError = ''
@@ -159,6 +173,8 @@
 
   function clearSelection() {
     selectedSpanId = null
+    selectedEventIndex = null
+    selectedLogRef = null
     spanRead.clear()
   }
 
@@ -183,22 +199,30 @@
   }
 
   function handleSelectSpan(spanId: string, focus?: string | null) {
+    if (!waterfall || !availableSpanIds.has(spanId)) return
     if (focus === undefined && selectedSpanId === spanId) {
       clearSelection()
       return
     }
     selectedSpanId = spanId
+    selectedEventIndex = null
+    selectedLogRef = null
     if (focus !== undefined) {
       focusedSpanId = focus
     }
-    if (!waterfall) return
     loadSpanDetail(waterfall.traceId, spanId)
   }
 
-  function handleSelectTimelineRecord(spanId: string, _record: TimelineRecord) {
+  function handleSelectTimelineRecord(spanId: string, record: TimelineRecord) {
+    if (!waterfall || !availableSpanIds.has(spanId)) return
+    const nextEventIndex = record.kind === 'event' ? record.eventIndex : null
+    const nextLogRef = record.kind === 'log' ? record.log.logRef : null
     if (selectedSpanId !== spanId) {
-      handleSelectSpan(spanId)
+      selectedSpanId = spanId
+      loadSpanDetail(waterfall.traceId, spanId)
     }
+    selectedEventIndex = nextEventIndex
+    selectedLogRef = nextLogRef
   }
 </script>
 
@@ -233,8 +257,12 @@
       <McpSpanDetail
         spanNode={selectedSpanNode}
         span={displayedSpan}
+        logs={selectedSpanLogs}
         {traceStartTime}
+        {availableSpanIds}
         {requestedFields}
+        {selectedEventIndex}
+        {selectedLogRef}
         loading={spanRead.pending}
         error={spanRead.error ?? ''}
         requestKey={spanRead.requestKey}
@@ -252,7 +280,7 @@
   @reference "../app.css";
 
   .mcp-waterfall-block {
-    @apply flex flex-col overflow-hidden bg-transparent;
+    @apply flex flex-col bg-transparent;
   }
 
   .mcp-waterfall-block__canvas {

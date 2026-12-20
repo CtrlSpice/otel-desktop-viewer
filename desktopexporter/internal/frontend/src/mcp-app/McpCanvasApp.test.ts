@@ -17,6 +17,7 @@ import {
 } from '@/test/fixtures/eval-arrow-fixtures'
 import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
 import { resetEvalCollapseStoreForTests } from '@/features/evals/eval-collapse-store'
+import type { ServiceSummary } from '@/services/discovery/discovery-types'
 import McpCanvasApp from './McpCanvasApp.svelte'
 import {
   isEvalCaseInspectResult,
@@ -254,7 +255,9 @@ describe('McpCanvasApp', () => {
 
     // WaterfallView PaneHeader renders title and span count badge
     await waitFor(() => {
-      expect(screen.getByText('db.query')).toBeInTheDocument()
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000002"]')
+      ).toBeInTheDocument()
     })
     const wfHeader = screen.getByRole('region', { name: 'Trace waterfall' })
     expect(within(wfHeader).getByText('POST /checkout')).toBeInTheDocument()
@@ -397,7 +400,9 @@ describe('McpCanvasApp', () => {
     })
 
     await waitFor(() => {
-      expect(screen.getByText('db.query')).toBeInTheDocument()
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000002"]')
+      ).toBeInTheDocument()
     })
     const dbRow = container.querySelector('tr[data-span-id="0000000000000002"]')
     await fireEvent.click(dbRow!)
@@ -2541,5 +2546,1042 @@ describe('McpCanvasApp', () => {
     expect(latestAttached[0]?.text).toContain(
       'traceId: 22222222222222222222222222222222'
     )
+  })
+
+  it('validates overview_bubble and service_map payloads at runtime', () => {
+    const sampleService: ServiceSummary = {
+      serviceIdentity: '["prod","checkout"]',
+      serviceNamespace: 'prod',
+      serviceName: 'checkout',
+      traceCount: 4,
+      spanCount: 12,
+      errorSpanCount: 2,
+      logCount: 3,
+      errorLogCount: 1,
+      logSeverityCounts: {
+        trace: 0,
+        debug: 0,
+        info: 2,
+        warn: 0,
+        error: 1,
+        fatal: 0,
+        other: 0,
+      },
+      metricCount: 2,
+      dataPointCount: 20,
+      exemplarCount: 0,
+      lastSeen: '1700000000000000000',
+    }
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Valid new blocks',
+        mode: 'tabs',
+        blocks: [
+          {
+            id: 'ob-home',
+            kind: 'overview_bubble',
+            status: 'ok',
+            summary: 'home overview',
+            overviewBubble: {
+              signal: 'home',
+              bucketCount: 1,
+              overview: {
+                startTime: '1700000000000000000',
+                endTime: '1700000060000000000',
+                bucketWidthNs: '60000000000',
+                buckets: [
+                  {
+                    bucketStart: '1700000000000000000',
+                    serviceIdentity: '["prod","checkout"]',
+                    serviceName: 'checkout',
+                    serviceNamespace: 'prod',
+                    traceCount: 2,
+                    metricDatapointCount: 10,
+                    logCount: 1,
+                    totalCount: 13,
+                    errorSpanCount: 1,
+                    errorLogCount: 0,
+                    errorCount: 1,
+                  },
+                ],
+              },
+            },
+          },
+          {
+            id: 'sm-1',
+            kind: 'service_map',
+            status: 'ok',
+            summary: 'service map',
+            serviceMap: {
+              services: [sampleService],
+              connections: [],
+              totalServices: 1,
+            },
+          },
+        ],
+      })
+    ).toBe(true)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid overview signal',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-ob',
+            kind: 'overview_bubble',
+            status: 'ok',
+            summary: 'bad',
+            overviewBubble: {
+              signal: 'invalid',
+              bucketCount: 0,
+              overview: {
+                startTime: null,
+                endTime: null,
+                bucketWidthNs: null,
+                buckets: [],
+              },
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid overview timestamps',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-ts-1',
+            kind: 'overview_bubble',
+            status: 'ok',
+            summary: 'bad startTime',
+            overviewBubble: {
+              signal: 'home',
+              bucketCount: 0,
+              overview: {
+                startTime: 'not-a-number',
+                endTime: '1700000060000000000',
+                bucketWidthNs: '60000000000',
+                buckets: [],
+              },
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid traces median duration',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-ts-2',
+            kind: 'overview_bubble',
+            status: 'ok',
+            summary: 'bad medianDurationNs',
+            overviewBubble: {
+              signal: 'traces',
+              bucketCount: 1,
+              overview: {
+                startTime: '1700000000000000000',
+                endTime: '1700000060000000000',
+                bucketWidthNs: '60000000000',
+                yMinNs: '0',
+                yMaxNs: '1000000000',
+                buckets: [
+                  {
+                    bucketStart: '1700000000000000000',
+                    serviceIdentity: '["prod","checkout"]',
+                    serviceName: 'checkout',
+                    serviceNamespace: 'prod',
+                    traceCount: 1,
+                    errorCount: 0,
+                    medianDurationNs: '12.5',
+                    maxDurationNs: '1000',
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid bucketStart',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-ts-3',
+            kind: 'overview_bubble',
+            status: 'ok',
+            summary: 'bad bucketStart',
+            overviewBubble: {
+              signal: 'logs',
+              bucketCount: 1,
+              overview: {
+                startTime: '1700000000000000000',
+                endTime: '1700000060000000000',
+                bucketWidthNs: '60000000000',
+                buckets: [
+                  {
+                    bucketStart: 'bad-ns',
+                    serviceIdentity: '["prod","checkout"]',
+                    serviceName: 'checkout',
+                    serviceNamespace: 'prod',
+                    severityCategory: 'ERROR',
+                    logCount: 1,
+                    errorCount: 1,
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        version: 1,
+        title: 'Invalid service map',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'bad-sm',
+            kind: 'service_map',
+            status: 'ok',
+            summary: 'bad',
+            serviceMap: {
+              services: [{ serviceName: 'only-name' }],
+              connections: [],
+              totalServices: 1,
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+  })
+
+  it('renders overview_bubble across all 4 signals without Lulu and toggles attach context', async () => {
+    const startNs = '1700000000000000000'
+    const endNs = '1700000120000000000'
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const illustration: ResolvedIllustration = {
+      version: 1,
+      title: 'Signal overviews',
+      mode: 'tabs',
+      blocks: [
+        {
+          id: 'ov-home',
+          kind: 'overview_bubble',
+          status: 'ok',
+          summary: 'home',
+          overviewBubble: {
+            signal: 'home',
+            bucketCount: 2,
+            overview: {
+              startTime: startNs,
+              endTime: endNs,
+              bucketWidthNs: '60000000000',
+              buckets: [
+                {
+                  bucketStart: startNs,
+                  serviceIdentity: '["prod","checkout"]',
+                  serviceName: 'checkout',
+                  serviceNamespace: 'prod',
+                  traceCount: 4,
+                  metricDatapointCount: 12,
+                  logCount: 3,
+                  totalCount: 19,
+                  errorSpanCount: 1,
+                  errorLogCount: 1,
+                  errorCount: 2,
+                },
+                {
+                  bucketStart: endNs,
+                  serviceIdentity: '["prod","payments"]',
+                  serviceName: 'payments',
+                  serviceNamespace: 'prod',
+                  traceCount: 2,
+                  metricDatapointCount: 6,
+                  logCount: 0,
+                  totalCount: 8,
+                  errorSpanCount: 0,
+                  errorLogCount: 0,
+                  errorCount: 0,
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: 'ov-traces',
+          kind: 'overview_bubble',
+          status: 'ok',
+          summary: 'traces',
+          overviewBubble: {
+            signal: 'traces',
+            bucketCount: 1,
+            overview: {
+              startTime: startNs,
+              endTime: endNs,
+              bucketWidthNs: '60000000000',
+              yMinNs: '0',
+              yMaxNs: '1000000000',
+              buckets: [
+                {
+                  bucketStart: startNs,
+                  serviceIdentity: '["prod","checkout"]',
+                  serviceName: 'checkout',
+                  serviceNamespace: 'prod',
+                  traceCount: 5,
+                  errorCount: 1,
+                  medianDurationNs: '250000000',
+                  maxDurationNs: '800000000',
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: 'ov-logs',
+          kind: 'overview_bubble',
+          status: 'ok',
+          summary: 'logs',
+          overviewBubble: {
+            signal: 'logs',
+            bucketCount: 1,
+            overview: {
+              startTime: startNs,
+              endTime: endNs,
+              bucketWidthNs: '60000000000',
+              buckets: [
+                {
+                  bucketStart: startNs,
+                  serviceIdentity: '["prod","checkout"]',
+                  serviceName: 'checkout',
+                  serviceNamespace: 'prod',
+                  severityCategory: 'ERROR',
+                  logCount: 3,
+                  errorCount: 3,
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: 'ov-metrics',
+          kind: 'overview_bubble',
+          status: 'ok',
+          summary: 'metrics',
+          overviewBubble: {
+            signal: 'metrics',
+            bucketCount: 2,
+            overview: {
+              startTime: startNs,
+              endTime: endNs,
+              bucketWidthNs: '60000000000',
+              buckets: [
+                {
+                  bucketStart: startNs,
+                  serviceIdentity: '["prod","checkout"]',
+                  serviceName: 'checkout',
+                  serviceNamespace: 'prod',
+                  metricCount: 2,
+                  datapointCount: 15,
+                },
+                {
+                  bucketStart: startNs,
+                  serviceIdentity: '["staging","checkout"]',
+                  serviceName: 'checkout',
+                  serviceNamespace: 'staging',
+                  metricCount: 1,
+                  datapointCount: 5,
+                },
+              ],
+            },
+          },
+        },
+      ],
+    }
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: illustration,
+        onAttachedContextsChange,
+      },
+    })
+
+    const tablist = screen.getByRole('tablist', { name: 'Signal overviews' })
+
+    // Home signal (beeswarm, no Lulu)
+    expect(
+      screen.getByRole('region', { name: 'Home telemetry overview' })
+    ).toBeInTheDocument()
+    expect(container.querySelector('.lulu, [aria-label*="Lulu" i]')).toBeNull()
+    expect(screen.queryByText('We have OpenTelemetry at home')).toBeNull()
+    expect(screen.queryByText('OTel Desktop Viewer')).toBeNull()
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Add overview to chat' })
+    )
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.text).toContain('Telemetry overview (home)')
+
+    // Traces signal (continuous Y-axis duration ticks)
+    await fireEvent.click(
+      within(tablist).getByRole('tab', { name: 'Traces overview' })
+    )
+    expect(
+      screen.getByRole('region', { name: 'Traces duration overview' })
+    ).toBeInTheDocument()
+    expect(
+      container.querySelector('.overview-bubble__y-axis')
+    ).toBeInTheDocument()
+    expect(screen.getByText('1 s')).toBeInTheDocument()
+
+    // Logs signal (categorical severity lanes)
+    await fireEvent.click(
+      within(tablist).getByRole('tab', { name: 'Logs overview' })
+    )
+    expect(
+      screen.getByRole('region', { name: 'Logs severity overview' })
+    ).toBeInTheDocument()
+    const laneLabels = [
+      ...container.querySelectorAll('.overview-bubble__category-label'),
+    ].map(node => node.textContent?.trim())
+    expect(laneLabels).toEqual([
+      'FATAL',
+      'ERROR',
+      'WARN',
+      'INFO',
+      'DEBUG',
+      'TRACE',
+    ])
+
+    // Metrics signal (beeswarm with namespace disambiguation)
+    await fireEvent.click(
+      within(tablist).getByRole('tab', { name: 'Metrics overview' })
+    )
+    expect(
+      screen.getByRole('region', { name: 'Metrics activity over time' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /checkout \(prod\) \[15\]/i })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /checkout \(staging\) \[5\]/i })
+    ).toBeInTheDocument()
+    const metricBubbleLabels = [
+      ...container.querySelectorAll('.overview-bubble__node'),
+    ].map(node => node.getAttribute('aria-label') ?? '')
+    expect(
+      metricBubbleLabels.some(label => label.startsWith('checkout (prod) at '))
+    ).toBe(true)
+    expect(
+      metricBubbleLabels.some(label => label.includes('checkout (prod) · prod'))
+    ).toBe(false)
+    expect(container.querySelector('.lulu, [aria-label*="Lulu" i]')).toBeNull()
+  })
+
+  it('renders service_map with error edges, truncated label, focusService spotlight, and docked detail', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360)
+
+    const baseCounts = {
+      logSeverityCounts: {
+        trace: 0,
+        debug: 0,
+        info: 0,
+        warn: 0,
+        error: 0,
+        fatal: 0,
+        other: 0,
+      },
+      exemplarCount: 0,
+      lastSeen: '1700000000000000000',
+    }
+    const checkout: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","checkout"]',
+      serviceNamespace: 'prod',
+      serviceName: 'checkout',
+      traceCount: 12,
+      spanCount: 30,
+      errorSpanCount: 3,
+      logCount: 8,
+      errorLogCount: 2,
+      metricCount: 4,
+      dataPointCount: 120,
+    }
+    const payments: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","payments"]',
+      serviceNamespace: 'prod',
+      serviceName: 'payments',
+      traceCount: 10,
+      spanCount: 20,
+      errorSpanCount: 1,
+      logCount: 2,
+      errorLogCount: 0,
+      metricCount: 2,
+      dataPointCount: 60,
+    }
+    const inventory: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","inventory"]',
+      serviceNamespace: 'prod',
+      serviceName: 'inventory',
+      traceCount: 3,
+      spanCount: 3,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 1,
+      dataPointCount: 12,
+    }
+
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Service dependencies',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sm-1',
+              kind: 'service_map',
+              status: 'ok',
+              summary: '3 of 7 services',
+              overlay: { focusService: 'checkout', orientation: 'lr' },
+              serviceMap: {
+                services: [checkout, payments, inventory],
+                connections: [
+                  {
+                    source: checkout,
+                    target: payments,
+                    spanCount: 18,
+                    traceCount: 10,
+                    errorSpanCount: 2,
+                  },
+                ],
+                totalServices: 7,
+                truncated: true,
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange,
+      },
+    })
+
+    const header = await screen.findByRole('region', { name: 'Service map' })
+    expect(
+      within(header).getByText('Observed span dependencies')
+    ).toBeInTheDocument()
+    expect(within(header).getByText('[3 of 7 services]')).toBeInTheDocument()
+
+    // Orientation radios reflect overlay.orientation and Fit view button is present
+    const lrRadio = within(header).getByRole('radio', { name: 'Left to right' })
+    const tbRadio = within(header).getByRole('radio', { name: 'Top to bottom' })
+    expect(lrRadio).toHaveAttribute('aria-checked', 'true')
+    expect(
+      within(header).getByRole('button', { name: 'Fit service map view' })
+    ).toBeInTheDocument()
+    await fireEvent.click(tbRadio)
+    expect(tbRadio).toHaveAttribute('aria-checked', 'true')
+
+    // focusService selects checkout without dimming unrelated inventory pill at rest
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          '[data-service-identity=\'["prod","checkout"]\']'
+        )
+      ).toHaveAttribute('aria-pressed', 'true')
+    })
+    const checkoutPill = container.querySelector(
+      '[data-service-identity=\'["prod","checkout"]\']'
+    )!
+    const inventoryPill = container.querySelector(
+      '[data-service-identity=\'["prod","inventory"]\']'
+    )!
+    expect(inventoryPill).not.toHaveAttribute('data-dimmed')
+    expect(
+      container.querySelector('[data-edge-error="true"]')
+    ).toBeInTheDocument()
+
+    // Pills match ServiceMap style (error dot only, no inline error count badge)
+    expect(checkoutPill.querySelector('.service-pill__error-dot')).toBeTruthy()
+    expect(checkoutPill.querySelector('.service-pill__error-badge')).toBeNull()
+
+    // Active hover dims unrelated nodes, mouse leave restores them
+    await vi.dynamicImportSettled()
+    const liveCheckoutPill = container.querySelector(
+      '[data-service-identity=\'["prod","checkout"]\']'
+    )!
+    const liveInventoryPill = container.querySelector(
+      '[data-service-identity=\'["prod","inventory"]\']'
+    )!
+    await fireEvent.mouseEnter(liveCheckoutPill)
+    expect(liveInventoryPill).toHaveAttribute('data-dimmed', 'true')
+    await fireEvent.mouseLeave(liveCheckoutPill)
+    expect(liveInventoryPill).not.toHaveAttribute('data-dimmed')
+
+    const serviceDetail = screen.getByRole('region', {
+      name: 'Selected service details',
+    })
+    expect(within(serviceDetail).getByText('Traces')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Spans')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Error spans')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Logs')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Error logs')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Metrics')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Data points')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('120')).toBeInTheDocument()
+
+    // Clicking the error edge swaps docked DetailBubble to connection counts
+    const edgeButton = screen.getByRole('button', {
+      name: /checkout → payments: 18 spans in 10 traces, 2 error spans/,
+    })
+    await fireEvent.click(edgeButton)
+    const connDetail = await screen.findByRole('region', {
+      name: 'Selected connection details',
+    })
+    expect(
+      within(connDetail).getByText('checkout → payments')
+    ).toBeInTheDocument()
+    expect(within(connDetail).getByText('Parent service')).toBeInTheDocument()
+    expect(within(connDetail).getByText('Child service')).toBeInTheDocument()
+    expect(
+      within(connDetail).getByText('Parent-child spans')
+    ).toBeInTheDocument()
+    expect(within(connDetail).getByText('18')).toBeInTheDocument()
+    expect(within(connDetail).getByText('Traces')).toBeInTheDocument()
+    expect(within(connDetail).getByText('10')).toBeInTheDocument()
+    expect(
+      within(connDetail).getByText('Error child spans')
+    ).toBeInTheDocument()
+    expect(within(connDetail).getByText('2')).toBeInTheDocument()
+
+    await fireEvent.click(
+      within(connDetail).getByRole('button', { name: 'Add selection to chat' })
+    )
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.key).toContain('connection:sm-1:')
+    expect(latestAttached[0]?.text).toContain('Connection: checkout → payments')
+    expect(latestAttached[0]?.text).toContain('Error child spans: 2')
+
+    await fireEvent.click(
+      within(connDetail).getByRole('button', {
+        name: 'Close selection details',
+      })
+    )
+    expect(
+      screen.queryByRole('region', { name: 'Selected connection details' })
+    ).toBeNull()
+  })
+
+  it('renders span events, correlated logs, and links in McpSpanDetail and reveals timeline markers', async () => {
+    const richFixture: TraceFixture = {
+      traceId: TRACE_ID,
+      traceStart: '2000000000',
+      unplacedSpanCount: 0,
+      resources: {
+        0: {
+          attributes: [
+            {
+              key: 'service.name',
+              value: { kind: 'string', value: 'checkout' },
+            },
+          ],
+          droppedAttributesCount: 0,
+        },
+        1: {
+          attributes: [
+            {
+              key: 'service.name',
+              value: { kind: 'string', value: 'db' },
+            },
+          ],
+          droppedAttributesCount: 0,
+        },
+      },
+      scopes: {
+        0: {
+          name: 'shop.instrumentation',
+          version: '1.0',
+          attributes: [],
+          droppedAttributesCount: 0,
+        },
+      },
+      spans: [
+        {
+          depth: 0,
+          matched: false,
+          spanData: {
+            spanId: '0000000000000001',
+            parentSpanId: null,
+            name: 'POST /checkout',
+            r: 0,
+            s: 0,
+            start: 0,
+            dur: 800_000_000,
+            traceState: '',
+            flags: 0,
+            kind: 'Server',
+            kindCode: 2,
+            attributes: [],
+            events: [
+              {
+                name: 'exception',
+                timestamp: '2150000000',
+                attributes: [
+                  {
+                    key: 'exception.message',
+                    value: { kind: 'string', value: 'card declined' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+              },
+            ],
+            links: [
+              {
+                traceId: TRACE_ID,
+                spanId: '0000000000000002',
+                traceState: '',
+                attributes: [
+                  {
+                    key: 'link.reason',
+                    value: { kind: 'string', value: 'retry' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+                flags: 0,
+              },
+              {
+                traceId: TRACE_ID,
+                spanId: 'ffffffffffffffff',
+                traceState: '',
+                attributes: [],
+                droppedAttributesCount: 0,
+                flags: 0,
+              },
+            ],
+            droppedAttributesCount: 0,
+            droppedEventsCount: 0,
+            droppedLinksCount: 0,
+            statusCode: 'Ok',
+            statusCodeValue: 1,
+            statusMessage: '',
+          },
+        },
+        {
+          depth: 1,
+          matched: false,
+          spanData: {
+            spanId: '0000000000000002',
+            parentSpanId: '0000000000000001',
+            name: 'db.query',
+            r: 1,
+            s: 0,
+            start: 100_000_000,
+            dur: 500_000_000,
+            traceState: '',
+            flags: 0,
+            kind: 'Client',
+            kindCode: 3,
+            attributes: [],
+            events: [],
+            links: [],
+            droppedAttributesCount: 0,
+            droppedEventsCount: 0,
+            droppedLinksCount: 0,
+            statusCode: 'Error',
+            statusCodeValue: 2,
+            statusMessage: 'timeout',
+          },
+        },
+      ],
+    }
+
+    const traceFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(telemetryDataset('getTraceView', richFixture), 'stream')
+      )
+    )
+    const logsFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          telemetryDataset('getTraceLogSummaries', [
+            {
+              logRef: 'log-1',
+              spanId: '0000000000000001',
+              timestamp: '2200000000',
+              severityText: 'ERROR',
+              severityNumber: 17,
+              serviceName: 'checkout',
+              bodyPreview: 'payment gateway rejected charge',
+              eventName: 'payment.failed',
+            },
+          ]),
+          'stream'
+        )
+      )
+    )
+    const onInspectSpan = vi.fn(
+      (traceId: string, spanId: string): Promise<SpanInspectResult> => {
+        const single: TraceFixture = {
+          ...richFixture,
+          spans: richFixture.spans.filter(
+            node => node.spanData.spanId === spanId
+          ),
+        }
+        return Promise.resolve({
+          traceId,
+          spanId,
+          encoding: 'arrow-ipc-base64',
+          spanFrame: encodeBase64(
+            new Uint8Array(
+              tableToIPC(telemetryDataset('getSpan', single), 'stream')
+            )
+          ),
+        })
+      }
+    )
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Unified span cards',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf-1',
+              kind: 'trace_waterfall',
+              status: 'ok',
+              summary: 'Trace with events, log, and link',
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 2,
+                logCount: 1,
+                encoding: 'arrow-ipc-base64',
+                traceFrame,
+                logsFrame,
+              },
+            },
+          ],
+        },
+        onInspectSpan,
+      },
+    })
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000002"]')
+      ).toBeInTheDocument()
+    })
+
+    // Click the event marker on the waterfall to select the span and reveal the event card
+    const eventMarker = container.querySelector(
+      'button[aria-label="Select 1 event"]'
+    )
+    expect(eventMarker).toBeInTheDocument()
+    await fireEvent.click(eventMarker!)
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    await waitFor(() => {
+      expect(within(detail).getByText('exception')).toBeInTheDocument()
+    })
+    expect(within(detail).getByText('[error]')).toBeInTheDocument()
+    expect(
+      within(detail).getAllByText('card declined').length
+    ).toBeGreaterThanOrEqual(2)
+    expect(
+      within(detail).getByText('payment gateway rejected charge')
+    ).toBeInTheDocument()
+    expect(within(detail).getByText('+200.000 ms')).toBeInTheDocument()
+
+    // Event card is auto-revealed and shows its attributes
+    const eventSection = detail.querySelector<HTMLElement>('#span-event-0')!
+    const exceptionButton = within(eventSection).getByRole('button', {
+      name: /Span event exception/i,
+    })
+    expect(exceptionButton).toHaveAttribute('aria-expanded', 'true')
+
+    // Separate DetailBubble regions exist for Span, Events, and Links
+    const detailBubbles = detail.querySelectorAll(
+      'details.detail-bubble__disclosure'
+    )
+    expect(detailBubbles).toHaveLength(3)
+    expect(within(detail).getByText('Events')).toBeInTheDocument()
+    expect(within(detail).getByText('Links')).toBeInTheDocument()
+
+    // Click the log marker on the waterfall to highlight and expand the correlated log card
+    const logMarker = container.querySelector(
+      'button[aria-label="Select 1 log"]'
+    )
+    expect(logMarker).toBeInTheDocument()
+    await fireEvent.click(logMarker!)
+    const logButton = await within(detail).findByRole('button', {
+      name: /payment gateway rejected charge/i,
+    })
+    await waitFor(() => {
+      expect(logButton).toHaveAttribute('data-selected', 'true')
+    })
+    const logTable = await within(detail).findByRole('table', {
+      name: 'Log summary details',
+    })
+    expect(within(logTable).getByText('payment.failed')).toBeInTheDocument()
+    expect(within(logTable).queryByText('log-1')).toBeNull()
+    await fireEvent.click(logButton)
+    expect(
+      within(detail).queryByRole('table', { name: 'Log summary details' })
+    ).toBeNull()
+    await fireEvent.click(logButton)
+    expect(
+      within(detail).getByRole('table', { name: 'Log summary details' })
+    ).toBeInTheDocument()
+
+    // Unavailable same-trace link renders non-interactive Identifier (no button)
+    const linksRegion = detail.querySelector<HTMLElement>(
+      '[aria-label="Span links"]'
+    )!
+    const linkCardButtons = [
+      ...linksRegion.querySelectorAll<HTMLButtonElement>('button.signal-row'),
+    ]
+    const missingLinkCardBtn = linkCardButtons.find(btn =>
+      btn.textContent?.includes('ffffffffffffffff')
+    )!
+    await fireEvent.click(missingLinkCardBtn)
+    const missingLinkTable = within(linksRegion).getByRole('table', {
+      name: `Link ${TRACE_ID}`,
+    })
+    expect(missingLinkTable.querySelector('button.link-primary')).toBeNull()
+
+    // Expand valid link card and click the same-trace spanId button to switch spans
+    const linkCardBtn = linkCardButtons.find(
+      btn => !btn.textContent?.includes('ffffffffffffffff')
+    )!
+    await fireEvent.click(linkCardBtn)
+    expect(within(linksRegion).getByText('link.reason')).toBeInTheDocument()
+    expect(within(linksRegion).getByText('retry')).toBeInTheDocument()
+    const linkSpanRows = linksRegion.querySelectorAll('tr[data-field="spanId"]')
+    const validLinkSpanRow = [...linkSpanRows].find(row =>
+      row.textContent?.includes('0000000000000002')
+    )!
+    await fireEvent.click(
+      validLinkSpanRow.querySelector('button.link-primary')!
+    )
+    await waitFor(() => {
+      expect(onInspectSpan).toHaveBeenCalledWith(TRACE_ID, '0000000000000002')
+    })
+  })
+
+  it('keeps missing parentSpanId non-interactive without closing span detail', async () => {
+    const missingParentFixture: TraceFixture = {
+      ...buildTraceFixture(),
+      spans: [
+        {
+          depth: 0,
+          matched: false,
+          spanData: {
+            ...buildTraceFixture().spans[1]!.spanData,
+            parentSpanId: 'eeeeeeeeeeeeeeee',
+          },
+        },
+      ],
+    }
+    const traceFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          telemetryDataset('getTraceView', missingParentFixture),
+          'stream'
+        )
+      )
+    )
+    const onInspectSpan = vi.fn(
+      (traceId: string, spanId: string): Promise<SpanInspectResult> =>
+        Promise.resolve({
+          traceId,
+          spanId,
+          encoding: 'arrow-ipc-base64',
+          spanFrame: encodeBase64(
+            new Uint8Array(
+              tableToIPC(
+                telemetryDataset('getSpan', missingParentFixture),
+                'stream'
+              )
+            )
+          ),
+        })
+    )
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Missing parent span',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf-missing-parent',
+              kind: 'trace_waterfall',
+              status: 'ok',
+              summary: 'Trace with missing parent',
+              overlay: { fields: ['parentSpanId'] },
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 1,
+                logCount: 0,
+                encoding: 'arrow-ipc-base64',
+                traceFrame,
+              },
+            },
+          ],
+        },
+        onInspectSpan,
+      },
+    })
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000002"]')
+      ).toBeInTheDocument()
+    })
+    await fireEvent.click(
+      container.querySelector('tr[data-span-id="0000000000000002"]')!
+    )
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    await waitFor(() => {
+      expect(
+        detail.querySelector('tr[data-field="parentSpanId"]')
+      ).toBeInTheDocument()
+    })
+    const parentRow = detail.querySelector('tr[data-field="parentSpanId"]')!
+    expect(parentRow.textContent).toContain('eeeeeeeeeeeeeeee')
+    expect(parentRow.querySelector('button.link-primary')).toBeNull()
   })
 })

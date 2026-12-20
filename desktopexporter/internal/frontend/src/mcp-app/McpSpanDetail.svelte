@@ -1,26 +1,44 @@
 <script lang="ts">
+  import { tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
+    Alert02Icon,
     BarChartHorizontalIcon,
     BiohazardIcon,
     BubbleChatAddIcon,
     BubbleChatDoneIcon,
     Cancel01Icon,
+    Flag01Icon,
+    Link01Icon,
   } from '@hugeicons/core-free-icons'
+  import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
+  import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import { attributeValueCopy } from '@/components/shared/Detail/detail-value'
+  import UnavailableTelemetryReference from '@/components/shared/Detail/UnavailableTelemetryReference.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
+  import EventsPanel from '@/features/traces/Detail/EventsPanel.svelte'
+  import LogCard from '@/features/logs/LogCard.svelte'
+  import { LogIcon } from '@/icons'
   import type {
     Attribute,
+    LinkData,
     SpanData,
+    TraceLogSummary,
     WaterfallSpanNode,
   } from '@/types/api-types'
+  import { getTimeContextOptional } from '@/contexts/time-context.svelte'
   import { getServiceName } from '@/utils/resource'
-  import { formatDuration, formatDurationParts } from '@/utils/time'
+  import {
+    formatDuration,
+    formatDurationParts,
+    formatSignedDuration,
+    formatTimestamp,
+  } from '@/utils/time'
 
   type ResolvedRow =
     | {
@@ -45,8 +63,12 @@
   type Props = {
     spanNode: WaterfallSpanNode
     span: SpanData | null
+    logs?: TraceLogSummary[]
     traceStartTime: bigint
+    availableSpanIds?: ReadonlySet<string>
     requestedFields?: readonly string[]
+    selectedEventIndex?: number | null
+    selectedLogRef?: string | null
     loading: boolean
     error: string
     requestKey?: string | number
@@ -60,8 +82,12 @@
   let {
     spanNode,
     span,
+    logs = [],
     traceStartTime,
+    availableSpanIds,
     requestedFields = [],
+    selectedEventIndex = null,
+    selectedLogRef = null,
     loading,
     error,
     requestKey,
@@ -72,12 +98,91 @@
     onClose,
   }: Props = $props()
 
+  const timeContext = getTimeContextOptional()
+  const activeTimezone = $derived(timeContext?.tz ?? 'UTC')
+  let expandedLogRefs = $state<ReadonlySet<string>>(new Set())
+
   const summarySpan = $derived(span ?? spanNode.spanData)
+  const spanKey = $derived(`${summarySpan.traceId}/${summarySpan.spanId}`)
+  const spanEvents = $derived(
+    span
+      ? span.events
+      : 'links' in spanNode.spanData
+        ? spanNode.spanData.events
+        : []
+  )
+  const spanLinks = $derived(
+    span
+      ? span.links
+      : 'links' in spanNode.spanData
+        ? spanNode.spanData.links
+        : []
+  )
+  const correlatedLogs = $derived(
+    logs.filter(log => log.spanId === summarySpan.spanId)
+  )
+  const activityCount = $derived(spanEvents.length + correlatedLogs.length)
   const isRoot = $derived(!summarySpan.parentSpanId)
   const serviceName = $derived(getServiceName(summarySpan.resource) ?? '')
   const durationParts = $derived(
     formatDurationParts(summarySpan.endTime - summarySpan.startTime)
   )
+
+  function canSelectTargetSpan(targetSpanId: string): boolean {
+    if (!onSelectSpan) return false
+    return availableSpanIds ? availableSpanIds.has(targetSpanId) : true
+  }
+
+  function toggleLogExpanded(logRef: string) {
+    const next = new Set(expandedLogRefs)
+    if (next.has(logRef)) next.delete(logRef)
+    else next.add(logRef)
+    expandedLogRefs = next
+  }
+
+  $effect(() => {
+    void spanKey
+    expandedLogRefs = new Set()
+  })
+
+  $effect(() => {
+    const logRef = selectedLogRef
+    if (logRef === null) return
+    untrack(() => {
+      const next = new Set(expandedLogRefs)
+      if (!next.has(logRef)) {
+        next.add(logRef)
+        expandedLogRefs = next
+      }
+    })
+    void tick().then(() => {
+      document
+        .getElementById(`span-log-${logRef}`)
+        ?.scrollIntoView?.({ block: 'start' })
+    })
+  })
+
+  function linkFieldCount(link: LinkData): number {
+    let n = 3
+    n += link.attributes.length
+    if (link.droppedAttributesCount > 0) n++
+    if (link.flags > 0) n++
+    return n
+  }
+
+  function linkLabel(link: LinkData): string {
+    if (!link.summary) return link.traceId ?? 'Invalid link target'
+    const { target } = link.summary
+    if (target) {
+      const label = target.name.trim() || link.spanId || 'Unnamed span'
+      return target.serviceName.trim()
+        ? `${label} (${target.serviceName})`
+        : label
+    }
+    return link.spanId && link.traceId
+      ? `${link.traceId} / ${link.spanId}`
+      : 'Invalid link target'
+  }
 
   function resolveRequestedRows(
     target: SpanData,
@@ -299,6 +404,36 @@
   />
 {/snippet}
 
+{#snippet eventsIcon()}
+  <HugeiconsIcon
+    icon={Flag01Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
+
+{#snippet linksIcon()}
+  <HugeiconsIcon
+    icon={Link01Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
+
+{#snippet invalidLinkIcon()}
+  <span
+    class="mcp-links__warning"
+    title="Invalid link target"
+    aria-hidden="true"
+  >
+    <HugeiconsIcon icon={Alert02Icon} size="1em" strokeWidth={1.5} />
+  </span>
+{/snippet}
+
 <section class="mcp-span-detail" aria-label="Selected span details">
   <DetailBubble label="Span" icon={spanIcon}>
     {#snippet labelSuffix()}
@@ -456,11 +591,11 @@
                 fieldValue={row.fieldValue}
               >
                 {#snippet value()}
-                  {#if onSelectSpan && row.clickableSpanId}
+                  {#if row.clickableSpanId && canSelectTargetSpan(row.clickableSpanId)}
                     <button
                       type="button"
                       class="detail-cell__value link link-primary"
-                      onclick={() => onSelectSpan(row.clickableSpanId!)}
+                      onclick={() => onSelectSpan?.(row.clickableSpanId!)}
                     >
                       <Identifier value={row.clickableSpanId} />
                     </button>
@@ -484,6 +619,227 @@
       </table>
     {/if}
   </DetailBubble>
+
+  {#if activityCount > 0}
+    <DetailBubble label="Events" icon={eventsIcon} count={activityCount}>
+      <div class="mcp-span-subsection__list" aria-label="Span events and logs">
+        <EventsPanel
+          events={spanEvents}
+          spanStartTime={summarySpan.startTime}
+          {spanKey}
+          {selectedEventIndex}
+        />
+        {#each correlatedLogs as log (log.logRef)}
+          {@const logExpanded = expandedLogRefs.has(log.logRef)}
+          <section
+            id={`span-log-${log.logRef}`}
+            class="w-full"
+            aria-label="Log summary"
+          >
+            <LogCard
+              {log}
+              offset={formatSignedDuration(
+                log.timestamp - summarySpan.startTime
+              )}
+              selected={log.logRef === selectedLogRef || logExpanded}
+              onclick={() => toggleLogExpanded(log.logRef)}
+            >
+              {#snippet leadingIcon()}
+                <LogIcon class="size-4 shrink-0" aria-hidden="true" />
+                <span class="sr-only">
+                  {log.eventName ? 'Log event' : 'Log'}
+                </span>
+              {/snippet}
+            </LogCard>
+            {#if logExpanded}
+              <table
+                class="detail-fields w-full"
+                aria-label="Log summary details"
+              >
+                <tbody>
+                  <DetailProperty
+                    fieldName="timeUnixNano"
+                    fieldValue={log.timestamp.toString()}
+                    timestampLabel={formatTimestamp(
+                      log.timestamp,
+                      activeTimezone,
+                      'milliseconds'
+                    )}
+                    fieldType="fixed64"
+                  />
+                  <DetailProperty
+                    fieldName="severityNumber"
+                    fieldValue={log.severityNumber.toString()}
+                    valueLabel={log.severityText || undefined}
+                    fieldType="enum"
+                  />
+                  {#if log.eventName}
+                    <DetailProperty
+                      fieldName="eventName"
+                      fieldValue={log.eventName}
+                      fieldType="string"
+                    />
+                  {/if}
+                  {#if log.serviceName}
+                    <DetailProperty
+                      fieldName="service.name"
+                      fieldValue={log.serviceName}
+                      fieldType="string"
+                    />
+                  {/if}
+                  {#if log.bodyPreview}
+                    <DetailProperty
+                      fieldName="bodyPreview"
+                      fieldValue={log.bodyPreview}
+                      fieldType={log.bodyType ?? 'string'}
+                    />
+                  {/if}
+                  {#if log.spanId}
+                    <DetailProperty
+                      fieldName="spanId"
+                      fieldValue={log.spanId}
+                      fieldType="bytes"
+                      identifier
+                    />
+                  {/if}
+                </tbody>
+              </table>
+            {/if}
+          </section>
+        {/each}
+      </div>
+    </DetailBubble>
+  {/if}
+
+  {#if spanLinks.length > 0}
+    <DetailBubble label="Links" icon={linksIcon} count={spanLinks.length}>
+      <div class="mcp-span-subsection__list" aria-label="Span links">
+        {#each spanLinks as link, index (index)}
+          {@const invalid = !link.traceId || !link.spanId}
+          {@const sameTraceSpanId =
+            link.traceId === summarySpan.traceId &&
+            link.spanId &&
+            canSelectTargetSpan(link.spanId)
+              ? link.spanId
+              : null}
+          <DisclosureSignalCard
+            identity={JSON.stringify([
+              spanKey,
+              index,
+              link.traceId,
+              link.spanId,
+            ])}
+            wrapTitle
+            title={linkLabel(link)}
+            description={link.summary
+              ? undefined
+              : (link.spanId ?? 'Missing span ID')}
+            descriptionIsID={!link.summary && !!link.spanId}
+          >
+            {#snippet titleContent()}
+              {#if !link.summary}
+                {#if link.traceId}<Identifier
+                    value={link.traceId}
+                  />{:else}Invalid link target{/if}
+              {:else if link.summary.target}
+                {#if link.summary.target.name.trim()}{link.summary.target.name.trim()}
+                {:else if link.spanId}<Identifier
+                    value={link.spanId}
+                  />{:else}Unnamed span{/if}
+                {#if link.summary.target.serviceName.trim()}
+                  ({link.summary.target.serviceName.trim()}){/if}
+              {:else if link.spanId && link.traceId}
+                <UnavailableTelemetryReference
+                  traceId={link.traceId}
+                  spanId={link.spanId}
+                />
+              {:else}Invalid link target{/if}
+              <span class="text-sm text-subtle">{' · Link'}</span>
+            {/snippet}
+            {#snippet badge()}
+              {#if invalid}{@render invalidLinkIcon()}{/if}
+              <span class="badge-count tabular-nums">
+                {linkFieldCount(link)} fields
+              </span>
+            {/snippet}
+            <table
+              class="detail-fields w-full"
+              aria-label="Link {link.traceId ?? 'invalid target'}"
+            >
+              <tbody>
+                <DetailProperty
+                  fieldName="traceId"
+                  fieldType="bytes | null"
+                  fieldValue={link.traceId ?? 'null'}
+                >
+                  {#snippet value()}
+                    {#if sameTraceSpanId && link.traceId}
+                      <button
+                        type="button"
+                        class="detail-cell__value link link-primary"
+                        onclick={() => onSelectSpan?.(sameTraceSpanId)}
+                      >
+                        <Identifier value={link.traceId} />
+                      </button>
+                    {:else if link.traceId}
+                      <Identifier value={link.traceId} />
+                    {:else}
+                      <span class="detail-cell__value">null</span>
+                    {/if}
+                  {/snippet}
+                </DetailProperty>
+                <DetailProperty
+                  fieldName="spanId"
+                  fieldType="bytes | null"
+                  fieldValue={link.spanId ?? 'null'}
+                >
+                  {#snippet value()}
+                    {#if sameTraceSpanId}
+                      <button
+                        type="button"
+                        class="detail-cell__value link link-primary"
+                        onclick={() => onSelectSpan?.(sameTraceSpanId)}
+                      >
+                        <Identifier value={sameTraceSpanId} />
+                      </button>
+                    {:else if link.spanId}
+                      <Identifier value={link.spanId} />
+                    {:else}
+                      <span class="detail-cell__value">null</span>
+                    {/if}
+                  {/snippet}
+                </DetailProperty>
+                <DetailProperty
+                  fieldName="traceState"
+                  fieldValue={link.traceState}
+                  fieldType="string"
+                />
+                <AttributeRows
+                  attributes={link.attributes}
+                  owner={`link ${index + 1}`}
+                  source="link"
+                />
+                {#if link.flags > 0}
+                  <DetailProperty
+                    fieldName="flags"
+                    fieldValue={link.flags.toString()}
+                    fieldType="uint32"
+                  />
+                {/if}
+                {#if link.droppedAttributesCount > 0}
+                  <DetailProperty
+                    fieldName="droppedAttributesCount"
+                    fieldValue={link.droppedAttributesCount.toString()}
+                    fieldType="uint32"
+                  />
+                {/if}
+              </tbody>
+            </table>
+          </DisclosureSignalCard>
+        {/each}
+      </div>
+    </DetailBubble>
+  {/if}
 </section>
 
 <style lang="postcss">
@@ -502,6 +858,14 @@
     max-height: 18rem;
     overflow-y: auto;
     scrollbar-width: thin;
+  }
+
+  .mcp-span-subsection__list {
+    @apply flex flex-col gap-1 pt-1;
+  }
+
+  .mcp-links__warning {
+    @apply text-warning inline-flex flex-none text-sm;
   }
 
   .mcp-span-summary {
