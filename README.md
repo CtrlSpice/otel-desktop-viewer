@@ -24,7 +24,7 @@ Download the latest desktop installer from [GitHub Releases](https://github.com/
 | --- | --- | --- |
 | macOS | Apple Silicon | `OTel-Desktop-Viewer-*-mac-arm64.dmg` (or Homebrew Cask below) |
 | Windows | x64 | `OTel-Desktop-Viewer-Setup-*-windows-x64.exe` |
-| Linux | x86_64, arm64 | `OTel-Desktop-Viewer-*-linux-*.AppImage` |
+| Linux | x86_64, arm64 | `OTel-Desktop-Viewer-*.AppImage` |
 
 On macOS Apple Silicon, **Homebrew Cask** installs both **OTel Desktop Viewer.app** and the `otel-desktop-viewer` CLI binary (on Linux it installs the CLI binary):
 
@@ -47,7 +47,7 @@ Download the latest CLI archive for your platform:
 | Linux | arm64 | [tar.gz](https://github.com/CtrlSpice/otel-desktop-viewer/releases/latest/download/otel-desktop-viewer_linux_arm64.tar.gz) |
 | Windows | x86_64 | [zip](https://github.com/CtrlSpice/otel-desktop-viewer/releases/latest/download/otel-desktop-viewer_windows_amd64.zip) |
 
-See [Releases](https://github.com/CtrlSpice/otel-desktop-viewer/releases) for release notes and older versions. Linux binaries require glibc 2.39 or newer.
+See [Releases](https://github.com/CtrlSpice/otel-desktop-viewer/releases) for release notes and older versions. Linux binaries require glibc 2.35 or newer.
 
 Extract the downloaded archive, then open a terminal in the extracted directory.
 On macOS/Linux, run `./otel-desktop-viewer`, and in Windows PowerShell run

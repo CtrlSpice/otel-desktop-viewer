@@ -1,8 +1,7 @@
 # Runtime image for the released binary. The CGO binary is compiled on the
-# ubuntu-24.04 / ubuntu-24.04-arm runners (glibc 2.39), and CGO binaries require
-# the runtime glibc to be >= the build glibc. ubuntu:24.04 matches the build
-# glibc exactly. Keep this base and the build runners on the same Ubuntu release
-# so the glibc floors stay aligned (see .github/workflows/release.yml).
+# ubuntu-22.04 and ubuntu-22.04-arm runners (glibc 2.35), and CGO binaries
+# require runtime glibc to be >= build glibc. ubuntu:24.04 (glibc 2.39)
+# satisfies that baseline (see .github/workflows/release.yml).
 FROM ubuntu:24.04
 ENV XDG_DATA_HOME=/data
 

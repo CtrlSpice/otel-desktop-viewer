@@ -116,7 +116,7 @@ export function buildElectronBuilderConfig(
       synopsis:
         'Friendly OpenTelemetry desktop app for traces, metrics, logs, and evals',
       icon: 'build/icons',
-      artifactName: 'OTel-Desktop-Viewer-${version}-linux-${arch}.${ext}',
+      artifactName: 'OTel-Desktop-Viewer-${version}-${arch}.${ext}',
       target: [{ target: 'AppImage', arch: [linuxArch] }],
     },
   }
