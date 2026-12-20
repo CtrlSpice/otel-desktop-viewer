@@ -194,7 +194,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:         ToolIllustrate,
 		Title:        "Illustrate Telemetry",
-		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart, eval_pareto, eval_run_tree, eval_step_chart) backed by DuckDB. Pass trace IDs, metric refs, eval run IDs, or case IDs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
+		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart, overview_bubble, service_map, eval_pareto, eval_run_tree, eval_step_chart) backed by DuckDB. Pass trace IDs, metric refs, eval run IDs, or case IDs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
 		InputSchema:  illustrateInputSchema,
 		OutputSchema: illustrateOutputSchema,
 		Meta: mcp.Meta{

@@ -30,9 +30,11 @@ func (e *ValidationError) Error() string {
 }
 
 const (
-	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"`
+	rootHint           = `expected {"version": 1, "title": "...", "mode": "stack"|"tabs", "blocks": [...]}. Allowed block kinds: "trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart"`
 	traceWaterfallHint = `trace_waterfall expects ref: {"traceId": "<32-hex>", "includeLogs": bool?} and optional overlay: {"focusSpanId": "<16-hex>", "highlightSpanIds": ["<16-hex>", ...], "fields": ["<field-or-attr-key>", ...]} (at most 6 fields)`
 	metricChartHint    = `metric_chart expects ref: {"metricRef": "<uuid>", "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "seriesRefs": ["<uuid>", ...]?} (at most 10 seriesRefs) and optional overlay: {"view": "values"|"rate"|"heatmap"|"histogram"}`
+	overviewBubbleHint = `overview_bubble expects ref: {"signal": "home"|"traces"|"logs"|"metrics", "serviceName": "..."?, "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?}`
+	serviceMapHint     = `service_map expects ref: {"serviceName": "..."?, "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "maxNodes": 1..24?} and optional overlay: {"focusService": "..."?, "orientation": "lr"|"tb"?}`
 	evalParetoHint     = `eval_pareto expects ref: {"datasets": ["<name>", ...]?, "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "runIds": ["<uuid>", ...]?, "limit": 1..200?} and optional overlay: {"yMetric": "passPowK"|"passAt1"|"passAtK", "xMetric": "cost"|"tokens"|"duration", "xScaleMode": "linear"|"log", "highlightRunIds": ["<uuid>", ...]?, "baseRunId": "<uuid>"?}`
 	evalRunTreeHint    = `eval_run_tree expects ref: {"baseRunId": "<uuid>", "compareRunIds": ["<uuid>", ...]?} (at most 21 compareRunIds) and optional overlay: {"failedOnly": bool?, "outcomes": ["regressed"|"improved"|"all_failed"|"all_passed", ...]?, "focusCaseId": "<case-id>"?}`
 	evalStepChartHint  = `eval_step_chart expects ref: {"runIds": ["<uuid>", ...], "caseId": "<case-id>"} (1 to 22 runIds, caseId up to 256 chars) and optional overlay: {"metric": "tokens"|"cost", "activeStepIndex": 0..N?}`
@@ -339,6 +341,12 @@ func validateBlock(index int, block *BlockSpec) error {
 		}
 		return nil
 
+	case KindOverviewBubble:
+		return validateOverviewBubbleBlock(prefix, block)
+
+	case KindServiceMap:
+		return validateServiceMapBlock(prefix, block)
+
 	case KindEvalPareto:
 		return validateEvalParetoBlock(prefix, block)
 
@@ -352,9 +360,94 @@ func validateBlock(index int, block *BlockSpec) error {
 		return &ValidationError{
 			Field:   prefix + ".kind",
 			Message: fmt.Sprintf("unsupported block kind %q", block.Kind),
-			Hint:    `allowed kinds: "trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart". Read resource "otel://ir-guide" for examples`,
+			Hint:    `allowed kinds: "trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart". Read resource "otel://ir-guide" for examples`,
 		}
 	}
+}
+
+func validateOverviewBubbleBlock(prefix string, block *BlockSpec) error {
+	var ref OverviewBubbleRef
+	if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+		return &ValidationError{Field: prefix + ".ref", Message: err.Error(), Hint: overviewBubbleHint}
+	}
+	switch ref.Signal {
+	case OverviewSignalHome, OverviewSignalTraces, OverviewSignalLogs, OverviewSignalMetrics:
+	default:
+		return &ValidationError{
+			Field:   prefix + ".ref.signal",
+			Message: fmt.Sprintf("unsupported signal %q", ref.Signal),
+			Hint:    overviewBubbleHint,
+		}
+	}
+	ref.ServiceName = strings.TrimSpace(ref.ServiceName)
+	startStr, startNs, err := normalizeTimestampBound(ref.StartTime)
+	if err != nil {
+		return &ValidationError{Field: prefix + ".ref.startTime", Message: err.Error(), Hint: overviewBubbleHint}
+	}
+	endStr, endNs, err := normalizeTimestampBound(ref.EndTime)
+	if err != nil {
+		return &ValidationError{Field: prefix + ".ref.endTime", Message: err.Error(), Hint: overviewBubbleHint}
+	}
+	if startStr != "" && endStr != "" && startNs > endNs {
+		return &ValidationError{Field: prefix + ".ref.endTime", Message: "endTime must be greater than or equal to startTime", Hint: overviewBubbleHint}
+	}
+	ref.StartTime = startStr
+	ref.EndTime = endStr
+	if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+		var overlay struct{}
+		if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+			return &ValidationError{Field: prefix + ".overlay", Message: err.Error(), Hint: overviewBubbleHint}
+		}
+	}
+	block.OverviewBubbleRef = &ref
+	return nil
+}
+
+func validateServiceMapBlock(prefix string, block *BlockSpec) error {
+	var ref ServiceMapRef
+	if err := decodeStrictJSON(block.Ref, &ref); err != nil {
+		return &ValidationError{Field: prefix + ".ref", Message: err.Error(), Hint: serviceMapHint}
+	}
+	ref.ServiceName = strings.TrimSpace(ref.ServiceName)
+	startStr, startNs, err := normalizeTimestampBound(ref.StartTime)
+	if err != nil {
+		return &ValidationError{Field: prefix + ".ref.startTime", Message: err.Error(), Hint: serviceMapHint}
+	}
+	endStr, endNs, err := normalizeTimestampBound(ref.EndTime)
+	if err != nil {
+		return &ValidationError{Field: prefix + ".ref.endTime", Message: err.Error(), Hint: serviceMapHint}
+	}
+	if startStr != "" && endStr != "" && startNs > endNs {
+		return &ValidationError{Field: prefix + ".ref.endTime", Message: "endTime must be greater than or equal to startTime", Hint: serviceMapHint}
+	}
+	ref.StartTime = startStr
+	ref.EndTime = endStr
+	if ref.MaxNodes != nil && (*ref.MaxNodes < 1 || *ref.MaxNodes > MaxServiceMapNodes) {
+		return &ValidationError{
+			Field:   prefix + ".ref.maxNodes",
+			Message: fmt.Sprintf("must be between 1 and %d (got %d)", MaxServiceMapNodes, *ref.MaxNodes),
+			Hint:    serviceMapHint,
+		}
+	}
+	block.ServiceMapRef = &ref
+	if len(bytes.TrimSpace(block.Overlay)) > 0 && string(bytes.TrimSpace(block.Overlay)) != "null" {
+		var overlay ServiceMapOverlay
+		if err := decodeStrictJSON(block.Overlay, &overlay); err != nil {
+			return &ValidationError{Field: prefix + ".overlay", Message: err.Error(), Hint: serviceMapHint}
+		}
+		overlay.FocusService = strings.TrimSpace(overlay.FocusService)
+		switch overlay.Orientation {
+		case "", ServiceMapLR, ServiceMapTB:
+		default:
+			return &ValidationError{
+				Field:   prefix + ".overlay.orientation",
+				Message: fmt.Sprintf("unsupported orientation %q", overlay.Orientation),
+				Hint:    serviceMapHint,
+			}
+		}
+		block.ServiceMapOverlay = &overlay
+	}
+	return nil
 }
 
 func validateEvalParetoBlock(prefix string, block *BlockSpec) error {
@@ -676,6 +769,10 @@ func hintForKind(kind BlockKind) string {
 		return traceWaterfallHint
 	case KindMetricChart:
 		return metricChartHint
+	case KindOverviewBubble:
+		return overviewBubbleHint
+	case KindServiceMap:
+		return serviceMapHint
 	case KindEvalPareto:
 		return evalParetoHint
 	case KindEvalRunTree:

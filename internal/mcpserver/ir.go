@@ -18,6 +18,8 @@ const (
 	MaxEvalCompareRunIDs   = 21
 	MaxEvalStepChartRunIDs = 22
 	MaxEvalCaseIDLength    = 256
+	DefaultServiceMapNodes = 16
+	MaxServiceMapNodes     = 24
 )
 
 type PresentationMode string
@@ -42,9 +44,27 @@ type BlockKind string
 const (
 	KindTraceWaterfall BlockKind = "trace_waterfall"
 	KindMetricChart    BlockKind = "metric_chart"
+	KindOverviewBubble BlockKind = "overview_bubble"
+	KindServiceMap     BlockKind = "service_map"
 	KindEvalPareto     BlockKind = "eval_pareto"
 	KindEvalRunTree    BlockKind = "eval_run_tree"
 	KindEvalStepChart  BlockKind = "eval_step_chart"
+)
+
+type OverviewBubbleSignal string
+
+const (
+	OverviewSignalHome    OverviewBubbleSignal = "home"
+	OverviewSignalTraces  OverviewBubbleSignal = "traces"
+	OverviewSignalLogs    OverviewBubbleSignal = "logs"
+	OverviewSignalMetrics OverviewBubbleSignal = "metrics"
+)
+
+type ServiceMapOrientation string
+
+const (
+	ServiceMapLR ServiceMapOrientation = "lr"
+	ServiceMapTB ServiceMapOrientation = "tb"
 )
 
 type EvalParetoYMetric string
@@ -133,6 +153,9 @@ type BlockSpec struct {
 	TraceOverlay         *TraceWaterfallOverlay `json:"-"`
 	MetricRef            *MetricChartRef        `json:"-"`
 	MetricOverlay        *MetricChartOverlay    `json:"-"`
+	OverviewBubbleRef    *OverviewBubbleRef     `json:"-"`
+	ServiceMapRef        *ServiceMapRef         `json:"-"`
+	ServiceMapOverlay    *ServiceMapOverlay     `json:"-"`
 	EvalParetoRef        *EvalParetoRef         `json:"-"`
 	EvalParetoOverlay    *EvalParetoOverlay     `json:"-"`
 	EvalRunTreeRef       *EvalRunTreeRef        `json:"-"`
@@ -161,6 +184,25 @@ type MetricChartRef struct {
 
 type MetricChartOverlay struct {
 	View MetricChartViewMode `json:"view,omitempty"`
+}
+
+type OverviewBubbleRef struct {
+	Signal      OverviewBubbleSignal `json:"signal"`
+	ServiceName string               `json:"serviceName,omitempty"`
+	StartTime   string               `json:"startTime,omitempty"`
+	EndTime     string               `json:"endTime,omitempty"`
+}
+
+type ServiceMapRef struct {
+	ServiceName string `json:"serviceName,omitempty"`
+	StartTime   string `json:"startTime,omitempty"`
+	EndTime     string `json:"endTime,omitempty"`
+	MaxNodes    *int   `json:"maxNodes,omitempty"`
+}
+
+type ServiceMapOverlay struct {
+	FocusService string                `json:"focusService,omitempty"`
+	Orientation  ServiceMapOrientation `json:"orientation,omitempty"`
 }
 
 type EvalParetoRef struct {
@@ -221,6 +263,8 @@ type ResolvedBlock struct {
 	Overlay        any                      `json:"overlay,omitempty"`
 	TraceWaterfall *TraceWaterfallBlockData `json:"traceWaterfall,omitempty"`
 	MetricChart    *MetricChartBlockData    `json:"metricChart,omitempty"`
+	OverviewBubble *OverviewBubbleBlockData `json:"overviewBubble,omitempty"`
+	ServiceMap     *ServiceMapBlockData     `json:"serviceMap,omitempty"`
 	EvalPareto     *EvalParetoBlockData     `json:"evalPareto,omitempty"`
 	EvalRunTree    *EvalRunTreeBlockData    `json:"evalRunTree,omitempty"`
 	EvalStepChart  *EvalStepChartBlockData  `json:"evalStepChart,omitempty"`
@@ -257,6 +301,57 @@ type MetricChartBlockData struct {
 	MetricHandleID           string        `json:"metricHandleId,omitempty"`
 	AggregateHandleID        string        `json:"aggregateHandleId,omitempty"`
 	AggregateSummaryHandleID string        `json:"aggregateSummaryHandleId,omitempty"`
+}
+
+type OverviewBubbleBlockData struct {
+	Signal      OverviewBubbleSignal `json:"signal"`
+	ServiceName string               `json:"serviceName,omitempty"`
+	BucketCount int                  `json:"bucketCount"`
+	Overview    json.RawMessage      `json:"overview"`
+}
+
+type ServiceMapLogSeverityCounts struct {
+	Trace uint64 `json:"trace"`
+	Debug uint64 `json:"debug"`
+	Info  uint64 `json:"info"`
+	Warn  uint64 `json:"warn"`
+	Error uint64 `json:"error"`
+	Fatal uint64 `json:"fatal"`
+	Other uint64 `json:"other"`
+}
+
+type ServiceMapNode struct {
+	ServiceIdentity      string                      `json:"serviceIdentity"`
+	ServiceNamespace     string                      `json:"serviceNamespace"`
+	ServiceName          string                      `json:"serviceName"`
+	ServiceNameKind      string                      `json:"serviceNameKind,omitempty"`
+	ServiceNamespaceKind string                      `json:"serviceNamespaceKind,omitempty"`
+	TraceCount           uint64                      `json:"traceCount"`
+	SpanCount            uint64                      `json:"spanCount"`
+	ErrorSpanCount       uint64                      `json:"errorSpanCount"`
+	LogCount             uint64                      `json:"logCount"`
+	ErrorLogCount        uint64                      `json:"errorLogCount"`
+	LogSeverityCounts    ServiceMapLogSeverityCounts `json:"logSeverityCounts"`
+	MetricCount          uint64                      `json:"metricCount"`
+	DataPointCount       uint64                      `json:"dataPointCount"`
+	ExemplarCount        uint64                      `json:"exemplarCount"`
+	LastSeen             *string                     `json:"lastSeen"`
+}
+
+type ServiceMapEdge struct {
+	Source         ServiceMapNode `json:"source"`
+	Target         ServiceMapNode `json:"target"`
+	SpanCount      uint64         `json:"spanCount"`
+	TraceCount     uint64         `json:"traceCount"`
+	ErrorSpanCount uint64         `json:"errorSpanCount"`
+}
+
+type ServiceMapBlockData struct {
+	Services      []ServiceMapNode `json:"services"`
+	Connections   []ServiceMapEdge `json:"connections"`
+	TotalServices int              `json:"totalServices"`
+	Truncated     bool             `json:"truncated,omitempty"`
+	ScopedService string           `json:"scopedService,omitempty"`
 }
 
 type EvalParetoBlockData struct {
@@ -307,7 +402,7 @@ var illustrateInputSchema = json.RawMessage(`{
         "type": "object",
         "required": ["kind", "ref"],
         "properties": {
-          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
+          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
           "title": { "type": "string", "maxLength": 160 },
           "note": { "type": "string", "maxLength": 240 },
           "tone": { "type": "string", "enum": ["neutral", "positive", "warning", "danger", "accent"] },
@@ -341,7 +436,7 @@ var illustrateOutputSchema = json.RawMessage(`{
         "required": ["id", "kind", "status", "summary"],
         "properties": {
           "id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
+          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
           "title": { "type": "string" },
           "note": { "type": "string" },
           "tone": { "type": "string" },
@@ -351,6 +446,8 @@ var illustrateOutputSchema = json.RawMessage(`{
           "overlay": { "type": "object" },
           "traceWaterfall": { "type": "object" },
           "metricChart": { "type": "object" },
+          "overviewBubble": { "type": "object" },
+          "serviceMap": { "type": "object" },
           "evalPareto": { "type": "object" },
           "evalRunTree": { "type": "object" },
           "evalStepChart": { "type": "object" }

@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
 )
 
 const (
@@ -89,6 +93,10 @@ func (r *Resolver) Resolve(ctx context.Context, spec *IllustrationSpec) *Resolve
 			out.Blocks[i] = r.resolveTraceWaterfall(ctx, blockID, &spec.Blocks[i], &remainingInline)
 		case KindMetricChart:
 			out.Blocks[i] = r.resolveMetricChart(ctx, blockID, &spec.Blocks[i], &remainingInline)
+		case KindOverviewBubble:
+			out.Blocks[i] = r.resolveOverviewBubble(ctx, blockID, &spec.Blocks[i])
+		case KindServiceMap:
+			out.Blocks[i] = r.resolveServiceMap(ctx, blockID, &spec.Blocks[i])
 		case KindEvalPareto:
 			out.Blocks[i] = r.resolveEvalPareto(ctx, blockID, &spec.Blocks[i], &remainingInline)
 		case KindEvalRunTree:
@@ -871,4 +879,429 @@ func isNotFoundError(err error) bool {
 	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")
+}
+
+func (r *Resolver) defaultOverviewWindowNs(ctx context.Context, signal OverviewBubbleSignal) (string, string) {
+	raw, err := r.ds.CallRPC(ctx, "getStats", []any{})
+	if err != nil {
+		return "", ""
+	}
+	var stats discoverStatsPayload
+	if json.Unmarshal(raw, &stats) != nil {
+		return "", ""
+	}
+	parsePtr := func(p *string) uint64 {
+		if p == nil {
+			return 0
+		}
+		ns, err := strconv.ParseUint(strings.TrimSpace(*p), 10, 64)
+		if err != nil {
+			return 0
+		}
+		return ns
+	}
+	var latest uint64
+	switch signal {
+	case OverviewSignalTraces:
+		if stats.Traces != nil {
+			latest = parsePtr(stats.Traces.LastReceived)
+		}
+	case OverviewSignalLogs:
+		if stats.Logs != nil {
+			latest = parsePtr(stats.Logs.LastReceived)
+		}
+	case OverviewSignalMetrics:
+		if stats.Metrics != nil {
+			latest = parsePtr(stats.Metrics.LastReceived)
+		}
+	default:
+		if stats.Traces != nil {
+			latest = max(latest, parsePtr(stats.Traces.LastReceived))
+		}
+		if stats.Logs != nil {
+			latest = max(latest, parsePtr(stats.Logs.LastReceived))
+		}
+		if stats.Metrics != nil {
+			latest = max(latest, parsePtr(stats.Metrics.LastReceived))
+		}
+	}
+	if latest == 0 {
+		return "", ""
+	}
+	return strconv.FormatUint(saturatingSubNs(latest, uint64(time.Hour)), 10), strconv.FormatUint(latest, 10)
+}
+
+func serviceFieldQueryNode(fieldName, serviceName string) map[string]any {
+	return map[string]any{
+		"id":   "mcp-service",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        fieldName,
+				"searchScope": "field",
+				"type":        "string",
+			},
+			"fieldOperator": "=",
+			"value":         serviceName,
+		},
+	}
+}
+
+func metricServiceAttrQueryNode(serviceName string) map[string]any {
+	return map[string]any{
+		"id":   "mcp-service",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":           "service.name",
+				"searchScope":    "attribute",
+				"attributeScope": "resource",
+				"type":           "string",
+			},
+			"fieldOperator": "=",
+			"value":         serviceName,
+		},
+	}
+}
+
+func (r *Resolver) resolveOverviewBubble(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+) ResolvedBlock {
+	ref := spec.OverviewBubbleRef
+	block := ResolvedBlock{
+		ID:     blockID,
+		Kind:   KindOverviewBubble,
+		Title:  spec.Title,
+		Note:   spec.Note,
+		Tone:   spec.Tone,
+		Status: StatusOK,
+	}
+
+	startStr, endStr := ref.StartTime, ref.EndTime
+	if startStr == "" && endStr == "" {
+		startStr, endStr = r.defaultOverviewWindowNs(ctx, ref.Signal)
+	}
+	opts := map[string]any{}
+	if startStr != "" {
+		opts["startTime"] = startStr
+	}
+	if endStr != "" {
+		opts["endTime"] = endStr
+	}
+
+	var method string
+	switch ref.Signal {
+	case OverviewSignalHome:
+		method = "getHomeOverview"
+		if ref.ServiceName != "" {
+			opts["serviceName"] = ref.ServiceName
+		}
+	case OverviewSignalTraces:
+		method = "getTracesOverview"
+		if ref.ServiceName != "" {
+			opts["query"] = serviceFieldQueryNode("serviceName", ref.ServiceName)
+		}
+	case OverviewSignalLogs:
+		method = "getLogsOverview"
+		if ref.ServiceName != "" {
+			opts["query"] = serviceFieldQueryNode("serviceName", ref.ServiceName)
+		}
+	case OverviewSignalMetrics:
+		method = "getMetricsOverview"
+		if ref.ServiceName != "" {
+			opts["query"] = metricServiceAttrQueryNode(ref.ServiceName)
+		}
+	}
+
+	raw, err := r.ds.CallRPC(ctx, method, []any{opts})
+	if err != nil {
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("%s overview: error (%s)", ref.Signal, err.Error())
+		return block
+	}
+
+	var envelope struct {
+		Buckets []json.RawMessage `json:"buckets"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		block.Status = StatusError
+		block.Notice = fmt.Sprintf("failed to decode %s overview: %v", ref.Signal, err)
+		block.Summary = fmt.Sprintf("%s overview: decode error", ref.Signal)
+		return block
+	}
+	bucketCount := len(envelope.Buckets)
+	if bucketCount == 0 {
+		block.Status = StatusEmpty
+		block.Notice = fmt.Sprintf("No %s telemetry found in the requested time range. Call discover_telemetry to inspect stored time bounds.", ref.Signal)
+		block.Summary = fmt.Sprintf("%s overview: no buckets", ref.Signal)
+		return block
+	}
+
+	block.OverviewBubble = &OverviewBubbleBlockData{
+		Signal:      ref.Signal,
+		ServiceName: ref.ServiceName,
+		BucketCount: bucketCount,
+		Overview:    raw,
+	}
+	label := strings.ToUpper(string(ref.Signal[:1])) + string(ref.Signal[1:])
+	if ref.ServiceName != "" {
+		block.Summary = fmt.Sprintf("%s overview (%s): %d buckets", label, ref.ServiceName, bucketCount)
+	} else {
+		block.Summary = fmt.Sprintf("%s overview: %d buckets", label, bucketCount)
+	}
+	return block
+}
+
+func (r *Resolver) resolveServiceMap(
+	ctx context.Context,
+	blockID string,
+	spec *BlockSpec,
+) ResolvedBlock {
+	ref := spec.ServiceMapRef
+	block := ResolvedBlock{
+		ID:      blockID,
+		Kind:    KindServiceMap,
+		Title:   spec.Title,
+		Note:    spec.Note,
+		Tone:    spec.Tone,
+		Overlay: spec.ServiceMapOverlay,
+		Status:  StatusOK,
+	}
+
+	maxNodes := DefaultServiceMapNodes
+	if ref.MaxNodes != nil && *ref.MaxNodes > 0 {
+		maxNodes = *ref.MaxNodes
+	}
+	startStr, endStr := ref.StartTime, ref.EndTime
+	if startStr == "" && endStr == "" {
+		startStr, endStr = r.defaultOverviewWindowNs(ctx, OverviewSignalHome)
+	}
+
+	var q discovery.Query
+	if startStr != "" {
+		q.StartTime = &startStr
+	}
+	if endStr != "" {
+		q.EndTime = &endStr
+	}
+	var builder discovery.Builder
+	sqlText := builder.Inline(builder.Services(q))
+	raw, err := r.ds.CallRPC(ctx, "query", map[string]any{
+		"sql":   sqlText,
+		"limit": uint64(200),
+	})
+	if err != nil {
+		block.Status = StatusError
+		block.Notice = err.Error()
+		block.Summary = fmt.Sprintf("Service map: error (%s)", err.Error())
+		return block
+	}
+	res, err := decodeQueryResult(raw)
+	if err != nil {
+		block.Status = StatusError
+		block.Notice = fmt.Sprintf("failed to decode service list: %v", err)
+		block.Summary = "Service map: decode error"
+		return block
+	}
+
+	allNodes := make([]ServiceMapNode, 0, len(res.Rows))
+	nodeByID := make(map[string]ServiceMapNode, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 1 || row[0] == nil {
+			continue
+		}
+		entryRaw, merr := json.Marshal(row[0])
+		if merr != nil {
+			continue
+		}
+		var node ServiceMapNode
+		if json.Unmarshal(entryRaw, &node) != nil || node.ServiceIdentity == "" {
+			continue
+		}
+		allNodes = append(allNodes, node)
+		nodeByID[node.ServiceIdentity] = node
+	}
+	if len(allNodes) == 0 {
+		block.Status = StatusEmpty
+		block.Notice = "No services found in the requested time range. Call discover_telemetry to inspect stored time bounds."
+		block.Summary = "Service map: no services"
+		return block
+	}
+
+	sortNodes := func(nodes []ServiceMapNode) {
+		sort.Slice(nodes, func(i, j int) bool {
+			errI := nodes[i].ErrorSpanCount + nodes[i].ErrorLogCount
+			errJ := nodes[j].ErrorSpanCount + nodes[j].ErrorLogCount
+			if errI != errJ {
+				return errI > errJ
+			}
+			totI := nodes[i].SpanCount + nodes[i].LogCount + nodes[i].DataPointCount
+			totJ := nodes[j].SpanCount + nodes[j].LogCount + nodes[j].DataPointCount
+			if totI != totJ {
+				return totI > totJ
+			}
+			return nodes[i].ServiceName < nodes[j].ServiceName
+		})
+	}
+
+	fetchConnections := func(serviceID string) []ServiceMapEdge {
+		opts := map[string]any{
+			"kind":            "connections",
+			"serviceIdentity": serviceID,
+			"limit":           200,
+		}
+		if startStr != "" {
+			opts["startTime"] = startStr
+		}
+		if endStr != "" {
+			opts["endTime"] = endStr
+		}
+		connRaw, connErr := r.ds.CallRPC(ctx, "discoverTelemetry", map[string]any{"options": opts})
+		if connErr != nil {
+			return nil
+		}
+		var page struct {
+			Rows [][]json.RawMessage `json:"rows"`
+		}
+		if json.Unmarshal(connRaw, &page) != nil {
+			return nil
+		}
+		edges := make([]ServiceMapEdge, 0, len(page.Rows))
+		for _, row := range page.Rows {
+			if len(row) != 1 {
+				continue
+			}
+			var rawEdge struct {
+				Source struct {
+					ServiceIdentity  string `json:"serviceIdentity"`
+					ServiceNamespace string `json:"serviceNamespace"`
+					ServiceName      string `json:"serviceName"`
+				} `json:"source"`
+				Target struct {
+					ServiceIdentity  string `json:"serviceIdentity"`
+					ServiceNamespace string `json:"serviceNamespace"`
+					ServiceName      string `json:"serviceName"`
+				} `json:"target"`
+				SpanCount      uint64 `json:"spanCount"`
+				TraceCount     uint64 `json:"traceCount"`
+				ErrorSpanCount uint64 `json:"errorSpanCount"`
+			}
+			if json.Unmarshal(row[0], &rawEdge) != nil || rawEdge.Source.ServiceIdentity == "" || rawEdge.Target.ServiceIdentity == "" {
+				continue
+			}
+			srcNode, ok := nodeByID[rawEdge.Source.ServiceIdentity]
+			if !ok {
+				srcNode = ServiceMapNode{
+					ServiceIdentity:  rawEdge.Source.ServiceIdentity,
+					ServiceNamespace: rawEdge.Source.ServiceNamespace,
+					ServiceName:      rawEdge.Source.ServiceName,
+				}
+			}
+			dstNode, ok := nodeByID[rawEdge.Target.ServiceIdentity]
+			if !ok {
+				dstNode = ServiceMapNode{
+					ServiceIdentity:  rawEdge.Target.ServiceIdentity,
+					ServiceNamespace: rawEdge.Target.ServiceNamespace,
+					ServiceName:      rawEdge.Target.ServiceName,
+				}
+			}
+			edges = append(edges, ServiceMapEdge{
+				Source:         srcNode,
+				Target:         dstNode,
+				SpanCount:      rawEdge.SpanCount,
+				TraceCount:     rawEdge.TraceCount,
+				ErrorSpanCount: rawEdge.ErrorSpanCount,
+			})
+		}
+		return edges
+	}
+
+	selectedSet := make(map[string]bool, maxNodes)
+	selected := make([]ServiceMapNode, 0, min(len(allNodes), maxNodes))
+	edgeMap := make(map[string]ServiceMapEdge)
+
+	addNode := func(n ServiceMapNode) bool {
+		if selectedSet[n.ServiceIdentity] {
+			return true
+		}
+		if len(selected) >= maxNodes {
+			return false
+		}
+		selectedSet[n.ServiceIdentity] = true
+		selected = append(selected, n)
+		return true
+	}
+
+	if ref.ServiceName != "" {
+		var matches []ServiceMapNode
+		for _, n := range allNodes {
+			if strings.EqualFold(n.ServiceName, ref.ServiceName) || n.ServiceIdentity == ref.ServiceName {
+				matches = append(matches, n)
+			}
+		}
+		if len(matches) == 0 {
+			block.Status = StatusEmpty
+			block.Notice = fmt.Sprintf("Service %q was not found in the requested time range. Call discover_telemetry to list available services.", ref.ServiceName)
+			block.Summary = fmt.Sprintf("Service map (%s): not found", ref.ServiceName)
+			return block
+		}
+		for _, m := range matches {
+			addNode(m)
+		}
+		for _, m := range matches {
+			for _, edge := range fetchConnections(m.ServiceIdentity) {
+				if addNode(edge.Source) && addNode(edge.Target) {
+					key := edge.Source.ServiceIdentity + "\x00" + edge.Target.ServiceIdentity
+					edgeMap[key] = edge
+				}
+			}
+		}
+	} else {
+		sortNodes(allNodes)
+		for _, n := range allNodes {
+			if !addNode(n) {
+				break
+			}
+		}
+		for _, n := range selected {
+			for _, edge := range fetchConnections(n.ServiceIdentity) {
+				if selectedSet[edge.Source.ServiceIdentity] && selectedSet[edge.Target.ServiceIdentity] {
+					key := edge.Source.ServiceIdentity + "\x00" + edge.Target.ServiceIdentity
+					edgeMap[key] = edge
+				}
+			}
+		}
+	}
+
+	edges := make([]ServiceMapEdge, 0, len(edgeMap))
+	for _, e := range edgeMap {
+		edges = append(edges, e)
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].ErrorSpanCount != edges[j].ErrorSpanCount {
+			return edges[i].ErrorSpanCount > edges[j].ErrorSpanCount
+		}
+		if edges[i].SpanCount != edges[j].SpanCount {
+			return edges[i].SpanCount > edges[j].SpanCount
+		}
+		return edges[i].Source.ServiceName < edges[j].Source.ServiceName
+	})
+
+	truncated := len(allNodes) > len(selected)
+	block.ServiceMap = &ServiceMapBlockData{
+		Services:      selected,
+		Connections:   edges,
+		TotalServices: len(allNodes),
+		Truncated:     truncated,
+		ScopedService: ref.ServiceName,
+	}
+	if truncated {
+		block.Summary = fmt.Sprintf("Service map: showing %d of %d observed services, %d dependencies", len(selected), len(allNodes), len(edges))
+	} else {
+		block.Summary = fmt.Sprintf("Service map: %d observed services, %d dependencies", len(selected), len(edges))
+	}
+	return block
 }

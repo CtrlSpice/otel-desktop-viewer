@@ -1377,6 +1377,151 @@ func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
 	assert.Contains(t, textFromCallResult(t, badSignal), "invalid signals entry")
 }
 
+func TestOverviewBubbleAndServiceMapBlocks(t *testing.T) {
+	const (
+		startNs = "1790931600000000000"
+		endNs   = "1790935200000000000"
+	)
+
+	t.Run("validation rejects bad signal and out-of-range maxNodes", func(t *testing.T) {
+		_, err := DecodeAndValidateSpec(json.RawMessage(`{
+			"version": 1,
+			"title": "Bad overview",
+			"blocks": [{"kind": "overview_bubble", "ref": {"signal": "evals"}}]
+		}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported signal")
+
+		_, err = DecodeAndValidateSpec(json.RawMessage(`{
+			"version": 1,
+			"title": "Bad service map",
+			"blocks": [{"kind": "service_map", "ref": {"maxNodes": 99}}]
+		}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must be between 1 and 24")
+
+		_, err = DecodeAndValidateSpec(json.RawMessage(`{
+			"version": 1,
+			"title": "Bad orientation",
+			"blocks": [{"kind": "service_map", "ref": {}, "overlay": {"orientation": "diag"}}]
+		}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported orientation")
+	})
+
+	t.Run("overview_bubble resolves all 4 signals and empty state", func(t *testing.T) {
+		bucketsJSON := `{"startTime":"` + startNs + `","endTime":"` + endNs + `","buckets":[{"bucketStart":"` + startNs + `","serviceIdentity":"id-1","serviceName":"checkout","serviceNamespace":""}]}`
+		ds := &stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("getStats", []any{}): json.RawMessage(`{
+					"traces":{"lastReceived":"` + endNs + `"},
+					"logs":{"lastReceived":"` + endNs + `"},
+					"metrics":{"lastReceived":"` + endNs + `"}
+				}`),
+				stubKey("getHomeOverview", []any{map[string]any{"startTime": startNs, "endTime": endNs}}):    json.RawMessage(bucketsJSON),
+				stubKey("getTracesOverview", []any{map[string]any{"startTime": startNs, "endTime": endNs}}):  json.RawMessage(bucketsJSON),
+				stubKey("getLogsOverview", []any{map[string]any{"startTime": startNs, "endTime": endNs}}):    json.RawMessage(bucketsJSON),
+				stubKey("getMetricsOverview", []any{map[string]any{"startTime": startNs, "endTime": endNs}}): json.RawMessage(`{"buckets":[]}`),
+			},
+		}
+		spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+			"version": 1,
+			"title": "Signal overviews",
+			"blocks": [
+				{"kind": "overview_bubble", "ref": {"signal": "home"}},
+				{"kind": "overview_bubble", "ref": {"signal": "traces"}},
+				{"kind": "overview_bubble", "ref": {"signal": "logs"}},
+				{"kind": "overview_bubble", "ref": {"signal": "metrics"}}
+			]
+		}`))
+		require.NoError(t, err)
+		resolved := NewResolver(ds, nil, 0).Resolve(context.Background(), spec)
+		require.Len(t, resolved.Blocks, 4)
+		for i := range 3 {
+			assert.Equal(t, StatusOK, resolved.Blocks[i].Status)
+			require.NotNil(t, resolved.Blocks[i].OverviewBubble)
+			assert.Equal(t, 1, resolved.Blocks[i].OverviewBubble.BucketCount)
+		}
+		assert.Equal(t, StatusEmpty, resolved.Blocks[3].Status)
+		assert.Contains(t, resolved.Blocks[3].Notice, "discover_telemetry")
+	})
+
+	t.Run("service_map caps nodes, sets Truncated with StatusOK, and deduplicates edges", func(t *testing.T) {
+		ds := &dynamicQueryDataSource{
+			stubDataSource: stubDataSource{
+				rpc: map[string]json.RawMessage{
+					stubKey("getStats", []any{}): json.RawMessage(`{"traces":{"lastReceived":"` + endNs + `"}}`),
+					stubKey("discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": "id-api", "startTime": startNs, "endTime": endNs, "limit": 200}}): json.RawMessage(`{
+						"rows": [[{
+							"source": {"serviceIdentity": "id-api", "serviceNamespace": "", "serviceName": "api"},
+							"target": {"serviceIdentity": "id-db", "serviceNamespace": "", "serviceName": "db"},
+							"spanCount": 14, "traceCount": 7, "errorSpanCount": 2
+						}]]
+					}`),
+					stubKey("discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": "id-db", "startTime": startNs, "endTime": endNs, "limit": 200}}): json.RawMessage(`{
+						"rows": [[{
+							"source": {"serviceIdentity": "id-api", "serviceNamespace": "", "serviceName": "api"},
+							"target": {"serviceIdentity": "id-db", "serviceNamespace": "", "serviceName": "db"},
+							"spanCount": 14, "traceCount": 7, "errorSpanCount": 2
+						}]]
+					}`),
+				},
+			},
+			onQuery: func(_ string, _ uint64) (json.RawMessage, error) {
+				return mustJSON(t, map[string]any{
+					"columns": []queryColumn{{Name: "entry", Type: "JSON"}},
+					"rows": [][]any{
+						{map[string]any{"serviceIdentity": "id-api", "serviceNamespace": "", "serviceName": "api", "traceCount": 7, "spanCount": 20, "errorSpanCount": 2, "logCount": 0, "errorLogCount": 0, "metricCount": 0, "dataPointCount": 0}},
+						{map[string]any{"serviceIdentity": "id-db", "serviceNamespace": "", "serviceName": "db", "traceCount": 7, "spanCount": 14, "errorSpanCount": 2, "logCount": 0, "errorLogCount": 0, "metricCount": 0, "dataPointCount": 0}},
+						{map[string]any{"serviceIdentity": "id-idle", "serviceNamespace": "", "serviceName": "idle", "traceCount": 1, "spanCount": 1, "errorSpanCount": 0, "logCount": 0, "errorLogCount": 0, "metricCount": 0, "dataPointCount": 0}},
+					},
+					"truncated": false,
+				}), nil
+			},
+		}
+		spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+			"version": 1,
+			"title": "Service dependencies",
+			"blocks": [{"kind": "service_map", "ref": {"maxNodes": 2}, "overlay": {"focusService": "api", "orientation": "tb"}}]
+		}`))
+		require.NoError(t, err)
+		resolved := NewResolver(ds, nil, 0).Resolve(context.Background(), spec)
+		require.Len(t, resolved.Blocks, 1)
+		b := resolved.Blocks[0]
+		assert.Equal(t, StatusOK, b.Status)
+		require.NotNil(t, b.ServiceMap)
+		assert.True(t, b.ServiceMap.Truncated)
+		assert.Equal(t, 3, b.ServiceMap.TotalServices)
+		assert.Len(t, b.ServiceMap.Services, 2)
+		assert.Len(t, b.ServiceMap.Connections, 1)
+		assert.Equal(t, uint64(2), b.ServiceMap.Connections[0].ErrorSpanCount)
+		assert.Contains(t, b.Summary, "showing 2 of 3 observed services")
+	})
+}
+
+func TestAllBlockKindsDocumentedInGuides(t *testing.T) {
+	irGuide := IRGuide()
+	mcpSkillBytes, err := os.ReadFile(filepath.Join("..", "..", "plugins", "otel", "skills", "otel", "SKILL.md"))
+	require.NoError(t, err)
+	mcpSkill := string(mcpSkillBytes)
+
+	kinds := []BlockKind{
+		KindTraceWaterfall,
+		KindMetricChart,
+		KindOverviewBubble,
+		KindServiceMap,
+		KindEvalPareto,
+		KindEvalRunTree,
+		KindEvalStepChart,
+	}
+	for _, kind := range kinds {
+		assert.Contains(t, irGuide, string(kind), "ir_guide.md must document %s", kind)
+		assert.Contains(t, mcpSkill, string(kind), "plugins/otel/skills/otel/SKILL.md must document %s", kind)
+	}
+	assert.NotContains(t, irGuide, "\u2014")
+	assert.NotContains(t, mcpSkill, "\u2014")
+}
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(v)
