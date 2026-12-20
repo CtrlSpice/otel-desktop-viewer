@@ -104,7 +104,9 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "otel-desktop-viewer",
 		Version: cfg.version,
-	}, nil)
+	}, &mcp.ServerOptions{
+		Instructions: skills.MCPInstructions(),
+	})
 
 	registerResources(server)
 	registerTools(server, ds, resolver, cache, cfg)
@@ -138,8 +140,8 @@ func registerResources(server *mcp.Server) {
 	server.AddResource(&mcp.Resource{
 		URI:         GuideResourceURI,
 		Name:        "otel-desktop-viewer-guide",
-		Title:       "OTel Desktop Viewer Agent Guide",
-		Description: "Compact guide for querying traces, logs, metrics, and evals with OTel Desktop Viewer.",
+		Title:       "OTel Desktop Viewer MCP SQL Guide",
+		Description: "Compact DuckDB schema, VARIANT helpers, cumulative counter lag() SQL, and evaluation tables for query_telemetry.",
 		MIMEType:    "text/markdown",
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{
@@ -147,7 +149,7 @@ func registerResources(server *mcp.Server) {
 				{
 					URI:      req.Params.URI,
 					MIMEType: "text/markdown",
-					Text:     skills.Guide(),
+					Text:     skills.MCPGuide(),
 				},
 			},
 		}, nil
@@ -176,7 +178,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
-		Description: "Return stored telemetry totals, recent traces (with traceId; set errorsOnly: true for failing traces), metrics (with metricRef), and evaluation runs (with runId) for quick orientation and follow-up SQL or visualization.",
+		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (errorsOnly: true), error logs, metrics (metricRef), and evals (runId).",
 		InputSchema: discoverTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments), nil
@@ -185,18 +187,17 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "Run one read-only DuckDB SQL query (SELECT, SHOW, or DESCRIBE) against stored telemetry and evaluation tables. Use trace_id_wire(trace_id) and span_id_wire(span_id) for hex IDs, and otel_value_text(attributes['key']) for VARIANT attributes. Read resource otel://guide for table schemas and DuckDB helpers.",
+		Description: "One read-only DuckDB query (SELECT, SHOW, DESCRIBE). Tables: spans, logs, metrics, metric_series, metric_datapoints, events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps. Use metric counters (lag() for cumulative temporality 2) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), epoch_ns(timestamptz '...')::ubigint. See otel://guide.",
 		InputSchema: queryTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleQueryTelemetry(ctx, ds, req.Params.Arguments, cfg.queryTimeout, cfg.maxQueryBytes), nil
 	})
 
 	server.AddTool(&mcp.Tool{
-		Name:         ToolIllustrate,
-		Title:        "Illustrate Telemetry",
-		Description:  "Render deterministic OpenTelemetry visuals (trace_waterfall, metric_chart, overview_bubble, service_map, eval_pareto, eval_run_tree, eval_step_chart) backed by DuckDB. Pass trace IDs, metric refs, eval run IDs, or case IDs and optional overlays. Never pass raw telemetry numbers. Read resource otel://ir-guide for examples.",
-		InputSchema:  illustrateInputSchema,
-		OutputSchema: illustrateOutputSchema,
+		Name:        ToolIllustrate,
+		Title:       "Illustrate Telemetry",
+		Description: "Render DuckDB-backed visuals from exact IDs (never raw numbers). Kinds(ref): overview_bubble(signal,serviceName?,startTime?,endTime?), service_map(serviceName?,maxNodes?), trace_waterfall(traceId,includeLogs?), metric_chart(metricRef,seriesRefs?), eval_pareto(datasets?,runIds?), eval_run_tree(baseRunId,compareRunIds?), eval_step_chart(runIds,caseId). See otel://ir-guide.",
+		InputSchema: illustrateInputSchema,
 		Meta: mcp.Meta{
 			"ui": map[string]any{
 				"resourceUri": AppResourceURI,

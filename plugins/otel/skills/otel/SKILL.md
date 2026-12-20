@@ -35,6 +35,5 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `illustrate_telemetr
 
 ## Deep references
 
-- Read MCP resource `otel://ir-guide` for full `illustrate_telemetry` JSON examples.
-- Read `references/sql-and-evals.md` for join recipes, cumulative counter rules, evaluation tables, and CLI fallback commands.
-- Read MCP resource `otel://guide` for the full CLI guide.
+- Read `otel://guide` (or `references/sql-and-evals.md`) for table joins, cumulative counter `lag()` SQL, and `eval_*` schemas.
+- Read `otel://ir-guide` for full `illustrate_telemetry` JSON examples.

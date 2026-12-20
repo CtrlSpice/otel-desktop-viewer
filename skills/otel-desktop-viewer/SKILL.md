@@ -24,7 +24,7 @@ Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by c
 
 - **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
 - **Attributes (`--where`):** Repeatable `key=value` on `traces`, `logs`, `metrics`, and `metric` (prefixes `span.`/`log.`/`datapoint.`/`resource.`/`scope.`, unprefixed checks primary or `resource`).
-- **Time windows:** Search/discovery default to 1h from `now`. Use `--anchor latest --since 5m` for current rates, `--anchor latest-1h --since 5m` or `--end <time> --since 5m` for shifted windows (plus `--start` + `--since`, `--all-time`, half-open `--start`/`--end`). `metric --view` counts counter increases in `[start, end]`. `query` bounds time in SQL.
+- **Time windows:** Search/discovery default to 1h from `now` (`logs --trace-id/--span-id` default to all time). Use `--anchor latest --since 5m` for current rates, `--anchor latest-1h --since 5m` or `--end <time> --since 5m` for shifted windows (plus `--start` + `--since`, `--all-time`, half-open `--start`/`--end`). `metric --view` counts counter increases in `[start, end]`. `query` bounds time in SQL.
 - **Buckets and limits:** `--step <dur>` buckets `metric` or `logs` (multi-bucket `metric` adds `PEAKS`). On `--limit` cutoffs, narrow filters or raise `--limit`. Use `attributes keys` and `attributes values <key>` for keys, kinds, and counts.
 
 ## Read-only SQL

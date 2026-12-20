@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -159,7 +160,7 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 		{
 			name:     "invalid metricRef UUID",
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"metric_chart","ref":{"metricRef":"not-a-uuid"}}]}`,
-			wantHint: `otel-desktop-viewer metrics --all-time`,
+			wantHint: `discover_telemetry`,
 		},
 		{
 			name:     "metric endTime before startTime",
@@ -204,7 +205,7 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 		{
 			name:     "eval_pareto invalid runId",
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{"runIds":["bad-uuid"]}}]}`,
-			wantHint: `otel-desktop-viewer evals`,
+			wantHint: `discover_telemetry`,
 		},
 		{
 			name:     "eval_pareto invalid yMetric",
@@ -229,12 +230,12 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 		{
 			name:     "eval_pareto invalid baseRunId",
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_pareto","ref":{},"overlay":{"baseRunId":"nope"}}]}`,
-			wantHint: `otel-desktop-viewer evals`,
+			wantHint: `discover_telemetry`,
 		},
 		{
 			name:     "eval_run_tree invalid baseRunId",
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_run_tree","ref":{"baseRunId":"nope"}}]}`,
-			wantHint: `otel-desktop-viewer evals`,
+			wantHint: `discover_telemetry`,
 		},
 		{
 			name:     "eval_run_tree invalid compareRunId",
@@ -249,7 +250,7 @@ func TestDecodeAndValidateSpecRecoveryHints(t *testing.T) {
 		{
 			name:     "eval_step_chart empty runIds",
 			input:    `{"version":1,"title":"Test","blocks":[{"kind":"eval_step_chart","ref":{"runIds":[],"caseId":"case-1"}}]}`,
-			wantHint: `otel-desktop-viewer evals`,
+			wantHint: `discover_telemetry`,
 		},
 		{
 			name:     "eval_step_chart empty caseId",
@@ -626,9 +627,15 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	require.NoError(t, err)
 	defer clientSession.Close()
 
+	initResult := clientSession.InitializeResult()
+	require.NotNil(t, initResult)
+	assert.Equal(t, skills.MCPInstructions(), initResult.Instructions)
+	assert.Less(t, len(initResult.Instructions), 900, "MCP initialize instructions must stay compact")
+
 	toolsRes, err := clientSession.ListTools(ctx, nil)
 	require.NoError(t, err)
 	var modelVisible []string
+	var visibleTools []*mcp.Tool
 	byName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
 	for _, tool := range toolsRes.Tools {
 		byName[tool.Name] = tool
@@ -639,8 +646,17 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 			}
 		}
 		modelVisible = append(modelVisible, tool.Name)
+		visibleTools = append(visibleTools, tool)
 	}
 	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery, ToolIllustrate}, modelVisible)
+
+	visibleToolsJSON, err := json.Marshal(visibleTools)
+	require.NoError(t, err)
+	t.Logf("MCP startup footprint: instructions=%d bytes, visibleTools=%d bytes, total=%d bytes (~%d tokens)",
+		len(initResult.Instructions), len(visibleToolsJSON),
+		len(initResult.Instructions)+len(visibleToolsJSON),
+		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
+	assert.Less(t, len(visibleToolsJSON), 3200, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -653,14 +669,31 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	assert.Contains(t, byName[ToolQuery].Description, "trace_id_wire(trace_id)")
 	assert.Contains(t, byName[ToolQuery].Description, "span_id_wire(span_id)")
 	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(attributes['key'])")
+	assert.Contains(t, byName[ToolQuery].Description, "lag()")
 
 	require.NotNil(t, byName[ToolIllustrate])
 	assert.NotNil(t, byName[ToolIllustrate].Meta["ui"])
+	assert.Nil(t, byName[ToolIllustrate].OutputSchema)
 	illustrateSchemaRaw, err := json.Marshal(byName[ToolIllustrate].InputSchema)
 	require.NoError(t, err)
 	assert.Contains(t, string(illustrateSchemaRaw), `"focusSpanId"`)
 	assert.Contains(t, string(illustrateSchemaRaw), "crops the waterfall")
 	assert.Contains(t, string(illustrateSchemaRaw), "highlightSpanIds")
+
+	for _, uri := range []string{GuideResourceURI, IRGuideResourceURI} {
+		res, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		require.NoError(t, err)
+		require.Len(t, res.Contents, 1)
+		text := res.Contents[0].Text
+		assert.NotContains(t, text, "otel-desktop-viewer ", "%s must not contain shell CLI invocations", uri)
+		assert.NotContains(t, text, "ODV", "%s must use full product name", uri)
+		assert.NotContains(t, text, "\u2014", "%s must not contain em dashes", uri)
+		assert.NotContains(t, text, ";", "%s must not contain semicolons", uri)
+		if uri == GuideResourceURI {
+			assert.Contains(t, text, "lag()")
+			assert.Contains(t, text, "metric_datapoints")
+		}
+	}
 
 	require.NotNil(t, byName[ToolInspectEvalCase])
 	inspectEvalUI, ok := byName[ToolInspectEvalCase].Meta["ui"].(map[string]any)

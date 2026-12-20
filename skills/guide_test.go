@@ -40,3 +40,23 @@ func TestGeneratedSkillsStayInSync(t *testing.T) {
 		assert.NotContains(t, expected.Content, "\u2014", "%s must not contain em dashes", expected.Path)
 	}
 }
+
+func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
+	instructions := MCPInstructions()
+	assert.NotEmpty(t, instructions)
+	assert.Less(t, len(instructions), 900, "MCP initialize instructions must stay compact")
+	for _, want := range []string{"discover_telemetry", "query_telemetry", "lag()", "epoch_ns", "otel_value_text", "trace_id_wire"} {
+		assert.Contains(t, instructions, want)
+	}
+	assert.NotContains(t, instructions, "otel-desktop-viewer ")
+	assert.NotContains(t, instructions, "\u2014")
+	assert.NotContains(t, instructions, ";")
+
+	guide := MCPGuide()
+	for _, want := range []string{"metric_datapoints", "lag()", "eval_experiments"} {
+		assert.Contains(t, guide, want)
+	}
+	assert.NotContains(t, guide, "otel-desktop-viewer ")
+	assert.NotContains(t, guide, "\u2014")
+	assert.NotContains(t, guide, ";")
+}

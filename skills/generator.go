@@ -35,7 +35,7 @@ const sharedHelpersMarkdown = `| Helper | Use when |
 
 const sharedCoreRulesMarkdown = `- **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
 - **Attributes (` + "`--where`" + `):** Repeatable ` + "`key=value`" + ` on ` + "`traces`, `logs`, `metrics`, and `metric`" + ` (prefixes ` + "`span.`/`log.`/`datapoint.`/`resource.`/`scope.`" + `, unprefixed checks primary or ` + "`resource`" + `).
-- **Time windows:** Search/discovery default to 1h from ` + "`now`" + `. Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, half-open ` + "`--start`/`--end`" + `). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
+- **Time windows:** Search/discovery default to 1h from ` + "`now`" + ` (` + "`logs --trace-id/--span-id`" + ` default to all time). Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, half-open ` + "`--start`/`--end`" + `). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
 - **Buckets and limits:** ` + "`--step <dur>`" + ` buckets ` + "`metric`" + ` or ` + "`logs`" + ` (multi-bucket ` + "`metric`" + ` adds ` + "`PEAKS`" + `). On ` + "`--limit`" + ` cutoffs, narrow filters or raise ` + "`--limit`" + `. Use ` + "`attributes keys`" + ` and ` + "`attributes values <key>`" + ` for keys, kinds, and counts.`
 
 const sharedEvalsGuidance = "`evals` returns imported runs across all stored time by default (not in-flight, filter with `--dataset`, `--query`, `--sort`, or time flags). On `evals overview`, `--query` narrows runs only and `--min-runs` drops rarer cases from hardest-cases:"
@@ -76,6 +76,76 @@ const sharedCLITable = `| Looking for | List or filter | Inspect |
 | Logs, counts | ` + "`logs`" + ` (` + "`--severity`, `--body`, `--trace-id`, `--span-id`, `--where`, `--count`, `--by`, `--step`" + `) | ` + "`log <logRef>`" + ` |
 | Evaluation runs | ` + "`evals`" + ` (` + "`--dataset`, `--query`, `--sort`" + `) | ` + "`eval <run-id>`, `evals overview`, `evals errors`" + ` |
 | Cross-signal SQL | ` + "`query`" + ` | ` + "`query 'describe <table>'`" + ` |`
+
+const sharedPureSQLAttributeLookup = "```sql\n" +
+	"select trace_id_wire(s.trace_id) as trace_id,\n" +
+	"       span_id_wire(s.span_id) as span_id, s.service_name, s.name\n" +
+	"from spans s\n" +
+	"where s.service_name = 'checkout'\n" +
+	"  and s.start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint\n" +
+	"  and s.start_time <= epoch_ns(timestamptz '2026-10-02T09:00:00Z')::ubigint\n" +
+	"  and otel_value_kind(s.attributes['http.request.method']) = 'string'\n" +
+	"  and otel_value_text(s.attributes['http.request.method']) = 'POST'\n" +
+	"order by s.start_time desc, s.trace_id, s.span_id\n" +
+	"```"
+
+const sharedPureSQLCounterRate = "```sql\n" +
+	"with points as (\n" +
+	"  select d.series_id,\n" +
+	"         coalesce(d.double_value, d.int_value::double) as val,\n" +
+	"         lag(coalesce(d.double_value, d.int_value::double)) over (partition by d.series_id order by d.timestamp) as prev\n" +
+	"  from metric_datapoints d\n" +
+	"  join metrics m on m.id = d.metric_id\n" +
+	"  where m.name = 'http.server.request.duration' and m.aggregation_temporality = 2\n" +
+	")\n" +
+	"select sum(case when prev is null then 0 when val >= prev then val - prev else val end) as increase\n" +
+	"from points\n" +
+	"```"
+
+// MCPInstructions returns the compact initialize instructions advertised by the MCP server.
+func MCPInstructions() string {
+	return strings.TrimSpace(`Inspect stored OpenTelemetry traces, logs, metrics, and evals in DuckDB.
+1. Call discover_telemetry first for a latest-anchored 1h overview.
+2. Query with query_telemetry (one read-only SELECT, SHOW, or DESCRIBE). Use metric counters (lag() per series for aggregation_temporality = 2) and histograms for rates and quantiles rather than counting spans.
+3. Timestamps are ubigint ns (epoch_ns, to_timestamp(ts/1e9)). Attributes/body are VARIANT (otel_value_text). Hex IDs use trace_id_wire and span_id_wire.
+4. Keep prose/tables in chat. Call illustrate_telemetry with exact IDs for visuals. Guides: otel://guide, otel://ir-guide.`)
+}
+
+// MCPGuide returns the MCP-native DuckDB schema and SQL guide served at otel://guide.
+func MCPGuide() string {
+	return fmt.Sprintf(`# OTel Desktop Viewer MCP SQL Guide
+
+Use `+"`discover_telemetry`"+` first, then run one read-only DuckDB statement per `+"`query_telemetry`"+` call.
+
+## DuckDB tables and helpers
+
+Also available: `+"`events`"+`, `+"`links`"+`, and `+"`exemplars`"+`. Run `+"`describe <table>`"+` for exact columns.
+
+%s
+
+%s
+
+%s
+
+### Span lookup by attribute value
+
+%s
+
+### Cumulative counter increase with reset handling
+
+%s
+
+## Evaluation tables
+
+Imported runs span all stored time (not in-flight). Query `+"`eval_experiments`"+`, `+"`eval_cases`"+`, `+"`eval_results`"+`, `+"`eval_grades`"+`, and `+"`eval_steps`"+` (run `+"`describe <table>`"+` for columns).
+`,
+		sharedTablesMarkdown,
+		sharedHelpersMarkdown,
+		sharedCounterNote,
+		sharedPureSQLAttributeLookup,
+		sharedPureSQLCounterRate,
+	)
+}
 
 // RenderSkills renders the full CLI skill, lean MCP skill, and on-demand MCP reference from shared fragments.
 func RenderSkills() []GeneratedFile {
@@ -187,15 +257,13 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `+"`illustrate_telem
 
 ## Deep references
 
-- Read MCP resource `+"`otel://ir-guide`"+` for full `+"`illustrate_telemetry`"+` JSON examples.
-- Read `+"`references/sql-and-evals.md`"+` for join recipes, cumulative counter rules, evaluation tables, and CLI fallback commands.
-- Read MCP resource `+"`otel://guide`"+` for the full CLI guide.`) + "\n"
+- Read `+"`otel://guide`"+` (or `+"`references/sql-and-evals.md`"+`) for table joins, cumulative counter `+"`lag()`"+` SQL, and `+"`eval_*`"+` schemas.
+- Read `+"`otel://ir-guide`"+` for full `+"`illustrate_telemetry`"+` JSON examples.`) + "\n"
 }
 
 func renderMCPReference() string {
-	return fmt.Sprintf(`# SQL recipes, evaluation runs, and CLI fallback
-
-## Start with CLI when MCP is unavailable
+	return fmt.Sprintf(`%s
+## CLI fallback when MCP tools are unavailable
 
 1. `+"`otel-desktop-viewer stats`"+` for counts, latest timestamps, and rejections.
 2. `+"`otel-desktop-viewer services --all-time`"+` for service names and `+"`serviceIdentity`"+`.
@@ -206,19 +274,7 @@ func renderMCPReference() string {
 
 %s
 
-## DuckDB tables and helpers
-
-%s
-
-%s
-
-%s
-
-### Record lookup by attribute value
-
-%s
-
-## Evaluation runs
+## Evaluation CLI
 
 %s
 
@@ -228,12 +284,9 @@ func renderMCPReference() string {
 
 %s
 `,
+		MCPGuide(),
 		sharedCLITable,
 		sharedCoreRulesMarkdown,
-		sharedTablesMarkdown,
-		sharedHelpersMarkdown,
-		sharedCounterNote,
-		sharedTraceLookupExample,
 		sharedEvalsGuidance,
 		sharedEvalsCommands,
 		sharedEvalTablesSentence,

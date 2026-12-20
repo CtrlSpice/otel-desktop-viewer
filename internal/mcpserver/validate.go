@@ -38,7 +38,7 @@ const (
 	evalParetoHint     = `eval_pareto expects ref: {"datasets": ["<name>", ...]?, "startTime": "<unix-ns-or-rfc3339>"?, "endTime": "<unix-ns-or-rfc3339>"?, "runIds": ["<uuid>", ...]?, "limit": 1..200?} and optional overlay: {"yMetric": "passPowK"|"passAt1"|"passAtK", "xMetric": "cost"|"tokens"|"duration", "xScaleMode": "linear"|"log", "highlightRunIds": ["<uuid>", ...]?, "baseRunId": "<uuid>"?}`
 	evalRunTreeHint    = `eval_run_tree expects ref: {"baseRunId": "<uuid>", "compareRunIds": ["<uuid>", ...]?} (at most 21 compareRunIds) and optional overlay: {"failedOnly": bool?, "outcomes": ["regressed"|"improved"|"all_failed"|"all_passed", ...]?, "focusCaseId": "<case-id>"?}`
 	evalStepChartHint  = `eval_step_chart expects ref: {"runIds": ["<uuid>", ...], "caseId": "<case-id>"} (1 to 22 runIds, caseId up to 256 chars) and optional overlay: {"metric": "tokens"|"cost", "activeStepIndex": 0..N?}`
-	evalRunIDHint      = `run "otel-desktop-viewer evals" or call MCP tool "discover_telemetry" to find valid eval run UUIDs`
+	evalRunIDHint      = `call discover_telemetry (or query eval_experiments with query_telemetry) to find valid eval run UUIDs`
 )
 
 // DecodeAndValidateSpec strictly decodes raw JSON into an IllustrationSpec,
@@ -261,7 +261,7 @@ func validateBlock(index int, block *BlockSpec) error {
 			return &ValidationError{
 				Field:   prefix + ".ref.metricRef",
 				Message: err.Error(),
-				Hint:    `run "otel-desktop-viewer metrics --all-time" to find a valid metricRef UUID`,
+				Hint:    `call discover_telemetry (or query metrics with query_telemetry) to find a valid metricRef UUID`,
 			}
 		}
 		ref.MetricRef = metricRef

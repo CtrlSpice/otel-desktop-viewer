@@ -22,8 +22,6 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
 
 ### `trace_waterfall`
 
-Render ODV's trace waterfall with optional focus subtree and spotlighted spans:
-
 ```json
 {
   "kind": "trace_waterfall",
@@ -46,8 +44,6 @@ Render ODV's trace waterfall with optional focus subtree and spotlighted spans:
 
 ### `metric_chart`
 
-Render ODV's metric chart (`Gauge` and `Sum` time series with `Values` / `Rate` tabs, or `Histogram` and `ExponentialHistogram` with `Heatmap` / `Histogram` tabs):
-
 ```json
 {
   "kind": "metric_chart",
@@ -64,14 +60,12 @@ Render ODV's metric chart (`Gauge` and `Sum` time series with `Values` / `Rate` 
 }
 ```
 
-- Discover `metricRef` with `otel-desktop-viewer metrics --all-time` (and `seriesRef` via `otel-desktop-viewer metric <name> --json` when scoping specific series).
+- Discover `metricRef` via `discover_telemetry` (or query `metrics` with `query_telemetry`, and `seriesRefs` via `select id::varchar from metric_series where metric_id = '<metricRef>'::uuid`).
 - `ref.startTime` and `ref.endTime` (optional): unsigned Unix nanoseconds or RFC3339 timestamps. Omit both to show all retained data for the metric.
 - `ref.seriesRefs` (optional, max 10 UUIDs): pin specific series to chart. When omitted, scalar metrics chart up to 10 series and histograms merge all series.
 - `overlay.view` (optional): initial tab (`"values"` or `"rate"` for scalar metrics, `"heatmap"` or `"histogram"` for histograms).
 
 ### `overview_bubble`
-
-Render ODV's overview bubble chart for Home, Traces, Logs, or Metrics without mascot chrome:
 
 ```json
 {
@@ -90,8 +84,6 @@ Render ODV's overview bubble chart for Home, Traces, Logs, or Metrics without ma
 - `ref.serviceName`, `ref.startTime`, and `ref.endTime` are optional. When timestamps are omitted, the block anchors a 1h window at the latest stored telemetry for that signal.
 
 ### `service_map`
-
-Render ODV's directed service dependency map from observed cross-service parent/child spans:
 
 ```json
 {
@@ -114,8 +106,6 @@ Render ODV's directed service dependency map from observed cross-service parent/
 - `overlay.orientation`: `"lr"` (left to right) or `"tb"` (top to bottom). `overlay.focusService` highlights and selects a matching service.
 
 ### `eval_pareto`
-
-Render ODV's evaluation Pareto scatter comparing runs across pass metrics and cost, tokens, or duration:
 
 ```json
 {
@@ -143,8 +133,6 @@ Render ODV's evaluation Pareto scatter comparing runs across pass metrics and co
 
 ### `eval_run_tree`
 
-Render ODV's single-run or comparison case tree, with click-to-inspect case details via `inspect_eval_case`:
-
 ```json
 {
   "kind": "eval_run_tree",
@@ -166,8 +154,6 @@ Render ODV's single-run or comparison case tree, with click-to-inspect case deta
 
 ### `eval_step_chart`
 
-Render ODV's per-step token or cost chart for one evaluation case across one or more runs:
-
 ```json
 {
   "kind": "eval_step_chart",
@@ -184,4 +170,4 @@ Render ODV's per-step token or cost chart for one evaluation case across one or 
 ```
 
 - `ref.runIds` requires 1 to 22 UUIDs. `ref.caseId` is required (1 to 256 chars).
-- Discover valid eval run UUIDs with `otel-desktop-viewer evals` or MCP tool `discover_telemetry`.
+- Discover valid eval run UUIDs via `discover_telemetry` or query `eval_experiments` with `query_telemetry`.

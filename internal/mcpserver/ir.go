@@ -422,41 +422,6 @@ var illustrateInputSchema = json.RawMessage(`{
   }
 }`)
 
-var illustrateOutputSchema = json.RawMessage(`{
-  "type": "object",
-  "required": ["version", "title", "mode", "blocks"],
-  "properties": {
-    "version": { "type": "integer" },
-    "title": { "type": "string" },
-    "mode": { "type": "string", "enum": ["stack", "tabs"] },
-    "blocks": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["id", "kind", "status", "summary"],
-        "properties": {
-          "id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart"] },
-          "title": { "type": "string" },
-          "note": { "type": "string" },
-          "tone": { "type": "string" },
-          "status": { "type": "string", "enum": ["ok", "empty", "truncated", "error"] },
-          "notice": { "type": "string" },
-          "summary": { "type": "string" },
-          "overlay": { "type": "object" },
-          "traceWaterfall": { "type": "object" },
-          "metricChart": { "type": "object" },
-          "overviewBubble": { "type": "object" },
-          "serviceMap": { "type": "object" },
-          "evalPareto": { "type": "object" },
-          "evalRunTree": { "type": "object" },
-          "evalStepChart": { "type": "object" }
-        }
-      }
-    }
-  }
-}`)
-
 var inspectSpanInputSchema = json.RawMessage(`{
   "type": "object",
   "additionalProperties": false,
