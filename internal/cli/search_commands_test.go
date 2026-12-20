@@ -1686,4 +1686,14 @@ func TestLogsWhereAndAggregateThroughProductionServer(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(byStepOut), &agg))
 	assert.Equal(t, int64(2), agg.Total)
 	assert.Len(t, agg.Groups, 2)
+
+	// Missing --where attribute key emits a concise stderr recovery hint without breaking --json stdout.
+	emptyOut, errOut, err := execCLI(t, cliOptions{}, "logs", "--endpoint", endpoint, "--all-time", "--where", "app=user-service", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", emptyOut)
+	assert.Contains(t, errOut, `Hint: attribute key "app" not found`)
+	assert.Contains(t, errOut, "Available services:")
+	assert.Contains(t, errOut, "Sample attribute keys:")
+	assert.NotContains(t, errOut, ";")
+	assert.NotContains(t, errOut, "\u2014")
 }

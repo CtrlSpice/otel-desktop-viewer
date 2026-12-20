@@ -29,7 +29,27 @@ type Option func(*config)
 type config struct {
 	version        string
 	maxInlineBytes int
+	queryTimeout   time.Duration
+	maxQueryBytes  int
 	useLocalTZ     bool
+}
+
+// WithQueryTimeout overrides the default execution timeout for query_telemetry.
+func WithQueryTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.queryTimeout = d
+		}
+	}
+}
+
+// WithMaxQueryBytes overrides the default formatted response cap for query_telemetry.
+func WithMaxQueryBytes(limit int) Option {
+	return func(c *config) {
+		if limit > 0 {
+			c.maxQueryBytes = limit
+		}
+	}
 }
 
 // WithLocalTimezone aligns store-side metric buckets to the viewer host's local timezone.
@@ -63,6 +83,8 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 	cfg := config{
 		version:        "dev",
 		maxInlineBytes: defaultMaxInlineBytes,
+		queryTimeout:   defaultQueryTimeout,
+		maxQueryBytes:  defaultMaxQueryBytes,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -85,7 +107,7 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 	}, nil)
 
 	registerResources(server)
-	registerTools(server, ds, resolver, cache)
+	registerTools(server, ds, resolver, cache, cfg)
 	return server
 }
 
@@ -150,7 +172,7 @@ func registerResources(server *mcp.Server) {
 	})
 }
 
-func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache *arrowCache) {
+func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache *arrowCache, cfg config) {
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
@@ -166,7 +188,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		Description: "Run one read-only DuckDB SQL query (SELECT, SHOW, or DESCRIBE) against stored telemetry and evaluation tables. Use trace_id_wire(trace_id) and span_id_wire(span_id) for hex IDs, and otel_value_text(attributes['key']) for VARIANT attributes. Read resource otel://guide for table schemas and DuckDB helpers.",
 		InputSchema: queryTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return handleQueryTelemetry(ctx, ds, req.Params.Arguments), nil
+		return handleQueryTelemetry(ctx, ds, req.Params.Arguments, cfg.queryTimeout, cfg.maxQueryBytes), nil
 	})
 
 	server.AddTool(&mcp.Tool{

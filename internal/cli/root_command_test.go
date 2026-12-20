@@ -105,7 +105,9 @@ func TestUsageErrorsAndRuntimeErrorsHaveDistinctOutput(t *testing.T) {
 			mergeErr:  true,
 		}, args...)
 		require.Error(t, err)
-		assert.Contains(t, out, "USAGE")
+		assert.NotContains(t, out, "USAGE")
+		assert.NotContains(t, err.Error(), ";")
+		assert.NotContains(t, err.Error(), "\u2014")
 	}
 
 	runtimeFailure := errors.New("database unavailable")
@@ -118,14 +120,15 @@ func TestUsageErrorsAndRuntimeErrorsHaveDistinctOutput(t *testing.T) {
 	require.ErrorIs(t, err, runtimeFailure)
 	assert.Empty(t, out, "the process boundary owns the single error print")
 	assert.NotContains(t, err.Error(), "collector server run finished")
+	assert.NotContains(t, err.Error(), "--help")
 }
 
-// TestStartupFailureIsNotAnsweredWithUsage distinguishes command errors from
-// collector startup failures. Usage remains enabled until flag parsing succeeds.
+// TestStartupFailureIsNotAnsweredWithUsage verifies both bad flags and startup
+// failures stay compact instead of dumping full usage text.
 func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 	set := collector.Settings("test")
 
-	t.Run("a bad flag still prints usage", func(t *testing.T) {
+	t.Run("a bad flag prints a compact help pointer instead of usage", func(t *testing.T) {
 		cmd := newCommand(set)
 		cmd.SetArgs([]string{"--nonsense-flag"})
 		var out bytes.Buffer
@@ -133,16 +136,14 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 		cmd.SetErr(&out)
 		err := cmd.Execute()
 		require.Error(t, err)
-		assert.Contains(t, out.String(), "USAGE",
-			"a mistyped flag is exactly what usage exists to explain")
+		assert.NotContains(t, out.String(), "USAGE")
+		assert.Contains(t, err.Error(), "--help")
 	})
 
-	// RunE must enable usage silencing; its initial value alone proves nothing.
-	t.Run("reaching RunE arms the silencing", func(t *testing.T) {
+	t.Run("usage silencing is armed for startup failures", func(t *testing.T) {
 		settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
 		cmd := newRootCommand(set, http.DefaultClient, time.Now, runCollector, openViewerURLNoop, settingsPath)
-		require.False(t, cmd.SilenceUsage,
-			"not on the command, or a mistyped flag would be silenced too")
+		require.True(t, cmd.SilenceUsage)
 		require.True(t, cmd.SilenceErrors,
 			"the process boundary prints returned errors once")
 
@@ -153,8 +154,7 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 		cmd.SetErr(&out)
 		_ = cmd.Execute()
 
-		assert.True(t, cmd.SilenceUsage,
-			"RunE must silence usage: past flag parsing, a failure is not a usage mistake")
+		assert.True(t, cmd.SilenceUsage)
 		assert.True(t, cmd.SilenceErrors)
 		assert.NotContains(t, out.String(), "USAGE",
 			"a startup failure must not be answered with the flag listing")
@@ -690,6 +690,26 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 			args:     []string{"query", "select 1", "--all-time"},
 			wantHint: "Hint: 'otel-desktop-viewer query' does not accept time flags. Apply timestamp bounds in SQL",
 		},
+		{
+			args:     []string{"logs", "--app", "user-service"},
+			wantHint: "Hint: use --service <name> to filter by service.name",
+		},
+		{
+			args:     []string{"traces", "--label", "env=prod"},
+			wantHint: "Hint: use --where <key>=<value> to filter attributes",
+		},
+		{
+			args:     []string{"metrics", "--where", "service.name=checkout"},
+			wantHint: "Hint: 'otel-desktop-viewer metrics' filters by --service, --name, or --type",
+		},
+		{
+			args:     []string{"metric", "http.requests", "--service-name", "checkout"},
+			wantHint: "Hint: use --service <name> or --where service.name=<name> on 'otel-desktop-viewer metric <name>'",
+		},
+		{
+			args:     []string{"evals", "--where", "model=test"},
+			wantHint: "Hint: use --dataset <name> or --query <text> to filter evaluation runs.",
+		},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			out, _, err := execCLI(t, cliOptions{client: client, mergeErr: true}, tc.args...)
@@ -698,7 +718,7 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantHint)
 			assert.NotContains(t, err.Error(), ";")
 			assert.NotContains(t, err.Error(), "\u2014")
-			assert.Contains(t, out, "USAGE")
+			assert.NotContains(t, out, "USAGE")
 		})
 	}
 

@@ -207,7 +207,9 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 					return err
 				}
 				maybeWriteTruncationNote(cmd, len(parsed.Groups), parsed.Truncated)
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, int(parsed.Total), latestScopeLogs, hasFilter)
+				if !maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, int(parsed.Total), latestScopeLogs, hasFilter) && parsed.Total == 0 {
+					maybeWriteEmptyWhereHint(cmd, client, endpoint, whereSpecs, latestScopeLogs)
+				}
 				return nil
 			}
 
@@ -219,7 +221,9 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, hasFilter)
+			if !maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, hasFilter) && len(result.Rows) == 0 {
+				maybeWriteEmptyWhereHint(cmd, client, endpoint, whereSpecs, latestScopeLogs)
+			}
 			return nil
 		},
 	}

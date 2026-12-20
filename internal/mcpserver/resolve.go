@@ -131,7 +131,7 @@ func (r *Resolver) resolveTraceWaterfall(
 	if err != nil {
 		if isNotFoundError(err) {
 			block.Status = StatusEmpty
-			block.Notice = fmt.Sprintf("Trace %s was not found in the active session.", shortID(ref.TraceID))
+			block.Notice = fmt.Sprintf("Trace %s was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs.", shortID(ref.TraceID))
 			block.Summary = fmt.Sprintf("Trace %s: not found", shortID(ref.TraceID))
 			return block
 		}
@@ -214,7 +214,7 @@ func (r *Resolver) resolveMetricChart(
 	if err != nil {
 		if isNotFoundError(err) {
 			block.Status = StatusEmpty
-			block.Notice = fmt.Sprintf("Metric %s was not found in the active session.", shortID(ref.MetricRef))
+			block.Notice = fmt.Sprintf("Metric %s was not found in the active session. Call discover_telemetry to list current metricRef IDs.", shortID(ref.MetricRef))
 			block.Summary = fmt.Sprintf("Metric %s: not found", shortID(ref.MetricRef))
 			return block
 		}
@@ -255,7 +255,7 @@ func (r *Resolver) resolveMetricChart(
 		}
 		if len(visibleSeriesRefs) == 0 {
 			block.Status = StatusEmpty
-			block.Notice = fmt.Sprintf("None of the requested seriesRefs were found on metric %s.", meta.Name)
+			block.Notice = fmt.Sprintf("None of the requested seriesRefs were found on metric %s. Omit seriesRefs or inspect metric_series via query_telemetry.", meta.Name)
 			block.Summary = fmt.Sprintf("%s: requested series not found", meta.Name)
 			return block
 		}
@@ -516,7 +516,7 @@ func (r *Resolver) resolveEvalRunTree(
 	if err != nil {
 		if isNotFoundError(err) {
 			block.Status = StatusEmpty
-			block.Notice = fmt.Sprintf("Evaluation run %s was not found in the active session.", shortID(ref.BaseRunID))
+			block.Notice = fmt.Sprintf("Evaluation run %s was not found in the active session. Call discover_telemetry to list valid evaluation run IDs.", shortID(ref.BaseRunID))
 			block.Summary = fmt.Sprintf("Eval run %s: not found", shortID(ref.BaseRunID))
 			return block
 		}
@@ -621,7 +621,7 @@ func (r *Resolver) resolveEvalStepChart(
 	if err != nil {
 		if isNotFoundError(err) {
 			block.Status = StatusEmpty
-			block.Notice = fmt.Sprintf("Evaluation case %s was not found across the requested runs.", ref.CaseID)
+			block.Notice = fmt.Sprintf("Evaluation case %s was not found across the requested runs. Inspect eval_cases via query_telemetry for valid case IDs.", ref.CaseID)
 			block.Summary = fmt.Sprintf("Eval case %s: not found", ref.CaseID)
 			return block
 		}

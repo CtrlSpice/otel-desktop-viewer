@@ -7,7 +7,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -874,7 +877,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 	// Aligned columns, control-character escaping, and truncation notice.
 	res := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{
 		"sql": "select service_name, count(*) as n from spans group by 1",
-	}))
+	}), defaultQueryTimeout, defaultMaxQueryBytes)
 	assert.False(t, res.IsError)
 	text := textFromCallResult(t, res)
 	assert.Contains(t, text, "service_name   n ")
@@ -886,7 +889,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 	emptyRes := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{
 		"sql":   "select trace_id from spans where 1 = 0",
 		"limit": 10,
-	}))
+	}), defaultQueryTimeout, defaultMaxQueryBytes)
 	assert.False(t, emptyRes.IsError)
 	emptyText := textFromCallResult(t, emptyRes)
 	assert.Contains(t, emptyText, "trace_id")
@@ -904,7 +907,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 		{name: "limit too high", args: map[string]any{"sql": "select 1", "limit": 501}, want: "limit must be between 1 and 500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			badRes := handleQueryTelemetry(ctx, ds, mustJSON(t, tc.args))
+			badRes := handleQueryTelemetry(ctx, ds, mustJSON(t, tc.args), defaultQueryTimeout, defaultMaxQueryBytes)
 			assert.True(t, badRes.IsError)
 			assert.Contains(t, textFromCallResult(t, badRes), tc.want)
 		})
@@ -943,7 +946,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			errRes := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{"sql": tc.sql}))
+			errRes := handleQueryTelemetry(ctx, ds, mustJSON(t, map[string]any{"sql": tc.sql}), defaultQueryTimeout, defaultMaxQueryBytes)
 			assert.True(t, errRes.IsError)
 			errText := textFromCallResult(t, errRes)
 			for _, sub := range tc.want {
@@ -1156,6 +1159,104 @@ func TestServerInspectEvalCaseInlineAndSpill(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, missingRes.IsError)
+}
+
+func TestQueryTelemetryLimitsAndEmptyRecoveryHints(t *testing.T) {
+	t.Run("timeout returns actionable hint", func(t *testing.T) {
+		ds := &slowQueryDataSource{delay: 150 * time.Millisecond}
+		res := handleQueryTelemetry(context.Background(), ds, json.RawMessage(`{"sql":"select * from spans"}`), 25*time.Millisecond, defaultMaxQueryBytes)
+		assert.True(t, res.IsError)
+		text := textFromCallResult(t, res)
+		assert.Contains(t, text, "timed out after 25ms")
+		assert.Contains(t, text, "Hint: narrow the time range")
+		assert.NotContains(t, text, ";")
+		assert.NotContains(t, text, "\u2014")
+	})
+
+	t.Run("cell truncation preserves valid UTF-8 and response cap stops rows cleanly", func(t *testing.T) {
+		longCell := strings.Repeat("é", 1500) // 3000 bytes, multi-byte UTF-8
+		truncated := truncateUTF8Bytes(longCell, maxQueryCellBytes)
+		assert.True(t, utf8.ValidString(truncated))
+		assert.True(t, strings.HasSuffix(truncated, "...[truncated]"))
+
+		rows := make([][]any, 0, 20)
+		for i := range 20 {
+			rows = append(rows, []any{strings.Repeat("x", 40) + string(rune('a'+(i%26)))})
+		}
+		table := formatQueryTableWithLimit(queryResult{
+			Columns: []queryColumn{{Name: "body", Type: "VARCHAR"}},
+			Rows:    rows,
+		}, 300)
+		assert.Contains(t, table, "response cap")
+		assert.Contains(t, table, "of 20 rows shown")
+		assert.NotContains(t, table, ";")
+		assert.NotContains(t, table, "\u2014")
+	})
+
+	t.Run("0-row recovery hint distinguishes empty store from populated store", func(t *testing.T) {
+		emptyDS := &stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("query", map[string]any{"sql": "select * from logs where otel_value_text(attributes['app']) = 'x'", "limit": uint64(25)}): mustJSON(t, map[string]any{
+					"columns":   []queryColumn{{Name: "id", Type: "VARCHAR"}},
+					"rows":      [][]any{},
+					"truncated": false,
+				}),
+				stubKey("getStats", []any{}): mustJSON(t, map[string]any{
+					"traces":  map[string]any{"spanCount": 0, "lastReceived": nil},
+					"logs":    map[string]any{"logCount": 0, "lastReceived": nil},
+					"metrics": map[string]any{"metricCount": 0, "lastReceived": nil},
+					"evals":   map[string]any{"runCount": 0, "lastReceived": nil},
+				}),
+			},
+		}
+		emptyRes := handleQueryTelemetry(context.Background(), emptyDS, json.RawMessage(`{"sql":"select * from logs where otel_value_text(attributes['app']) = 'x'"}`), time.Second, defaultMaxQueryBytes)
+		assert.False(t, emptyRes.IsError)
+		emptyText := textFromCallResult(t, emptyRes)
+		assert.Contains(t, emptyText, "(0 rows)")
+		assert.Contains(t, emptyText, "no telemetry is stored")
+
+		populatedDS := &stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("query", map[string]any{"sql": "select * from logs where otel_value_text(attributes['app']) = 'x'", "limit": uint64(25)}): mustJSON(t, map[string]any{
+					"columns":   []queryColumn{{Name: "id", Type: "VARCHAR"}},
+					"rows":      [][]any{},
+					"truncated": false,
+				}),
+				stubKey("getStats", []any{}): mustJSON(t, map[string]any{
+					"traces":  map[string]any{"spanCount": 12, "lastReceived": "1760000000000000000"},
+					"logs":    map[string]any{"logCount": 4, "lastReceived": "1760000000000000000"},
+					"metrics": map[string]any{"metricCount": 3, "lastReceived": nil},
+					"evals":   map[string]any{"runCount": 0, "lastReceived": nil},
+				}),
+			},
+		}
+		popRes := handleQueryTelemetry(context.Background(), populatedDS, json.RawMessage(`{"sql":"select * from logs where otel_value_text(attributes['app']) = 'x'"}`), time.Second, defaultMaxQueryBytes)
+		assert.False(t, popRes.IsError)
+		popText := textFromCallResult(t, popRes)
+		assert.Contains(t, popText, "12 spans")
+		assert.Contains(t, popText, "4 logs")
+		assert.Contains(t, popText, "3 metrics")
+		assert.Contains(t, popText, "json_keys(attributes::json)")
+		assert.NotContains(t, popText, ";")
+		assert.NotContains(t, popText, "\u2014")
+	})
+}
+
+type slowQueryDataSource struct {
+	delay time.Duration
+}
+
+func (s *slowQueryDataSource) CallRPC(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+	select {
+	case <-time.After(s.delay):
+		return json.RawMessage(`{"columns":[],"rows":[],"truncated":false}`), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *slowQueryDataSource) ReadArrow(_ context.Context, _ string, _ any) ([]byte, int64, error) {
+	return nil, 0, errors.New("unused")
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {

@@ -27,19 +27,19 @@ const (
 )
 
 type mcpAutostartOptions struct {
-	DB              string
-	DBSet           bool
-	Host            string
-	HostSet         bool
-	BrowserPort     int
-	BrowserPortSet  bool
-	HTTPPort        int
-	HTTPPortSet     bool
-	GRPCPort        int
-	GRPCPortSet     bool
-	SettingsPath    string
-	ExecutablePath  string
-	StartupTimeout  time.Duration
+	DB             string
+	DBSet          bool
+	Host           string
+	HostSet        bool
+	BrowserPort    int
+	BrowserPortSet bool
+	HTTPPort       int
+	HTTPPortSet    bool
+	GRPCPort       int
+	GRPCPortSet    bool
+	SettingsPath   string
+	ExecutablePath string
+	StartupTimeout time.Duration
 }
 
 type mcpAutostartRecord struct {

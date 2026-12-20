@@ -1064,4 +1064,11 @@ func TestEvalsHelpGuidanceAndQueryExampleSQL(t *testing.T) {
 	descOut, _, err := execCLI(t, cliOptions{}, "query", "describe eval_cases", "--endpoint", viewer)
 	require.NoError(t, err)
 	assert.Contains(t, descOut, "experiment_id")
+
+	emptyOut, errOut, err := execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--dataset", "missing-bench", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", emptyOut)
+	assert.Contains(t, errOut, `Hint: dataset "missing-bench" not found. Available datasets: orca-bench.`)
+	assert.NotContains(t, errOut, ";")
+	assert.NotContains(t, errOut, "\u2014")
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rivo/uniseg"
@@ -19,6 +20,9 @@ import (
 const (
 	defaultQueryLimit    uint64 = 25
 	maxQueryLimit        uint64 = 500
+	defaultQueryTimeout         = 10 * time.Second
+	defaultMaxQueryBytes        = 64 * 1024
+	maxQueryCellBytes           = 2048
 	defaultDiscoverLimit        = 10
 	maxDiscoverLimit            = 50
 	minServiceFetchLimit        = 50
@@ -122,8 +126,14 @@ type discoverEvalRunSummary struct {
 	PassRate   json.RawMessage `json:"passRate"`
 }
 
-func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage) *mcp.CallToolResult {
+func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, timeout time.Duration, maxBytes int) *mcp.CallToolResult {
 	const argsHint = `expected {"sql": "<read-only SELECT, SHOW, or DESCRIBE>", "limit": 1..500}`
+	if timeout <= 0 {
+		timeout = defaultQueryTimeout
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxQueryBytes
+	}
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		return toolError("invalid query_telemetry arguments: empty input. Hint: " + argsHint)
 	}
@@ -146,11 +156,20 @@ func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMe
 		return toolError(fmt.Sprintf("limit must be between 1 and %d (got %d). Hint: pass a limit from 1 to %d or omit it for the default (%d)", maxQueryLimit, limit, maxQueryLimit, defaultQueryLimit))
 	}
 
-	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+	qCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	raw, err := ds.CallRPC(qCtx, "query", map[string]any{
 		"sql":   sqlText,
 		"limit": limit,
 	})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(qCtx.Err(), context.DeadlineExceeded) {
+			return toolError(fmt.Sprintf(
+				"query_telemetry timed out after %s.\nHint: narrow the time range with start_time or timestamp bounds, filter by service_name, or aggregate with GROUP BY and LIMIT.",
+				timeout,
+			))
+		}
 		hint := queryToolErrorHint(sqlText, err)
 		return toolError(fmt.Sprintf("%s\n%s", err.Error(), hint))
 	}
@@ -158,9 +177,15 @@ func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMe
 	if err != nil {
 		return toolError(fmt.Sprintf("decode query result: %v", err))
 	}
+	text := formatQueryTableWithLimit(result, maxBytes)
+	if len(result.Rows) == 0 {
+		if hint := emptyQueryRecoveryHint(ctx, ds, sqlText); hint != "" {
+			text = text + "\n" + hint
+		}
+	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: formatQueryTable(result)},
+			&mcp.TextContent{Text: text},
 		},
 	}
 }
@@ -700,6 +725,21 @@ func isJSONNull(raw json.RawMessage) bool {
 }
 
 func formatQueryTable(result queryResult) string {
+	return formatQueryTableWithLimit(result, defaultMaxQueryBytes)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
+}
+
+func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
 	if len(result.Columns) == 0 {
 		return "(0 rows)"
 	}
@@ -720,39 +760,111 @@ func formatQueryTable(result queryResult) string {
 				value = formatQueryValue(row[columnIndex])
 			}
 			value = escapeQueryDisplay(value)
+			value = truncateUTF8Bytes(value, maxQueryCellBytes)
 			rows[rowIndex][columnIndex] = value
 			widths[columnIndex] = max(widths[columnIndex], uniseg.StringWidth(value))
 		}
 	}
 
-	var output strings.Builder
-	writeLine := func(values []string) {
+	formatLine := func(values []string) string {
+		var line strings.Builder
 		for i, value := range values {
 			if i > 0 {
-				output.WriteString("  ")
+				line.WriteString("  ")
 			}
-			output.WriteString(value)
-			output.WriteString(strings.Repeat(" ", widths[i]-uniseg.StringWidth(value)))
+			line.WriteString(value)
+			line.WriteString(strings.Repeat(" ", widths[i]-uniseg.StringWidth(value)))
 		}
-		output.WriteByte('\n')
+		line.WriteByte('\n')
+		return line.String()
 	}
-	writeLine(headers)
+
+	var output strings.Builder
+	output.WriteString(formatLine(headers))
 	underlines := make([]string, len(widths))
 	for i, width := range widths {
 		underlines[i] = strings.Repeat("-", width)
 	}
-	writeLine(underlines)
+	output.WriteString(formatLine(underlines))
 	if len(rows) == 0 {
 		output.WriteString("(0 rows)")
 		return output.String()
 	}
+	shown := 0
+	byteCapped := false
 	for _, row := range rows {
-		writeLine(row)
+		line := formatLine(row)
+		if maxBytes > 0 && shown > 0 && output.Len()+len(line) > maxBytes {
+			byteCapped = true
+			break
+		}
+		output.WriteString(line)
+		shown++
 	}
-	if result.Truncated {
-		fmt.Fprintf(&output, "[%d rows shown. Pass a higher limit (up to %d) or narrow with WHERE to see more.]\n", len(result.Rows), maxQueryLimit)
+	if byteCapped {
+		fmt.Fprintf(&output, "[%d of %d rows shown (%d byte response cap). Project fewer columns, truncate large text or attributes, or aggregate with GROUP BY.]\n", shown, len(rows), maxBytes)
+	} else if result.Truncated {
+		fmt.Fprintf(&output, "[%d rows shown. Pass a higher limit (up to %d) or narrow with WHERE to see more.]\n", shown, maxQueryLimit)
 	}
 	return strings.TrimRight(output.String(), "\n")
+}
+
+func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) string {
+	raw, err := ds.CallRPC(ctx, "getStats", []any{})
+	if err != nil {
+		return ""
+	}
+	var stats discoverStatsPayload
+	if json.Unmarshal(raw, &stats) != nil {
+		return ""
+	}
+	var parts []string
+	var total uint64
+	if stats.Traces != nil {
+		total += stats.Traces.SpanCount
+		if stats.Traces.SpanCount > 0 {
+			entry := fmt.Sprintf("%d spans", stats.Traces.SpanCount)
+			if latest := formatUnixNanoShort(stats.Traces.LastReceived); latest != "" {
+				entry += fmt.Sprintf(" (latest %s)", latest)
+			}
+			parts = append(parts, entry)
+		}
+	}
+	if stats.Logs != nil {
+		total += stats.Logs.LogCount
+		if stats.Logs.LogCount > 0 {
+			entry := fmt.Sprintf("%d logs", stats.Logs.LogCount)
+			if latest := formatUnixNanoShort(stats.Logs.LastReceived); latest != "" {
+				entry += fmt.Sprintf(" (latest %s)", latest)
+			}
+			parts = append(parts, entry)
+		}
+	}
+	if stats.Metrics != nil {
+		total += stats.Metrics.MetricCount
+		if stats.Metrics.MetricCount > 0 {
+			entry := fmt.Sprintf("%d metrics", stats.Metrics.MetricCount)
+			if latest := formatUnixNanoShort(stats.Metrics.LastReceived); latest != "" {
+				entry += fmt.Sprintf(" (latest %s)", latest)
+			}
+			parts = append(parts, entry)
+		}
+	}
+	if stats.Evals != nil {
+		total += stats.Evals.RunCount
+		if stats.Evals.RunCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d eval runs", stats.Evals.RunCount))
+		}
+	}
+	if total == 0 {
+		return "Hint: no telemetry is stored in the active database yet."
+	}
+	lower := strings.ToLower(sqlText)
+	extra := "Call discover_telemetry to inspect available service names, time bounds, and IDs."
+	if strings.Contains(lower, "attributes[") || strings.Contains(lower, "otel_value_text") {
+		extra = "Verify exact service_name and attribute keys with discover_telemetry or json_keys(attributes::json)."
+	}
+	return fmt.Sprintf("Hint: active database has %s. %s", strings.Join(parts, ", "), extra)
 }
 
 func formatQueryValue(value any) string {

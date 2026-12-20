@@ -259,7 +259,9 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 			maybeWriteTruncationNote(cmd, len(summaries), truncated)
-			maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), latestScopeEvals, len(datasets) > 0 || strings.TrimSpace(queryFlag) != "")
+			if !maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), latestScopeEvals, len(datasets) > 0 || strings.TrimSpace(queryFlag) != "") && len(summaries) == 0 {
+				maybeWriteMissingDatasetHint(cmd, client, resolvedEndpoint, datasets)
+			}
 			return nil
 		},
 	}

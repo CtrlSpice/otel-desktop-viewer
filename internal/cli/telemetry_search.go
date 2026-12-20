@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
 	"github.com/spf13/cobra"
 )
 
@@ -358,9 +359,9 @@ func maybeWriteEmptyWindowHint(
 	rowCount int,
 	scope telemetryLatestScope,
 	hasFilter bool,
-) {
+) bool {
 	if rowCount > 0 {
-		return
+		return false
 	}
 	if window.UsedNowSince {
 		payload, err := fetchStatsPayload(cmd.Context(), client, endpoint)
@@ -372,15 +373,177 @@ func maybeWriteEmptyWindowHint(
 					hintSince = options.Since
 				}
 				_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(hintSince, scope, *latestStoredNs, hasFilter))
-				return
+				return true
 			}
 		}
 	}
 	if options.Service != "" && maybeWriteMissingServiceHint(cmd, client, endpoint, options.Service, scope) {
-		return
+		return true
 	}
 	if !window.UsedNowSince && !options.AllTime && (window.HasStart || window.HasEnd) {
-		maybeWriteOutOfRangeWindowHint(cmd, client, endpoint, window, scope)
+		if maybeWriteOutOfRangeWindowHint(cmd, client, endpoint, window, scope) {
+			return true
+		}
+	}
+	return false
+}
+
+func attributeSignalForScope(scope telemetryLatestScope) string {
+	switch scope {
+	case latestScopeTraces:
+		return "traces"
+	case latestScopeLogs:
+		return "logs"
+	case latestScopeMetrics:
+		return "metrics"
+	default:
+		return ""
+	}
+}
+
+func maybeWriteEmptyWhereHint(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	whereSpecs []telemetryWhereSpec,
+	scope telemetryLatestScope,
+) {
+	if len(whereSpecs) == 0 {
+		return
+	}
+	signal := attributeSignalForScope(scope)
+	var b discovery.Builder
+	records, err := b.AttributeKeyRecords(discovery.Query{}, signal, "")
+	if err != nil {
+		return
+	}
+	sqlText := b.Inline(b.AttributeKeys(discovery.Query{}, records))
+	_, res, err := requestQuery(cmd.Context(), client, endpoint, sqlText, 200)
+	if err != nil || len(res.Rows) == 0 {
+		return
+	}
+	storedKeys := make(map[string]bool, len(res.Rows))
+	orderedKeys := make([]string, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 1 || row[0] == nil {
+			continue
+		}
+		var entry struct {
+			Key string `json:"key"`
+		}
+		raw, err := json.Marshal(row[0])
+		if err != nil || json.Unmarshal(raw, &entry) != nil || entry.Key == "" {
+			continue
+		}
+		if !storedKeys[entry.Key] {
+			storedKeys[entry.Key] = true
+			orderedKeys = append(orderedKeys, entry.Key)
+		}
+	}
+	if len(orderedKeys) == 0 {
+		return
+	}
+
+	var missingSpec *telemetryWhereSpec
+	for i := range whereSpecs {
+		if !storedKeys[whereSpecs[i].Key] {
+			missingSpec = &whereSpecs[i]
+			break
+		}
+	}
+	if missingSpec != nil {
+		if res.Truncated {
+			return
+		}
+		var parts []string
+		parts = append(parts, fmt.Sprintf("Hint: attribute key %q not found in stored %s.", missingSpec.Key, hintSignalLabel(scope)))
+		if svcSQL := availableServicesSQL(scope); svcSQL != "" {
+			if _, svcRes, svcErr := requestQuery(cmd.Context(), client, endpoint, svcSQL, 20); svcErr == nil && len(svcRes.Rows) > 0 {
+				services := make([]string, 0, len(svcRes.Rows))
+				for _, row := range svcRes.Rows {
+					if len(row) == 1 {
+						if name, ok := row[0].(string); ok && name != "" {
+							services = append(services, name)
+						}
+					}
+				}
+				if len(services) > 0 {
+					const maxServices = 8
+					shown := services
+					suffix := ""
+					if len(services) > maxServices {
+						shown = services[:maxServices]
+						suffix = ", ..."
+					}
+					parts = append(parts, fmt.Sprintf("Available services: %s (filter with --service <name>).", strings.Join(shown, ", ")+suffix))
+				}
+			}
+		}
+		sample := make([]string, 0, 6)
+		for _, k := range orderedKeys {
+			if k == "service.name" {
+				continue
+			}
+			sample = append(sample, k)
+			if len(sample) >= 6 {
+				break
+			}
+		}
+		if len(sample) > 0 {
+			parts = append(parts, fmt.Sprintf("Sample attribute keys: %s.", strings.Join(sample, ", ")))
+		}
+		if signal != "" {
+			parts = append(parts, fmt.Sprintf("Run 'otel-desktop-viewer attributes keys --signal %s --all-time' to list keys.", signal))
+		} else {
+			parts = append(parts, "Run 'otel-desktop-viewer attributes keys --all-time' to list keys.")
+		}
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(parts, " "))
+		return
+	}
+
+	first := whereSpecs[0]
+	_, _ = fmt.Fprintf(
+		cmd.ErrOrStderr(),
+		"Hint: no records matched --where %s=%s. Run 'otel-desktop-viewer attributes values %s --all-time' to inspect stored values.\n",
+		first.Key,
+		first.Value,
+		first.Key,
+	)
+}
+
+func maybeWriteMissingDatasetHint(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	datasets []string,
+) {
+	if len(datasets) == 0 {
+		return
+	}
+	const sqlText = "select to_json(evaluation) as entry from (select distinct evaluation from eval_experiments where evaluation != '' order by evaluation)"
+	_, res, err := requestQuery(cmd.Context(), client, endpoint, sqlText, 20)
+	if err != nil || res.Truncated || len(res.Rows) == 0 {
+		return
+	}
+	available := make([]string, 0, len(res.Rows))
+	have := make(map[string]bool, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 1 {
+			continue
+		}
+		if name, ok := row[0].(string); ok && name != "" {
+			available = append(available, name)
+			have[name] = true
+		}
+	}
+	if len(available) == 0 {
+		return
+	}
+	for _, ds := range datasets {
+		if !have[ds] {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Hint: dataset %q not found. Available datasets: %s.\n", ds, strings.Join(available, ", "))
+			return
+		}
 	}
 }
 
@@ -477,27 +640,27 @@ func maybeWriteOutOfRangeWindowHint(
 	endpoint string,
 	window resolvedTelemetryWindow,
 	scope telemetryLatestScope,
-) {
+) bool {
 	sqlText := storedBoundsSQL(scope)
 	if sqlText == "" {
-		return
+		return false
 	}
 	_, res, err := requestQuery(cmd.Context(), client, endpoint, sqlText, 1)
 	if err != nil || len(res.Rows) != 1 || len(res.Rows[0]) != 2 {
-		return
+		return false
 	}
 	minStr, minOK := res.Rows[0][0].(string)
 	maxStr, maxOK := res.Rows[0][1].(string)
 	if !minOK || !maxOK {
-		return
+		return false
 	}
 	minNs, err := strconv.ParseUint(minStr, 10, 64)
 	if err != nil {
-		return
+		return false
 	}
 	maxNs, err := strconv.ParseUint(maxStr, 10, 64)
 	if err != nil {
-		return
+		return false
 	}
 	if (window.HasEnd && window.EndNs < minNs) || (window.HasStart && window.StartNs > maxNs) {
 		_, _ = fmt.Fprintf(
@@ -507,7 +670,9 @@ func maybeWriteOutOfRangeWindowHint(
 			formatUnixNanoUTC(minNs),
 			formatUnixNanoUTC(maxNs),
 		)
+		return true
 	}
+	return false
 }
 
 func resolveTelemetrySearch(options telemetrySearchOptions, sinceChanged bool, now time.Time) (telemetrySearchQuery, error) {
