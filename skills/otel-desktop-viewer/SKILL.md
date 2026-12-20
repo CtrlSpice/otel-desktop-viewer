@@ -85,4 +85,4 @@ For custom subsets, exclusions, or rollups, use `eval <run-id> --json` or `query
 ## Lifecycle, transfer, and settings
 
 - Reuse the running viewer and leave it up. Start only if asked, then stop and wait for exit.
-- `export <trace|log|metric> <id>`, `import <path>` (async, retries can duplicate), `settings`, schemas at `/openrpc/index.json`, `/openrpc.json`, `/openapi.json`.
+- `export <trace|log|metric> <id>`, `import <path>` (async, retries can duplicate), `settings`, `mcp` (auto-starts a local viewer over stdio), schemas at `/openrpc/index.json`, `/openrpc.json`, `/openapi.json`.

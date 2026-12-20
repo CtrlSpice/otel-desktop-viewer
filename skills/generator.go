@@ -1,0 +1,242 @@
+package skills
+
+import (
+	"fmt"
+	"strings"
+)
+
+// GeneratedFile represents one rendered skill or reference markdown file relative to the repo root.
+type GeneratedFile struct {
+	Path    string
+	Content string
+}
+
+const (
+	CLISkillPath     = "skills/otel-desktop-viewer/SKILL.md"
+	MCPSkillPath     = "plugins/otel/skills/otel/SKILL.md"
+	MCPReferencePath = "plugins/otel/skills/otel/references/sql-and-evals.md"
+)
+
+const sharedTablesMarkdown = `| Table | Timestamp | Joins and gotchas |
+| --- | --- | --- |
+| ` + "`spans`" + ` | ` + "`start_time`, `end_time`" + ` | Duration ` + "`end_time - start_time`" + ` (ns). ` + "`status_code`" + `: ` + "`0`" + ` Unset, ` + "`1`" + ` Ok, ` + "`2`" + ` Error. |
+| ` + "`logs`" + ` | ` + "`timestamp`" + ` | Join ` + "`trace_id`, `span_id`" + `. ` + "`body`" + ` is ` + "`VARIANT`" + `. |
+| ` + "`metrics`" + ` | none | Descriptor (` + "`id`, `name`, `metric_type`, `service_name`" + `). |
+| ` + "`metric_series`" + ` | none | Join ` + "`metric_id = metrics.id`" + ` (no ` + "`service_name`" + `). |
+| ` + "`metric_datapoints`" + ` | ` + "`timestamp`" + ` | Join ` + "`series_id = metric_series.id`, `metric_id = metrics.id`" + `. Scalar: ` + "`coalesce(double_value, int_value::double)`" + `. Hist: ` + "`count`, `sum`" + `. |`
+
+const sharedHelpersMarkdown = `| Helper | Use when |
+| --- | --- |
+| ` + "`epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint`" + ` | SQL timestamp bounds |
+| ` + "`to_timestamp(ts / 1e9)`" + ` | Readable UTC from ns ` + "`ubigint`" + ` |
+| ` + "`otel_value_text(attributes['key'])`" + ` | Read attributes or ` + "`logs.body`" + ` |
+| ` + "`otel_value_json(col)` / `otel_value_kind(col)`" + ` | Nested OTel types or kind |
+| ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |`
+
+const sharedCoreRulesMarkdown = `- **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
+- **Attributes (` + "`--where`" + `):** Repeatable ` + "`key=value`" + ` on ` + "`traces`, `logs`, and `metric`" + ` (` + "`traces`/`logs`" + ` allow ` + "`span.`/`log.`/`resource.`/`scope.`" + `, unprefixed checks primary or ` + "`resource`" + `).
+- **Time windows:** Search/discovery default to 1h from ` + "`now`" + `. Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, half-open ` + "`--start`/`--end`" + `). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
+- **Buckets and limits:** ` + "`--step <dur>`" + ` buckets ` + "`metric`" + ` or ` + "`logs`" + ` (multi-bucket ` + "`metric`" + ` adds ` + "`PEAKS`" + `). On ` + "`--limit`" + ` cutoffs, narrow filters or raise ` + "`--limit`" + `. Use ` + "`attributes keys`" + ` and ` + "`attributes values <key>`" + ` for keys, kinds, and counts.`
+
+const sharedEvalsGuidance = "`evals` returns imported runs across all stored time by default (not in-flight, filter with `--dataset`, `--query`, `--sort`, or time flags). On `evals overview`, `--query` narrows runs only and `--min-runs` drops rarer cases from hardest-cases:"
+
+const sharedEvalsCommands = "```sh\n" +
+	"otel-desktop-viewer evals\n" +
+	"otel-desktop-viewer evals overview --dataset <dataset> --min-runs 2\n" +
+	"otel-desktop-viewer evals errors <run-id>\n" +
+	"otel-desktop-viewer evals tag add <tag> --dataset <dataset> --case <case-key>\n" +
+	"otel-desktop-viewer evals note \"Triage note\" --run <run-id>\n" +
+	"otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>\n" +
+	"otel-desktop-viewer eval --step <step-id>\n" +
+	"```"
+
+const sharedEvalTablesSentence = "For custom subsets, exclusions, or rollups, use `eval <run-id> --json` or `query` over `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps` (`query 'describe <table>'`)."
+
+const sharedImportSentence = "`import <path>` accepts bare-row or envelope JSON/JSONL, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect `.eval`/SQLite/JSON, and Harbor directories or trial/trajectory JSON."
+
+const sharedTraceLookupExample = "```sh\n" +
+	"otel-desktop-viewer query \"\n" +
+	"select trace_id_wire(s.trace_id) as trace_id,\n" +
+	"       span_id_wire(s.span_id) as span_id, s.service_name, s.name\n" +
+	"from spans s\n" +
+	"where s.service_name = 'checkout'\n" +
+	"  and s.start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint\n" +
+	"  and s.start_time <= epoch_ns(timestamptz '2026-10-02T09:00:00Z')::ubigint\n" +
+	"  and otel_value_kind(s.attributes['http.request.method']) = 'string'\n" +
+	"  and otel_value_text(s.attributes['http.request.method']) = 'POST'\n" +
+	"order by s.start_time desc, s.trace_id, s.span_id\"\n" +
+	"```"
+
+const sharedCounterNote = "For cumulative counters (`aggregation_temporality = 2`), use `lag()` per series (handling resets) rather than summing raw values. Use `quantile_cont` (not `approx_quantile`) for exact SQL percentiles."
+
+const sharedCLITable = `| Looking for | List or filter | Inspect |
+| --- | --- | --- |
+| Rates, quantiles | ` + "`metrics`" + ` | ` + "`metric <name> --view`" + ` (` + "`--where`, `--by`, `--step`, `--anchor`, `--since`" + `) |
+| Slow/failing traces | ` + "`traces`" + ` (` + "`--name`, `--where`, `--status-code`, `--min-duration`" + `) | ` + "`trace <traceId>`" + ` (` + "`selfDurationNs`" + `), ` + "`span <spanId>`" + ` |
+| Logs, counts | ` + "`logs`" + ` (` + "`--where`, `--count`, `--by`, `--step`" + `) | ` + "`log <logRef>`" + ` |
+| Evaluation runs | ` + "`evals`" + ` (` + "`--dataset`, `--query`, `--sort`" + `) | ` + "`eval <run-id>`, `evals overview`, `evals errors`" + ` |
+| Cross-signal SQL | ` + "`query`" + ` | ` + "`query 'describe <table>'`" + ` |`
+
+// RenderSkills renders the full CLI skill, lean MCP skill, and on-demand MCP reference from shared fragments.
+func RenderSkills() []GeneratedFile {
+	return []GeneratedFile{
+		{Path: CLISkillPath, Content: renderCLISkill()},
+		{Path: MCPSkillPath, Content: renderMCPSkill()},
+		{Path: MCPReferencePath, Content: renderMCPReference()},
+	}
+}
+
+func renderCLISkill() string {
+	return fmt.Sprintf(`---
+name: otel-desktop-viewer
+description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with the OTel Desktop Viewer CLI, read-only SQL, and OTLP JSON.
+---
+
+# Inspect telemetry using OTel Desktop Viewer
+
+Run `+"`--help`"+` or `+"`<cmd> --help`"+` for flags. Use exact names and refs returned by commands.
+
+## Start here
+
+1. `+"`otel-desktop-viewer stats`"+` for counts, latest timestamps, and rejections.
+2. `+"`otel-desktop-viewer services --all-time`"+` for service names and `+"`serviceIdentity`"+`.
+
+%s
+
+## Core rules
+
+%s
+
+## Read-only SQL
+
+`+"`query`"+` runs one read-only DuckDB query and emits 32-hex `+"`trace_id`"+` (`+"`span_id_wire(span_id)`"+` for span IDs).
+
+%s
+
+%s
+
+%s
+
+### Record lookup by attribute value
+
+%s
+
+## Evaluation runs
+
+%s
+
+%s
+
+%s
+
+%s
+
+## Lifecycle, transfer, and settings
+
+- Reuse the running viewer and leave it up. Start only if asked, then stop and wait for exit.
+- `+"`export <trace|log|metric> <id>`"+`, `+"`import <path>`"+` (async, retries can duplicate), `+"`settings`"+`, `+"`mcp`"+` (auto-starts a local viewer over stdio), schemas at `+"`/openrpc/index.json`"+`, `+"`/openrpc.json`"+`, `+"`/openapi.json`"+`.
+`,
+		sharedCLITable,
+		sharedCoreRulesMarkdown,
+		sharedTablesMarkdown,
+		sharedHelpersMarkdown,
+		sharedCounterNote,
+		sharedTraceLookupExample,
+		sharedEvalsGuidance,
+		sharedEvalsCommands,
+		sharedEvalTablesSentence,
+		sharedImportSentence,
+	)
+}
+
+func renderMCPSkill() string {
+	return strings.TrimSpace(`---
+name: otel
+description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with OTel Desktop Viewer MCP tools and render deterministic inline visuals via illustrate_telemetry.
+---
+
+# Inspect and illustrate telemetry with OTel Desktop Viewer
+
+## Start here
+
+1. Call `+"`discover_telemetry`"+` first. It anchors a shared 1h window at the latest stored telemetry and returns totals, earliest to latest bounds, services, recent traces, error logs with trace links, metrics, and eval runs.
+2. Pass optional `+"`service`"+`, `+"`signals`"+` (`+"`traces`, `logs`, `metrics`, `evals`"+`), `+"`startTime`"+`, `+"`endTime`"+`, `+"`limit`"+`, or `+"`errorsOnly: true`"+` to narrow scope.
+
+## Read-only SQL (`+"`query_telemetry`"+`)
+
+Run one read-only DuckDB `+"`SELECT`"+`, `+"`SHOW`"+`, or `+"`DESCRIBE`"+` statement per call (default limit 25, max 500, 10s timeout, 64 KiB cap).
+
+- Core tables: `+"`spans`, `logs`, `metrics`, `metric_series`, `metric_datapoints`, `events`, `links`, `exemplars`"+`.
+- Eval tables: `+"`eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`"+`.
+- Wire IDs: `+"`trace_id_wire(trace_id)`"+` and `+"`span_id_wire(span_id)`"+`.
+- VARIANT attributes and `+"`logs.body`"+`: `+"`otel_value_text(attributes['key'])`"+`, `+"`json_keys(attributes::json)`"+`, `+"`try_cast(otel_value_text(col) as double)`"+`.
+- Timestamps (`+"`ubigint`"+` ns): `+"`epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint`"+` and `+"`to_timestamp(ts / 1e9)`"+`.
+- Metrics vs spans: use metric counters (`+"`lag()`"+` for cumulative temporality 2) and histograms for rates and quantiles rather than counting spans.
+
+## Inline visuals (`+"`illustrate_telemetry`"+`)
+
+Keep prose, log excerpts, and Markdown tables in chat. Call `+"`illustrate_telemetry`"+` (`+"`version: 1`, `mode: \"stack\" | \"tabs\"`"+`) with exact IDs from `+"`discover_telemetry`"+` or `+"`query_telemetry`"+`:
+
+- `+"`overview_bubble`"+`: `+"`ref: {\"signal\": \"home\"|\"traces\"|\"logs\"|\"metrics\", \"serviceName\"?, \"startTime\"?, \"endTime\"?}`"+`
+- `+"`service_map`"+`: `+"`ref: {\"serviceName\"?, \"startTime\"?, \"endTime\"?, \"maxNodes\"?}`"+`, `+"`overlay: {\"focusService\"?, \"orientation\"?: \"lr\"|\"tb\"}`"+`
+- `+"`trace_waterfall`"+`: `+"`ref: {\"traceId\": \"<32-hex>\", \"includeLogs\"?: true}`"+`, `+"`overlay: {\"focusSpanId\"?, \"highlightSpanIds\"?, \"fields\"?}`"+`
+- `+"`metric_chart`"+`: `+"`ref: {\"metricRef\": \"<uuid>\", \"startTime\"?, \"endTime\"?, \"seriesRefs\"?}`"+`, `+"`overlay: {\"view\"?: \"values\"|\"rate\"|\"heatmap\"|\"histogram\"}`"+`
+- `+"`eval_pareto`"+`: `+"`ref: {\"datasets\"?, \"startTime\"?, \"endTime\"?, \"runIds\"?, \"limit\"?}`"+`, `+"`overlay: {\"yMetric\"?, \"xMetric\"?, \"xScaleMode\"?, \"highlightRunIds\"?, \"baseRunId\"?}`"+`
+- `+"`eval_run_tree`"+`: `+"`ref: {\"baseRunId\": \"<uuid>\", \"compareRunIds\"?}`"+`, `+"`overlay: {\"failedOnly\"?, \"outcomes\"?, \"focusCaseId\"?}`"+`
+- `+"`eval_step_chart`"+`: `+"`ref: {\"runIds\": [\"<uuid>\"], \"caseId\": \"<case-id>\"}`"+`, `+"`overlay: {\"metric\"?: \"tokens\"|\"cost\", \"activeStepIndex\"?}`"+`
+
+## Deep references
+
+- Read MCP resource `+"`otel://ir-guide`"+` for full `+"`illustrate_telemetry`"+` JSON examples.
+- Read `+"`references/sql-and-evals.md`"+` for join recipes, cumulative counter rules, evaluation tables, and CLI fallback commands.
+- Read MCP resource `+"`otel://guide`"+` for the full CLI guide.`) + "\n"
+}
+
+func renderMCPReference() string {
+	return fmt.Sprintf(`# SQL recipes, evaluation runs, and CLI fallback
+
+## Start with CLI when MCP is unavailable
+
+1. `+"`otel-desktop-viewer stats`"+` for counts, latest timestamps, and rejections.
+2. `+"`otel-desktop-viewer services --all-time`"+` for service names and `+"`serviceIdentity`"+`.
+
+%s
+
+## Core rules
+
+%s
+
+## DuckDB tables and helpers
+
+%s
+
+%s
+
+%s
+
+### Record lookup by attribute value
+
+%s
+
+## Evaluation runs
+
+%s
+
+%s
+
+%s
+
+%s
+`,
+		sharedCLITable,
+		sharedCoreRulesMarkdown,
+		sharedTablesMarkdown,
+		sharedHelpersMarkdown,
+		sharedCounterNote,
+		sharedTraceLookupExample,
+		sharedEvalsGuidance,
+		sharedEvalsCommands,
+		sharedEvalTablesSentence,
+		sharedImportSentence,
+	)
+}

@@ -69,6 +69,50 @@ Render ODV's metric chart (`Gauge` and `Sum` time series with `Values` / `Rate` 
 - `ref.seriesRefs` (optional, max 10 UUIDs): pin specific series to chart. When omitted, scalar metrics chart up to 10 series and histograms merge all series.
 - `overlay.view` (optional): initial tab (`"values"` or `"rate"` for scalar metrics, `"heatmap"` or `"histogram"` for histograms).
 
+### `overview_bubble`
+
+Render ODV's overview bubble chart for Home, Traces, Logs, or Metrics without mascot chrome:
+
+```json
+{
+  "kind": "overview_bubble",
+  "title": "Trace latency overview",
+  "ref": {
+    "signal": "traces",
+    "serviceName": "checkout",
+    "startTime": "2026-10-02T08:00:00Z",
+    "endTime": "2026-10-02T09:00:00Z"
+  }
+}
+```
+
+- `ref.signal` (required): `"home"`, `"traces"`, `"logs"`, or `"metrics"`.
+- `ref.serviceName`, `ref.startTime`, and `ref.endTime` are optional. When timestamps are omitted, the block anchors a 1h window at the latest stored telemetry for that signal.
+
+### `service_map`
+
+Render ODV's directed service dependency map from observed cross-service parent/child spans:
+
+```json
+{
+  "kind": "service_map",
+  "title": "Observed service dependencies",
+  "ref": {
+    "serviceName": "checkout",
+    "startTime": "2026-10-02T08:00:00Z",
+    "endTime": "2026-10-02T09:00:00Z",
+    "maxNodes": 16
+  },
+  "overlay": {
+    "focusService": "checkout",
+    "orientation": "lr"
+  }
+}
+```
+
+- All `ref` and `overlay` fields are optional. `ref.maxNodes` accepts 1 to 24 (default 16).
+- `overlay.orientation`: `"lr"` (left to right) or `"tb"` (top to bottom). `overlay.focusService` highlights and selects a matching service.
+
 ### `eval_pareto`
 
 Render ODV's evaluation Pareto scatter comparing runs across pass metrics and cost, tokens, or duration:
