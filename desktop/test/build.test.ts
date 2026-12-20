@@ -36,6 +36,30 @@ test('buildElectronBuilderConfig configures release fuses, ad-hoc unsigned macOS
   assert.equal(unsignedLocal.mac?.notarize, false)
   assert.equal(unsignedLocal.mac?.entitlements, undefined)
 
+  assert.equal(
+    unsignedLocal.linux?.artifactName,
+    'OTel-Desktop-Viewer-${version}-${arch}.${ext}'
+  )
+  assert.deepEqual(unsignedLocal.linux?.target, [
+    { target: 'AppImage', arch: ['arm64'] },
+  ])
+
+  const linuxX64 = buildElectronBuilderConfig({
+    version: '0.11.0',
+    binaryName: 'otel-desktop-viewer',
+    arch: 'x64',
+    hasMacSigning: false,
+    notarizeMac: false,
+    testFuses: false,
+  })
+  assert.equal(
+    linuxX64.linux?.artifactName,
+    'OTel-Desktop-Viewer-${version}-${arch}.${ext}'
+  )
+  assert.deepEqual(linuxX64.linux?.target, [
+    { target: 'AppImage', arch: ['x64'] },
+  ])
+
   const signedRelease = buildElectronBuilderConfig({
     version: '0.9.0',
     binaryName: 'otel-desktop-viewer',

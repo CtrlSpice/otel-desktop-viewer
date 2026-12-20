@@ -51,11 +51,11 @@ jobs:
             build_id: macos_arm64
             goos: darwin
             goarch: arm64
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             build_id: linux_amd64
             goos: linux
             goarch: amd64
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             build_id: linux_arm64
             goos: linux
             goarch: arm64
@@ -158,6 +158,35 @@ jobs:
           fi
           echo "Partial artifacts ready in $dir:"
           find "$dir" -type f | head -20
+      - name: Verify Linux glibc baseline
+        if: matrix.goos == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bins=()
+          while IFS= read -r -d '' candidate; do
+            bins+=("$candidate")
+          done < <(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f -name 'otel-desktop-viewer' -print0)
+          if [[ ${#bins[@]} -ne 1 ]]; then
+            echo "::error::Expected 1 Linux GoReleaser binary in dist/${{ matrix.goos }}_${{ matrix.goarch }}, found ${#bins[@]}"
+            exit 1
+          fi
+          bin="${bins[0]}"
+          max_glibc="$(
+            readelf -V "$bin" \
+              | awk '{ while (match($0, /GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?/)) { print substr($0, RSTART + 6, RLENGTH - 6); $0 = substr($0, RSTART + RLENGTH) } }' \
+              | sort -V \
+              | tail -n 1
+          )"
+          echo "Highest required GLIBC version in $bin: ${max_glibc:-none}"
+          if [[ -z "$max_glibc" ]]; then
+            echo "::error::Expected dynamic GLIBC version metadata in $bin"
+            exit 1
+          fi
+          if [[ "$(printf '%s\n2.35\n' "$max_glibc" | sort -V | tail -n 1)" != "2.35" ]]; then
+            echo "::error::$bin requires GLIBC_${max_glibc} (> GLIBC_2.35)"
+            exit 1
+          fi
       # Tar preserves executable permissions, symlinks and hidden context files.
       - name: Archive GoReleaser context
         shell: bash
@@ -382,8 +411,9 @@ jobs:
           ls -lh desktop-installers
           test -n "$(find desktop-installers -maxdepth 1 -name '*-mac-arm64.dmg')"
           test -n "$(find desktop-installers -maxdepth 1 -name '*-windows-x64.exe')"
-          test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-x86_64.AppImage')"
-          test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-arm64.AppImage')"
+          test -n "$(find desktop-installers -maxdepth 1 -name '*-x86_64.AppImage')"
+          test -n "$(find desktop-installers -maxdepth 1 -name '*-arm64.AppImage')"
+          test -z "$(find desktop-installers -maxdepth 1 -name '*-linux-*.AppImage')"
 
       - name: Merge desktop checksums and validate Homebrew cask rendering
         shell: bash

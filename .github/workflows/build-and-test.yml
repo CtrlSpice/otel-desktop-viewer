@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-22.04, macos-latest, windows-latest]
         include:
           - os: windows-latest
             no_windows_service: 0
@@ -232,7 +232,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-22.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -265,7 +265,7 @@ jobs:
         working-directory: desktopexporter/internal/frontend
 
       - name: Install Linux Electron runtime dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: npx playwright install-deps chromium
         working-directory: desktopexporter/internal/frontend
 
@@ -277,12 +277,12 @@ jobs:
         run: node desktopexporter/internal/frontend/scripts/check-lockfile.ts --require-desktop
 
       - name: Format check (Prettier on desktop package)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
         working-directory: desktopexporter/internal/frontend
 
       - name: Lint desktop package (Oxlint and anti-slop)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: |
           ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --deny-warnings desktop/src desktop/scripts desktop/test
           ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --config desktopexporter/internal/frontend/oxlint.anti-slop.config.ts desktop/src desktop/scripts
@@ -319,12 +319,12 @@ jobs:
         run: codesign --verify --deep --strict "desktop/dist/mac-arm64/OTel Desktop Viewer.app"
 
       - name: Run packaged desktop tests (Linux Xvfb)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: xvfb-run --auto-servernum npm run test:packaged
         working-directory: desktop
 
       - name: Run packaged desktop tests
-        if: matrix.os != 'ubuntu-latest'
+        if: ${{ !startsWith(matrix.os, 'ubuntu-') }}
         run: npm run test:packaged
         working-directory: desktop
 
@@ -344,7 +344,27 @@ jobs:
             windows-latest)
               compgen -G "desktop/dist/OTel-Desktop-Viewer-Setup-*-windows-x64.exe" > /dev/null
               ;;
-            ubuntu-latest)
-              compgen -G "desktop/dist/OTel-Desktop-Viewer-*-linux-*.AppImage" > /dev/null
+            ubuntu-*)
+              compgen -G "desktop/dist/OTel-Desktop-Viewer-*-x86_64.AppImage" > /dev/null
+              if compgen -G "desktop/dist/OTel-Desktop-Viewer-*-linux-*.AppImage" > /dev/null; then
+                echo "::error::Unexpected -linux- segment in AppImage filename"
+                exit 1
+              fi
+              bin="desktop/dist/linux-unpacked/resources/otel-desktop-viewer"
+              max_glibc="$(
+                readelf -V "$bin" \
+                  | awk '{ while (match($0, /GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?/)) { print substr($0, RSTART + 6, RLENGTH - 6); $0 = substr($0, RSTART + RLENGTH) } }' \
+                  | sort -V \
+                  | tail -n 1
+              )"
+              echo "Highest required GLIBC version in $bin: ${max_glibc:-none}"
+              if [[ -z "$max_glibc" ]]; then
+                echo "::error::Expected dynamic GLIBC version metadata in $bin"
+                exit 1
+              fi
+              if [[ "$(printf '%s\n2.35\n' "$max_glibc" | sort -V | tail -n 1)" != "2.35" ]]; then
+                echo "::error::$bin requires GLIBC_${max_glibc} (> GLIBC_2.35)"
+                exit 1
+              fi
               ;;
           esac
