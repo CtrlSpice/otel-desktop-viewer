@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -147,6 +148,9 @@ func TestMCPAutostartAttachesAndIsolates(t *testing.T) {
 		}
 		binDir := t.TempDir()
 		binPath := filepath.Join(binDir, "otel-desktop-viewer")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
 		buildCmd := exec.Command("go", "build", "-o", binPath, "../..")
 		out, err := buildCmd.CombinedOutput()
 		require.NoError(t, err, "go build failed: %s", string(out))
@@ -185,6 +189,7 @@ func TestMCPAutostartAttachesAndIsolates(t *testing.T) {
 			if rec, ok := readMCPAutostartRecord(recPath); ok && rec.PID > 0 {
 				if proc, perr := os.FindProcess(rec.PID); perr == nil {
 					_ = proc.Kill()
+					_, _ = proc.Wait()
 				}
 			}
 		}

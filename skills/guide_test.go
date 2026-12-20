@@ -3,6 +3,7 @@ package skills
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,7 +35,8 @@ func TestGeneratedSkillsStayInSync(t *testing.T) {
 		fullPath := filepath.Join(repoRoot, expected.Path)
 		diskBytes, err := os.ReadFile(fullPath)
 		require.NoError(t, err, "missing %s, run 'make generate-skills'", expected.Path)
-		assert.Equal(t, expected.Content, string(diskBytes), "%s is out of date, run 'make generate-skills'", expected.Path)
+		diskContent := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
+		assert.Equal(t, expected.Content, diskContent, "%s is out of date, run 'make generate-skills'", expected.Path)
 		assert.NotContains(t, expected.Content, "\u2014", "%s must not contain em dashes", expected.Path)
 	}
 }
