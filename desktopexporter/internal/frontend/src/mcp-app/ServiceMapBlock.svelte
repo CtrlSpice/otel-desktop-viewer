@@ -937,6 +937,7 @@
 
   .mcp-service-map-block {
     @apply flex flex-col gap-2 bg-transparent;
+    container: service-map / inline-size;
   }
 
   .mcp-service-map__meta {
@@ -1102,6 +1103,28 @@
   @container header (width < 36rem) {
     .mcp-service-map__subtitle {
       display: none;
+    }
+  }
+
+  @container service-map (width < 28rem) {
+    .mcp-service-map-block > :global(.pane-header) {
+      flex-wrap: wrap;
+      row-gap: 0.25rem;
+    }
+
+    .mcp-service-map-block > :global(.pane-header > .pane-header__top) {
+      min-width: 8.5rem;
+    }
+
+    .mcp-service-map-block > :global(.pane-header > .pane-header__meta-row) {
+      flex: 1 1 auto;
+      justify-content: flex-end;
+    }
+
+    .mcp-service-map-block
+      > :global(.pane-header > .pane-header__meta-row:has(.badge-count)) {
+      width: 100%;
+      justify-content: space-between;
     }
   }
 </style>
