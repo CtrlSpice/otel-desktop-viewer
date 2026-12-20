@@ -1259,6 +1259,124 @@ func (s *slowQueryDataSource) ReadArrow(_ context.Context, _ string, _ any) ([]b
 	return nil, 0, errors.New("unused")
 }
 
+type dynamicQueryDataSource struct {
+	stubDataSource
+	onQuery func(sql string, limit uint64) (json.RawMessage, error)
+}
+
+func (d *dynamicQueryDataSource) CallRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if method == "query" {
+		if m, ok := params.(map[string]any); ok {
+			sqlText, _ := m["sql"].(string)
+			var limit uint64
+			switch v := m["limit"].(type) {
+			case uint64:
+				limit = v
+			case int:
+				limit = uint64(v)
+			}
+			return d.onQuery(sqlText, limit)
+		}
+	}
+	return d.stubDataSource.CallRPC(ctx, method, params)
+}
+
+func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
+	ctx := context.Background()
+	// Spans latest: 2026-10-02T10:00:00Z (1790935200s)
+	// Anchored 1h window: 2026-10-02T09:00:00Z .. 2026-10-02T10:00:00Z
+	// Logs end at 2026-10-02T07:00:00Z (outside window -> uncovered signal warning)
+	const (
+		spansMin = "1790931600000000000" // 09:00Z
+		spansMax = "1790935200000000000" // 10:00Z
+		logsMin  = "1790920800000000000" // 06:00Z
+		logsMax  = "1790924400000000000" // 07:00Z
+	)
+	ds := &dynamicQueryDataSource{
+		stubDataSource: stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("getStats", []any{}): json.RawMessage(`{
+					"traces": {"traceCount": 12, "spanCount": 40, "serviceCount": 3, "errorCount": 2, "lastReceived": "` + spansMax + `"},
+					"logs": {"logCount": 8, "errorCount": 1, "lastReceived": "` + logsMax + `"},
+					"metrics": {"metricCount": 2, "dataPointCount": 10, "lastReceived": "` + spansMax + `"}
+				}`),
+				stubKey("searchTraceSummaries", map[string]any{"startTime": spansMin, "endTime": spansMax, "limit": compactDiscoverLimit}): json.RawMessage(`[
+					{"traceId": "000000000000000000000000000000a1", "hasRootSpan": true, "rootSpan": {"serviceName": "checkout", "name": "POST /pay"}, "startTime": "` + spansMax + `", "durationNs": "250000000", "spanCount": 4, "errorCount": 1}
+				]`),
+				stubKey("searchMetricSummaries", map[string]any{"startTime": spansMin, "endTime": spansMax, "limit": compactDiscoverLimit}): json.RawMessage(`[
+					{"metricRef": "11111111-2222-3333-4444-555555555555", "name": "http.server.requests", "unit": "{request}", "metricType": "Sum", "aggregationTemporality": "Cumulative", "serviceName": "checkout", "seriesCount": 2, "dataPointCount": 10}
+				]`),
+				stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": compactDiscoverEvalRuns}): json.RawMessage(`[]`),
+			},
+		},
+		onQuery: func(sql string, _ uint64) (json.RawMessage, error) {
+			switch {
+			case strings.Contains(sql, "spans_min"):
+				return mustJSON(t, map[string]any{
+					"columns": []queryColumn{
+						{Name: "spans_min", Type: "VARCHAR"}, {Name: "spans_max", Type: "VARCHAR"},
+						{Name: "logs_min", Type: "VARCHAR"}, {Name: "logs_max", Type: "VARCHAR"},
+						{Name: "metrics_min", Type: "VARCHAR"}, {Name: "metrics_max", Type: "VARCHAR"},
+					},
+					"rows":      [][]any{{spansMin, spansMax, logsMin, logsMax, spansMin, spansMax}},
+					"truncated": false,
+				}), nil
+			case strings.Contains(sql, "from logs where"):
+				return mustJSON(t, map[string]any{
+					"columns": []queryColumn{
+						{Name: "id", Type: "VARCHAR"}, {Name: "service_name", Type: "VARCHAR"},
+						{Name: "severity_text", Type: "VARCHAR"}, {Name: "body", Type: "VARCHAR"},
+						{Name: "trace_id", Type: "VARCHAR"},
+					},
+					"rows": [][]any{
+						{"log-99", "checkout", "ERROR", "connection reset by peer", "000000000000000000000000000000a1"},
+					},
+					"truncated": false,
+				}), nil
+			default:
+				return mustJSON(t, map[string]any{
+					"columns": []queryColumn{{Name: "entry", Type: "JSON"}},
+					"rows": [][]any{
+						{map[string]any{"serviceName": "billing", "serviceNamespace": "", "spanCount": 10, "errorSpanCount": 0, "logCount": 0, "errorLogCount": 0, "metricCount": 1, "dataPointCount": 5}},
+						{map[string]any{"serviceName": "checkout", "serviceNamespace": "prod", "spanCount": 30, "errorSpanCount": 2, "logCount": 8, "errorLogCount": 1, "metricCount": 1, "dataPointCount": 5}},
+					},
+					"truncated": false,
+				}), nil
+			}
+		},
+	}
+
+	res := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{}`))
+	assert.False(t, res.IsError)
+	text := textFromCallResult(t, res)
+	assert.Contains(t, text, "earliest 2026-10-02T09:00:00Z to latest 2026-10-02T10:00:00Z")
+	assert.Contains(t, text, "Window: 2026-10-02T09:00:00Z to 2026-10-02T10:00:00Z (1h anchored at latest stored telemetry)")
+	assert.Contains(t, text, "Uncovered signals: logs ends at 2026-10-02T07:00:00Z")
+	assert.Contains(t, text, "Services:\n- prod/checkout | 30 spans (2 errors), 8 logs (1 errors), 1 metrics\n- billing |")
+	assert.Contains(t, text, "Recent error logs:\n- log-99 | checkout | ERROR | connection reset by peer | traceId=000000000000000000000000000000a1")
+	assert.LessOrEqual(t, len(text), 2400)
+	assert.NotContains(t, text, ";")
+	assert.NotContains(t, text, "\u2014")
+
+	// signals filter restricts output sections cleanly.
+	logsOnly := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["logs"]}`))
+	assert.False(t, logsOnly.IsError)
+	logsText := textFromCallResult(t, logsOnly)
+	assert.Contains(t, logsText, "Recent error logs:")
+	assert.NotContains(t, logsText, "Recent traces:")
+	assert.NotContains(t, logsText, "Metrics:")
+
+	// Conflicting service and serviceName returns a crisp error.
+	conflict := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"service":"checkout","serviceName":"billing"}`))
+	assert.True(t, conflict.IsError)
+	assert.Contains(t, textFromCallResult(t, conflict), "conflict")
+
+	// Invalid signal entry returns a crisp error.
+	badSignal := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["spans"]}`))
+	assert.True(t, badSignal.IsError)
+	assert.Contains(t, textFromCallResult(t, badSignal), "invalid signals entry")
+}
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(v)

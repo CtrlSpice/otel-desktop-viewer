@@ -7,26 +7,39 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rivo/uniseg"
 )
 
 const (
-	defaultQueryLimit    uint64 = 25
-	maxQueryLimit        uint64 = 500
-	defaultQueryTimeout         = 10 * time.Second
-	defaultMaxQueryBytes        = 64 * 1024
-	maxQueryCellBytes           = 2048
-	defaultDiscoverLimit        = 10
-	maxDiscoverLimit            = 50
-	minServiceFetchLimit        = 50
-	maxRecentErrorTraces        = 5
+	defaultQueryLimit          uint64 = 25
+	maxQueryLimit              uint64 = 500
+	defaultQueryTimeout               = 10 * time.Second
+	defaultMaxQueryBytes              = 64 * 1024
+	maxQueryCellBytes                 = 2048
+	defaultDiscoverLimit              = 10
+	compactDiscoverLimit              = 5
+	compactDiscoverErrorTraces        = 3
+	compactDiscoverErrorLogs          = 5
+	compactDiscoverEvalRuns           = 3
+	maxDiscoverLimit                  = 50
+	minServiceFetchLimit              = 50
+	maxRecentErrorTraces              = 5
+	discoverBoundsSQL                 = "select " +
+		"(select min(start_time)::varchar from spans) as spans_min, " +
+		"(select max(end_time)::varchar from spans) as spans_max, " +
+		"(select min(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar from logs) as logs_min, " +
+		"(select max(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar from logs) as logs_max, " +
+		"(select min(timestamp)::varchar from metric_datapoints) as metrics_min, " +
+		"(select max(timestamp)::varchar from metric_datapoints) as metrics_max"
 )
 
 const (
@@ -190,14 +203,128 @@ func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMe
 	}
 }
 
+type discoverSignalBounds struct {
+	spansMin   uint64
+	spansMax   uint64
+	logsMin    uint64
+	logsMax    uint64
+	metricsMin uint64
+	metricsMax uint64
+	ok         bool
+}
+
+func (b discoverSignalBounds) anchorMax() uint64 {
+	return max(b.spansMax, max(b.logsMax, b.metricsMax))
+}
+
+type discoverServiceSummary struct {
+	ServiceName      string `json:"serviceName"`
+	ServiceNamespace string `json:"serviceNamespace"`
+	SpanCount        uint64 `json:"spanCount"`
+	ErrorSpanCount   uint64 `json:"errorSpanCount"`
+	LogCount         uint64 `json:"logCount"`
+	ErrorLogCount    uint64 `json:"errorLogCount"`
+	MetricCount      uint64 `json:"metricCount"`
+	DataPointCount   uint64 `json:"dataPointCount"`
+}
+
+func parseDiscoverSignals(raw []string) (map[string]bool, error) {
+	if len(raw) == 0 {
+		return map[string]bool{
+			"traces":  true,
+			"logs":    true,
+			"metrics": true,
+			"evals":   true,
+		}, nil
+	}
+	out := make(map[string]bool, 4)
+	for _, s := range raw {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		switch norm {
+		case "traces", "logs", "metrics", "evals":
+			out[norm] = true
+		default:
+			return nil, fmt.Errorf("invalid signals entry %q: expected traces, logs, metrics, or evals", s)
+		}
+	}
+	return out, nil
+}
+
+func fetchDiscoverBounds(ctx context.Context, ds DataSource) discoverSignalBounds {
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+		"sql":   discoverBoundsSQL,
+		"limit": uint64(1),
+	})
+	if err != nil {
+		return discoverSignalBounds{}
+	}
+	res, err := decodeQueryResult(raw)
+	if err != nil || len(res.Rows) != 1 || len(res.Rows[0]) != 6 {
+		return discoverSignalBounds{}
+	}
+	parseCell := func(v any) uint64 {
+		if v == nil {
+			return 0
+		}
+		s := strings.TrimSpace(formatQueryValue(v))
+		ns, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return 0
+		}
+		return ns
+	}
+	return discoverSignalBounds{
+		spansMin:   parseCell(res.Rows[0][0]),
+		spansMax:   parseCell(res.Rows[0][1]),
+		logsMin:    parseCell(res.Rows[0][2]),
+		logsMax:    parseCell(res.Rows[0][3]),
+		metricsMin: parseCell(res.Rows[0][4]),
+		metricsMax: parseCell(res.Rows[0][5]),
+		ok:         true,
+	}
+}
+
+func saturatingSubNs(a, b uint64) uint64 {
+	if a <= b {
+		return 0
+	}
+	return a - b
+}
+
+func formatNsRFC3339(ns uint64) string {
+	if ns == 0 {
+		return ""
+	}
+	return time.Unix(int64(ns/uint64(time.Second)), int64(ns%uint64(time.Second))).UTC().Format(time.RFC3339)
+}
+
+func sqlStringLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func isZeroTraceID(id string) bool {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return true
+	}
+	for i := range len(trimmed) {
+		if trimmed[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
 func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage) *mcp.CallToolResult {
-	const argsHint = `expected optional {"serviceName": "...", "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
+	const argsHint = `expected optional {"serviceName": "...", "service": "...", "signals": ["traces","logs","metrics","evals"], "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
 	var args struct {
-		ServiceName string `json:"serviceName"`
-		StartTime   string `json:"startTime"`
-		EndTime     string `json:"endTime"`
-		Limit       *int   `json:"limit"`
-		ErrorsOnly  bool   `json:"errorsOnly"`
+		ServiceName string   `json:"serviceName"`
+		Service     string   `json:"service"`
+		Signals     []string `json:"signals"`
+		StartTime   string   `json:"startTime"`
+		EndTime     string   `json:"endTime"`
+		Limit       *int     `json:"limit"`
+		ErrorsOnly  bool     `json:"errorsOnly"`
 	}
 	trimmed := bytes.TrimSpace(rawArgs)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -205,6 +332,22 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 			return toolError(fmt.Sprintf("invalid discover_telemetry arguments: %v. Hint: %s", err, argsHint))
 		}
 	}
+
+	svcName := strings.TrimSpace(args.ServiceName)
+	svcAlias := strings.TrimSpace(args.Service)
+	if svcName != "" && svcAlias != "" && !strings.EqualFold(svcName, svcAlias) {
+		return toolError("service and serviceName conflict. Pass only one service filter. Hint: " + argsHint)
+	}
+	serviceName := svcName
+	if serviceName == "" {
+		serviceName = svcAlias
+	}
+
+	signalsEnabled, err := parseDiscoverSignals(args.Signals)
+	if err != nil {
+		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+	}
+	signalsFiltered := len(args.Signals) > 0
 
 	limit := defaultDiscoverLimit
 	if args.Limit != nil {
@@ -226,6 +369,37 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 		return toolError("endTime must be greater than or equal to startTime. Hint: " + argsHint)
 	}
 
+	// Probe exact earliest..latest bounds when available.
+	// Existing minimal mocks that do not stub `query` gracefully fall back to getStats only.
+	bounds := fetchDiscoverBounds(ctx, ds)
+	anchoredWindow := false
+	var corrStartNs, corrEndNs uint64
+	if startStr == "" && endStr == "" && bounds.ok {
+		if anchorMax := bounds.anchorMax(); anchorMax > 0 {
+			anchoredWindow = true
+			corrEndNs = anchorMax
+			corrStartNs = saturatingSubNs(anchorMax, uint64(time.Hour))
+			startStr = strconv.FormatUint(corrStartNs, 10)
+			endStr = strconv.FormatUint(corrEndNs, 10)
+		}
+	}
+
+	traceLimit := limit
+	errTraceCap := maxRecentErrorTraces
+	serviceCap := compactDiscoverLimit
+	errorLogCap := compactDiscoverErrorLogs
+	metricLimit := limit
+	evalLimit := limit
+	if bounds.ok && args.Limit == nil {
+		traceLimit = compactDiscoverLimit
+		errTraceCap = compactDiscoverErrorTraces
+		metricLimit = compactDiscoverLimit
+		evalLimit = compactDiscoverEvalRuns
+	} else if args.Limit != nil {
+		serviceCap = min(limit, 15)
+		errorLogCap = min(limit, 15)
+	}
+
 	var startParam, endParam any
 	if startStr != "" {
 		startParam = startStr
@@ -233,11 +407,17 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	if endStr != "" {
 		endParam = endStr
 	}
+	var evalStartParam, evalEndParam any
+	if !anchoredWindow {
+		evalStartParam = startParam
+		evalEndParam = endParam
+	}
 
-	serviceName := strings.TrimSpace(args.ServiceName)
-	fetchLimit := limit
+	fetchLimit := traceLimit
+	metricFetchLimit := metricLimit
 	if serviceName != "" {
-		fetchLimit = max(limit*4, minServiceFetchLimit)
+		fetchLimit = max(traceLimit*4, minServiceFetchLimit)
+		metricFetchLimit = max(metricLimit*4, minServiceFetchLimit)
 	}
 
 	var b strings.Builder
@@ -259,7 +439,7 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 			if stats.Traces != nil {
 				traceErrorCount = stats.Traces.ErrorCount
 			}
-			writeStatsSection(&b, stats)
+			writeStatsSectionWithBounds(&b, stats, bounds)
 		} else {
 			fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
 			recordErr(decErr)
@@ -274,131 +454,195 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 		}
 	}
 
-	// 2. Recent traces via searchTraceSummaries.
-	b.WriteByte('\n')
-	traceHeading := "Recent traces"
-	if args.ErrorsOnly {
-		traceHeading = "Recent error traces"
-	}
-	if serviceName != "" {
-		fmt.Fprintf(&b, "%s (service: %s):\n", traceHeading, serviceName)
-	} else {
-		fmt.Fprintf(&b, "%s:\n", traceHeading)
-	}
-	traceParams := map[string]any{
-		"startTime": startParam,
-		"endTime":   endParam,
-		"limit":     fetchLimit,
-	}
-	if args.ErrorsOnly {
-		traceParams["query"] = errorSpansQuery()
-	}
-	var shownTraces []discoverTraceSummary
-	traceFetchOK := false
-	traceCount := 0
-	if traceRaw, traceErr := ds.CallRPC(ctx, "searchTraceSummaries", traceParams); traceErr == nil {
-		var traces []discoverTraceSummary
-		if decErr := json.Unmarshal(traceRaw, &traces); decErr == nil {
-			anyOK = true
-			traceFetchOK = true
-			traceCount = len(traces)
-			shownTraces = filterTraces(traces, serviceName, limit)
-			writeTraceRows(&b, shownTraces)
-		} else {
-			fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
-			recordErr(decErr)
+	if anchoredWindow {
+		fmt.Fprintf(&b, "\nWindow: %s to %s (1h anchored at latest stored telemetry)\n",
+			formatNsRFC3339(corrStartNs), formatNsRFC3339(corrEndNs))
+		var uncovered []string
+		if bounds.spansMax > 0 && bounds.spansMax < corrStartNs {
+			uncovered = append(uncovered, fmt.Sprintf("traces ends at %s", formatNsRFC3339(bounds.spansMax)))
 		}
-	} else {
-		if isNotFoundError(traceErr) {
-			anyOK = true
-			b.WriteString("- (none)\n")
-		} else {
-			fmt.Fprintf(&b, "- (unavailable: %v)\n", traceErr)
-			recordErr(traceErr)
+		if bounds.logsMax > 0 && bounds.logsMax < corrStartNs {
+			uncovered = append(uncovered, fmt.Sprintf("logs ends at %s", formatNsRFC3339(bounds.logsMax)))
+		}
+		if bounds.metricsMax > 0 && bounds.metricsMax < corrStartNs {
+			uncovered = append(uncovered, fmt.Sprintf("metrics ends at %s", formatNsRFC3339(bounds.metricsMax)))
+		}
+		if len(uncovered) > 0 {
+			fmt.Fprintf(&b, "Uncovered signals: %s (outside this 1h window, pass startTime and endTime to inspect older data).\n",
+				strings.Join(uncovered, ", "))
 		}
 	}
 
-	// Surface failing traces even when recent traces are all OK.
-	if !args.ErrorsOnly && traceFetchOK && traceCount > 0 && traceErrorCount > 0 && !hasErrorTrace(shownTraces) {
-		errFetchLimit := maxRecentErrorTraces
-		if serviceName != "" {
-			errFetchLimit = max(maxRecentErrorTraces*4, minServiceFetchLimit)
+	// 1b. Services summary (best-effort when query RPC is supported).
+	if bounds.ok {
+		if svcLines := fetchDiscoverServices(ctx, ds, startStr, endStr, serviceName, serviceCap); len(svcLines) > 0 {
+			if serviceName != "" {
+				fmt.Fprintf(&b, "\nServices (service: %s):\n", serviceName)
+			} else {
+				b.WriteString("\nServices:\n")
+			}
+			for _, line := range svcLines {
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
 		}
-		errParams := map[string]any{
+	}
+
+	// 2. Recent traces via searchTraceSummaries.
+	if signalsEnabled["traces"] {
+		b.WriteByte('\n')
+		traceHeading := "Recent traces"
+		if args.ErrorsOnly {
+			traceHeading = "Recent error traces"
+		}
+		if serviceName != "" {
+			fmt.Fprintf(&b, "%s (service: %s):\n", traceHeading, serviceName)
+		} else {
+			fmt.Fprintf(&b, "%s:\n", traceHeading)
+		}
+		traceParams := map[string]any{
 			"startTime": startParam,
 			"endTime":   endParam,
-			"query":     errorSpansQuery(),
-			"limit":     errFetchLimit,
+			"limit":     fetchLimit,
 		}
-		if errRaw, errCall := ds.CallRPC(ctx, "searchTraceSummaries", errParams); errCall == nil {
-			var errTraces []discoverTraceSummary
-			if json.Unmarshal(errRaw, &errTraces) == nil {
-				filteredErrors := filterTraces(errTraces, serviceName, maxRecentErrorTraces)
-				if len(filteredErrors) > 0 {
-					b.WriteByte('\n')
-					if serviceName != "" {
-						fmt.Fprintf(&b, "Recent error traces (service: %s):\n", serviceName)
-					} else {
-						b.WriteString("Recent error traces:\n")
+		if args.ErrorsOnly {
+			traceParams["query"] = errorSpansQuery()
+		}
+		var shownTraces []discoverTraceSummary
+		traceFetchOK := false
+		traceCount := 0
+		if traceRaw, traceErr := ds.CallRPC(ctx, "searchTraceSummaries", traceParams); traceErr == nil {
+			var traces []discoverTraceSummary
+			if decErr := json.Unmarshal(traceRaw, &traces); decErr == nil {
+				anyOK = true
+				traceFetchOK = true
+				traceCount = len(traces)
+				shownTraces = filterTraces(traces, serviceName, traceLimit)
+				writeTraceRows(&b, shownTraces)
+			} else {
+				fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
+				recordErr(decErr)
+			}
+		} else {
+			if isNotFoundError(traceErr) {
+				anyOK = true
+				b.WriteString("- (none)\n")
+			} else {
+				fmt.Fprintf(&b, "- (unavailable: %v)\n", traceErr)
+				recordErr(traceErr)
+			}
+		}
+
+		// Surface failing traces even when recent traces are all OK.
+		if !args.ErrorsOnly && traceFetchOK && traceCount > 0 && traceErrorCount > 0 && !hasErrorTrace(shownTraces) {
+			errFetchLimit := errTraceCap
+			if serviceName != "" {
+				errFetchLimit = max(errTraceCap*4, minServiceFetchLimit)
+			}
+			errParams := map[string]any{
+				"startTime": startParam,
+				"endTime":   endParam,
+				"query":     errorSpansQuery(),
+				"limit":     errFetchLimit,
+			}
+			if errRaw, errCall := ds.CallRPC(ctx, "searchTraceSummaries", errParams); errCall == nil {
+				var errTraces []discoverTraceSummary
+				if json.Unmarshal(errRaw, &errTraces) == nil {
+					filteredErrors := filterTraces(errTraces, serviceName, errTraceCap)
+					if len(filteredErrors) > 0 {
+						b.WriteByte('\n')
+						if serviceName != "" {
+							fmt.Fprintf(&b, "Recent error traces (service: %s):\n", serviceName)
+						} else {
+							b.WriteString("Recent error traces:\n")
+						}
+						writeTraceRows(&b, filteredErrors)
 					}
-					writeTraceRows(&b, filteredErrors)
+				}
+			}
+		}
+	}
+
+	// 2b. Recent error logs (best-effort when query RPC is supported).
+	if signalsEnabled["logs"] && bounds.ok {
+		logLines, logOK := fetchDiscoverErrorLogs(ctx, ds, startStr, endStr, serviceName, errorLogCap)
+		if logOK && (len(logLines) > 0 || signalsFiltered) {
+			if serviceName != "" {
+				fmt.Fprintf(&b, "\nRecent error logs (service: %s):\n", serviceName)
+			} else {
+				b.WriteString("\nRecent error logs:\n")
+			}
+			if len(logLines) == 0 {
+				b.WriteString("- (none)\n")
+			} else {
+				for _, line := range logLines {
+					b.WriteString(line)
+					b.WriteByte('\n')
 				}
 			}
 		}
 	}
 
 	// 3. Metrics via searchMetricSummaries.
-	b.WriteByte('\n')
-	if serviceName != "" {
-		fmt.Fprintf(&b, "Metrics (service: %s):\n", serviceName)
-	} else {
-		b.WriteString("Metrics:\n")
-	}
-	metricParams := map[string]any{
-		"startTime": startParam,
-		"endTime":   endParam,
-		"limit":     fetchLimit,
-	}
-	if metricRaw, metricErr := ds.CallRPC(ctx, "searchMetricSummaries", metricParams); metricErr == nil {
-		var metrics []discoverMetricSummary
-		if decErr := json.Unmarshal(metricRaw, &metrics); decErr == nil {
-			anyOK = true
-			writeMetricSection(&b, metrics, serviceName, limit)
+	if signalsEnabled["metrics"] {
+		b.WriteByte('\n')
+		if serviceName != "" {
+			fmt.Fprintf(&b, "Metrics (service: %s):\n", serviceName)
 		} else {
-			fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
-			recordErr(decErr)
+			b.WriteString("Metrics:\n")
 		}
-	} else {
-		if isNotFoundError(metricErr) {
-			anyOK = true
-			b.WriteString("- (none)\n")
+		metricParams := map[string]any{
+			"startTime": startParam,
+			"endTime":   endParam,
+			"limit":     metricFetchLimit,
+		}
+		if metricRaw, metricErr := ds.CallRPC(ctx, "searchMetricSummaries", metricParams); metricErr == nil {
+			var metrics []discoverMetricSummary
+			if decErr := json.Unmarshal(metricRaw, &metrics); decErr == nil {
+				anyOK = true
+				writeMetricSection(&b, metrics, serviceName, metricLimit)
+			} else {
+				fmt.Fprintf(&b, "- (unavailable: %v)\n", decErr)
+				recordErr(decErr)
+			}
 		} else {
-			fmt.Fprintf(&b, "- (unavailable: %v)\n", metricErr)
-			recordErr(metricErr)
+			if isNotFoundError(metricErr) {
+				anyOK = true
+				b.WriteString("- (none)\n")
+			} else {
+				fmt.Fprintf(&b, "- (unavailable: %v)\n", metricErr)
+				recordErr(metricErr)
+			}
 		}
 	}
 
 	// 4. Evaluation runs via searchEvalRunSummaries (optional section).
-	evalParams := map[string]any{
-		"startTime": startParam,
-		"endTime":   endParam,
-		"limit":     limit,
-	}
-	if evalRaw, evalErr := ds.CallRPC(ctx, "searchEvalRunSummaries", evalParams); evalErr == nil {
-		var runs []discoverEvalRunSummary
-		if decErr := json.Unmarshal(evalRaw, &runs); decErr == nil {
-			anyOK = true
-			if len(runs) > 0 {
-				b.WriteString("\nEvaluation runs:\n")
-				writeEvalSection(&b, runs, limit)
-			}
-		} else {
-			recordErr(decErr)
+	if signalsEnabled["evals"] {
+		evalParams := map[string]any{
+			"startTime": evalStartParam,
+			"endTime":   evalEndParam,
+			"limit":     evalLimit,
 		}
-	} else if !isNotFoundError(evalErr) {
-		recordErr(evalErr)
-	} else {
-		anyOK = true
+		if evalRaw, evalErr := ds.CallRPC(ctx, "searchEvalRunSummaries", evalParams); evalErr == nil {
+			var runs []discoverEvalRunSummary
+			if decErr := json.Unmarshal(evalRaw, &runs); decErr == nil {
+				anyOK = true
+				if len(runs) > 0 || signalsFiltered {
+					b.WriteString("\nEvaluation runs:\n")
+					if len(runs) == 0 {
+						b.WriteString("- (none)\n")
+					} else {
+						writeEvalSection(&b, runs, evalLimit)
+					}
+				}
+			} else {
+				recordErr(decErr)
+			}
+		} else if !isNotFoundError(evalErr) {
+			recordErr(evalErr)
+		} else {
+			anyOK = true
+		}
 	}
 
 	if !anyOK && firstErr != nil {
@@ -414,28 +658,158 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	}
 }
 
-func writeStatsSection(b *strings.Builder, stats discoverStatsPayload) {
-	if stats.Traces != nil {
-		fmt.Fprintf(b, "- traces: %d traces, %d spans, %d errors (%d services)",
-			stats.Traces.TraceCount, stats.Traces.SpanCount, stats.Traces.ErrorCount, stats.Traces.ServiceCount)
-		if latest := formatUnixNanoShort(stats.Traces.LastReceived); latest != "" {
-			fmt.Fprintf(b, ", latest %s", latest)
+func fetchDiscoverServices(ctx context.Context, ds DataSource, startStr, endStr, serviceName string, cap int) []string {
+	var q discovery.Query
+	if startStr != "" {
+		q.StartTime = &startStr
+	}
+	if endStr != "" {
+		q.EndTime = &endStr
+	}
+	if serviceName != "" {
+		q.Service = serviceName
+	}
+	var builder discovery.Builder
+	sqlText := builder.Inline(builder.Services(q))
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+		"sql":   sqlText,
+		"limit": uint64(50),
+	})
+	if err != nil {
+		return nil
+	}
+	res, err := decodeQueryResult(raw)
+	if err != nil || len(res.Rows) == 0 {
+		return nil
+	}
+	services := make([]discoverServiceSummary, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 1 || row[0] == nil {
+			continue
 		}
-		b.WriteByte('\n')
+		entryRaw, err := json.Marshal(row[0])
+		if err != nil {
+			continue
+		}
+		var svc discoverServiceSummary
+		if json.Unmarshal(entryRaw, &svc) != nil {
+			continue
+		}
+		services = append(services, svc)
+	}
+	if len(services) == 0 {
+		return nil
+	}
+	sort.Slice(services, func(i, j int) bool {
+		errI := services[i].ErrorSpanCount + services[i].ErrorLogCount
+		errJ := services[j].ErrorSpanCount + services[j].ErrorLogCount
+		if errI != errJ {
+			return errI > errJ
+		}
+		totI := services[i].SpanCount + services[i].LogCount + services[i].DataPointCount
+		totJ := services[j].SpanCount + services[j].LogCount + services[j].DataPointCount
+		if totI != totJ {
+			return totI > totJ
+		}
+		return services[i].ServiceName < services[j].ServiceName
+	})
+	if len(services) > cap {
+		services = services[:cap]
+	}
+	lines := make([]string, 0, len(services))
+	for _, s := range services {
+		label := strings.TrimSpace(s.ServiceName)
+		if label == "" {
+			label = "(unnamed)"
+		}
+		if ns := strings.TrimSpace(s.ServiceNamespace); ns != "" {
+			label = ns + "/" + label
+		}
+		lines = append(lines, fmt.Sprintf("- %s | %d spans (%d errors), %d logs (%d errors), %d metrics",
+			escapeQueryDisplay(label), s.SpanCount, s.ErrorSpanCount, s.LogCount, s.ErrorLogCount, s.MetricCount))
+	}
+	return lines
+}
+
+func fetchDiscoverErrorLogs(ctx context.Context, ds DataSource, startStr, endStr, serviceName string, cap int) ([]string, bool) {
+	where := []string{"(severity_number >= 17 or upper(severity_text) in ('ERROR', 'FATAL', 'CRITICAL'))"}
+	if startStr != "" {
+		where = append(where, "coalesce(nullif(timestamp, 0), observed_timestamp) >= "+startStr+"::ubigint")
+	}
+	if endStr != "" {
+		where = append(where, "coalesce(nullif(timestamp, 0), observed_timestamp) <= "+endStr+"::ubigint")
+	}
+	if serviceName != "" {
+		where = append(where, "lower(service_name) = lower("+sqlStringLiteral(serviceName)+")")
+	}
+	sqlText := "select id::varchar, service_name, severity_text, coalesce(otel_value_text(body), ''), coalesce(trace_id_wire(trace_id), '') " +
+		"from logs where " + strings.Join(where, " and ") +
+		" order by coalesce(nullif(timestamp, 0), observed_timestamp) desc"
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+		"sql":   sqlText,
+		"limit": uint64(cap),
+	})
+	if err != nil {
+		return nil, false
+	}
+	res, err := decodeQueryResult(raw)
+	if err != nil {
+		return nil, false
+	}
+	lines := make([]string, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) < 5 {
+			continue
+		}
+		id := formatQueryValue(row[0])
+		svc := strings.TrimSpace(formatQueryValue(row[1]))
+		if svc == "" {
+			svc = "unknown"
+		}
+		sev := strings.TrimSpace(formatQueryValue(row[2]))
+		if sev == "" {
+			sev = "ERROR"
+		}
+		body := escapeQueryDisplay(formatQueryValue(row[3]))
+		body = truncateUTF8Bytes(body, 80)
+		traceID := strings.TrimSpace(formatQueryValue(row[4]))
+		parts := []string{id, escapeQueryDisplay(svc), escapeQueryDisplay(sev), body}
+		if !isZeroTraceID(traceID) {
+			parts = append(parts, "traceId="+traceID)
+		}
+		lines = append(lines, "- "+strings.Join(parts, " | "))
+	}
+	return lines, true
+}
+
+func writeStatsSection(b *strings.Builder, stats discoverStatsPayload) {
+	writeStatsSectionWithBounds(b, stats, discoverSignalBounds{})
+}
+
+func writeStatsSectionWithBounds(b *strings.Builder, stats discoverStatsPayload, bounds discoverSignalBounds) {
+	formatSpan := func(minNs, maxNs uint64, fallback *string) string {
+		if minNs > 0 && maxNs > 0 {
+			return fmt.Sprintf(", earliest %s to latest %s", formatNsRFC3339(minNs), formatNsRFC3339(maxNs))
+		}
+		if latest := formatUnixNanoShort(fallback); latest != "" {
+			return fmt.Sprintf(", latest %s", latest)
+		}
+		return ""
+	}
+	if stats.Traces != nil {
+		fmt.Fprintf(b, "- traces: %d traces, %d spans, %d errors (%d services)%s\n",
+			stats.Traces.TraceCount, stats.Traces.SpanCount, stats.Traces.ErrorCount, stats.Traces.ServiceCount,
+			formatSpan(bounds.spansMin, bounds.spansMax, stats.Traces.LastReceived))
 	}
 	if stats.Logs != nil {
-		fmt.Fprintf(b, "- logs: %d logs, %d errors", stats.Logs.LogCount, stats.Logs.ErrorCount)
-		if latest := formatUnixNanoShort(stats.Logs.LastReceived); latest != "" {
-			fmt.Fprintf(b, ", latest %s", latest)
-		}
-		b.WriteByte('\n')
+		fmt.Fprintf(b, "- logs: %d logs, %d errors%s\n",
+			stats.Logs.LogCount, stats.Logs.ErrorCount,
+			formatSpan(bounds.logsMin, bounds.logsMax, stats.Logs.LastReceived))
 	}
 	if stats.Metrics != nil {
-		fmt.Fprintf(b, "- metrics: %d metrics, %d datapoints", stats.Metrics.MetricCount, stats.Metrics.DataPointCount)
-		if latest := formatUnixNanoShort(stats.Metrics.LastReceived); latest != "" {
-			fmt.Fprintf(b, ", latest %s", latest)
-		}
-		b.WriteByte('\n')
+		fmt.Fprintf(b, "- metrics: %d metrics, %d datapoints%s\n",
+			stats.Metrics.MetricCount, stats.Metrics.DataPointCount,
+			formatSpan(bounds.metricsMin, bounds.metricsMax, stats.Metrics.LastReceived))
 	}
 	if stats.Evals != nil && (stats.Evals.RunCount > 0 || stats.Evals.CaseCount > 0 || stats.Evals.ResultCount > 0) {
 		fmt.Fprintf(b, "- evals: %d runs, %d cases", stats.Evals.RunCount, stats.Evals.CaseCount)

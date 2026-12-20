@@ -399,6 +399,12 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
   "additionalProperties": false,
   "properties": {
     "serviceName": { "type": "string" },
+    "service": { "type": "string", "description": "Alias for serviceName." },
+    "signals": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] },
+      "description": "Optional list of signal sections to include. Omit to include all."
+    },
     "startTime": { "type": "string" },
     "endTime": { "type": "string" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
