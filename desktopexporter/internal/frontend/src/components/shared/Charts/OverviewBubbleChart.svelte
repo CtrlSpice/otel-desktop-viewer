@@ -61,6 +61,7 @@
   const PAD_RIGHT = 24
   const TOOLTIP_OFFSET_PX = 12
   const TOOLTIP_MARGIN_PX = 8
+  const AXIS_CORNER_RADIUS_PX = 12
 
   let {
     items,
@@ -412,6 +413,50 @@
   const plotBottomY = $derived(padTop + innerHeight)
   const axisStartX = $derived(isBeeswarm ? 0 : padLeft)
   const brushSurfaceWidth = $derived(isBeeswarm ? effectiveWidth : innerWidth)
+  const axisCornerRadius = $derived(
+    !isBeeswarm
+      ? Math.min(AXIS_CORNER_RADIUS_PX, innerWidth / 2, innerHeight / 2)
+      : 0
+  )
+  const axisFramePath = $derived(
+    !isBeeswarm
+      ? axisCornerRadius > 0
+        ? `M ${padLeft} ${padTop} L ${padLeft} ${plotBottomY - axisCornerRadius} A ${axisCornerRadius} ${axisCornerRadius} 0 0 0 ${padLeft + axisCornerRadius} ${plotBottomY} L ${effectiveWidth} ${plotBottomY}`
+        : `M ${padLeft} ${padTop} L ${padLeft} ${plotBottomY} L ${effectiveWidth} ${plotBottomY}`
+      : ''
+  )
+
+  function horizontalGridStartX(y: number): number {
+    if (
+      isBeeswarm ||
+      axisCornerRadius <= 0 ||
+      y <= plotBottomY - axisCornerRadius
+    ) {
+      return padLeft
+    }
+    const dy = y - (plotBottomY - axisCornerRadius)
+    return (
+      padLeft +
+      axisCornerRadius -
+      Math.sqrt(Math.max(0, axisCornerRadius * axisCornerRadius - dy * dy))
+    )
+  }
+
+  function verticalGridEndY(x: number): number {
+    if (
+      isBeeswarm ||
+      axisCornerRadius <= 0 ||
+      x >= padLeft + axisCornerRadius
+    ) {
+      return plotBottomY
+    }
+    const dx = padLeft + axisCornerRadius - x
+    return (
+      plotBottomY -
+      axisCornerRadius +
+      Math.sqrt(Math.max(0, axisCornerRadius * axisCornerRadius - dx * dx))
+    )
+  }
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
@@ -511,7 +556,7 @@
                 {#each yAxisTicks as tick (tick.y)}
                   {#if tick.y < plotBottomY - 0.5}
                     <line
-                      x1={padLeft}
+                      x1={horizontalGridStartX(tick.y)}
                       x2={effectiveWidth}
                       y1={tick.y}
                       y2={tick.y}
@@ -522,28 +567,34 @@
               {/if}
               {#each categoryLanes as lane (lane.label)}
                 <line
-                  x1={padLeft}
+                  x1={horizontalGridStartX(lane.y)}
                   x2={effectiveWidth}
                   y1={lane.y}
                   y2={lane.y}
                   class="overview-bubble__grid-line overview-bubble__grid-line--lane"
                 />
               {/each}
-              <line
-                x1={axisStartX}
-                x2={effectiveWidth}
-                y1={plotBottomY}
-                y2={plotBottomY}
-                class="overview-bubble__grid-line"
-              />
-              {#each axisTicks as tick (tick.ms)}
+              {#if isBeeswarm}
                 <line
-                  x1={tick.x}
-                  x2={tick.x}
-                  y1={padTop}
+                  x1={axisStartX}
+                  x2={effectiveWidth}
+                  y1={plotBottomY}
                   y2={plotBottomY}
-                  class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
+                  class="overview-bubble__grid-line"
                 />
+              {:else}
+                <path d={axisFramePath} class="overview-bubble__axis-frame" />
+              {/if}
+              {#each axisTicks as tick (tick.ms)}
+                {#if isBeeswarm || tick.x > padLeft + 0.5}
+                  <line
+                    x1={tick.x}
+                    x2={tick.x}
+                    y1={padTop}
+                    y2={verticalGridEndY(tick.x)}
+                    class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
+                  />
+                {/if}
               {/each}
             </g>
 
@@ -850,6 +901,13 @@
 
   .overview-bubble__svg--brushable .overview-bubble__brush-surface {
     cursor: crosshair;
+  }
+
+  .overview-bubble__axis-frame {
+    fill: none;
+    stroke: var(--color-muted);
+    stroke-width: 1;
+    pointer-events: none;
   }
 
   .overview-bubble__grid-line {

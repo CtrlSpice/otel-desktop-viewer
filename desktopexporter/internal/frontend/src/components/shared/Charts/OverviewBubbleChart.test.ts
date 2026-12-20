@@ -227,7 +227,7 @@ describe('OverviewBubbleChart', () => {
     const verticalLines = continuous.container.querySelectorAll(
       '.overview-bubble__grid-line--vertical'
     )
-    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(72)
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBeGreaterThan(72)
   })
 
   it('uses Y-axis gutters, start/end x-tick anchors, lane guides, and category labels in categorical mode', () => {
@@ -282,7 +282,7 @@ describe('OverviewBubbleChart', () => {
     const verticalLines = [
       ...container.querySelectorAll('.overview-bubble__grid-line--vertical'),
     ]
-    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(92)
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBeGreaterThan(92)
     expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(24)
     expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(142)
 
@@ -394,5 +394,144 @@ describe('OverviewBubbleChart', () => {
     await fireEvent.focus(healthyNode)
     expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-content)')
     expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
+  })
+
+  it('renders a rounded bottom-left axis frame and clips corner gridlines in continuous and categorical modes', () => {
+    const continuous = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS.map((item, idx) => ({
+          ...item,
+          yValue: idx === 0 ? 10 : 100,
+        })),
+        mode: 'continuous',
+        height: 82,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        yMin: 0,
+        yMax: 100,
+        formatYTick: value => `${value} ms`,
+      },
+    })
+
+    const continuousFrame = continuous.container.querySelector(
+      '.overview-bubble__axis-frame'
+    )
+    expect(continuousFrame).not.toBeNull()
+    expect(continuousFrame!.getAttribute('d')).toContain('A 10 10 0 0 0')
+    expect(
+      continuous.container.querySelectorAll(
+        '.overview-bubble__grid-line--vertical'
+      ).length
+    ).toBeGreaterThanOrEqual(1)
+    for (const line of continuous.container.querySelectorAll(
+      '.overview-bubble__grid-line--vertical'
+    )) {
+      expect(Number(line.getAttribute('x1'))).toBeGreaterThan(72.5)
+    }
+
+    const continuousFull = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS.map((item, idx) => ({
+          ...item,
+          yValue: idx === 0 ? 10 : 100,
+        })),
+        mode: 'continuous',
+        height: 136,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        yMin: 0,
+        yMax: 100,
+        formatYTick: value => `${value} ms`,
+      },
+    })
+
+    const fullFrame = continuousFull.container.querySelector(
+      '.overview-bubble__axis-frame'
+    )
+    expect(fullFrame).not.toBeNull()
+    expect(fullFrame!.getAttribute('d')).toBe(
+      'M 72 24 L 72 86 A 12 12 0 0 0 84 98 L 560 98'
+    )
+    for (const line of continuousFull.container.querySelectorAll(
+      '.overview-bubble__grid-line--vertical'
+    )) {
+      expect(Number(line.getAttribute('x1'))).toBeGreaterThan(72.5)
+    }
+
+    const categorical = render(OverviewBubbleChart, {
+      props: {
+        mode: 'categorical',
+        categories: ['FATAL', 'ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'],
+        height: 180,
+        items: [
+          {
+            id: 'log-trace',
+            groupKey: 'api',
+            groupLabel: 'api',
+            timeMs: 1_700_000_000_000,
+            count: 5,
+            errorCount: 0,
+            color: 'rgb(0, 128, 255)',
+            yCategory: 'TRACE',
+          },
+        ],
+        legendGroups: [
+          { key: 'api', label: 'api', color: 'rgb(0, 128, 255)', count: 5 },
+        ],
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+      },
+    })
+
+    const categoricalFrame = categorical.container.querySelector(
+      '.overview-bubble__axis-frame'
+    )
+    expect(categoricalFrame).not.toBeNull()
+    expect(categoricalFrame!.getAttribute('d')).toBe(
+      'M 92 24 L 92 130 A 12 12 0 0 0 104 142 L 560 142'
+    )
+    const lanes = categorical.container.querySelectorAll(
+      '.overview-bubble__grid-line--lane'
+    )
+    // TRACE lane sits at y = 24 + 5.5 * (118 / 6) = 132.1667, inside bottom 12px zone (130..142)
+    const traceLaneY = Number(lanes[5]!.getAttribute('y1'))
+    const expectedTraceX1 =
+      92 + 12 - Math.sqrt(12 * 12 - (traceLaneY - 130) * (traceLaneY - 130))
+    expect(traceLaneY).toBeGreaterThan(130)
+    expect(Number(lanes[5]!.getAttribute('x1'))).toBeCloseTo(expectedTraceX1, 3)
+    expect(Number(lanes[0]!.getAttribute('x1'))).toBe(92)
+    for (const line of categorical.container.querySelectorAll(
+      '.overview-bubble__grid-line--vertical'
+    )) {
+      expect(Number(line.getAttribute('x1'))).toBeGreaterThan(92.5)
+    }
+  })
+
+  it('omits the rounded axis frame and keeps the straight baseline in beeswarm mode', () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        mode: 'beeswarm',
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+      },
+    })
+
+    expect(container.querySelector('.overview-bubble__axis-frame')).toBeNull()
+    const horizontalLines = container.querySelectorAll(
+      '.overview-bubble__grid-line:not(.overview-bubble__grid-line--vertical)'
+    )
+    expect(horizontalLines).toHaveLength(2)
+    expect(Number(horizontalLines[1]!.getAttribute('x1'))).toBe(0)
+    expect(Number(horizontalLines[1]!.getAttribute('x2'))).toBe(560)
+    expect(Number(horizontalLines[1]!.getAttribute('y1'))).toBe(112)
+    expect(Number(horizontalLines[1]!.getAttribute('y2'))).toBe(112)
+    const verticalLines = container.querySelectorAll(
+      '.overview-bubble__grid-line--vertical'
+    )
+    expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(24)
   })
 })
