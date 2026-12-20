@@ -191,8 +191,8 @@ describe('OverviewBubbleChart', () => {
       'middle'
     )
     expect(firstTickX).toBe(24)
-    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(10)
-    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(92)
+    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(14)
+    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(112)
   })
 
   it('renders left-gutter Y-axis ticks and horizontal guides only in continuous mode', () => {
@@ -272,19 +272,19 @@ describe('OverviewBubbleChart', () => {
     expect(lanes).toHaveLength(6)
     expect(Number(lanes[0]!.getAttribute('x1'))).toBe(92)
 
-    // innerHeight = 180 - 18 - 30 = 132, bandHeight = 22, ERROR is index 1 -> 18 + 1.5 * 22 = 51
+    // innerHeight = 180 - 24 - 38 = 118, bandHeight = 118 / 6, ERROR is index 1 -> 24 + 1.5 * (118 / 6) = 53.5
     const bubbleCircle = container.querySelector(
       '[data-bubble-id="log-err"] .overview-bubble__circle'
     )!
-    expect(Number(bubbleCircle.getAttribute('cy'))).toBeCloseTo(51, 3)
-    expect(Number(lanes[1]!.getAttribute('y1'))).toBeCloseTo(51, 3)
+    expect(Number(bubbleCircle.getAttribute('cy'))).toBeCloseTo(53.5, 3)
+    expect(Number(lanes[1]!.getAttribute('y1'))).toBeCloseTo(53.5, 3)
 
     const verticalLines = [
       ...container.querySelectorAll('.overview-bubble__grid-line--vertical'),
     ]
     expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(92)
-    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(18)
-    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(150)
+    expect(Number(verticalLines[0]!.getAttribute('y1'))).toBe(24)
+    expect(Number(verticalLines[0]!.getAttribute('y2'))).toBe(142)
 
     const tickLabels = [
       ...container.querySelectorAll('.overview-bubble__tick-label'),
@@ -313,5 +313,55 @@ describe('OverviewBubbleChart', () => {
     expect(
       screen.getByRole('group', { name: 'Metrics activity over time' })
     ).toBe(svg)
+  })
+
+  it('renders a moated orbit error ring on error bubbles and clean stroke on healthy bubbles', async () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+      },
+    })
+
+    const errorNode = container.querySelector('[data-bubble-id="api-1"]')!
+    const errorCircle = errorNode.querySelector('.overview-bubble__circle')!
+    const errorRing = errorNode.querySelector('.overview-bubble__error-ring')!
+    const errorMoat = errorNode.querySelector('.overview-bubble__error-moat')!
+    const errorRadius = Number(errorCircle.getAttribute('r'))
+    expect(Number(errorRing.getAttribute('r'))).toBeCloseTo(
+      errorRadius + 3.5,
+      3
+    )
+    expect(errorRing).toHaveAttribute('stroke', 'var(--color-error)')
+    expect(errorRing).toHaveAttribute('stroke-width', '1.75')
+    expect(errorRing).toHaveAttribute('fill', 'none')
+    expect(Number(errorMoat.getAttribute('r'))).toBeCloseTo(
+      errorRadius + 1.5,
+      3
+    )
+    expect(errorMoat).toHaveAttribute('fill', 'var(--color-base-200)')
+    expect(errorCircle).toHaveAttribute('stroke', 'none')
+    expect(errorCircle).toHaveAttribute('stroke-width', '0')
+    expect(errorCircle).toHaveAttribute('fill-opacity', '0.9')
+
+    await fireEvent.focus(errorNode)
+    expect(errorCircle).toHaveAttribute('stroke', 'var(--color-base-content)')
+    expect(errorCircle).toHaveAttribute('stroke-width', '1.5')
+    expect(errorCircle).toHaveAttribute('fill-opacity', '1')
+    expect(errorRing).toHaveAttribute('stroke', 'var(--color-error)')
+
+    await fireEvent.blur(errorNode)
+    expect(errorCircle).toHaveAttribute('stroke', 'none')
+    expect(errorCircle).toHaveAttribute('stroke-width', '0')
+    expect(errorCircle).toHaveAttribute('fill-opacity', '0.9')
+
+    const healthyNode = container.querySelector('[data-bubble-id="worker-1"]')!
+    const healthyCircle = healthyNode.querySelector('.overview-bubble__circle')!
+    expect(healthyNode.querySelector('.overview-bubble__error-ring')).toBeNull()
+    expect(healthyNode.querySelector('.overview-bubble__error-moat')).toBeNull()
+    expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-200)')
+    expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
   })
 })

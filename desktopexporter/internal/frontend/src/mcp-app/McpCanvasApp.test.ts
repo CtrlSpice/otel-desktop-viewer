@@ -3152,13 +3152,16 @@ describe('McpCanvasApp', () => {
     expect(within(serviceDetail).getByText('checkout')).toBeInTheDocument()
     expect(within(serviceDetail).getByText('· prod')).toBeInTheDocument()
     expect(within(serviceDetail).getByText('Last seen:')).toBeInTheDocument()
-    expect(serviceDetail.textContent).toMatch(/12\s+traces\s+·\s+30\s+spans/)
-    expect(within(serviceDetail).getByText('3 error spans')).toBeInTheDocument()
+    expect(serviceDetail.textContent).toMatch(
+      /12\s+traces\s+·\s+30\s+spans\s+·\s+3\s+errors/
+    )
+    expect(within(serviceDetail).getByText('3 errors')).toBeInTheDocument()
     expect(serviceDetail.textContent).toMatch(
       /4\s+metrics\s+·\s+120\s+data points/
     )
-    expect(serviceDetail.textContent).toMatch(/8\s+logs/)
-    expect(within(serviceDetail).getByText('2 error logs')).toBeInTheDocument()
+    expect(serviceDetail.textContent).toMatch(/8\s+logs\s+·\s+2\s+errors/)
+    expect(within(serviceDetail).getByText('2 errors')).toBeInTheDocument()
+    expect(serviceDetail.querySelector('.service-pill__error-dot')).toBeNull()
 
     // Clicking the error edge swaps docked DetailBubble to connection counts
     const edgeButton = screen.getByRole('button', {
@@ -3175,11 +3178,10 @@ describe('McpCanvasApp', () => {
     expect(within(connDetail).queryByText('Parent service')).toBeNull()
     expect(within(connDetail).queryByText('Child service')).toBeNull()
     expect(connDetail.textContent).toMatch(
-      /10\s+traces\s+·\s+18\s+parent-child spans/
+      /10\s+traces\s+·\s+18\s+parent-child spans\s+·\s+2\s+errors/
     )
-    expect(
-      within(connDetail).getByText('2 error child spans')
-    ).toBeInTheDocument()
+    expect(within(connDetail).getByText('2 errors')).toBeInTheDocument()
+    expect(connDetail.querySelector('.service-pill__error-dot')).toBeNull()
 
     await fireEvent.click(
       within(connDetail).getByRole('button', { name: 'Add selection to chat' })

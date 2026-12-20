@@ -640,8 +640,8 @@
       format: bucketLabelForKey,
       labelProps: {
         x: chartContext?.xRange[1],
-        y: chartContext?.yRange[0],
-        dy: -8,
+        y: (chartContext?.yRange[0] ?? 0) + chartPadding.bottom - 4,
+        dy: 0,
         textAnchor: 'end' as const,
         verticalAnchor: 'end' as const,
       },

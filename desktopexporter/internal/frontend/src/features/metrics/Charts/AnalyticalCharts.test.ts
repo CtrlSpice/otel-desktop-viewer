@@ -1060,6 +1060,39 @@ describe('HistogramChart keyboard model', () => {
     expect(context.heatmapColumnStartNs).toBeNull()
     expect(context.selectionSource).toBe('detail')
   })
+
+  it('positions the x-axis value label in the bottom gutter below the bars', async () => {
+    const datapoint = histogramDatapoint(
+      'axis-label-placement',
+      [10, 50, 500, 1000],
+      [2, 5, 8, 4, 1]
+    )
+    renderChart(
+      HistogramChart,
+      {
+        datapoint: histogramDatapointToChartDatapoint(datapoint),
+        unit: 'ms',
+      },
+      metricWithDatapoints('Histogram', [datapoint])
+    )
+    await tick()
+
+    const xLabel = [
+      ...document.querySelectorAll('.placement-bottom .lc-axis-label'),
+    ].find(el => el.textContent?.includes('value (ms)'))
+    expect(xLabel).toBeTruthy()
+    const bars = [...document.querySelectorAll('.histogram-bar__fill')]
+    expect(bars.length).toBeGreaterThan(0)
+    const maxBarBottom = Math.max(
+      ...bars.map(
+        bar =>
+          Number(bar.getAttribute('y')) + Number(bar.getAttribute('height'))
+      )
+    )
+    const labelY = Number(xLabel!.getAttribute('y'))
+    expect(labelY).toBeGreaterThan(maxBarBottom)
+    expect(labelY).toBeCloseTo(maxBarBottom + chartPadding.bottom - 4, 0)
+  })
 })
 
 describe('histogram source contributions', () => {

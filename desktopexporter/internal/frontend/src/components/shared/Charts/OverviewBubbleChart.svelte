@@ -48,12 +48,12 @@
   }
 
   const MIN_BRUSH_DRAG_PX = 4
-  const DEFAULT_HEIGHT = 116
+  const DEFAULT_HEIGHT = 136
   const DEFAULT_WIDTH = 560
-  const PAD_TOP_BEESWARM = 10
-  const PAD_TOP_Y_AXIS = 18
+  const PAD_TOP_BEESWARM = 14
+  const PAD_TOP_Y_AXIS = 24
   const PAD_BOTTOM_BEESWARM = 24
-  const PAD_BOTTOM_Y_AXIS = 30
+  const PAD_BOTTOM_Y_AXIS = 38
   const PAD_LEFT_BEESWARM = 24
   const PAD_LEFT_Y_AXIS = 72
   const PAD_LEFT_CATEGORICAL = 92
@@ -608,18 +608,41 @@
                     stroke="none"
                     class="overview-bubble__hit"
                   />
+                  {#if hasError}
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={bubble.r + 3.5}
+                      fill="none"
+                      stroke="var(--color-error)"
+                      stroke-width="1.75"
+                      class="overview-bubble__error-ring"
+                      aria-hidden="true"
+                    />
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={bubble.r + 1.5}
+                      fill="var(--color-base-200)"
+                      stroke="none"
+                      class="overview-bubble__error-moat"
+                      aria-hidden="true"
+                    />
+                  {/if}
                   <circle
                     cx={bubble.cx}
                     cy={bubble.cy}
                     r={bubble.r}
                     fill={bubble.datum.color}
-                    fill-opacity={isActive ? 1 : 0.88}
+                    fill-opacity={isActive ? 1 : 0.9}
                     stroke={hasError
-                      ? 'var(--color-error)'
+                      ? isActive
+                        ? 'var(--color-base-content)'
+                        : 'none'
                       : isActive
                         ? 'var(--color-base-content)'
                         : 'var(--color-base-200)'}
-                    stroke-width={hasError ? 2 : 1.5}
+                    stroke-width={hasError ? (isActive ? 1.5 : 0) : 1.5}
                     class="overview-bubble__circle"
                   />
                 </g>
@@ -841,6 +864,11 @@
   .overview-bubble__node:focus-visible .overview-bubble__circle {
     stroke: var(--color-primary);
     stroke-width: 2;
+  }
+
+  .overview-bubble__error-ring,
+  .overview-bubble__error-moat {
+    pointer-events: none;
   }
 
   .overview-bubble__circle {

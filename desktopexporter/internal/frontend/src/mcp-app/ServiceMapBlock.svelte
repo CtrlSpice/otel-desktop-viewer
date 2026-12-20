@@ -757,21 +757,13 @@
                 </span>{' '}
                 <span class="text-subtle">
                   {s.spanCount === 1 ? 'span' : 'spans'}
-                </span>
-              </span>
-              {#if s.errorSpanCount > 0}
-                <span class="mcp-service-signal__errors">
-                  <span class="service-pill__error-dot" aria-hidden="true"
-                  ></span>
-                  <span class="text-error">
+                </span>{#if s.errorSpanCount > 0}<span class="text-subtle">
+                    {' '}·{' '}
+                  </span><span class="text-error">
                     {s.errorSpanCount.toLocaleString()}
-                    {s.errorSpanCount === 1 ? 'error span' : 'error spans'}
-                  </span>
-                </span>
-              {:else}
-                <span class="mcp-service-signal__empty" aria-hidden="true"
-                ></span>
-              {/if}
+                    {s.errorSpanCount === 1 ? 'error' : 'errors'}
+                  </span>{/if}
+              </span>
 
               <HugeiconsIcon
                 icon={ChartHistogramIcon}
@@ -802,7 +794,6 @@
                   {s.dataPointCount === 1 ? 'data point' : 'data points'}
                 </span>
               </span>
-              <span class="mcp-service-signal__empty" aria-hidden="true"></span>
 
               <LogIcon class="size-4 shrink-0 text-subtle" aria-hidden="true" />
               <span class="min-w-0">
@@ -813,21 +804,13 @@
                 </span>{' '}
                 <span class="text-subtle">
                   {s.logCount === 1 ? 'log' : 'logs'}
-                </span>
-              </span>
-              {#if s.errorLogCount > 0}
-                <span class="mcp-service-signal__errors">
-                  <span class="service-pill__error-dot" aria-hidden="true"
-                  ></span>
-                  <span class="text-error">
+                </span>{#if s.errorLogCount > 0}<span class="text-subtle">
+                    {' '}·{' '}
+                  </span><span class="text-error">
                     {s.errorLogCount.toLocaleString()}
-                    {s.errorLogCount === 1 ? 'error log' : 'error logs'}
-                  </span>
-                </span>
-              {:else}
-                <span class="mcp-service-signal__empty" aria-hidden="true"
-                ></span>
-              {/if}
+                    {s.errorLogCount === 1 ? 'error' : 'errors'}
+                  </span>{/if}
+              </span>
             </div>
           {:else}
             {@const edge = selected.connection}
@@ -907,23 +890,13 @@
                   {edge.spanCount === 1
                     ? 'parent-child span'
                     : 'parent-child spans'}
-                </span>
-              </span>
-              {#if edge.errorSpanCount > 0}
-                <span class="mcp-service-signal__errors">
-                  <span class="service-pill__error-dot" aria-hidden="true"
-                  ></span>
-                  <span class="text-error">
+                </span>{#if edge.errorSpanCount > 0}<span class="text-subtle">
+                    {' '}·{' '}
+                  </span><span class="text-error">
                     {edge.errorSpanCount.toLocaleString()}
-                    {edge.errorSpanCount === 1
-                      ? 'error child span'
-                      : 'error child spans'}
-                  </span>
-                </span>
-              {:else}
-                <span class="mcp-service-signal__empty" aria-hidden="true"
-                ></span>
-              {/if}
+                    {edge.errorSpanCount === 1 ? 'error' : 'errors'}
+                  </span>{/if}
+              </span>
             </div>
           {/if}
         </div>
@@ -976,32 +949,14 @@
   .mcp-service-signals {
     @apply grid max-w-full items-center text-sm font-normal tabular-nums;
     width: fit-content;
-    grid-template-columns: 1rem max-content max-content;
+    grid-template-columns: 1rem minmax(0, 1fr);
     column-gap: 0.5rem;
     row-gap: 0.375rem;
-  }
-
-  .mcp-service-signal__errors {
-    @apply inline-flex items-center gap-1.5;
-    padding-inline-start: 0.75rem;
   }
 
   @container header (width < 34rem) {
     .mcp-service-identity__time {
       padding-inline-start: 1.5rem;
-    }
-
-    .mcp-service-signals {
-      grid-template-columns: 1rem minmax(0, 1fr);
-    }
-
-    .mcp-service-signal__errors {
-      grid-column: 2;
-      padding-inline-start: 0;
-    }
-
-    .mcp-service-signal__empty {
-      display: none;
     }
   }
 

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  OVERVIEW_ERROR_RING_EXTENT,
+  OVERVIEW_MAX_BUBBLE_RADIUS,
+  OVERVIEW_MIN_BUBBLE_RADIUS,
+  OVERVIEW_RADIUS_SCALE_FLOOR,
   layoutOverviewBubbles,
   nsStringToMs,
   overviewBubbleRadius,
@@ -11,68 +15,89 @@ describe('overview-bubble-layout', () => {
     expect(nsStringToMs('1700000000123456789')).toBe(1700000000123)
   })
 
-  it('scales radii sublinearly with log1p counts', () => {
-    const one = overviewBubbleRadius(1, 500)
-    const ten = overviewBubbleRadius(10, 500)
-    const max = overviewBubbleRadius(500, 500)
-    expect(one).toBeGreaterThan(4)
-    expect(ten).toBeGreaterThan(one)
-    expect(max).toBe(15)
-    expect(overviewBubbleRadius(0, 500)).toBe(4)
+  it('scales radii with single-stage sqrt anchored at count = 1 and a scale floor', () => {
+    expect(OVERVIEW_RADIUS_SCALE_FLOOR).toBe(10)
+    expect(OVERVIEW_ERROR_RING_EXTENT).toBe(4.5)
+
+    expect(overviewBubbleRadius(0, 25)).toBe(OVERVIEW_MIN_BUBBLE_RADIUS)
+    expect(overviewBubbleRadius(1, 25)).toBe(OVERVIEW_MIN_BUBBLE_RADIUS)
+    expect(overviewBubbleRadius(1, 5)).toBe(OVERVIEW_MIN_BUBBLE_RADIUS)
+
+    // maxCount below floor scales against OVERVIEW_RADIUS_SCALE_FLOOR (10).
+    expect(overviewBubbleRadius(5, 5)).toBeCloseTo(
+      OVERVIEW_MIN_BUBBLE_RADIUS +
+        Math.sqrt(4 / 9) *
+          (OVERVIEW_MAX_BUBBLE_RADIUS - OVERVIEW_MIN_BUBBLE_RADIUS),
+      5
+    )
+
+    const one = overviewBubbleRadius(1, 25)
+    const five = overviewBubbleRadius(5, 25)
+    const nine = overviewBubbleRadius(9, 25)
+    const max = overviewBubbleRadius(25, 25)
+    expect(five).toBeGreaterThan(one)
+    expect(nine).toBeGreaterThan(five)
+    expect(max).toBe(OVERVIEW_MAX_BUBBLE_RADIUS)
+    expect(max - nine).toBeGreaterThan(0)
+    expect(five - one).toBeGreaterThan(nine - five)
   })
 
-  it('dodges overlapping bubbles deterministically in beeswarm mode', () => {
+  it('dodges stacked error bubbles cleanly inside default beeswarm height without ring overlap', () => {
     const items = [
       {
-        id: 'a',
-        groupKey: 'api',
-        groupLabel: 'api',
+        id: 'checkout',
+        groupKey: 'checkout',
+        groupLabel: 'checkout',
         timeMs: 1000,
-        count: 10,
-        errorCount: 0,
-        color: '#fff',
+        count: 25,
+        errorCount: 3,
+        color: '#8274f7',
       },
       {
-        id: 'b',
-        groupKey: 'web',
-        groupLabel: 'web',
-        timeMs: 1000,
-        count: 10,
-        errorCount: 1,
-        color: '#f00',
-      },
-      {
-        id: 'c',
-        groupKey: 'db',
-        groupLabel: 'db',
+        id: 'postgres',
+        groupKey: 'postgres',
+        groupLabel: 'postgres',
         timeMs: 1000,
         count: 5,
-        errorCount: 0,
-        color: '#0f0',
+        errorCount: 1,
+        color: '#ffa815',
       },
     ]
+    const padTop = 14
+    const padBottom = 24
+    const height = 136
     const first = layoutOverviewBubbles(items, {
       mode: 'beeswarm',
       width: 400,
-      height: 140,
+      height,
       startMs: 0,
       endMs: 2000,
+      padTop,
+      padBottom,
     })
     const second = layoutOverviewBubbles(items, {
       mode: 'beeswarm',
       width: 400,
-      height: 140,
+      height,
       startMs: 0,
       endMs: 2000,
+      padTop,
+      padBottom,
     })
     expect(first).toEqual(second)
-    expect(first).toHaveLength(3)
+    expect(first).toHaveLength(2)
     for (let i = 0; i < first.length; i += 1) {
+      const a = first[i]!
+      const aVisual =
+        a.r + (a.datum.errorCount > 0 ? OVERVIEW_ERROR_RING_EXTENT : 0)
+      expect(a.cy - aVisual).toBeGreaterThanOrEqual(padTop)
+      expect(a.cy + aVisual).toBeLessThanOrEqual(height - padBottom)
       for (let j = i + 1; j < first.length; j += 1) {
-        const a = first[i]!
         const b = first[j]!
+        const bVisual =
+          b.r + (b.datum.errorCount > 0 ? OVERVIEW_ERROR_RING_EXTENT : 0)
         const dist = Math.hypot(a.cx - b.cx, a.cy - b.cy)
-        expect(dist).toBeGreaterThanOrEqual(a.r + b.r)
+        expect(dist).toBeGreaterThanOrEqual(aVisual + bVisual + 2)
       }
     }
   })
