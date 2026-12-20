@@ -873,6 +873,9 @@ func normalizeTimestampBound(raw string) (string, uint64, error) {
 	if err != nil {
 		return "", 0, fmt.Errorf("must be unsigned Unix nanoseconds or RFC3339 timestamp: %w", err)
 	}
+	if t.Year() < 1678 || t.Year() > 2261 {
+		return "", 0, errors.New("timestamp must be between years 1678 and 2261")
+	}
 	ns := t.UnixNano()
 	if ns < 0 {
 		return "", 0, errors.New("timestamp must not be before Unix epoch")

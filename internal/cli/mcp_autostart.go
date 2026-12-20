@@ -244,9 +244,11 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 			return "", fmt.Errorf("background viewer exited before ready: %v", waitErr)
 		case <-ctx.Done():
 			_ = child.Process.Kill()
+			<-exitedCh
 			return "", ctx.Err()
 		case <-deadline.C:
 			_ = child.Process.Kill()
+			<-exitedCh
 			tail := readLogTail(logPath, mcpLogTailMaxBytes)
 			if tail != "" {
 				return "", fmt.Errorf("timed out waiting for background viewer at %s: %s", targetURL, tail)
@@ -271,15 +273,16 @@ func resolveMCPAppDataDir(settingsPath string) (string, string, error) {
 
 func buildChildEnv(appDataDir string) []string {
 	prefixWatch := "OTEL_DESKTOP_WATCH_STDIN="
-	prefixData := settings.AppDataDirEnv + "="
+	prefixData := strings.ToUpper(settings.AppDataDirEnv) + "="
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, prefixWatch) || strings.HasPrefix(kv, prefixData) {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, prefixWatch) || strings.HasPrefix(upper, prefixData) {
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, prefixData+appDataDir)
+	env = append(env, settings.AppDataDirEnv+"="+appDataDir)
 	return env
 }
 

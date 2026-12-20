@@ -44,8 +44,26 @@ func canonicalStoragePath(p string) (string, error) {
 	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = filepath.Clean(resolved)
-	} else if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(abs)); perr == nil {
-		abs = filepath.Clean(filepath.Join(parentResolved, filepath.Base(abs)))
+	} else {
+		// Walk upward until an existing ancestor resolves symlinks (e.g. /var -> /private/var on macOS).
+		cur := abs
+		var missing []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			missing = append(missing, filepath.Base(cur))
+			cur = parent
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				joined := resolved
+				for i := len(missing) - 1; i >= 0; i-- {
+					joined = filepath.Join(joined, missing[i])
+				}
+				abs = filepath.Clean(joined)
+				break
+			}
+		}
 	}
 	if runtime.GOOS == "windows" {
 		abs = strings.ToLower(abs)

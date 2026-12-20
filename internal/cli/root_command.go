@@ -290,7 +290,7 @@ func unknownFlagHint(cmdName, errMsg string) string {
 	case "metrics":
 		switch flag {
 		case "where", "label", "tag", "attr", "attribute", "filter", "app":
-			return "Hint: 'otel-desktop-viewer metrics' filters by --service, --name, or --type. Use 'otel-desktop-viewer metric <name> --where <key>=<value>' to filter series attributes."
+			return "Hint: 'otel-desktop-viewer metrics' filters by --service or --name. Use 'otel-desktop-viewer metric <name> --where <key>=<value>' to filter series attributes."
 		}
 	case "metric":
 		switch flag {

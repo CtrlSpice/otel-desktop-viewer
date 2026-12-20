@@ -309,5 +309,5 @@ jobs:
           retention-days: 7
 
       - name: Fail run if any drift check failed
-        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success')
+        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success' || steps.skills.outcome != 'success')
         run: exit 1

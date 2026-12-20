@@ -700,7 +700,7 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 		},
 		{
 			args:     []string{"metrics", "--where", "service.name=checkout"},
-			wantHint: "Hint: 'otel-desktop-viewer metrics' filters by --service, --name, or --type",
+			wantHint: "Hint: 'otel-desktop-viewer metrics' filters by --service or --name",
 		},
 		{
 			args:     []string{"metric", "http.requests", "--service-name", "checkout"},

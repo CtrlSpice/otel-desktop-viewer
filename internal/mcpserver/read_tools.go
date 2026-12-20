@@ -770,8 +770,8 @@ func fetchDiscoverErrorLogs(ctx context.Context, ds DataSource, startStr, endStr
 		if sev == "" {
 			sev = "ERROR"
 		}
-		body := escapeQueryDisplay(formatQueryValue(row[3]))
-		body = truncateUTF8Bytes(body, 80)
+		body := truncateUTF8Bytes(formatQueryValue(row[3]), 80)
+		body = escapeQueryDisplay(body)
 		traceID := strings.TrimSpace(formatQueryValue(row[4]))
 		parts := []string{id, escapeQueryDisplay(svc), escapeQueryDisplay(sev), body}
 		if !isZeroTraceID(traceID) {
@@ -1133,8 +1133,8 @@ func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
 			if columnIndex < len(row) && row[columnIndex] != nil {
 				value = formatQueryValue(row[columnIndex])
 			}
-			value = escapeQueryDisplay(value)
 			value = truncateUTF8Bytes(value, maxQueryCellBytes)
+			value = escapeQueryDisplay(value)
 			rows[rowIndex][columnIndex] = value
 			widths[columnIndex] = max(widths[columnIndex], uniseg.StringWidth(value))
 		}

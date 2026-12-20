@@ -1252,11 +1252,32 @@ func (r *Resolver) resolveServiceMap(
 			addNode(m)
 		}
 		for _, m := range matches {
+			if !selectedSet[m.ServiceIdentity] {
+				continue
+			}
 			for _, edge := range fetchConnections(m.ServiceIdentity) {
-				if addNode(edge.Source) && addNode(edge.Target) {
-					key := edge.Source.ServiceIdentity + "\x00" + edge.Target.ServiceIdentity
-					edgeMap[key] = edge
+				if !selectedSet[edge.Source.ServiceIdentity] && !selectedSet[edge.Target.ServiceIdentity] {
+					continue
 				}
+				srcAdded := selectedSet[edge.Source.ServiceIdentity]
+				dstAdded := selectedSet[edge.Target.ServiceIdentity]
+				if !srcAdded && !dstAdded {
+					continue
+				}
+				needed := 0
+				if !srcAdded {
+					needed++
+				}
+				if !dstAdded {
+					needed++
+				}
+				if len(selected)+needed > maxNodes {
+					continue
+				}
+				addNode(edge.Source)
+				addNode(edge.Target)
+				key := edge.Source.ServiceIdentity + "\x00" + edge.Target.ServiceIdentity
+				edgeMap[key] = edge
 			}
 		}
 	} else {
