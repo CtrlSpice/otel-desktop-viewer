@@ -3148,14 +3148,17 @@ describe('McpCanvasApp', () => {
     const serviceDetail = screen.getByRole('region', {
       name: 'Selected service details',
     })
-    expect(within(serviceDetail).getByText('Traces')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Spans')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Error spans')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Logs')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Error logs')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Metrics')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('Data points')).toBeInTheDocument()
-    expect(within(serviceDetail).getByText('120')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Service')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('checkout')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('· prod')).toBeInTheDocument()
+    expect(within(serviceDetail).getByText('Last seen:')).toBeInTheDocument()
+    expect(serviceDetail.textContent).toMatch(/12\s+traces\s+·\s+30\s+spans/)
+    expect(within(serviceDetail).getByText('3 error spans')).toBeInTheDocument()
+    expect(serviceDetail.textContent).toMatch(
+      /4\s+metrics\s+·\s+120\s+data points/
+    )
+    expect(serviceDetail.textContent).toMatch(/8\s+logs/)
+    expect(within(serviceDetail).getByText('2 error logs')).toBeInTheDocument()
 
     // Clicking the error edge swaps docked DetailBubble to connection counts
     const edgeButton = screen.getByRole('button', {
@@ -3165,21 +3168,18 @@ describe('McpCanvasApp', () => {
     const connDetail = await screen.findByRole('region', {
       name: 'Selected connection details',
     })
+    expect(within(connDetail).getByText('Connection')).toBeInTheDocument()
+    expect(within(connDetail).getByText('checkout')).toBeInTheDocument()
+    expect(within(connDetail).getByText('payments')).toBeInTheDocument()
+    expect(within(connDetail).getByText('→')).toBeInTheDocument()
+    expect(within(connDetail).queryByText('Parent service')).toBeNull()
+    expect(within(connDetail).queryByText('Child service')).toBeNull()
+    expect(connDetail.textContent).toMatch(
+      /10\s+traces\s+·\s+18\s+parent-child spans/
+    )
     expect(
-      within(connDetail).getByText('checkout → payments')
+      within(connDetail).getByText('2 error child spans')
     ).toBeInTheDocument()
-    expect(within(connDetail).getByText('Parent service')).toBeInTheDocument()
-    expect(within(connDetail).getByText('Child service')).toBeInTheDocument()
-    expect(
-      within(connDetail).getByText('Parent-child spans')
-    ).toBeInTheDocument()
-    expect(within(connDetail).getByText('18')).toBeInTheDocument()
-    expect(within(connDetail).getByText('Traces')).toBeInTheDocument()
-    expect(within(connDetail).getByText('10')).toBeInTheDocument()
-    expect(
-      within(connDetail).getByText('Error child spans')
-    ).toBeInTheDocument()
-    expect(within(connDetail).getByText('2')).toBeInTheDocument()
 
     await fireEvent.click(
       within(connDetail).getByRole('button', { name: 'Add selection to chat' })

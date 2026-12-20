@@ -3,13 +3,17 @@
   import { Chart, Svg, type ChartState } from 'layerchart'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
+    BarChartHorizontalIcon,
     BubbleChatAddIcon,
     BubbleChatDoneIcon,
     Cancel01Icon,
     CenterFocusIcon,
+    ChartHistogramIcon,
     Structure01Icon,
     Structure04Icon,
   } from '@hugeicons/core-free-icons'
+  import { LogIcon } from '@/icons'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import ServiceMapLayout from '@/features/home/Map/ServiceMapLayout.svelte'
@@ -312,18 +316,14 @@
   }
 </script>
 
-{#snippet selectedServiceDot()}
-  {#if selected?.kind === 'service'}
-    <span
-      class="mcp-service-map__dot"
-      style:background-color={traceServiceColor(
-        selected.service.serviceName,
-        themeSignal.value,
-        selected.service.serviceColorKey
-      )}
-      aria-hidden="true"
-    ></span>
-  {/if}
+{#snippet detailBubbleIcon()}
+  <HugeiconsIcon
+    icon={Structure04Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
 {/snippet}
 
 <div class="mcp-service-map-block">
@@ -634,18 +634,9 @@
         : 'Selected connection details'}
     >
       <DetailBubble
-        label={selected.kind === 'service'
-          ? displayServiceName(selected.service)
-          : `${displayServiceName(selected.connection.source)} → ${displayServiceName(selected.connection.target)}`}
-        icon={selected.kind === 'service' ? selectedServiceDot : undefined}
+        label={selected.kind === 'service' ? 'Service' : 'Connection'}
+        icon={detailBubbleIcon}
       >
-        {#snippet labelSuffix()}
-          {#if selected?.kind === 'service' && selected.service.serviceNamespace}
-            <span class="text-subtle">
-              · {selected.service.serviceNamespace}
-            </span>
-          {/if}
-        {/snippet}
         {#snippet action()}
           <div
             class="header-icon-controls"
@@ -707,84 +698,232 @@
         >
           {#if selected.kind === 'service'}
             {@const s = selected.service}
-            {@const serviceStats = [
-              { label: 'Traces', value: s.traceCount, isError: false },
-              { label: 'Spans', value: s.spanCount, isError: false },
-              {
-                label: 'Error spans',
-                value: s.errorSpanCount,
-                isError: s.errorSpanCount > 0,
-              },
-              { label: 'Logs', value: s.logCount, isError: false },
-              {
-                label: 'Error logs',
-                value: s.errorLogCount,
-                isError: s.errorLogCount > 0,
-              },
-              { label: 'Metrics', value: s.metricCount, isError: false },
-              {
-                label: 'Data points',
-                value: s.dataPointCount,
-                isError: false,
-              },
-            ]}
-            <div class="mcp-service-map__stats">
-              {#each serviceStats as stat (stat.label)}
-                <span class="inline-flex items-center gap-1.5">
-                  {#if stat.isError}
-                    <span class="service-pill__error-dot" aria-hidden="true"
-                    ></span>
-                  {/if}
-                  <span class="text-subtle">{stat.label}</span>
+            {@const dotColor = traceServiceColor(
+              s.serviceName,
+              themeSignal.value,
+              s.serviceColorKey
+            )}
+            <div class="mcp-service-identity">
+              <div class="mcp-service-identity__main">
+                <span class="mcp-service-gutter">
                   <span
-                    class={stat.isError ? 'text-error' : 'text-base-content'}
-                  >
-                    {stat.value.toLocaleString()}
+                    class="mcp-service-map__dot"
+                    style:background-color={dotColor}
+                    aria-hidden="true"
+                  ></span>
+                </span>
+                <span class="text-card-title font-normal text-base-content">
+                  {displayServiceName(s)}
+                </span>
+                {#if s.serviceNamespace}
+                  <span class="text-sm text-subtle">
+                    · {s.serviceNamespace}
+                  </span>
+                {/if}
+              </div>
+              {#if s.lastSeen && s.lastSeen !== '0' && /^\d+$/.test(s.lastSeen)}
+                <div
+                  class="mcp-service-identity__time shrink-0 text-sm text-subtle tabular-nums"
+                >
+                  <SignalDate
+                    label="Last seen"
+                    timestamp={BigInt(s.lastSeen)}
+                  />
+                </div>
+              {/if}
+            </div>
+
+            <div class="mcp-service-signals">
+              <HugeiconsIcon
+                icon={BarChartHorizontalIcon}
+                size={16}
+                strokeWidth={1.5}
+                class="shrink-0 text-subtle"
+                aria-hidden="true"
+              />
+              <span class="min-w-0">
+                <span
+                  class={s.traceCount > 0 ? 'text-base-content' : 'text-subtle'}
+                >
+                  {s.traceCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {s.traceCount === 1 ? 'trace' : 'traces'} ·
+                </span>{' '}
+                <span
+                  class={s.spanCount > 0 ? 'text-base-content' : 'text-subtle'}
+                >
+                  {s.spanCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {s.spanCount === 1 ? 'span' : 'spans'}
+                </span>
+              </span>
+              {#if s.errorSpanCount > 0}
+                <span class="mcp-service-signal__errors">
+                  <span class="service-pill__error-dot" aria-hidden="true"
+                  ></span>
+                  <span class="text-error">
+                    {s.errorSpanCount.toLocaleString()}
+                    {s.errorSpanCount === 1 ? 'error span' : 'error spans'}
                   </span>
                 </span>
-              {/each}
+              {:else}
+                <span class="mcp-service-signal__empty" aria-hidden="true"
+                ></span>
+              {/if}
+
+              <HugeiconsIcon
+                icon={ChartHistogramIcon}
+                size={16}
+                strokeWidth={1.5}
+                class="shrink-0 text-subtle"
+                aria-hidden="true"
+              />
+              <span class="min-w-0">
+                <span
+                  class={s.metricCount > 0
+                    ? 'text-base-content'
+                    : 'text-subtle'}
+                >
+                  {s.metricCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {s.metricCount === 1 ? 'metric' : 'metrics'} ·
+                </span>{' '}
+                <span
+                  class={s.dataPointCount > 0
+                    ? 'text-base-content'
+                    : 'text-subtle'}
+                >
+                  {s.dataPointCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {s.dataPointCount === 1 ? 'data point' : 'data points'}
+                </span>
+              </span>
+              <span class="mcp-service-signal__empty" aria-hidden="true"></span>
+
+              <LogIcon class="size-4 shrink-0 text-subtle" aria-hidden="true" />
+              <span class="min-w-0">
+                <span
+                  class={s.logCount > 0 ? 'text-base-content' : 'text-subtle'}
+                >
+                  {s.logCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {s.logCount === 1 ? 'log' : 'logs'}
+                </span>
+              </span>
+              {#if s.errorLogCount > 0}
+                <span class="mcp-service-signal__errors">
+                  <span class="service-pill__error-dot" aria-hidden="true"
+                  ></span>
+                  <span class="text-error">
+                    {s.errorLogCount.toLocaleString()}
+                    {s.errorLogCount === 1 ? 'error log' : 'error logs'}
+                  </span>
+                </span>
+              {:else}
+                <span class="mcp-service-signal__empty" aria-hidden="true"
+                ></span>
+              {/if}
             </div>
           {:else}
             {@const edge = selected.connection}
-            <div class="mcp-service-map__stats">
-              <span class="inline-flex items-baseline gap-1.5">
-                <span class="text-subtle">Parent service</span>
-                <span class="text-base-content">
-                  {fullServiceName(edge.source)}
+            {@const sourceColor = traceServiceColor(
+              edge.source.serviceName,
+              themeSignal.value,
+              edge.source.serviceColorKey
+            )}
+            {@const targetColor = traceServiceColor(
+              edge.target.serviceName,
+              themeSignal.value,
+              edge.target.serviceColorKey
+            )}
+            <div class="mcp-service-identity__main">
+              <span class="inline-flex min-w-0 flex-wrap items-center gap-x-2">
+                <span class="mcp-service-gutter">
+                  <span
+                    class="mcp-service-map__dot"
+                    style:background-color={sourceColor}
+                    aria-hidden="true"
+                  ></span>
                 </span>
-              </span>
-              <span class="inline-flex items-baseline gap-1.5">
-                <span class="text-subtle">Child service</span>
-                <span class="text-base-content">
-                  {fullServiceName(edge.target)}
+                <span class="text-card-title font-normal text-base-content">
+                  {displayServiceName(edge.source)}
                 </span>
+                {#if edge.source.serviceNamespace}
+                  <span class="text-sm text-subtle">
+                    · {edge.source.serviceNamespace}
+                  </span>
+                {/if}
               </span>
-              <span class="inline-flex items-baseline gap-1.5">
-                <span class="text-subtle">Parent-child spans</span>
-                <span class="text-base-content">
-                  {edge.spanCount.toLocaleString()}
+              <span class="text-subtle" aria-hidden="true">→</span>
+              <span class="inline-flex min-w-0 flex-wrap items-center gap-x-2">
+                <span
+                  class="mcp-service-map__dot"
+                  style:background-color={targetColor}
+                  aria-hidden="true"
+                ></span>
+                <span class="text-card-title font-normal text-base-content">
+                  {displayServiceName(edge.target)}
                 </span>
+                {#if edge.target.serviceNamespace}
+                  <span class="text-sm text-subtle">
+                    · {edge.target.serviceNamespace}
+                  </span>
+                {/if}
               </span>
-              <span class="inline-flex items-baseline gap-1.5">
-                <span class="text-subtle">Traces</span>
-                <span class="text-base-content">
+            </div>
+
+            <div class="mcp-service-signals">
+              <HugeiconsIcon
+                icon={BarChartHorizontalIcon}
+                size={16}
+                strokeWidth={1.5}
+                class="shrink-0 text-subtle"
+                aria-hidden="true"
+              />
+              <span class="min-w-0">
+                <span
+                  class={edge.traceCount > 0
+                    ? 'text-base-content'
+                    : 'text-subtle'}
+                >
                   {edge.traceCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {edge.traceCount === 1 ? 'trace' : 'traces'} ·
+                </span>{' '}
+                <span
+                  class={edge.spanCount > 0
+                    ? 'text-base-content'
+                    : 'text-subtle'}
+                >
+                  {edge.spanCount.toLocaleString()}
+                </span>{' '}
+                <span class="text-subtle">
+                  {edge.spanCount === 1
+                    ? 'parent-child span'
+                    : 'parent-child spans'}
                 </span>
               </span>
-              <span class="inline-flex items-center gap-1.5">
-                {#if edge.errorSpanCount > 0}
+              {#if edge.errorSpanCount > 0}
+                <span class="mcp-service-signal__errors">
                   <span class="service-pill__error-dot" aria-hidden="true"
                   ></span>
-                {/if}
-                <span class="text-subtle">Error child spans</span>
-                <span
-                  class={edge.errorSpanCount > 0
-                    ? 'text-error'
-                    : 'text-base-content'}
-                >
-                  {edge.errorSpanCount.toLocaleString()}
+                  <span class="text-error">
+                    {edge.errorSpanCount.toLocaleString()}
+                    {edge.errorSpanCount === 1
+                      ? 'error child span'
+                      : 'error child spans'}
+                  </span>
                 </span>
-              </span>
+              {:else}
+                <span class="mcp-service-signal__empty" aria-hidden="true"
+                ></span>
+              {/if}
             </div>
           {/if}
         </div>
@@ -817,12 +956,52 @@
   }
 
   .mcp-service-map__summary {
-    @apply flex flex-col gap-1.5 py-2.5 text-sm font-normal;
+    @apply flex flex-col gap-2 py-2.5 text-sm font-normal;
     padding-inline: var(--pane-inline-inset);
   }
 
-  .mcp-service-map__stats {
-    @apply flex flex-wrap items-baseline gap-x-4 gap-y-1.5 tabular-nums;
+  .mcp-service-identity {
+    @apply flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1;
+  }
+
+  .mcp-service-identity__main {
+    @apply flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1;
+  }
+
+  .mcp-service-gutter {
+    @apply flex w-4 shrink-0 items-center justify-center;
+  }
+
+  .mcp-service-signals {
+    @apply grid max-w-full items-center text-sm font-normal tabular-nums;
+    width: fit-content;
+    grid-template-columns: 1rem max-content max-content;
+    column-gap: 0.5rem;
+    row-gap: 0.375rem;
+  }
+
+  .mcp-service-signal__errors {
+    @apply inline-flex items-center gap-1.5;
+    padding-inline-start: 0.75rem;
+  }
+
+  @container header (width < 34rem) {
+    .mcp-service-identity__time {
+      padding-inline-start: 1.5rem;
+    }
+
+    .mcp-service-signals {
+      grid-template-columns: 1rem minmax(0, 1fr);
+    }
+
+    .mcp-service-signal__errors {
+      grid-column: 2;
+      padding-inline-start: 0;
+    }
+
+    .mcp-service-signal__empty {
+      display: none;
+    }
   }
 
   .mcp-service-map__dot {
