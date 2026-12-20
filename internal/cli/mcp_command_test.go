@@ -6,9 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +29,8 @@ func TestMCPCommandHelp(t *testing.T) {
 	cmd.SetArgs([]string{"--help"})
 	require.NoError(t, cmd.Execute())
 	assert.Contains(t, out.String(), "--endpoint")
+	assert.Contains(t, out.String(), "--db")
+	assert.Contains(t, out.String(), "--browser-port")
 	assert.Contains(t, out.String(), "stdio")
 }
 
@@ -82,4 +91,167 @@ func TestRunMCPStdioViaHTTPProxy(t *testing.T) {
 	require.NoError(t, session.Close())
 	cancel()
 	<-errCh
+}
+
+func TestMCPAutostartAttachesAndIsolates(t *testing.T) {
+	t.Run("attaches to existing viewer on configured port without db flag", func(t *testing.T) {
+		appData := t.TempDir()
+		require.NoError(t, os.Chmod(appData, 0o700))
+		t.Setenv(settings.AppDataDirEnv, appData)
+
+		fakeViewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/databases":
+				_, _ = w.Write([]byte(`{"managed":false,"active":"demo.duckdb","databases":[]}`))
+			case "/api/import-config":
+				_, _ = w.Write([]byte(`{"otlpHttpPort":4318}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer fakeViewer.Close()
+
+		parsed, err := url.Parse(fakeViewer.URL)
+		require.NoError(t, err)
+		port, err := strconv.Atoi(parsed.Port())
+		require.NoError(t, err)
+		host := parsed.Hostname()
+
+		used := map[int]bool{port: true}
+		httpPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		used[httpPort] = true
+		grpcPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+
+		require.NoError(t, settings.SaveFile(settings.FilePath(appData), settings.FileValues{
+			Host:        &host,
+			BrowserPort: &port,
+			HTTPPort:    &httpPort,
+			GRPCPort:    &grpcPort,
+		}))
+
+		target, err := ensureMCPViewer(context.Background(), mcpAutostartOptions{
+			SettingsPath:   settings.FilePath(appData),
+			ExecutablePath: "/nonexistent/should-not-spawn",
+			StartupTimeout: time.Second,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, viewerEndpointURL(host, port), target)
+	})
+
+	t.Run("cold autostart spawns detached viewer, reuses same PID, and isolates separate db", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping subprocess autostart test in -short mode")
+		}
+		binDir := t.TempDir()
+		binPath := filepath.Join(binDir, "otel-desktop-viewer")
+		buildCmd := exec.Command("go", "build", "-o", binPath, "../..")
+		out, err := buildCmd.CombinedOutput()
+		require.NoError(t, err, "go build failed: %s", string(out))
+
+		appData := t.TempDir()
+		require.NoError(t, os.Chmod(appData, 0o700))
+		t.Setenv(settings.AppDataDirEnv, appData)
+
+		host := "127.0.0.1"
+		used := map[int]bool{}
+		browserPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		used[browserPort] = true
+		httpPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		used[httpPort] = true
+		grpcPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+
+		require.NoError(t, settings.SaveFile(settings.FilePath(appData), settings.FileValues{
+			Host:        &host,
+			BrowserPort: &browserPort,
+			HTTPPort:    &httpPort,
+			GRPCPort:    &grpcPort,
+		}))
+
+		dbA := filepath.Join(t.TempDir(), "a.duckdb")
+		dbB := filepath.Join(t.TempDir(), "b.duckdb")
+		idA, err := settings.StorageID(appData, dbA)
+		require.NoError(t, err)
+		idB, err := settings.StorageID(appData, dbB)
+		require.NoError(t, err)
+
+		killRecorded := func(storageID string) {
+			recPath := filepath.Join(appData, settings.SettingsDirName, "mcp-autostart-"+storageID[:16]+".json")
+			if rec, ok := readMCPAutostartRecord(recPath); ok && rec.PID > 0 {
+				if proc, perr := os.FindProcess(rec.PID); perr == nil {
+					_ = proc.Kill()
+				}
+			}
+		}
+		t.Cleanup(func() {
+			killRecorded(idA)
+			killRecorded(idB)
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		// 1. Cold start for DB A.
+		urlA1, err := ensureMCPViewer(ctx, mcpAutostartOptions{
+			DB:             dbA,
+			DBSet:          true,
+			SettingsPath:   settings.FilePath(appData),
+			ExecutablePath: binPath,
+		})
+		require.NoError(t, err)
+		recA1, ok := readMCPAutostartRecord(filepath.Join(appData, settings.SettingsDirName, "mcp-autostart-"+idA[:16]+".json"))
+		require.True(t, ok)
+		assert.Equal(t, idA, recA1.StorageID)
+		assert.Equal(t, urlA1, recA1.URL)
+		assert.Greater(t, recA1.PID, 0)
+
+		// 2. Second request for DB A reuses the same PID and URL.
+		urlA2, err := ensureMCPViewer(ctx, mcpAutostartOptions{
+			DB:             dbA,
+			DBSet:          true,
+			SettingsPath:   settings.FilePath(appData),
+			ExecutablePath: binPath,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, urlA1, urlA2)
+		recA2, ok := readMCPAutostartRecord(filepath.Join(appData, settings.SettingsDirName, "mcp-autostart-"+idA[:16]+".json"))
+		require.True(t, ok)
+		assert.Equal(t, recA1.PID, recA2.PID)
+
+		// 3. Separate DB B spawns an isolated viewer on a different port.
+		urlB, err := ensureMCPViewer(ctx, mcpAutostartOptions{
+			DB:             dbB,
+			DBSet:          true,
+			SettingsPath:   settings.FilePath(appData),
+			ExecutablePath: binPath,
+		})
+		require.NoError(t, err)
+		assert.NotEqual(t, urlA1, urlB)
+		recB, ok := readMCPAutostartRecord(filepath.Join(appData, settings.SettingsDirName, "mcp-autostart-"+idB[:16]+".json"))
+		require.True(t, ok)
+		assert.Equal(t, idB, recB.StorageID)
+		assert.NotEqual(t, recA1.PID, recB.PID)
+
+		// 4. Verify real MCP stdio transport against the spawned viewer emits only valid JSON-RPC.
+		client := mcp.NewClient(&mcp.Implementation{Name: "autostart-test", Version: "0.0.1"}, nil)
+		transport := &mcp.CommandTransport{
+			Command: exec.Command(binPath, "mcp", "--db", dbA),
+		}
+		transport.Command.Env = buildChildEnv(appData)
+		session, err := client.Connect(ctx, transport, nil)
+		require.NoError(t, err)
+		defer session.Close()
+
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      mcpserver.ToolDiscover,
+			Arguments: map[string]any{},
+		})
+		require.NoError(t, err)
+		assert.False(t, res.IsError)
+	})
 }

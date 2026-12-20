@@ -9,6 +9,9 @@ import (
 )
 
 const (
+	// AppDataDirEnv overrides the default per-user application data directory.
+	AppDataDirEnv = "OTEL_DESKTOP_APP_DATA_DIR"
+
 	// SettingsDirName is the subdirectory inside the app-data folder that stores active-database and settings.json.
 	SettingsDirName = "settings"
 
@@ -19,6 +22,12 @@ const (
 // DefaultAppDataDir returns the OS-specific private directory where the viewer
 // stores managed session databases and settings.
 func DefaultAppDataDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv(AppDataDirEnv)); override != "" {
+		if !filepath.IsAbs(override) || strings.ContainsAny(override, "?%") {
+			return "", fmt.Errorf("invalid application data directory %q", override)
+		}
+		return filepath.Clean(override), nil
+	}
 	var dir string
 	switch runtime.GOOS {
 	case "darwin":

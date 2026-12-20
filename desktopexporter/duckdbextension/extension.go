@@ -186,9 +186,21 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		return err
 	}
 
+	var storageID string
+	if isManaged {
+		storageID, err = settings.StorageID(managedDir, "")
+	} else {
+		storageID, err = settings.StorageID("", dbPath)
+	}
+	if err != nil {
+		_ = str.Close()
+		return err
+	}
+
 	serverOpts := []server.Option{
 		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
 		server.WithDatabaseManager(dbMgr),
+		server.WithStorageID(storageID),
 		server.WithRedactorProvider(e.Redactor),
 	}
 	if settingsMgr != nil {

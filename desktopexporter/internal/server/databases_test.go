@@ -63,7 +63,7 @@ func TestDatabaseEndpoints(t *testing.T) {
 			},
 		},
 	}
-	s, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithDatabaseManager(mgr))
+	s, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithDatabaseManager(mgr), WithStorageID("abc123def456"))
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -89,6 +89,7 @@ func TestDatabaseEndpoints(t *testing.T) {
 			var obj map[string]any
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &obj))
 			assert.Equal(t, tc.active, obj["active"])
+			assert.Equal(t, "abc123def456", obj["storageId"])
 			assert.NotContains(t, obj, "directory", "databases payload must omit local directory path")
 		})
 	}

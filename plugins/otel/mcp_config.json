@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "otel": {
-      "url": "http://localhost:8000/mcp"
+      "command": "otel-desktop-viewer",
+      "args": ["mcp"]
     }
   }
 }

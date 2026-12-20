@@ -10,23 +10,46 @@ import (
 )
 
 func newMCPCommand(client *http.Client, version string) *cobra.Command {
-	var endpoint string
+	var (
+		endpoint    string
+		dbPath      string
+		host        string
+		browserPort int
+		httpPort    int
+		grpcPort    int
+	)
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run the Model Context Protocol server over stdio",
-		Long: "Run the OTel Desktop Viewer Model Context Protocol (MCP) server over stdio, " +
-			"proxying Arrow and JSON-RPC reads to a running viewer (local or Docker).",
+		Long: "Run the OTel Desktop Viewer Model Context Protocol (MCP) server over stdio. " +
+			"Without --endpoint, attaches to a matching local viewer or starts one automatically in the background.",
 		Example: "  otel-desktop-viewer mcp\n" +
+			"  otel-desktop-viewer mcp --db ./capture.duckdb\n" +
 			"  otel-desktop-viewer mcp --endpoint http://localhost:8000",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
-			target := resolveCommandEndpoint(cmd, endpoint)
+			target := endpoint
+			if !cmd.Flags().Changed("endpoint") {
+				var err error
+				target, err = ensureMCPViewer(
+					cmd.Context(),
+					mcpAutostartOptionsFromCommand(cmd, dbPath, host, browserPort, httpPort, grpcPort),
+				)
+				if err != nil {
+					return err
+				}
+			}
 			return runMCPStdio(cmd.Context(), client, target, version, &mcp.StdioTransport{})
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP endpoint (disables autostart when set explicitly)")
+	cmd.Flags().StringVar(&dbPath, "db", "", "DuckDB file path for autostarted or matched viewer (omit for managed sessions)")
+	cmd.Flags().StringVar(&host, "host", "", "Address used when autostarting a local viewer")
+	cmd.Flags().IntVar(&browserPort, "browser-port", 0, "Viewer HTTP port when autostarting a local viewer")
+	cmd.Flags().IntVar(&httpPort, "http", 0, "OTLP HTTP port when autostarting a local viewer")
+	cmd.Flags().IntVar(&grpcPort, "grpc", 0, "OTLP gRPC port when autostarting a local viewer")
 	return cmd
 }
 

@@ -30,6 +30,7 @@ type Server struct {
 	server         http.Server
 	store          *store.Store
 	databases      DatabaseManager
+	storageID      string
 	settings       SettingsManager
 	redactor       func() *redaction.Redactor
 	otlpHTTPPort   int
@@ -57,6 +58,11 @@ func WithOTLPGRPCPort(port int) Option {
 // WithDatabaseManager attaches a managed session controller to the server.
 func WithDatabaseManager(manager DatabaseManager) Option {
 	return func(s *Server) { s.databases = manager }
+}
+
+// WithStorageID attaches an opaque SHA-256 storage identifier to /api/databases responses.
+func WithStorageID(id string) Option {
+	return func(s *Server) { s.storageID = strings.TrimSpace(id) }
 }
 
 // WithSettingsManager attaches a persistent startup settings controller to the server.

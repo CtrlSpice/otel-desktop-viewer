@@ -74,7 +74,7 @@ func OpenAPIDocument() map[string]any {
 	}
 	databaseList := map[string]any{
 		"type": "object", "required": []string{"managed", "active", "databases"},
-		"properties": map[string]any{"managed": boolean, "active": text, "databases": map[string]any{"type": "array", "items": databaseEntry}},
+		"properties": map[string]any{"managed": boolean, "active": text, "storageId": text, "databases": map[string]any{"type": "array", "items": databaseEntry}},
 	}
 	databaseNameBody := map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{
 		"schema": map[string]any{"type": "object", "required": []string{"name"}, "additionalProperties": false,
