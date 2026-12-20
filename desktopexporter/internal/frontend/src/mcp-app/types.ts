@@ -182,6 +182,14 @@ export type EvalCaseInspectResult = {
   caseHandleId?: string
 }
 
+export type EvalStepInspectResult = {
+  runId?: string
+  stepId: string
+  encoding: FrameEncoding
+  stepFrame?: string
+  stepHandleId?: string
+}
+
 export interface ResolvedBlock {
   id: string
   kind: BlockKind
@@ -308,6 +316,21 @@ export function isEvalCaseInspectResult(
   if (!isFrameEncoding(value.encoding)) return false
   if ('caseFrame' in value && !isOptionalString(value.caseFrame)) return false
   if ('caseHandleId' in value && !isOptionalString(value.caseHandleId)) {
+    return false
+  }
+  return true
+}
+
+export function isEvalStepInspectResult(
+  value: unknown
+): value is EvalStepInspectResult {
+  if (typeof value !== 'object' || value === null) return false
+  if (!('stepId' in value) || !('encoding' in value)) return false
+  if (typeof value.stepId !== 'string') return false
+  if ('runId' in value && !isOptionalString(value.runId)) return false
+  if (!isFrameEncoding(value.encoding)) return false
+  if ('stepFrame' in value && !isOptionalString(value.stepFrame)) return false
+  if ('stepHandleId' in value && !isOptionalString(value.stepHandleId)) {
     return false
   }
   return true

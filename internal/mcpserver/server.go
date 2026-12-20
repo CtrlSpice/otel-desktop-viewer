@@ -21,6 +21,7 @@ const (
 	ToolIllustrate      = "illustrate_telemetry"
 	ToolInspectSpan     = "inspect_span"
 	ToolInspectEvalCase = "inspect_eval_case"
+	ToolInspectEvalStep = "inspect_eval_step"
 	ToolFetchArrowFrame = "fetch_arrow_frame"
 )
 
@@ -318,6 +319,64 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("Loaded eval case %s across %d run(s)", caseID, len(runIDs))},
+			},
+			StructuredContent: sc,
+		}, nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolInspectEvalStep,
+		Title:       "Inspect Eval Step",
+		Description: "App-only helper to load full evaluation step input, output, and extras payloads on click.",
+		InputSchema: inspectEvalStepInputSchema,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"visibility": []string{"app"},
+			},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			RunID  string `json:"runId"`
+			StepID string `json:"stepId"`
+		}
+		if err := decodeStrictJSON(req.Params.Arguments, &args); err != nil {
+			return toolError(fmt.Sprintf("invalid inspect_eval_step arguments: %v", err)), nil
+		}
+		stepID := strings.TrimSpace(args.StepID)
+		if stepID == "" {
+			return toolError("stepId: must be a non-empty string"), nil
+		}
+		var runID string
+		var runIDParam any
+		if trimmedRunID := strings.TrimSpace(args.RunID); trimmedRunID != "" {
+			normalized, err := normalizeUUIDID(trimmedRunID)
+			if err != nil {
+				return toolError(fmt.Sprintf("runId: %v (%s)", err, evalRunIDHint)), nil
+			}
+			runID = normalized
+			runIDParam = normalized
+		}
+		arrowBytes, _, err := ds.ReadArrow(ctx, "getEvalStep", []any{stepID, runIDParam})
+		if err != nil {
+			return toolError(fmt.Sprintf("inspect_eval_step failed: %v", err)), nil
+		}
+		sc := map[string]any{
+			"stepId": stepID,
+		}
+		if runID != "" {
+			sc["runId"] = runID
+		}
+		if base64.StdEncoding.EncodedLen(len(arrowBytes)) > resolver.maxInlineBytes {
+			handleID := cache.Put(arrowBytes)
+			sc["encoding"] = string(EncodingArrowHandle)
+			sc["stepHandleId"] = handleID
+		} else {
+			sc["encoding"] = string(EncodingArrowBase64)
+			sc["stepFrame"] = base64.StdEncoding.EncodeToString(arrowBytes)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Loaded eval step %s", stepID)},
 			},
 			StructuredContent: sc,
 		}, nil

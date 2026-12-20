@@ -10,8 +10,22 @@
   } from '@hugeicons/core-free-icons'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
+  import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import EvalStepIcon from '@/features/evals/EvalStepIcon.svelte'
   import EvalFamilyIcon from '@/features/evals/EvalFamilyIcon.svelte'
+  import type { AttributeValue } from '@/types/api-types'
+  import McpEvalStepPayloadGroup from './McpEvalStepPayloadGroup.svelte'
+
+  export type EvalStepPayloadSection = {
+    readonly key: string
+    readonly label?: string
+    readonly stepKind?: string | null
+    readonly runId?: string
+    readonly stepId?: string
+    readonly input: AttributeValue | null
+    readonly output: AttributeValue | null
+    readonly extras: AttributeValue | null
+  }
 
   export type EvalDetailStat = {
     readonly label: string
@@ -49,9 +63,15 @@
     comparisonRows?: readonly EvalComparisonDetailRow[]
     stats: readonly EvalDetailStat[]
     identifiers: readonly EvalDetailIdentifier[]
+    stepPayloads?: readonly EvalStepPayloadSection[]
+    loading?: boolean
+    error?: string
+    requestKey?: string
     canAttachContext: boolean
+    attachedKeys?: ReadonlySet<string>
     isAttached: boolean
     onToggleAttach: () => void
+    onToggleFieldAttach?: (key: string, label: string, text: string) => void
     onClose: () => void
   }
 
@@ -67,13 +87,27 @@
     comparisonRows = [],
     stats,
     identifiers,
+    stepPayloads = [],
+    loading = false,
+    error = '',
+    requestKey,
     canAttachContext,
+    attachedKeys = new Set<string>(),
     isAttached,
     onToggleAttach,
+    onToggleFieldAttach,
     onClose,
   }: Props = $props()
 
   const ariaLabel = $derived(`Selected ${label.toLowerCase()} details`)
+  const visiblePayloads = $derived(
+    stepPayloads.filter(
+      section =>
+        section.input !== null ||
+        section.output !== null ||
+        section.extras !== null
+    )
+  )
 </script>
 
 {#snippet bubbleIcon()}
@@ -120,6 +154,12 @@
         role="group"
         aria-label="{label} actions"
       >
+        <LoadingStatus
+          pending={loading}
+          {requestKey}
+          label="Loading step details…"
+          compact
+        />
         {#if canAttachContext}
           <button
             type="button"
@@ -258,6 +298,26 @@
         </div>
       {/if}
     </div>
+
+    {#if error}
+      <p class="mcp-eval-detail__error" role="alert">{error}</p>
+    {/if}
+
+    {#if visiblePayloads.length > 0}
+      <table class="detail-fields w-full" aria-label="Step payload fields">
+        {#each visiblePayloads as section (section.key)}
+          <McpEvalStepPayloadGroup
+            {section}
+            showHeading={visiblePayloads.length > 1}
+            fallbackLabel={title}
+            fallbackStepKind={stepKind}
+            canAttach={canAttachContext && Boolean(onToggleFieldAttach)}
+            {attachedKeys}
+            onToggleAttach={onToggleFieldAttach}
+          />
+        {/each}
+      </table>
+    {/if}
   </DetailBubble>
 </section>
 
@@ -361,6 +421,12 @@
 
   .mcp-eval-compare-row__note--error {
     color: var(--color-error);
+  }
+
+  .mcp-eval-detail__error {
+    @apply m-0 pb-2 text-sm font-normal text-papaya;
+    padding-inline: var(--pane-inline-inset);
+    overflow-wrap: anywhere;
   }
 
   .mcp-attach-btn--active {

@@ -447,6 +447,16 @@ var inspectEvalCaseInputSchema = json.RawMessage(`{
   }
 }`)
 
+var inspectEvalStepInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["stepId"],
+  "properties": {
+    "stepId": { "type": "string", "minLength": 1 },
+    "runId": { "type": "string", "minLength": 1 }
+  }
+}`)
+
 var fetchArrowFrameInputSchema = json.RawMessage(`{
   "type": "object",
   "additionalProperties": false,

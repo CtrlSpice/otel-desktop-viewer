@@ -7,6 +7,7 @@ import {
   evalCaseDetail,
   evalRunSummaries,
   evalRunView,
+  evalStepDetail,
 } from '@/services/arrow/arrow-evals'
 import { rowViews } from '@/services/arrow/arrow-values'
 import type {
@@ -20,6 +21,7 @@ import type {
   EvalCaseDetail,
   EvalRunDetail,
   EvalRunSummary,
+  EvalStepDetail,
 } from '@/types/eval-types'
 
 export function decodeBase64ToBytes(encoded: string): Uint8Array {
@@ -74,4 +76,8 @@ export function decodeEvalRunViewBase64(encoded: string): EvalRunDetail {
 
 export function decodeEvalCaseDetailBase64(encoded: string): EvalCaseDetail {
   return evalCaseDetail(frameFromBase64(encoded))
+}
+
+export function decodeEvalStepDetailBase64(encoded: string): EvalStepDetail {
+  return evalStepDetail(frameFromBase64(encoded))
 }

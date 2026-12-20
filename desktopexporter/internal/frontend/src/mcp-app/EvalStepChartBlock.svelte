@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import PaneHeader, {
     paneTabID,
     type PaneTab,
@@ -21,12 +22,21 @@
   import { themeSignal } from '@/state/theme.svelte'
   import type { EvalCaseDetail, EvalStep } from '@/types/eval-types'
   import { decodeEvalCaseDetailBase64 } from './decode-arrow'
+  import {
+    fetchEvalStepPayload,
+    stepNeedsPayloadFetch,
+  } from './eval-step-payload'
   import McpEvalDetail, {
     type EvalComparisonDetailRow,
     type EvalDetailIdentifier,
     type EvalDetailStat,
+    type EvalStepPayloadSection,
   } from './McpEvalDetail.svelte'
-  import type { EvalStepChartBlockData, EvalStepChartOverlay } from './types'
+  import type {
+    EvalStepChartBlockData,
+    EvalStepChartOverlay,
+    EvalStepInspectResult,
+  } from './types'
 
   type Props = {
     data: EvalStepChartBlockData
@@ -35,6 +45,10 @@
     canAttachContext: boolean
     attachedKeys: ReadonlySet<string>
     onFetchArrowFrame?: (handleId: string) => Promise<string>
+    onInspectEvalStep?: (
+      runId: string,
+      stepId: string
+    ) => Promise<EvalStepInspectResult | null>
     onToggleAttachContext: (key: string, label: string, text: string) => void
   }
 
@@ -45,23 +59,43 @@
     canAttachContext,
     attachedKeys,
     onFetchArrowFrame,
+    onInspectEvalStep,
     onToggleAttachContext,
   }: Props = $props()
 
   const chartPanelID = $props.id()
 
   let caseDetail = $state.raw<EvalCaseDetail | null>(null)
+  let stepDetailsByKey = $state.raw<Map<string, EvalStep>>(new Map())
   let decodeError = $state('')
+  let stepError = $state('')
   let loadingFrames = $state(false)
+  let loadingSteps = $state(false)
+  let stepRequestKey = $state('')
   let requestedMetric = $state<EvalStepChartMetric>('tokens')
   let activeGroupKey = $state<string | null>(null)
   let activeStepIndex = $state<number | null>(null)
+
+  const inFlightSteps = new Map<string, Promise<EvalStep | null>>()
+  let loadGeneration = 0
+  let stepLoadGeneration = 0
+
+  function stepCacheKey(runId: string, stepId: string): string {
+    return `${runId}:${stepId}`
+  }
 
   $effect(() => {
     const current = data
     const overlayMetric = overlay?.metric
     const overlayStepIndex = overlay?.activeStepIndex
+    loadGeneration += 1
+    stepLoadGeneration += 1
     decodeError = ''
+    stepError = ''
+    loadingSteps = false
+    stepRequestKey = ''
+    stepDetailsByKey = new Map()
+    inFlightSteps.clear()
     activeGroupKey = null
     activeStepIndex =
       overlayStepIndex !== undefined && overlayStepIndex >= 0
@@ -312,6 +346,110 @@
     return rows
   })
 
+  function loadStepDetail(
+    runId: string,
+    stepId: string,
+    fetcher: NonNullable<Props['onInspectEvalStep']>,
+    myLoadGen: number
+  ): Promise<EvalStep | null> {
+    const cacheKey = stepCacheKey(runId, stepId)
+    const existing = inFlightSteps.get(cacheKey)
+    if (existing) return existing
+    const promise = (async () => {
+      try {
+        const decoded = await fetchEvalStepPayload(
+          runId,
+          stepId,
+          fetcher,
+          onFetchArrowFrame
+        )
+        if (decoded && myLoadGen === loadGeneration) {
+          const next = new Map(stepDetailsByKey)
+          next.set(cacheKey, decoded)
+          stepDetailsByKey = next
+        }
+        return decoded
+      } finally {
+        inFlightSteps.delete(cacheKey)
+      }
+    })()
+    inFlightSteps.set(cacheKey, promise)
+    return promise
+  }
+
+  $effect(() => {
+    const bar = selectedBar
+    const step = selectedStep
+    const isMultiCompare = selectedComparisonRows.length > 0
+    const fetcher = onInspectEvalStep
+    const myLoadGen = loadGeneration
+    stepError = ''
+    if (!bar || !step || isMultiCompare) {
+      loadingSteps = false
+      stepRequestKey = ''
+      return
+    }
+    const cacheKey = stepCacheKey(bar.runID, step.id)
+    const cachedMap = untrack(() => stepDetailsByKey)
+    if (!fetcher || cachedMap.has(cacheKey) || !stepNeedsPayloadFetch(step)) {
+      loadingSteps = false
+      stepRequestKey = selectedContextKey
+      return
+    }
+    const myStepGen = ++stepLoadGeneration
+    let cancelled = false
+    loadingSteps = true
+    stepRequestKey = selectedContextKey
+
+    async function hydrateSelectedStep() {
+      try {
+        await loadStepDetail(bar!.runID, step!.id, fetcher!, myLoadGen)
+      } catch (err) {
+        if (
+          !cancelled &&
+          myLoadGen === loadGeneration &&
+          myStepGen === stepLoadGeneration
+        ) {
+          stepError = err instanceof Error ? err.message : String(err)
+        }
+      } finally {
+        if (
+          !cancelled &&
+          myLoadGen === loadGeneration &&
+          myStepGen === stepLoadGeneration
+        ) {
+          loadingSteps = false
+        }
+      }
+    }
+
+    void hydrateSelectedStep()
+    return () => {
+      cancelled = true
+    }
+  })
+
+  const selectedStepPayloads = $derived.by((): EvalStepPayloadSection[] => {
+    if (!selectedBar || !selectedStep || selectedComparisonRows.length > 0) {
+      return []
+    }
+    const hydrated =
+      stepDetailsByKey.get(stepCacheKey(selectedBar.runID, selectedStep.id)) ??
+      selectedStep
+    return [
+      {
+        key: stepCacheKey(selectedBar.runID, selectedStep.id),
+        label: selectedBar.stepName,
+        stepKind: selectedBar.kind,
+        runId: selectedBar.runID,
+        stepId: selectedStep.id,
+        input: hydrated.input,
+        output: hydrated.output,
+        extras: hydrated.extras,
+      },
+    ]
+  })
+
   function handleSelectStep(groupKey: string, stepIndex: number) {
     if (activeGroupKey === groupKey && activeStepIndex === stepIndex) {
       activeGroupKey = null
@@ -433,9 +571,15 @@
         comparisonRows={selectedComparisonRows}
         stats={isMultiCompare ? [] : selectedStats}
         identifiers={isMultiCompare ? [] : selectedIdentifiers}
+        stepPayloads={selectedStepPayloads}
+        loading={isMultiCompare ? false : loadingSteps}
+        error={isMultiCompare ? '' : stepError}
+        requestKey={isMultiCompare ? undefined : stepRequestKey}
         {canAttachContext}
+        {attachedKeys}
         isAttached={attachedKeys.has(attachKey)}
         onToggleAttach={handleToggleAttach}
+        onToggleFieldAttach={onToggleAttachContext}
         onClose={() => {
           activeGroupKey = null
           activeStepIndex = null

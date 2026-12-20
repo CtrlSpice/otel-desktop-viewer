@@ -459,6 +459,9 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 							Kind:              strPtrEval("tool"),
 							Name:              strPtrEval("grep_logs"),
 							Status:            strPtrEval("ok"),
+							Input:             evals.MapValue(map[string]evals.Value{"pattern": evals.StringValue("OOMKilled")}),
+							Output:            evals.MapValue(map[string]evals.Value{"matches": evals.Int64Value(2)}),
+							Extras:            evals.MapValue(map[string]evals.Value{"tool_version": evals.StringValue("1.2")}),
 							ObservedTimestamp: u64PtrEval(1700000002000000000),
 							StartTime:         u64PtrEval(1700000002000000000),
 							EndTime:           u64PtrEval(1700000002500000000),
@@ -489,20 +492,27 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Close()
 
-	// Confirm inspect_eval_case is registered as app-only.
+	// Confirm inspect_eval_case and inspect_eval_step are registered as app-only.
 	toolsRes, err := session.ListTools(ctx, nil)
 	require.NoError(t, err)
 	var inspectEvalTool *mcp.Tool
+	var inspectStepTool *mcp.Tool
 	for _, tool := range toolsRes.Tools {
-		if tool.Name == mcpserver.ToolInspectEvalCase {
+		switch tool.Name {
+		case mcpserver.ToolInspectEvalCase:
 			inspectEvalTool = tool
-			break
+		case mcpserver.ToolInspectEvalStep:
+			inspectStepTool = tool
 		}
 	}
 	require.NotNil(t, inspectEvalTool)
 	uiMeta, ok := inspectEvalTool.Meta["ui"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, []any{"app"}, uiMeta["visibility"])
+	require.NotNil(t, inspectStepTool)
+	stepUIMeta, ok := inspectStepTool.Meta["ui"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"app"}, stepUIMeta["visibility"])
 
 	// Call illustrate_telemetry for pareto, single run tree, compare run tree, step chart, and missing targets.
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -627,4 +637,44 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 	caseBytes, err := base64.StdEncoding.DecodeString(caseFrame)
 	require.NoError(t, err)
 	assert.NotEmpty(t, caseBytes)
+
+	// Call app-only inspect_eval_step tool against real DuckDB rows (with and without runId).
+	var stepUUID string
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRow(`select id::varchar from eval_steps where experiment_id = ?::uuid`, run1).Scan(&stepUUID)
+	}))
+	stepRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolInspectEvalStep,
+		Arguments: map[string]any{
+			"runId":  run1,
+			"stepId": stepUUID,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, stepRes.IsError)
+	stepMap, ok := stepRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(mcpserver.EncodingArrowBase64), stepMap["encoding"])
+	assert.Equal(t, run1, stepMap["runId"])
+	assert.Equal(t, stepUUID, stepMap["stepId"])
+	stepFrame, ok := stepMap["stepFrame"].(string)
+	require.True(t, ok)
+	stepDetailBytes, err := base64.StdEncoding.DecodeString(stepFrame)
+	require.NoError(t, err)
+	assert.NotEmpty(t, stepDetailBytes)
+
+	stepNoRunRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: mcpserver.ToolInspectEvalStep,
+		Arguments: map[string]any{
+			"stepId": stepUUID,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, stepNoRunRes.IsError)
+	stepNoRunMap, ok := stepNoRunRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(mcpserver.EncodingArrowBase64), stepNoRunMap["encoding"])
+	_, hasRunID := stepNoRunMap["runId"]
+	assert.False(t, hasRunID)
+	assert.Equal(t, stepUUID, stepNoRunMap["stepId"])
 }

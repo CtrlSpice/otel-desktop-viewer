@@ -16,10 +16,12 @@
   import {
     isArrowFrameResponse,
     isEvalCaseInspectResult,
+    isEvalStepInspectResult,
     isResolvedIllustration,
     isSpanInspectResult,
     type AttachedContextItem,
     type EvalCaseInspectResult,
+    type EvalStepInspectResult,
     type ResolvedBlock,
     type ResolvedIllustration,
     type SpanInspectResult,
@@ -36,6 +38,10 @@
       runIds: string[],
       caseId: string
     ) => Promise<EvalCaseInspectResult | null>
+    onInspectEvalStep?: (
+      runId: string,
+      stepId: string
+    ) => Promise<EvalStepInspectResult | null>
     onAttachedContextsChange?: (items: AttachedContextItem[]) => void
   }
 
@@ -44,6 +50,7 @@
     onFetchArrowFrame,
     onInspectSpan,
     onInspectEvalCase,
+    onInspectEvalStep,
     onAttachedContextsChange,
   }: Props = $props()
 
@@ -153,6 +160,22 @@
       arguments: { runIds, caseId },
     })
     if (isEvalCaseInspectResult(res.structuredContent)) {
+      return res.structuredContent
+    }
+    return null
+  }
+
+  async function inspectEvalStep(
+    runId: string,
+    stepId: string
+  ): Promise<EvalStepInspectResult | null> {
+    if (onInspectEvalStep) return onInspectEvalStep(runId, stepId)
+    if (!mcpApp) return null
+    const res = await mcpApp.callServerTool({
+      name: 'inspect_eval_step',
+      arguments: runId ? { runId, stepId } : { stepId },
+    })
+    if (isEvalStepInspectResult(res.structuredContent)) {
       return res.structuredContent
     }
     return null
@@ -341,6 +364,7 @@
             {attachedKeys}
             onFetchArrowFrame={fetchArrowFrame}
             onInspectEvalCase={inspectEvalCase}
+            onInspectEvalStep={inspectEvalStep}
             onToggleAttachContext={toggleAttachContext}
           />
         {:else if block.kind === 'eval_step_chart' && block.evalStepChart}
@@ -355,6 +379,7 @@
             {canAttachContext}
             {attachedKeys}
             onFetchArrowFrame={fetchArrowFrame}
+            onInspectEvalStep={inspectEvalStep}
             onToggleAttachContext={toggleAttachContext}
           />
         {/if}

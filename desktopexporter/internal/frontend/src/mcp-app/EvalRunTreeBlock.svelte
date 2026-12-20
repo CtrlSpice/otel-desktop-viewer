@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import EvalCompareTree from '@/features/evals/EvalCompareTree.svelte'
   import EvalRunTree from '@/features/evals/EvalRunTree.svelte'
@@ -44,15 +45,21 @@
     decodeEvalCaseDetailBase64,
     decodeEvalRunViewBase64,
   } from './decode-arrow'
+  import {
+    fetchEvalStepPayload,
+    stepNeedsPayloadFetch,
+  } from './eval-step-payload'
   import McpEvalDetail, {
     type EvalComparisonDetailRow,
     type EvalDetailIdentifier,
     type EvalDetailStat,
+    type EvalStepPayloadSection,
   } from './McpEvalDetail.svelte'
   import type {
     EvalCaseInspectResult,
     EvalRunTreeBlockData,
     EvalRunTreeOverlay,
+    EvalStepInspectResult,
   } from './types'
 
   type DetailSelection = {
@@ -68,6 +75,8 @@
     readonly comparisonRows?: readonly EvalComparisonDetailRow[]
     readonly stats: readonly EvalDetailStat[]
     readonly identifiers: readonly EvalDetailIdentifier[]
+    readonly runId?: string
+    readonly targetSteps?: readonly EvalStep[]
   }
 
   type Props = {
@@ -81,6 +90,10 @@
       runIds: string[],
       caseId: string
     ) => Promise<EvalCaseInspectResult | null>
+    onInspectEvalStep?: (
+      runId: string,
+      stepId: string
+    ) => Promise<EvalStepInspectResult | null>
     onToggleAttachContext: (key: string, label: string, text: string) => void
   }
 
@@ -92,14 +105,19 @@
     attachedKeys,
     onFetchArrowFrame,
     onInspectEvalCase,
+    onInspectEvalStep,
     onToggleAttachContext,
   }: Props = $props()
 
   let rawRuns = $state.raw<EvalRunDetail[]>([])
   let caseDetailsByID = $state.raw<Map<string, EvalCaseDetail>>(new Map())
+  let stepDetailsByKey = $state.raw<Map<string, EvalStep>>(new Map())
   let decodeError = $state('')
   let inspectError = $state('')
+  let stepError = $state('')
   let loadingFrames = $state(false)
+  let loadingSteps = $state(false)
+  let stepRequestKey = $state('')
   let activeSelectedRowID = $state<string | null>(null)
   let detailSelectionRowID = $state<string | null>(null)
   let selectedBaseRunID = $state<string | null>(null)
@@ -134,7 +152,13 @@
   })
 
   const inFlightCaseIDs = new Set<string>()
+  const inFlightSteps = new Map<string, Promise<EvalStep | null>>()
   let loadGeneration = 0
+  let stepLoadGeneration = 0
+
+  function stepCacheKey(runId: string, stepId: string): string {
+    return `${runId}:${stepId}`
+  }
 
   function hydrateRunForCase(
     run: EvalRunDetail,
@@ -243,11 +267,17 @@
     const current = data
     const focusCaseId = overlay?.focusCaseId
     loadGeneration += 1
+    stepLoadGeneration += 1
     const myGeneration = loadGeneration
     decodeError = ''
     inspectError = ''
+    stepError = ''
+    loadingSteps = false
+    stepRequestKey = ''
     caseDetailsByID = new Map()
+    stepDetailsByKey = new Map()
     inFlightCaseIDs.clear()
+    inFlightSteps.clear()
     activeSelectedRowID = null
     detailSelectionRowID = null
     selectedBaseRunID = current.baseRunId
@@ -682,6 +712,12 @@
       identifiers.push({ label: 'traceId', value: traceId })
     }
     const stepKind = rowLabel.iconKind || step.kind
+    const targetSteps =
+      turnSteps.length === 1
+        ? [turnSteps[0]!]
+        : turnSteps.length > 1
+          ? [step, ...turnSteps]
+          : [step]
     return {
       key: `${keyPrefix}:step:${run.id}:${resolvedStepID}`,
       kind: 'step',
@@ -699,6 +735,8 @@
       errorMessage,
       stats,
       identifiers,
+      runId: run.id,
+      targetSteps,
     }
   }
 
@@ -842,6 +880,124 @@
           keyPrefix
         )
       : null
+  })
+
+  function loadStepDetail(
+    runId: string,
+    stepId: string,
+    fetcher: NonNullable<Props['onInspectEvalStep']>,
+    myLoadGen: number
+  ): Promise<EvalStep | null> {
+    const cacheKey = stepCacheKey(runId, stepId)
+    const existing = inFlightSteps.get(cacheKey)
+    if (existing) return existing
+    const promise = (async () => {
+      try {
+        const decoded = await fetchEvalStepPayload(
+          runId,
+          stepId,
+          fetcher,
+          onFetchArrowFrame
+        )
+        if (decoded && myLoadGen === loadGeneration) {
+          const next = new Map(stepDetailsByKey)
+          next.set(cacheKey, decoded)
+          stepDetailsByKey = next
+        }
+        return decoded
+      } finally {
+        inFlightSteps.delete(cacheKey)
+      }
+    })()
+    inFlightSteps.set(cacheKey, promise)
+    return promise
+  }
+
+  $effect(() => {
+    const sel = detailSelection
+    const fetcher = onInspectEvalStep
+    const myLoadGen = loadGeneration
+    stepError = ''
+    if (!sel || sel.kind !== 'step' || !sel.runId || !sel.targetSteps?.length) {
+      loadingSteps = false
+      stepRequestKey = ''
+      return
+    }
+    const runId = sel.runId
+    const cachedMap = untrack(() => stepDetailsByKey)
+    const missing = sel.targetSteps.filter(
+      step =>
+        !cachedMap.has(stepCacheKey(runId, step.id)) &&
+        stepNeedsPayloadFetch(step)
+    )
+    if (!fetcher || missing.length === 0) {
+      loadingSteps = false
+      stepRequestKey = sel.key
+      return
+    }
+    const myStepGen = ++stepLoadGeneration
+    let cancelled = false
+    loadingSteps = true
+    stepRequestKey = sel.key
+
+    async function hydrateSelectedSteps() {
+      const errors: string[] = []
+      await Promise.all(
+        missing.map(async step => {
+          try {
+            await loadStepDetail(runId, step.id, fetcher!, myLoadGen)
+          } catch (err) {
+            if (
+              !cancelled &&
+              myLoadGen === loadGeneration &&
+              myStepGen === stepLoadGeneration
+            ) {
+              errors.push(err instanceof Error ? err.message : String(err))
+            }
+          }
+        })
+      )
+      if (
+        cancelled ||
+        myLoadGen !== loadGeneration ||
+        myStepGen !== stepLoadGeneration
+      ) {
+        return
+      }
+      if (errors.length > 0) stepError = errors[0]!
+      loadingSteps = false
+    }
+
+    void hydrateSelectedSteps()
+    return () => {
+      cancelled = true
+    }
+  })
+
+  const detailStepPayloads = $derived.by((): EvalStepPayloadSection[] => {
+    const sel = detailSelection
+    if (!sel || sel.kind !== 'step' || !sel.runId || !sel.targetSteps?.length) {
+      return []
+    }
+    const runId = sel.runId
+    return sel.targetSteps.map(rawStep => {
+      const step =
+        stepDetailsByKey.get(stepCacheKey(runId, rawStep.id)) ?? rawStep
+      const rowLabel = formatEvalTurnRowLabel(step, [])
+      const label = rowLabel.qualifier
+        ? `${rowLabel.label} ${rowLabel.qualifier}`
+        : rowLabel.label
+      return {
+        key: stepCacheKey(runId, step.id),
+        label,
+        stepKind: rowLabel.iconKind || step.kind,
+        runId,
+        stepId: step.id,
+        input: step.input,
+        output: step.output,
+        extras: step.extras,
+      }
+    })
   })
 
   function remapRowIDForNextBase(
@@ -1021,9 +1177,17 @@
         comparisonRows={detailSelection.comparisonRows}
         stats={detailSelection.stats}
         identifiers={detailSelection.identifiers}
+        stepPayloads={detailStepPayloads}
+        loading={detailSelection.kind === 'step' ? loadingSteps : false}
+        error={detailSelection.kind === 'step' ? stepError : ''}
+        requestKey={detailSelection.kind === 'step'
+          ? stepRequestKey
+          : undefined}
         {canAttachContext}
+        {attachedKeys}
         isAttached={attachedKeys.has(detailSelection.key)}
         onToggleAttach={handleToggleAttach}
+        onToggleFieldAttach={onToggleAttachContext}
         onClose={() => (detailSelectionRowID = null)}
       />
     {/if}

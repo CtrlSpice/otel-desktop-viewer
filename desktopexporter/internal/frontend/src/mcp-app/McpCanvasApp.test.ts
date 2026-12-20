@@ -14,6 +14,7 @@ import {
   evalCaseDetailTable,
   evalRunSummariesTable,
   evalRunViewTable,
+  evalStepDetailTable,
 } from '@/test/fixtures/eval-arrow-fixtures'
 import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
 import { resetEvalCollapseStoreForTests } from '@/features/evals/eval-collapse-store'
@@ -22,9 +23,11 @@ import type { ServiceSummary } from '@/services/discovery/discovery-types'
 import McpCanvasApp from './McpCanvasApp.svelte'
 import {
   isEvalCaseInspectResult,
+  isEvalStepInspectResult,
   isResolvedIllustration,
   type AttachedContextItem,
   type EvalCaseInspectResult,
+  type EvalStepInspectResult,
   type ResolvedIllustration,
   type SpanInspectResult,
 } from './types'
@@ -3755,5 +3758,716 @@ describe('McpCanvasApp', () => {
       })
     )
     expect(latestAttached).toHaveLength(0)
+  })
+
+  it('validates eval step inspect results at runtime', () => {
+    expect(
+      isEvalStepInspectResult({
+        runId: 'run-1',
+        stepId: 'step-1',
+        encoding: 'arrow-ipc-base64',
+        stepFrame: 'abc',
+      })
+    ).toBe(true)
+    expect(
+      isEvalStepInspectResult({
+        stepId: 'step-1',
+        encoding: 'arrow-handle',
+        stepHandleId: 'h-1',
+      })
+    ).toBe(true)
+    expect(
+      isEvalStepInspectResult({
+        runId: 123,
+        stepId: 'step-1',
+        encoding: 'arrow-ipc-base64',
+      })
+    ).toBe(false)
+    expect(
+      isEvalStepInspectResult({
+        stepId: 'step-1',
+        encoding: 'unknown',
+      })
+    ).toBe(false)
+  })
+
+  it('hydrates tool call step JSON payloads in EvalRunTreeBlock and attaches fields to chat', async () => {
+    resetEvalCollapseStoreForTests()
+    const runTable = evalRunViewTable({
+      run: {
+        id: 'run-step-tree',
+        evaluation: 'orca-bench',
+        name: 'sonnet-step-tree',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_000_000_000_000n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 0,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: true,
+        toolCallCount: 1,
+        hasToolError: true,
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'case-tool-1',
+          sourceCaseID: 'case-tool-1',
+          ordinal: 0,
+          name: 'Inspect DB timeout',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      results: [
+        {
+          id: 'res-tool-1',
+          caseID: 'case-tool-1',
+          ordinal: 0,
+          status: 'failed',
+          hasError: true,
+          stepCount: 1,
+          turnCount: 1,
+          toolCallCount: 1,
+          hasToolError: true,
+        },
+      ],
+      grades: [
+        {
+          id: 'g-tool-1',
+          resultID: 'res-tool-1',
+          caseID: 'case-tool-1',
+          name: 'reward',
+          score: 0,
+          passed: false,
+        },
+      ],
+      steps: [
+        {
+          id: 'step-tool-1',
+          resultID: 'res-tool-1',
+          caseID: 'case-tool-1',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'sql_query',
+          status: 'error',
+          hasError: true,
+          duration: 650_000_000n,
+          totalTokens: 280n,
+          cost: 0.004,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    const stepFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalStepDetailTable({
+            id: 'step-tool-1',
+            runID: 'run-step-tree',
+            caseID: 'case-tool-1',
+            resultID: 'res-tool-1',
+            ordinal: 0,
+            kind: 'tool',
+            name: 'sql_query',
+            status: 'error',
+            hasError: true,
+            errorMessage: 'Connection refused',
+            input: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'query',
+                  value: {
+                    kind: 'string',
+                    value: 'select count(*) from orders',
+                  },
+                },
+                {
+                  key: 'params',
+                  value: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'timeout_ms',
+                        value: { kind: 'int64', value: '500' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            output: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'error',
+                  value: { kind: 'string', value: 'ECONNREFUSED' },
+                },
+                { key: 'rows', value: { kind: 'int64', value: '0' } },
+              ],
+            },
+            extras: {
+              kind: 'map',
+              value: [
+                { key: 'retryable', value: { kind: 'bool', value: true } },
+              ],
+            },
+          }),
+          'stream'
+        )
+      )
+    )
+
+    const onInspectEvalStep = vi.fn(
+      async (
+        runId: string,
+        stepId: string
+      ): Promise<EvalStepInspectResult | null> => ({
+        runId,
+        stepId,
+        encoding: 'arrow-ipc-base64',
+        stepFrame,
+      })
+    )
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Tool step detail',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'tree-step-1',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '1 run',
+              evalRunTree: {
+                baseRunId: 'run-step-tree',
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-step-tree',
+                    frame: encodeBase64(
+                      new Uint8Array(tableToIPC(runTable, 'stream'))
+                    ),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        onInspectEvalStep,
+        onAttachedContextsChange,
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('Inspect DB timeout')).toBeInTheDocument()
+    })
+    const caseRow = container.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-tool-1"]'
+    )
+    await fireEvent.click(
+      within(caseRow!).getByRole('button', { name: /Expand/i })
+    )
+    await fireEvent.click(await screen.findByText('sql_query'))
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    await waitFor(() => {
+      expect(onInspectEvalStep).toHaveBeenCalledTimes(1)
+      expect(onInspectEvalStep).toHaveBeenCalledWith(
+        'run-step-tree',
+        'step-tool-1'
+      )
+      expect(detail.querySelector('tr[data-field="input"]')).toBeInTheDocument()
+    })
+    expect(detail.querySelector('tr[data-field="output"]')).toBeInTheDocument()
+    expect(detail.querySelector('tr[data-field="extras"]')).toBeInTheDocument()
+    expect(detail.textContent).toContain('select count(*) from orders')
+    expect(detail.textContent).toContain('ECONNREFUSED')
+    expect(detail.textContent).toContain('retryable')
+
+    const attachInputBtn = within(detail).getByRole('button', {
+      name: 'Add input to chat',
+    })
+    await fireEvent.click(attachInputBtn)
+    expect(latestAttached).toHaveLength(1)
+    expect(latestAttached[0]?.key).toContain(
+      'eval-step-field:run-step-tree:step-tool-1:input:'
+    )
+    expect(latestAttached[0]?.label).toBe('sql_query · input')
+    expect(latestAttached[0]?.text).toContain('run_id=run-step-tree')
+    expect(latestAttached[0]?.text).toContain('step_id=step-tool-1')
+    expect(latestAttached[0]?.text).toContain('select count(*) from orders')
+
+    // Closing and reopening uses the in-memory cache without re-fetching
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Close selection details' })
+    )
+    await fireEvent.click(screen.getByText('sql_query'))
+    await screen.findByRole('region', { name: 'Selected step details' })
+    expect(onInspectEvalStep).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles spilled arrow-handle step payloads, loading, and errors in EvalStepChartBlock', async () => {
+    const caseTable = evalCaseDetailTable({
+      case: {
+        id: 'case-spill-step',
+        sourceCaseID: 'case-spill-step',
+        ordinal: 0,
+        name: 'Spilled step case',
+        metadata: { kind: 'empty', value: null },
+      },
+      runs: [
+        {
+          runID: 'run-spill-1',
+          evaluation: 'orca-bench',
+          name: 'sonnet-spill',
+          source: 'harbor',
+          model: 'claude-sonnet-4-6',
+          observedTimestamp: 1_700_000_000_000_000_000n,
+          costCurrency: 'USD',
+          caseFound: true,
+          caseID: 'case-spill-step',
+          caseOrdinal: 0,
+          caseName: 'Spilled step case',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          runID: 'run-spill-1',
+          id: 'res-spill-1',
+          caseID: 'case-spill-step',
+          status: 'passed',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [],
+      steps: [
+        {
+          runID: 'run-spill-1',
+          id: 'step-spill-ok',
+          resultID: 'res-spill-1',
+          caseID: 'case-spill-step',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'read_file',
+          status: 'ok',
+          hasError: false,
+          totalTokens: 120n,
+          cost: 0.002,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+        {
+          runID: 'run-spill-1',
+          id: 'step-spill-err',
+          resultID: 'res-spill-1',
+          caseID: 'case-spill-step',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'write_file',
+          status: 'error',
+          hasError: true,
+          totalTokens: 80n,
+          cost: 0.001,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    const spilledFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalStepDetailTable({
+            id: 'step-spill-ok',
+            runID: 'run-spill-1',
+            caseID: 'case-spill-step',
+            resultID: 'res-spill-1',
+            ordinal: 0,
+            kind: 'tool',
+            name: 'read_file',
+            status: 'ok',
+            hasError: false,
+            input: {
+              kind: 'map',
+              value: [
+                { key: 'path', value: { kind: 'string', value: 'src/app.ts' } },
+              ],
+            },
+            output: { kind: 'string', value: 'export const ok = true' },
+          }),
+          'stream'
+        )
+      )
+    )
+
+    let resolveStep!: (value: EvalStepInspectResult | null) => void
+    const onInspectEvalStep = vi.fn(
+      (
+        runId: string,
+        stepId: string
+      ): Promise<EvalStepInspectResult | null> => {
+        if (stepId === 'step-spill-err') {
+          return Promise.reject(new Error('Step payload evicted'))
+        }
+        return new Promise(resolve => {
+          resolveStep = resolve
+        })
+      }
+    )
+    const onFetchArrowFrame = vi.fn(async (handleId: string) => {
+      expect(handleId).toBe('handle-step-1')
+      return spilledFrame
+    })
+
+    const { rerender } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Spilled step chart',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sc-spill-1',
+              kind: 'eval_step_chart',
+              status: 'ok',
+              summary: '2 steps',
+              overlay: { metric: 'tokens', activeStepIndex: 0 },
+              evalStepChart: {
+                runIds: ['run-spill-1'],
+                caseId: 'case-spill-step',
+                encoding: 'arrow-ipc-base64',
+                caseFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(caseTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+        onInspectEvalStep,
+        onFetchArrowFrame,
+      },
+    })
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    await waitFor(() => {
+      expect(onInspectEvalStep).toHaveBeenCalledWith(
+        'run-spill-1',
+        'step-spill-ok'
+      )
+    })
+    resolveStep({
+      runId: 'run-spill-1',
+      stepId: 'step-spill-ok',
+      encoding: 'arrow-handle',
+      stepHandleId: 'handle-step-1',
+    })
+    await waitFor(() => {
+      expect(onFetchArrowFrame).toHaveBeenCalledWith('handle-step-1')
+      expect(detail.querySelector('tr[data-field="input"]')).toBeInTheDocument()
+    })
+    expect(detail.textContent).toContain('src/app.ts')
+    expect(detail.textContent).toContain('export const ok = true')
+
+    // Selecting a failing step surfaces the fetch error in the detail drawer.
+    await rerender({
+      initialIllustration: {
+        version: 1,
+        title: 'Spilled step chart',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'sc-spill-2',
+            kind: 'eval_step_chart',
+            status: 'ok',
+            summary: '2 steps',
+            overlay: { metric: 'tokens', activeStepIndex: 1 },
+            evalStepChart: {
+              runIds: ['run-spill-1'],
+              caseId: 'case-spill-step',
+              encoding: 'arrow-ipc-base64',
+              caseFrame: encodeBase64(
+                new Uint8Array(tableToIPC(caseTable, 'stream'))
+              ),
+            },
+          },
+        ],
+      },
+      onInspectEvalStep,
+      onFetchArrowFrame,
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Step payload evicted'
+      )
+    })
+  })
+
+  it('hydrates multi-step turns in order with separate headings and non-colliding field attach keys', async () => {
+    resetEvalCollapseStoreForTests()
+    const runTable = evalRunViewTable({
+      run: {
+        id: 'run-multi',
+        evaluation: 'orca-bench',
+        name: 'sonnet-multi',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_000_000_000_000n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        toolCallCount: 2,
+        hasToolError: false,
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'case-multi',
+          sourceCaseID: 'case-multi',
+          ordinal: 0,
+          name: 'Multi-tool turn case',
+          hasError: false,
+          toolCallCount: 2,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: 'res-multi',
+          caseID: 'case-multi',
+          ordinal: 0,
+          status: 'passed',
+          hasError: false,
+          stepCount: 3,
+          turnCount: 1,
+          toolCallCount: 2,
+          hasToolError: false,
+        },
+      ],
+      grades: [],
+      steps: [
+        {
+          id: 'm-1',
+          resultID: 'res-multi',
+          caseID: 'case-multi',
+          ordinal: 0,
+          kind: 'model',
+          name: 'claude-sonnet',
+          status: 'ok',
+          hasError: false,
+          totalTokens: 500n,
+          cost: 0.01,
+          costCurrency: 'USD',
+          toolCallCount: 0,
+        },
+        {
+          id: 't-1',
+          resultID: 'res-multi',
+          caseID: 'case-multi',
+          turnStepID: 'm-1',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'grep_logs',
+          status: 'ok',
+          hasError: false,
+          toolCallCount: 1,
+        },
+        {
+          id: 't-2',
+          resultID: 'res-multi',
+          caseID: 'case-multi',
+          turnStepID: 'm-1',
+          ordinal: 2,
+          kind: 'tool',
+          name: 'read_file',
+          status: 'ok',
+          hasError: false,
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    const makeStepFrame = (
+      id: string,
+      kind: string,
+      name: string,
+      input: { kind: 'string'; value: string } | null,
+      output: { kind: 'string'; value: string } | null
+    ) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalStepDetailTable({
+              id,
+              runID: 'run-multi',
+              caseID: 'case-multi',
+              resultID: 'res-multi',
+              ordinal: 0,
+              kind,
+              name,
+              status: 'ok',
+              hasError: false,
+              input,
+              output,
+            }),
+            'stream'
+          )
+        )
+      )
+
+    const frames = new Map<string, string>([
+      [
+        'm-1',
+        makeStepFrame('m-1', 'model', 'claude-sonnet', null, {
+          kind: 'string',
+          value: 'Checking logs and config.',
+        }),
+      ],
+      [
+        't-1',
+        makeStepFrame(
+          't-1',
+          'tool',
+          'grep_logs',
+          { kind: 'string', value: 'same-input' },
+          { kind: 'string', value: 'found 2 hits' }
+        ),
+      ],
+      [
+        't-2',
+        makeStepFrame(
+          't-2',
+          'tool',
+          'read_file',
+          { kind: 'string', value: 'same-input' },
+          { kind: 'string', value: 'port: 8080' }
+        ),
+      ],
+    ])
+
+    const onInspectEvalStep = vi.fn(
+      async (
+        runId: string,
+        stepId: string
+      ): Promise<EvalStepInspectResult | null> => ({
+        runId,
+        stepId,
+        encoding: 'arrow-ipc-base64',
+        stepFrame: frames.get(stepId),
+      })
+    )
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Multi-step turn',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'tree-multi',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: '1 run',
+              evalRunTree: {
+                baseRunId: 'run-multi',
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-multi',
+                    frame: encodeBase64(
+                      new Uint8Array(tableToIPC(runTable, 'stream'))
+                    ),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        onInspectEvalStep,
+        onAttachedContextsChange,
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('Multi-tool turn case')).toBeInTheDocument()
+    })
+    const caseRow = container.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-multi"]'
+    )
+    await fireEvent.click(
+      within(caseRow!).getByRole('button', { name: /Expand/i })
+    )
+    const turnRow = await waitFor(() => {
+      const row = container.querySelector<HTMLElement>(
+        'tr[data-eval-row-id="case:case-multi:step:m-1"]'
+      )
+      expect(row).toBeTruthy()
+      return row!
+    })
+    await fireEvent.click(turnRow)
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected step details',
+    })
+    await waitFor(() => {
+      expect(onInspectEvalStep).toHaveBeenCalledTimes(3)
+      expect(
+        detail.querySelectorAll('tbody.mcp-eval-payload-group')
+      ).toHaveLength(3)
+    })
+    const groups = detail.querySelectorAll<HTMLElement>(
+      'tbody.mcp-eval-payload-group'
+    )
+    expect(groups[0]?.textContent).toContain('claude-sonnet')
+    expect(groups[0]?.textContent).toContain('Checking logs and config.')
+    expect(groups[1]?.textContent).toContain('grep_logs')
+    expect(groups[1]?.textContent).toContain('found 2 hits')
+    expect(groups[2]?.textContent).toContain('read_file')
+    expect(groups[2]?.textContent).toContain('port: 8080')
+
+    // Attaching identical input strings from two different tool calls creates distinct keys
+    await fireEvent.click(
+      within(groups[1]!).getByRole('button', { name: 'Add input to chat' })
+    )
+    await fireEvent.click(
+      within(groups[2]!).getByRole('button', { name: 'Add input to chat' })
+    )
+    expect(latestAttached).toHaveLength(2)
+    expect(latestAttached[0]?.key).not.toBe(latestAttached[1]?.key)
+    expect(latestAttached[0]?.label).toBe('grep_logs · input')
+    expect(latestAttached[1]?.label).toBe('read_file · input')
   })
 })

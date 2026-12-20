@@ -699,6 +699,11 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	inspectEvalUI, ok := byName[ToolInspectEvalCase].Meta["ui"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, []any{"app"}, inspectEvalUI["visibility"])
+
+	require.NotNil(t, byName[ToolInspectEvalStep])
+	inspectEvalStepUI, ok := byName[ToolInspectEvalStep].Meta["ui"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"app"}, inspectEvalStepUI["visibility"])
 }
 
 func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
@@ -1189,6 +1194,104 @@ func TestServerInspectEvalCaseInlineAndSpill(t *testing.T) {
 	missingRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      ToolInspectEvalCase,
 		Arguments: map[string]any{"runIds": []any{run1}, "caseId": "missing"},
+	})
+	require.NoError(t, err)
+	assert.True(t, missingRes.IsError)
+}
+
+func TestServerInspectEvalStepInlineSpillAndValidation(t *testing.T) {
+	run1 := "66666666-6666-6666-6666-666666666661"
+	smallStep := []byte("small-step")         // len 10, base64 len 16
+	boundaryStep := []byte("012345678901234") // len 15, base64 len 20 (> maxInlineBytes 16)
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("getEvalStep", []any{"step-small", run1}):   smallStep,
+			stubKey("getEvalStep", []any{"step-norun", nil}):    smallStep,
+			stubKey("getEvalStep", []any{"step-big", run1}):     boundaryStep,
+			stubKey("getEvalStep", []any{"step-missing", run1}): {},
+		},
+	}
+	delete(ds.arrow, stubKey("getEvalStep", []any{"step-missing", run1}))
+
+	ctx := context.Background()
+	srv := NewServer(ds, WithMaxInlineBytes(16))
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	inlineRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalStep,
+		Arguments: map[string]any{"runId": "66666666666666666666666666666661", "stepId": " step-small "},
+	})
+	require.NoError(t, err)
+	assert.False(t, inlineRes.IsError)
+	inlineMap, ok := inlineRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowBase64), inlineMap["encoding"])
+	assert.Equal(t, run1, inlineMap["runId"])
+	assert.Equal(t, "step-small", inlineMap["stepId"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString(smallStep), inlineMap["stepFrame"])
+
+	noRunRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalStep,
+		Arguments: map[string]any{"stepId": "step-norun"},
+	})
+	require.NoError(t, err)
+	assert.False(t, noRunRes.IsError)
+	noRunMap, ok := noRunRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowBase64), noRunMap["encoding"])
+	_, hasRunID := noRunMap["runId"]
+	assert.False(t, hasRunID)
+	assert.Equal(t, "step-norun", noRunMap["stepId"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString(smallStep), noRunMap["stepFrame"])
+
+	spilledRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalStep,
+		Arguments: map[string]any{"runId": run1, "stepId": "step-big"},
+	})
+	require.NoError(t, err)
+	assert.False(t, spilledRes.IsError)
+	spilledMap, ok := spilledRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowHandle), spilledMap["encoding"])
+	handleID, ok := spilledMap["stepHandleId"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, handleID)
+
+	fetchRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolFetchArrowFrame,
+		Arguments: map[string]any{"handleId": handleID},
+	})
+	require.NoError(t, err)
+	assert.False(t, fetchRes.IsError)
+	fetchMap, ok := fetchRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(boundaryStep), fetchMap["frame"])
+
+	for _, badArgs := range []map[string]any{
+		{},
+		{"stepId": "   "},
+		{"stepId": "step-small", "runId": "not-a-uuid"},
+		{"stepId": "step-small", "extra": true},
+	} {
+		badRes, badErr := clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      ToolInspectEvalStep,
+			Arguments: badArgs,
+		})
+		require.NoError(t, badErr)
+		assert.True(t, badRes.IsError, "expected error for args %v", badArgs)
+	}
+
+	missingRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalStep,
+		Arguments: map[string]any{"runId": run1, "stepId": "step-missing"},
 	})
 	require.NoError(t, err)
 	assert.True(t, missingRes.IsError)
