@@ -3303,7 +3303,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     ).toBe(`line1 ${'x'.repeat(293)}…`)
 
     const longKey = 'k'.repeat(40)
-    const longNested = 'y'.repeat(55)
+    const longNested = 'y'.repeat(240)
     expect(
       formatAttributeValueBodyPreview({
         kind: 'map',
@@ -3315,7 +3315,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         ],
       })
     ).toBe(
-      `{command: "ls -la", count: 4, ${'k'.repeat(32)}…: "${'y'.repeat(48)}…", … (+1 fields)}`
+      `{command: "ls -la", count: 4, ${'k'.repeat(32)}…: "${'y'.repeat(200)}…", … (+1 fields)}`
     )
 
     expect(

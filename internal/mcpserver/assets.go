@@ -13,7 +13,7 @@ func AppHTML() string {
 	return mcpAppHTML
 }
 
-// IRGuide returns the on-demand authoring guide for illustrate_telemetry.
+// IRGuide returns the on-demand authoring guide for draw_telemetry.
 func IRGuide() string {
 	return irGuideMarkdown
 }

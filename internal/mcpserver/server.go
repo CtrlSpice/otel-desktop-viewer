@@ -18,12 +18,81 @@ const (
 
 	ToolDiscover        = "discover_telemetry"
 	ToolQuery           = "query_telemetry"
-	ToolIllustrate      = "illustrate_telemetry"
+	ToolDraw            = "draw_telemetry"
 	ToolInspectSpan     = "inspect_span"
 	ToolInspectEvalCase = "inspect_eval_case"
 	ToolInspectEvalStep = "inspect_eval_step"
 	ToolFetchArrowFrame = "fetch_arrow_frame"
+
+	mcpAppsExtensionKey = "io.modelcontextprotocol/ui"
+	mcpAppsMIMEType     = "text/html;profile=mcp-app"
 )
+
+func isUIOnlyTool(name string) bool {
+	switch name {
+	case ToolDraw, ToolInspectSpan, ToolInspectEvalCase, ToolInspectEvalStep, ToolFetchArrowFrame:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUIOnlyResource(uri string) bool {
+	return uri == AppResourceURI || uri == IRGuideResourceURI
+}
+
+func clientSupportsMCPApps(params *mcp.InitializeParams) bool {
+	if params == nil || params.Capabilities == nil {
+		return false
+	}
+	var raw any
+	var found bool
+	if params.Capabilities.Extensions != nil {
+		raw, found = params.Capabilities.Extensions[mcpAppsExtensionKey]
+	}
+	if !found && params.Capabilities.Experimental != nil {
+		raw, found = params.Capabilities.Experimental[mcpAppsExtensionKey]
+	}
+	if !found {
+		return false
+	}
+	ext, ok := raw.(map[string]any)
+	if !ok || ext == nil {
+		return false
+	}
+	mimeRaw, hasMIME := ext["mimeTypes"]
+	if !hasMIME {
+		return true
+	}
+	switch mimes := mimeRaw.(type) {
+	case []string:
+		for _, m := range mimes {
+			if m == mcpAppsMIMEType {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range mimes {
+			if m, ok := item.(string); ok && m == mcpAppsMIMEType {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func sessionSupportsUI(req mcp.Request) bool {
+	if initParams, ok := req.GetParams().(*mcp.InitializeParams); ok && initParams != nil {
+		return clientSupportsMCPApps(initParams)
+	}
+	if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss != nil {
+		return clientSupportsMCPApps(ss.InitializeParams())
+	}
+	return false
+}
 
 type Option func(*config)
 
@@ -109,6 +178,48 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 		Instructions: skills.MCPInstructions(),
 	})
 
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				if params, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok && params != nil {
+					if isUIOnlyTool(params.Name) && !sessionSupportsUI(req) {
+						return toolError(fmt.Sprintf("%s requires a client that advertises MCP Apps UI support (%s)", params.Name, mcpAppsExtensionKey)), nil
+					}
+				}
+			}
+			res, err := next(ctx, method, req)
+			if err != nil {
+				return res, err
+			}
+			if sessionSupportsUI(req) {
+				return res, nil
+			}
+			switch r := res.(type) {
+			case *mcp.InitializeResult:
+				r.Instructions = skills.MCPInstructionsNoUI()
+			case *mcp.DiscoverResult:
+				r.Instructions = skills.MCPInstructionsNoUI()
+			case *mcp.ListToolsResult:
+				filtered := make([]*mcp.Tool, 0, len(r.Tools))
+				for _, t := range r.Tools {
+					if t != nil && !isUIOnlyTool(t.Name) {
+						filtered = append(filtered, t)
+					}
+				}
+				r.Tools = filtered
+			case *mcp.ListResourcesResult:
+				filtered := make([]*mcp.Resource, 0, len(r.Resources))
+				for _, resource := range r.Resources {
+					if resource != nil && !isUIOnlyResource(resource.URI) {
+						filtered = append(filtered, resource)
+					}
+				}
+				r.Resources = filtered
+			}
+			return res, nil
+		}
+	})
+
 	registerResources(server)
 	registerTools(server, ds, resolver, cache, cfg)
 	return server
@@ -160,7 +271,7 @@ func registerResources(server *mcp.Server) {
 		URI:         IRGuideResourceURI,
 		Name:        "otel-desktop-viewer-ir-guide",
 		Title:       "OTel Desktop Viewer Illustration IR Guide",
-		Description: "Reference examples for authoring illustrate_telemetry specs.",
+		Description: "Reference examples for authoring draw_telemetry specs.",
 		MIMEType:    "text/markdown",
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{
@@ -182,21 +293,21 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (errorsOnly: true), error logs, metrics (metricRef), and evals (runId).",
 		InputSchema: discoverTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments), nil
+		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments, clientSupportsMCPApps(req.Session.InitializeParams())), nil
 	})
 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "One read-only DuckDB query (SELECT, SHOW, DESCRIBE). Tables: spans, logs, metrics, metric_series, metric_datapoints, events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps. Use metric counters (lag() for cumulative temporality 2) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), epoch_ns(timestamptz '...')::ubigint. See otel://guide.",
+		Description: "One read-only DuckDB query (SELECT, SHOW, DESCRIBE). Core columns: spans(trace_id, span_id, parent_span_id, service_name, name, start_time, end_time, status_code, attributes) (status_code: 0 Unset, 1 Ok, 2 Error), logs(id, timestamp, trace_id, span_id, service_name, severity_text, body, attributes), metrics(id, name, unit, metric_type, aggregation_temporality, service_name), metric_series(id, metric_id, attributes) (no service_name, join metrics), metric_datapoints(metric_id, series_id, timestamp, double_value, int_value, count, sum, bucket_counts, explicit_bounds, attributes) (scalar: coalesce(double_value, int_value::double)). Also: events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps (DESCRIBE <table> for columns). Use metric counters (lag() per series for aggregation_temporality = 2) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns(timestamptz '...')::ubigint, to_timestamp(ts / 1e9). See otel://guide.",
 		InputSchema: queryTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleQueryTelemetry(ctx, ds, req.Params.Arguments, cfg.queryTimeout, cfg.maxQueryBytes), nil
 	})
 
 	server.AddTool(&mcp.Tool{
-		Name:        ToolIllustrate,
-		Title:       "Illustrate Telemetry",
+		Name:        ToolDraw,
+		Title:       "Draw Telemetry",
 		Description: "Render DuckDB-backed visuals from exact IDs (never raw numbers). Kinds(ref): overview_bubble(signal,serviceName?,startTime?,endTime?), service_map(serviceName?,maxNodes?), trace_waterfall(traceId,includeLogs?), metric_chart(metricRef,seriesRefs?), eval_pareto(datasets?,runIds?), eval_run_tree(baseRunId,compareRunIds?), eval_step_chart(runIds,caseId). See otel://ir-guide.",
 		InputSchema: illustrateInputSchema,
 		Meta: mcp.Meta{

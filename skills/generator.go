@@ -108,7 +108,16 @@ func MCPInstructions() string {
 1. Call discover_telemetry first for a latest-anchored 1h overview.
 2. Query with query_telemetry (one read-only SELECT, SHOW, or DESCRIBE). Use metric counters (lag() per series for aggregation_temporality = 2) and histograms for rates and quantiles rather than counting spans.
 3. Timestamps are ubigint ns (epoch_ns, to_timestamp(ts/1e9)). Attributes/body are VARIANT (otel_value_text). Hex IDs use trace_id_wire and span_id_wire.
-4. Keep prose/tables in chat. Call illustrate_telemetry with exact IDs for visuals. Guides: otel://guide, otel://ir-guide.`)
+4. Keep prose/tables in chat. Call draw_telemetry with exact IDs for visuals. Guides: otel://guide, otel://ir-guide.`)
+}
+
+// MCPInstructionsNoUI returns the initialize instructions for clients without MCP Apps UI support.
+func MCPInstructionsNoUI() string {
+	return strings.TrimSpace(`Inspect stored OpenTelemetry traces, logs, metrics, and evals in DuckDB.
+1. Call discover_telemetry first for a latest-anchored 1h overview.
+2. Query with query_telemetry (one read-only SELECT, SHOW, or DESCRIBE). Use metric counters (lag() per series for aggregation_temporality = 2) and histograms for rates and quantiles rather than counting spans.
+3. Timestamps are ubigint ns (epoch_ns, to_timestamp(ts/1e9)). Attributes/body are VARIANT (otel_value_text). Hex IDs use trace_id_wire and span_id_wire.
+4. Keep prose/tables in chat. Guide: otel://guide.`)
 }
 
 // MCPGuide returns the MCP-native DuckDB schema and SQL guide served at otel://guide.
@@ -222,10 +231,10 @@ Run `+"`--help`"+` or `+"`<cmd> --help`"+` for flags. Use exact names and refs r
 func renderMCPSkill() string {
 	return strings.TrimSpace(`---
 name: otel
-description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with OTel Desktop Viewer MCP tools and render deterministic inline visuals via illustrate_telemetry.
+description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with OTel Desktop Viewer MCP tools and render deterministic inline visuals via draw_telemetry.
 ---
 
-# Inspect and illustrate telemetry with OTel Desktop Viewer
+# Inspect and draw telemetry with OTel Desktop Viewer
 
 ## Start here
 
@@ -243,9 +252,9 @@ Run one read-only DuckDB `+"`SELECT`"+`, `+"`SHOW`"+`, or `+"`DESCRIBE`"+` state
 - Timestamps (`+"`ubigint`"+` ns): `+"`epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint`"+` and `+"`to_timestamp(ts / 1e9)`"+`.
 - Metrics vs spans: use metric counters (`+"`lag()`"+` for cumulative temporality 2) and histograms for rates and quantiles rather than counting spans.
 
-## Inline visuals (`+"`illustrate_telemetry`"+`)
+## Inline visuals (`+"`draw_telemetry`"+`)
 
-Keep prose, log excerpts, and Markdown tables in chat. Call `+"`illustrate_telemetry`"+` (`+"`version: 1`, `mode: \"stack\" | \"tabs\"`"+`) with exact IDs from `+"`discover_telemetry`"+` or `+"`query_telemetry`"+`:
+Keep prose, log excerpts, and Markdown tables in chat. Call `+"`draw_telemetry`"+` (`+"`version: 1`, `mode: \"stack\" | \"tabs\"`"+`) with exact IDs from `+"`discover_telemetry`"+` or `+"`query_telemetry`"+`:
 
 - `+"`overview_bubble`"+`: `+"`ref: {\"signal\": \"home\"|\"traces\"|\"logs\"|\"metrics\", \"serviceName\"?, \"startTime\"?, \"endTime\"?}`"+`
 - `+"`service_map`"+`: `+"`ref: {\"serviceName\"?, \"startTime\"?, \"endTime\"?, \"maxNodes\"?}`"+`, `+"`overlay: {\"focusService\"?, \"orientation\"?: \"lr\"|\"tb\"}`"+`
@@ -258,7 +267,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `+"`illustrate_telem
 ## Deep references
 
 - Read `+"`otel://guide`"+` (or `+"`references/sql-and-evals.md`"+`) for table joins, cumulative counter `+"`lag()`"+` SQL, and `+"`eval_*`"+` schemas.
-- Read `+"`otel://ir-guide`"+` for full `+"`illustrate_telemetry`"+` JSON examples.`) + "\n"
+- Read `+"`otel://ir-guide`"+` for full `+"`draw_telemetry`"+` JSON examples.`) + "\n"
 }
 
 func renderMCPReference() string {

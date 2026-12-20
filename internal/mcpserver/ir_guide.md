@@ -1,6 +1,6 @@
 # OTel Desktop Viewer Illustration IR (v1)
 
-Use `illustrate_telemetry` to render deterministic visuals backed by DuckDB.
+Use `draw_telemetry` to render deterministic visuals backed by DuckDB.
 Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals text cannot draw.
 
 ## Envelope

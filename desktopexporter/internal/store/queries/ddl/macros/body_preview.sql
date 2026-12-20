@@ -6,7 +6,7 @@ create or replace macro body_preview_item(body) as (
         when 'array' then 'array (' || cast(coalesce(json_array_length(body, '$.value'), 0) as varchar) || ' items)'
         when 'empty' then 'empty'
         when 'bytes' then 'bytes (base64): ' || substring(json_extract_string(body, '$.value'), 1, 48) || case when length(json_extract_string(body, '$.value')) > 48 then '…' else '' end
-        when 'string' then cast(json_quote(substring(regexp_replace(json_extract_string(body, '$.value'), '\s+', ' ', 'g'), 1, 48) || case when length(regexp_replace(json_extract_string(body, '$.value'), '\s+', ' ', 'g')) > 48 then '…' else '' end) as varchar)
+        when 'string' then cast(json_quote(substring(regexp_replace(json_extract_string(body, '$.value'), '\s+', ' ', 'g'), 1, 200) || case when length(regexp_replace(json_extract_string(body, '$.value'), '\s+', ' ', 'g')) > 200 then '…' else '' end) as varchar)
         else coalesce(json_extract_string(body, '$.value'), 'empty')
     end
 );

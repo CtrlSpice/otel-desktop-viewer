@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
@@ -73,6 +74,6 @@ func (s *Server) mcpHandler() http.Handler {
 	return mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return srv
 	}, &mcp.StreamableHTTPOptions{
-		Stateless: true,
+		SessionTimeout: 30 * time.Minute,
 	})
 }

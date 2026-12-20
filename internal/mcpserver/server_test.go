@@ -431,6 +431,18 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 	assert.Contains(t, fallback, "Eval case case-shared, 2 runs, metric: tokens, step 0")
 }
 
+func uiClientOptions() *mcp.ClientOptions {
+	return &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{
+			Extensions: map[string]any{
+				"io.modelcontextprotocol/ui": map[string]any{
+					"mimeTypes": []string{"text/html;profile=mcp-app"},
+				},
+			},
+		},
+	}
+}
+
 func TestServerSpillCacheAndFetchArrowFrame(t *testing.T) {
 	traceID := "00000000000000000000000000000002"
 	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz-arrow-payload")
@@ -453,13 +465,13 @@ func TestServerSpillCacheAndFetchArrowFrame(t *testing.T) {
 	require.NoError(t, err)
 	defer serverSession.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
 	clientSession, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 	defer clientSession.Close()
 
 	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolIllustrate,
+		Name: ToolDraw,
 		Arguments: map[string]any{
 			"version": 1,
 			"title":   "Spill test",
@@ -622,7 +634,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	require.NoError(t, err)
 	defer serverSession.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
 	clientSession, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 	defer clientSession.Close()
@@ -648,7 +660,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		modelVisible = append(modelVisible, tool.Name)
 		visibleTools = append(visibleTools, tool)
 	}
-	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery, ToolIllustrate}, modelVisible)
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery, ToolDraw}, modelVisible)
 
 	visibleToolsJSON, err := json.Marshal(visibleTools)
 	require.NoError(t, err)
@@ -656,7 +668,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 3200, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 4000, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -669,12 +681,14 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	assert.Contains(t, byName[ToolQuery].Description, "trace_id_wire(trace_id)")
 	assert.Contains(t, byName[ToolQuery].Description, "span_id_wire(span_id)")
 	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(attributes['key'])")
+	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(body)")
+	assert.Contains(t, byName[ToolQuery].Description, "metric_series(id, metric_id, attributes)")
 	assert.Contains(t, byName[ToolQuery].Description, "lag()")
 
-	require.NotNil(t, byName[ToolIllustrate])
-	assert.NotNil(t, byName[ToolIllustrate].Meta["ui"])
-	assert.Nil(t, byName[ToolIllustrate].OutputSchema)
-	illustrateSchemaRaw, err := json.Marshal(byName[ToolIllustrate].InputSchema)
+	require.NotNil(t, byName[ToolDraw])
+	assert.NotNil(t, byName[ToolDraw].Meta["ui"])
+	assert.Nil(t, byName[ToolDraw].OutputSchema)
+	illustrateSchemaRaw, err := json.Marshal(byName[ToolDraw].InputSchema)
 	require.NoError(t, err)
 	assert.Contains(t, string(illustrateSchemaRaw), `"focusSpanId"`)
 	assert.Contains(t, string(illustrateSchemaRaw), "crops the waterfall")
@@ -749,7 +763,7 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 	require.NoError(t, err)
 	defer serverSession.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
 	clientSession, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 	defer clientSession.Close()
@@ -814,7 +828,7 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, tc.args))
+			res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, tc.args), true)
 			assert.True(t, res.IsError)
 			assert.Contains(t, textFromCallResult(t, res), tc.want)
 		})
@@ -856,7 +870,7 @@ func TestDiscoverTelemetryErrorTraces(t *testing.T) {
 	}
 
 	// Auto-surfaces up to 5 failing traces when recent traces are all OK.
-	res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{}))
+	res := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{}), true)
 	assert.False(t, res.IsError)
 	text := textFromCallResult(t, res)
 	assert.Contains(t, text, "Recent traces:\n- 00000000000000000000000000000010 | billing | GET /health")
@@ -866,7 +880,7 @@ func TestDiscoverTelemetryErrorTraces(t *testing.T) {
 	assert.NotContains(t, text, "000000000000000000000000000000e6")
 
 	// Auto-surfaced error traces respect serviceName filter.
-	svcRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"serviceName": "CHECKOUT"}))
+	svcRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"serviceName": "CHECKOUT"}), true)
 	assert.False(t, svcRes.IsError)
 	svcText := textFromCallResult(t, svcRes)
 	assert.Contains(t, svcText, "Recent traces (service: CHECKOUT):\n- (none)\n")
@@ -876,7 +890,7 @@ func TestDiscoverTelemetryErrorTraces(t *testing.T) {
 	assert.Contains(t, svcText, "000000000000000000000000000000e6")
 
 	// errorsOnly: true queries error spans directly as the main trace section.
-	errOnlyRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"errorsOnly": true}))
+	errOnlyRes := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"errorsOnly": true}), true)
 	assert.False(t, errOnlyRes.IsError)
 	errOnlyText := textFromCallResult(t, errOnlyRes)
 	assert.NotContains(t, errOnlyText, "Recent traces:")
@@ -1150,7 +1164,7 @@ func TestServerInspectEvalCaseInlineAndSpill(t *testing.T) {
 	require.NoError(t, err)
 	defer serverSession.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
 	clientSession, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 	defer clientSession.Close()
@@ -1220,7 +1234,7 @@ func TestServerInspectEvalStepInlineSpillAndValidation(t *testing.T) {
 	require.NoError(t, err)
 	defer serverSession.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
 	clientSession, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 	defer clientSession.Close()
@@ -1482,7 +1496,7 @@ func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
 		},
 	}
 
-	res := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{}`))
+	res := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{}`), true)
 	assert.False(t, res.IsError)
 	text := textFromCallResult(t, res)
 	assert.Contains(t, text, "earliest 2026-10-02T09:00:00Z to latest 2026-10-02T10:00:00Z")
@@ -1495,7 +1509,7 @@ func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
 	assert.NotContains(t, text, "\u2014")
 
 	// signals filter restricts output sections cleanly.
-	logsOnly := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["logs"]}`))
+	logsOnly := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["logs"]}`), true)
 	assert.False(t, logsOnly.IsError)
 	logsText := textFromCallResult(t, logsOnly)
 	assert.Contains(t, logsText, "Recent error logs:")
@@ -1503,12 +1517,12 @@ func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
 	assert.NotContains(t, logsText, "Metrics:")
 
 	// Conflicting service and serviceName returns a crisp error.
-	conflict := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"service":"checkout","serviceName":"billing"}`))
+	conflict := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"service":"checkout","serviceName":"billing"}`), true)
 	assert.True(t, conflict.IsError)
 	assert.Contains(t, textFromCallResult(t, conflict), "conflict")
 
 	// Invalid signal entry returns a crisp error.
-	badSignal := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["spans"]}`))
+	badSignal := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"signals":["spans"]}`), true)
 	assert.True(t, badSignal.IsError)
 	assert.Contains(t, textFromCallResult(t, badSignal), "invalid signals entry")
 }
@@ -1656,6 +1670,170 @@ func TestAllBlockKindsDocumentedInGuides(t *testing.T) {
 	}
 	assert.NotContains(t, irGuide, "\u2014")
 	assert.NotContains(t, mcpSkill, "\u2014")
+}
+
+func TestClientSupportsMCPApps(t *testing.T) {
+	tests := []struct {
+		name   string
+		params *mcp.InitializeParams
+		want   bool
+	}{
+		{name: "nil params", params: nil, want: false},
+		{name: "nil capabilities", params: &mcp.InitializeParams{}, want: false},
+		{name: "empty capabilities", params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{}}, want: false},
+		{
+			name: "extensions matching []string",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{
+						"mimeTypes": []string{"text/html;profile=mcp-app"},
+					},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "extensions matching []any",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{
+						"mimeTypes": []any{"text/plain", "text/html;profile=mcp-app"},
+					},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "experimental fallback",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Experimental: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{
+						"mimeTypes": []any{"text/html;profile=mcp-app"},
+					},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "extensions empty map omits mimeTypes",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "nil entry returns false",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": nil,
+				},
+			}},
+			want: false,
+		},
+		{
+			name: "non-map entry returns false",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": true,
+				},
+			}},
+			want: false,
+		},
+		{
+			name: "explicit empty mimeTypes slice returns false",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{
+						"mimeTypes": []any{},
+					},
+				},
+			}},
+			want: false,
+		},
+		{
+			name: "mismatched mimeTypes returns false",
+			params: &mcp.InitializeParams{Capabilities: &mcp.ClientCapabilities{
+				Extensions: map[string]any{
+					"io.modelcontextprotocol/ui": map[string]any{
+						"mimeTypes": []string{"application/json"},
+					},
+				},
+			}},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, clientSupportsMCPApps(tc.params))
+		})
+	}
+}
+
+func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
+	ds := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("getStats", map[string]any{}): json.RawMessage(`{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0},"logs":{"logCount":0,"errorCount":0},"metrics":{"metricCount":0,"dataPointCount":0},"evals":{"runCount":0,"caseCount":0,"resultCount":0,"errorCount":0},"rejections":[]}`),
+		},
+	}
+	ctx := context.Background()
+	srv := NewServer(ds)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "headless-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	initResult := clientSession.InitializeResult()
+	require.NotNil(t, initResult)
+	assert.Equal(t, skills.MCPInstructionsNoUI(), initResult.Instructions)
+
+	toolsRes, err := clientSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	names := make([]string, 0, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		names = append(names, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery}, names)
+
+	visibleToolsJSON, err := json.Marshal(toolsRes.Tools)
+	require.NoError(t, err)
+	assert.Less(t, len(visibleToolsJSON), 2600, "headless visible MCP tools must stay compact")
+
+	resourcesRes, err := clientSession.ListResources(ctx, nil)
+	require.NoError(t, err)
+	uris := make([]string, 0, len(resourcesRes.Resources))
+	for _, resource := range resourcesRes.Resources {
+		uris = append(uris, resource.URI)
+	}
+	assert.Equal(t, []string{GuideResourceURI}, uris)
+
+	discRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolDiscover,
+		Arguments: map[string]any{},
+	})
+	require.NoError(t, err)
+	assert.False(t, discRes.IsError)
+	require.Len(t, discRes.Content, 1)
+	discText, ok := discRes.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, discText.Text, discoverNextLineNoUI)
+	assert.NotContains(t, discText.Text, "draw_telemetry")
+
+	for _, hiddenTool := range []string{ToolDraw, ToolInspectSpan, ToolInspectEvalCase, ToolInspectEvalStep, ToolFetchArrowFrame} {
+		callRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      hiddenTool,
+			Arguments: map[string]any{},
+		})
+		require.NoError(t, err)
+		assert.True(t, callRes.IsError, "headless client must not invoke %s", hiddenTool)
+	}
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {

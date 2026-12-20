@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,18 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
+
+func httpUIClientOptions() *mcp.ClientOptions {
+	return &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{
+			Extensions: map[string]any{
+				"io.modelcontextprotocol/ui": map[string]any{
+					"mimeTypes": []string{"text/html;profile=mcp-app"},
+				},
+			},
+		},
+	}
+}
 
 func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	testServer, str, teardown := setupServerWithStore(t)
@@ -52,7 +65,7 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	}))
 
 	ctx := context.Background()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, httpUIClientOptions())
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: testServer.URL + "/mcp",
 	}, nil)
@@ -67,7 +80,7 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	for _, tool := range toolsRes.Tools {
 		byName[tool.Name] = tool
 	}
-	illustrate := byName[mcpserver.ToolIllustrate]
+	illustrate := byName[mcpserver.ToolDraw]
 	require.NotNil(t, illustrate)
 	assert.Nil(t, illustrate.OutputSchema)
 	uiMeta, ok := illustrate.Meta["ui"].(map[string]any)
@@ -106,11 +119,11 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	require.Len(t, irGuideRes.Contents, 1)
 	assert.Contains(t, irGuideRes.Contents[0].Text, "trace_waterfall")
 
-	// Call illustrate_telemetry with real DuckDB traces.
+	// Call draw_telemetry with real DuckDB traces.
 	t1Hex := "00000000000000000000000000000001"
 	t2Hex := "00000000000000000000000000000002"
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: mcpserver.ToolIllustrate,
+		Name: mcpserver.ToolDraw,
 		Arguments: map[string]any{
 			"version": 1,
 			"title":   "Checkout slowdown",
@@ -227,7 +240,7 @@ func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
 	}))
 
 	ctx := context.Background()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, httpUIClientOptions())
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: testServer.URL + "/mcp",
 	}, nil)
@@ -235,7 +248,7 @@ func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
 	defer session.Close()
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: mcpserver.ToolIllustrate,
+		Name: mcpserver.ToolDraw,
 		Arguments: map[string]any{
 			"version": 1,
 			"title":   "Checkout traffic and latency",
@@ -338,7 +351,7 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	}))
 
 	ctx := context.Background()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, httpUIClientOptions())
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: testServer.URL + "/mcp",
 	}, nil)
@@ -360,7 +373,7 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	assert.Contains(t, discText.Text, "00000000000000000000000000000001")
 	assert.Contains(t, discText.Text, "POST /checkout")
 	assert.Contains(t, discText.Text, "http.server.requests")
-	assert.Contains(t, discText.Text, "illustrate_telemetry")
+	assert.Contains(t, discText.Text, "draw_telemetry")
 
 	// Exercise query_telemetry read-only SELECT against real DuckDB data.
 	queryRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -485,7 +498,7 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 	run2 := ingestRun("eval-mcp-2", "Candidate", "claude-opus", 1.0, true, 0.05, 250)
 
 	ctx := context.Background()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http-client", Version: "0.0.1"}, httpUIClientOptions())
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: testServer.URL + "/mcp",
 	}, nil)
@@ -514,9 +527,9 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []any{"app"}, stepUIMeta["visibility"])
 
-	// Call illustrate_telemetry for pareto, single run tree, compare run tree, step chart, and missing targets.
+	// Call draw_telemetry for pareto, single run tree, compare run tree, step chart, and missing targets.
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: mcpserver.ToolIllustrate,
+		Name: mcpserver.ToolDraw,
 		Arguments: map[string]any{
 			"version": 1,
 			"title":   "Eval comparison",
@@ -677,4 +690,66 @@ func TestMCPStreamableHTTPEvalsEndToEnd(t *testing.T) {
 	_, hasRunID := stepNoRunMap["runId"]
 	assert.False(t, hasRunID)
 	assert.Equal(t, stepUUID, stepNoRunMap["stepId"])
+}
+
+func TestMCPStreamableHTTPHeadlessAndUISessions(t *testing.T) {
+	testServer, _, teardown := setupServerWithStore(t)
+	defer teardown()
+	ctx := context.Background()
+
+	uiClient := mcp.NewClient(&mcp.Implementation{Name: "ui-http-client", Version: "0.0.1"}, httpUIClientOptions())
+	uiSession, err := uiClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: testServer.URL + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer uiSession.Close()
+
+	headlessClient := mcp.NewClient(&mcp.Implementation{Name: "headless-http-client", Version: "0.0.1"}, nil)
+	headlessSession, err := headlessClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: testServer.URL + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer headlessSession.Close()
+
+	assert.Equal(t, skills.MCPInstructions(), uiSession.InitializeResult().Instructions)
+	assert.Equal(t, skills.MCPInstructionsNoUI(), headlessSession.InitializeResult().Instructions)
+
+	uiTools, err := uiSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	uiToolNames := make([]string, 0, len(uiTools.Tools))
+	for _, tool := range uiTools.Tools {
+		uiToolNames = append(uiToolNames, tool.Name)
+	}
+	assert.Contains(t, uiToolNames, mcpserver.ToolDraw)
+
+	headlessTools, err := headlessSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	headlessToolNames := make([]string, 0, len(headlessTools.Tools))
+	for _, tool := range headlessTools.Tools {
+		headlessToolNames = append(headlessToolNames, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{mcpserver.ToolDiscover, mcpserver.ToolQuery}, headlessToolNames)
+
+	headlessResources, err := headlessSession.ListResources(ctx, nil)
+	require.NoError(t, err)
+	headlessURIs := make([]string, 0, len(headlessResources.Resources))
+	for _, resource := range headlessResources.Resources {
+		headlessURIs = append(headlessURIs, resource.URI)
+	}
+	assert.Equal(t, []string{mcpserver.GuideResourceURI}, headlessURIs)
+
+	for _, hiddenTool := range []string{
+		mcpserver.ToolDraw,
+		mcpserver.ToolInspectSpan,
+		mcpserver.ToolInspectEvalCase,
+		mcpserver.ToolInspectEvalStep,
+		mcpserver.ToolFetchArrowFrame,
+	} {
+		callRes, err := headlessSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      hiddenTool,
+			Arguments: map[string]any{},
+		})
+		require.NoError(t, err)
+		assert.True(t, callRes.IsError, "headless HTTP client must not invoke %s", hiddenTool)
+	}
 }

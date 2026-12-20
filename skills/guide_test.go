@@ -59,4 +59,15 @@ func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
 	assert.NotContains(t, guide, "otel-desktop-viewer ")
 	assert.NotContains(t, guide, "\u2014")
 	assert.NotContains(t, guide, ";")
+
+	noUI := MCPInstructionsNoUI()
+	assert.NotEmpty(t, noUI)
+	assert.Less(t, len(noUI), 900, "MCP headless initialize instructions must stay compact")
+	for _, want := range []string{"discover_telemetry", "query_telemetry", "otel://guide"} {
+		assert.Contains(t, noUI, want)
+	}
+	assert.NotContains(t, noUI, "draw_telemetry")
+	assert.NotContains(t, noUI, "otel://ir-guide")
+	assert.NotContains(t, noUI, "\u2014")
+	assert.NotContains(t, noUI, ";")
 }

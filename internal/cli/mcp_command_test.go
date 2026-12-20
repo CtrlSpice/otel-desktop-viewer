@@ -61,12 +61,20 @@ func TestRunMCPStdioViaHTTPProxy(t *testing.T) {
 		errCh <- runMCPStdio(ctx, viewer.Client(), viewer.URL, "0.10.0", serverTransport)
 	}()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "0.0.1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "0.0.1"}, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{
+			Extensions: map[string]any{
+				"io.modelcontextprotocol/ui": map[string]any{
+					"mimeTypes": []string{"text/html;profile=mcp-app"},
+				},
+			},
+		},
+	})
 	session, err := client.Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
 
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: mcpserver.ToolIllustrate,
+		Name: mcpserver.ToolDraw,
 		Arguments: map[string]any{
 			"version": 1,
 			"title":   "Docker proxy test",

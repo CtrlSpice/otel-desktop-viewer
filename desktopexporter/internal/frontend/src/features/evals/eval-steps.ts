@@ -292,8 +292,8 @@ function previewBodyItem(value: AttributeValue): string {
     case 'string': {
       const collapsed = value.value.replace(/\s+/g, ' ')
       const limited =
-        codepointLength(collapsed) > 48
-          ? `${sliceCodepoints(collapsed, 48)}…`
+        codepointLength(collapsed) > 200
+          ? `${sliceCodepoints(collapsed, 200)}…`
           : collapsed
       return JSON.stringify(limited)
     }

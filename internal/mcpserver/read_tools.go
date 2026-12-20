@@ -44,7 +44,8 @@ const (
 
 const (
 	querySchemaGuideSuffix = "Read resource otel://guide for schema helpers."
-	discoverNextLine       = "Next: call query_telemetry for read-only DuckDB SQL (see otel://guide) or illustrate_telemetry to render visuals."
+	discoverNextLine       = "Next: call query_telemetry for read-only DuckDB SQL (see otel://guide) or draw_telemetry to render visuals."
+	discoverNextLineNoUI   = "Next: call query_telemetry for read-only DuckDB SQL (see otel://guide)."
 )
 
 type queryColumn struct {
@@ -315,7 +316,7 @@ func isZeroTraceID(id string) bool {
 	return true
 }
 
-func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage) *mcp.CallToolResult {
+func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, supportsUI bool) *mcp.CallToolResult {
 	const argsHint = `expected optional {"serviceName": "...", "service": "...", "signals": ["traces","logs","metrics","evals"], "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
 	var args struct {
 		ServiceName string   `json:"serviceName"`
@@ -650,7 +651,11 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	}
 
 	b.WriteByte('\n')
-	b.WriteString(discoverNextLine)
+	if supportsUI {
+		b.WriteString(discoverNextLine)
+	} else {
+		b.WriteString(discoverNextLineNoUI)
+	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
 			&mcp.TextContent{Text: b.String()},
