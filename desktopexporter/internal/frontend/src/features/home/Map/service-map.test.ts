@@ -163,7 +163,9 @@ describe('service graph layout', () => {
           const span = Math.abs(edgeInfo.x3 - edgeInfo.startX)
           const handle = Math.abs(Number(first![1]) - edgeInfo.startX)
           expect(handle).toBeLessThanOrEqual(span / 4)
-          expect((Number(first![3]) - Number(first![1])) * dir).toBeGreaterThan(0)
+          expect((Number(first![3]) - Number(first![1])) * dir).toBeGreaterThan(
+            0
+          )
           expect(
             (Number(second![3]) - Number(second![1])) * dir
           ).toBeGreaterThan(0)
@@ -187,7 +189,9 @@ describe('service graph layout', () => {
           const span = Math.abs(edgeInfo.y3 - edgeInfo.startY)
           const handle = Math.abs(Number(first![2]) - edgeInfo.startY)
           expect(handle).toBeLessThanOrEqual(span / 4)
-          expect((Number(first![4]) - Number(first![2])) * dir).toBeGreaterThan(0)
+          expect((Number(first![4]) - Number(first![2])) * dir).toBeGreaterThan(
+            0
+          )
           expect(
             (Number(second![4]) - Number(second![2])) * dir
           ).toBeGreaterThan(0)

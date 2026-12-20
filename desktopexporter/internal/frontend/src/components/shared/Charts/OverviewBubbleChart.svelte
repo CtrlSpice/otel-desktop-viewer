@@ -460,10 +460,7 @@
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
-  <div
-    class="overview-bubble__card"
-    class:overview-bubble__card--bare={bare}
-  >
+  <div class="overview-bubble__card" class:overview-bubble__card--bare={bare}>
     {#if leading}
       <div class="overview-bubble__leading">
         {@render leading()}
