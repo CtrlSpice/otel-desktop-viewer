@@ -240,7 +240,7 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 			wantTrimmedJSON: `[{"traceId":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceId":"1","spanId":"0000000000000001"}]}]`,
 			badArgs:         []string{"--limit", "0"},
 			badErr:          "--limit must be greater than zero",
-			helpSubstrs:     []string{"🧵", "--service", "--status-code", "--min-duration", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
+			helpSubstrs:     []string{"🧵", "--service", "--status", "--min-duration", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
 		},
 		{
 			command:          "logs",
@@ -793,9 +793,16 @@ func TestTracesAndLogsFilterValidationOffline(t *testing.T) {
 		args []string
 		want string
 	}{
+		{name: "empty status", args: []string{"traces", "--status", ""}, want: `invalid --status "": use Unset, Ok, or Error`},
+		{name: "invalid status", args: []string{"traces", "--status", "500"}, want: `invalid --status "500": use Unset, Ok, or Error`},
+		{name: "conflicting status aliases", args: []string{"traces", "--status", "Ok", "--status-code", "Error"}, want: "cannot combine --status and --status-code"},
 		{name: "empty status-code", args: []string{"traces", "--status-code", ""}, want: `invalid --status-code "": use Unset, Ok, or Error`},
 		{name: "blank status-code", args: []string{"traces", "--status-code", "   "}, want: `invalid --status-code "   ": use Unset, Ok, or Error`},
 		{name: "invalid status-code", args: []string{"traces", "--status-code", "500"}, want: `invalid --status-code "500": use Unset, Ok, or Error`},
+		{name: "invalid logs trace-id", args: []string{"logs", "--trace-id", "bad"}, want: "invalid trace ID"},
+		{name: "invalid logs span-id", args: []string{"logs", "--span-id", "bad"}, want: "invalid span ID"},
+		{name: "metrics where missing =", args: []string{"metrics", "--where", "nope"}, want: "use key=value"},
+		{name: "metrics where span scope", args: []string{"metrics", "--where", "span.foo=v"}, want: `attribute scope "span" is not valid for metrics`},
 		{name: "empty trace name", args: []string{"traces", "--name", "   "}, want: "--name cannot be empty"},
 		{name: "traces where missing =", args: []string{"traces", "--where", "nope"}, want: "use key=value"},
 		{name: "traces where empty key", args: []string{"traces", "--where", "=v"}, want: "use key=value"},
@@ -1696,4 +1703,11 @@ func TestLogsWhereAndAggregateThroughProductionServer(t *testing.T) {
 	assert.Contains(t, errOut, "Sample attribute keys:")
 	assert.NotContains(t, errOut, ";")
 	assert.NotContains(t, errOut, "\u2014")
+
+	// traces --status matches hidden --status-code alias.
+	statusOut, _, err := execCLI(t, cliOptions{}, "traces", "--endpoint", endpoint, "--all-time", "--status", "Error", "--json")
+	require.NoError(t, err)
+	legacyOut, _, err := execCLI(t, cliOptions{}, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "Error", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, statusOut, legacyOut)
 }

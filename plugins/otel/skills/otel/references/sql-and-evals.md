@@ -7,16 +7,16 @@
 
 | Looking for | List or filter | Inspect |
 | --- | --- | --- |
-| Rates, quantiles | `metrics` | `metric <name> --view` (`--where`, `--by`, `--step`, `--anchor`, `--since`) |
-| Slow/failing traces | `traces` (`--name`, `--where`, `--status-code`, `--min-duration`) | `trace <traceId>` (`selfDurationNs`), `span <spanId>` |
-| Logs, counts | `logs` (`--where`, `--count`, `--by`, `--step`) | `log <logRef>` |
+| Rates, quantiles | `metrics` (`--name`, `--where`) | `metric <name> --view` (`--where`, `--by`, `--step`, `--anchor`, `--since`) |
+| Slow/failing traces | `traces` (`--name`, `--status`, `--min-duration`, `--where`) | `trace <traceId>` (`selfDurationNs`), `span <spanId>` |
+| Logs, counts | `logs` (`--severity`, `--body`, `--trace-id`, `--span-id`, `--where`, `--count`, `--by`, `--step`) | `log <logRef>` |
 | Evaluation runs | `evals` (`--dataset`, `--query`, `--sort`) | `eval <run-id>`, `evals overview`, `evals errors` |
 | Cross-signal SQL | `query` | `query 'describe <table>'` |
 
 ## Core rules
 
 - **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
-- **Attributes (`--where`):** Repeatable `key=value` on `traces`, `logs`, and `metric` (`traces`/`logs` allow `span.`/`log.`/`resource.`/`scope.`, unprefixed checks primary or `resource`).
+- **Attributes (`--where`):** Repeatable `key=value` on `traces`, `logs`, `metrics`, and `metric` (prefixes `span.`/`log.`/`datapoint.`/`resource.`/`scope.`, unprefixed checks primary or `resource`).
 - **Time windows:** Search/discovery default to 1h from `now`. Use `--anchor latest --since 5m` for current rates, `--anchor latest-1h --since 5m` or `--end <time> --since 5m` for shifted windows (plus `--start` + `--since`, `--all-time`, half-open `--start`/`--end`). `metric --view` counts counter increases in `[start, end]`. `query` bounds time in SQL.
 - **Buckets and limits:** `--step <dur>` buckets `metric` or `logs` (multi-bucket `metric` adds `PEAKS`). On `--limit` cutoffs, narrow filters or raise `--limit`. Use `attributes keys` and `attributes values <key>` for keys, kinds, and counts.
 

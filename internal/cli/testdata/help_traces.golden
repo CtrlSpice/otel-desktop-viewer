@@ -1,11 +1,11 @@
-🧵 Search existing trace summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --name, --status-code, --min-duration, or --where key=value (which adds matchedSpans to table output).
+🧵 Search existing trace summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --name, --status, --min-duration, or --where key=value (which adds matchedSpans to table output).
 
 USAGE
   otel-desktop-viewer traces [flags]
 
 EXAMPLES
   otel-desktop-viewer traces
-  otel-desktop-viewer traces --service checkout --status-code Error --min-duration 500ms --anchor latest
+  otel-desktop-viewer traces --service checkout --status Error --min-duration 500ms --anchor latest
   otel-desktop-viewer traces --name "POST /checkout" --where http.response.status_code=500 --all-time
   otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
@@ -21,7 +21,7 @@ FLAGS
       --service string          Only summaries for this service
       --since duration          Lookback window (e.g. 30m, 6h) (default 1h0m0s)
       --start string            Inclusive RFC3339 start time
-      --status-code string      Only traces with spans matching statusCode: Unset, Ok, or Error
+      --status string           Only traces with spans matching status: Unset, Ok, or Error
       --where stringArray       Filter by attribute key=value (repeatable, prefixes: span., resource., scope., event., link.)
 
 GLOBAL FLAGS

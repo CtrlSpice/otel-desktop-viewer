@@ -45,18 +45,59 @@ type crossServiceMetricSummary struct {
 	IsMonotonic            *bool   `json:"isMonotonic"`
 }
 
+type crossServiceRawAttr struct {
+	Key   string `json:"key"`
+	Value struct {
+		Kind  string `json:"kind"`
+		Value any    `json:"value"`
+	} `json:"value"`
+}
+
 type crossServiceMetricDetail struct {
 	MetricRef string `json:"metricRef"`
-	Series    []struct {
-		SeriesRef  string `json:"seriesRef"`
-		Attributes []struct {
-			Key   string `json:"key"`
-			Value struct {
-				Kind  string `json:"kind"`
-				Value any    `json:"value"`
-			} `json:"value"`
-		} `json:"attributes"`
+	Resource  struct {
+		Attributes []crossServiceRawAttr `json:"attributes"`
+	} `json:"resource"`
+	Scope struct {
+		Attributes []crossServiceRawAttr `json:"attributes"`
+	} `json:"scope"`
+	Series []struct {
+		SeriesRef  string                `json:"seriesRef"`
+		Attributes []crossServiceRawAttr `json:"attributes"`
 	} `json:"series"`
+}
+
+func parseCrossServiceWhereKey(raw string) (scope, key string) {
+	for _, prefix := range []string{"datapoint", "resource", "scope"} {
+		if after, ok := strings.CutPrefix(raw, prefix+".attributes."); ok && strings.TrimSpace(after) != "" {
+			return prefix, after
+		}
+		if after, ok := strings.CutPrefix(raw, prefix+"."); ok && strings.TrimSpace(after) != "" {
+			return prefix, after
+		}
+	}
+	return "", raw
+}
+
+func matchCrossServiceWhere(seriesAttrs, resourceAttrs, scopeAttrs map[string]string, rawKey, want string) bool {
+	scope, key := parseCrossServiceWhereKey(rawKey)
+	switch scope {
+	case "datapoint":
+		got, ok := seriesAttrs[key]
+		return ok && got == want
+	case "resource":
+		got, ok := resourceAttrs[key]
+		return ok && got == want
+	case "scope":
+		got, ok := scopeAttrs[key]
+		return ok && got == want
+	default:
+		if got, ok := seriesAttrs[key]; ok && got == want {
+			return true
+		}
+		got, ok := resourceAttrs[key]
+		return ok && got == want
+	}
 }
 
 type crossServiceRawHistogramBucket struct {
@@ -456,6 +497,21 @@ func computeCrossServiceMetricAggregate(
 			return nil, err
 		}
 
+		resourceAttrs := make(map[string]string, len(detail.Resource.Attributes)+2)
+		for _, a := range detail.Resource.Attributes {
+			resourceAttrs[a.Key] = formatTypedAttrValue(a.Value.Kind, a.Value.Value)
+		}
+		if _, ok := resourceAttrs["service"]; !ok {
+			resourceAttrs["service"] = m.ServiceName
+		}
+		if _, ok := resourceAttrs["service.name"]; !ok {
+			resourceAttrs["service.name"] = m.ServiceName
+		}
+		scopeAttrs := make(map[string]string, len(detail.Scope.Attributes))
+		for _, a := range detail.Scope.Attributes {
+			scopeAttrs[a.Key] = formatTypedAttrValue(a.Value.Kind, a.Value.Value)
+		}
+
 		for _, s := range detail.Series {
 			attrs := make(map[string]string, len(s.Attributes)+2)
 			for _, a := range s.Attributes {
@@ -470,7 +526,7 @@ func computeCrossServiceMetricAggregate(
 
 			matchWhere := true
 			for k, want := range args.where {
-				if got, ok := attrs[k]; !ok || got != want {
+				if !matchCrossServiceWhere(attrs, resourceAttrs, scopeAttrs, k, want) {
 					matchWhere = false
 					break
 				}

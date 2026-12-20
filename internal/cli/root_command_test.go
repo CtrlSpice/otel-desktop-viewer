@@ -41,6 +41,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "import", args: []string{"import", "--help"}},
 		{name: "settings", args: []string{"settings", "--help"}},
 		{name: "stats", args: []string{"stats", "--help"}},
+		{name: "mcp", args: []string{"mcp", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := false
@@ -652,11 +653,11 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 	}{
 		{
 			args:     []string{"logs", "--trace", "0123456789abcdef0123456789abcdef"},
-			wantHint: "Hint: use 'otel-desktop-viewer trace <traceId>'",
+			wantHint: "Hint: use --trace-id <traceId> on 'otel-desktop-viewer logs'",
 		},
 		{
-			args:     []string{"logs", "--trace-id", "0123456789abcdef0123456789abcdef"},
-			wantHint: "Hint: use 'otel-desktop-viewer trace <traceId>'",
+			args:     []string{"logs", "--span", "0000000000000001"},
+			wantHint: "Hint: use --span-id <spanId> on 'otel-desktop-viewer logs'",
 		},
 		{
 			args:     []string{"span", "--trace", "0123456789abcdef0123456789abcdef", "0000000000000001"},
@@ -671,8 +672,8 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 			wantHint: "Hint: use --body <text> to filter log bodies.",
 		},
 		{
-			args:     []string{"traces", "--status", "error"},
-			wantHint: "Hint: use --status-code <Unset|Ok|Error> to filter traces by span status.",
+			args:     []string{"traces", "--trace-id", "0123456789abcdef0123456789abcdef"},
+			wantHint: "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect one trace.",
 		},
 		{
 			args:     []string{"trace", "0123456789abcdef0123456789abcdef", "--anchor", "latest"},
@@ -699,8 +700,8 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 			wantHint: "Hint: use --where <key>=<value> to filter attributes",
 		},
 		{
-			args:     []string{"metrics", "--where", "service.name=checkout"},
-			wantHint: "Hint: 'otel-desktop-viewer metrics' filters by --service or --name",
+			args:     []string{"metrics", "--label", "env=prod"},
+			wantHint: "Hint: use --service <name> or --where <key>=<value> on 'otel-desktop-viewer metrics'",
 		},
 		{
 			args:     []string{"metric", "http.requests", "--service-name", "checkout"},

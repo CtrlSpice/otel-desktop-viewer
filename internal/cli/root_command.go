@@ -264,8 +264,10 @@ func unknownFlagHint(cmdName, errMsg string) string {
 	switch cmdName {
 	case "logs":
 		switch flag {
-		case "trace", "trace-id":
-			return "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect trace-linked logs, or filter trace_id with 'otel-desktop-viewer query'."
+		case "trace":
+			return "Hint: use --trace-id <traceId> on 'otel-desktop-viewer logs', or 'otel-desktop-viewer trace <traceId>' for the full trace."
+		case "span":
+			return "Hint: use --span-id <spanId> on 'otel-desktop-viewer logs', or 'otel-desktop-viewer span <spanId>' for the full span."
 		case "search":
 			return "Hint: use --body <text> to filter log bodies."
 		case "app", "application", "service-name":
@@ -280,8 +282,8 @@ func unknownFlagHint(cmdName, errMsg string) string {
 		}
 	case "traces":
 		switch flag {
-		case "status":
-			return "Hint: use --status-code <Unset|Ok|Error> to filter traces by span status."
+		case "trace", "trace-id":
+			return "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect one trace."
 		case "app", "application", "service-name":
 			return "Hint: use --service <name> to filter by service.name, or --where <key>=<value> to filter attributes."
 		case "label", "tag", "attr", "attribute", "attributes", "filter":
@@ -289,8 +291,8 @@ func unknownFlagHint(cmdName, errMsg string) string {
 		}
 	case "metrics":
 		switch flag {
-		case "where", "label", "tag", "attr", "attribute", "filter", "app":
-			return "Hint: 'otel-desktop-viewer metrics' filters by --service or --name. Use 'otel-desktop-viewer metric <name> --where <key>=<value>' to filter series attributes."
+		case "label", "tag", "attr", "attribute", "filter", "app":
+			return "Hint: use --service <name> or --where <key>=<value> on 'otel-desktop-viewer metrics', or 'otel-desktop-viewer metric <name> --view' for series rates and quantiles."
 		}
 	case "metric":
 		switch flag {
@@ -459,7 +461,7 @@ COMMANDS
 	_, _ = fmt.Fprintf(writer, `
 WORKFLOW
   Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces or logs with --where for records) before raw query SQL.
+  Prefer metrics and metric --view for rates or quantiles (and traces, logs, or metrics with --where) before raw query SQL.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
@@ -493,7 +495,7 @@ func writeRootCommandsHelpTo(cmd *cobra.Command, writer io.Writer) {
 		"metrics", "metric",
 		"evals", "eval",
 		"traces", "trace", "span",
-		"attributes", "services", "query", "export", "import", "settings",
+		"attributes", "services", "query", "export", "import", "settings", "mcp",
 	}
 	seen := make(map[string]bool, len(order))
 	for _, name := range order {

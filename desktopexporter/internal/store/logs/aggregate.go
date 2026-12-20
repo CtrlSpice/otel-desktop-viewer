@@ -113,6 +113,10 @@ func Aggregate(
 			groupExprs[i] = "case when l.severity_text <> '' then l.severity_text when l.severity_number >= 21 then 'FATAL' when l.severity_number >= 17 then 'ERROR' when l.severity_number >= 13 then 'WARN' when l.severity_number >= 9 then 'INFO' when l.severity_number >= 5 then 'DEBUG' when l.severity_number >= 1 then 'TRACE' else 'UNSPECIFIED' end"
 		case "event", "event.name":
 			groupExprs[i] = "coalesce(l.event_name, '')"
+		case "traceId", "trace_id":
+			groupExprs[i] = "coalesce(replace(l.trace_id::varchar, '-', ''), '(absent)')"
+		case "spanId", "span_id":
+			groupExprs[i] = "coalesce(nullif(span_id_wire(l.span_id), ''), '(absent)')"
 		default:
 			groupExprs[i] = "coalesce(case when l.attributes[?] is not null and variant_typeof(l.attributes[?]) <> 'VARIANT_NULL' then otel_value_text(l.attributes[?]) end, case when l.resource.attributes[?] is not null and variant_typeof(l.resource.attributes[?]) <> 'VARIANT_NULL' then otel_value_text(l.resource.attributes[?]) end, '(absent)')"
 			args = append(args, key, key, key, key, key, key)

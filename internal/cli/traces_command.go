@@ -27,10 +27,34 @@ var filteredTraceSummaryFields = append(
 	"matchedSpans",
 )
 
-func normalizeTraceStatusCode(value string, changed bool) (string, error) {
-	if !changed && value == "" {
+func resolveTraceStatus(status string, statusChanged bool, legacy string, legacyChanged bool) (string, error) {
+	if !statusChanged && !legacyChanged {
 		return "", nil
 	}
+	var normalizedStatus, normalizedLegacy string
+	var err error
+	if statusChanged {
+		normalizedStatus, err = normalizeTraceStatus("--status", status)
+		if err != nil {
+			return "", err
+		}
+	}
+	if legacyChanged {
+		normalizedLegacy, err = normalizeTraceStatus("--status-code", legacy)
+		if err != nil {
+			return "", err
+		}
+	}
+	if statusChanged && legacyChanged && normalizedStatus != normalizedLegacy {
+		return "", fmt.Errorf("cannot combine --status and --status-code: use --status <Unset|Ok|Error>")
+	}
+	if statusChanged {
+		return normalizedStatus, nil
+	}
+	return normalizedLegacy, nil
+}
+
+func normalizeTraceStatus(flagName, value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "unset":
 		return "Unset", nil
@@ -39,13 +63,14 @@ func normalizeTraceStatusCode(value string, changed bool) (string, error) {
 	case "error":
 		return "Error", nil
 	default:
-		return "", fmt.Errorf("invalid --status-code %q: use Unset, Ok, or Error. Try: otel-desktop-viewer traces --status-code Error --all-time", value)
+		return "", fmt.Errorf("invalid %s %q: use Unset, Ok, or Error. Try: otel-desktop-viewer traces --status Error --all-time", flagName, value)
 	}
 }
 
 func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	options := telemetrySearchOptions{}
-	var statusCode string
+	var status string
+	var legacyStatusCode string
 	var name string
 	var whereRaw []string
 	var minDuration time.Duration
@@ -55,16 +80,21 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		Short: "🧵 Search traces in a running viewer",
 		Long: "🧵 Search existing trace summaries in the running viewer. " +
 			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
-			"Filter by --service, --name, --status-code, --min-duration, or --where key=value (which adds matchedSpans to table output).",
+			"Filter by --service, --name, --status, --min-duration, or --where key=value (which adds matchedSpans to table output).",
 		Example: "  otel-desktop-viewer traces\n" +
-			"  otel-desktop-viewer traces --service checkout --status-code Error --min-duration 500ms --anchor latest\n" +
+			"  otel-desktop-viewer traces --service checkout --status Error --min-duration 500ms --anchor latest\n" +
 			"  otel-desktop-viewer traces --name \"POST /checkout\" --where http.response.status_code=500 --all-time\n" +
 			"  otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
-			normalizedStatus, err := normalizeTraceStatusCode(statusCode, cmd.Flags().Changed("status-code"))
+			normalizedStatus, err := resolveTraceStatus(
+				status,
+				cmd.Flags().Changed("status"),
+				legacyStatusCode,
+				cmd.Flags().Changed("status-code"),
+			)
 			if err != nil {
 				return err
 			}
@@ -130,7 +160,9 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
 	cmd.Flags().StringVar(&name, "name", "", "Only traces with spans matching this name")
-	cmd.Flags().StringVar(&statusCode, "status-code", "", "Only traces with spans matching statusCode: Unset, Ok, or Error")
+	cmd.Flags().StringVar(&status, "status", "", "Only traces with spans matching status: Unset, Ok, or Error")
+	cmd.Flags().StringVar(&legacyStatusCode, "status-code", "", "Deprecated alias for --status")
+	_ = cmd.Flags().MarkHidden("status-code")
 	cmd.Flags().DurationVar(&minDuration, "min-duration", 0, "Only traces with spans at least this duration (e.g. 500ms, 2s)")
 	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter by attribute key=value (repeatable, prefixes: span., resource., scope., event., link.)")
 	return cmd

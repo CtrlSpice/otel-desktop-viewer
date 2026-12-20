@@ -22,11 +22,11 @@ COMMANDS
   export      📤 Export stored telemetry as OTLP JSON
   import      📥 Import OTLP JSON or Evals inputs into a running viewer
   settings    ⚙️ Inspect or update viewer settings
-  mcp         Run the Model Context Protocol server over stdio
+  mcp         🔌 Run the Model Context Protocol server over stdio
 
 WORKFLOW
   Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces or logs with --where for records) before raw query SQL.
+  Prefer metrics and metric --view for rates or quantiles (and traces, logs, or metrics with --where) before raw query SQL.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")

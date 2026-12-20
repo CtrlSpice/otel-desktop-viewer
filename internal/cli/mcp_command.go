@@ -20,8 +20,8 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Run the Model Context Protocol server over stdio",
-		Long: "Run the OTel Desktop Viewer Model Context Protocol (MCP) server over stdio. " +
+		Short: "🔌 Run the Model Context Protocol server over stdio",
+		Long: "🔌 Run the OTel Desktop Viewer Model Context Protocol (MCP) server over stdio. " +
 			"Without --endpoint, attaches to a matching local viewer or starts one automatically in the background.",
 		Example: "  otel-desktop-viewer mcp\n" +
 			"  otel-desktop-viewer mcp --db ./capture.duckdb\n" +

@@ -1,4 +1,4 @@
-📈 Search existing metric summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --name or --service, then pass the metric name or metricRef to metric.
+📈 Search existing metric summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --name, or --where key=value, then pass the metric name or metricRef to metric.
 
 USAGE
   otel-desktop-viewer metrics [flags]
@@ -6,20 +6,21 @@ USAGE
 EXAMPLES
   otel-desktop-viewer metrics
   otel-desktop-viewer metrics --name http.server.duration --all-time
-  otel-desktop-viewer metrics --service checkout --since 30m
+  otel-desktop-viewer metrics --service checkout --where http.request.method=POST --since 30m
   otel-desktop-viewer metrics --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
 FLAGS
-      --all-time          Search all stored time
-      --anchor string     Anchor for --since: now, latest, now-<duration>, or latest-<duration> (default "now")
-      --end string        Inclusive RFC3339 end time
-      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
-      --json              Emit JSON
-      --limit int         Maximum rows to return (default 25)
-      --name string       Only summaries matching this metric name
-      --service string    Only summaries for this service
-      --since duration    Lookback window (e.g. 30m, 6h) (default 1h0m0s)
-      --start string      Inclusive RFC3339 start time
+      --all-time            Search all stored time
+      --anchor string       Anchor for --since: now, latest, now-<duration>, or latest-<duration> (default "now")
+      --end string          Inclusive RFC3339 end time
+      --endpoint string     Viewer HTTP URL (default "http://localhost:8000")
+      --json                Emit JSON
+      --limit int           Maximum rows to return (default 25)
+      --name string         Only summaries matching this metric name
+      --service string      Only summaries for this service
+      --since duration      Lookback window (e.g. 30m, 6h) (default 1h0m0s)
+      --start string        Inclusive RFC3339 start time
+      --where stringArray   Filter by attribute key=value (repeatable, prefixes: datapoint., resource., scope., exemplar., metadata.)
 
 GLOBAL FLAGS
   -h, --help   Help for this command

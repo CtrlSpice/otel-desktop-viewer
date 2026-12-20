@@ -120,6 +120,8 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	options := telemetrySearchOptions{}
 	var severity string
 	var body string
+	var traceIDRaw string
+	var spanIDRaw string
 	var whereRaw []string
 	var by string
 	var countOnly bool
@@ -129,10 +131,11 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		Use:   "logs",
 		Short: "🪵 Search logs in a running viewer",
 		Long: "🪵 Search existing log summaries or count grouped logs in the running viewer. " +
-			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
-			"Filter by --service, --severity, --body, or --where key=value, and aggregate with --count, --by, or --step.",
+			"The default window is the last hour (or all stored time with --trace-id or --span-id), and output uses aligned columns unless --json is set. " +
+			"Filter by --service, --severity, --body, --trace-id, --span-id, or --where key=value, and aggregate with --count, --by, or --step.",
 		Example: "  otel-desktop-viewer logs\n" +
 			"  otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest\n" +
+			"  otel-desktop-viewer logs --trace-id 0123456789abcdef0123456789abcdef\n" +
 			"  otel-desktop-viewer logs --where http.route=/orders --by service,severity --all-time\n" +
 			"  otel-desktop-viewer logs --severity ERROR --by service --step 5m --anchor latest --since 30m\n" +
 			"  otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
@@ -145,6 +148,20 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			}
 			if cmd.Flags().Changed("body") && body == "" {
 				return fmt.Errorf("--body cannot be empty. Try: otel-desktop-viewer logs --body timeout --all-time")
+			}
+			var traceID, spanID string
+			var err error
+			if cmd.Flags().Changed("trace-id") {
+				traceID, err = normalizeTraceID(strings.TrimSpace(traceIDRaw))
+				if err != nil {
+					return err
+				}
+			}
+			if cmd.Flags().Changed("span-id") {
+				spanID, err = normalizeSpanID(strings.TrimSpace(spanIDRaw))
+				if err != nil {
+					return err
+				}
 			}
 			whereSpecs, err := parseTelemetryWhere(whereRaw, "logs", []string{"log", "resource", "scope"})
 			if err != nil {
@@ -161,7 +178,8 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if cmd.Flags().Changed("by") && len(groupBy) == 0 {
 				return fmt.Errorf("--by cannot be empty. Try: otel-desktop-viewer logs --by service,severity --all-time")
 			}
-			flags := telemetryWindowFlagsFromCommand(cmd, false)
+			defaultUnbounded := traceID != "" || spanID != ""
+			flags := telemetryWindowFlagsFromCommand(cmd, defaultUnbounded)
 			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
 				return err
 			}
@@ -178,10 +196,16 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if body != "" {
 				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-body", "body", "CONTAINS", body))
 			}
+			if traceID != "" {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-trace-id", "traceId", "=", traceID))
+			}
+			if spanID != "" {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-span-id", "spanId", "=", spanID))
+			}
 			for i, spec := range whereSpecs {
 				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryWhereCondition(fmt.Sprintf("cli-where-%d", i), "log", spec))
 			}
-			hasFilter := options.Service != "" || normalizedSeverity != "" || body != "" || len(whereSpecs) > 0
+			hasFilter := options.Service != "" || normalizedSeverity != "" || body != "" || traceID != "" || spanID != "" || len(whereSpecs) > 0
 
 			if countOnly || len(groupBy) > 0 || stepChanged {
 				params := map[string]any{
@@ -230,6 +254,8 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
 	cmd.Flags().StringVar(&severity, "severity", "", "Only logs matching severityText (e.g. ERROR, WARN, INFO)")
 	cmd.Flags().StringVar(&body, "body", "", "Only logs whose body contains this text")
+	cmd.Flags().StringVar(&traceIDRaw, "trace-id", "", "Only logs linked to this 32-hex or UUID trace ID")
+	cmd.Flags().StringVar(&spanIDRaw, "span-id", "", "Only logs linked to this 16-hex span ID")
 	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter by attribute key=value (repeatable, prefixes: log., resource., scope.)")
 	cmd.Flags().StringVar(&by, "by", "", "Comma-separated fields or attribute keys to group counts by (e.g. service,severity)")
 	cmd.Flags().BoolVar(&countOnly, "count", false, "Return exact total count of matching logs instead of log rows")

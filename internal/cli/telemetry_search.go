@@ -758,7 +758,7 @@ type telemetryWhereSpec struct {
 	Value string
 }
 
-var knownAttributeScopes = []string{"span", "event", "link", "log", "resource", "scope"}
+var knownAttributeScopes = []string{"span", "event", "link", "log", "datapoint", "exemplar", "metadata", "resource", "scope"}
 
 func parseTelemetryWhere(rawValues []string, signalLabel string, allowedScopes []string) ([]telemetryWhereSpec, error) {
 	specs := make([]telemetryWhereSpec, 0, len(rawValues))
