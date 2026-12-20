@@ -59,7 +59,8 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Close()
 
-	// Verify tools and metadata.
+	// Verify startup instructions, tools, and metadata.
+	assert.NotEmpty(t, session.InitializeResult().Instructions)
 	toolsRes, err := session.ListTools(ctx, nil)
 	require.NoError(t, err)
 	byName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
@@ -68,7 +69,7 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	}
 	illustrate := byName[mcpserver.ToolIllustrate]
 	require.NotNil(t, illustrate)
-	assert.NotNil(t, illustrate.OutputSchema)
+	assert.Nil(t, illustrate.OutputSchema)
 	uiMeta, ok := illustrate.Meta["ui"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, mcpserver.AppResourceURI, uiMeta["resourceUri"])
@@ -97,7 +98,8 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	guideRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpserver.GuideResourceURI})
 	require.NoError(t, err)
 	require.Len(t, guideRes.Contents, 1)
-	assert.Contains(t, guideRes.Contents[0].Text, "otel-desktop-viewer")
+	assert.Contains(t, guideRes.Contents[0].Text, "query_telemetry")
+	assert.NotContains(t, guideRes.Contents[0].Text, "otel-desktop-viewer ")
 
 	irGuideRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpserver.IRGuideResourceURI})
 	require.NoError(t, err)
