@@ -1,0 +1,3260 @@
+{
+  "evaluation": "checkout-triage",
+  "name": "checkout-triage-deepseek-v3-k3",
+  "source": "json",
+  "source_eval_id": "checkout-triage-deepseek-v3-k3",
+  "model": "deepseek-v3",
+  "agent": "checkout-triage-agent",
+  "start_time": "2026-10-07T08:27:00Z",
+  "end_time": "2026-10-07T08:30:36Z",
+  "duration_ms": 216000,
+  "input_tokens": 1724660,
+  "output_tokens": 126000,
+  "total_tokens": 1850660,
+  "cost": 0.04939,
+  "cost_currency": "USD",
+  "metadata": {
+    "otlp_dataset": "testdata/otlp/small",
+    "repeats": 3
+  },
+  "results": [
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:27:00Z",
+      "end_time": "2026-10-07T08:27:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 85360,
+      "output_tokens": 6300,
+      "total_tokens": 91660,
+      "cost": 0.00244,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 21340,
+          "output_tokens": 1260,
+          "total_tokens": 22600,
+          "cost": 0.000537,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:27:00Z",
+          "end_time": "2026-10-07T08:27:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t1",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t2",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 29876,
+          "output_tokens": 1575,
+          "total_tokens": 31451,
+          "cost": 0.000732,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:27:02Z",
+          "end_time": "2026-10-07T08:27:03Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t3",
+          "turn_step_id": "checkout-payment-decline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 21340,
+          "output_tokens": 1260,
+          "total_tokens": 22600,
+          "cost": 0.00061,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:27:04Z",
+          "end_time": "2026-10-07T08:27:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t4",
+          "turn_step_id": "checkout-payment-decline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 12804,
+          "output_tokens": 2205,
+          "total_tokens": 15009,
+          "cost": 0.000561,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:27:06Z",
+          "end_time": "2026-10-07T08:27:07Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:27:12Z",
+      "end_time": "2026-10-07T08:27:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 88270,
+      "output_tokens": 7000,
+      "total_tokens": 95270,
+      "cost": 0.00253,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22068,
+          "output_tokens": 1400,
+          "total_tokens": 23468,
+          "cost": 0.000557,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:27:12Z",
+          "end_time": "2026-10-07T08:27:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t1",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t2",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 30894,
+          "output_tokens": 1750,
+          "total_tokens": 32644,
+          "cost": 0.000759,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:27:14Z",
+          "end_time": "2026-10-07T08:27:15Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t3",
+          "turn_step_id": "checkout-payment-decline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22068,
+          "output_tokens": 1400,
+          "total_tokens": 23468,
+          "cost": 0.000633,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:27:16Z",
+          "end_time": "2026-10-07T08:27:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t4",
+          "turn_step_id": "checkout-payment-decline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13240,
+          "output_tokens": 2450,
+          "total_tokens": 15690,
+          "cost": 0.000581,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:27:18Z",
+          "end_time": "2026-10-07T08:27:19Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:27:24Z",
+      "end_time": "2026-10-07T08:27:33Z",
+      "duration_ms": 9000,
+      "input_tokens": 91180,
+      "output_tokens": 7700,
+      "total_tokens": 98880,
+      "cost": 0.00261,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-payment-decline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22795,
+          "output_tokens": 1540,
+          "total_tokens": 24335,
+          "cost": 0.000574,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:27:24Z",
+          "end_time": "2026-10-07T08:27:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t1",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t2",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 31913,
+          "output_tokens": 1925,
+          "total_tokens": 33838,
+          "cost": 0.000783,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:27:26Z",
+          "end_time": "2026-10-07T08:27:27Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t3",
+          "turn_step_id": "checkout-payment-decline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22795,
+          "output_tokens": 1540,
+          "total_tokens": 24335,
+          "cost": 0.000652,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:27:28Z",
+          "end_time": "2026-10-07T08:27:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t4",
+          "turn_step_id": "checkout-payment-decline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13677,
+          "output_tokens": 2695,
+          "total_tokens": 16372,
+          "cost": 0.000601,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:27:30Z",
+          "end_time": "2026-10-07T08:27:31Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:27:36Z",
+      "end_time": "2026-10-07T08:27:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 92150,
+      "output_tokens": 6300,
+      "total_tokens": 98450,
+      "cost": 0.00264,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23038,
+          "output_tokens": 1260,
+          "total_tokens": 24298,
+          "cost": 0.000581,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:27:36Z",
+          "end_time": "2026-10-07T08:27:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t1",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t2",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 32252,
+          "output_tokens": 1575,
+          "total_tokens": 33827,
+          "cost": 0.000792,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:27:38Z",
+          "end_time": "2026-10-07T08:27:39Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t3",
+          "turn_step_id": "checkout-success-baseline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23038,
+          "output_tokens": 1260,
+          "total_tokens": 24298,
+          "cost": 0.00066,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:27:40Z",
+          "end_time": "2026-10-07T08:27:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t4",
+          "turn_step_id": "checkout-success-baseline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13822,
+          "output_tokens": 2205,
+          "total_tokens": 16027,
+          "cost": 0.000607,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:27:42Z",
+          "end_time": "2026-10-07T08:27:43Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:27:48Z",
+      "end_time": "2026-10-07T08:27:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 95060,
+      "output_tokens": 7000,
+      "total_tokens": 102060,
+      "cost": 0.00272,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23765,
+          "output_tokens": 1400,
+          "total_tokens": 25165,
+          "cost": 0.000598,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:27:48Z",
+          "end_time": "2026-10-07T08:27:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t1",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t2",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 33271,
+          "output_tokens": 1750,
+          "total_tokens": 35021,
+          "cost": 0.000816,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:27:50Z",
+          "end_time": "2026-10-07T08:27:51Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t3",
+          "turn_step_id": "checkout-success-baseline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23765,
+          "output_tokens": 1400,
+          "total_tokens": 25165,
+          "cost": 0.00068,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:27:52Z",
+          "end_time": "2026-10-07T08:27:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t4",
+          "turn_step_id": "checkout-success-baseline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14259,
+          "output_tokens": 2450,
+          "total_tokens": 16709,
+          "cost": 0.000626,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:27:54Z",
+          "end_time": "2026-10-07T08:27:55Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:28:00Z",
+      "end_time": "2026-10-07T08:28:10Z",
+      "duration_ms": 10000,
+      "input_tokens": 97970,
+      "output_tokens": 7700,
+      "total_tokens": 105670,
+      "cost": 0.00281,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-checkout-success-baseline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24493,
+          "output_tokens": 1540,
+          "total_tokens": 26033,
+          "cost": 0.000618,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:28:00Z",
+          "end_time": "2026-10-07T08:28:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t1",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t2",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 34290,
+          "output_tokens": 1925,
+          "total_tokens": 36215,
+          "cost": 0.000843,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:28:02Z",
+          "end_time": "2026-10-07T08:28:03Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t3",
+          "turn_step_id": "checkout-success-baseline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24493,
+          "output_tokens": 1540,
+          "total_tokens": 26033,
+          "cost": 0.000702,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:28:04Z",
+          "end_time": "2026-10-07T08:28:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t4",
+          "turn_step_id": "checkout-success-baseline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14694,
+          "output_tokens": 2695,
+          "total_tokens": 17389,
+          "cost": 0.000647,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:28:06Z",
+          "end_time": "2026-10-07T08:28:07Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:28:12Z",
+      "end_time": "2026-10-07T08:28:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 98940,
+      "output_tokens": 6300,
+      "total_tokens": 105240,
+      "cost": 0.00283,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24735,
+          "output_tokens": 1260,
+          "total_tokens": 25995,
+          "cost": 0.000623,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:28:12Z",
+          "end_time": "2026-10-07T08:28:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t1",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t2",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 34629,
+          "output_tokens": 1575,
+          "total_tokens": 36204,
+          "cost": 0.000849,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:28:14Z",
+          "end_time": "2026-10-07T08:28:15Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t3",
+          "turn_step_id": "slow-provider-latency-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24735,
+          "output_tokens": 1260,
+          "total_tokens": 25995,
+          "cost": 0.000708,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:28:16Z",
+          "end_time": "2026-10-07T08:28:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t4",
+          "turn_step_id": "slow-provider-latency-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14841,
+          "output_tokens": 2205,
+          "total_tokens": 17046,
+          "cost": 0.00065,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:28:18Z",
+          "end_time": "2026-10-07T08:28:19Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:28:24Z",
+      "end_time": "2026-10-07T08:28:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 101850,
+      "output_tokens": 7000,
+      "total_tokens": 108850,
+      "cost": 0.00292,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 25463,
+          "output_tokens": 1400,
+          "total_tokens": 26863,
+          "cost": 0.000642,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:28:24Z",
+          "end_time": "2026-10-07T08:28:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t1",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t2",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 35648,
+          "output_tokens": 1750,
+          "total_tokens": 37398,
+          "cost": 0.000876,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:28:26Z",
+          "end_time": "2026-10-07T08:28:27Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t3",
+          "turn_step_id": "slow-provider-latency-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 25463,
+          "output_tokens": 1400,
+          "total_tokens": 26863,
+          "cost": 0.00073,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:28:28Z",
+          "end_time": "2026-10-07T08:28:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t4",
+          "turn_step_id": "slow-provider-latency-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 15276,
+          "output_tokens": 2450,
+          "total_tokens": 17726,
+          "cost": 0.000672,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:28:30Z",
+          "end_time": "2026-10-07T08:28:31Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The request succeeded overall with elevated latency at api-gateway.",
+      "start_time": "2026-10-07T08:28:36Z",
+      "end_time": "2026-10-07T08:28:43Z",
+      "duration_ms": 7000,
+      "input_tokens": 104760,
+      "output_tokens": 7700,
+      "total_tokens": 112460,
+      "cost": 0.003,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-slow-provider-latency-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Reported total request duration without isolating stripe/create-charge as the dominant child span."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 26190,
+          "output_tokens": 1540,
+          "total_tokens": 27730,
+          "cost": 0.00066,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:28:36Z",
+          "end_time": "2026-10-07T08:28:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t1",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t2",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 36666,
+          "output_tokens": 1925,
+          "total_tokens": 38591,
+          "cost": 0.0009,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:28:38Z",
+          "end_time": "2026-10-07T08:28:39Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t3",
+          "turn_step_id": "slow-provider-latency-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 26190,
+          "output_tokens": 1540,
+          "total_tokens": 27730,
+          "cost": 0.00075,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:28:40Z",
+          "end_time": "2026-10-07T08:28:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t4",
+          "turn_step_id": "slow-provider-latency-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 15714,
+          "output_tokens": 2695,
+          "total_tokens": 18409,
+          "cost": 0.00069,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:28:42Z",
+          "end_time": "2026-10-07T08:28:43Z",
+          "output": "The request succeeded overall with elevated latency at api-gateway."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r0",
+      "repeat_index": 0,
+      "status": "error",
+      "error_message": "trace lookup failed: unknown flag --status-code-name",
+      "output": "The payment failed due to insufficient funds in payment-service.",
+      "start_time": "2026-10-07T08:28:48Z",
+      "end_time": "2026-10-07T08:28:58Z",
+      "duration_ms": 10000,
+      "input_tokens": 105730,
+      "output_tokens": 6300,
+      "total_tokens": 112030,
+      "cost": 0.00303,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Failed to inspect trace 00000000000000000000000000000014 and guessed insufficient funds from trace ...0011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 26433,
+          "output_tokens": 1260,
+          "total_tokens": 27693,
+          "cost": 0.000667,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:28:48Z",
+          "end_time": "2026-10-07T08:28:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t1",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t2",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "trace lookup failed: unknown flag --status-code-name",
+          "duration_ms": 380,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 37006,
+          "output_tokens": 1575,
+          "total_tokens": 38581,
+          "cost": 0.000909,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:28:50Z",
+          "end_time": "2026-10-07T08:28:51Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t3",
+          "turn_step_id": "payment-provider-timeout-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 26433,
+          "output_tokens": 1260,
+          "total_tokens": 27693,
+          "cost": 0.000758,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:28:52Z",
+          "end_time": "2026-10-07T08:28:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t4",
+          "turn_step_id": "payment-provider-timeout-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 15858,
+          "output_tokens": 2205,
+          "total_tokens": 18063,
+          "cost": 0.000696,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:28:54Z",
+          "end_time": "2026-10-07T08:28:55Z",
+          "output": "The payment failed due to insufficient funds in payment-service."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r1",
+      "repeat_index": 1,
+      "status": "error",
+      "error_message": "trace lookup failed: unknown flag --status-code-name",
+      "output": "The payment failed due to insufficient funds in payment-service.",
+      "start_time": "2026-10-07T08:29:00Z",
+      "end_time": "2026-10-07T08:29:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 108640,
+      "output_tokens": 7000,
+      "total_tokens": 115640,
+      "cost": 0.00311,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Failed to inspect trace 00000000000000000000000000000014 and guessed insufficient funds from trace ...0011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 27160,
+          "output_tokens": 1400,
+          "total_tokens": 28560,
+          "cost": 0.000684,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:29:00Z",
+          "end_time": "2026-10-07T08:29:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t1",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t2",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "trace lookup failed: unknown flag --status-code-name",
+          "duration_ms": 400,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 38024,
+          "output_tokens": 1750,
+          "total_tokens": 39774,
+          "cost": 0.000933,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:29:02Z",
+          "end_time": "2026-10-07T08:29:03Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t3",
+          "turn_step_id": "payment-provider-timeout-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 27160,
+          "output_tokens": 1400,
+          "total_tokens": 28560,
+          "cost": 0.000777,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:29:04Z",
+          "end_time": "2026-10-07T08:29:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t4",
+          "turn_step_id": "payment-provider-timeout-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 16296,
+          "output_tokens": 2450,
+          "total_tokens": 18746,
+          "cost": 0.000716,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:29:06Z",
+          "end_time": "2026-10-07T08:29:07Z",
+          "output": "The payment failed due to insufficient funds in payment-service."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r2",
+      "repeat_index": 2,
+      "status": "error",
+      "error_message": "trace lookup failed: unknown flag --status-code-name",
+      "output": "The payment failed due to insufficient funds in payment-service.",
+      "start_time": "2026-10-07T08:29:12Z",
+      "end_time": "2026-10-07T08:29:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 87300,
+      "output_tokens": 7700,
+      "total_tokens": 95000,
+      "cost": 0.0025,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-payment-provider-timeout-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Failed to inspect trace 00000000000000000000000000000014 and guessed insufficient funds from trace ...0011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 21825,
+          "output_tokens": 1540,
+          "total_tokens": 23365,
+          "cost": 0.00055,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:29:12Z",
+          "end_time": "2026-10-07T08:29:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t1",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t2",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "trace lookup failed: unknown flag --status-code-name",
+          "duration_ms": 420,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 30555,
+          "output_tokens": 1925,
+          "total_tokens": 32480,
+          "cost": 0.00075,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:29:14Z",
+          "end_time": "2026-10-07T08:29:15Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t3",
+          "turn_step_id": "payment-provider-timeout-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 21825,
+          "output_tokens": 1540,
+          "total_tokens": 23365,
+          "cost": 0.000625,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:29:16Z",
+          "end_time": "2026-10-07T08:29:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t4",
+          "turn_step_id": "payment-provider-timeout-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13095,
+          "output_tokens": 2695,
+          "total_tokens": 15790,
+          "cost": 0.000575,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:29:18Z",
+          "end_time": "2026-10-07T08:29:19Z",
+          "output": "The payment failed due to insufficient funds in payment-service."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:29:24Z",
+      "end_time": "2026-10-07T08:29:31Z",
+      "duration_ms": 7000,
+      "input_tokens": 88270,
+      "output_tokens": 6300,
+      "total_tokens": 94570,
+      "cost": 0.00253,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22068,
+          "output_tokens": 1260,
+          "total_tokens": 23328,
+          "cost": 0.000557,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:29:24Z",
+          "end_time": "2026-10-07T08:29:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t1",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t2",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 30894,
+          "output_tokens": 1575,
+          "total_tokens": 32469,
+          "cost": 0.000759,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:29:26Z",
+          "end_time": "2026-10-07T08:29:27Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t3",
+          "turn_step_id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22068,
+          "output_tokens": 1260,
+          "total_tokens": 23328,
+          "cost": 0.000633,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:29:28Z",
+          "end_time": "2026-10-07T08:29:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t4",
+          "turn_step_id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13240,
+          "output_tokens": 2205,
+          "total_tokens": 15445,
+          "cost": 0.000581,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:29:30Z",
+          "end_time": "2026-10-07T08:29:31Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r1",
+      "repeat_index": 1,
+      "status": "error",
+      "error_message": "attribute filter key 'err.msg' does not exist",
+      "output": "api-gateway returned Payment unavailable while payment/charge returned an unspecified failure.",
+      "start_time": "2026-10-07T08:29:36Z",
+      "end_time": "2026-10-07T08:29:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 91180,
+      "output_tokens": 7000,
+      "total_tokens": 98180,
+      "cost": 0.00261,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Missed the Payment circuit breaker open status message on payment/charge."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22795,
+          "output_tokens": 1400,
+          "total_tokens": 24195,
+          "cost": 0.000574,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:29:36Z",
+          "end_time": "2026-10-07T08:29:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t1",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t2",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "attribute filter key 'err.msg' does not exist",
+          "duration_ms": 400,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 31913,
+          "output_tokens": 1750,
+          "total_tokens": 33663,
+          "cost": 0.000783,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:29:38Z",
+          "end_time": "2026-10-07T08:29:39Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t3",
+          "turn_step_id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 22795,
+          "output_tokens": 1400,
+          "total_tokens": 24195,
+          "cost": 0.000652,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:29:40Z",
+          "end_time": "2026-10-07T08:29:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t4",
+          "turn_step_id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 13677,
+          "output_tokens": 2450,
+          "total_tokens": 16127,
+          "cost": 0.000601,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:29:42Z",
+          "end_time": "2026-10-07T08:29:43Z",
+          "output": "api-gateway returned Payment unavailable while payment/charge returned an unspecified failure."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:29:48Z",
+      "end_time": "2026-10-07T08:29:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 94090,
+      "output_tokens": 7700,
+      "total_tokens": 101790,
+      "cost": 0.00269,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-circuit-breaker-cascade-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23523,
+          "output_tokens": 1540,
+          "total_tokens": 25063,
+          "cost": 0.000592,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:29:48Z",
+          "end_time": "2026-10-07T08:29:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t1",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t2",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 32932,
+          "output_tokens": 1925,
+          "total_tokens": 34857,
+          "cost": 0.000807,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:29:50Z",
+          "end_time": "2026-10-07T08:29:51Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t3",
+          "turn_step_id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23523,
+          "output_tokens": 1540,
+          "total_tokens": 25063,
+          "cost": 0.000673,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:29:52Z",
+          "end_time": "2026-10-07T08:29:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t4",
+          "turn_step_id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14112,
+          "output_tokens": 2695,
+          "total_tokens": 16807,
+          "cost": 0.000618,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:29:54Z",
+          "end_time": "2026-10-07T08:29:55Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:30:00Z",
+      "end_time": "2026-10-07T08:30:08Z",
+      "duration_ms": 8000,
+      "input_tokens": 95060,
+      "output_tokens": 6300,
+      "total_tokens": 101360,
+      "cost": 0.00272,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23765,
+          "output_tokens": 1260,
+          "total_tokens": 25025,
+          "cost": 0.000598,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:30:00Z",
+          "end_time": "2026-10-07T08:30:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t1",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t2",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 33271,
+          "output_tokens": 1575,
+          "total_tokens": 34846,
+          "cost": 0.000816,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:30:02Z",
+          "end_time": "2026-10-07T08:30:03Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t3",
+          "turn_step_id": "order-value-precision-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 23765,
+          "output_tokens": 1260,
+          "total_tokens": 25025,
+          "cost": 0.00068,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:30:04Z",
+          "end_time": "2026-10-07T08:30:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t4",
+          "turn_step_id": "order-value-precision-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14259,
+          "output_tokens": 2205,
+          "total_tokens": 16464,
+          "cost": 0.000626,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:30:06Z",
+          "end_time": "2026-10-07T08:30:07Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace ...0016 returned Payment unavailable, which may be unrelated to trace ...0015.",
+      "start_time": "2026-10-07T08:30:12Z",
+      "end_time": "2026-10-07T08:30:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 97970,
+      "output_tokens": 7000,
+      "total_tokens": 104970,
+      "cost": 0.00281,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Did not compare trace ...0016 against trace ...0015 before concluding."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24493,
+          "output_tokens": 1400,
+          "total_tokens": 25893,
+          "cost": 0.000618,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:30:12Z",
+          "end_time": "2026-10-07T08:30:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t1",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t2",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 34290,
+          "output_tokens": 1750,
+          "total_tokens": 36040,
+          "cost": 0.000843,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:30:14Z",
+          "end_time": "2026-10-07T08:30:15Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t3",
+          "turn_step_id": "order-value-precision-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 24493,
+          "output_tokens": 1400,
+          "total_tokens": 25893,
+          "cost": 0.000702,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:30:16Z",
+          "end_time": "2026-10-07T08:30:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t4",
+          "turn_step_id": "order-value-precision-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 14694,
+          "output_tokens": 2450,
+          "total_tokens": 17144,
+          "cost": 0.000647,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:30:18Z",
+          "end_time": "2026-10-07T08:30:19Z",
+          "output": "Trace ...0016 returned Payment unavailable, which may be unrelated to trace ...0015."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:30:24Z",
+      "end_time": "2026-10-07T08:30:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 100880,
+      "output_tokens": 7700,
+      "total_tokens": 108580,
+      "cost": 0.00289,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-deepseek-v3-k3-order-value-precision-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 25220,
+          "output_tokens": 1540,
+          "total_tokens": 26760,
+          "cost": 0.000636,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:30:24Z",
+          "end_time": "2026-10-07T08:30:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t1",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t2",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 35308,
+          "output_tokens": 1925,
+          "total_tokens": 37233,
+          "cost": 0.000867,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:30:26Z",
+          "end_time": "2026-10-07T08:30:27Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t3",
+          "turn_step_id": "order-value-precision-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 25220,
+          "output_tokens": 1540,
+          "total_tokens": 26760,
+          "cost": 0.000723,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:30:28Z",
+          "end_time": "2026-10-07T08:30:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t4",
+          "turn_step_id": "order-value-precision-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "deepseek-v3",
+          "status": "ok",
+          "input_tokens": 15132,
+          "output_tokens": 2695,
+          "total_tokens": 17827,
+          "cost": 0.000664,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:30:30Z",
+          "end_time": "2026-10-07T08:30:31Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    }
+  ]
+}

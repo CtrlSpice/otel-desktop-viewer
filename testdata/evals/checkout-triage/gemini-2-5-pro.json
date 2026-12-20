@@ -1,0 +1,3280 @@
+{
+  "evaluation": "checkout-triage",
+  "name": "checkout-triage-gemini-2-5-pro-k3",
+  "source": "json",
+  "source_eval_id": "checkout-triage-gemini-2-5-pro-k3",
+  "model": "gemini-2.5-pro",
+  "agent": "checkout-triage-agent",
+  "start_time": "2026-10-07T08:15:00Z",
+  "end_time": "2026-10-07T08:18:36Z",
+  "duration_ms": 216000,
+  "input_tokens": 2453640,
+  "output_tokens": 180000,
+  "total_tokens": 2633640,
+  "cost": 0.67169,
+  "cost_currency": "USD",
+  "metadata": {
+    "otlp_dataset": "testdata/otlp/small",
+    "repeats": 3
+  },
+  "results": [
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:15:00Z",
+      "end_time": "2026-10-07T08:15:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 121440,
+      "output_tokens": 9000,
+      "total_tokens": 130440,
+      "cost": 0.03324,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 30360,
+          "output_tokens": 1800,
+          "total_tokens": 32160,
+          "cost": 0.007313,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:15:00Z",
+          "end_time": "2026-10-07T08:15:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t1",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t2",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 42504,
+          "output_tokens": 2250,
+          "total_tokens": 44754,
+          "cost": 0.009972,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:15:02Z",
+          "end_time": "2026-10-07T08:15:03Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t3",
+          "turn_step_id": "checkout-payment-decline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 30360,
+          "output_tokens": 1800,
+          "total_tokens": 32160,
+          "cost": 0.00831,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:15:04Z",
+          "end_time": "2026-10-07T08:15:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t4",
+          "turn_step_id": "checkout-payment-decline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 18216,
+          "output_tokens": 3150,
+          "total_tokens": 21366,
+          "cost": 0.007645,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:15:06Z",
+          "end_time": "2026-10-07T08:15:07Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:15:12Z",
+      "end_time": "2026-10-07T08:15:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 125580,
+      "output_tokens": 10000,
+      "total_tokens": 135580,
+      "cost": 0.03438,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31395,
+          "output_tokens": 2000,
+          "total_tokens": 33395,
+          "cost": 0.007564,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:15:12Z",
+          "end_time": "2026-10-07T08:15:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t1",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t2",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 43953,
+          "output_tokens": 2500,
+          "total_tokens": 46453,
+          "cost": 0.010314,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:15:14Z",
+          "end_time": "2026-10-07T08:15:15Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t3",
+          "turn_step_id": "checkout-payment-decline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31395,
+          "output_tokens": 2000,
+          "total_tokens": 33395,
+          "cost": 0.008595,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:15:16Z",
+          "end_time": "2026-10-07T08:15:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t4",
+          "turn_step_id": "checkout-payment-decline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 18837,
+          "output_tokens": 3500,
+          "total_tokens": 22337,
+          "cost": 0.007907,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:15:18Z",
+          "end_time": "2026-10-07T08:15:19Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:15:24Z",
+      "end_time": "2026-10-07T08:15:33Z",
+      "duration_ms": 9000,
+      "input_tokens": 129720,
+      "output_tokens": 11000,
+      "total_tokens": 140720,
+      "cost": 0.03551,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-payment-decline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32430,
+          "output_tokens": 2200,
+          "total_tokens": 34630,
+          "cost": 0.007812,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:15:24Z",
+          "end_time": "2026-10-07T08:15:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t1",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t2",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 45402,
+          "output_tokens": 2750,
+          "total_tokens": 48152,
+          "cost": 0.010653,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:15:26Z",
+          "end_time": "2026-10-07T08:15:27Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t3",
+          "turn_step_id": "checkout-payment-decline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32430,
+          "output_tokens": 2200,
+          "total_tokens": 34630,
+          "cost": 0.008877,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:15:28Z",
+          "end_time": "2026-10-07T08:15:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t4",
+          "turn_step_id": "checkout-payment-decline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 19458,
+          "output_tokens": 3850,
+          "total_tokens": 23308,
+          "cost": 0.008168,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:15:30Z",
+          "end_time": "2026-10-07T08:15:31Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:15:36Z",
+      "end_time": "2026-10-07T08:15:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 131100,
+      "output_tokens": 9000,
+      "total_tokens": 140100,
+      "cost": 0.03589,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32775,
+          "output_tokens": 1800,
+          "total_tokens": 34575,
+          "cost": 0.007896,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:15:36Z",
+          "end_time": "2026-10-07T08:15:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t1",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t2",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 45885,
+          "output_tokens": 2250,
+          "total_tokens": 48135,
+          "cost": 0.010767,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:15:38Z",
+          "end_time": "2026-10-07T08:15:39Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t3",
+          "turn_step_id": "checkout-success-baseline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32775,
+          "output_tokens": 1800,
+          "total_tokens": 34575,
+          "cost": 0.008972,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:15:40Z",
+          "end_time": "2026-10-07T08:15:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t4",
+          "turn_step_id": "checkout-success-baseline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 19665,
+          "output_tokens": 3150,
+          "total_tokens": 22815,
+          "cost": 0.008255,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:15:42Z",
+          "end_time": "2026-10-07T08:15:43Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:15:48Z",
+      "end_time": "2026-10-07T08:15:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 135240,
+      "output_tokens": 10000,
+      "total_tokens": 145240,
+      "cost": 0.03702,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33810,
+          "output_tokens": 2000,
+          "total_tokens": 35810,
+          "cost": 0.008144,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:15:48Z",
+          "end_time": "2026-10-07T08:15:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t1",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t2",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 47334,
+          "output_tokens": 2500,
+          "total_tokens": 49834,
+          "cost": 0.011106,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:15:50Z",
+          "end_time": "2026-10-07T08:15:51Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t3",
+          "turn_step_id": "checkout-success-baseline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33810,
+          "output_tokens": 2000,
+          "total_tokens": 35810,
+          "cost": 0.009255,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:15:52Z",
+          "end_time": "2026-10-07T08:15:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t4",
+          "turn_step_id": "checkout-success-baseline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 20286,
+          "output_tokens": 3500,
+          "total_tokens": 23786,
+          "cost": 0.008515,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:15:54Z",
+          "end_time": "2026-10-07T08:15:55Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:16:00Z",
+      "end_time": "2026-10-07T08:16:10Z",
+      "duration_ms": 10000,
+      "input_tokens": 139380,
+      "output_tokens": 11000,
+      "total_tokens": 150380,
+      "cost": 0.03816,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-checkout-success-baseline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 34845,
+          "output_tokens": 2200,
+          "total_tokens": 37045,
+          "cost": 0.008395,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:16:00Z",
+          "end_time": "2026-10-07T08:16:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t1",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t2",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 48783,
+          "output_tokens": 2750,
+          "total_tokens": 51533,
+          "cost": 0.011448,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:16:02Z",
+          "end_time": "2026-10-07T08:16:03Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t3",
+          "turn_step_id": "checkout-success-baseline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 34845,
+          "output_tokens": 2200,
+          "total_tokens": 37045,
+          "cost": 0.00954,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:16:04Z",
+          "end_time": "2026-10-07T08:16:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t4",
+          "turn_step_id": "checkout-success-baseline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 20907,
+          "output_tokens": 3850,
+          "total_tokens": 24757,
+          "cost": 0.008777,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:16:06Z",
+          "end_time": "2026-10-07T08:16:07Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:16:12Z",
+      "end_time": "2026-10-07T08:16:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 140760,
+      "output_tokens": 9000,
+      "total_tokens": 149760,
+      "cost": 0.03853,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 35190,
+          "output_tokens": 1800,
+          "total_tokens": 36990,
+          "cost": 0.008477,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:16:12Z",
+          "end_time": "2026-10-07T08:16:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t1",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t2",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 49266,
+          "output_tokens": 2250,
+          "total_tokens": 51516,
+          "cost": 0.011559,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:16:14Z",
+          "end_time": "2026-10-07T08:16:15Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t3",
+          "turn_step_id": "slow-provider-latency-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 35190,
+          "output_tokens": 1800,
+          "total_tokens": 36990,
+          "cost": 0.009633,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:16:16Z",
+          "end_time": "2026-10-07T08:16:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t4",
+          "turn_step_id": "slow-provider-latency-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 21114,
+          "output_tokens": 3150,
+          "total_tokens": 24264,
+          "cost": 0.008861,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:16:18Z",
+          "end_time": "2026-10-07T08:16:19Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:16:24Z",
+      "end_time": "2026-10-07T08:16:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 144900,
+      "output_tokens": 10000,
+      "total_tokens": 154900,
+      "cost": 0.03967,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 36225,
+          "output_tokens": 2000,
+          "total_tokens": 38225,
+          "cost": 0.008727,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:16:24Z",
+          "end_time": "2026-10-07T08:16:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t1",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t2",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 50715,
+          "output_tokens": 2500,
+          "total_tokens": 53215,
+          "cost": 0.011901,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:16:26Z",
+          "end_time": "2026-10-07T08:16:27Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t3",
+          "turn_step_id": "slow-provider-latency-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 36225,
+          "output_tokens": 2000,
+          "total_tokens": 38225,
+          "cost": 0.009917,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:16:28Z",
+          "end_time": "2026-10-07T08:16:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t4",
+          "turn_step_id": "slow-provider-latency-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 21735,
+          "output_tokens": 3500,
+          "total_tokens": 25235,
+          "cost": 0.009125,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:16:30Z",
+          "end_time": "2026-10-07T08:16:31Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:16:36Z",
+      "end_time": "2026-10-07T08:16:43Z",
+      "duration_ms": 7000,
+      "input_tokens": 149040,
+      "output_tokens": 11000,
+      "total_tokens": 160040,
+      "cost": 0.0408,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-slow-provider-latency-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 37260,
+          "output_tokens": 2200,
+          "total_tokens": 39460,
+          "cost": 0.008976,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:16:36Z",
+          "end_time": "2026-10-07T08:16:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t1",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t2",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 52164,
+          "output_tokens": 2750,
+          "total_tokens": 54914,
+          "cost": 0.01224,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:16:38Z",
+          "end_time": "2026-10-07T08:16:39Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t3",
+          "turn_step_id": "slow-provider-latency-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 37260,
+          "output_tokens": 2200,
+          "total_tokens": 39460,
+          "cost": 0.0102,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:16:40Z",
+          "end_time": "2026-10-07T08:16:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t4",
+          "turn_step_id": "slow-provider-latency-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 22356,
+          "output_tokens": 3850,
+          "total_tokens": 26206,
+          "cost": 0.009384,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:16:42Z",
+          "end_time": "2026-10-07T08:16:43Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout.",
+      "start_time": "2026-10-07T08:16:48Z",
+      "end_time": "2026-10-07T08:16:58Z",
+      "duration_ms": 10000,
+      "input_tokens": 150420,
+      "output_tokens": 9000,
+      "total_tokens": 159420,
+      "cost": 0.04118,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000014."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 37605,
+          "output_tokens": 1800,
+          "total_tokens": 39405,
+          "cost": 0.00906,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:16:48Z",
+          "end_time": "2026-10-07T08:16:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t1",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t2",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 52647,
+          "output_tokens": 2250,
+          "total_tokens": 54897,
+          "cost": 0.012354,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:16:50Z",
+          "end_time": "2026-10-07T08:16:51Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t3",
+          "turn_step_id": "payment-provider-timeout-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 37605,
+          "output_tokens": 1800,
+          "total_tokens": 39405,
+          "cost": 0.010295,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:16:52Z",
+          "end_time": "2026-10-07T08:16:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t4",
+          "turn_step_id": "payment-provider-timeout-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 22563,
+          "output_tokens": 3150,
+          "total_tokens": 25713,
+          "cost": 0.009471,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:16:54Z",
+          "end_time": "2026-10-07T08:16:55Z",
+          "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout.",
+      "start_time": "2026-10-07T08:17:00Z",
+      "end_time": "2026-10-07T08:17:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 154560,
+      "output_tokens": 10000,
+      "total_tokens": 164560,
+      "cost": 0.04231,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000014."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 38640,
+          "output_tokens": 2000,
+          "total_tokens": 40640,
+          "cost": 0.009308,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:17:00Z",
+          "end_time": "2026-10-07T08:17:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t1",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t2",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 54096,
+          "output_tokens": 2500,
+          "total_tokens": 56596,
+          "cost": 0.012693,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:17:02Z",
+          "end_time": "2026-10-07T08:17:03Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t3",
+          "turn_step_id": "payment-provider-timeout-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 38640,
+          "output_tokens": 2000,
+          "total_tokens": 40640,
+          "cost": 0.010578,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:17:04Z",
+          "end_time": "2026-10-07T08:17:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t4",
+          "turn_step_id": "payment-provider-timeout-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 23184,
+          "output_tokens": 3500,
+          "total_tokens": 26684,
+          "cost": 0.009731,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:17:06Z",
+          "end_time": "2026-10-07T08:17:07Z",
+          "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout.",
+      "start_time": "2026-10-07T08:17:12Z",
+      "end_time": "2026-10-07T08:17:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 124200,
+      "output_tokens": 11000,
+      "total_tokens": 135200,
+      "cost": 0.034,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-payment-provider-timeout-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000014."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31050,
+          "output_tokens": 2200,
+          "total_tokens": 33250,
+          "cost": 0.00748,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:17:12Z",
+          "end_time": "2026-10-07T08:17:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t1",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t2",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 43470,
+          "output_tokens": 2750,
+          "total_tokens": 46220,
+          "cost": 0.0102,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:17:14Z",
+          "end_time": "2026-10-07T08:17:15Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t3",
+          "turn_step_id": "payment-provider-timeout-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31050,
+          "output_tokens": 2200,
+          "total_tokens": 33250,
+          "cost": 0.0085,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:17:16Z",
+          "end_time": "2026-10-07T08:17:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t4",
+          "turn_step_id": "payment-provider-timeout-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 18630,
+          "output_tokens": 3850,
+          "total_tokens": 22480,
+          "cost": 0.00782,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:17:18Z",
+          "end_time": "2026-10-07T08:17:19Z",
+          "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:17:24Z",
+      "end_time": "2026-10-07T08:17:31Z",
+      "duration_ms": 7000,
+      "input_tokens": 125580,
+      "output_tokens": 9000,
+      "total_tokens": 134580,
+      "cost": 0.03438,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31395,
+          "output_tokens": 1800,
+          "total_tokens": 33195,
+          "cost": 0.007564,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:17:24Z",
+          "end_time": "2026-10-07T08:17:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t1",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t2",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 43953,
+          "output_tokens": 2250,
+          "total_tokens": 46203,
+          "cost": 0.010314,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:17:26Z",
+          "end_time": "2026-10-07T08:17:27Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t3",
+          "turn_step_id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 31395,
+          "output_tokens": 1800,
+          "total_tokens": 33195,
+          "cost": 0.008595,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:17:28Z",
+          "end_time": "2026-10-07T08:17:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t4",
+          "turn_step_id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 18837,
+          "output_tokens": 3150,
+          "total_tokens": 21987,
+          "cost": 0.007907,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:17:30Z",
+          "end_time": "2026-10-07T08:17:31Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:17:36Z",
+      "end_time": "2026-10-07T08:17:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 129720,
+      "output_tokens": 10000,
+      "total_tokens": 139720,
+      "cost": 0.03551,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32430,
+          "output_tokens": 2000,
+          "total_tokens": 34430,
+          "cost": 0.007812,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:17:36Z",
+          "end_time": "2026-10-07T08:17:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t1",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t2",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 45402,
+          "output_tokens": 2500,
+          "total_tokens": 47902,
+          "cost": 0.010653,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:17:38Z",
+          "end_time": "2026-10-07T08:17:39Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t3",
+          "turn_step_id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 32430,
+          "output_tokens": 2000,
+          "total_tokens": 34430,
+          "cost": 0.008877,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:17:40Z",
+          "end_time": "2026-10-07T08:17:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t4",
+          "turn_step_id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 19458,
+          "output_tokens": 3500,
+          "total_tokens": 22958,
+          "cost": 0.008168,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:17:42Z",
+          "end_time": "2026-10-07T08:17:43Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:17:48Z",
+      "end_time": "2026-10-07T08:17:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 133860,
+      "output_tokens": 11000,
+      "total_tokens": 144860,
+      "cost": 0.03664,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-circuit-breaker-cascade-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33465,
+          "output_tokens": 2200,
+          "total_tokens": 35665,
+          "cost": 0.008061,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:17:48Z",
+          "end_time": "2026-10-07T08:17:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t1",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t2",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 46851,
+          "output_tokens": 2750,
+          "total_tokens": 49601,
+          "cost": 0.010992,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:17:50Z",
+          "end_time": "2026-10-07T08:17:51Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t3",
+          "turn_step_id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33465,
+          "output_tokens": 2200,
+          "total_tokens": 35665,
+          "cost": 0.00916,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:17:52Z",
+          "end_time": "2026-10-07T08:17:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t4",
+          "turn_step_id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 20079,
+          "output_tokens": 3850,
+          "total_tokens": 23929,
+          "cost": 0.008427,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:17:54Z",
+          "end_time": "2026-10-07T08:17:55Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:18:00Z",
+      "end_time": "2026-10-07T08:18:08Z",
+      "duration_ms": 8000,
+      "input_tokens": 135240,
+      "output_tokens": 9000,
+      "total_tokens": 144240,
+      "cost": 0.03702,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33810,
+          "output_tokens": 1800,
+          "total_tokens": 35610,
+          "cost": 0.008144,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:18:00Z",
+          "end_time": "2026-10-07T08:18:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t1",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t2",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 47334,
+          "output_tokens": 2250,
+          "total_tokens": 49584,
+          "cost": 0.011106,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:18:02Z",
+          "end_time": "2026-10-07T08:18:03Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t3",
+          "turn_step_id": "order-value-precision-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 33810,
+          "output_tokens": 1800,
+          "total_tokens": 35610,
+          "cost": 0.009255,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:18:04Z",
+          "end_time": "2026-10-07T08:18:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t4",
+          "turn_step_id": "order-value-precision-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 20286,
+          "output_tokens": 3150,
+          "total_tokens": 23436,
+          "cost": 0.008515,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:18:06Z",
+          "end_time": "2026-10-07T08:18:07Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:18:12Z",
+      "end_time": "2026-10-07T08:18:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 139380,
+      "output_tokens": 10000,
+      "total_tokens": 149380,
+      "cost": 0.03816,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 34845,
+          "output_tokens": 2000,
+          "total_tokens": 36845,
+          "cost": 0.008395,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:18:12Z",
+          "end_time": "2026-10-07T08:18:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t1",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t2",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 48783,
+          "output_tokens": 2500,
+          "total_tokens": 51283,
+          "cost": 0.011448,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:18:14Z",
+          "end_time": "2026-10-07T08:18:15Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t3",
+          "turn_step_id": "order-value-precision-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 34845,
+          "output_tokens": 2000,
+          "total_tokens": 36845,
+          "cost": 0.00954,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:18:16Z",
+          "end_time": "2026-10-07T08:18:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t4",
+          "turn_step_id": "order-value-precision-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 20907,
+          "output_tokens": 3500,
+          "total_tokens": 24407,
+          "cost": 0.008777,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:18:18Z",
+          "end_time": "2026-10-07T08:18:19Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:18:24Z",
+      "end_time": "2026-10-07T08:18:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 143520,
+      "output_tokens": 11000,
+      "total_tokens": 154520,
+      "cost": 0.03929,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gemini-2-5-pro-k3-order-value-precision-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 35880,
+          "output_tokens": 2200,
+          "total_tokens": 38080,
+          "cost": 0.008644,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:18:24Z",
+          "end_time": "2026-10-07T08:18:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t1",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t2",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 50232,
+          "output_tokens": 2750,
+          "total_tokens": 52982,
+          "cost": 0.011787,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:18:26Z",
+          "end_time": "2026-10-07T08:18:27Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t3",
+          "turn_step_id": "order-value-precision-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 35880,
+          "output_tokens": 2200,
+          "total_tokens": 38080,
+          "cost": 0.009822,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:18:28Z",
+          "end_time": "2026-10-07T08:18:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t4",
+          "turn_step_id": "order-value-precision-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gemini-2.5-pro",
+          "status": "ok",
+          "input_tokens": 21528,
+          "output_tokens": 3850,
+          "total_tokens": 25378,
+          "cost": 0.009037,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:18:30Z",
+          "end_time": "2026-10-07T08:18:31Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    }
+  ]
+}

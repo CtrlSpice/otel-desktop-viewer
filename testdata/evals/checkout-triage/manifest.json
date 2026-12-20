@@ -1,0 +1,19 @@
+{
+  "dataset": "checkout-triage",
+  "otlpDataset": "testdata/otlp/small",
+  "files": [
+    "gemini-2-5-pro.json",
+    "claude-sonnet-4-5.json",
+    "gpt-5-mini.json",
+    "deepseek-v3.json"
+  ],
+  "storedCounts": {
+    "experiments": 4,
+    "cases": 6,
+    "results": 72
+  },
+  "timeWindow": {
+    "start": "2026-10-07T08:15:00Z",
+    "end": "2026-10-07T08:30:36Z"
+  }
+}

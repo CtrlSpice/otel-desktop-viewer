@@ -1,0 +1,3260 @@
+{
+  "evaluation": "checkout-triage",
+  "name": "checkout-triage-gpt-5-mini-k3",
+  "source": "json",
+  "source_eval_id": "checkout-triage-gpt-5-mini-k3",
+  "model": "gpt-5-mini",
+  "agent": "checkout-triage-agent",
+  "start_time": "2026-10-07T08:23:00Z",
+  "end_time": "2026-10-07T08:26:36Z",
+  "duration_ms": 216000,
+  "input_tokens": 1351280,
+  "output_tokens": 108000,
+  "total_tokens": 1459280,
+  "cost": 0.13829,
+  "cost_currency": "USD",
+  "metadata": {
+    "otlp_dataset": "testdata/otlp/small",
+    "repeats": 3
+  },
+  "results": [
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:23:00Z",
+      "end_time": "2026-10-07T08:23:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 66880,
+      "output_tokens": 5400,
+      "total_tokens": 72280,
+      "cost": 0.00684,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 16720,
+          "output_tokens": 1080,
+          "total_tokens": 17800,
+          "cost": 0.001505,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:23:00Z",
+          "end_time": "2026-10-07T08:23:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t1",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t2",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 23408,
+          "output_tokens": 1350,
+          "total_tokens": 24758,
+          "cost": 0.002052,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:23:02Z",
+          "end_time": "2026-10-07T08:23:03Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t3",
+          "turn_step_id": "checkout-payment-decline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 16720,
+          "output_tokens": 1080,
+          "total_tokens": 17800,
+          "cost": 0.00171,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:23:04Z",
+          "end_time": "2026-10-07T08:23:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t4",
+          "turn_step_id": "checkout-payment-decline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10032,
+          "output_tokens": 1890,
+          "total_tokens": 11922,
+          "cost": 0.001573,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:23:06Z",
+          "end_time": "2026-10-07T08:23:07Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:23:12Z",
+      "end_time": "2026-10-07T08:23:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 69160,
+      "output_tokens": 6000,
+      "total_tokens": 75160,
+      "cost": 0.00708,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17290,
+          "output_tokens": 1200,
+          "total_tokens": 18490,
+          "cost": 0.001558,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:23:12Z",
+          "end_time": "2026-10-07T08:23:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t1",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t2",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 24206,
+          "output_tokens": 1500,
+          "total_tokens": 25706,
+          "cost": 0.002124,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:23:14Z",
+          "end_time": "2026-10-07T08:23:15Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t3",
+          "turn_step_id": "checkout-payment-decline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17290,
+          "output_tokens": 1200,
+          "total_tokens": 18490,
+          "cost": 0.00177,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:23:16Z",
+          "end_time": "2026-10-07T08:23:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t4",
+          "turn_step_id": "checkout-payment-decline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10374,
+          "output_tokens": 2100,
+          "total_tokens": 12474,
+          "cost": 0.001628,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:23:18Z",
+          "end_time": "2026-10-07T08:23:19Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:23:24Z",
+      "end_time": "2026-10-07T08:23:33Z",
+      "duration_ms": 9000,
+      "input_tokens": 71440,
+      "output_tokens": 6600,
+      "total_tokens": 78040,
+      "cost": 0.00731,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-payment-decline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17860,
+          "output_tokens": 1320,
+          "total_tokens": 19180,
+          "cost": 0.001608,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:23:24Z",
+          "end_time": "2026-10-07T08:23:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t1",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t2",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 25004,
+          "output_tokens": 1650,
+          "total_tokens": 26654,
+          "cost": 0.002193,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:23:26Z",
+          "end_time": "2026-10-07T08:23:27Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t3",
+          "turn_step_id": "checkout-payment-decline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17860,
+          "output_tokens": 1320,
+          "total_tokens": 19180,
+          "cost": 0.001827,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:23:28Z",
+          "end_time": "2026-10-07T08:23:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t4",
+          "turn_step_id": "checkout-payment-decline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10716,
+          "output_tokens": 2310,
+          "total_tokens": 13026,
+          "cost": 0.001682,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:23:30Z",
+          "end_time": "2026-10-07T08:23:31Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:23:36Z",
+      "end_time": "2026-10-07T08:23:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 72200,
+      "output_tokens": 5400,
+      "total_tokens": 77600,
+      "cost": 0.00739,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18050,
+          "output_tokens": 1080,
+          "total_tokens": 19130,
+          "cost": 0.001626,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:23:36Z",
+          "end_time": "2026-10-07T08:23:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t1",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t2",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 25270,
+          "output_tokens": 1350,
+          "total_tokens": 26620,
+          "cost": 0.002217,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:23:38Z",
+          "end_time": "2026-10-07T08:23:39Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t3",
+          "turn_step_id": "checkout-success-baseline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18050,
+          "output_tokens": 1080,
+          "total_tokens": 19130,
+          "cost": 0.001847,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:23:40Z",
+          "end_time": "2026-10-07T08:23:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t4",
+          "turn_step_id": "checkout-success-baseline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10830,
+          "output_tokens": 1890,
+          "total_tokens": 12720,
+          "cost": 0.0017,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:23:42Z",
+          "end_time": "2026-10-07T08:23:43Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:23:48Z",
+      "end_time": "2026-10-07T08:23:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 74480,
+      "output_tokens": 6000,
+      "total_tokens": 80480,
+      "cost": 0.00762,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18620,
+          "output_tokens": 1200,
+          "total_tokens": 19820,
+          "cost": 0.001676,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:23:48Z",
+          "end_time": "2026-10-07T08:23:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t1",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t2",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 26068,
+          "output_tokens": 1500,
+          "total_tokens": 27568,
+          "cost": 0.002286,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:23:50Z",
+          "end_time": "2026-10-07T08:23:51Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t3",
+          "turn_step_id": "checkout-success-baseline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18620,
+          "output_tokens": 1200,
+          "total_tokens": 19820,
+          "cost": 0.001905,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:23:52Z",
+          "end_time": "2026-10-07T08:23:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t4",
+          "turn_step_id": "checkout-success-baseline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11172,
+          "output_tokens": 2100,
+          "total_tokens": 13272,
+          "cost": 0.001753,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:23:54Z",
+          "end_time": "2026-10-07T08:23:55Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:24:00Z",
+      "end_time": "2026-10-07T08:24:10Z",
+      "duration_ms": 10000,
+      "input_tokens": 76760,
+      "output_tokens": 6600,
+      "total_tokens": 83360,
+      "cost": 0.00786,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-checkout-success-baseline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19190,
+          "output_tokens": 1320,
+          "total_tokens": 20510,
+          "cost": 0.001729,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:24:00Z",
+          "end_time": "2026-10-07T08:24:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t1",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t2",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 26866,
+          "output_tokens": 1650,
+          "total_tokens": 28516,
+          "cost": 0.002358,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:24:02Z",
+          "end_time": "2026-10-07T08:24:03Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t3",
+          "turn_step_id": "checkout-success-baseline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19190,
+          "output_tokens": 1320,
+          "total_tokens": 20510,
+          "cost": 0.001965,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:24:04Z",
+          "end_time": "2026-10-07T08:24:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t4",
+          "turn_step_id": "checkout-success-baseline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11514,
+          "output_tokens": 2310,
+          "total_tokens": 13824,
+          "cost": 0.001808,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:24:06Z",
+          "end_time": "2026-10-07T08:24:07Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:24:12Z",
+      "end_time": "2026-10-07T08:24:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 77520,
+      "output_tokens": 5400,
+      "total_tokens": 82920,
+      "cost": 0.00793,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19380,
+          "output_tokens": 1080,
+          "total_tokens": 20460,
+          "cost": 0.001745,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:24:12Z",
+          "end_time": "2026-10-07T08:24:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t1",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t2",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 27132,
+          "output_tokens": 1350,
+          "total_tokens": 28482,
+          "cost": 0.002379,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:24:14Z",
+          "end_time": "2026-10-07T08:24:15Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t3",
+          "turn_step_id": "slow-provider-latency-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19380,
+          "output_tokens": 1080,
+          "total_tokens": 20460,
+          "cost": 0.001982,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:24:16Z",
+          "end_time": "2026-10-07T08:24:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t4",
+          "turn_step_id": "slow-provider-latency-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11628,
+          "output_tokens": 1890,
+          "total_tokens": 13518,
+          "cost": 0.001824,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:24:18Z",
+          "end_time": "2026-10-07T08:24:19Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:24:24Z",
+      "end_time": "2026-10-07T08:24:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 79800,
+      "output_tokens": 6000,
+      "total_tokens": 85800,
+      "cost": 0.00817,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19950,
+          "output_tokens": 1200,
+          "total_tokens": 21150,
+          "cost": 0.001797,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:24:24Z",
+          "end_time": "2026-10-07T08:24:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t1",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t2",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 27930,
+          "output_tokens": 1500,
+          "total_tokens": 29430,
+          "cost": 0.002451,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:24:26Z",
+          "end_time": "2026-10-07T08:24:27Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t3",
+          "turn_step_id": "slow-provider-latency-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19950,
+          "output_tokens": 1200,
+          "total_tokens": 21150,
+          "cost": 0.002043,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:24:28Z",
+          "end_time": "2026-10-07T08:24:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t4",
+          "turn_step_id": "slow-provider-latency-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11970,
+          "output_tokens": 2100,
+          "total_tokens": 14070,
+          "cost": 0.001879,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:24:30Z",
+          "end_time": "2026-10-07T08:24:31Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:24:36Z",
+      "end_time": "2026-10-07T08:24:43Z",
+      "duration_ms": 7000,
+      "input_tokens": 82080,
+      "output_tokens": 6600,
+      "total_tokens": 88680,
+      "cost": 0.0084,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-slow-provider-latency-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 20520,
+          "output_tokens": 1320,
+          "total_tokens": 21840,
+          "cost": 0.001848,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:24:36Z",
+          "end_time": "2026-10-07T08:24:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t1",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t2",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 28728,
+          "output_tokens": 1650,
+          "total_tokens": 30378,
+          "cost": 0.00252,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:24:38Z",
+          "end_time": "2026-10-07T08:24:39Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t3",
+          "turn_step_id": "slow-provider-latency-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 20520,
+          "output_tokens": 1320,
+          "total_tokens": 21840,
+          "cost": 0.0021,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:24:40Z",
+          "end_time": "2026-10-07T08:24:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t4",
+          "turn_step_id": "slow-provider-latency-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 12312,
+          "output_tokens": 2310,
+          "total_tokens": 14622,
+          "cost": 0.001932,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:24:42Z",
+          "end_time": "2026-10-07T08:24:43Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r0",
+      "repeat_index": 0,
+      "status": "error",
+      "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+      "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry.",
+      "start_time": "2026-10-07T08:24:48Z",
+      "end_time": "2026-10-07T08:24:58Z",
+      "duration_ms": 10000,
+      "input_tokens": 82840,
+      "output_tokens": 5400,
+      "total_tokens": 88240,
+      "cost": 0.00848,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Misclassified the upstream provider timeout as a permanent card decline without inspecting the child stripe/create-charge span."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 20710,
+          "output_tokens": 1080,
+          "total_tokens": 21790,
+          "cost": 0.001866,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:24:48Z",
+          "end_time": "2026-10-07T08:24:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t1",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t2",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+          "duration_ms": 380,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 28994,
+          "output_tokens": 1350,
+          "total_tokens": 30344,
+          "cost": 0.002544,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:24:50Z",
+          "end_time": "2026-10-07T08:24:51Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t3",
+          "turn_step_id": "payment-provider-timeout-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 20710,
+          "output_tokens": 1080,
+          "total_tokens": 21790,
+          "cost": 0.00212,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:24:52Z",
+          "end_time": "2026-10-07T08:24:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t4",
+          "turn_step_id": "payment-provider-timeout-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 12426,
+          "output_tokens": 1890,
+          "total_tokens": 14316,
+          "cost": 0.00195,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:24:54Z",
+          "end_time": "2026-10-07T08:24:55Z",
+          "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r1",
+      "repeat_index": 1,
+      "status": "error",
+      "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+      "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry.",
+      "start_time": "2026-10-07T08:25:00Z",
+      "end_time": "2026-10-07T08:25:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 85120,
+      "output_tokens": 6000,
+      "total_tokens": 91120,
+      "cost": 0.00871,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Misclassified the upstream provider timeout as a permanent card decline without inspecting the child stripe/create-charge span."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 21280,
+          "output_tokens": 1200,
+          "total_tokens": 22480,
+          "cost": 0.001916,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:25:00Z",
+          "end_time": "2026-10-07T08:25:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t1",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t2",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+          "duration_ms": 400,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 29792,
+          "output_tokens": 1500,
+          "total_tokens": 31292,
+          "cost": 0.002613,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:25:02Z",
+          "end_time": "2026-10-07T08:25:03Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t3",
+          "turn_step_id": "payment-provider-timeout-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 21280,
+          "output_tokens": 1200,
+          "total_tokens": 22480,
+          "cost": 0.002178,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:25:04Z",
+          "end_time": "2026-10-07T08:25:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t4",
+          "turn_step_id": "payment-provider-timeout-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 12768,
+          "output_tokens": 2100,
+          "total_tokens": 14868,
+          "cost": 0.002003,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:25:06Z",
+          "end_time": "2026-10-07T08:25:07Z",
+          "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r2",
+      "repeat_index": 2,
+      "status": "error",
+      "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+      "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry.",
+      "start_time": "2026-10-07T08:25:12Z",
+      "end_time": "2026-10-07T08:25:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 68400,
+      "output_tokens": 6600,
+      "total_tokens": 75000,
+      "cost": 0.007,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-payment-provider-timeout-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Misclassified the upstream provider timeout as a permanent card decline without inspecting the child stripe/create-charge span."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17100,
+          "output_tokens": 1320,
+          "total_tokens": 18420,
+          "cost": 0.00154,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:25:12Z",
+          "end_time": "2026-10-07T08:25:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t1",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t2",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "span lookup failed: invalid span_id length (expected 16 hex chars)",
+          "duration_ms": 420,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 23940,
+          "output_tokens": 1650,
+          "total_tokens": 25590,
+          "cost": 0.0021,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:25:14Z",
+          "end_time": "2026-10-07T08:25:15Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t3",
+          "turn_step_id": "payment-provider-timeout-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17100,
+          "output_tokens": 1320,
+          "total_tokens": 18420,
+          "cost": 0.00175,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:25:16Z",
+          "end_time": "2026-10-07T08:25:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t4",
+          "turn_step_id": "payment-provider-timeout-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10260,
+          "output_tokens": 2310,
+          "total_tokens": 12570,
+          "cost": 0.00161,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:25:18Z",
+          "end_time": "2026-10-07T08:25:19Z",
+          "output": "POST /api/v2/orders returned Payment unavailable, likely due to a customer card decline in payment-service. Do not retry."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:25:24Z",
+      "end_time": "2026-10-07T08:25:31Z",
+      "duration_ms": 7000,
+      "input_tokens": 69160,
+      "output_tokens": 5400,
+      "total_tokens": 74560,
+      "cost": 0.00708,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17290,
+          "output_tokens": 1080,
+          "total_tokens": 18370,
+          "cost": 0.001558,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:25:24Z",
+          "end_time": "2026-10-07T08:25:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t1",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t2",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 24206,
+          "output_tokens": 1350,
+          "total_tokens": 25556,
+          "cost": 0.002124,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:25:26Z",
+          "end_time": "2026-10-07T08:25:27Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t3",
+          "turn_step_id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17290,
+          "output_tokens": 1080,
+          "total_tokens": 18370,
+          "cost": 0.00177,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:25:28Z",
+          "end_time": "2026-10-07T08:25:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t4",
+          "turn_step_id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10374,
+          "output_tokens": 1890,
+          "total_tokens": 12264,
+          "cost": 0.001628,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:25:30Z",
+          "end_time": "2026-10-07T08:25:31Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:25:36Z",
+      "end_time": "2026-10-07T08:25:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 71440,
+      "output_tokens": 6000,
+      "total_tokens": 77440,
+      "cost": 0.00731,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17860,
+          "output_tokens": 1200,
+          "total_tokens": 19060,
+          "cost": 0.001608,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:25:36Z",
+          "end_time": "2026-10-07T08:25:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t1",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t2",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 25004,
+          "output_tokens": 1500,
+          "total_tokens": 26504,
+          "cost": 0.002193,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:25:38Z",
+          "end_time": "2026-10-07T08:25:39Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t3",
+          "turn_step_id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 17860,
+          "output_tokens": 1200,
+          "total_tokens": 19060,
+          "cost": 0.001827,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:25:40Z",
+          "end_time": "2026-10-07T08:25:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t4",
+          "turn_step_id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 10716,
+          "output_tokens": 2100,
+          "total_tokens": 12816,
+          "cost": 0.001682,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:25:42Z",
+          "end_time": "2026-10-07T08:25:43Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r2",
+      "repeat_index": 2,
+      "status": "error",
+      "error_message": "query timeout after 10s on unfiltered logs scan",
+      "output": "payment-service dropped the request before calling Stripe, suggesting a transient network disconnect.",
+      "start_time": "2026-10-07T08:25:48Z",
+      "end_time": "2026-10-07T08:25:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 73720,
+      "output_tokens": 6600,
+      "total_tokens": 80320,
+      "cost": 0.00754,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-circuit-breaker-cascade-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Correctly noticed only two spans existed, but blamed a network drop instead of the open circuit breaker."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18430,
+          "output_tokens": 1320,
+          "total_tokens": 19750,
+          "cost": 0.001659,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:25:48Z",
+          "end_time": "2026-10-07T08:25:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t1",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t2",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "query timeout after 10s on unfiltered logs scan",
+          "duration_ms": 420,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 25802,
+          "output_tokens": 1650,
+          "total_tokens": 27452,
+          "cost": 0.002262,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:25:50Z",
+          "end_time": "2026-10-07T08:25:51Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t3",
+          "turn_step_id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18430,
+          "output_tokens": 1320,
+          "total_tokens": 19750,
+          "cost": 0.001885,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:25:52Z",
+          "end_time": "2026-10-07T08:25:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t4",
+          "turn_step_id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11058,
+          "output_tokens": 2310,
+          "total_tokens": 13368,
+          "cost": 0.001734,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:25:54Z",
+          "end_time": "2026-10-07T08:25:55Z",
+          "output": "payment-service dropped the request before calling Stripe, suggesting a transient network disconnect."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:26:00Z",
+      "end_time": "2026-10-07T08:26:08Z",
+      "duration_ms": 8000,
+      "input_tokens": 74480,
+      "output_tokens": 5400,
+      "total_tokens": 79880,
+      "cost": 0.00762,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18620,
+          "output_tokens": 1080,
+          "total_tokens": 19700,
+          "cost": 0.001676,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:26:00Z",
+          "end_time": "2026-10-07T08:26:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t1",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t2",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 26068,
+          "output_tokens": 1350,
+          "total_tokens": 27418,
+          "cost": 0.002286,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:26:02Z",
+          "end_time": "2026-10-07T08:26:03Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t3",
+          "turn_step_id": "order-value-precision-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 18620,
+          "output_tokens": 1080,
+          "total_tokens": 19700,
+          "cost": 0.001905,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:26:04Z",
+          "end_time": "2026-10-07T08:26:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t4",
+          "turn_step_id": "order-value-precision-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11172,
+          "output_tokens": 1890,
+          "total_tokens": 13062,
+          "cost": 0.001753,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:26:06Z",
+          "end_time": "2026-10-07T08:26:07Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:26:12Z",
+      "end_time": "2026-10-07T08:26:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 76760,
+      "output_tokens": 6000,
+      "total_tokens": 82760,
+      "cost": 0.00786,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19190,
+          "output_tokens": 1200,
+          "total_tokens": 20390,
+          "cost": 0.001729,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:26:12Z",
+          "end_time": "2026-10-07T08:26:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t1",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t2",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 26866,
+          "output_tokens": 1500,
+          "total_tokens": 28366,
+          "cost": 0.002358,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:26:14Z",
+          "end_time": "2026-10-07T08:26:15Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t3",
+          "turn_step_id": "order-value-precision-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19190,
+          "output_tokens": 1200,
+          "total_tokens": 20390,
+          "cost": 0.001965,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:26:16Z",
+          "end_time": "2026-10-07T08:26:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t4",
+          "turn_step_id": "order-value-precision-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11514,
+          "output_tokens": 2100,
+          "total_tokens": 13614,
+          "cost": 0.001808,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:26:18Z",
+          "end_time": "2026-10-07T08:26:19Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:26:24Z",
+      "end_time": "2026-10-07T08:26:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 79040,
+      "output_tokens": 6600,
+      "total_tokens": 85640,
+      "cost": 0.00809,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-gpt-5-mini-k3-order-value-precision-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19760,
+          "output_tokens": 1320,
+          "total_tokens": 21080,
+          "cost": 0.00178,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:26:24Z",
+          "end_time": "2026-10-07T08:26:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t1",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t2",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 27664,
+          "output_tokens": 1650,
+          "total_tokens": 29314,
+          "cost": 0.002427,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:26:26Z",
+          "end_time": "2026-10-07T08:26:27Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t3",
+          "turn_step_id": "order-value-precision-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 19760,
+          "output_tokens": 1320,
+          "total_tokens": 21080,
+          "cost": 0.002022,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:26:28Z",
+          "end_time": "2026-10-07T08:26:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t4",
+          "turn_step_id": "order-value-precision-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "gpt-5-mini",
+          "status": "ok",
+          "input_tokens": 11856,
+          "output_tokens": 2310,
+          "total_tokens": 14166,
+          "cost": 0.001861,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:26:30Z",
+          "end_time": "2026-10-07T08:26:31Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    }
+  ]
+}
