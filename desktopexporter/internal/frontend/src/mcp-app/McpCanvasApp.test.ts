@@ -26,11 +26,14 @@ import {
   isEvalCaseInspectResult,
   isEvalStepInspectResult,
   isResolvedIllustration,
+  isWireResolvedIllustration,
+  normalizeResolvedIllustration,
   type AttachedContextItem,
   type EvalCaseInspectResult,
   type EvalStepInspectResult,
   type ResolvedIllustration,
   type SpanInspectResult,
+  type TraceWaterfallOverlay,
 } from './types'
 
 vi.mock('@humanspeak/svelte-virtual-list', async () => {
@@ -169,9 +172,7 @@ function buildSpanArrowBase64(spanId: string): string {
 }
 
 function buildIllustration(fields?: string[]): ResolvedIllustration {
-  const overlay: NonNullable<
-    ResolvedIllustration['blocks'][number]['overlay']
-  > = {
+  const overlay: TraceWaterfallOverlay = {
     highlightSpanIds: ['0000000000000002'],
   }
   if (fields) {
@@ -936,11 +937,6 @@ describe('McpCanvasApp', () => {
           status: 'empty',
           summary: 'empty run',
           notice: 'No run rows',
-          evalRunTree: {
-            baseRunId: 'run-alpha',
-            encoding: 'arrow-ipc-base64',
-            runFrames: [],
-          },
         },
         {
           id: 'es',
@@ -948,11 +944,6 @@ describe('McpCanvasApp', () => {
           status: 'empty',
           summary: 'empty case',
           notice: 'No step rows',
-          evalStepChart: {
-            runIds: ['run-alpha'],
-            caseId: 'case-alpha',
-            encoding: 'arrow-ipc-base64',
-          },
         },
       ],
     }
@@ -963,10 +954,10 @@ describe('McpCanvasApp', () => {
       within(tablist).getByRole('tab', { name: 'bench-alpha' })
     ).toBeInTheDocument()
     expect(
-      within(tablist).getByRole('tab', { name: 'run-alpha' })
+      within(tablist).getByRole('tab', { name: 'Eval run 2' })
     ).toBeInTheDocument()
     expect(
-      within(tablist).getByRole('tab', { name: 'case-alpha' })
+      within(tablist).getByRole('tab', { name: 'Eval steps 3' })
     ).toBeInTheDocument()
     expect(within(tablist).queryByRole('tab', { name: /Trace / })).toBeNull()
   })
@@ -5524,5 +5515,68 @@ describe('McpCanvasApp host bridge', () => {
         within(detail).getByRole('button', { name: 'Remove span from chat' })
       ).toHaveAttribute('aria-pressed', 'true')
     })
+  })
+
+  it('parses overlay: null out at the boundary and rejects malformed non-null overlays', async () => {
+    const baseBlock = {
+      id: 'b1',
+      kind: 'eval_pareto',
+      status: 'empty',
+      summary: 'No runs',
+      overlay: null,
+    }
+    const withNullOverlay = {
+      version: 1,
+      title: 'Null overlay payload',
+      mode: 'stack',
+      blocks: [baseBlock],
+    }
+    if (!isWireResolvedIllustration(withNullOverlay)) {
+      throw new Error('Expected withNullOverlay to pass wire guard')
+    }
+    const parsed = normalizeResolvedIllustration(withNullOverlay)
+    expect('overlay' in parsed.blocks[0]).toBe(false)
+    expect(isResolvedIllustration(withNullOverlay)).toBe(true)
+
+    const bridge = stubAppBridge()
+    const { container } = render(McpCanvasApp)
+    await waitFor(() => {
+      expect(bridge.connected).toBe(true)
+    })
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: withNullOverlay,
+    })
+    await waitFor(() => {
+      expect(container.textContent).toContain('No runs')
+    })
+    expect(container.textContent).not.toContain(
+      'Telemetry illustration payload was invalid or missing.'
+    )
+
+    expect(
+      isWireResolvedIllustration({
+        version: 1,
+        title: 'Bad overlay payload',
+        mode: 'stack',
+        blocks: [{ ...baseBlock, overlay: [] }],
+      })
+    ).toBe(false)
+    expect(
+      isWireResolvedIllustration({
+        version: 1,
+        title: 'Bad overlay payload',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'b1',
+            kind: 'eval_step_chart',
+            status: 'empty',
+            summary: 'No case',
+            overlay: { activeStepIndex: 1.5 },
+          },
+        ],
+      })
+    ).toBe(false)
   })
 })

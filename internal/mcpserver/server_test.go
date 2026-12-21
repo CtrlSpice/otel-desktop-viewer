@@ -2316,6 +2316,77 @@ func TestResolveServiceMapBoundedConcurrency(t *testing.T) {
 	assert.LessOrEqual(t, peak, int32(maxServiceMapConcurrency), "must bound connection discovery concurrency")
 }
 
+func TestResolvedBlocksOmitNilOverlay(t *testing.T) {
+	var (
+		traceOverlay     *TraceWaterfallOverlay
+		metricOverlay    *MetricChartOverlay
+		serviceOverlay   *ServiceMapOverlay
+		paretoOverlay    *EvalParetoOverlay
+		runTreeOverlay   *EvalRunTreeOverlay
+		stepChartOverlay *EvalStepChartOverlay
+	)
+	cases := []struct {
+		kind    BlockKind
+		overlay any
+	}{
+		{KindTraceWaterfall, optionalOverlay(traceOverlay)},
+		{KindMetricChart, optionalOverlay(metricOverlay)},
+		{KindServiceMap, optionalOverlay(serviceOverlay)},
+		{KindEvalPareto, optionalOverlay(paretoOverlay)},
+		{KindEvalRunTree, optionalOverlay(runTreeOverlay)},
+		{KindEvalStepChart, optionalOverlay(stepChartOverlay)},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			raw := mustJSON(t, ResolvedBlock{
+				ID:      "b1",
+				Kind:    tc.kind,
+				Status:  StatusEmpty,
+				Summary: "Empty",
+				Overlay: tc.overlay,
+			})
+			assert.NotContains(t, string(raw), `"overlay"`)
+		})
+	}
+
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "Pareto without overlay",
+		"blocks": [{"kind": "eval_pareto", "ref": {}}]
+	}`))
+	require.NoError(t, err)
+	resolved := NewResolver(&stubDataSource{}, nil, 0).Resolve(context.Background(), spec)
+	raw := mustJSON(t, resolved)
+	assert.NotContains(t, string(raw), `"overlay"`)
+}
+
+func TestAllToolsDeclareReadOnlyAnnotations(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(&stubDataSource{})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "ui-client", Version: "0.0.1"}, uiClientOptions())
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	toolsRes, err := clientSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, toolsRes.Tools, 7)
+	for _, tool := range toolsRes.Tools {
+		require.NotNil(t, tool.Annotations, "tool %s missing annotations", tool.Name)
+		assert.True(t, tool.Annotations.ReadOnlyHint, "tool %s must be read-only", tool.Name)
+		assert.True(t, tool.Annotations.IdempotentHint, "tool %s must be idempotent", tool.Name)
+		require.NotNil(t, tool.Annotations.DestructiveHint, "tool %s missing destructiveHint", tool.Name)
+		assert.False(t, *tool.Annotations.DestructiveHint, "tool %s must not be destructive", tool.Name)
+		require.NotNil(t, tool.Annotations.OpenWorldHint, "tool %s missing openWorldHint", tool.Name)
+		assert.False(t, *tool.Annotations.OpenWorldHint, "tool %s must be closed-world", tool.Name)
+	}
+}
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(v)

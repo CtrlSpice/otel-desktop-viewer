@@ -17,8 +17,9 @@
     isArrowFrameResponse,
     isEvalCaseInspectResult,
     isEvalStepInspectResult,
-    isResolvedIllustration,
     isSpanInspectResult,
+    isWireResolvedIllustration,
+    normalizeResolvedIllustration,
     type AttachedContextItem,
     type EvalCaseInspectResult,
     type EvalStepInspectResult,
@@ -146,9 +147,9 @@
         )
         return
       }
-      if (isResolvedIllustration(result.structuredContent)) {
+      if (isWireResolvedIllustration(result.structuredContent)) {
         toolError = ''
-        illustration = result.structuredContent
+        illustration = normalizeResolvedIllustration(result.structuredContent)
         activeTabIndex = 0
         return
       }
@@ -289,33 +290,50 @@
 
   function tabLabel(block: ResolvedBlock, index: number): string {
     if (block.title) return block.title
-    if (block.kind === 'metric_chart') {
-      return block.metricChart?.name || `Metric ${index + 1}`
+    if (block.status === 'ok') {
+      switch (block.kind) {
+        case 'metric_chart':
+          return block.metricChart.name || `Metric ${index + 1}`
+        case 'overview_bubble': {
+          const signal = block.overviewBubble.signal
+          if (signal === 'traces') return 'Traces overview'
+          if (signal === 'logs') return 'Logs overview'
+          if (signal === 'metrics') return 'Metrics overview'
+          return 'Telemetry overview'
+        }
+        case 'service_map':
+          return block.serviceMap.scopedService
+            ? `Service map (${block.serviceMap.scopedService})`
+            : 'Service map'
+        case 'eval_pareto': {
+          const datasets = block.evalPareto.datasets
+          if (datasets && datasets.length > 0) return datasets.join(', ')
+          return `Eval overview ${index + 1}`
+        }
+        case 'eval_run_tree':
+          return block.evalRunTree.baseRunId || `Eval run ${index + 1}`
+        case 'eval_step_chart':
+          return block.evalStepChart.caseId || `Eval steps ${index + 1}`
+        case 'trace_waterfall':
+          return `Trace ${index + 1}`
+      }
     }
-    if (block.kind === 'overview_bubble') {
-      const signal = block.overviewBubble?.signal
-      if (signal === 'traces') return 'Traces overview'
-      if (signal === 'logs') return 'Logs overview'
-      if (signal === 'metrics') return 'Metrics overview'
-      return 'Telemetry overview'
+    switch (block.kind) {
+      case 'metric_chart':
+        return `Metric ${index + 1}`
+      case 'overview_bubble':
+        return 'Telemetry overview'
+      case 'service_map':
+        return 'Service map'
+      case 'eval_pareto':
+        return `Eval overview ${index + 1}`
+      case 'eval_run_tree':
+        return `Eval run ${index + 1}`
+      case 'eval_step_chart':
+        return `Eval steps ${index + 1}`
+      case 'trace_waterfall':
+        return `Trace ${index + 1}`
     }
-    if (block.kind === 'service_map') {
-      return block.serviceMap?.scopedService
-        ? `Service map (${block.serviceMap.scopedService})`
-        : 'Service map'
-    }
-    if (block.kind === 'eval_pareto') {
-      const datasets = block.evalPareto?.datasets
-      if (datasets && datasets.length > 0) return datasets.join(', ')
-      return `Eval overview ${index + 1}`
-    }
-    if (block.kind === 'eval_run_tree') {
-      return block.evalRunTree?.baseRunId || `Eval run ${index + 1}`
-    }
-    if (block.kind === 'eval_step_chart') {
-      return block.evalStepChart?.caseId || `Eval steps ${index + 1}`
-    }
-    return `Trace ${index + 1}`
   }
 
   function resolvedBlockTitle(
@@ -432,7 +450,7 @@
               {block.notice}
             </p>
           {/if}
-          {#if block.kind === 'trace_waterfall' && block.traceWaterfall}
+          {#if block.kind === 'trace_waterfall'}
             <TraceWaterfallBlock
               data={block.traceWaterfall}
               overlay={block.overlay}
@@ -443,7 +461,7 @@
               onInspectSpan={inspectSpan}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'metric_chart' && block.metricChart}
+          {:else if block.kind === 'metric_chart'}
             <MetricChartBlock
               data={block.metricChart}
               overlay={block.overlay}
@@ -453,7 +471,7 @@
               onFetchArrowFrame={fetchArrowFrame}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'overview_bubble' && block.overviewBubble}
+          {:else if block.kind === 'overview_bubble'}
             <OverviewBubbleBlock
               blockId={block.id}
               data={block.overviewBubble}
@@ -462,7 +480,7 @@
               {attachedKeys}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'service_map' && block.serviceMap}
+          {:else if block.kind === 'service_map'}
             <ServiceMapBlock
               blockId={block.id}
               data={block.serviceMap}
@@ -472,7 +490,7 @@
               {attachedKeys}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'eval_pareto' && block.evalPareto}
+          {:else if block.kind === 'eval_pareto'}
             <EvalParetoBlock
               data={block.evalPareto}
               overlay={block.overlay}
@@ -482,7 +500,7 @@
               onFetchArrowFrame={fetchArrowFrame}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'eval_run_tree' && block.evalRunTree}
+          {:else if block.kind === 'eval_run_tree'}
             <EvalRunTreeBlock
               data={block.evalRunTree}
               overlay={block.overlay}
@@ -494,7 +512,7 @@
               onInspectEvalStep={inspectEvalStep}
               onToggleAttachContext={toggleAttachContext}
             />
-          {:else if block.kind === 'eval_step_chart' && block.evalStepChart}
+          {:else if block.kind === 'eval_step_chart'}
             <EvalStepChartBlock
               data={block.evalStepChart}
               overlay={block.overlay}

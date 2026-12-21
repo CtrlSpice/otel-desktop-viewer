@@ -118,6 +118,13 @@ func appendNotice(existing, addition string) string {
 	return existing + " " + addition
 }
 
+func optionalOverlay[T any](overlay *T) any {
+	if overlay == nil {
+		return nil
+	}
+	return overlay
+}
+
 func NewResolver(ds DataSource, cache *arrowCache, maxInlineBytes int) *Resolver {
 	if cache == nil {
 		cache = newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
@@ -186,7 +193,7 @@ func (r *Resolver) resolveTraceWaterfall(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.TraceOverlay,
+		Overlay: optionalOverlay(spec.TraceOverlay),
 	}
 
 	traceBytes, _, err := r.ds.ReadArrow(ctx, "getTraceView", []any{ref.TraceID})
@@ -287,7 +294,7 @@ func (r *Resolver) resolveMetricChart(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.MetricOverlay,
+		Overlay: optionalOverlay(spec.MetricOverlay),
 	}
 
 	metaRaw, err := r.ds.CallRPC(ctx, "getMetric", []any{ref.MetricRef})
@@ -539,7 +546,7 @@ func (r *Resolver) resolveEvalPareto(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.EvalParetoOverlay,
+		Overlay: optionalOverlay(spec.EvalParetoOverlay),
 	}
 
 	var startParam, endParam, datasetsParam any
@@ -625,7 +632,7 @@ func (r *Resolver) resolveEvalRunTree(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.EvalRunTreeOverlay,
+		Overlay: optionalOverlay(spec.EvalRunTreeOverlay),
 	}
 
 	baseBytes, baseRows, err := r.ds.ReadArrow(ctx, "getEvalRunView", []any{ref.BaseRunID, nil})
@@ -737,7 +744,7 @@ func (r *Resolver) resolveEvalStepChart(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.EvalStepChartOverlay,
+		Overlay: optionalOverlay(spec.EvalStepChartOverlay),
 	}
 
 	caseBytes, numRows, err := r.ds.ReadArrow(ctx, "getEvalCase", []any{ref.RunIDs, ref.CaseID})
@@ -1185,7 +1192,7 @@ func (r *Resolver) resolveServiceMap(
 		Title:   spec.Title,
 		Note:    spec.Note,
 		Tone:    spec.Tone,
-		Overlay: spec.ServiceMapOverlay,
+		Overlay: optionalOverlay(spec.ServiceMapOverlay),
 		Status:  StatusOK,
 	}
 

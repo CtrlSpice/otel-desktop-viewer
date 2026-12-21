@@ -190,29 +190,66 @@ export type EvalStepInspectResult = {
   stepHandleId?: string
 }
 
-export interface ResolvedBlock {
+type ResolvedBlockBase = {
   id: string
-  kind: BlockKind
   title?: string
   note?: string
   tone?: Tone
-  status: BlockStatus
   notice?: string
   summary: string
-  overlay?: TraceWaterfallOverlay &
-    MetricChartOverlay &
-    ServiceMapOverlay &
-    EvalParetoOverlay &
-    EvalRunTreeOverlay &
-    EvalStepChartOverlay
-  traceWaterfall?: TraceWaterfallBlockData
-  metricChart?: MetricChartBlockData
-  overviewBubble?: OverviewBubbleBlockData
-  serviceMap?: ServiceMapBlockData
-  evalPareto?: EvalParetoBlockData
-  evalRunTree?: EvalRunTreeBlockData
-  evalStepChart?: EvalStepChartBlockData
 }
+
+export type NonOkBlockStatus = 'empty' | 'truncated' | 'error'
+
+export type NonOkResolvedBlock = ResolvedBlockBase & {
+  kind: BlockKind
+  status: NonOkBlockStatus
+}
+
+export type OkResolvedBlock =
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'trace_waterfall'
+      traceWaterfall: TraceWaterfallBlockData
+      overlay?: TraceWaterfallOverlay
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'metric_chart'
+      metricChart: MetricChartBlockData
+      overlay?: MetricChartOverlay
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'overview_bubble'
+      overviewBubble: OverviewBubbleBlockData
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'service_map'
+      serviceMap: ServiceMapBlockData
+      overlay?: ServiceMapOverlay
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_pareto'
+      evalPareto: EvalParetoBlockData
+      overlay?: EvalParetoOverlay
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_run_tree'
+      evalRunTree: EvalRunTreeBlockData
+      overlay?: EvalRunTreeOverlay
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_step_chart'
+      evalStepChart: EvalStepChartBlockData
+      overlay?: EvalStepChartOverlay
+    })
+
+export type ResolvedBlock = OkResolvedBlock | NonOkResolvedBlock
 
 export interface ResolvedIllustration {
   version: number
@@ -421,13 +458,6 @@ function isOptionalFiniteNumber(value: unknown): value is number | undefined {
   )
 }
 
-function isOptionalFiniteInteger(value: unknown): value is number | undefined {
-  return (
-    value === undefined ||
-    (typeof value === 'number' && Number.isInteger(value))
-  )
-}
-
 function isBlockStatus(value: unknown): value is BlockStatus {
   return (
     value === 'ok' ||
@@ -490,116 +520,205 @@ function isEvalStepChartOverlayMetric(
   return value === 'tokens' || value === 'cost'
 }
 
-function isValidBlockOverlay(
-  kind: BlockKind,
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isFiniteInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value)
+}
+
+function isNonArrayObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+type WireOverlay<T> = T | null | undefined
+
+type WireResolvedBlock =
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'trace_waterfall'
+      traceWaterfall: TraceWaterfallBlockData
+      overlay?: WireOverlay<TraceWaterfallOverlay>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'metric_chart'
+      metricChart: MetricChartBlockData
+      overlay?: WireOverlay<MetricChartOverlay>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'overview_bubble'
+      overviewBubble: OverviewBubbleBlockData
+      overlay?: WireOverlay<object>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'service_map'
+      serviceMap: ServiceMapBlockData
+      overlay?: WireOverlay<ServiceMapOverlay>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_pareto'
+      evalPareto: EvalParetoBlockData
+      overlay?: WireOverlay<EvalParetoOverlay>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_run_tree'
+      evalRunTree: EvalRunTreeBlockData
+      overlay?: WireOverlay<EvalRunTreeOverlay>
+    })
+  | (ResolvedBlockBase & {
+      status: 'ok'
+      kind: 'eval_step_chart'
+      evalStepChart: EvalStepChartBlockData
+      overlay?: WireOverlay<EvalStepChartOverlay>
+    })
+  | (ResolvedBlockBase & {
+      kind: BlockKind
+      status: NonOkBlockStatus
+      overlay?: WireOverlay<object>
+    })
+
+export type WireResolvedIllustration = {
+  version: number
+  title: string
+  mode: PresentationMode
+  blocks: WireResolvedBlock[]
+}
+
+function isValidTraceWaterfallOverlay(
   value: unknown
-): value is ResolvedBlock['overlay'] {
-  if (value === undefined) return true
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+): value is WireOverlay<TraceWaterfallOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if ('focusSpanId' in value && !isOptionalString(value.focusSpanId)) {
     return false
   }
-  switch (kind) {
-    case 'trace_waterfall':
-      if ('focusSpanId' in value && !isOptionalString(value.focusSpanId)) {
-        return false
-      }
-      if (
-        'highlightSpanIds' in value &&
-        !isOptionalStringArray(value.highlightSpanIds)
-      ) {
-        return false
-      }
-      if ('fields' in value && !isOptionalStringArray(value.fields)) {
-        return false
-      }
-      return true
-    case 'metric_chart':
-      if (
-        'view' in value &&
-        value.view !== undefined &&
-        !isMetricChartViewMode(value.view)
-      ) {
-        return false
-      }
-      return true
-    case 'overview_bubble':
-      return true
-    case 'service_map':
-      if ('focusService' in value && !isOptionalString(value.focusService)) {
-        return false
-      }
-      if (
-        'orientation' in value &&
-        value.orientation !== undefined &&
-        !isServiceMapOrientation(value.orientation)
-      ) {
-        return false
-      }
-      return true
-    case 'eval_pareto':
-      if (
-        'yMetric' in value &&
-        value.yMetric !== undefined &&
-        !isEvalParetoYMetric(value.yMetric)
-      ) {
-        return false
-      }
-      if (
-        'xMetric' in value &&
-        value.xMetric !== undefined &&
-        !isEvalParetoXMetric(value.xMetric)
-      ) {
-        return false
-      }
-      if (
-        'xScaleMode' in value &&
-        value.xScaleMode !== undefined &&
-        !isEvalParetoXScaleMode(value.xScaleMode)
-      ) {
-        return false
-      }
-      if (
-        'highlightRunIds' in value &&
-        !isOptionalStringArray(value.highlightRunIds)
-      ) {
-        return false
-      }
-      if ('baseRunId' in value && !isOptionalString(value.baseRunId)) {
-        return false
-      }
-      return true
-    case 'eval_run_tree':
-      if ('failedOnly' in value && !isOptionalBoolean(value.failedOnly)) {
-        return false
-      }
-      if (
-        'outcomes' in value &&
-        value.outcomes !== undefined &&
-        (!Array.isArray(value.outcomes) ||
-          !value.outcomes.every(isEvalRunTreeOutcome))
-      ) {
-        return false
-      }
-      if ('focusCaseId' in value && !isOptionalString(value.focusCaseId)) {
-        return false
-      }
-      return true
-    case 'eval_step_chart':
-      if (
-        'metric' in value &&
-        value.metric !== undefined &&
-        !isEvalStepChartOverlayMetric(value.metric)
-      ) {
-        return false
-      }
-      if (
-        'activeStepIndex' in value &&
-        !isOptionalFiniteInteger(value.activeStepIndex)
-      ) {
-        return false
-      }
-      return true
+  if (
+    'highlightSpanIds' in value &&
+    !isOptionalStringArray(value.highlightSpanIds)
+  ) {
+    return false
   }
+  if ('fields' in value && !isOptionalStringArray(value.fields)) return false
+  return true
+}
+
+function isValidMetricChartOverlay(
+  value: unknown
+): value is WireOverlay<MetricChartOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if (
+    'view' in value &&
+    value.view !== undefined &&
+    !isMetricChartViewMode(value.view)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isValidServiceMapOverlay(
+  value: unknown
+): value is WireOverlay<ServiceMapOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if ('focusService' in value && !isOptionalString(value.focusService)) {
+    return false
+  }
+  if (
+    'orientation' in value &&
+    value.orientation !== undefined &&
+    !isServiceMapOrientation(value.orientation)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isValidEvalParetoOverlay(
+  value: unknown
+): value is WireOverlay<EvalParetoOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if (
+    'yMetric' in value &&
+    value.yMetric !== undefined &&
+    !isEvalParetoYMetric(value.yMetric)
+  ) {
+    return false
+  }
+  if (
+    'xMetric' in value &&
+    value.xMetric !== undefined &&
+    !isEvalParetoXMetric(value.xMetric)
+  ) {
+    return false
+  }
+  if (
+    'xScaleMode' in value &&
+    value.xScaleMode !== undefined &&
+    !isEvalParetoXScaleMode(value.xScaleMode)
+  ) {
+    return false
+  }
+  if (
+    'highlightRunIds' in value &&
+    !isOptionalStringArray(value.highlightRunIds)
+  ) {
+    return false
+  }
+  if ('baseRunId' in value && !isOptionalString(value.baseRunId)) return false
+  return true
+}
+
+function isValidEvalRunTreeOverlay(
+  value: unknown
+): value is WireOverlay<EvalRunTreeOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if ('failedOnly' in value && !isOptionalBoolean(value.failedOnly)) {
+    return false
+  }
+  if (
+    'outcomes' in value &&
+    value.outcomes !== undefined &&
+    (!Array.isArray(value.outcomes) ||
+      !value.outcomes.every(isEvalRunTreeOutcome))
+  ) {
+    return false
+  }
+  if ('focusCaseId' in value && !isOptionalString(value.focusCaseId)) {
+    return false
+  }
+  return true
+}
+
+function isValidEvalStepChartOverlay(
+  value: unknown
+): value is WireOverlay<EvalStepChartOverlay> {
+  if (value === undefined || value === null) return true
+  if (!isNonArrayObject(value)) return false
+  if (
+    'metric' in value &&
+    value.metric !== undefined &&
+    !isEvalStepChartOverlayMetric(value.metric)
+  ) {
+    return false
+  }
+  if (
+    'activeStepIndex' in value &&
+    value.activeStepIndex !== undefined &&
+    !isFiniteInteger(value.activeStepIndex)
+  ) {
+    return false
+  }
+  return true
 }
 
 function isValidMetricChartData(value: unknown): value is MetricChartBlockData {
@@ -934,8 +1053,20 @@ function isValidServiceMapData(value: unknown): value is ServiceMapBlockData {
   return true
 }
 
-function isResolvedBlock(value: unknown): value is ResolvedBlock {
-  if (typeof value !== 'object' || value === null) return false
+function isBlockKind(value: unknown): value is BlockKind {
+  return (
+    value === 'trace_waterfall' ||
+    value === 'metric_chart' ||
+    value === 'overview_bubble' ||
+    value === 'service_map' ||
+    value === 'eval_pareto' ||
+    value === 'eval_run_tree' ||
+    value === 'eval_step_chart'
+  )
+}
+
+function isWireResolvedBlock(value: unknown): value is WireResolvedBlock {
+  if (!isNonArrayObject(value)) return false
   if (
     !('id' in value) ||
     !('kind' in value) ||
@@ -945,9 +1076,10 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
     return false
   }
   if (
-    typeof value.id !== 'string' ||
+    !isString(value.id) ||
+    !isBlockKind(value.kind) ||
     !isBlockStatus(value.status) ||
-    typeof value.summary !== 'string'
+    !isString(value.summary)
   ) {
     return false
   }
@@ -955,77 +1087,70 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   if ('note' in value && !isOptionalString(value.note)) return false
   if ('notice' in value && !isOptionalString(value.notice)) return false
   if ('tone' in value && !isOptionalTone(value.tone)) return false
-  if (
-    value.kind !== 'trace_waterfall' &&
-    value.kind !== 'metric_chart' &&
-    value.kind !== 'overview_bubble' &&
-    value.kind !== 'service_map' &&
-    value.kind !== 'eval_pareto' &&
-    value.kind !== 'eval_run_tree' &&
-    value.kind !== 'eval_step_chart'
-  ) {
-    return false
-  }
-  if ('overlay' in value && !isValidBlockOverlay(value.kind, value.overlay)) {
-    return false
-  }
-  if (value.kind === 'metric_chart' && value.status === 'ok') {
-    if (
-      !('metricChart' in value) ||
-      !isValidMetricChartData(value.metricChart)
-    ) {
-      return false
+  if ('overlay' in value) {
+    switch (value.kind) {
+      case 'trace_waterfall':
+        if (!isValidTraceWaterfallOverlay(value.overlay)) return false
+        break
+      case 'metric_chart':
+        if (!isValidMetricChartOverlay(value.overlay)) return false
+        break
+      case 'overview_bubble':
+        if (
+          value.overlay !== undefined &&
+          value.overlay !== null &&
+          !isNonArrayObject(value.overlay)
+        ) {
+          return false
+        }
+        break
+      case 'service_map':
+        if (!isValidServiceMapOverlay(value.overlay)) return false
+        break
+      case 'eval_pareto':
+        if (!isValidEvalParetoOverlay(value.overlay)) return false
+        break
+      case 'eval_run_tree':
+        if (!isValidEvalRunTreeOverlay(value.overlay)) return false
+        break
+      case 'eval_step_chart':
+        if (!isValidEvalStepChartOverlay(value.overlay)) return false
+        break
     }
   }
-  if (value.kind === 'trace_waterfall' && value.status === 'ok') {
-    if (
-      !('traceWaterfall' in value) ||
-      !isValidTraceWaterfallData(value.traceWaterfall)
-    ) {
-      return false
-    }
+  if (value.status !== 'ok') return true
+
+  switch (value.kind) {
+    case 'trace_waterfall':
+      return (
+        'traceWaterfall' in value &&
+        isValidTraceWaterfallData(value.traceWaterfall)
+      )
+    case 'metric_chart':
+      return 'metricChart' in value && isValidMetricChartData(value.metricChart)
+    case 'overview_bubble':
+      return (
+        'overviewBubble' in value &&
+        isValidOverviewBubbleData(value.overviewBubble)
+      )
+    case 'service_map':
+      return 'serviceMap' in value && isValidServiceMapData(value.serviceMap)
+    case 'eval_pareto':
+      return 'evalPareto' in value && isValidEvalParetoData(value.evalPareto)
+    case 'eval_run_tree':
+      return 'evalRunTree' in value && isValidEvalRunTreeData(value.evalRunTree)
+    case 'eval_step_chart':
+      return (
+        'evalStepChart' in value &&
+        isValidEvalStepChartData(value.evalStepChart)
+      )
   }
-  if (value.kind === 'overview_bubble' && value.status === 'ok') {
-    if (
-      !('overviewBubble' in value) ||
-      !isValidOverviewBubbleData(value.overviewBubble)
-    ) {
-      return false
-    }
-  }
-  if (value.kind === 'service_map' && value.status === 'ok') {
-    if (!('serviceMap' in value) || !isValidServiceMapData(value.serviceMap)) {
-      return false
-    }
-  }
-  if (value.kind === 'eval_pareto' && value.status === 'ok') {
-    if (!('evalPareto' in value) || !isValidEvalParetoData(value.evalPareto)) {
-      return false
-    }
-  }
-  if (value.kind === 'eval_run_tree' && value.status === 'ok') {
-    if (
-      !('evalRunTree' in value) ||
-      !isValidEvalRunTreeData(value.evalRunTree)
-    ) {
-      return false
-    }
-  }
-  if (value.kind === 'eval_step_chart' && value.status === 'ok') {
-    if (
-      !('evalStepChart' in value) ||
-      !isValidEvalStepChartData(value.evalStepChart)
-    ) {
-      return false
-    }
-  }
-  return true
 }
 
-export function isResolvedIllustration(
+export function isWireResolvedIllustration(
   value: unknown
-): value is ResolvedIllustration {
-  if (typeof value !== 'object' || value === null) return false
+): value is WireResolvedIllustration {
+  if (!isNonArrayObject(value)) return false
   if (
     !('version' in value) ||
     !('title' in value) ||
@@ -1034,15 +1159,143 @@ export function isResolvedIllustration(
   ) {
     return false
   }
-  const version = value.version
-  const title = value.title
-  const mode = value.mode
-  const blocks = value.blocks
   return (
-    typeof version === 'number' &&
-    typeof title === 'string' &&
-    (mode === 'stack' || mode === 'tabs') &&
-    Array.isArray(blocks) &&
-    blocks.every(isResolvedBlock)
+    isFiniteNumber(value.version) &&
+    isString(value.title) &&
+    (value.mode === 'stack' || value.mode === 'tabs') &&
+    Array.isArray(value.blocks) &&
+    value.blocks.every(isWireResolvedBlock)
   )
+}
+
+function normalizeBlockBase(wire: ResolvedBlockBase): ResolvedBlockBase {
+  const base: ResolvedBlockBase = { id: wire.id, summary: wire.summary }
+  if (wire.title !== undefined) base.title = wire.title
+  if (wire.note !== undefined) base.note = wire.note
+  if (wire.notice !== undefined) base.notice = wire.notice
+  if (wire.tone !== undefined) base.tone = wire.tone
+  return base
+}
+
+function normalizeResolvedBlock(wire: WireResolvedBlock): ResolvedBlock {
+  const base = normalizeBlockBase(wire)
+  if (wire.status !== 'ok') {
+    return { ...base, kind: wire.kind, status: wire.status }
+  }
+  switch (wire.kind) {
+    case 'trace_waterfall':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'trace_waterfall',
+            traceWaterfall: wire.traceWaterfall,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'trace_waterfall',
+            traceWaterfall: wire.traceWaterfall,
+          }
+    case 'metric_chart':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'metric_chart',
+            metricChart: wire.metricChart,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'metric_chart',
+            metricChart: wire.metricChart,
+          }
+    case 'overview_bubble':
+      return {
+        ...base,
+        status: 'ok',
+        kind: 'overview_bubble',
+        overviewBubble: wire.overviewBubble,
+      }
+    case 'service_map':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'service_map',
+            serviceMap: wire.serviceMap,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'service_map',
+            serviceMap: wire.serviceMap,
+          }
+    case 'eval_pareto':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'eval_pareto',
+            evalPareto: wire.evalPareto,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'eval_pareto',
+            evalPareto: wire.evalPareto,
+          }
+    case 'eval_run_tree':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'eval_run_tree',
+            evalRunTree: wire.evalRunTree,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'eval_run_tree',
+            evalRunTree: wire.evalRunTree,
+          }
+    case 'eval_step_chart':
+      return wire.overlay
+        ? {
+            ...base,
+            status: 'ok',
+            kind: 'eval_step_chart',
+            evalStepChart: wire.evalStepChart,
+            overlay: wire.overlay,
+          }
+        : {
+            ...base,
+            status: 'ok',
+            kind: 'eval_step_chart',
+            evalStepChart: wire.evalStepChart,
+          }
+  }
+}
+
+export function normalizeResolvedIllustration(
+  wire: WireResolvedIllustration
+): ResolvedIllustration {
+  return {
+    version: wire.version,
+    title: wire.title,
+    mode: wire.mode,
+    blocks: wire.blocks.map(normalizeResolvedBlock),
+  }
+}
+
+export function isResolvedIllustration(
+  value: unknown
+): value is ResolvedIllustration {
+  return isWireResolvedIllustration(value)
 }
