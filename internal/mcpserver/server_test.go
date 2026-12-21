@@ -1651,7 +1651,7 @@ func TestOverviewBubbleAndServiceMapBlocks(t *testing.T) {
 
 func TestAllBlockKindsDocumentedInGuides(t *testing.T) {
 	irGuide := IRGuide()
-	mcpSkillBytes, err := os.ReadFile(filepath.Join("..", "..", "plugins", "otel", "skills", "otel", "SKILL.md"))
+	mcpSkillBytes, err := os.ReadFile(filepath.Join("..", "..", "plugins", "otel-desktop-viewer", "skills", "otel", "SKILL.md"))
 	require.NoError(t, err)
 	mcpSkill := string(mcpSkillBytes)
 
@@ -1666,7 +1666,7 @@ func TestAllBlockKindsDocumentedInGuides(t *testing.T) {
 	}
 	for _, kind := range kinds {
 		assert.Contains(t, irGuide, string(kind), "ir_guide.md must document %s", kind)
-		assert.Contains(t, mcpSkill, string(kind), "plugins/otel/skills/otel/SKILL.md must document %s", kind)
+		assert.Contains(t, mcpSkill, string(kind), "plugins/otel-desktop-viewer/skills/otel/SKILL.md must document %s", kind)
 	}
 	assert.NotContains(t, irGuide, "\u2014")
 	assert.NotContains(t, mcpSkill, "\u2014")

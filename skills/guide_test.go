@@ -38,7 +38,7 @@ func TestGeneratedSkillsStayInSync(t *testing.T) {
 		diskContent := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
 		assert.Equal(t, expected.Content, diskContent, "%s is out of date, run 'make generate-skills'", expected.Path)
 		assert.NotContains(t, expected.Content, "\u2014", "%s must not contain em dashes", expected.Path)
-		if strings.HasPrefix(expected.Path, "plugins/otel/") {
+		if strings.HasPrefix(expected.Path, "plugins/otel-desktop-viewer/") {
 			assert.NotContains(t, expected.Content, "otel-desktop-viewer ", "%s must not contain CLI invocations", expected.Path)
 		}
 	}

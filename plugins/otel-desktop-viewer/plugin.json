@@ -1,12 +1,12 @@
 {
-  "name": "otel",
+  "name": "otel-desktop-viewer",
   "displayName": "OTel Desktop Viewer",
-  "description": "Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs, and render interactive waterfalls inline in chat with OTel Desktop Viewer.",
+  "description": "Query local OpenTelemetry traces, logs, metrics, and evals, and draw interactive service maps, waterfalls, and charts inline in chat.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/CtrlSpice/otel-desktop-viewer",
   "repository": "https://github.com/CtrlSpice/otel-desktop-viewer",
   "suggestedPrompts": [
-    "Show the slowest failing traces from the last hour and illustrate the bottleneck",
+    "Show the slowest failing traces from the last hour and draw the bottleneck",
     "Summarize error rates and latency across services in this session",
     "Compare the latest evaluation runs and surface the hardest failing cases"
   ]

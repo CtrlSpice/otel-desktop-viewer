@@ -13,8 +13,8 @@ type GeneratedFile struct {
 
 const (
 	CLISkillPath     = "skills/otel-desktop-viewer/SKILL.md"
-	MCPSkillPath     = "plugins/otel/skills/otel/SKILL.md"
-	MCPReferencePath = "plugins/otel/skills/otel/references/sql-and-evals.md"
+	MCPSkillPath     = "plugins/otel-desktop-viewer/skills/otel/SKILL.md"
+	MCPReferencePath = "plugins/otel-desktop-viewer/skills/otel/references/sql-and-evals.md"
 )
 
 const sharedTablesMarkdown = `| Table | Timestamp | Joins and gotchas |
