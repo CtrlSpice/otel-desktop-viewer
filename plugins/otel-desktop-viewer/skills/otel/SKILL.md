@@ -15,7 +15,7 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 Run one read-only DuckDB `SELECT`, `SHOW`, or `DESCRIBE` statement per call (default limit 25, max 500, 10s timeout, 64 KiB cap).
 
 - Core tables: `spans`, `logs`, `metrics`, `metric_series`, `metric_datapoints`, `events`, `links`, `exemplars`.
-- Eval tables: `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`.
+- Eval tables: `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`, `eval_tags`, `eval_notes`.
 - Wire IDs: `trace_id_wire(trace_id)` and `span_id_wire(span_id)`.
 - VARIANT attributes and `logs.body`: `otel_value_text(attributes['key'])`, `json_keys(attributes::json)`, `try_cast(otel_value_text(col) as double)`.
 - Timestamps (`ubigint` ns): `epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint` and `to_timestamp(ts / 1e9)`.

@@ -313,7 +313,7 @@ func queryErrorHint(statement string, err error) string {
 		return "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
-		return "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps."
+		return "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes."
 	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Scalar Function") {
 		if strings.Contains(msg, "parent_span_id_wire") {

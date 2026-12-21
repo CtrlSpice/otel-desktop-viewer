@@ -64,3 +64,5 @@ Imported runs span all stored time (not in-flight). Columns `input`, `output`, `
 | `eval_results` | `experiment_id`, `id`, `case_id`, `repeat_index`, `status`, `error_message`, `output`, `duration`, `total_tokens`, `cost` |
 | `eval_grades` | `experiment_id`, `target_kind`, `result_id`, `case_id`, `name`, `grader`, `passed`, `score`, `explanation` |
 | `eval_steps` | `experiment_id`, `result_id`, `case_id`, `id`, `parent_step_id`, `step_order`, `kind`, `name`, `status`, `total_tokens`, `cost` |
+| `eval_tags` | `scope_kind` (`'experiment'` or `'case'`), `evaluation`, `scope_key`, `tag`, `created_at` |
+| `eval_notes` | `scope_kind` (`'experiment'` or `'case'`), `evaluation`, `scope_key`, `note`, `updated_at` |

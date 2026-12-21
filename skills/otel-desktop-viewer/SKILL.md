@@ -78,7 +78,7 @@ otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
 otel-desktop-viewer eval --step <step-id>
 ```
 
-For custom subsets, exclusions, or rollups, use `eval <run-id> --json` or `query` over `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps` (`query 'describe <table>'`).
+For custom subsets, exclusions, or rollups, use `eval <run-id> --json` or `query` over `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`, `eval_tags`, `eval_notes` (`query 'describe <table>'`).
 
 `import <path>` accepts bare-row or envelope JSON/JSONL, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect `.eval`/SQLite/JSON, and Harbor directories or trial/trajectory JSON.
 
