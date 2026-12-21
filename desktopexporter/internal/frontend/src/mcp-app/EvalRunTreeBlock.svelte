@@ -139,7 +139,7 @@
 
   $effect(() => {
     const next = widthTier
-    if (next === appliedWidthTier) return
+    if (next === 'unknown' || next === appliedWidthTier) return
     appliedWidthTier = next
     disabledDefaultColumnIDs.clear()
     if (next === 'narrow') {

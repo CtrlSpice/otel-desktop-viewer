@@ -99,6 +99,8 @@
     /** Metric unit for bucket-bound y-axis labelling (e.g. "ms"). */
     unit?: string
     onClearSelection?: () => void
+    /** When true, displayed quantile overlays stay bright with no per-quantile dim/lit toggle. */
+    alwaysEmphasizeQuantiles?: boolean
   }
 
   let {
@@ -110,8 +112,10 @@
     plotPaddingBottom = fallbackPadding.bottom,
     unit = '',
     onClearSelection,
+    alwaysEmphasizeQuantiles = false,
   }: Props = $props()
 
+  const keyboardSurfaceID = `${blobClipPrefix}-keyboard-surface`
   let plotAreaHeight = $state(0)
   let chartContext = $state<
     ChartState<HeatmapDatum, ScaleBand<string>, ScaleBand<string>> | undefined
@@ -293,9 +297,7 @@
   function dismissSelection() {
     selectedCellKey = null
     onClearSelection?.()
-    document
-      .getElementById('metric-heatmap-keyboard-surface')
-      ?.focus({ preventScroll: true })
+    document.getElementById(keyboardSurfaceID)?.focus({ preventScroll: true })
   }
 
   let keyboardReadout = $derived.by((): string => {
@@ -743,9 +745,8 @@
                     <path
                       d={quantile.path}
                       class="heatmap-quantile-channel"
-                      class:chart-overlay--emphasized={emphasis.has(
-                        quantile.key
-                      )}
+                      class:chart-overlay--emphasized={alwaysEmphasizeQuantiles ||
+                        emphasis.has(quantile.key)}
                       fill="none"
                       stroke="black"
                       stroke-linecap="round"
@@ -926,7 +927,8 @@
               <g class="heatmap-quantile-overlays" aria-hidden="true">
                 {#each quantilePaths as quantile (quantile.key)}
                   <g
-                    class:chart-overlay--emphasized={emphasis.has(quantile.key)}
+                    class:chart-overlay--emphasized={alwaysEmphasizeQuantiles ||
+                      emphasis.has(quantile.key)}
                   >
                     <path d={quantile.path} class="quantile-line-backing" />
                     <path
@@ -1041,11 +1043,17 @@
                 class="chart-selection-legend__dot"
                 style:--color={histogramQuantileColor(quantile.key)}
               ></span>
-              <ChartOverlayLabel
-                label={quantile.label}
-                active={emphasis.has(quantile.key)}
-                onclick={() => emphasis.toggle(quantile.key)}
-              />
+              {#if alwaysEmphasizeQuantiles}
+                <span class="heatmap-quantile-label__text">
+                  {quantile.label}
+                </span>
+              {:else}
+                <ChartOverlayLabel
+                  label={quantile.label}
+                  active={emphasis.has(quantile.key)}
+                  onclick={() => emphasis.toggle(quantile.key)}
+                />
+              {/if}
             </div>
           {/each}
         </div>
@@ -1110,7 +1118,7 @@
         </ChartSticky>
       {/if}
       <ChartKeyboardSurface
-        id="metric-heatmap-keyboard-surface"
+        id={keyboardSurfaceID}
         label="Histogram heatmap"
         roleDescription="interactive heatmap"
         instructions={keyboardInstructions}
@@ -1143,6 +1151,10 @@
   .heatmap-quantile-label {
     @apply pointer-events-none absolute z-[2] inline-flex items-center gap-1.5;
     transform: translateY(-50%);
+  }
+
+  .heatmap-quantile-label__text {
+    @apply font-normal text-base-content;
   }
 
   .heatmap-hover-cell {

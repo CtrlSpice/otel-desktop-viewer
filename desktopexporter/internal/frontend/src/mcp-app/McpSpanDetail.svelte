@@ -22,6 +22,7 @@
     type DetailPropertyAttachPayload,
   } from '@/components/shared/Detail/detail-property-attach-context'
   import { attributeValueCopy } from '@/components/shared/Detail/detail-value'
+  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
   import UnavailableTelemetryReference from '@/components/shared/Detail/UnavailableTelemetryReference.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
@@ -528,6 +529,106 @@
     }
     onToggleAttach(key, label, lines.join('\n'))
   }
+
+  function eventCardContextKey(event: EventData, index: number): string {
+    return `span-event:${summarySpan.traceId}:${summarySpan.spanId}:${index}:${event.timestamp.toString()}:${event.name}`
+  }
+
+  function handleToggleAttachEvent(event: EventData, index: number) {
+    const key = eventCardContextKey(event, index)
+    const eventName = event.name || `event ${index + 1}`
+    const spanTitle = summarySpan.name.trim() || summarySpan.spanId
+    const serviceSuffix = serviceName ? ` (${serviceName})` : ''
+    const label = `${spanTitle} · ${eventName}`
+    const lines = [
+      `Event: ${eventName} (#${index + 1})`,
+      `timeUnixNano: ${event.timestamp.toString()} (${formatTimestamp(event.timestamp, activeTimezone, 'milliseconds')})`,
+      `Span: ${spanTitle}${serviceSuffix}`,
+      `traceId: ${summarySpan.traceId}`,
+      `spanId: ${summarySpan.spanId}`,
+    ]
+    for (const attr of event.attributes) {
+      lines.push(`${attr.key}=${attributeValueCopy(attr.value)}`)
+    }
+    if (event.droppedAttributesCount > 0) {
+      lines.push(`droppedAttributesCount: ${event.droppedAttributesCount}`)
+    }
+    onToggleAttach(key, label, lines.join('\n'))
+  }
+
+  function logCardContextKey(log: TraceLogSummary): string {
+    return `span-log:${log.logRef}`
+  }
+
+  function handleToggleAttachLog(log: TraceLogSummary) {
+    const key = logCardContextKey(log)
+    const severityDisplay = log.severityText
+      ? `${log.severityNumber} (${log.severityText})`
+      : String(log.severityNumber)
+    const title = log.eventName.trim() || log.serviceName.trim() || 'Log'
+    const label = log.severityText ? `${title} (${log.severityText})` : title
+    const lines = [
+      `Log: ${title}`,
+      `logRef: ${log.logRef}`,
+      `timeUnixNano: ${log.timestamp.toString()} (${formatTimestamp(log.timestamp, activeTimezone, 'milliseconds')})`,
+      `severity: ${severityDisplay}`,
+    ]
+    if (log.serviceName) {
+      lines.push(`service.name: ${log.serviceName}`)
+    }
+    if (log.eventName) {
+      lines.push(`eventName: ${log.eventName}`)
+    }
+    if (log.bodyPreview) {
+      lines.push(`bodyPreview: ${log.bodyPreview}`)
+    }
+    lines.push(`traceId: ${summarySpan.traceId}`)
+    lines.push(`spanId: ${log.spanId || summarySpan.spanId}`)
+    onToggleAttach(key, label, lines.join('\n'))
+  }
+
+  function linkCardContextKey(link: LinkData, index: number): string {
+    return `span-link:${summarySpan.traceId}:${summarySpan.spanId}:${index}:${link.traceId ?? ''}:${link.spanId ?? ''}`
+  }
+
+  function handleToggleAttachLink(link: LinkData, index: number) {
+    const key = linkCardContextKey(link, index)
+    const targetLabel = linkLabel(link)
+    const spanTitle = summarySpan.name.trim() || summarySpan.spanId
+    const serviceSuffix = serviceName ? ` (${serviceName})` : ''
+    const label = `Link · ${targetLabel}`
+    const lines = [
+      `Link (#${index + 1}): ${targetLabel}`,
+      `source.span: ${spanTitle}${serviceSuffix}`,
+      `source.traceId: ${summarySpan.traceId}`,
+      `source.spanId: ${summarySpan.spanId}`,
+      `target.traceId: ${link.traceId ?? 'null'}`,
+      `target.spanId: ${link.spanId ?? 'null'}`,
+    ]
+    if (link.summary?.target) {
+      if (link.summary.target.name.trim()) {
+        lines.push(`target.name: ${link.summary.target.name.trim()}`)
+      }
+      if (link.summary.target.serviceName.trim()) {
+        lines.push(
+          `target.service.name: ${link.summary.target.serviceName.trim()}`
+        )
+      }
+    }
+    if (link.traceState) {
+      lines.push(`traceState: ${link.traceState}`)
+    }
+    if (link.flags > 0) {
+      lines.push(`flags: ${link.flags}`)
+    }
+    for (const attr of link.attributes) {
+      lines.push(`${attr.key}=${attributeValueCopy(attr.value)}`)
+    }
+    if (link.droppedAttributesCount > 0) {
+      lines.push(`droppedAttributesCount: ${link.droppedAttributesCount}`)
+    }
+    onToggleAttach(key, label, lines.join('\n'))
+  }
 </script>
 
 {#snippet spanIcon()}
@@ -557,6 +658,46 @@
     strokeWidth={1.5}
     aria-hidden="true"
   />
+{/snippet}
+
+{#snippet cardAttachButton(
+  attached: boolean,
+  ariaLabel: string,
+  onToggle: () => void
+)}
+  <button
+    type="button"
+    class="header-icon-button mcp-card-attach-btn"
+    class:mcp-attach-btn--active={attached}
+    aria-pressed={attached}
+    aria-label={ariaLabel}
+    use:floatingTooltip={attached ? 'Remove from chat' : 'Add to chat'}
+    onclick={e => {
+      e.stopPropagation()
+      onToggle()
+    }}
+  >
+    <HugeiconsIcon
+      icon={BubbleChatAddIcon}
+      altIcon={BubbleChatDoneIcon}
+      showAlt={attached}
+      size={16}
+      strokeWidth={1.5}
+      aria-hidden="true"
+    />
+  </button>
+{/snippet}
+
+{#snippet eventCardAction(event: EventData, index: number)}
+  {@const eventAttached = attachedKeys.has(eventCardContextKey(event, index))}
+  {@const eventName = event.name || `event ${index + 1}`}
+  {@render cardAttachButton(
+    eventAttached,
+    eventAttached
+      ? `Remove event ${eventName} from chat`
+      : `Add event ${eventName} to chat`,
+    () => handleToggleAttachEvent(event, index)
+  )}
 {/snippet}
 
 {#snippet invalidLinkIcon()}
@@ -765,9 +906,22 @@
           {spanKey}
           {selectedEventIndex}
           attachContextForEvent={eventAttachContext}
+          eventAction={canAttachContext ? eventCardAction : undefined}
         />
         {#each correlatedLogs as log (log.logRef)}
           {@const logExpanded = expandedLogRefs.has(log.logRef)}
+          {@const logAttached = attachedKeys.has(logCardContextKey(log))}
+          {#snippet logCardAction()}
+            {@const logTitle =
+              log.eventName.trim() || log.serviceName.trim() || 'log'}
+            {@render cardAttachButton(
+              logAttached,
+              logAttached
+                ? `Remove log ${logTitle} from chat`
+                : `Add log ${logTitle} to chat`,
+              () => handleToggleAttachLog(log)
+            )}
+          {/snippet}
           <section
             id={`span-log-${log.logRef}`}
             class="w-full"
@@ -779,6 +933,7 @@
                 log.timestamp - summarySpan.startTime
               )}
               selected={log.logRef === selectedLogRef || logExpanded}
+              trailingAction={canAttachContext ? logCardAction : undefined}
               onclick={() => toggleLogExpanded(log.logRef)}
             >
               {#snippet leadingIcon()}
@@ -855,12 +1010,25 @@
       <div class="mcp-span-subsection__list" aria-label="Span links">
         {#each spanLinks as link, index (index)}
           {@const invalid = !link.traceId || !link.spanId}
+          {@const linkAttached = attachedKeys.has(
+            linkCardContextKey(link, index)
+          )}
+          {@const targetName = linkLabel(link)}
           {@const sameTraceSpanId =
             link.traceId === summarySpan.traceId &&
             link.spanId &&
             canSelectTargetSpan(link.spanId)
               ? link.spanId
               : null}
+          {#snippet linkCardAction()}
+            {@render cardAttachButton(
+              linkAttached,
+              linkAttached
+                ? `Remove link ${targetName} from chat`
+                : `Add link ${targetName} to chat`,
+              () => handleToggleAttachLink(link, index)
+            )}
+          {/snippet}
           <DisclosureSignalCard
             identity={JSON.stringify([
               spanKey,
@@ -869,7 +1037,8 @@
               link.spanId,
             ])}
             wrapTitle
-            title={linkLabel(link)}
+            title={targetName}
+            trailingAction={canAttachContext ? linkCardAction : undefined}
             description={link.summary
               ? undefined
               : (link.spanId ?? 'Missing span ID')}
@@ -1039,6 +1208,33 @@
   .mcp-attach-btn--active {
     background-color: var(--item-selected-bg);
     color: var(--color-primary);
+  }
+
+  .mcp-card-attach-btn {
+    @apply size-6 shrink-0;
+    color: var(--color-subtle);
+  }
+
+  .mcp-card-attach-btn:hover,
+  .mcp-card-attach-btn:focus-visible {
+    color: var(--color-base-content);
+  }
+
+  .mcp-card-attach-btn.mcp-attach-btn--active {
+    color: var(--color-primary);
+  }
+
+  .mcp-span-detail :global(.signal-row__trailing-spacer) {
+    width: var(--trailing-action-w, 0px);
+    margin-left: 0;
+  }
+
+  .mcp-span-detail
+    :global(
+      .signal-card-with-action:has(.mcp-card-attach-btn:hover)
+        > .signal-row:not(:disabled)
+    ) {
+    background-color: var(--item-state-bg);
   }
 
   .detail-view__paradox {

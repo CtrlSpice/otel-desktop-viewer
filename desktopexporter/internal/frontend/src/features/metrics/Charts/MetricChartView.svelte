@@ -38,6 +38,7 @@
     aggregateMetric,
     aggregateSummaryMetric,
     requestKey,
+    alwaysEmphasizeQuantiles = false,
   }: {
     aggregateLoading?: boolean
     aggregateSummaryLoading?: boolean
@@ -46,6 +47,7 @@
     aggregateMetric?: MetricViewData
     aggregateSummaryMetric?: MetricViewData
     requestKey?: number
+    alwaysEmphasizeQuantiles?: boolean
   } = $props()
 
   const ctx = getMetricViewContext()
@@ -137,6 +139,7 @@
             onSelect={ctx.onHeatmapSelect}
             onClearSelection={ctx.clearChartSelection}
             selectedTimestamp={ctx.heatmapColumnStartNs}
+            {alwaysEmphasizeQuantiles}
           />
         {/if}
       {:else if ctx.activeHistogramTab === 'histogram'}
@@ -157,6 +160,7 @@
             unit={(aggregateSummaryMetric ?? ctx.metric)!.unit}
             height={plotHeight}
             onClearSelection={ctx.clearChartSelection}
+            {alwaysEmphasizeQuantiles}
           />
         {/if}
       {/if}

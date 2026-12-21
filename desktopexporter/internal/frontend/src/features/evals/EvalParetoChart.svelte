@@ -58,6 +58,7 @@
     xMetric: EvalOverviewXMetric
     xScaleMode?: EvalOverviewXScaleMode | null
     compareMode?: boolean
+    showCompareBase?: boolean
     activeRunID?: string | null
     activeRingRunID?: string | null
     compareBaseRunID?: string | null
@@ -97,6 +98,7 @@
     xMetric,
     xScaleMode = null,
     compareMode = false,
+    showCompareBase = true,
     activeRunID = null,
     activeRingRunID = null,
     compareBaseRunID = null,
@@ -134,7 +136,9 @@
 
   let comparedSet = $derived(new Set(comparedRunIDs))
   let resolvedCompareBaseRunID = $derived(
-    compareMode ? (compareBaseRunID ?? comparedRunIDs[0] ?? activeRunID) : null
+    compareMode && showCompareBase
+      ? (compareBaseRunID ?? comparedRunIDs[0] ?? activeRunID)
+      : null
   )
   let plotWidth = $derived(
     parentWidth > 0 ? Math.max(200, parentWidth) : DEFAULT_PLOT_WIDTH

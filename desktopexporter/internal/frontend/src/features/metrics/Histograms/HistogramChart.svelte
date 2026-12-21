@@ -93,6 +93,8 @@
     unit?: string
     height?: number
     onClearSelection?: () => void
+    /** When true, displayed quantile overlays stay bright with no per-quantile dim/lit toggle. */
+    alwaysEmphasizeQuantiles?: boolean
   }
 
   let {
@@ -100,6 +102,7 @@
     unit = '',
     height = DEFAULT_METRIC_CHART_HEIGHT,
     onClearSelection,
+    alwaysEmphasizeQuantiles = false,
   }: Props = $props()
 
   let plotAreaHeight = $state(0)
@@ -827,7 +830,8 @@
                   {@const px = x0 + bw * m.fraction}
                   <g
                     class="quantile-marker"
-                    class:chart-overlay--emphasized={emphasis.has(m.key)}
+                    class:chart-overlay--emphasized={alwaysEmphasizeQuantiles ||
+                      emphasis.has(m.key)}
                     style:--marker-color={m.color}
                     style:--quantile-color={m.color}
                   >
@@ -909,12 +913,19 @@
                         style:--color={mark.color}
                         aria-hidden="true"
                       ></span>
-                      <span class="chart-selection-legend__label">
-                        <ChartOverlayLabel
-                          label={mark.statLabel}
-                          active={emphasis.has(mark.key)}
-                          onclick={() => emphasis.toggle(mark.key)}
-                        />
+                      <span
+                        class="chart-selection-legend__label"
+                        class:quantile-label--static={alwaysEmphasizeQuantiles}
+                      >
+                        {#if alwaysEmphasizeQuantiles}
+                          {mark.statLabel}
+                        {:else}
+                          <ChartOverlayLabel
+                            label={mark.statLabel}
+                            active={emphasis.has(mark.key)}
+                            onclick={() => emphasis.toggle(mark.key)}
+                          />
+                        {/if}
                       </span>
                       <span class="chart-selection-legend__value">
                         {mark.valueText}
@@ -945,7 +956,7 @@
         </ChartSticky>
       {/if}
       <ChartKeyboardSurface
-        id="metric-histogram-keyboard-surface"
+        id={`${contributionPatternID}-keyboard-surface`}
         label="Histogram distribution chart"
         roleDescription="interactive histogram"
         instructions="Use Left and Right to inspect buckets. Home and End move to the first and last buckets. Enter or Space pins the current bucket. Escape clears chart selection."
@@ -1063,5 +1074,9 @@
 
   .quantile-marker {
     pointer-events: none;
+  }
+
+  .quantile-label--static {
+    @apply font-normal text-base-content;
   }
 </style>

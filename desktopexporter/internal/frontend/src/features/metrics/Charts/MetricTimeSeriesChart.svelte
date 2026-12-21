@@ -71,11 +71,13 @@
     nearestPointAt,
     pointAtPointer,
     selectablePointAtPointer,
+    selectTooltipSeriesRows,
     seriesKeyAtValue,
     seriesKeyForChartPoint,
     sourcePointForChartPoint,
     type PlotPointer,
     type PointSelectionMode,
+    type TooltipSeriesRow,
   } from '@/features/metrics/Charts/line-hit-testing'
   import { measureChartAxisGutter } from '@/features/metrics/Charts/chart-axis-gutter'
 
@@ -422,6 +424,8 @@
         : null
   )
 
+  const MAX_TOOLTIP_SERIES = 4
+
   function tooltipPointAtPointer(
     points: readonly ChartPoint[],
     context: ChartState<ChartPoint>
@@ -434,6 +438,34 @@
       },
       { x: context.xScale, y: context.yScale },
       tooltipXDate(context)
+    )
+  }
+
+  function tooltipSeriesSummary(context: ChartState<ChartPoint>) {
+    const pointerY = context.tooltip.y - context.padding.top
+    const hasPointerY = Number.isFinite(pointerY)
+
+    const resolved: TooltipSeriesRow[] = []
+    for (const s of chartSeries) {
+      if (isAggregateLineKey(s.key)) continue
+      const point = tooltipPointAtPointer(s.data, context)
+      if (point === undefined) continue
+      const py = context.yScale(point.value)
+      const distanceY =
+        hasPointerY && Number.isFinite(py) ? Math.abs(py - pointerY) : Infinity
+      resolved.push({
+        key: s.key,
+        label: s.label,
+        color: s.color,
+        value: point.value,
+        distanceY,
+      })
+    }
+
+    return selectTooltipSeriesRows(
+      resolved,
+      hoveredPoint?.key ?? null,
+      MAX_TOOLTIP_SERIES
     )
   }
 
@@ -1162,12 +1194,7 @@
           {/snippet}
           {#snippet tooltip({ context }: { context: any })}
             {@const xDate = tooltipXDate(context)}
-            {@const rawItems = chartSeries
-              .filter(s => !isAggregateLineKey(s.key))
-              .slice()
-              .sort((a, b) =>
-                String(a.label ?? a.key).localeCompare(String(b.label ?? b.key))
-              )}
+            {@const seriesSummary = tooltipSeriesSummary(context)}
             {@const aggItems = chartSeries.filter(s =>
               isAggregateLineKey(s.key)
             )}
@@ -1179,30 +1206,32 @@
                     'milliseconds'
                   )
                 : undefined}
-            <Tooltip.Root {context} class="chart-hover-card">
+            <Tooltip.Root
+              {context}
+              class="chart-hover-card metric-time-series-hover-card"
+            >
               {#snippet children()}
                 <Tooltip.Header value={headerLabel} />
                 <Tooltip.List>
-                  {#each rawItems as s (s.key)}
-                    {@const value = tooltipPointAtPointer(
-                      s.data,
-                      context
-                    )?.value}
-                    {#if value !== undefined}
-                      <Tooltip.Item
-                        {value}
-                        color={s.color}
-                        format={formatMetricHoverValue}
-                        valueAlign="right"
-                      >
-                        {#snippet label()}
-                          <span class="chart-series-label" title={s.label}>
-                            {s.label}
-                          </span>
-                        {/snippet}
-                      </Tooltip.Item>
-                    {/if}
+                  {#each seriesSummary.rows as s (s.key)}
+                    <Tooltip.Item
+                      value={s.value}
+                      color={s.color}
+                      format={formatMetricHoverValue}
+                      valueAlign="right"
+                    >
+                      {#snippet label()}
+                        <span class="chart-series-label" title={s.label}>
+                          {s.label}
+                        </span>
+                      {/snippet}
+                    </Tooltip.Item>
                   {/each}
+                  {#if seriesSummary.hiddenCount > 0}
+                    <div class="metric-tooltip-overflow">
+                      +{seriesSummary.hiddenCount} more
+                    </div>
+                  {/if}
                   {#if aggItems.length > 0 && xDate != null}
                     {@const aggregateRows = aggregateSummaryRowsAt(
                       aggItems.map(s => s.key),
@@ -1465,7 +1494,7 @@
         {/each}
       </MetricChartPlot>
       <ChartKeyboardSurface
-        id="metric-time-series-keyboard-surface"
+        id={`${chartID}-keyboard-surface`}
         label="Metric time series chart"
         roleDescription="interactive time series chart"
         instructions={keyboardInstructions}
@@ -1523,6 +1552,22 @@
 
   .series-stat-tooltip--right {
     transform: translate(8px, -50%);
+  }
+
+  /* Keep multi-series hover cards compact so lines remain readable. */
+  :global(.chart-hover-card.metric-time-series-hover-card) {
+    max-width: min(19rem, calc(100vw - 2rem));
+  }
+
+  :global(.chart-hover-card.metric-time-series-hover-card .chart-series-label) {
+    max-width: min(12.5rem, calc(100vw - 9rem));
+  }
+
+  :global(.metric-tooltip-overflow) {
+    grid-column: 1 / -1;
+    color: var(--color-subtle);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
   }
 
   /* Aggregate summary rows span the tooltip grid when embedded. */

@@ -878,6 +878,154 @@ describe('MetricTimeSeriesChart keyboard model', () => {
     ).toBe(true)
     expect(yTickLabels).toContain('0')
   })
+
+  it('caps multi-series hover tooltips to 4 nearest series with a +N more indicator', async () => {
+    const datapoints = [0, 10].map((second, index) =>
+      gaugeDatapoint(
+        `dp-${index}`,
+        BASE_NS + BigInt(second) * 1_000_000_000n,
+        (index + 1) * 10
+      )
+    )
+    const seriesList: ChartTimeseries[] = Array.from({ length: 8 }, (_, i) => ({
+      key: `series-${i}`,
+      label: `http.route=/api/v1/service-${i}/very/long/endpoint/name`,
+      points: [
+        {
+          date: new Date(BASE_MS),
+          value: (i + 1) * 10,
+          timestampNs: BASE_NS,
+          sourceDatapointID: `s-${i}-0`,
+        },
+        {
+          date: new Date(BASE_MS + 10_000),
+          value: (i + 1) * 10,
+          timestampNs: BASE_NS + 10_000_000_000n,
+          sourceDatapointID: `s-${i}-1`,
+        },
+      ],
+    }))
+    const metric = metricWithDatapoints('Gauge', datapoints)
+    renderChart(
+      MetricTimeSeriesChart,
+      {
+        timeseries: seriesList,
+        colorByKey: new Map(seriesList.map(s => [s.key, '#123456'])),
+      },
+      metric
+    )
+    await tick()
+
+    const root = queryHTMLElement('.lc-root-container')
+    root.getBoundingClientRect = () => new DOMRect(0, 0, 240, 320)
+    const tooltipContextEl = queryHTMLElement('.lc-tooltip-context', root)
+    tooltipContextEl.getBoundingClientRect = () => new DOMRect(0, 0, 240, 320)
+    Object.defineProperties(tooltipContextEl, {
+      offsetLeft: { configurable: true, value: 0 },
+      offsetTop: { configurable: true, value: 0 },
+      offsetWidth: { configurable: true, value: 240 },
+      offsetHeight: { configurable: true, value: 320 },
+    })
+
+    // Pointer near the top of the plot (higher values: series-7 = 80, series-6 = 70, ...)
+    const topY = chartPadding.top + 10
+    await fireEvent.pointerEnter(tooltipContextEl, {
+      clientX: 120,
+      clientY: topY,
+    })
+    await fireEvent.pointerMove(tooltipContextEl, {
+      clientX: 120,
+      clientY: topY,
+    })
+    await tick()
+
+    const hoverCard = document.querySelector('.metric-time-series-hover-card')
+    expect(hoverCard).not.toBeNull()
+    const topLabels = [
+      ...hoverCard!.querySelectorAll('.chart-series-label'),
+    ].map(el => el.textContent?.trim())
+    expect(topLabels).toHaveLength(4)
+    expect(topLabels[0]).toContain('service-7')
+    const overflow = hoverCard!.querySelector('.metric-tooltip-overflow')
+    expect(overflow).not.toBeNull()
+    expect(overflow!.textContent?.trim()).toBe('+4 more')
+
+    // Moving near the bottom of the plot prioritizes the lowest-value series.
+    const bottomY = 320 - chartPadding.bottom - 10
+    await fireEvent.pointerMove(tooltipContextEl, {
+      clientX: 120,
+      clientY: bottomY,
+    })
+    await tick()
+
+    const bottomLabels = [
+      ...document.querySelectorAll(
+        '.metric-time-series-hover-card .chart-series-label'
+      ),
+    ].map(el => el.textContent?.trim())
+    expect(bottomLabels).toHaveLength(4)
+    expect(bottomLabels[0]).toContain('service-0')
+  })
+
+  it('keeps all series rows without overflow indicator when 4 or fewer series are visible', async () => {
+    const datapoints = [0, 10].map((second, index) =>
+      gaugeDatapoint(
+        `dp-small-${index}`,
+        BASE_NS + BigInt(second) * 1_000_000_000n,
+        (index + 1) * 10
+      )
+    )
+    const seriesList: ChartTimeseries[] = Array.from({ length: 3 }, (_, i) => ({
+      key: `series-${i}`,
+      label: `Series ${i}`,
+      points: [
+        {
+          date: new Date(BASE_MS),
+          value: (i + 1) * 10,
+          timestampNs: BASE_NS,
+          sourceDatapointID: `s-small-${i}-0`,
+        },
+        {
+          date: new Date(BASE_MS + 10_000),
+          value: (i + 1) * 10,
+          timestampNs: BASE_NS + 10_000_000_000n,
+          sourceDatapointID: `s-small-${i}-1`,
+        },
+      ],
+    }))
+    renderChart(
+      MetricTimeSeriesChart,
+      {
+        timeseries: seriesList,
+        colorByKey: new Map(seriesList.map(s => [s.key, '#123456'])),
+      },
+      metricWithDatapoints('Gauge', datapoints)
+    )
+    await tick()
+
+    const root = queryHTMLElement('.lc-root-container')
+    root.getBoundingClientRect = () => new DOMRect(0, 0, 240, 320)
+    const tooltipContextEl = queryHTMLElement('.lc-tooltip-context', root)
+    tooltipContextEl.getBoundingClientRect = () => new DOMRect(0, 0, 240, 320)
+    Object.defineProperties(tooltipContextEl, {
+      offsetLeft: { configurable: true, value: 0 },
+      offsetTop: { configurable: true, value: 0 },
+      offsetWidth: { configurable: true, value: 240 },
+      offsetHeight: { configurable: true, value: 320 },
+    })
+
+    await fireEvent.pointerEnter(tooltipContextEl, {
+      clientX: 120,
+      clientY: 60,
+    })
+    await fireEvent.pointerMove(tooltipContextEl, { clientX: 120, clientY: 60 })
+    await tick()
+
+    const hoverCard = document.querySelector('.metric-time-series-hover-card')
+    expect(hoverCard).not.toBeNull()
+    expect(hoverCard!.querySelectorAll('.chart-series-label')).toHaveLength(3)
+    expect(hoverCard!.querySelector('.metric-tooltip-overflow')).toBeNull()
+  })
 })
 
 describe('HistogramChart keyboard model', () => {
@@ -1515,4 +1663,68 @@ describe('HistogramHeatmap keyboard model', () => {
     first.unmount()
     second.unmount()
   })
+
+  it.each(['heatmap', 'histogram'] as const)(
+    'keeps %s quantiles bright without per-quantile toggle buttons when alwaysEmphasizeQuantiles is true',
+    async chart => {
+      const quantiles = { '0.5': 1.2, '0.95': 1.8, '0.99': 1.95 }
+      const aggregate = histogramDatapoint('agg', [1, 2], [10, 12, 8])
+      aggregate.quantiles = quantiles
+      const point: HistogramSlicePoint = {
+        kind: 'histogram',
+        timestamp: BASE_NS,
+        seriesRef: '',
+        bounds: [1, 2],
+        counts: [10, 12, 8],
+        quantiles,
+        totals: { count: 30, sum: 42, min: 0.5, max: 2.5 },
+      }
+      const metric = metricWithDatapoints('Histogram', [aggregate])
+
+      const defaultView = renderChart(
+        chart === 'heatmap' ? HistogramHeatmap : HistogramChart,
+        chart === 'heatmap'
+          ? { points: [point] }
+          : { datapoint: histogramDatapointToChartDatapoint(aggregate) },
+        metric
+      )
+      await tick()
+
+      expect(
+        document.querySelectorAll('.chart-overlay-label').length
+      ).toBeGreaterThan(0)
+      expect(
+        document.querySelectorAll('.chart-overlay--emphasized')
+      ).toHaveLength(0)
+      defaultView.unmount()
+
+      const emphasizedView = renderChart(
+        chart === 'heatmap' ? HistogramHeatmap : HistogramChart,
+        chart === 'heatmap'
+          ? { points: [point], alwaysEmphasizeQuantiles: true }
+          : {
+              datapoint: histogramDatapointToChartDatapoint(aggregate),
+              alwaysEmphasizeQuantiles: true,
+            },
+        metric
+      )
+      await tick()
+
+      expect(document.querySelectorAll('.chart-overlay-label')).toHaveLength(0)
+      const emphasizedCount = document.querySelectorAll(
+        chart === 'heatmap'
+          ? '.heatmap-quantile-overlays .chart-overlay--emphasized'
+          : '.quantile-marker.chart-overlay--emphasized'
+      ).length
+      expect(emphasizedCount).toBe(3)
+      if (chart === 'heatmap') {
+        expect(
+          document.querySelectorAll(
+            '.heatmap-quantile-channel.chart-overlay--emphasized'
+          )
+        ).toHaveLength(3)
+      }
+      emphasizedView.unmount()
+    }
+  )
 })
