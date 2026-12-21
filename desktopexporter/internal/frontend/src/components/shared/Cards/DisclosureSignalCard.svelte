@@ -22,6 +22,7 @@
     timestampSuffix,
     badge,
     badgePlacement = 'end',
+    trailingAction,
     showChevron = false,
     reveal = false,
     identity,
@@ -46,6 +47,7 @@
     timestampSuffix?: string
     badge?: Snippet
     badgePlacement?: 'inline' | 'end'
+    trailingAction?: Snippet
     showChevron?: boolean
     reveal?: boolean
     /** Stable record identity; a different record starts closed without remounting. */
@@ -104,6 +106,7 @@
     timeLayout="labeled"
     badge={badge || showChevron ? badgeWithChevron : undefined}
     {badgePlacement}
+    {trailingAction}
     selected={reveal}
     expanded={open}
     controls={contentID}

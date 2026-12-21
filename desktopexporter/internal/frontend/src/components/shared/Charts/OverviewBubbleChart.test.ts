@@ -315,7 +315,7 @@ describe('OverviewBubbleChart', () => {
     ).toBe(svg)
   })
 
-  it('renders a moated orbit error ring on error bubbles and clean stroke on healthy bubbles', async () => {
+  it('renders a moated orbit error ring behind bubble fills and clean stroke on healthy bubbles', async () => {
     const { container } = render(OverviewBubbleChart, {
       props: {
         items: SAMPLE_ITEMS,
@@ -325,10 +325,23 @@ describe('OverviewBubbleChart', () => {
       },
     })
 
+    const errorRingsGroup = container.querySelector(
+      '.overview-bubble__error-rings'
+    )!
+    const bubblesGroup = container.querySelector('.overview-bubble__bubbles')!
+    expect(errorRingsGroup).not.toBeNull()
+    expect(
+      Boolean(
+        errorRingsGroup.compareDocumentPosition(bubblesGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+
     const errorNode = container.querySelector('[data-bubble-id="api-1"]')!
     const errorCircle = errorNode.querySelector('.overview-bubble__circle')!
-    const errorRing = errorNode.querySelector('.overview-bubble__error-ring')!
-    const errorMoat = errorNode.querySelector('.overview-bubble__error-moat')!
+    const errorRing = container.querySelector(
+      '.overview-bubble__error-ring[data-error-ring-for="api-1"]'
+    )!
     const errorRadius = Number(errorCircle.getAttribute('r'))
     expect(Number(errorRing.getAttribute('r'))).toBeCloseTo(
       errorRadius + 3.5,
@@ -337,11 +350,7 @@ describe('OverviewBubbleChart', () => {
     expect(errorRing).toHaveAttribute('stroke', 'var(--color-error)')
     expect(errorRing).toHaveAttribute('stroke-width', '1.75')
     expect(errorRing).toHaveAttribute('fill', 'none')
-    expect(Number(errorMoat.getAttribute('r'))).toBeCloseTo(
-      errorRadius + 1.5,
-      3
-    )
-    expect(errorMoat).toHaveAttribute('fill', 'var(--color-base-200)')
+    expect(errorRingsGroup.getAttribute('mask')).toMatch(/^url\(#.+\)$/)
     expect(errorCircle).toHaveAttribute('stroke', 'none')
     expect(errorCircle).toHaveAttribute('stroke-width', '0')
     expect(errorCircle).toHaveAttribute('fill-opacity', '0.9')
@@ -359,14 +368,17 @@ describe('OverviewBubbleChart', () => {
 
     const healthyNode = container.querySelector('[data-bubble-id="worker-1"]')!
     const healthyCircle = healthyNode.querySelector('.overview-bubble__circle')!
-    expect(healthyNode.querySelector('.overview-bubble__error-ring')).toBeNull()
-    expect(healthyNode.querySelector('.overview-bubble__error-moat')).toBeNull()
+    expect(
+      container.querySelector(
+        '.overview-bubble__error-ring[data-error-ring-for="worker-1"]'
+      )
+    ).toBeNull()
     expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-200)')
     expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
     expect(container.querySelector('.overview-bubble__card--bare')).toBeNull()
   })
 
-  it('uses a transparent card without error moat or base-200 bubble halo when bare is true', async () => {
+  it('uses a transparent error-ring mask with no opaque backing discs or resting strokes when bare is true', async () => {
     const { container } = render(OverviewBubbleChart, {
       props: {
         items: SAMPLE_ITEMS,
@@ -380,10 +392,13 @@ describe('OverviewBubbleChart', () => {
     expect(
       container.querySelector('.overview-bubble__card--bare')
     ).not.toBeNull()
-    expect(container.querySelector('.overview-bubble__error-moat')).toBeNull()
 
-    const errorNode = container.querySelector('[data-bubble-id="api-1"]')!
-    const errorRing = errorNode.querySelector('.overview-bubble__error-ring')!
+    expect(container.querySelector('.overview-bubble__error-moat')).toBeNull()
+    expect(container.querySelector('.overview-bubble__backing')).toBeNull()
+
+    const errorRing = container.querySelector(
+      '.overview-bubble__error-ring[data-error-ring-for="api-1"]'
+    )!
     expect(errorRing).toHaveAttribute('stroke', 'var(--color-error)')
 
     const healthyNode = container.querySelector('[data-bubble-id="worker-1"]')!
@@ -394,6 +409,76 @@ describe('OverviewBubbleChart', () => {
     await fireEvent.focus(healthyNode)
     expect(healthyCircle).toHaveAttribute('stroke', 'var(--color-base-content)')
     expect(healthyCircle).toHaveAttribute('stroke-width', '1.5')
+  })
+
+  it('separates crowded beeswarm error rings from neighbouring bubbles in bare mode', () => {
+    const t = 1_700_000_060_000
+    const crowdedItems: OverviewBubbleDatum[] = [
+      {
+        id: 'err-a',
+        groupKey: 'checkout',
+        groupLabel: 'checkout',
+        timeMs: t,
+        count: 24,
+        errorCount: 3,
+        color: 'rgb(130, 116, 247)',
+      },
+      {
+        id: 'err-b',
+        groupKey: 'payments',
+        groupLabel: 'payments',
+        timeMs: t,
+        count: 14,
+        errorCount: 2,
+        color: 'rgb(255, 168, 21)',
+      },
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        id: `ok-${idx}`,
+        groupKey: `svc-${idx}`,
+        groupLabel: `svc-${idx}`,
+        timeMs: t,
+        count: 18 - idx * 3,
+        errorCount: 0,
+        color: 'rgb(0, 128, 255)',
+      })),
+    ]
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: crowdedItems,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_120_000,
+        bare: true,
+      },
+    })
+
+    const errorRings = [
+      ...container.querySelectorAll('.overview-bubble__error-ring'),
+    ]
+    expect(errorRings).toHaveLength(2)
+
+    const circles = [...container.querySelectorAll('[data-bubble-id]')].map(
+      node => {
+        const circle = node.querySelector('.overview-bubble__circle')!
+        const id = node.getAttribute('data-bubble-id')!
+        const hasError = id.startsWith('err-')
+        return {
+          id,
+          hasError,
+          cx: Number(circle.getAttribute('cx')),
+          cy: Number(circle.getAttribute('cy')),
+          r: Number(circle.getAttribute('r')),
+        }
+      }
+    )
+
+    for (const err of circles.filter(c => c.hasError)) {
+      for (const other of circles) {
+        if (other.id === err.id) continue
+        const dist = Math.hypot(other.cx - err.cx, other.cy - err.cy)
+        const minSeparation = err.r + 4.5 + other.r
+        expect(dist).toBeGreaterThanOrEqual(minSeparation - 1e-6)
+      }
+    }
   })
 
   it('renders a rounded bottom-left axis frame and clips corner gridlines in continuous and categorical modes', () => {
@@ -533,5 +618,80 @@ describe('OverviewBubbleChart', () => {
       '.overview-bubble__grid-line--vertical'
     )
     expect(Number(verticalLines[0]!.getAttribute('x1'))).toBe(24)
+  })
+
+  it('uses a transparent SVG mask for error rings with no opaque backing discs in bare mode', () => {
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        bare: true,
+        items: [
+          {
+            id: 'err-b',
+            groupKey: 'api',
+            groupLabel: 'api',
+            timeMs: 1_700_000_010_000,
+            count: 10,
+            errorCount: 2,
+            color: 'rgb(255, 80, 80)',
+          },
+          {
+            id: 'ok-b',
+            groupKey: 'db',
+            groupLabel: 'db',
+            timeMs: 1_700_000_010_000,
+            count: 8,
+            errorCount: 0,
+            color: 'rgb(80, 180, 255)',
+          },
+        ],
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_020_000,
+      },
+    })
+
+    const errorRings = container.querySelector('.overview-bubble__error-rings')
+    expect(errorRings).not.toBeNull()
+    const maskAttr = errorRings!.getAttribute('mask') ?? ''
+    expect(maskAttr.startsWith('url(#')).toBe(true)
+    const maskId = maskAttr.slice(5, -1)
+    const mask = container.querySelector(`mask[id="${maskId}"]`)
+    expect(mask).not.toBeNull()
+    expect(mask!.querySelectorAll('circle').length).toBe(2)
+    expect(container.querySelector('.overview-bubble__error-moat')).toBeNull()
+    expect(container.querySelector('.overview-bubble__backing')).toBeNull()
+  })
+
+  it('does not swallow the next bubble click or Enter key after a brush drag', async () => {
+    const onZoomRange = vi.fn()
+    const onBubbleClick = vi.fn()
+    const { container } = render(OverviewBubbleChart, {
+      props: {
+        items: SAMPLE_ITEMS,
+        legendGroups: SAMPLE_GROUPS,
+        startMs: 1_000,
+        endMs: 11_000,
+        onZoomRange,
+        onBubbleClick,
+      },
+    })
+
+    const surface = container.querySelector('.overview-bubble__brush-surface')!
+    await fireEvent.pointerDown(surface, {
+      pointerId: 1,
+      button: 0,
+      clientX: 100,
+    })
+    await fireEvent.pointerMove(surface, { pointerId: 1, clientX: 250 })
+    await fireEvent.pointerUp(surface, { pointerId: 1, clientX: 250 })
+    expect(onZoomRange).toHaveBeenCalledTimes(1)
+
+    const bubble = container.querySelector('.overview-bubble__node')!
+    await fireEvent.keyDown(bubble, { key: 'Enter' })
+    expect(onBubbleClick).toHaveBeenCalledTimes(1)
+
+    await new Promise(resolve => setTimeout(resolve, 10))
+    await fireEvent.click(bubble)
+    expect(onBubbleClick).toHaveBeenCalledTimes(2)
   })
 })

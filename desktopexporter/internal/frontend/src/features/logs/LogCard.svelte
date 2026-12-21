@@ -10,6 +10,7 @@
     log: LogSummary
     selected?: boolean
     leadingIcon?: Snippet
+    trailingAction?: Snippet
     offset?: string
     onclick?: (id: string) => void
     href?: string
@@ -25,6 +26,7 @@
     log,
     selected = false,
     leadingIcon,
+    trailingAction,
     offset,
     onclick,
     href,
@@ -57,6 +59,7 @@
   {selected}
   title={displayTitle}
   {leadingIcon}
+  {trailingAction}
   subtitleIcon={leadingIcon ? serviceDot : undefined}
   dateEnd={offset ? offsetEnd : undefined}
   {onclick}

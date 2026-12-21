@@ -11,6 +11,41 @@ import {
   pointWithinHitRadius,
 } from './gapped-line'
 
+export type TooltipSeriesRow = Readonly<{
+  key: string
+  label: string
+  color: string
+  value: number
+  distanceY: number
+}>
+
+/** Rank and cap multi-series hover tooltip rows so dense charts stay legible. */
+export function selectTooltipSeriesRows(
+  candidates: readonly TooltipSeriesRow[],
+  hoveredKey: string | null,
+  maxRows: number
+) {
+  const finite = candidates.filter(row => Number.isFinite(row.value))
+  if (finite.length <= maxRows) {
+    finite.sort((a, b) => (a.label || a.key).localeCompare(b.label || b.key))
+    return { rows: finite, hiddenCount: 0 }
+  }
+
+  finite.sort((a, b) => {
+    if (hoveredKey !== null) {
+      if (a.key === hoveredKey && b.key !== hoveredKey) return -1
+      if (b.key === hoveredKey && a.key !== hoveredKey) return 1
+    }
+    if (a.distanceY !== b.distanceY) return a.distanceY - b.distanceY
+    return (a.label || a.key).localeCompare(b.label || b.key)
+  })
+
+  return {
+    rows: finite.slice(0, maxRows),
+    hiddenCount: finite.length - maxRows,
+  }
+}
+
 export type PlotPointer = Readonly<{ x: number; y: number }>
 export type LineScales = Readonly<{
   x: (date: Date) => number

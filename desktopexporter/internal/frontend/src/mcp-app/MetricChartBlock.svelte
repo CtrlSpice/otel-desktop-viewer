@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { onDestroy, tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { ChartHistogramIcon, GridTableIcon } from '@hugeicons/core-free-icons'
   import PaneHeader, {
@@ -27,6 +27,7 @@
     decodeMetricViewBase64,
   } from './decode-arrow'
   import McpMetricDetail from './McpMetricDetail.svelte'
+  import { createHeightTransitionController } from './tab-height-transition'
   import type { MetricChartBlockData, MetricChartOverlay } from './types'
 
   type Props = {
@@ -82,16 +83,32 @@
   )
   let lastValuesView = $state<AggregationView>('raw')
   let valuesMetricRef: string | undefined
+  let surfaceEl = $state<HTMLDivElement | null>(null)
+  const heightTransition = createHeightTransitionController()
 
   $effect(() => {
     const metricRef = metricCtx.metric?.metricRef
     if (metricRef !== valuesMetricRef) {
       valuesMetricRef = metricRef
       lastValuesView = 'raw'
+      heightTransition.reset()
     }
     if (metricCtx.aggregationView !== 'rate') {
       lastValuesView = metricCtx.aggregationView
     }
+  })
+
+  function animateSurfaceOnTabSwitch() {
+    const prevHeight = surfaceEl
+      ? Math.round(surfaceEl.getBoundingClientRect().height)
+      : 0
+    void tick().then(() => {
+      heightTransition.animateNow(surfaceEl, prevHeight)
+    })
+  }
+
+  onDestroy(() => {
+    heightTransition.reset()
   })
 
   let showChartAggregationTabs = $derived(
@@ -375,61 +392,65 @@
       icon: tab.id === 'heatmap' ? heatmapIcon : histogramIcon,
     }))}
 
-    {#if showChartTitleTabs}
-      <PaneHeader
-        pill
-        mode="title-tabs"
-        title={stackTitle || metric.name}
-        subtitleService={data.serviceName || undefined}
-        tabs={showChartAggregationTabs
-          ? chartAggregationTabs
-          : histogramChartTabs}
-        activeID={activeChartTabID}
-        onSelect={id => {
-          if (showChartAggregationTabs) {
-            metricCtx.setAggregationView(
-              id === 'rate' ? 'rate' : lastValuesView
-            )
-          } else if (
-            id === 'heatmap' ||
-            id === 'histogram' ||
-            id === 'quantiles'
-          ) {
-            metricCtx.setActiveHistogramTab(id)
-          }
-        }}
-        ariaLabel="Metric chart"
-        tabPanelID={chartPanelID}
-      >
-        {#snippet badge()}{@render metricChartHeaderBadge()}{/snippet}
-        {#snippet tabsLeading()}
-          {#if showChartOverlayControls}{@render overlayControl()}{/if}
-        {/snippet}
-      </PaneHeader>
-    {:else}
-      <PaneHeader
-        pill
-        mode="title"
-        title={stackTitle || metric.name}
-        subtitleService={data.serviceName || undefined}
-        ariaLabel="Metric chart"
-      >
-        {#snippet badge()}{@render metricChartHeaderBadge()}{/snippet}
-        {#snippet metaRight()}
-          {#if showChartOverlayControls}{@render overlayControl()}{/if}
-        {/snippet}
-      </PaneHeader>
-    {/if}
+    <div class="mcp-metric-block__surface" bind:this={surfaceEl}>
+      {#if showChartTitleTabs}
+        <PaneHeader
+          pill
+          mode="title-tabs"
+          title={stackTitle || metric.name}
+          subtitleService={data.serviceName || undefined}
+          tabs={showChartAggregationTabs
+            ? chartAggregationTabs
+            : histogramChartTabs}
+          activeID={activeChartTabID}
+          onSelect={id => {
+            animateSurfaceOnTabSwitch()
+            if (showChartAggregationTabs) {
+              metricCtx.setAggregationView(
+                id === 'rate' ? 'rate' : lastValuesView
+              )
+            } else if (
+              id === 'heatmap' ||
+              id === 'histogram' ||
+              id === 'quantiles'
+            ) {
+              metricCtx.setActiveHistogramTab(id)
+            }
+          }}
+          ariaLabel="Metric chart"
+          tabPanelID={chartPanelID}
+        >
+          {#snippet badge()}{@render metricChartHeaderBadge()}{/snippet}
+          {#snippet tabsLeading()}
+            {#if showChartOverlayControls}{@render overlayControl()}{/if}
+          {/snippet}
+        </PaneHeader>
+      {:else}
+        <PaneHeader
+          pill
+          mode="title"
+          title={stackTitle || metric.name}
+          subtitleService={data.serviceName || undefined}
+          ariaLabel="Metric chart"
+        >
+          {#snippet badge()}{@render metricChartHeaderBadge()}{/snippet}
+          {#snippet metaRight()}
+            {#if showChartOverlayControls}{@render overlayControl()}{/if}
+          {/snippet}
+        </PaneHeader>
+      {/if}
 
-    <div
-      {...chartTabPanelAttrs}
-      class="mcp-metric-block__chart"
-      class:mcp-metric-block__chart--histogram={metricCtx.isHistogramKind}
-    >
-      <MetricChartView
-        aggregateMetric={metric}
-        aggregateSummaryMetric={metric}
-      />
+      <div
+        {...chartTabPanelAttrs}
+        class="mcp-metric-block__chart"
+        class:mcp-metric-block__chart--histogram={metricCtx.isHistogramKind}
+      >
+        <MetricChartView
+          aggregateMetric={metric}
+          aggregateSummaryMetric={metric}
+          alwaysEmphasizeQuantiles
+        />
+      </div>
     </div>
     {#if dockedSelection}
       <McpMetricDetail
@@ -486,13 +507,19 @@
     }
   }
 
+  .mcp-metric-block__surface {
+    @apply flex min-w-0 flex-col gap-2;
+  }
+
   .mcp-metric-block__chart {
-    @apply flex min-h-0 min-w-0 flex-col overflow-hidden;
+    @apply flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden;
     height: 300px;
+    min-height: 300px;
   }
 
   .mcp-metric-block__chart--histogram {
     height: 400px;
+    min-height: 400px;
   }
 
   .mcp-metric-block__state {

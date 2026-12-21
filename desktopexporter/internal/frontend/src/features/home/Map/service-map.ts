@@ -555,6 +555,31 @@ function routeEdgePath(
  * crossing minimization, persisted user offsets on connected nodes, and a
  * separate horizontal shelf below for standalone services.
  */
+export function partitionServicesByConnections(
+  services: readonly ServiceSummary[],
+  connections: readonly ServiceConnection[]
+) {
+  const validIds = new Set(services.map(serviceIdentity))
+  const connectedIds = new Set<string>()
+  for (const edge of connections) {
+    const sourceID = serviceIdentity(edge.source)
+    const targetID = serviceIdentity(edge.target)
+    if (!validIds.has(sourceID) || !validIds.has(targetID)) continue
+    connectedIds.add(sourceID)
+    connectedIds.add(targetID)
+  }
+  const connected: ServiceSummary[] = []
+  const standalone: ServiceSummary[] = []
+  for (const node of services) {
+    if (connectedIds.has(serviceIdentity(node))) {
+      connected.push(node)
+    } else {
+      standalone.push(node)
+    }
+  }
+  return { connected, standalone, connectedIds }
+}
+
 export function serviceGraphLayout(
   services: readonly ServiceSummary[],
   connections: readonly ServiceConnection[],
@@ -567,7 +592,6 @@ export function serviceGraphLayout(
   const sorted = [...services].sort(compareServices)
   const validIds = new Set(sorted.map(serviceIdentity))
 
-  const connectedIds = new Set<string>()
   const outgoing = new Map<string, string[]>()
   const incoming = new Map<string, string[]>()
   const seenPairs = new Set<string>()
@@ -576,8 +600,6 @@ export function serviceGraphLayout(
     const sourceID = serviceIdentity(edge.source)
     const targetID = serviceIdentity(edge.target)
     if (!validIds.has(sourceID) || !validIds.has(targetID)) continue
-    connectedIds.add(sourceID)
-    connectedIds.add(targetID)
     const pairKey = connectionIdentity(edge)
     if (seenPairs.has(pairKey)) continue
     seenPairs.add(pairKey)
@@ -596,15 +618,11 @@ export function serviceGraphLayout(
     inList.push(sourceID)
   }
 
-  const connected: ServiceSummary[] = []
-  const standaloneServices: ServiceSummary[] = []
-  for (const node of sorted) {
-    if (connectedIds.has(serviceIdentity(node))) {
-      connected.push(node)
-    } else {
-      standaloneServices.push(node)
-    }
-  }
+  const {
+    connected,
+    standalone: standaloneServices,
+    connectedIds,
+  } = partitionServicesByConnections(sorted, connections)
 
   const layers = assignLayers(connected, outgoing, incoming)
   const positions = positionLayeredNodes(layers, sizes, orientation, offsets)

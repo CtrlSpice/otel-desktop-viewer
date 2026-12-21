@@ -29,6 +29,12 @@ export const OVERVIEW_MAX_BUBBLE_RADIUS = 15
 export const OVERVIEW_RADIUS_SCALE_FLOOR = 10
 export const OVERVIEW_ERROR_RING_EXTENT = 4.5
 const BEESWARM_PAD_PX = 2
+const BEESWARM_X_STEP_PX = 2
+const BEESWARM_Y_STEP_PX = 2
+const BEESWARM_FALLBACK_STEP_PX = 4
+const BEESWARM_MAX_X_OFFSET_PX = 36
+const BEESWARM_RING_INTRUSION_BASE_PENALTY = 10_000
+const BEESWARM_RING_INTRUSION_SLOPE_PENALTY = 200
 
 /**
  * Converts a decimal nanosecond string to Unix milliseconds without losing the
@@ -161,16 +167,22 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
     return placed
   }
 
-  // Beeswarm mode: sort largest first, then earliest time, then id for stability.
+  // Beeswarm mode: sort earliest time first, then largest count, then error
+  // bubbles first so error rings reserve their footprint before healthy
+  // neighbours dodge around them, then id for deterministic stability.
   const ordered = [...items].sort((a, b) => {
     if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs
     if (b.count !== a.count) return b.count - a.count
+    const aHasError = a.errorCount > 0 ? 1 : 0
+    const bHasError = b.errorCount > 0 ? 1 : 0
+    if (bHasError !== aHasError) return bHasError - aHasError
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })
 
   const placed: OverviewPlacedBubble<T>[] = []
   const minY = padTop + OVERVIEW_MIN_BUBBLE_RADIUS
   const maxY = padTop + innerHeight - OVERVIEW_MIN_BUBBLE_RADIUS
+  const maxHorizontalOffset = Math.min(BEESWARM_MAX_X_OFFSET_PX, innerWidth / 2)
 
   const collides = (cx: number, cy: number, vr: number): boolean => {
     for (const other of placed) {
@@ -185,9 +197,41 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
     return false
   }
 
+  const overlapPenalty = (
+    cx: number,
+    cy: number,
+    r: number,
+    vr: number,
+    hasError: boolean
+  ): number => {
+    let penalty = 0
+    for (const other of placed) {
+      const dist = Math.hypot(cx - other.cx, cy - other.cy)
+      const otherHasError = other.datum.errorCount > 0
+      const otherVr = visualRadius(other.r, other.datum.errorCount)
+      const minDist = vr + otherVr + BEESWARM_PAD_PX
+      if (dist < minDist) {
+        const overlap = minDist - dist
+        penalty += overlap * overlap
+        if (otherHasError && dist < r + otherVr) {
+          penalty +=
+            BEESWARM_RING_INTRUSION_BASE_PENALTY +
+            (r + otherVr - dist) * BEESWARM_RING_INTRUSION_SLOPE_PENALTY
+        }
+        if (hasError && dist < vr + other.r) {
+          penalty +=
+            BEESWARM_RING_INTRUSION_BASE_PENALTY +
+            (vr + other.r - dist) * BEESWARM_RING_INTRUSION_SLOPE_PENALTY
+        }
+      }
+    }
+    return penalty
+  }
+
   for (const datum of ordered) {
-    const cx = xFor(datum.timeMs)
-    const ringExtent = datum.errorCount > 0 ? OVERVIEW_ERROR_RING_EXTENT : 0
+    const baseCx = xFor(datum.timeMs)
+    const hasError = datum.errorCount > 0
+    const ringExtent = hasError ? OVERVIEW_ERROR_RING_EXTENT : 0
     const r = Math.min(
       overviewBubbleRadius(datum.count, maxCount),
       Math.max(OVERVIEW_MIN_BUBBLE_RADIUS, innerHeight / 2 - ringExtent)
@@ -195,31 +239,108 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
     const vr = visualRadius(r, datum.errorCount)
     const low = Math.min(centerY, Math.max(minY, padTop + vr))
     const high = Math.max(centerY, Math.min(maxY, padTop + innerHeight - vr))
+    const minX = Math.min(baseCx, Math.max(vr, padLeft))
+    const maxX = Math.max(
+      baseCx,
+      Math.min(options.width - vr, padLeft + innerWidth)
+    )
+    const maxYOffset = Math.ceil(Math.max(centerY - low, high - centerY))
 
-    let bestY = centerY
-    if (collides(cx, centerY, vr)) {
-      const maxOffset = Math.ceil(Math.max(centerY - low, high - centerY))
-      let found = false
-      for (let step = 1; step <= maxOffset; step += 1) {
+    const findFreeY = (candX: number, yStep: number): number | null => {
+      if (!collides(candX, centerY, vr)) return centerY
+      for (let step = yStep; step <= maxYOffset; step += yStep) {
         const up = centerY - step
-        if (up >= low && !collides(cx, up, vr)) {
-          bestY = up
-          found = true
-          break
-        }
+        if (up >= low && !collides(candX, up, vr)) return up
         const down = centerY + step
-        if (down <= high && !collides(cx, down, vr)) {
-          bestY = down
-          found = true
-          break
-        }
+        if (down <= high && !collides(candX, down, vr)) return down
       }
-      if (!found) {
-        // Fallback: clamp to the edge side with fewer overlaps.
-        bestY = placed.length % 2 === 0 ? low : high
+      if (!collides(candX, low, vr)) return low
+      if (!collides(candX, high, vr)) return high
+      return null
+    }
+
+    let bestX = baseCx
+    let bestY = centerY
+    let found = false
+
+    const exactY = findFreeY(baseCx, 1)
+    if (exactY !== null) {
+      bestY = exactY
+      found = true
+    } else {
+      for (
+        let dx = BEESWARM_X_STEP_PX;
+        dx <= maxHorizontalOffset;
+        dx += BEESWARM_X_STEP_PX
+      ) {
+        const leftX = baseCx - dx
+        if (leftX >= minX) {
+          const leftY = findFreeY(leftX, BEESWARM_Y_STEP_PX)
+          if (leftY !== null) {
+            bestX = leftX
+            bestY = leftY
+            found = true
+            break
+          }
+        }
+        const rightX = baseCx + dx
+        if (rightX <= maxX) {
+          const rightY = findFreeY(rightX, BEESWARM_Y_STEP_PX)
+          if (rightY !== null) {
+            bestX = rightX
+            bestY = rightY
+            found = true
+            break
+          }
+        }
       }
     }
-    placed.push({ datum, cx, cy: bestY, r })
+
+    if (!found) {
+      // Extreme density fallback: search bounded neighbourhood for the
+      // minimum-overlap slot while keeping non-error bubbles out of error rings.
+      const candidateXs: number[] = [baseCx]
+      for (
+        let dx = BEESWARM_FALLBACK_STEP_PX;
+        dx <= maxHorizontalOffset;
+        dx += BEESWARM_FALLBACK_STEP_PX
+      ) {
+        if (baseCx - dx >= minX) candidateXs.push(baseCx - dx)
+        if (baseCx + dx <= maxX) candidateXs.push(baseCx + dx)
+      }
+      const leftEdgeX = Math.max(minX, baseCx - maxHorizontalOffset)
+      const rightEdgeX = Math.min(maxX, baseCx + maxHorizontalOffset)
+      if (!candidateXs.includes(leftEdgeX)) candidateXs.push(leftEdgeX)
+      if (!candidateXs.includes(rightEdgeX)) candidateXs.push(rightEdgeX)
+      const candidateYs: number[] = [centerY]
+      for (
+        let step = BEESWARM_FALLBACK_STEP_PX;
+        step <= maxYOffset;
+        step += BEESWARM_FALLBACK_STEP_PX
+      ) {
+        if (centerY - step >= low) candidateYs.push(centerY - step)
+        if (centerY + step <= high) candidateYs.push(centerY + step)
+      }
+      if (!candidateYs.includes(low)) candidateYs.push(low)
+      if (!candidateYs.includes(high)) candidateYs.push(high)
+
+      let bestScore = Infinity
+      for (const candX of candidateXs) {
+        for (const candY of candidateYs) {
+          const score =
+            overlapPenalty(candX, candY, r, vr, hasError) +
+            Math.abs(candX - baseCx) * 0.01 +
+            Math.abs(candY - centerY) * 0.001
+          if (score < bestScore) {
+            bestScore = score
+            bestX = candX
+            bestY = candY
+          }
+        }
+      }
+    }
+
+    placed.push({ datum, cx: bestX, cy: bestY, r })
   }
 
   return placed

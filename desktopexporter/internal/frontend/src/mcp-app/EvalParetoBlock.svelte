@@ -1,4 +1,12 @@
 <script lang="ts">
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    BubbleChatAddIcon,
+    BubbleChatDoneIcon,
+    Cancel01Icon,
+    ChartLineData02Icon,
+  } from '@hugeicons/core-free-icons'
+  import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import EvalParetoChart from '@/features/evals/EvalParetoChart.svelte'
   import EvalFamilyIcon from '@/features/evals/EvalFamilyIcon.svelte'
@@ -62,6 +70,8 @@
   let hiddenFamilies = $state<Set<string>>(new Set())
   let hoveredLegendFamilyKey = $state<string | null>(null)
   let selectedRunID = $state<string | null>(null)
+  let selectedRunIDs = $state<string[]>([])
+  let userOverrodeOverlay = $state(false)
 
   function pickDefaultXMetric(
     runs: readonly EvalRunSummary[]
@@ -86,6 +96,8 @@
     hiddenFamilies = new Set()
     hoveredLegendFamilyKey = null
     selectedRunID = null
+    selectedRunIDs = []
+    userOverrodeOverlay = false
     xScaleMode = requestedScale
 
     let cancelled = false
@@ -199,11 +211,32 @@
     })
   )
 
+  const visibleRunsByID = $derived.by(() => {
+    const map = new Map<string, EvalRunSummary>()
+    for (const run of visibleRuns) {
+      map.set(run.id, run)
+    }
+    return map
+  })
+
+  const selectedRuns = $derived.by((): EvalRunSummary[] => {
+    const out: EvalRunSummary[] = []
+    for (const id of selectedRunIDs) {
+      const run = visibleRunsByID.get(id)
+      if (run) out.push(run)
+    }
+    return out
+  })
+
+  const hasBrushedSelection = $derived(selectedRuns.length > 1)
+
   const highlightRunIDs = $derived(overlay?.highlightRunIds ?? [])
-  const compareMode = $derived(
-    highlightRunIDs.length > 0 || Boolean(overlay?.baseRunId)
+  const overlayCompareMode = $derived(
+    !userOverrodeOverlay &&
+      (highlightRunIDs.length > 0 || Boolean(overlay?.baseRunId))
   )
-  const comparedRunIDs = $derived.by(() => {
+  const overlayComparedRunIDs = $derived.by(() => {
+    if (userOverrodeOverlay) return []
     const ids: string[] = []
     if (overlay?.baseRunId) {
       ids.push(overlay.baseRunId)
@@ -214,10 +247,22 @@
     return ids
   })
 
+  const compareMode = $derived(hasBrushedSelection || overlayCompareMode)
+  const comparedRunIDs = $derived(
+    hasBrushedSelection
+      ? selectedRuns.map(run => run.id)
+      : overlayComparedRunIDs
+  )
+  const compareBaseRunID = $derived(
+    hasBrushedSelection
+      ? null
+      : overlayCompareMode
+        ? (overlay?.baseRunId ?? null)
+        : null
+  )
+
   const selectedRun = $derived(
-    selectedRunID
-      ? (allRuns.find(run => run.id === selectedRunID) ?? null)
-      : null
+    selectedRunID ? (visibleRunsByID.get(selectedRunID) ?? null) : null
   )
 
   const selectedContextKey = $derived(
@@ -228,13 +273,12 @@
     selectedRun ? (displayNames.get(selectedRun.id) ?? selectedRun.name) : ''
   )
 
-  const selectedStats = $derived.by((): EvalDetailStat[] => {
-    if (!selectedRun) return []
+  function statsForRun(run: EvalRunSummary): EvalDetailStat[] {
     const rows: EvalDetailStat[] = []
     if (scatter.hasRepeats) {
-      const passPowK = runYMetricValue(selectedRun, 'passPowK')
-      const passAt1 = runYMetricValue(selectedRun, 'passAt1')
-      const passAtK = runYMetricValue(selectedRun, 'passAtK')
+      const passPowK = runYMetricValue(run, 'passPowK')
+      const passAt1 = runYMetricValue(run, 'passAt1')
+      const passAtK = runYMetricValue(run, 'passAtK')
       if (passPowK !== null) {
         rows.push({ label: 'Pass^k', value: formatEvalPercent(passPowK) })
       }
@@ -245,43 +289,77 @@
         rows.push({ label: 'Pass@k', value: formatEvalPercent(passAtK) })
       }
     } else {
-      const passRate = runYMetricValue(selectedRun, 'passPowK')
+      const passRate = runYMetricValue(run, 'passPowK')
       if (passRate !== null) {
         rows.push({ label: 'Pass rate', value: formatEvalPercent(passRate) })
       }
     }
-    if (selectedRun.caseCount > 0) {
+    if (run.caseCount > 0) {
       rows.push({
         label: 'Cases',
-        value: selectedRun.hasPassRule
-          ? `${selectedRun.passedCount}/${selectedRun.caseCount}`
-          : String(selectedRun.caseCount),
+        value: run.hasPassRule
+          ? `${run.passedCount}/${run.caseCount}`
+          : String(run.caseCount),
       })
     }
-    if (selectedRun.cost !== null && Number.isFinite(selectedRun.cost)) {
+    if (run.cost !== null && Number.isFinite(run.cost)) {
       rows.push({
         label: 'Cost',
-        value: formatEvalCost(
-          selectedRun.cost,
-          selectedRun.costCurrency,
-          currencyMode
-        ),
+        value: formatEvalCost(run.cost, run.costCurrency, currencyMode),
       })
     }
-    if (selectedRun.totalTokens !== null) {
+    if (run.totalTokens !== null) {
       rows.push({
         label: 'Tokens',
-        value: formatEvalTokens(selectedRun.totalTokens),
+        value: formatEvalTokens(run.totalTokens),
       })
     }
-    if (selectedRun.duration !== null) {
+    if (run.duration !== null) {
       rows.push({
         label: 'Duration',
-        value: formatEvalCompactDuration(selectedRun.duration),
+        value: formatEvalCompactDuration(run.duration),
       })
     }
     return rows
-  })
+  }
+
+  const selectedStats = $derived(selectedRun ? statsForRun(selectedRun) : [])
+
+  const multiContextKey = $derived(
+    selectedRuns.length > 1
+      ? `eval-runs:${selectedRuns
+          .map(run => run.id)
+          .sort()
+          .join(',')}`
+      : ''
+  )
+
+  const isMultiAttached = $derived(
+    Boolean(multiContextKey && attachedKeys.has(multiContextKey))
+  )
+
+  function runRowPassText(run: EvalRunSummary): string | null {
+    const score =
+      runYMetricValue(run, yMetric) ?? runYMetricValue(run, 'passPowK')
+    return score !== null ? formatEvalPercent(score) : null
+  }
+
+  function runRowSecondaryText(run: EvalRunSummary): string {
+    const parts: string[] = []
+    if (run.cost !== null && Number.isFinite(run.cost)) {
+      parts.push(formatEvalCost(run.cost, run.costCurrency, currencyMode))
+    }
+    if (run.totalTokens !== null) {
+      parts.push(formatEvalTokens(run.totalTokens))
+    }
+    if (
+      (xMetric === 'duration' || parts.length === 0) &&
+      run.duration !== null
+    ) {
+      parts.push(formatEvalCompactDuration(run.duration))
+    }
+    return parts.join(' · ')
+  }
 
   const selectedIdentifiers = $derived.by((): EvalDetailIdentifier[] => {
     if (!selectedRun) return []
@@ -334,7 +412,76 @@
   }
 
   function handleSelectRun(runID: string) {
+    userOverrodeOverlay = true
+    selectedRunIDs = []
     selectedRunID = selectedRunID === runID ? null : runID
+  }
+
+  function applySelectionIDs(nextIDs: readonly string[]) {
+    if (nextIDs.length === 0) {
+      selectedRunID = null
+      selectedRunIDs = []
+      return
+    }
+    if (nextIDs.length === 1) {
+      selectedRunID = nextIDs[0]!
+      selectedRunIDs = []
+      return
+    }
+    selectedRunID = null
+    selectedRunIDs = [...nextIDs]
+  }
+
+  function handleAddCompareRuns(runIDs: readonly string[], additive: boolean) {
+    userOverrodeOverlay = true
+    const valid: string[] = []
+    for (const id of runIDs) {
+      if (visibleRunsByID.has(id) && !valid.includes(id)) {
+        valid.push(id)
+      }
+    }
+    if (valid.length === 0) return
+    if (!additive) {
+      applySelectionIDs(valid)
+      return
+    }
+    const combined: string[] =
+      selectedRunIDs.length > 0
+        ? [...selectedRunIDs]
+        : selectedRunID !== null
+          ? [selectedRunID]
+          : []
+    for (const id of valid) {
+      if (!combined.includes(id)) {
+        combined.push(id)
+      }
+    }
+    applySelectionIDs(combined)
+  }
+
+  function handleStartCompareRun(runID: string) {
+    handleAddCompareRuns([runID], true)
+  }
+
+  function handleToggleCompareRun(runID: string) {
+    if (!visibleRunsByID.has(runID)) return
+    const base =
+      selectedRunIDs.length > 0
+        ? selectedRunIDs.filter(id => visibleRunsByID.has(id))
+        : [...overlayComparedRunIDs]
+    userOverrodeOverlay = true
+    const idx = base.indexOf(runID)
+    if (idx >= 0) {
+      base.splice(idx, 1)
+    } else {
+      base.push(runID)
+    }
+    applySelectionIDs(base)
+  }
+
+  function clearMultiSelection() {
+    userOverrodeOverlay = true
+    selectedRunIDs = []
   }
 
   function handleToggleAttach() {
@@ -352,7 +499,38 @@
       lines.join('\n')
     )
   }
+
+  function handleToggleAttachMulti() {
+    if (selectedRuns.length <= 1 || !multiContextKey) return
+    const lines = [`Eval runs (${selectedRuns.length}): ${headerTitle}`]
+    for (const run of selectedRuns) {
+      const name = displayNames.get(run.id) ?? run.name
+      const model = evalRunModelQualifier(run)
+      const parts = [name, `runId=${run.id}`]
+      if (run.dataset) parts.push(`dataset=${run.dataset}`)
+      if (model) parts.push(`model=${model}`)
+      for (const stat of statsForRun(run)) {
+        parts.push(`${stat.label}: ${stat.value}`)
+      }
+      lines.push(`- ${parts.join(' | ')}`)
+    }
+    onToggleAttachContext(
+      multiContextKey,
+      `${headerTitle} (${selectedRuns.length} runs)`,
+      lines.join('\n')
+    )
+  }
 </script>
+
+{#snippet runsIcon()}
+  <HugeiconsIcon
+    icon={ChartLineData02Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
 
 {#snippet paretoLegend()}
   {#if legendModel.families.length > 0}
@@ -436,9 +614,10 @@
         {xMetric}
         {xScaleMode}
         {compareMode}
+        showCompareBase={!hasBrushedSelection}
         activeRunID={compareMode ? null : selectedRunID}
-        activeRingRunID={selectedRunID}
-        compareBaseRunID={compareMode ? (overlay?.baseRunId ?? null) : null}
+        activeRingRunID={hasBrushedSelection ? null : selectedRunID}
+        {compareBaseRunID}
         comparedRunIDs={compareMode ? comparedRunIDs : []}
         hoveredFamilyKey={effectiveHoveredLegendFamilyKey}
         filteredByLegend={hiddenFamilies.size > 0}
@@ -448,6 +627,9 @@
         onChangeXScaleMode={next => (xScaleMode = next)}
         onSelectRun={handleSelectRun}
         onFocusCompareRun={handleSelectRun}
+        onStartCompareRun={handleStartCompareRun}
+        onToggleCompareRun={handleToggleCompareRun}
+        onAddCompareRuns={handleAddCompareRuns}
       />
     </div>
     {#if selectedRun}
@@ -465,6 +647,109 @@
         onToggleAttach={handleToggleAttach}
         onClose={() => (selectedRunID = null)}
       />
+    {:else if selectedRuns.length > 1}
+      <section class="mcp-eval-selection" aria-label="Selected runs">
+        <DetailBubble label="Selected runs" icon={runsIcon}>
+          {#snippet labelSuffix()}
+            <span class="badge-count tabular-nums">
+              [{selectedRuns.length} runs]
+            </span>
+          {/snippet}
+          {#snippet action()}
+            <div
+              class="header-icon-controls"
+              role="group"
+              aria-label="Selected runs actions"
+            >
+              {#if canAttachContext}
+                <button
+                  type="button"
+                  class="header-icon-button mcp-attach-btn tooltip tooltip-left"
+                  class:mcp-attach-btn--active={isMultiAttached}
+                  aria-pressed={isMultiAttached}
+                  aria-label={isMultiAttached
+                    ? 'Remove selected runs from chat'
+                    : 'Add all to chat'}
+                  data-tip={isMultiAttached
+                    ? 'Remove from chat'
+                    : 'Add all to chat'}
+                  onclick={handleToggleAttachMulti}
+                >
+                  <HugeiconsIcon
+                    icon={BubbleChatAddIcon}
+                    altIcon={BubbleChatDoneIcon}
+                    showAlt={isMultiAttached}
+                    size={16}
+                    strokeWidth={1.5}
+                    aria-hidden="true"
+                  />
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="header-icon-button tooltip tooltip-left"
+                aria-label="Clear selected runs"
+                data-tip="Clear selection"
+                onclick={clearMultiSelection}
+              >
+                <HugeiconsIcon
+                  icon={Cancel01Icon}
+                  size={16}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+          {/snippet}
+
+          <div
+            class="mcp-eval-selection__list"
+            role="list"
+            aria-label="Selected evaluation runs"
+          >
+            {#each selectedRuns as run (run.id)}
+              {@const color = runColors.get(run.id) ?? 'var(--color-primary)'}
+              {@const passText = runRowPassText(run)}
+              {@const secondaryText = runRowSecondaryText(run)}
+              <div class="mcp-eval-selection__item" role="listitem">
+                <button
+                  type="button"
+                  class="mcp-eval-selection__row"
+                  style:--run-color={color}
+                  onclick={() => handleSelectRun(run.id)}
+                >
+                  <span class="mcp-eval-selection__identity">
+                    <EvalFamilyIcon
+                      model={run.model}
+                      {color}
+                      fallbackDot
+                      size={14}
+                    />
+                    <span class="mcp-eval-selection__name">
+                      {displayNames.get(run.id) ?? run.name}
+                    </span>
+                  </span>
+                  <span class="mcp-eval-selection__values">
+                    {#if passText}
+                      <span
+                        class="mcp-eval-selection__score"
+                        class:mcp-eval-selection__score--error={run.hasError}
+                      >
+                        {passText}
+                      </span>
+                    {/if}
+                    {#if secondaryText}
+                      <span class="mcp-eval-selection__meta">
+                        {secondaryText}
+                      </span>
+                    {/if}
+                  </span>
+                </button>
+              </div>
+            {/each}
+          </div>
+        </DetailBubble>
+      </section>
     {/if}
   {/if}
 </div>
@@ -561,5 +846,68 @@
 
   .eval-overview-legend__count {
     @apply shrink-0 text-right text-xs tabular-nums;
+  }
+
+  .mcp-eval-selection {
+    @apply mt-2 flex flex-col gap-2;
+  }
+
+  .mcp-eval-selection :global(.detail-bubble__disclosure) {
+    overflow: visible;
+  }
+
+  .mcp-eval-selection__list {
+    @apply flex flex-col gap-1.5 py-2.5 text-sm font-normal;
+    padding-inline: var(--pane-inline-inset);
+  }
+
+  .mcp-eval-selection__item {
+    @apply min-w-0;
+  }
+
+  .mcp-eval-selection__row {
+    @apply flex w-full min-w-0 cursor-pointer flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-0 px-2.5 py-1.5 text-left font-sans text-sm font-normal transition-colors;
+    background: color-mix(in srgb, var(--run-color) 6%, transparent);
+    border-radius: var(--radius-lg);
+  }
+
+  @media (hover: hover) {
+    .mcp-eval-selection__row:hover {
+      background-color: var(--item-hover-bg);
+    }
+  }
+
+  .mcp-eval-selection__row:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .mcp-eval-selection__identity {
+    @apply flex min-w-0 items-center gap-1.5;
+  }
+
+  .mcp-eval-selection__name {
+    @apply min-w-0 truncate text-base-content;
+  }
+
+  .mcp-eval-selection__values {
+    @apply flex shrink-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5 tabular-nums;
+  }
+
+  .mcp-eval-selection__score {
+    @apply text-base-content;
+  }
+
+  .mcp-eval-selection__score--error {
+    color: var(--color-error);
+  }
+
+  .mcp-eval-selection__meta {
+    @apply text-xs text-subtle;
+  }
+
+  .mcp-attach-btn--active {
+    background-color: var(--item-selected-bg);
+    color: var(--color-primary);
   }
 </style>

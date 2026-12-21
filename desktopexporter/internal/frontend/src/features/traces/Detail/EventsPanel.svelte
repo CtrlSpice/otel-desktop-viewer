@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { tick, type Snippet } from 'svelte'
   import type { EventData } from '@/types/api-types'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { BarChartHorizontalIcon } from '@hugeicons/core-free-icons'
@@ -26,6 +26,7 @@
       event: EventData,
       index: number
     ) => DetailPropertyAttachContext
+    eventAction?: Snippet<[event: EventData, index: number]>
   }
 
   let {
@@ -34,6 +35,7 @@
     spanKey,
     selectedEventIndex = null,
     attachContextForEvent,
+    eventAction,
   }: Props = $props()
 
   let timeContext = getTimeContext()
@@ -102,6 +104,9 @@
         </tbody>
       </table>
     {/snippet}
+    {#snippet cardTrailingAction()}
+      {@render eventAction?.(event, index)}
+    {/snippet}
     <DisclosureSignalCard
       identity={JSON.stringify([
         spanKey,
@@ -111,6 +116,7 @@
         event.timestamp.toString(),
       ])}
       title={name}
+      trailingAction={eventAction ? cardTrailingAction : undefined}
       showChevron
       reveal={selectedEventIndex === index}
     >

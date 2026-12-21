@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import { App, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps'
   import PaneHeader, {
     paneTabID,
@@ -13,6 +13,7 @@
   import EvalParetoBlock from './EvalParetoBlock.svelte'
   import EvalRunTreeBlock from './EvalRunTreeBlock.svelte'
   import EvalStepChartBlock from './EvalStepChartBlock.svelte'
+  import { createHeightTransitionController } from './tab-height-transition'
   import {
     isArrowFrameResponse,
     isEvalCaseInspectResult,
@@ -64,20 +65,89 @@
   let toolError = $state('')
   let contextError = $state('')
   let activeTabIndex = $state(0)
+  let visitedBlockIds = $state<ReadonlySet<string>>(new Set())
+  let tabPanelEl = $state<HTMLDivElement | null>(null)
   let canAttachContext = $state(false)
   let attachedItems = $state<Map<string, AttachedContextItem>>(new Map())
   let mcpApp = $state<App | null>(null)
   let contextGeneration = 0
   let attachQueue: Promise<void> = Promise.resolve()
+  const tabHeightTransition = createHeightTransitionController()
 
   const attachedKeys = $derived(new Set(attachedItems.keys()))
+
+  function resetTabsForIllustration(next: ResolvedIllustration | null) {
+    tabHeightTransition.reset()
+    activeTabIndex = 0
+    visitedBlockIds =
+      next && next.blocks.length > 0 ? new Set([next.blocks[0]!.id]) : new Set()
+  }
+
+  function isSyncTabBlock(block: ResolvedBlock): boolean {
+    return (
+      block.status !== 'ok' ||
+      block.kind === 'service_map' ||
+      block.kind === 'overview_bubble'
+    )
+  }
+
+  function findActiveSection(targetBlockId: string): HTMLElement | null {
+    if (!tabPanelEl) return null
+    const sections =
+      tabPanelEl.querySelectorAll<HTMLElement>('section.mcp-block')
+    for (const candidate of sections) {
+      if (candidate.dataset.blockId === targetBlockId) {
+        return candidate
+      }
+    }
+    return null
+  }
+
+  function selectTab(id: string) {
+    if (!illustration) return
+    const idx = illustration.blocks.findIndex(b => b.id === id)
+    if (idx < 0 || idx === safeTabIndex) return
+    const nextBlock = illustration.blocks[idx]
+    if (!nextBlock) return
+    const alreadyVisited = visitedBlockIds.has(nextBlock.id)
+    const prevHeight = tabPanelEl
+      ? Math.round(tabPanelEl.getBoundingClientRect().height)
+      : 0
+    activeTabIndex = idx
+    if (!alreadyVisited) {
+      const nextVisited = new Set(visitedBlockIds)
+      nextVisited.add(nextBlock.id)
+      visitedBlockIds = nextVisited
+    }
+    if (prevHeight > 0 && tabPanelEl) {
+      const targetId = nextBlock.id
+      const syncTarget = alreadyVisited || isSyncTabBlock(nextBlock)
+      void tick().then(() => {
+        if (syncTarget) {
+          tabHeightTransition.animateNow(tabPanelEl, prevHeight)
+        } else {
+          tabHeightTransition.holdUntilSettled(
+            tabPanelEl,
+            findActiveSection(targetId),
+            prevHeight
+          )
+        }
+      })
+    } else {
+      tabHeightTransition.reset()
+    }
+  }
+
+  onDestroy(() => {
+    tabHeightTransition.reset()
+  })
 
   $effect(() => {
     if (initialIllustration !== null) {
       illustration = initialIllustration
       toolError = ''
       contextError = ''
-      activeTabIndex = 0
+      resetTabsForIllustration(initialIllustration)
     }
   })
 
@@ -140,7 +210,7 @@
       contextError = ''
       if (result.isError === true) {
         illustration = null
-        activeTabIndex = 0
+        resetTabsForIllustration(null)
         toolError = extractToolErrorMessage(
           result,
           'Telemetry tool returned an error.'
@@ -149,12 +219,15 @@
       }
       if (isWireResolvedIllustration(result.structuredContent)) {
         toolError = ''
-        illustration = normalizeResolvedIllustration(result.structuredContent)
-        activeTabIndex = 0
+        const normalized = normalizeResolvedIllustration(
+          result.structuredContent
+        )
+        illustration = normalized
+        resetTabsForIllustration(normalized)
         return
       }
       illustration = null
-      activeTabIndex = 0
+      resetTabsForIllustration(null)
       toolError = 'Telemetry illustration payload was invalid or missing.'
     }
     app.ontoolcancelled = () => {
@@ -420,18 +493,28 @@
       : null
   )
 
-  const visibleBlocks = $derived.by(() => {
+  const renderedBlocks = $derived.by(() => {
     if (!illustration) return []
     if (!isTabbed) return illustration.blocks
-    return activeBlock ? [activeBlock] : []
+    const out: ResolvedBlock[] = []
+    for (const block of illustration.blocks) {
+      if (block.id === activeBlock?.id || visitedBlockIds.has(block.id)) {
+        out.push(block)
+      }
+    }
+    return out
   })
 </script>
 
 {#snippet blocksContent()}
   <div class="mcp-canvas__blocks">
-    {#each visibleBlocks as block (block.id)}
+    {#each renderedBlocks as block (block.id)}
+      {@const isHidden = isTabbed && activeBlock?.id !== block.id}
       <section
         class="mcp-block"
+        class:mcp-block--hidden={isHidden}
+        hidden={isHidden || undefined}
+        aria-hidden={isHidden ? 'true' : undefined}
         data-block-id={block.id}
         data-block-kind={block.kind}
       >
@@ -550,16 +633,15 @@
           label: tabLabel(block, index),
         }))}
         activeID={activeBlock?.id ?? ''}
-        onSelect={id => {
-          const idx = illustration?.blocks.findIndex(b => b.id === id) ?? -1
-          if (idx >= 0) activeTabIndex = idx
-        }}
+        onSelect={selectTab}
         {tabPanelID}
         ariaLabel={illustration.title || 'Telemetry views'}
       />
       <div
+        bind:this={tabPanelEl}
         id={tabPanelID}
         role="tabpanel"
+        class="mcp-canvas__tabpanel"
         aria-labelledby={activeBlock
           ? paneTabID(tabPanelID, activeBlock.id)
           : undefined}
@@ -666,5 +748,10 @@
 
   .mcp-block {
     @apply flex flex-col gap-2;
+  }
+
+  .mcp-block[hidden],
+  .mcp-block--hidden {
+    display: none;
   }
 </style>

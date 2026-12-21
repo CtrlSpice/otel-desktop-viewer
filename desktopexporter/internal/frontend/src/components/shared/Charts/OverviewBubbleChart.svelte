@@ -184,6 +184,23 @@
     })
   })
 
+  const chartMaskID = $props.id()
+  const errorRingMaskID = `${chartMaskID}-error-ring-mask`
+
+  // Render larger bubbles first so smaller neighbours stay visible and clickable
+  // on top. Error rings render in a separate masked layer behind all bubble
+  // fills so a red ring never slices across another circle's fill.
+  const stackedBubbles = $derived.by(() =>
+    [...placedBubbles].sort((a, b) => {
+      if (b.r !== a.r) return b.r - a.r
+      return a.datum.id < b.datum.id ? -1 : a.datum.id > b.datum.id ? 1 : 0
+    })
+  )
+
+  const errorRingBubbles = $derived(
+    stackedBubbles.filter(bubble => bubble.datum.errorCount > 0)
+  )
+
   const axisTicks = $derived.by(() => {
     if (!timeDomain) return []
     const tickCount = Math.max(2, Math.min(6, Math.floor(innerWidth / 110)))
@@ -363,10 +380,23 @@
     const startX = brushStartX
     const endX = clientXToPlotX(event.clientX)
     resetBrush()
-    if (startX === null || !onZoomRange || !timeDomain) return
+    if (startX === null || !onZoomRange || !timeDomain) {
+      setTimeout(() => {
+        suppressBubbleClick = false
+      }, 0)
+      return
+    }
     const dragDistance = Math.abs(endX - startX)
-    if (dragDistance < MIN_BRUSH_DRAG_PX) return
+    if (dragDistance < MIN_BRUSH_DRAG_PX) {
+      setTimeout(() => {
+        suppressBubbleClick = false
+      }, 0)
+      return
+    }
     suppressBubbleClick = true
+    setTimeout(() => {
+      suppressBubbleClick = false
+    }, 0)
     const rawStart = Math.floor(plotXToMs(Math.min(startX, endX)))
     const rawEnd = Math.ceil(plotXToMs(Math.max(startX, endX)))
     if (rawEnd > rawStart) {
@@ -377,7 +407,9 @@
   function handleBrushPointerCancel(event: PointerEvent) {
     if (brushPointerId === null || event.pointerId !== brushPointerId) return
     resetBrush()
-    suppressBubbleClick = false
+    setTimeout(() => {
+      suppressBubbleClick = false
+    }, 0)
   }
 
   function handleBubbleEnter(bubble: OverviewPlacedBubble<T>) {
@@ -622,8 +654,64 @@
               />
             {/if}
 
+            {#if errorRingBubbles.length > 0}
+              <defs>
+                <mask
+                  id={errorRingMaskID}
+                  maskUnits="userSpaceOnUse"
+                  x={0}
+                  y={0}
+                  width={effectiveWidth}
+                  {height}
+                  style="mask-type: luminance"
+                >
+                  <rect
+                    x={0}
+                    y={0}
+                    width={effectiveWidth}
+                    {height}
+                    fill="white"
+                  />
+                  {#each stackedBubbles as bubble (bubble.datum.id)}
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={bubble.datum.errorCount > 0
+                        ? bubble.r + 1.5
+                        : bubble.r + 1}
+                      fill="black"
+                    />
+                  {/each}
+                </mask>
+              </defs>
+              <g
+                class="overview-bubble__error-rings"
+                mask={`url(#${errorRingMaskID})`}
+                aria-hidden="true"
+              >
+                {#each errorRingBubbles as bubble (bubble.datum.id)}
+                  {@const isActive = activeBubble?.datum.id === bubble.datum.id}
+                  {@const isDimmed =
+                    hoveredGroupKey !== null &&
+                    bubble.datum.groupKey !== hoveredGroupKey &&
+                    !isActive}
+                  <circle
+                    cx={bubble.cx}
+                    cy={bubble.cy}
+                    r={bubble.r + 3.5}
+                    fill="none"
+                    stroke="var(--color-error)"
+                    stroke-width="1.75"
+                    class="overview-bubble__error-ring"
+                    class:overview-bubble__node--dimmed={isDimmed}
+                    data-error-ring-for={bubble.datum.id}
+                  />
+                {/each}
+              </g>
+            {/if}
+
             <g class="overview-bubble__bubbles">
-              {#each placedBubbles as bubble (bubble.datum.id)}
+              {#each stackedBubbles as bubble (bubble.datum.id)}
                 {@const isActive = activeBubble?.datum.id === bubble.datum.id}
                 {@const isDimmed =
                   hoveredGroupKey !== null &&
@@ -649,7 +737,7 @@
                   onkeydown={event => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault()
-                      handleBubbleActivate(bubble.datum)
+                      onBubbleClick?.(bubble.datum)
                     }
                   }}
                 >
@@ -661,29 +749,6 @@
                     stroke="none"
                     class="overview-bubble__hit"
                   />
-                  {#if hasError}
-                    <circle
-                      cx={bubble.cx}
-                      cy={bubble.cy}
-                      r={bubble.r + 3.5}
-                      fill="none"
-                      stroke="var(--color-error)"
-                      stroke-width="1.75"
-                      class="overview-bubble__error-ring"
-                      aria-hidden="true"
-                    />
-                    {#if !bare}
-                      <circle
-                        cx={bubble.cx}
-                        cy={bubble.cy}
-                        r={bubble.r + 1.5}
-                        fill="var(--color-base-200)"
-                        stroke="none"
-                        class="overview-bubble__error-moat"
-                        aria-hidden="true"
-                      />
-                    {/if}
-                  {/if}
                   <circle
                     cx={bubble.cx}
                     cy={bubble.cy}
@@ -944,9 +1009,13 @@
     stroke-width: 2;
   }
 
-  .overview-bubble__error-ring,
-  .overview-bubble__error-moat {
+  .overview-bubble__error-ring {
     pointer-events: none;
+  }
+
+  .overview-bubble__error-ring {
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
   }
 
   .overview-bubble__circle {

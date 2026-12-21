@@ -5001,7 +5001,7 @@ describe('McpCanvasApp', () => {
     // Expand correlated log and attach its bodyPreview field
     const logSection = detail.querySelector<HTMLElement>('#span-log-log-ref-1')!
     await fireEvent.click(
-      within(logSection).getByRole('button', { name: /checkout\.failed/i })
+      logSection.querySelector<HTMLButtonElement>('.signal-row')!
     )
     await fireEvent.click(
       await within(logSection).findByRole('button', {
@@ -5015,7 +5015,7 @@ describe('McpCanvasApp', () => {
     // Expand link and attach its link.kind attribute
     const linksRegion = within(detail).getByLabelText('Span links')
     await fireEvent.click(
-      within(linksRegion).getByRole('button', { name: /Link/i })
+      linksRegion.querySelector<HTMLButtonElement>('.signal-row')!
     )
     await fireEvent.click(
       await within(linksRegion).findByRole('button', {
@@ -5578,5 +5578,292 @@ describe('McpCanvasApp host bridge', () => {
         ],
       })
     ).toBe(false)
+  })
+
+  it('partitions standalone services into an HTML shelf without dimming connected SVG nodes on hover', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360)
+
+    const mkSvc = (name: string, spans: number): ServiceSummary => ({
+      serviceIdentity: name,
+      serviceName: name,
+      serviceNamespace: '',
+      traceCount: 1,
+      spanCount: spans,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+      exemplarCount: 0,
+      logSeverityCounts: {
+        trace: 0,
+        debug: 0,
+        info: 0,
+        warn: 0,
+        error: 0,
+        fatal: 0,
+        other: 0,
+      },
+      lastSeen: '2000',
+    })
+    const api = mkSvc('api', 5)
+    const db = mkSvc('db', 3)
+    const worker = mkSvc('worker', 2)
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Service map shelf test',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sm-shelf',
+              kind: 'service_map',
+              status: 'ok',
+              summary: 'Map',
+              serviceMap: {
+                services: [api, db, worker],
+                connections: [
+                  {
+                    source: api,
+                    target: db,
+                    spanCount: 4,
+                    traceCount: 2,
+                    errorSpanCount: 0,
+                  },
+                ],
+                totalServices: 3,
+                truncated: false,
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange: () => {},
+      },
+    })
+
+    const shelf = await waitFor(() =>
+      screen.getByRole('region', { name: 'Standalone services' })
+    )
+    expect(within(shelf).getByText('[1]')).toBeInTheDocument()
+    const workerPill = within(shelf).getByRole('button', { name: 'worker' })
+    const canvas = container.querySelector('.mcp-service-map__canvas')!
+    const apiPill = await waitFor(() => {
+      const btn = canvas.querySelector<HTMLButtonElement>('button[title="api"]')
+      if (!btn) throw new Error('waiting for api pill')
+      return btn
+    })
+    const dbPill =
+      canvas.querySelector<HTMLButtonElement>('button[title="db"]')!
+    expect(apiPill).not.toBeNull()
+    expect(dbPill).not.toBeNull()
+    expect(canvas.querySelector('button[title="worker"]')).toBeNull()
+
+    await fireEvent.mouseEnter(workerPill)
+    expect(apiPill).not.toHaveAttribute('data-dimmed')
+    expect(dbPill).not.toHaveAttribute('data-dimmed')
+  })
+
+  it('hides the SVG canvas and graph controls when all services are standalone', async () => {
+    const solo: ServiceSummary = {
+      serviceIdentity: 'solo',
+      serviceName: 'solo',
+      serviceNamespace: '',
+      traceCount: 1,
+      spanCount: 1,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+      exemplarCount: 0,
+      logSeverityCounts: {
+        trace: 0,
+        debug: 0,
+        info: 0,
+        warn: 0,
+        error: 0,
+        fatal: 0,
+        other: 0,
+      },
+      lastSeen: '2000',
+    }
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Solo services',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sm-solo',
+              kind: 'service_map',
+              status: 'ok',
+              summary: 'Solo',
+              serviceMap: {
+                services: [solo],
+                connections: [],
+                totalServices: 1,
+                truncated: false,
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange: () => {},
+      },
+    })
+
+    const shelf = await waitFor(() =>
+      screen.getByRole('region', { name: 'Standalone services' })
+    )
+    expect(
+      within(shelf).getByRole('button', { name: 'solo' })
+    ).toBeInTheDocument()
+    expect(container.querySelector('.mcp-service-map__canvas')).toBeNull()
+    expect(
+      screen.queryByRole('radiogroup', { name: 'Service map orientation' })
+    ).toBeNull()
+  })
+
+  it('selects an overview bubble, attaches exact RFC3339 filters, and hides it when legend-filtered', async () => {
+    const onAttach = vi.fn<(items: AttachedContextItem[]) => void>()
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Overview click test',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'ov-click',
+              kind: 'overview_bubble',
+              status: 'ok',
+              summary: 'Home overview',
+              overviewBubble: {
+                signal: 'home',
+                bucketCount: 2,
+                overview: {
+                  startTime: '1700000000000000000',
+                  endTime: '1700000120000000000',
+                  bucketWidthNs: '60000000000',
+                  buckets: [
+                    {
+                      bucketStart: '1700000000000000000',
+                      serviceIdentity: 'api',
+                      serviceName: 'api',
+                      serviceNamespace: 'prod',
+                      totalCount: 10,
+                      traceCount: 4,
+                      metricDatapointCount: 3,
+                      logCount: 3,
+                      errorSpanCount: 1,
+                      errorLogCount: 0,
+                      errorCount: 1,
+                    },
+                    {
+                      bucketStart: '1700000060000000000',
+                      serviceIdentity: 'db',
+                      serviceName: 'db',
+                      serviceNamespace: 'prod',
+                      totalCount: 5,
+                      traceCount: 5,
+                      metricDatapointCount: 0,
+                      logCount: 0,
+                      errorSpanCount: 0,
+                      errorLogCount: 0,
+                      errorCount: 0,
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+        onAttachedContextsChange: onAttach,
+      },
+    })
+
+    const apiBubble = await waitFor(() =>
+      container.querySelector('[data-group-key="api"]')
+    )
+    expect(apiBubble).not.toBeNull()
+    await fireEvent.click(apiBubble!)
+
+    const detail = await waitFor(() =>
+      screen.getByRole('region', { name: 'Selected bucket details' })
+    )
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Add selection to chat' })
+    )
+    expect(onAttach).toHaveBeenCalledTimes(1)
+    const attachedText = onAttach.mock.calls[0]![0][0]!.text
+    expect(attachedText).toContain('signal: home')
+    expect(attachedText).toContain('serviceName: api')
+    expect(attachedText).toContain('serviceNamespace: prod')
+    expect(attachedText).toContain('startTime: 2023-11-14T22:13:20Z')
+    expect(attachedText).toContain('endTime: 2023-11-14T22:14:20Z')
+
+    // Isolating db in the legend hides api and removes the stale detail strip.
+    const legend = screen.getByRole('group', { name: 'Series legend' })
+    await fireEvent.click(within(legend).getByRole('button', { name: /db/i }))
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Selected bucket details' })
+      ).toBeNull()
+    })
+  })
+
+  it('keeps visited outer tabs mounted without re-fetching Arrow frames', async () => {
+    const fetchFrame = vi.fn(async () => buildTraceArrowBase64())
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Tabbed views',
+          mode: 'tabs',
+          blocks: [
+            {
+              id: 'tab-trace',
+              kind: 'trace_waterfall',
+              title: 'Trace view',
+              status: 'ok',
+              summary: 'Trace',
+              traceWaterfall: {
+                encoding: 'arrow-handle',
+                traceHandleId: 'h-trace-1',
+                traceId: TRACE_ID,
+                spanCount: 2,
+                logCount: 0,
+              },
+            },
+            {
+              id: 'tab-empty',
+              kind: 'service_map',
+              title: 'Service view',
+              status: 'ok',
+              summary: 'Map',
+              serviceMap: {
+                services: [],
+                connections: [],
+                totalServices: 0,
+                truncated: false,
+              },
+            },
+          ],
+        },
+        onFetchArrowFrame: fetchFrame,
+        onAttachedContextsChange: () => {},
+      },
+    })
+
+    await waitFor(() => {
+      expect(fetchFrame).toHaveBeenCalledTimes(1)
+    })
+    await fireEvent.click(screen.getByRole('tab', { name: 'Service view' }))
+    expect(screen.getByText('No services observed.')).toBeVisible()
+    await fireEvent.click(screen.getByRole('tab', { name: 'Trace view' }))
+    expect(fetchFrame).toHaveBeenCalledTimes(1)
   })
 })
