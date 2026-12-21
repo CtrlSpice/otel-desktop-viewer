@@ -1010,4 +1010,25 @@ describe('DetailProperty copy controls', () => {
 
     mcpView.unmount()
   })
+
+  it.each([
+    { interactive: false, showCopy: true },
+    { interactive: true, showCopy: false },
+  ])(
+    'hides Add to chat when interactive=$interactive and showCopy=$showCopy even with attach context',
+    ({ interactive, showCopy }) => {
+      const view = render(DetailPropertyAttachHarness, {
+        fieldName: 'http.route',
+        fieldType: 'string',
+        typedValue: { kind: 'string', value: '/checkout' },
+        origin: 'span',
+        interactive,
+        showCopy,
+      })
+      expect(
+        screen.queryByRole('button', { name: 'Add http.route to chat' })
+      ).toBeNull()
+      view.unmount()
+    }
+  )
 })

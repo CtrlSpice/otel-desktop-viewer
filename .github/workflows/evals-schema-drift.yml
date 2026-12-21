@@ -284,7 +284,7 @@ jobs:
               fi
               if [ "${SKILLS_OUTCOME:-}" != "success" ]
               then
-                echo "- [ ] Run \`make generate-skills\` and update \`internal/mcpserver/ir_guide.md\` so skills match the current MCP block schema."
+                echo "- [ ] Run \`make generate-skills\` and update \`skills/ir_guide.md\` so skills match the current MCP block schema."
                 if [ -f "${SUMMARY_DIR}/skills.log" ]
                 then
                   echo '  ```text'

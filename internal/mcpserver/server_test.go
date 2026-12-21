@@ -5,9 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1844,6 +1847,473 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, callRes.IsError, "headless client must not invoke %s", hiddenTool)
 	}
+
+	for _, hiddenURI := range []string{AppResourceURI, IRGuideResourceURI} {
+		_, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: hiddenURI})
+		require.Error(t, err, "headless client must not read %s", hiddenURI)
+		assert.Contains(t, err.Error(), mcpAppsExtensionKey)
+	}
+	guideRes, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: GuideResourceURI})
+	require.NoError(t, err)
+	require.Len(t, guideRes.Contents, 1)
+}
+
+func TestArrowCacheRejectsOversizedFrameWithoutEvicting(t *testing.T) {
+	cache := newArrowCache(4, 10)
+	liveID, err := cache.Put([]byte("12345"))
+	require.NoError(t, err)
+
+	oversizedID, err := cache.Put([]byte("01234567890"))
+	require.Error(t, err)
+	assert.Empty(t, oversizedID)
+
+	got, ok := cache.Get(liveID)
+	require.True(t, ok, "live entry must survive rejected oversized Put")
+	assert.Equal(t, []byte("12345"), got)
+
+	traceID := "00000000000000000000000000000099"
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("getTraceView", []any{traceID}): []byte("01234567890"),
+		},
+	}
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "Oversized spill",
+		"blocks": [{"kind": "trace_waterfall", "ref": {"traceId": "` + traceID + `"}}]
+	}`))
+	require.NoError(t, err)
+
+	resolved := NewResolver(ds, cache, 4).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 1)
+	assert.Equal(t, StatusError, resolved.Blocks[0].Status)
+	assert.Contains(t, resolved.Blocks[0].Notice, "exceeds cache limit")
+
+	got, ok = cache.Get(liveID)
+	require.True(t, ok, "live entry must survive resolver oversized spill")
+	assert.Equal(t, []byte("12345"), got)
+}
+
+func TestInspectSpanChecksBase64EncodedLength(t *testing.T) {
+	traceID := "00000000000000000000000000000002"
+	spanID := "0000000000000003"
+	boundarySpan := []byte("012345678901234") // raw len 15 <= 16, base64 len 20 > 16
+	ds := &stubDataSource{
+		arrow: map[string][]byte{
+			stubKey("getSpan", map[string]any{"traceId": traceID, "spanId": spanID}): boundarySpan,
+		},
+	}
+
+	ctx := context.Background()
+	srv := NewServer(ds, WithMaxInlineBytes(16))
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectSpan,
+		Arguments: map[string]any{"traceId": traceID, "spanId": spanID},
+	})
+	require.NoError(t, err)
+	assert.False(t, res.IsError)
+	sc, ok := res.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, string(EncodingArrowHandle), sc["encoding"])
+	handleID, ok := sc["spanHandleId"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, handleID)
+
+	fetchRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolFetchArrowFrame,
+		Arguments: map[string]any{"handleId": handleID},
+	})
+	require.NoError(t, err)
+	assert.False(t, fetchRes.IsError)
+	fetchMap, ok := fetchRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(boundarySpan), fetchMap["frame"])
+}
+
+func TestSharedServerDoesNotMutateListResultsAcrossClients(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(&stubDataSource{})
+
+	headlessClientCT, headlessClientST := mcp.NewInMemoryTransports()
+	headlessSS, err := srv.Connect(ctx, headlessClientST, nil)
+	require.NoError(t, err)
+	defer headlessSS.Close()
+	headlessClient := mcp.NewClient(&mcp.Implementation{Name: "headless", Version: "0.0.1"}, nil)
+	headlessCS, err := headlessClient.Connect(ctx, headlessClientCT, nil)
+	require.NoError(t, err)
+	defer headlessCS.Close()
+
+	uiClientCT, uiClientST := mcp.NewInMemoryTransports()
+	uiSS, err := srv.Connect(ctx, uiClientST, nil)
+	require.NoError(t, err)
+	defer uiSS.Close()
+	uiClient := mcp.NewClient(&mcp.Implementation{Name: "ui", Version: "0.0.1"}, uiClientOptions())
+	uiCS, err := uiClient.Connect(ctx, uiClientCT, nil)
+	require.NoError(t, err)
+	defer uiCS.Close()
+
+	headlessTools, err := headlessCS.ListTools(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, headlessTools.Tools, 2)
+
+	uiTools, err := uiCS.ListTools(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, uiTools.Tools, 7)
+
+	headlessResources, err := headlessCS.ListResources(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, headlessResources.Resources, 1)
+
+	uiResources, err := uiCS.ListResources(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, uiResources.Resources, 3)
+
+	assert.False(t, sessionSupportsUI(&mcp.CallToolRequest{}))
+}
+
+func TestInspectEvalIDLengthValidation(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(&stubDataSource{})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, uiClientOptions())
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer clientSession.Close()
+
+	tooLong := strings.Repeat("x", MaxEvalCaseIDLength+1)
+	caseRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalCase,
+		Arguments: map[string]any{"runIds": []any{"55555555-5555-5555-5555-555555555551"}, "caseId": tooLong},
+	})
+	require.NoError(t, err)
+	assert.True(t, caseRes.IsError)
+	assert.Contains(t, textFromCallResult(t, caseRes), "caseId:")
+
+	stepRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolInspectEvalStep,
+		Arguments: map[string]any{"stepId": tooLong},
+	})
+	require.NoError(t, err)
+	assert.True(t, stepRes.IsError)
+	assert.Contains(t, textFromCallResult(t, stepRes), "stepId:")
+}
+
+type arrowErrStubDataSource struct {
+	stubDataSource
+	arrowErr map[string]error
+}
+
+func (a *arrowErrStubDataSource) ReadArrow(ctx context.Context, method string, params any) ([]byte, int64, error) {
+	if err, ok := a.arrowErr[stubKey(method, params)]; ok {
+		return nil, 0, err
+	}
+	return a.stubDataSource.ReadArrow(ctx, method, params)
+}
+
+func TestIsNotFoundErrorOnlyMatchesSentinel(t *testing.T) {
+	assert.True(t, isNotFoundError(ErrNotFound))
+	assert.True(t, isNotFoundError(errors.Join(errors.New("context"), ErrNotFound)))
+	assert.False(t, isNotFoundError(errors.New("Binder Error: column not found")))
+	assert.False(t, isNotFoundError(errors.New("Catalog Error: table foo does not exist")))
+	assert.False(t, isNotFoundError(nil))
+
+	traceID := "00000000000000000000000000000077"
+	ds := &arrowErrStubDataSource{
+		arrowErr: map[string]error{
+			stubKey("getTraceView", []any{traceID}): errors.New("Binder Error: column not found"),
+		},
+	}
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "SQL error not masked",
+		"blocks": [{"kind": "trace_waterfall", "ref": {"traceId": "` + traceID + `"}}]
+	}`))
+	require.NoError(t, err)
+
+	resolved := NewResolver(ds, nil, defaultMaxInlineBytes).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 1)
+	assert.Equal(t, StatusError, resolved.Blocks[0].Status)
+	assert.Contains(t, resolved.Blocks[0].Notice, "column not found")
+}
+
+func TestNormalizeHexIDCanonicalUUIDDashes(t *testing.T) {
+	got, err := normalizeHexID("11111111-2222-3333-4444-555555555555", 32)
+	require.NoError(t, err)
+	assert.Equal(t, "11111111222233334444555555555555", got)
+
+	gotBare, err := normalizeHexID("11111111222233334444555555555555", 32)
+	require.NoError(t, err)
+	assert.Equal(t, "11111111222233334444555555555555", gotBare)
+
+	for _, bad := range []string{
+		"1111111-12222-3333-4444-555555555555",
+		"11111111-22223333-4444-555555555555",
+		"1111111122223333444455555555555-5",
+		"11111111--2222-3333-4444-55555555555",
+		"1111-1111-2222-3333-4444-5555-555555",
+	} {
+		_, err := normalizeHexID(bad, 32)
+		assert.Error(t, err, "expected %q to be rejected", bad)
+	}
+}
+
+type tzCaptureDataSource struct {
+	mu      sync.Mutex
+	offsets []int64
+}
+
+func (d *tzCaptureDataSource) CallRPC(_ context.Context, method string, params any) (json.RawMessage, error) {
+	if method == "getMetric" {
+		return json.RawMessage(`{
+			"metricRef":"11111111-2222-3333-4444-555555555555",
+			"name":"req.count",
+			"unit":"{req}",
+			"metricType":"Sum",
+			"aggregationTemporalityCode":1,
+			"resource":{"attributes":{"service.name":"svc"}},
+			"series":[{"seriesRef":"aaaaaaaa-0000-0000-0000-000000000001","datapointCount":5}]
+		}`), nil
+	}
+	return nil, ErrNotFound
+}
+
+func (d *tzCaptureDataSource) ReadArrow(_ context.Context, method string, params any) ([]byte, int64, error) {
+	if method == "getMetricView" {
+		m := params.(map[string]any)
+		d.mu.Lock()
+		d.offsets = append(d.offsets, m["tzOffsetNs"].(int64))
+		d.mu.Unlock()
+		return []byte("metric-frame"), 1, nil
+	}
+	return nil, 0, ErrNotFound
+}
+
+func TestResolverLocalTimezoneDynamicAndRaceFree(t *testing.T) {
+	winter := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.Local)
+	summer := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.Local)
+	_, winterOffset := winter.Zone()
+	_, summerOffset := summer.Zone()
+
+	var current atomic.Int64
+	current.Store(winter.UnixNano())
+	ds := &tzCaptureDataSource{}
+	resolver := NewResolver(ds, nil, defaultMaxInlineBytes)
+	resolver.SetLocalTimezone(true)
+	resolver.now = func() time.Time { return time.Unix(0, current.Load()).In(time.Local) }
+
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "TZ test",
+		"blocks": [{"kind": "metric_chart", "ref": {"metricRef": "11111111-2222-3333-4444-555555555555"}}]
+	}`))
+	require.NoError(t, err)
+
+	_ = resolver.Resolve(context.Background(), spec)
+	current.Store(summer.UnixNano())
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = resolver.Resolve(context.Background(), spec)
+		}()
+	}
+	wg.Wait()
+
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	require.Len(t, ds.offsets, 5)
+	assert.Contains(t, ds.offsets, int64(winterOffset)*1_000_000_000)
+	assert.Contains(t, ds.offsets, int64(summerOffset)*1_000_000_000)
+}
+
+type secondaryErrDataSource struct {
+	stubDataSource
+	rpcErr   map[string]error
+	arrowErr map[string]error
+}
+
+func (s *secondaryErrDataSource) CallRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err, ok := s.rpcErr[stubKey(method, params)]; ok {
+		return nil, err
+	}
+	return s.stubDataSource.CallRPC(ctx, method, params)
+}
+
+func (s *secondaryErrDataSource) ReadArrow(ctx context.Context, method string, params any) ([]byte, int64, error) {
+	if err, ok := s.arrowErr[stubKey(method, params)]; ok {
+		return nil, 0, err
+	}
+	return s.stubDataSource.ReadArrow(ctx, method, params)
+}
+
+func TestResolveSurfacesSecondaryFetchErrorsAsNotice(t *testing.T) {
+	traceID := "00000000000000000000000000000088"
+	metricRef := "11111111-2222-3333-4444-555555555588"
+	series1 := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee88"
+
+	ds := &secondaryErrDataSource{
+		stubDataSource: stubDataSource{
+			arrow: map[string][]byte{
+				stubKey("getTraceView", []any{traceID}): []byte("trace-frame"),
+				stubKey("getMetricView", map[string]any{
+					"metricRef":            metricRef,
+					"startTime":            nil,
+					"endTime":              nil,
+					"targetBuckets":        heatmapBucketTarget,
+					"quantiles":            defaultHistogramQuantiles,
+					"tzOffsetNs":           int64(0),
+					"viewBuckets":          scalarViewBuckets,
+					"sparklineBuckets":     int64(0),
+					"datapointSeriesRefs":  []string{series1},
+					"datapointSeriesLimit": int64(1),
+				}): []byte("metric-frame"),
+			},
+			rpc: map[string]json.RawMessage{
+				stubKey("getMetric", []any{metricRef}): json.RawMessage(`{
+					"metricRef":"` + metricRef + `",
+					"name":"latency",
+					"unit":"ms",
+					"metricType":"Histogram",
+					"aggregationTemporalityCode":1,
+					"resource":{"attributes":{"service.name":"api"}},
+					"series":[{"seriesRef":"` + series1 + `","datapointCount":10}]
+				}`),
+			},
+		},
+		rpcErr: map[string]error{
+			stubKey("getTraceOverview", []any{traceID}): errors.New("overview rpc boom"),
+		},
+		arrowErr: map[string]error{
+			stubKey("getTraceLogSummaries", []any{traceID}): errors.New("logs arrow boom"),
+			stubKey("getMetricAggregateView", map[string]any{
+				"metricRef":          metricRef,
+				"startTime":          nil,
+				"endTime":            nil,
+				"targetBuckets":      heatmapBucketTarget,
+				"seriesRefs":         []string{series1},
+				"quantiles":          defaultHistogramQuantiles,
+				"tzOffsetNs":         int64(0),
+				"viewBuckets":        scalarViewBuckets,
+				"selectedSeriesRefs": []string{},
+			}): errors.New("agg boom"),
+			stubKey("getMetricAggregateView", map[string]any{
+				"metricRef":     metricRef,
+				"startTime":     nil,
+				"endTime":       nil,
+				"targetBuckets": int64(1),
+				"seriesRefs":    []string{series1},
+				"quantiles":     defaultHistogramQuantiles,
+				"tzOffsetNs":    int64(0),
+				"viewBuckets":   int64(0),
+			}): errors.New("summary boom"),
+		},
+	}
+
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "Secondary errors",
+		"blocks": [
+			{"kind": "trace_waterfall", "ref": {"traceId": "` + traceID + `", "includeLogs": true}},
+			{"kind": "metric_chart", "ref": {"metricRef": "` + metricRef + `"}}
+		]
+	}`))
+	require.NoError(t, err)
+
+	resolved := NewResolver(ds, nil, defaultMaxInlineBytes).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 2)
+	assert.Equal(t, StatusOK, resolved.Blocks[0].Status)
+	assert.Contains(t, resolved.Blocks[0].Notice, "overview rpc boom")
+	assert.Contains(t, resolved.Blocks[0].Notice, "logs arrow boom")
+	assert.Equal(t, StatusOK, resolved.Blocks[1].Status)
+	assert.Contains(t, resolved.Blocks[1].Notice, "agg boom")
+	assert.Contains(t, resolved.Blocks[1].Notice, "summary boom")
+}
+
+type parallelConnDataSource struct {
+	stubDataSource
+	nodes       []map[string]any
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (p *parallelConnDataSource) CallRPC(_ context.Context, method string, params any) (json.RawMessage, error) {
+	if method == "getStats" {
+		return json.RawMessage(`{"traces":{"lastReceived":"1790935200000000000"}}`), nil
+	}
+	if method == "query" {
+		rows := make([][]any, len(p.nodes))
+		for i, n := range p.nodes {
+			rows[i] = []any{n}
+		}
+		return json.Marshal(map[string]any{
+			"columns":   []queryColumn{{Name: "entry", Type: "JSON"}},
+			"rows":      rows,
+			"truncated": false,
+		})
+	}
+	if method == "discoverTelemetry" {
+		cur := p.inFlight.Add(1)
+		for {
+			prev := p.maxInFlight.Load()
+			if cur <= prev || p.maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		p.inFlight.Add(-1)
+
+		opts := params.(map[string]any)["options"].(map[string]any)
+		svcID := opts["serviceIdentity"].(string)
+		if svcID == "id-0" {
+			return json.RawMessage(`{"rows":[[{"source":{"serviceIdentity":"id-0","serviceName":"svc-0"},"target":{"serviceIdentity":"id-1","serviceName":"svc-1"},"spanCount":5,"traceCount":2,"errorSpanCount":0}]]}`), nil
+		}
+		return json.RawMessage(`{"rows":[]}`), nil
+	}
+	return nil, ErrNotFound
+}
+
+func TestResolveServiceMapBoundedConcurrency(t *testing.T) {
+	nodes := make([]map[string]any, 10)
+	for i := range nodes {
+		nodes[i] = map[string]any{
+			"serviceIdentity": fmt.Sprintf("id-%d", i),
+			"serviceName":     fmt.Sprintf("svc-%d", i),
+			"spanCount":       10 - i,
+		}
+	}
+	ds := &parallelConnDataSource{nodes: nodes}
+	spec, err := DecodeAndValidateSpec(json.RawMessage(`{
+		"version": 1,
+		"title": "Bounded service map",
+		"blocks": [{"kind": "service_map", "ref": {"maxNodes": 10}}]
+	}`))
+	require.NoError(t, err)
+
+	resolved := NewResolver(ds, nil, 0).Resolve(context.Background(), spec)
+	require.Len(t, resolved.Blocks, 1)
+	b := resolved.Blocks[0]
+	assert.Equal(t, StatusOK, b.Status)
+	require.NotNil(t, b.ServiceMap)
+	assert.Len(t, b.ServiceMap.Services, 10)
+	assert.Len(t, b.ServiceMap.Connections, 1)
+	peak := ds.maxInFlight.Load()
+	assert.GreaterOrEqual(t, peak, int32(2), "expected parallel connection discovery")
+	assert.LessOrEqual(t, peak, int32(maxServiceMapConcurrency), "must bound connection discovery concurrency")
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {

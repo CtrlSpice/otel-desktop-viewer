@@ -161,7 +161,7 @@
   })
 
   const runCountLabel = $derived(
-    allRuns.length === 1 ? '1 run' : `${allRuns.length} runs`
+    allRuns.length === 1 ? '[1 run]' : `[${allRuns.length} runs]`
   )
 
   const runColors = $derived.by(() => {

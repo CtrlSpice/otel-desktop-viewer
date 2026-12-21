@@ -15,8 +15,10 @@
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import DetailPropertyAttachScope from '@/components/shared/Detail/DetailPropertyAttachScope.svelte'
   import {
     setDetailPropertyAttachContext,
+    type DetailPropertyAttachContext,
     type DetailPropertyAttachPayload,
   } from '@/components/shared/Detail/detail-property-attach-context'
   import { attributeValueCopy } from '@/components/shared/Detail/detail-value'
@@ -30,6 +32,7 @@
   import { LogIcon } from '@/icons'
   import type {
     Attribute,
+    EventData,
     LinkData,
     SpanData,
     TraceLogSummary,
@@ -167,6 +170,98 @@
         fieldContextText(payload)
       ),
   })
+
+  function fieldHeader(prefix: string, payload: DetailPropertyAttachPayload) {
+    const typeSuffix = payload.fieldType ? ` (${payload.fieldType})` : ''
+    const originSuffix = payload.origin ? ` [${payload.origin}]` : ''
+    return `${prefix}: ${payload.fieldName}${typeSuffix}${originSuffix}`
+  }
+
+  function eventAttachContext(
+    event: EventData,
+    index: number
+  ): DetailPropertyAttachContext {
+    const keyFor = (payload: DetailPropertyAttachPayload) =>
+      `event-field:${summarySpan.traceId}:${summarySpan.spanId}:${index}:${event.timestamp.toString()}:${payload.origin ?? ''}:${payload.fieldName}:${payload.valueText}`
+    const eventName = event.name || `event ${index + 1}`
+    return {
+      get canAttach() {
+        return canAttachContext
+      },
+      isAttached: payload => attachedKeys.has(keyFor(payload)),
+      toggleAttach: payload => {
+        const spanTitle = summarySpan.name || 'Unnamed span'
+        const serviceSuffix = serviceName ? ` (${serviceName})` : ''
+        onToggleAttach(
+          keyFor(payload),
+          `${eventName} · ${payload.fieldName}`,
+          [
+            fieldHeader('Event field', payload),
+            `Event: ${eventName} (#${index + 1})`,
+            `Span: ${spanTitle}${serviceSuffix}`,
+            `trace_id=${summarySpan.traceId} span_id=${summarySpan.spanId}`,
+            `${payload.fieldName}=${payload.valueText}`,
+          ].join('\n')
+        )
+      },
+    }
+  }
+
+  function logAttachContext(log: TraceLogSummary): DetailPropertyAttachContext {
+    const keyFor = (payload: DetailPropertyAttachPayload) =>
+      `log-field:${log.logRef}:${payload.origin ?? ''}:${payload.fieldName}:${payload.valueText}`
+    const logTitle = log.eventName || log.serviceName || 'Log'
+    return {
+      get canAttach() {
+        return canAttachContext
+      },
+      isAttached: payload => attachedKeys.has(keyFor(payload)),
+      toggleAttach: payload => {
+        const serviceSuffix = log.serviceName ? ` (${log.serviceName})` : ''
+        onToggleAttach(
+          keyFor(payload),
+          `${logTitle} · ${payload.fieldName}`,
+          [
+            fieldHeader('Log field', payload),
+            `Log: ${log.eventName || 'Log'}${serviceSuffix}`,
+            `log_ref=${log.logRef} trace_id=${summarySpan.traceId} span_id=${log.spanId || summarySpan.spanId}`,
+            `${payload.fieldName}=${payload.valueText}`,
+          ].join('\n')
+        )
+      },
+    }
+  }
+
+  function linkAttachContext(
+    link: LinkData,
+    index: number
+  ): DetailPropertyAttachContext {
+    const keyFor = (payload: DetailPropertyAttachPayload) =>
+      `link-field:${summarySpan.traceId}:${summarySpan.spanId}:${index}:${link.traceId ?? ''}:${link.spanId ?? ''}:${payload.origin ?? ''}:${payload.fieldName}:${payload.valueText}`
+    const targetLabel = linkLabel(link)
+    return {
+      get canAttach() {
+        return canAttachContext
+      },
+      isAttached: payload => attachedKeys.has(keyFor(payload)),
+      toggleAttach: payload => {
+        const spanTitle = summarySpan.name || 'Unnamed span'
+        const serviceSuffix = serviceName ? ` (${serviceName})` : ''
+        onToggleAttach(
+          keyFor(payload),
+          `${targetLabel} · ${payload.fieldName}`,
+          [
+            fieldHeader('Link field', payload),
+            `Link: ${targetLabel} (#${index + 1})`,
+            `target_trace_id=${link.traceId ?? 'null'} target_span_id=${link.spanId ?? 'null'}`,
+            `Source span: ${spanTitle}${serviceSuffix}`,
+            `trace_id=${summarySpan.traceId} span_id=${summarySpan.spanId}`,
+            `${payload.fieldName}=${payload.valueText}`,
+          ].join('\n')
+        )
+      },
+    }
+  }
 
   function canSelectTargetSpan(targetSpanId: string): boolean {
     if (!onSelectSpan) return false
@@ -484,7 +579,7 @@
     {#snippet action()}
       <div class="header-icon-controls" role="group" aria-label="Span actions">
         <LoadingStatus
-          pending={loading && requestedFields.length > 0}
+          pending={loading}
           {requestKey}
           label="Loading span…"
           compact
@@ -495,6 +590,7 @@
             class="header-icon-button mcp-attach-btn tooltip tooltip-left"
             class:mcp-attach-btn--active={isAttached}
             aria-pressed={isAttached}
+            disabled={loading && !span}
             aria-label={isAttached
               ? 'Remove span from chat'
               : 'Add span to chat'}
@@ -603,7 +699,7 @@
       </div>
     </div>
 
-    {#if error && requestedFields.length > 0}
+    {#if error}
       <p class="px-4 pb-2 text-sm text-papaya" role="alert">{error}</p>
     {/if}
 
@@ -668,6 +764,7 @@
           spanStartTime={summarySpan.startTime}
           {spanKey}
           {selectedEventIndex}
+          attachContextForEvent={eventAttachContext}
         />
         {#each correlatedLogs as log (log.logRef)}
           {@const logExpanded = expandedLogRefs.has(log.logRef)}
@@ -692,58 +789,60 @@
               {/snippet}
             </LogCard>
             {#if logExpanded}
-              <table
-                class="detail-fields w-full"
-                aria-label="Log summary details"
-              >
-                <tbody>
-                  <DetailProperty
-                    fieldName="timeUnixNano"
-                    fieldValue={log.timestamp.toString()}
-                    timestampLabel={formatTimestamp(
-                      log.timestamp,
-                      activeTimezone,
-                      'milliseconds'
-                    )}
-                    fieldType="fixed64"
-                  />
-                  <DetailProperty
-                    fieldName="severityNumber"
-                    fieldValue={log.severityNumber.toString()}
-                    valueLabel={log.severityText || undefined}
-                    fieldType="enum"
-                  />
-                  {#if log.eventName}
+              <DetailPropertyAttachScope context={logAttachContext(log)}>
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Log summary details"
+                >
+                  <tbody>
                     <DetailProperty
-                      fieldName="eventName"
-                      fieldValue={log.eventName}
-                      fieldType="string"
+                      fieldName="timeUnixNano"
+                      fieldValue={log.timestamp.toString()}
+                      timestampLabel={formatTimestamp(
+                        log.timestamp,
+                        activeTimezone,
+                        'milliseconds'
+                      )}
+                      fieldType="fixed64"
                     />
-                  {/if}
-                  {#if log.serviceName}
                     <DetailProperty
-                      fieldName="service.name"
-                      fieldValue={log.serviceName}
-                      fieldType="string"
+                      fieldName="severityNumber"
+                      fieldValue={log.severityNumber.toString()}
+                      valueLabel={log.severityText || undefined}
+                      fieldType="enum"
                     />
-                  {/if}
-                  {#if log.bodyPreview}
-                    <DetailProperty
-                      fieldName="bodyPreview"
-                      fieldValue={log.bodyPreview}
-                      fieldType={log.bodyType ?? 'string'}
-                    />
-                  {/if}
-                  {#if log.spanId}
-                    <DetailProperty
-                      fieldName="spanId"
-                      fieldValue={log.spanId}
-                      fieldType="bytes"
-                      identifier
-                    />
-                  {/if}
-                </tbody>
-              </table>
+                    {#if log.eventName}
+                      <DetailProperty
+                        fieldName="eventName"
+                        fieldValue={log.eventName}
+                        fieldType="string"
+                      />
+                    {/if}
+                    {#if log.serviceName}
+                      <DetailProperty
+                        fieldName="service.name"
+                        fieldValue={log.serviceName}
+                        fieldType="string"
+                      />
+                    {/if}
+                    {#if log.bodyPreview}
+                      <DetailProperty
+                        fieldName="bodyPreview"
+                        fieldValue={log.bodyPreview}
+                        fieldType={log.bodyType ?? 'string'}
+                      />
+                    {/if}
+                    {#if log.spanId}
+                      <DetailProperty
+                        fieldName="spanId"
+                        fieldValue={log.spanId}
+                        fieldType="bytes"
+                        identifier
+                      />
+                    {/if}
+                  </tbody>
+                </table>
+              </DetailPropertyAttachScope>
             {/if}
           </section>
         {/each}
@@ -802,79 +901,81 @@
                 {linkFieldCount(link)} fields
               </span>
             {/snippet}
-            <table
-              class="detail-fields w-full"
-              aria-label="Link {link.traceId ?? 'invalid target'}"
-            >
-              <tbody>
-                <DetailProperty
-                  fieldName="traceId"
-                  fieldType="bytes | null"
-                  fieldValue={link.traceId ?? 'null'}
-                >
-                  {#snippet value()}
-                    {#if sameTraceSpanId && link.traceId}
-                      <button
-                        type="button"
-                        class="detail-cell__value link link-primary"
-                        onclick={() => onSelectSpan?.(sameTraceSpanId)}
-                      >
+            <DetailPropertyAttachScope context={linkAttachContext(link, index)}>
+              <table
+                class="detail-fields w-full"
+                aria-label="Link {link.traceId ?? 'invalid target'}"
+              >
+                <tbody>
+                  <DetailProperty
+                    fieldName="traceId"
+                    fieldType="bytes | null"
+                    fieldValue={link.traceId ?? 'null'}
+                  >
+                    {#snippet value()}
+                      {#if sameTraceSpanId && link.traceId}
+                        <button
+                          type="button"
+                          class="detail-cell__value link link-primary"
+                          onclick={() => onSelectSpan?.(sameTraceSpanId)}
+                        >
+                          <Identifier value={link.traceId} />
+                        </button>
+                      {:else if link.traceId}
                         <Identifier value={link.traceId} />
-                      </button>
-                    {:else if link.traceId}
-                      <Identifier value={link.traceId} />
-                    {:else}
-                      <span class="detail-cell__value">null</span>
-                    {/if}
-                  {/snippet}
-                </DetailProperty>
-                <DetailProperty
-                  fieldName="spanId"
-                  fieldType="bytes | null"
-                  fieldValue={link.spanId ?? 'null'}
-                >
-                  {#snippet value()}
-                    {#if sameTraceSpanId}
-                      <button
-                        type="button"
-                        class="detail-cell__value link link-primary"
-                        onclick={() => onSelectSpan?.(sameTraceSpanId)}
-                      >
-                        <Identifier value={sameTraceSpanId} />
-                      </button>
-                    {:else if link.spanId}
-                      <Identifier value={link.spanId} />
-                    {:else}
-                      <span class="detail-cell__value">null</span>
-                    {/if}
-                  {/snippet}
-                </DetailProperty>
-                <DetailProperty
-                  fieldName="traceState"
-                  fieldValue={link.traceState}
-                  fieldType="string"
-                />
-                <AttributeRows
-                  attributes={link.attributes}
-                  owner={`link ${index + 1}`}
-                  source="link"
-                />
-                {#if link.flags > 0}
+                      {:else}
+                        <span class="detail-cell__value">null</span>
+                      {/if}
+                    {/snippet}
+                  </DetailProperty>
                   <DetailProperty
-                    fieldName="flags"
-                    fieldValue={link.flags.toString()}
-                    fieldType="uint32"
-                  />
-                {/if}
-                {#if link.droppedAttributesCount > 0}
+                    fieldName="spanId"
+                    fieldType="bytes | null"
+                    fieldValue={link.spanId ?? 'null'}
+                  >
+                    {#snippet value()}
+                      {#if sameTraceSpanId}
+                        <button
+                          type="button"
+                          class="detail-cell__value link link-primary"
+                          onclick={() => onSelectSpan?.(sameTraceSpanId)}
+                        >
+                          <Identifier value={sameTraceSpanId} />
+                        </button>
+                      {:else if link.spanId}
+                        <Identifier value={link.spanId} />
+                      {:else}
+                        <span class="detail-cell__value">null</span>
+                      {/if}
+                    {/snippet}
+                  </DetailProperty>
                   <DetailProperty
-                    fieldName="droppedAttributesCount"
-                    fieldValue={link.droppedAttributesCount.toString()}
-                    fieldType="uint32"
+                    fieldName="traceState"
+                    fieldValue={link.traceState}
+                    fieldType="string"
                   />
-                {/if}
-              </tbody>
-            </table>
+                  <AttributeRows
+                    attributes={link.attributes}
+                    owner={`link ${index + 1}`}
+                    source="link"
+                  />
+                  {#if link.flags > 0}
+                    <DetailProperty
+                      fieldName="flags"
+                      fieldValue={link.flags.toString()}
+                      fieldType="uint32"
+                    />
+                  {/if}
+                  {#if link.droppedAttributesCount > 0}
+                    <DetailProperty
+                      fieldName="droppedAttributesCount"
+                      fieldValue={link.droppedAttributesCount.toString()}
+                      fieldType="uint32"
+                    />
+                  {/if}
+                </tbody>
+              </table>
+            </DetailPropertyAttachScope>
           </DisclosureSignalCard>
         {/each}
       </div>

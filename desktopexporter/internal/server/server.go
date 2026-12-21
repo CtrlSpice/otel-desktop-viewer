@@ -244,7 +244,7 @@ func (s *Server) initHandler() error {
 		AllowOriginFunc: isLoopbackOrigin,
 		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"*"},
-		ExposedHeaders:  []string{"X-Arrow-Rows", "Mcp-Session-Id"},
+		ExposedHeaders:  []string{"X-Arrow-Rows"},
 	})
 	s.server.Handler = c.Handler(mux)
 	return nil

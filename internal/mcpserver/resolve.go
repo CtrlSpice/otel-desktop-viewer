@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
@@ -19,6 +20,7 @@ const (
 	heatmapBucketTarget      int64 = 100
 	scalarViewBuckets        int64 = 120
 	defaultVisibleTimeseries       = 10
+	maxServiceMapConcurrency       = 6
 )
 
 var defaultHistogramQuantiles = []float64{0.5, 0.95, 0.99}
@@ -55,13 +57,65 @@ type Resolver struct {
 	ds             DataSource
 	cache          *arrowCache
 	maxInlineBytes int
+	tzMu           sync.RWMutex
 	tzName         string
 	tzOffsetNs     int64
+	useLocalTZ     bool
+	now            func() time.Time
 }
 
 func (r *Resolver) SetTimezone(tzName string, tzOffsetNs int64) {
+	r.tzMu.Lock()
+	defer r.tzMu.Unlock()
+	r.useLocalTZ = false
 	r.tzName = strings.TrimSpace(tzName)
 	r.tzOffsetNs = tzOffsetNs
+}
+
+func (r *Resolver) SetLocalTimezone(enabled bool) {
+	r.tzMu.Lock()
+	defer r.tzMu.Unlock()
+	r.useLocalTZ = enabled
+}
+
+func (r *Resolver) currentTimezone() (string, int64) {
+	r.tzMu.RLock()
+	useLocal := r.useLocalTZ
+	tzName := r.tzName
+	tzOffsetNs := r.tzOffsetNs
+	nowFn := r.now
+	r.tzMu.RUnlock()
+	if !useLocal {
+		return tzName, tzOffsetNs
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return localTimezone(nowFn())
+}
+
+func localTimezone(now time.Time) (string, int64) {
+	_, offsetSec := now.Zone()
+	tzName := ""
+	if loc := now.Location(); loc != nil {
+		tzName = loc.String()
+		if tzName == "Local" || tzName == "UTC" {
+			tzName = ""
+		}
+	}
+	return tzName, int64(offsetSec) * 1_000_000_000
+}
+
+func appendNotice(existing, addition string) string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return existing
+	}
+	existing = strings.TrimSpace(existing)
+	if existing == "" {
+		return addition
+	}
+	return existing + " " + addition
 }
 
 func NewResolver(ds DataSource, cache *arrowCache, maxInlineBytes int) *Resolver {
@@ -159,6 +213,8 @@ func (r *Resolver) resolveTraceWaterfall(
 			logCount = int64(ov.Trace.LogCount)
 			durationNs = ov.Trace.DurationNs
 		}
+	} else if !isNotFoundError(overviewErr) {
+		block.Notice = appendNotice(block.Notice, fmt.Sprintf("Trace overview metadata unavailable: %v.", overviewErr))
 	}
 
 	var logsBytes []byte
@@ -168,6 +224,8 @@ func (r *Resolver) resolveTraceWaterfall(
 			if logCount == 0 {
 				logCount = lr
 			}
+		} else if !isNotFoundError(lerr) {
+			block.Notice = appendNotice(block.Notice, fmt.Sprintf("Trace logs unavailable: %v.", lerr))
 		}
 	}
 
@@ -190,9 +248,23 @@ func (r *Resolver) resolveTraceWaterfall(
 		*remainingInline -= totalEncoded
 	} else {
 		data.Encoding = EncodingArrowHandle
-		data.TraceHandleID = r.cache.Put(traceBytes)
+		traceHandleID, err := r.cache.Put(traceBytes)
+		if err != nil {
+			block.Status = StatusError
+			block.Notice = err.Error()
+			block.Summary = fmt.Sprintf("Trace %s: error (%s)", shortID(ref.TraceID), err.Error())
+			return block
+		}
+		data.TraceHandleID = traceHandleID
 		if len(logsBytes) > 0 {
-			data.LogsHandleID = r.cache.Put(logsBytes)
+			logsHandleID, err := r.cache.Put(logsBytes)
+			if err != nil {
+				block.Status = StatusError
+				block.Notice = err.Error()
+				block.Summary = fmt.Sprintf("Trace %s: error (%s)", shortID(ref.TraceID), err.Error())
+				return block
+			}
+			data.LogsHandleID = logsHandleID
 		}
 	}
 
@@ -286,19 +358,21 @@ func (r *Resolver) resolveMetricChart(
 		endParam = ref.EndTime
 	}
 
+	tzName, tzOffsetNs := r.currentTimezone()
+
 	viewParams := map[string]any{
 		"metricRef":            ref.MetricRef,
 		"startTime":            startParam,
 		"endTime":              endParam,
 		"targetBuckets":        metricBucketTarget,
-		"tzOffsetNs":           r.tzOffsetNs,
+		"tzOffsetNs":           tzOffsetNs,
 		"viewBuckets":          scalarViewBuckets,
 		"sparklineBuckets":     int64(0),
 		"datapointSeriesRefs":  visibleSeriesRefs,
 		"datapointSeriesLimit": int64(len(visibleSeriesRefs)),
 	}
-	if r.tzName != "" {
-		viewParams["tzName"] = r.tzName
+	if tzName != "" {
+		viewParams["tzName"] = tzName
 	}
 	if isHistogram {
 		viewParams["targetBuckets"] = heatmapBucketTarget
@@ -332,15 +406,17 @@ func (r *Resolver) resolveMetricChart(
 			"targetBuckets":      heatmapBucketTarget,
 			"seriesRefs":         visibleSeriesRefs,
 			"quantiles":          defaultHistogramQuantiles,
-			"tzOffsetNs":         r.tzOffsetNs,
+			"tzOffsetNs":         tzOffsetNs,
 			"viewBuckets":        scalarViewBuckets,
 			"selectedSeriesRefs": []string{},
 		}
-		if r.tzName != "" {
-			aggParams["tzName"] = r.tzName
+		if tzName != "" {
+			aggParams["tzName"] = tzName
 		}
 		if ab, _, aerr := r.ds.ReadArrow(ctx, "getMetricAggregateView", aggParams); aerr == nil {
 			aggregateBytes = ab
+		} else if !isNotFoundError(aerr) {
+			block.Notice = appendNotice(block.Notice, fmt.Sprintf("Metric aggregate view unavailable: %v.", aerr))
 		}
 		summaryParams := map[string]any{
 			"metricRef":     ref.MetricRef,
@@ -349,14 +425,16 @@ func (r *Resolver) resolveMetricChart(
 			"targetBuckets": int64(1),
 			"seriesRefs":    visibleSeriesRefs,
 			"quantiles":     defaultHistogramQuantiles,
-			"tzOffsetNs":    r.tzOffsetNs,
+			"tzOffsetNs":    tzOffsetNs,
 			"viewBuckets":   int64(0),
 		}
-		if r.tzName != "" {
-			summaryParams["tzName"] = r.tzName
+		if tzName != "" {
+			summaryParams["tzName"] = tzName
 		}
 		if sb, _, serr := r.ds.ReadArrow(ctx, "getMetricAggregateView", summaryParams); serr == nil {
 			aggregateSummaryBytes = sb
+		} else if !isNotFoundError(serr) {
+			block.Notice = appendNotice(block.Notice, fmt.Sprintf("Metric aggregate summary unavailable: %v.", serr))
 		}
 	} else if !isHistogram && len(visibleSeriesRefs) >= 2 {
 		aggParams := map[string]any{
@@ -366,15 +444,17 @@ func (r *Resolver) resolveMetricChart(
 			"targetBuckets":      heatmapBucketTarget,
 			"seriesRefs":         visibleSeriesRefs,
 			"quantiles":          defaultHistogramQuantiles,
-			"tzOffsetNs":         r.tzOffsetNs,
+			"tzOffsetNs":         tzOffsetNs,
 			"viewBuckets":        scalarViewBuckets,
 			"selectedSeriesRefs": []string{},
 		}
-		if r.tzName != "" {
-			aggParams["tzName"] = r.tzName
+		if tzName != "" {
+			aggParams["tzName"] = tzName
 		}
 		if ab, _, aerr := r.ds.ReadArrow(ctx, "getMetricAggregateView", aggParams); aerr == nil {
 			aggregateBytes = ab
+		} else if !isNotFoundError(aerr) {
+			block.Notice = appendNotice(block.Notice, fmt.Sprintf("Metric aggregate view unavailable: %v.", aerr))
 		}
 	}
 
@@ -410,12 +490,33 @@ func (r *Resolver) resolveMetricChart(
 		*remainingInline -= totalEncoded
 	} else {
 		data.Encoding = EncodingArrowHandle
-		data.MetricHandleID = r.cache.Put(metricBytes)
+		metricHandleID, err := r.cache.Put(metricBytes)
+		if err != nil {
+			block.Status = StatusError
+			block.Notice = err.Error()
+			block.Summary = fmt.Sprintf("%s: error (%s)", meta.Name, err.Error())
+			return block
+		}
+		data.MetricHandleID = metricHandleID
 		if len(aggregateBytes) > 0 {
-			data.AggregateHandleID = r.cache.Put(aggregateBytes)
+			aggHandleID, err := r.cache.Put(aggregateBytes)
+			if err != nil {
+				block.Status = StatusError
+				block.Notice = err.Error()
+				block.Summary = fmt.Sprintf("%s: error (%s)", meta.Name, err.Error())
+				return block
+			}
+			data.AggregateHandleID = aggHandleID
 		}
 		if len(aggregateSummaryBytes) > 0 {
-			data.AggregateSummaryHandleID = r.cache.Put(aggregateSummaryBytes)
+			summaryHandleID, err := r.cache.Put(aggregateSummaryBytes)
+			if err != nil {
+				block.Status = StatusError
+				block.Notice = err.Error()
+				block.Summary = fmt.Sprintf("%s: error (%s)", meta.Name, err.Error())
+				return block
+			}
+			data.AggregateSummaryHandleID = summaryHandleID
 		}
 	}
 
@@ -495,7 +596,14 @@ func (r *Resolver) resolveEvalPareto(
 		*remainingInline -= encodedLen
 	} else {
 		data.Encoding = EncodingArrowHandle
-		data.RunsHandleID = r.cache.Put(runsBytes)
+		runsHandleID, err := r.cache.Put(runsBytes)
+		if err != nil {
+			block.Status = StatusError
+			block.Notice = err.Error()
+			block.Summary = fmt.Sprintf("Eval pareto: error (%s)", err.Error())
+			return block
+		}
+		data.RunsHandleID = runsHandleID
 	}
 
 	block.Status = StatusOK
@@ -584,9 +692,16 @@ func (r *Resolver) resolveEvalRunTree(
 		*remainingInline -= totalEncoded
 	} else {
 		for i, entry := range loaded {
+			handleID, err := r.cache.Put(entry.bytes)
+			if err != nil {
+				block.Status = StatusError
+				block.Notice = err.Error()
+				block.Summary = fmt.Sprintf("Eval run %s: error (%s)", shortID(ref.BaseRunID), err.Error())
+				return block
+			}
 			frames[i] = EvalRunFrame{
 				RunID:    entry.runID,
-				HandleID: r.cache.Put(entry.bytes),
+				HandleID: handleID,
 			}
 		}
 	}
@@ -656,7 +771,14 @@ func (r *Resolver) resolveEvalStepChart(
 		*remainingInline -= encodedLen
 	} else {
 		data.Encoding = EncodingArrowHandle
-		data.CaseHandleID = r.cache.Put(caseBytes)
+		caseHandleID, err := r.cache.Put(caseBytes)
+		if err != nil {
+			block.Status = StatusError
+			block.Notice = err.Error()
+			block.Summary = fmt.Sprintf("Eval case %s: error (%s)", ref.CaseID, err.Error())
+			return block
+		}
+		data.CaseHandleID = caseHandleID
 	}
 
 	block.Status = StatusOK
@@ -874,11 +996,7 @@ func shortID(id string) string {
 }
 
 func isNotFoundError(err error) bool {
-	if errors.Is(err, ErrNotFound) {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")
+	return errors.Is(err, ErrNotFound)
 }
 
 func (r *Resolver) defaultOverviewWindowNs(ctx context.Context, signal OverviewBubbleSignal) (string, string) {
@@ -1235,6 +1353,31 @@ func (r *Resolver) resolveServiceMap(
 		return true
 	}
 
+	fetchAllConnections := func(serviceIDs []string) [][]ServiceMapEdge {
+		results := make([][]ServiceMapEdge, len(serviceIDs))
+		if len(serviceIDs) == 0 {
+			return results
+		}
+		workers := min(len(serviceIDs), maxServiceMapConcurrency)
+		jobs := make(chan int, len(serviceIDs))
+		for i := range serviceIDs {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					results[idx] = fetchConnections(serviceIDs[idx])
+				}
+			}()
+		}
+		wg.Wait()
+		return results
+	}
+
 	if ref.ServiceName != "" {
 		var matches []ServiceMapNode
 		for _, n := range allNodes {
@@ -1251,11 +1394,14 @@ func (r *Resolver) resolveServiceMap(
 		for _, m := range matches {
 			addNode(m)
 		}
+		matchIDs := make([]string, 0, len(matches))
 		for _, m := range matches {
-			if !selectedSet[m.ServiceIdentity] {
-				continue
+			if selectedSet[m.ServiceIdentity] {
+				matchIDs = append(matchIDs, m.ServiceIdentity)
 			}
-			for _, edge := range fetchConnections(m.ServiceIdentity) {
+		}
+		for _, connList := range fetchAllConnections(matchIDs) {
+			for _, edge := range connList {
 				if !selectedSet[edge.Source.ServiceIdentity] && !selectedSet[edge.Target.ServiceIdentity] {
 					continue
 				}
@@ -1287,8 +1433,12 @@ func (r *Resolver) resolveServiceMap(
 				break
 			}
 		}
-		for _, n := range selected {
-			for _, edge := range fetchConnections(n.ServiceIdentity) {
+		selectedIDs := make([]string, len(selected))
+		for i, n := range selected {
+			selectedIDs[i] = n.ServiceIdentity
+		}
+		for _, connList := range fetchAllConnections(selectedIDs) {
+			for _, edge := range connList {
 				if selectedSet[edge.Source.ServiceIdentity] && selectedSet[edge.Target.ServiceIdentity] {
 					key := edge.Source.ServiceIdentity + "\x00" + edge.Target.ServiceIdentity
 					edgeMap[key] = edge
@@ -1308,7 +1458,16 @@ func (r *Resolver) resolveServiceMap(
 		if edges[i].SpanCount != edges[j].SpanCount {
 			return edges[i].SpanCount > edges[j].SpanCount
 		}
-		return edges[i].Source.ServiceName < edges[j].Source.ServiceName
+		if edges[i].Source.ServiceName != edges[j].Source.ServiceName {
+			return edges[i].Source.ServiceName < edges[j].Source.ServiceName
+		}
+		if edges[i].Source.ServiceIdentity != edges[j].Source.ServiceIdentity {
+			return edges[i].Source.ServiceIdentity < edges[j].Source.ServiceIdentity
+		}
+		if edges[i].Target.ServiceName != edges[j].Target.ServiceName {
+			return edges[i].Target.ServiceName < edges[j].Target.ServiceName
+		}
+		return edges[i].Target.ServiceIdentity < edges[j].Target.ServiceIdentity
 	})
 
 	truncated := len(allNodes) > len(selected)

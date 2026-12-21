@@ -6,12 +6,16 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
@@ -21,6 +25,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap"
 )
 
 func httpUIClientOptions() *mcp.ClientOptions {
@@ -752,4 +757,98 @@ func TestMCPStreamableHTTPHeadlessAndUISessions(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, callRes.IsError, "headless HTTP client must not invoke %s", hiddenTool)
 	}
+}
+
+func TestMCPOriginAndHostGuard(t *testing.T) {
+	str, _ := storetest.New(t)
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+
+	send := func(s *Server, method, host string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var body *strings.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader(initBody)
+		} else {
+			body = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, "http://"+host+"/mcp", body)
+		req.Host = host
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	methods := []string{http.MethodGet, http.MethodPost, http.MethodDelete}
+
+	t.Run("loopback bind rejects cross-origin and spoofed host", func(t *testing.T) {
+		s, err := NewServer("127.0.0.1:0", 0, str, zap.NewNop(), nil)
+		require.NoError(t, err)
+
+		for _, method := range methods {
+			for _, tc := range []struct {
+				name    string
+				host    string
+				headers map[string]string
+			}{
+				{name: "denied origin", host: "127.0.0.1:8000", headers: map[string]string{"Origin": "https://evil.example"}},
+				{name: "null origin", host: "localhost:8000", headers: map[string]string{"Origin": "null"}},
+				{name: "cross-site fetch", host: "127.0.0.1:8000", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}},
+				{name: "spoofed host", host: "evil.example:8000"},
+				{name: "spoofed localhost subdomain", host: "localhost.evil.example:8000"},
+				{name: "empty port", host: "localhost:"},
+				{name: "invalid port", host: "localhost:99999"},
+			} {
+				t.Run(method+"_"+tc.name, func(t *testing.T) {
+					w := send(s, method, tc.host, tc.headers)
+					assert.Equal(t, http.StatusForbidden, w.Code)
+				})
+			}
+		}
+
+		// Native origin-less MCP clients on loopback hosts are allowed.
+		for _, host := range []string{"localhost:8000", "127.0.0.1:8000", "[::1]:8000"} {
+			w := send(s, http.MethodPost, host, nil)
+			assert.Equal(t, http.StatusOK, w.Code, "host=%s", host)
+		}
+
+		// Preflight CORS must not expose Mcp-Session-Id.
+		preflight := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:8000/mcp", nil)
+		preflight.Host = "127.0.0.1:8000"
+		preflight.Header.Set("Origin", "http://localhost:5173")
+		preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		pw := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(pw, preflight)
+		assert.NotContains(t, pw.Header().Get("Access-Control-Expose-Headers"), "Mcp-Session-Id")
+	})
+
+	t.Run("wildcard bind still blocks dns rebinding", func(t *testing.T) {
+		s, err := NewServer("0.0.0.0:0", 0, str, zap.NewNop(), nil)
+		require.NoError(t, err)
+
+		for _, method := range methods {
+			assert.Equal(t, http.StatusForbidden, send(s, method, "evil.example:8000", nil).Code, method)
+			assert.Equal(t, http.StatusForbidden, send(s, method, "0.0.0.0:8000", nil).Code, method)
+		}
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "127.0.0.1:8000", nil).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "localhost:8000", nil).Code)
+	})
+
+	t.Run("explicit non-loopback bind allows configured host only", func(t *testing.T) {
+		s, err := NewServer("192.168.1.50:0", 0, str, zap.NewNop(), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "192.168.1.50:8000", nil).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "192.168.1.50:8000", map[string]string{"Origin": "http://192.168.1.50:8000"}).Code)
+		for _, method := range methods {
+			assert.Equal(t, http.StatusForbidden, send(s, method, "evil.example:8000", nil).Code, method)
+			assert.Equal(t, http.StatusForbidden, send(s, method, "192.168.1.50:8000", map[string]string{"Origin": "http://evil.example"}).Code, method)
+		}
+	})
 }

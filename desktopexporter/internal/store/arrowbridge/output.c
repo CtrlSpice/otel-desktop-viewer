@@ -30,25 +30,61 @@ static void output_error(duckdb_v2_error_info_handle *err, const char *message) 
     duckdb_v2_error_info_set_text(*err, &text);
 }
 
+static bool equal_ascii_ci(duckdb_v2_str s, const char *lit, idx_t len) {
+    if (s.len != len) return false;
+    for (idx_t i = 0; i < len; i++) {
+        unsigned char a = (unsigned char)s.ptr[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool parse_token(duckdb_v2_str s, uint64_t *out) {
+    if (s.len == 0 || s.len > 20) return false;
+    uint64_t value = 0;
+    for (idx_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (c < '0' || c > '9' || value > (UINT64_MAX - (c - '0')) / 10) return false;
+        value = value * 10 + (c - '0');
+    }
+    *out = value;
+    return true;
+}
+
 static void bind_output(duckdb_v2_copy_to_bind_info_handle info,
                         duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
     struct output *out = calloc(1, sizeof(*out));
     duckdb_v2_str *names = NULL;
+    duckdb_v2_value_handle opt_value = NULL;
     duckdb_v2_str path;
+    idx_t opt_count = 0;
+    bool has_token = false;
     if (!out) { output_error(err, "Arrow output allocation failed"); return; }
     CHECK(duckdb_v2_copy_to_bind_get_file_path(info, &path, err));
-    // Parse the exact internal token spelling, without reading beyond the view.
-    const char prefix[] = "otel-arrow-";
-    if (path.len <= sizeof(prefix)-1 || path.len > sizeof(prefix)+19 ||
-        memcmp(path.ptr, prefix, sizeof(prefix)-1)) {
-        output_error(err, "invalid Arrow output token"); goto cleanup;
+    const char target[] = "otel://arrow-output";
+    if (path.len != sizeof(target)-1 || memcmp(path.ptr, target, sizeof(target)-1)) {
+        output_error(err, "invalid Arrow output target"); goto cleanup;
     }
-    for (idx_t i = sizeof(prefix)-1; i < path.len; i++) {
-        unsigned char c = path.ptr[i];
-        if (c < '0' || c > '9' || out->token > (UINT64_MAX-(c-'0'))/10) {
+    CHECK(duckdb_v2_copy_to_bind_get_option_count(info, &opt_count, err));
+    for (idx_t i = 0; i < opt_count; i++) {
+        duckdb_v2_identifier_t opt_name;
+        duckdb_v2_str raw_token;
+        CHECK(duckdb_v2_copy_to_bind_get_option_name(info, i, &opt_name, err));
+        if (!equal_ascii_ci(opt_name, "token", 5) || has_token) {
+            output_error(err, "invalid Arrow output option"); goto cleanup;
+        }
+        CHECK(duckdb_v2_copy_to_bind_get_option_value(info, i, &opt_value, err));
+        CHECK(duckdb_v2_value_get_varchar(opt_value, &raw_token, err));
+        if (!parse_token(raw_token, &out->token)) {
             output_error(err, "invalid Arrow output token"); goto cleanup;
         }
-        out->token = out->token*10 + c-'0';
+        duckdb_v2_value_destroy(&opt_value);
+        has_token = true;
+    }
+    if (!has_token) {
+        output_error(err, "invalid Arrow output token"); goto cleanup;
     }
     CHECK(duckdb_v2_copy_to_bind_get_column_count(info, &out->count, err));
     out->types = calloc(out->count, sizeof(*out->types));
@@ -67,6 +103,7 @@ static void bind_output(duckdb_v2_copy_to_bind_info_handle info,
     CHECK(duckdb_v2_copy_to_bind_set_bind_data(info, &data, err));
     out = NULL;
 cleanup:
+    duckdb_v2_value_destroy(&opt_value);
     free(names);
     if (out) destroy_output(out);
 }

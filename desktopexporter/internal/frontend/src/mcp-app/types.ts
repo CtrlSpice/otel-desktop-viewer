@@ -415,6 +415,302 @@ function isOptionalBoolean(value: unknown): value is boolean | undefined {
   return value === undefined || typeof value === 'boolean'
 }
 
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+  return (
+    value === undefined || (typeof value === 'number' && Number.isFinite(value))
+  )
+}
+
+function isOptionalFiniteInteger(value: unknown): value is number | undefined {
+  return (
+    value === undefined ||
+    (typeof value === 'number' && Number.isInteger(value))
+  )
+}
+
+function isBlockStatus(value: unknown): value is BlockStatus {
+  return (
+    value === 'ok' ||
+    value === 'empty' ||
+    value === 'truncated' ||
+    value === 'error'
+  )
+}
+
+function isOptionalTone(value: unknown): value is Tone | undefined {
+  return (
+    value === undefined ||
+    value === 'neutral' ||
+    value === 'positive' ||
+    value === 'warning' ||
+    value === 'danger' ||
+    value === 'accent'
+  )
+}
+
+function isMetricChartViewMode(value: unknown): value is MetricChartViewMode {
+  return (
+    value === 'values' ||
+    value === 'rate' ||
+    value === 'heatmap' ||
+    value === 'histogram'
+  )
+}
+
+function isServiceMapOrientation(
+  value: unknown
+): value is ServiceMapOrientation {
+  return value === 'lr' || value === 'tb'
+}
+
+function isEvalParetoYMetric(value: unknown): value is EvalParetoYMetric {
+  return value === 'passPowK' || value === 'passAt1' || value === 'passAtK'
+}
+
+function isEvalParetoXMetric(value: unknown): value is EvalParetoXMetric {
+  return value === 'cost' || value === 'tokens' || value === 'duration'
+}
+
+function isEvalParetoXScaleMode(value: unknown): value is EvalParetoXScaleMode {
+  return value === 'linear' || value === 'log'
+}
+
+function isEvalRunTreeOutcome(value: unknown): value is EvalRunTreeOutcome {
+  return (
+    value === 'regressed' ||
+    value === 'improved' ||
+    value === 'all_failed' ||
+    value === 'all_passed'
+  )
+}
+
+function isEvalStepChartOverlayMetric(
+  value: unknown
+): value is EvalStepChartOverlayMetric {
+  return value === 'tokens' || value === 'cost'
+}
+
+function isValidBlockOverlay(
+  kind: BlockKind,
+  value: unknown
+): value is ResolvedBlock['overlay'] {
+  if (value === undefined) return true
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  switch (kind) {
+    case 'trace_waterfall':
+      if ('focusSpanId' in value && !isOptionalString(value.focusSpanId)) {
+        return false
+      }
+      if (
+        'highlightSpanIds' in value &&
+        !isOptionalStringArray(value.highlightSpanIds)
+      ) {
+        return false
+      }
+      if ('fields' in value && !isOptionalStringArray(value.fields)) {
+        return false
+      }
+      return true
+    case 'metric_chart':
+      if (
+        'view' in value &&
+        value.view !== undefined &&
+        !isMetricChartViewMode(value.view)
+      ) {
+        return false
+      }
+      return true
+    case 'overview_bubble':
+      return true
+    case 'service_map':
+      if ('focusService' in value && !isOptionalString(value.focusService)) {
+        return false
+      }
+      if (
+        'orientation' in value &&
+        value.orientation !== undefined &&
+        !isServiceMapOrientation(value.orientation)
+      ) {
+        return false
+      }
+      return true
+    case 'eval_pareto':
+      if (
+        'yMetric' in value &&
+        value.yMetric !== undefined &&
+        !isEvalParetoYMetric(value.yMetric)
+      ) {
+        return false
+      }
+      if (
+        'xMetric' in value &&
+        value.xMetric !== undefined &&
+        !isEvalParetoXMetric(value.xMetric)
+      ) {
+        return false
+      }
+      if (
+        'xScaleMode' in value &&
+        value.xScaleMode !== undefined &&
+        !isEvalParetoXScaleMode(value.xScaleMode)
+      ) {
+        return false
+      }
+      if (
+        'highlightRunIds' in value &&
+        !isOptionalStringArray(value.highlightRunIds)
+      ) {
+        return false
+      }
+      if ('baseRunId' in value && !isOptionalString(value.baseRunId)) {
+        return false
+      }
+      return true
+    case 'eval_run_tree':
+      if ('failedOnly' in value && !isOptionalBoolean(value.failedOnly)) {
+        return false
+      }
+      if (
+        'outcomes' in value &&
+        value.outcomes !== undefined &&
+        (!Array.isArray(value.outcomes) ||
+          !value.outcomes.every(isEvalRunTreeOutcome))
+      ) {
+        return false
+      }
+      if ('focusCaseId' in value && !isOptionalString(value.focusCaseId)) {
+        return false
+      }
+      return true
+    case 'eval_step_chart':
+      if (
+        'metric' in value &&
+        value.metric !== undefined &&
+        !isEvalStepChartOverlayMetric(value.metric)
+      ) {
+        return false
+      }
+      if (
+        'activeStepIndex' in value &&
+        !isOptionalFiniteInteger(value.activeStepIndex)
+      ) {
+        return false
+      }
+      return true
+  }
+}
+
+function isValidMetricChartData(value: unknown): value is MetricChartBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('metricRef' in value) ||
+    typeof value.metricRef !== 'string' ||
+    !('name' in value) ||
+    typeof value.name !== 'string' ||
+    !('metricType' in value) ||
+    typeof value.metricType !== 'string' ||
+    !('encoding' in value) ||
+    !isFrameEncoding(value.encoding)
+  ) {
+    return false
+  }
+  if ('description' in value && !isOptionalString(value.description)) {
+    return false
+  }
+  if ('unit' in value && !isOptionalString(value.unit)) return false
+  if (
+    'aggregationTemporality' in value &&
+    !isOptionalString(value.aggregationTemporality)
+  ) {
+    return false
+  }
+  if ('isMonotonic' in value && !isOptionalBoolean(value.isMonotonic)) {
+    return false
+  }
+  if ('serviceName' in value && !isOptionalString(value.serviceName)) {
+    return false
+  }
+  if ('seriesCount' in value && !isOptionalFiniteNumber(value.seriesCount)) {
+    return false
+  }
+  if (
+    'visibleSeriesCount' in value &&
+    !isOptionalFiniteNumber(value.visibleSeriesCount)
+  ) {
+    return false
+  }
+  if (
+    'datapointCount' in value &&
+    !isOptionalFiniteNumber(value.datapointCount)
+  ) {
+    return false
+  }
+  if ('metricFrame' in value && !isOptionalString(value.metricFrame)) {
+    return false
+  }
+  if ('aggregateFrame' in value && !isOptionalString(value.aggregateFrame)) {
+    return false
+  }
+  if (
+    'aggregateSummaryFrame' in value &&
+    !isOptionalString(value.aggregateSummaryFrame)
+  ) {
+    return false
+  }
+  if ('metricHandleId' in value && !isOptionalString(value.metricHandleId)) {
+    return false
+  }
+  if (
+    'aggregateHandleId' in value &&
+    !isOptionalString(value.aggregateHandleId)
+  ) {
+    return false
+  }
+  if (
+    'aggregateSummaryHandleId' in value &&
+    !isOptionalString(value.aggregateSummaryHandleId)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isValidTraceWaterfallData(
+  value: unknown
+): value is TraceWaterfallBlockData {
+  if (typeof value !== 'object' || value === null) return false
+  if (
+    !('traceId' in value) ||
+    typeof value.traceId !== 'string' ||
+    !('encoding' in value) ||
+    !isFrameEncoding(value.encoding)
+  ) {
+    return false
+  }
+  if ('spanCount' in value && !isOptionalFiniteNumber(value.spanCount)) {
+    return false
+  }
+  if ('logCount' in value && !isOptionalFiniteNumber(value.logCount)) {
+    return false
+  }
+  if ('durationNs' in value && !isOptionalString(value.durationNs)) {
+    return false
+  }
+  if ('traceFrame' in value && !isOptionalString(value.traceFrame)) {
+    return false
+  }
+  if ('logsFrame' in value && !isOptionalString(value.logsFrame)) return false
+  if ('traceHandleId' in value && !isOptionalString(value.traceHandleId)) {
+    return false
+  }
+  if ('logsHandleId' in value && !isOptionalString(value.logsHandleId)) {
+    return false
+  }
+  return true
+}
+
 function isOverviewEnvelope(value: unknown): value is { buckets: unknown[] } {
   if (typeof value !== 'object' || value === null) return false
   if (!('buckets' in value) || !Array.isArray(value.buckets)) return false
@@ -650,11 +946,15 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   }
   if (
     typeof value.id !== 'string' ||
-    typeof value.status !== 'string' ||
+    !isBlockStatus(value.status) ||
     typeof value.summary !== 'string'
   ) {
     return false
   }
+  if ('title' in value && !isOptionalString(value.title)) return false
+  if ('note' in value && !isOptionalString(value.note)) return false
+  if ('notice' in value && !isOptionalString(value.notice)) return false
+  if ('tone' in value && !isOptionalTone(value.tone)) return false
   if (
     value.kind !== 'trace_waterfall' &&
     value.kind !== 'metric_chart' &&
@@ -666,24 +966,13 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   ) {
     return false
   }
+  if ('overlay' in value && !isValidBlockOverlay(value.kind, value.overlay)) {
+    return false
+  }
   if (value.kind === 'metric_chart' && value.status === 'ok') {
     if (
       !('metricChart' in value) ||
-      typeof value.metricChart !== 'object' ||
-      value.metricChart === null
-    ) {
-      return false
-    }
-    const mc = value.metricChart
-    if (
-      !('metricRef' in mc) ||
-      typeof mc.metricRef !== 'string' ||
-      !('name' in mc) ||
-      typeof mc.name !== 'string' ||
-      !('metricType' in mc) ||
-      typeof mc.metricType !== 'string' ||
-      !('encoding' in mc) ||
-      !isFrameEncoding(mc.encoding)
+      !isValidMetricChartData(value.metricChart)
     ) {
       return false
     }
@@ -691,17 +980,7 @@ function isResolvedBlock(value: unknown): value is ResolvedBlock {
   if (value.kind === 'trace_waterfall' && value.status === 'ok') {
     if (
       !('traceWaterfall' in value) ||
-      typeof value.traceWaterfall !== 'object' ||
-      value.traceWaterfall === null
-    ) {
-      return false
-    }
-    const wf = value.traceWaterfall
-    if (
-      !('traceId' in wf) ||
-      typeof wf.traceId !== 'string' ||
-      !('encoding' in wf) ||
-      !isFrameEncoding(wf.encoding)
+      !isValidTraceWaterfallData(value.traceWaterfall)
     ) {
       return false
     }

@@ -60,16 +60,22 @@
 
   let illustration = $state<ResolvedIllustration | null>(null)
   let loading = $state(false)
+  let toolError = $state('')
+  let contextError = $state('')
   let activeTabIndex = $state(0)
   let canAttachContext = $state(false)
   let attachedItems = $state<Map<string, AttachedContextItem>>(new Map())
   let mcpApp = $state<App | null>(null)
+  let contextGeneration = 0
+  let attachQueue: Promise<void> = Promise.resolve()
 
   const attachedKeys = $derived(new Set(attachedItems.keys()))
 
   $effect(() => {
     if (initialIllustration !== null) {
       illustration = initialIllustration
+      toolError = ''
+      contextError = ''
       activeTabIndex = 0
     }
   })
@@ -80,43 +86,125 @@
     }
   }
 
+  function isTextContentItem(
+    item: unknown
+  ): item is { type: 'text'; text: string } {
+    return (
+      typeof item === 'object' &&
+      item !== null &&
+      'type' in item &&
+      item.type === 'text' &&
+      'text' in item &&
+      typeof item.text === 'string'
+    )
+  }
+
+  function extractToolErrorMessage(
+    result: { isError?: boolean; content?: readonly unknown[] },
+    fallback: string
+  ): string {
+    if (Array.isArray(result.content)) {
+      const texts: string[] = []
+      for (const item of result.content) {
+        if (isTextContentItem(item)) {
+          const trimmed = item.text.trim()
+          if (trimmed) texts.push(trimmed)
+        }
+      }
+      if (texts.length > 0) return texts.join('\n')
+    }
+    return fallback
+  }
+
   onMount(() => {
     if (initialIllustration !== null) {
       canAttachContext = Boolean(onAttachedContextsChange)
       return
     }
+    let disposed = false
     const app = new App({ name: 'otel-desktop-viewer', version: '0.10.0' }, {})
     mcpApp = app
 
     app.ontoolinput = () => {
+      if (disposed) return
       loading = true
+      toolError = ''
+      contextError = ''
     }
     app.ontoolresult = result => {
+      if (disposed) return
       loading = false
+      contextGeneration += 1
+      attachedItems = new Map()
+      contextError = ''
+      if (result.isError === true) {
+        illustration = null
+        activeTabIndex = 0
+        toolError = extractToolErrorMessage(
+          result,
+          'Telemetry tool returned an error.'
+        )
+        return
+      }
       if (isResolvedIllustration(result.structuredContent)) {
+        toolError = ''
         illustration = result.structuredContent
         activeTabIndex = 0
+        return
       }
+      illustration = null
+      activeTabIndex = 0
+      toolError = 'Telemetry illustration payload was invalid or missing.'
     }
     app.ontoolcancelled = () => {
+      if (disposed) return
       loading = false
     }
     app.onhostcontextchanged = ctx => {
+      if (disposed) return
       applyHostTheme(ctx.theme)
       if (ctx.styles?.variables) {
         applyHostStyleVariables(ctx.styles.variables)
       }
     }
+    app.onteardown = () => {
+      disposed = true
+      contextGeneration += 1
+      mcpApp = null
+      canAttachContext = false
+      return {}
+    }
 
-    void app.connect().then(() => {
-      const ctx = app.getHostContext()
-      applyHostTheme(ctx?.theme)
-      if (ctx?.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables)
+    void app.connect().then(
+      () => {
+        if (disposed) return
+        const ctx = app.getHostContext()
+        applyHostTheme(ctx?.theme)
+        if (ctx?.styles?.variables) {
+          applyHostStyleVariables(ctx.styles.variables)
+        }
+        const caps = app.getHostCapabilities()
+        canAttachContext = Boolean(caps?.updateModelContext)
+      },
+      err => {
+        if (disposed) return
+        loading = false
+        mcpApp = null
+        canAttachContext = false
+        toolError =
+          err instanceof Error && err.message.trim()
+            ? `Failed to connect to MCP host: ${err.message}`
+            : 'Failed to connect to MCP host.'
       }
-      const caps = app.getHostCapabilities()
-      canAttachContext = Boolean(caps?.updateModelContext)
-    })
+    )
+
+    return () => {
+      disposed = true
+      contextGeneration += 1
+      mcpApp = null
+      canAttachContext = false
+      void app.close().catch(() => undefined)
+    }
   })
 
   async function fetchArrowFrame(handleId: string): Promise<string> {
@@ -126,6 +214,11 @@
       name: 'fetch_arrow_frame',
       arguments: { handleId },
     })
+    if (res.isError === true) {
+      throw new Error(
+        extractToolErrorMessage(res, 'Failed to fetch Arrow frame')
+      )
+    }
     const sc = res.structuredContent
     if (isArrowFrameResponse(sc)) {
       return sc.frame
@@ -143,6 +236,9 @@
       name: 'inspect_span',
       arguments: { traceId, spanId },
     })
+    if (res.isError === true) {
+      throw new Error(extractToolErrorMessage(res, 'Failed to inspect span'))
+    }
     if (isSpanInspectResult(res.structuredContent)) {
       return res.structuredContent
     }
@@ -159,6 +255,11 @@
       name: 'inspect_eval_case',
       arguments: { runIds, caseId },
     })
+    if (res.isError === true) {
+      throw new Error(
+        extractToolErrorMessage(res, 'Failed to inspect eval case')
+      )
+    }
     if (isEvalCaseInspectResult(res.structuredContent)) {
       return res.structuredContent
     }
@@ -175,6 +276,11 @@
       name: 'inspect_eval_step',
       arguments: runId ? { runId, stepId } : { stepId },
     })
+    if (res.isError === true) {
+      throw new Error(
+        extractToolErrorMessage(res, 'Failed to inspect eval step')
+      )
+    }
     if (isEvalStepInspectResult(res.structuredContent)) {
       return res.structuredContent
     }
@@ -212,29 +318,68 @@
     return `Trace ${index + 1}`
   }
 
-  async function toggleAttachContext(key: string, label: string, text: string) {
-    const next = new Map(attachedItems)
-    if (next.has(key)) {
-      next.delete(key)
-    } else {
-      next.set(key, { key, label, text })
-    }
-    attachedItems = next
-    const items = [...next.values()]
+  function resolvedBlockTitle(
+    current: ResolvedIllustration | null,
+    block: ResolvedBlock
+  ): string | undefined {
+    if (!current || current.mode !== 'stack') return undefined
+    return block.title?.trim() || undefined
+  }
+
+  function toggleAttachContext(
+    key: string,
+    label: string,
+    text: string
+  ): Promise<void> | void {
+    contextError = ''
     if (onAttachedContextsChange) {
-      onAttachedContextsChange(items)
+      const next = new Map(attachedItems)
+      if (next.has(key)) {
+        next.delete(key)
+      } else {
+        next.set(key, { key, label, text })
+      }
+      attachedItems = next
+      onAttachedContextsChange([...next.values()])
       return
     }
-    if (!mcpApp) return
-    await mcpApp.updateModelContext({
-      content: items.map(item => ({
-        type: 'text',
-        text: item.text,
-        _meta: {
-          'com.google.antigravity/ui': { label: item.label },
-        },
-      })),
-    })
+    const app = mcpApp
+    if (!app) return
+    const myGen = contextGeneration
+    const run = async () => {
+      if (myGen !== contextGeneration || mcpApp !== app) return
+      const prev = attachedItems
+      const next = new Map(prev)
+      if (next.has(key)) {
+        next.delete(key)
+      } else {
+        next.set(key, { key, label, text })
+      }
+      attachedItems = next
+      const items = [...next.values()]
+      try {
+        await app.updateModelContext({
+          content: items.map(item => ({
+            type: 'text',
+            text: item.text,
+            _meta: {
+              'com.google.antigravity/ui': { label: item.label },
+            },
+          })),
+        })
+      } catch (err) {
+        if (myGen === contextGeneration && mcpApp === app) {
+          attachedItems = prev
+          contextError =
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : 'Failed to update chat context.'
+        }
+      }
+    }
+    const task = attachQueue.then(run, run)
+    attachQueue = task
+    return task
   }
 
   const isTabbed = $derived(
@@ -281,107 +426,86 @@
           >
             {block.notice || block.summary}
           </p>
-        {:else if block.kind === 'trace_waterfall' && block.traceWaterfall}
-          <TraceWaterfallBlock
-            data={block.traceWaterfall}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onFetchArrowFrame={fetchArrowFrame}
-            onInspectSpan={inspectSpan}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'metric_chart' && block.metricChart}
-          <MetricChartBlock
-            data={block.metricChart}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onFetchArrowFrame={fetchArrowFrame}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'overview_bubble' && block.overviewBubble}
-          <OverviewBubbleBlock
-            blockId={block.id}
-            data={block.overviewBubble}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'service_map' && block.serviceMap}
-          <ServiceMapBlock
-            blockId={block.id}
-            data={block.serviceMap}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'eval_pareto' && block.evalPareto}
-          <EvalParetoBlock
-            data={block.evalPareto}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onFetchArrowFrame={fetchArrowFrame}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'eval_run_tree' && block.evalRunTree}
-          <EvalRunTreeBlock
-            data={block.evalRunTree}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onFetchArrowFrame={fetchArrowFrame}
-            onInspectEvalCase={inspectEvalCase}
-            onInspectEvalStep={inspectEvalStep}
-            onToggleAttachContext={toggleAttachContext}
-          />
-        {:else if block.kind === 'eval_step_chart' && block.evalStepChart}
-          <EvalStepChartBlock
-            data={block.evalStepChart}
-            overlay={block.overlay}
-            stackTitle={illustration &&
-            illustration.mode === 'stack' &&
-            illustration.blocks.length > 1
-              ? block.title
-              : undefined}
-            {canAttachContext}
-            {attachedKeys}
-            onFetchArrowFrame={fetchArrowFrame}
-            onInspectEvalStep={inspectEvalStep}
-            onToggleAttachContext={toggleAttachContext}
-          />
+        {:else}
+          {#if block.notice?.trim()}
+            <p class="px-4 pt-2 text-sm text-subtle" role="status">
+              {block.notice}
+            </p>
+          {/if}
+          {#if block.kind === 'trace_waterfall' && block.traceWaterfall}
+            <TraceWaterfallBlock
+              data={block.traceWaterfall}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onFetchArrowFrame={fetchArrowFrame}
+              onInspectSpan={inspectSpan}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'metric_chart' && block.metricChart}
+            <MetricChartBlock
+              data={block.metricChart}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onFetchArrowFrame={fetchArrowFrame}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'overview_bubble' && block.overviewBubble}
+            <OverviewBubbleBlock
+              blockId={block.id}
+              data={block.overviewBubble}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'service_map' && block.serviceMap}
+            <ServiceMapBlock
+              blockId={block.id}
+              data={block.serviceMap}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'eval_pareto' && block.evalPareto}
+            <EvalParetoBlock
+              data={block.evalPareto}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onFetchArrowFrame={fetchArrowFrame}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'eval_run_tree' && block.evalRunTree}
+            <EvalRunTreeBlock
+              data={block.evalRunTree}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onFetchArrowFrame={fetchArrowFrame}
+              onInspectEvalCase={inspectEvalCase}
+              onInspectEvalStep={inspectEvalStep}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {:else if block.kind === 'eval_step_chart' && block.evalStepChart}
+            <EvalStepChartBlock
+              data={block.evalStepChart}
+              overlay={block.overlay}
+              stackTitle={resolvedBlockTitle(illustration, block)}
+              {canAttachContext}
+              {attachedKeys}
+              onFetchArrowFrame={fetchArrowFrame}
+              onInspectEvalStep={inspectEvalStep}
+              onToggleAttachContext={toggleAttachContext}
+            />
+          {/if}
         {/if}
       </section>
     {/each}
@@ -389,7 +513,12 @@
 {/snippet}
 
 <main class="mcp-canvas">
-  {#if loading && !illustration}
+  {#if contextError}
+    <p class="mcp-canvas__error" role="alert">{contextError}</p>
+  {/if}
+  {#if toolError}
+    <p class="mcp-canvas__error" role="alert">{toolError}</p>
+  {:else if loading && !illustration}
     <p class="mcp-canvas__empty">Loading telemetry illustration…</p>
   {:else if !illustration}
     <p class="mcp-canvas__empty">Waiting for telemetry illustration…</p>
@@ -435,41 +564,55 @@
   }
 
   :global(html) {
-    --color-base-100: transparent;
     --color-base-200: var(
       --color-background-secondary,
-      color-mix(in oklch, currentColor 5%, transparent)
+      color-mix(in oklch, var(--color-base-content) 5%, transparent)
     );
     --color-base-300: var(
       --color-border-primary,
-      color-mix(in oklch, currentColor 14%, transparent)
+      color-mix(in oklch, var(--color-base-content) 14%, transparent)
     );
     --color-border: var(
       --color-border-primary,
-      color-mix(in oklch, currentColor 12%, transparent)
+      color-mix(in oklch, var(--color-base-content) 12%, transparent)
     );
-    --color-base-content: var(--color-text-primary, inherit);
     --color-subtle: var(
       --color-text-secondary,
-      color-mix(in oklch, currentColor 68%, transparent)
+      color-mix(in oklch, var(--color-base-content) 68%, transparent)
     );
-    --color-highlight-low: color-mix(in oklch, currentColor 7%, transparent);
-    --color-highlight-med: color-mix(in oklch, currentColor 12%, transparent);
-    --color-highlight-high: color-mix(in oklch, currentColor 18%, transparent);
+    --color-highlight-low: color-mix(
+      in oklch,
+      var(--color-base-content) 7%,
+      transparent
+    );
+    --color-highlight-med: color-mix(
+      in oklch,
+      var(--color-base-content) 12%,
+      transparent
+    );
+    --color-highlight-high: color-mix(
+      in oklch,
+      var(--color-base-content) 18%,
+      transparent
+    );
   }
 
   :global(html[data-color-scheme='dark']) {
+    --color-base-100: var(--color-background-primary, #211f1d);
+    --color-base-content: var(--color-text-primary, #e8d3c1);
     --mcp-popover-bg: color-mix(
       in oklch,
-      var(--color-background-primary, oklch(0.18 0 0)),
+      var(--color-background-primary, #211f1d),
       oklch(1 0 0) 5%
     );
   }
 
   :global(html[data-color-scheme='light']) {
+    --color-base-100: var(--color-background-primary, #f3f1f0);
+    --color-base-content: var(--color-text-primary, #5d4c3c);
     --mcp-popover-bg: color-mix(
       in oklch,
-      var(--color-background-primary, oklch(0.97 0 0)),
+      var(--color-background-primary, #f3f1f0),
       oklch(1 0 0) 40%
     );
   }
@@ -497,6 +640,10 @@
 
   .mcp-canvas__empty {
     @apply px-3 py-6 text-sm text-subtle;
+  }
+
+  .mcp-canvas__error {
+    @apply px-4 py-3 text-sm text-papaya;
   }
 
   .mcp-block {

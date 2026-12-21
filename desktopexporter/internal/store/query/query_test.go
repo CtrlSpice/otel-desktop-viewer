@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	storemetrics "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/query"
@@ -519,4 +520,48 @@ func TestExecuteFormatsTraceIDColumnsWithoutHyphens(t *testing.T) {
 
 		return nil
 	}))
+}
+
+func TestExecuteRejectsExternalFileAccess(t *testing.T) {
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "secret.txt")
+	require.NoError(t, os.WriteFile(secretPath, []byte("secret-content"), 0o600))
+	escapedSecret := filepath.ToSlash(secretPath)
+	escapedGlob := filepath.ToSlash(filepath.Join(dir, "*"))
+
+	for _, tc := range []struct {
+		name string
+		path func(*testing.T) string
+	}{
+		{name: "in-memory", path: func(*testing.T) string { return "" }},
+		{name: "persistent", path: func(t *testing.T) string { return filepath.Join(t.TempDir(), "viewer.db") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withConnection(t, tc.path(t), func(conn *sql.Conn) {
+				for _, stmt := range []string{
+					"select * from read_text('" + escapedSecret + "')",
+					"select * from read_blob('" + escapedSecret + "')",
+					"select * from read_csv('" + escapedSecret + "')",
+					"select * from read_json('" + escapedSecret + "')",
+					"select * from read_parquet('" + escapedSecret + "')",
+					"select * from glob('" + escapedGlob + "')",
+				} {
+					_, err := query.Execute(context.Background(), conn, stmt, 25)
+					require.Error(t, err, stmt)
+					assert.Contains(t, err.Error(), "file system operations are disabled by configuration", stmt)
+				}
+				// Even the allowlisted virtual Arrow sink cannot return host file contents.
+				raw, err := query.Execute(context.Background(), conn, "select * from read_text('"+arrowbridge.OutputTarget+"')", 25)
+				if err == nil {
+					assert.Empty(t, decodeResponse(t, raw).Rows)
+				}
+				// And attempting to pass arbitrary paths or options to COPY/read stays blocked.
+				_, err = query.Execute(context.Background(), conn, "select current_setting('enable_external_access')::boolean", 25)
+				require.NoError(t, err)
+				var enabled bool
+				require.NoError(t, conn.QueryRowContext(context.Background(), "select current_setting('enable_external_access')::boolean").Scan(&enabled))
+				assert.False(t, enabled)
+			})
+		})
+	}
 }

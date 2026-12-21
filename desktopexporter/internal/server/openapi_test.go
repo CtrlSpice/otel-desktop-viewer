@@ -165,4 +165,56 @@ func TestOpenAPIBundleAndIndividualOperations(t *testing.T) {
 	require.Equal(t, rpc.ArrowMethods(), gotMethods)
 	require.NotContains(t, gotMethods, "getCrossServiceMetricAggregate")
 	require.NotContains(t, gotMethods, "aggregateLogs")
+
+	mcpItem := bundle["paths"].(map[string]any)["/mcp"].(map[string]any)
+	hasHeaderParam := func(op map[string]any, name string) bool {
+		params, _ := op["parameters"].([]any)
+		for _, p := range params {
+			pm, _ := p.(map[string]any)
+			if pm["in"] == "header" && pm["name"] == name {
+				return true
+			}
+		}
+		return false
+	}
+	mcpPost := mcpItem["post"].(map[string]any)
+	mcpPostResp := mcpPost["responses"].(map[string]any)
+	for _, code := range []string{"200", "202", "400", "403", "404", "405", "413", "415"} {
+		require.Contains(t, mcpPostResp, code, "POST /mcp missing status %s", code)
+	}
+	assert.Contains(t, mcpPostResp["200"].(map[string]any)["headers"].(map[string]any), "Mcp-Session-Id")
+	assert.True(t, hasHeaderParam(mcpPost, "Mcp-Session-Id"))
+	assert.True(t, hasHeaderParam(mcpPost, "MCP-Protocol-Version"))
+
+	mcpGet := mcpItem["get"].(map[string]any)
+	mcpGetResp := mcpGet["responses"].(map[string]any)
+	for _, code := range []string{"200", "400", "403", "404", "405"} {
+		require.Contains(t, mcpGetResp, code, "GET /mcp missing status %s", code)
+	}
+	assert.True(t, hasHeaderParam(mcpGet, "Mcp-Session-Id"))
+	assert.True(t, hasHeaderParam(mcpGet, "MCP-Protocol-Version"))
+
+	mcpDelete := mcpItem["delete"].(map[string]any)
+	mcpDeleteResp := mcpDelete["responses"].(map[string]any)
+	for _, code := range []string{"204", "400", "403", "404", "405"} {
+		require.Contains(t, mcpDeleteResp, code, "DELETE /mcp missing status %s", code)
+	}
+	assert.True(t, hasHeaderParam(mcpDelete, "Mcp-Session-Id"))
+	assert.True(t, hasHeaderParam(mcpDelete, "MCP-Protocol-Version"))
+
+	openRPC := apidoc.OpenRPCDocument()
+	var whereDesc string
+	for _, m := range openRPC["methods"].([]apidoc.RPCMethodDescription) {
+		if m.Name != "getCrossServiceMetricAggregate" {
+			continue
+		}
+		for _, p := range m.Params {
+			if p.Name == "where" {
+				whereDesc = p.Description
+			}
+		}
+	}
+	assert.Contains(t, whereDesc, "datapoint.")
+	assert.Contains(t, whereDesc, "resource.")
+	assert.Contains(t, whereDesc, "scope.")
 }

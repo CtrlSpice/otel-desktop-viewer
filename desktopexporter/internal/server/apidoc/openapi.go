@@ -352,15 +352,34 @@ func OpenAPIDocument() map[string]any {
 		"get":  map[string]any{"operationId": "exportOTLP", "summary": "Download retained telemetry as OTLP JSON", "tags": []string{"Export"}, "description": "Rebuilds the payload from stored telemetry and its context. Search and time filters do not apply. Export trace-linked logs separately. Unknown or inapplicable parameters return 400.", "responses": exportResponses},
 		"head": map[string]any{"operationId": "exportOTLPHeaders", "summary": "Check the export size without downloading the payload", "tags": []string{"Export"}, "responses": exportHeaders},
 	}
+	mcpHeader := func(name, description string, required bool) map[string]any {
+		return map[string]any{"name": name, "in": "header", "required": required, "description": description, "schema": text}
+	}
+	mcpSessionHeader := mcpHeader("Mcp-Session-Id", "MCP session identifier returned by initialize.", false)
+	mcpSessionHeaderRequired := mcpHeader("Mcp-Session-Id", "MCP session identifier returned by initialize.", true)
+	mcpProtocolHeader := mcpHeader("MCP-Protocol-Version", "Optional MCP protocol version negotiated by the client.", false)
+	mcpPostOK := map[string]any{
+		"description": "MCP JSON-RPC or SSE response.",
+		"headers": map[string]any{
+			"Mcp-Session-Id": map[string]any{"description": "Session identifier assigned on initialize requests.", "schema": text},
+		},
+	}
 	paths["/mcp"] = map[string]any{
 		"post": map[string]any{
 			"operationId": "mcpPost",
 			"summary":     "Send a Model Context Protocol request over Streamable HTTP",
 			"tags":        []string{"MCP"},
 			"description": "Stateful Streamable HTTP MCP endpoint. Clients can also run `otel-desktop-viewer mcp` over stdio.",
+			"parameters":  []any{mcpSessionHeader, mcpProtocolHeader},
 			"responses": map[string]any{
-				"200": map[string]any{"description": "MCP JSON-RPC or SSE response."},
-				"400": map[string]any{"description": "Invalid MCP request or session."},
+				"200": mcpPostOK,
+				"202": map[string]any{"description": "MCP notification or response accepted with no response body."},
+				"400": map[string]any{"description": "Invalid MCP request, unsupported MCP-Protocol-Version, Accept header, or session."},
+				"403": apiResponse("Cross-origin, disallowed Host header, or mismatched session request blocked.", "text/plain", text),
+				"404": map[string]any{"description": "Unknown or closing MCP session."},
+				"405": map[string]any{"description": "HTTP method not allowed."},
+				"413": map[string]any{"description": "Request body exceeds the server limit."},
+				"415": map[string]any{"description": "Content-Type must be application/json."},
 			},
 		},
 		"get": map[string]any{
@@ -368,9 +387,13 @@ func OpenAPIDocument() map[string]any {
 			"summary":     "Open a Streamable HTTP MCP event stream",
 			"tags":        []string{"MCP"},
 			"description": "Opens a server-to-client SSE stream for an existing MCP session.",
+			"parameters":  []any{mcpSessionHeaderRequired, mcpProtocolHeader},
 			"responses": map[string]any{
 				"200": map[string]any{"description": "Server-sent event stream."},
-				"400": map[string]any{"description": "Missing or invalid MCP session."},
+				"400": map[string]any{"description": "Missing or invalid MCP session, MCP-Protocol-Version, or Accept header."},
+				"403": apiResponse("Cross-origin, disallowed Host header, or mismatched session request blocked.", "text/plain", text),
+				"404": map[string]any{"description": "Unknown MCP session."},
+				"405": map[string]any{"description": "HTTP method not allowed."},
 			},
 		},
 		"delete": map[string]any{
@@ -378,9 +401,13 @@ func OpenAPIDocument() map[string]any {
 			"summary":     "Close a Streamable HTTP MCP session",
 			"tags":        []string{"MCP"},
 			"description": "Terminates an existing MCP session.",
+			"parameters":  []any{mcpSessionHeaderRequired, mcpProtocolHeader},
 			"responses": map[string]any{
-				"200": map[string]any{"description": "Session closed."},
+				"204": map[string]any{"description": "Session closed."},
+				"400": map[string]any{"description": "Missing or invalid MCP session or MCP-Protocol-Version."},
+				"403": apiResponse("Cross-origin, disallowed Host header, or mismatched session request blocked.", "text/plain", text),
 				"404": map[string]any{"description": "Unknown MCP session."},
+				"405": map[string]any{"description": "HTTP method not allowed."},
 			},
 		},
 	}

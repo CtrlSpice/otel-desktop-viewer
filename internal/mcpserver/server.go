@@ -163,12 +163,7 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 	cache := newArrowCache(defaultMaxCacheItems, defaultMaxCacheBytes)
 	resolver := NewResolver(ds, cache, cfg.maxInlineBytes)
 	if cfg.useLocalTZ {
-		_, offsetSec := time.Now().Zone()
-		tzName := time.Local.String()
-		if tzName == "Local" || tzName == "UTC" {
-			tzName = ""
-		}
-		resolver.SetTimezone(tzName, int64(offsetSec)*1_000_000_000)
+		resolver.SetLocalTimezone(true)
 	}
 
 	server := mcp.NewServer(&mcp.Implementation{
@@ -187,6 +182,13 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 					}
 				}
 			}
+			if method == "resources/read" {
+				if params, ok := req.GetParams().(*mcp.ReadResourceParams); ok && params != nil {
+					if isUIOnlyResource(params.URI) && !sessionSupportsUI(req) {
+						return nil, fmt.Errorf("%s requires a client that advertises MCP Apps UI support (%s)", params.URI, mcpAppsExtensionKey)
+					}
+				}
+			}
 			res, err := next(ctx, method, req)
 			if err != nil {
 				return res, err
@@ -196,25 +198,33 @@ func NewServer(ds DataSource, opts ...Option) *mcp.Server {
 			}
 			switch r := res.(type) {
 			case *mcp.InitializeResult:
-				r.Instructions = skills.MCPInstructionsNoUI()
+				copied := *r
+				copied.Instructions = skills.MCPInstructionsNoUI()
+				return &copied, nil
 			case *mcp.DiscoverResult:
-				r.Instructions = skills.MCPInstructionsNoUI()
+				copied := *r
+				copied.Instructions = skills.MCPInstructionsNoUI()
+				return &copied, nil
 			case *mcp.ListToolsResult:
+				copied := *r
 				filtered := make([]*mcp.Tool, 0, len(r.Tools))
 				for _, t := range r.Tools {
 					if t != nil && !isUIOnlyTool(t.Name) {
 						filtered = append(filtered, t)
 					}
 				}
-				r.Tools = filtered
+				copied.Tools = filtered
+				return &copied, nil
 			case *mcp.ListResourcesResult:
+				copied := *r
 				filtered := make([]*mcp.Resource, 0, len(r.Resources))
 				for _, resource := range r.Resources {
 					if resource != nil && !isUIOnlyResource(resource.URI) {
 						filtered = append(filtered, resource)
 					}
 				}
-				r.Resources = filtered
+				copied.Resources = filtered
+				return &copied, nil
 			}
 			return res, nil
 		}
@@ -293,7 +303,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (traceId, optional errorsOnly), error logs, metrics (metricRef), and evals (runId).",
 		InputSchema: discoverTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments, clientSupportsMCPApps(req.Session.InitializeParams())), nil
+		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments, sessionSupportsUI(req)), nil
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -366,8 +376,11 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 			"traceId": traceID,
 			"spanId":  spanID,
 		}
-		if len(arrowBytes) > resolver.maxInlineBytes {
-			handleID := cache.Put(arrowBytes)
+		if base64.StdEncoding.EncodedLen(len(arrowBytes)) > resolver.maxInlineBytes {
+			handleID, err := cache.Put(arrowBytes)
+			if err != nil {
+				return toolError(fmt.Sprintf("inspect_span failed: %v", err)), nil
+			}
 			sc["encoding"] = string(EncodingArrowHandle)
 			sc["spanHandleId"] = handleID
 		} else {
@@ -408,8 +421,8 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 			return toolError(err.Error()), nil
 		}
 		caseID := strings.TrimSpace(args.CaseID)
-		if caseID == "" {
-			return toolError("caseId: must be a non-empty string"), nil
+		if caseID == "" || len(caseID) > MaxEvalCaseIDLength {
+			return toolError(fmt.Sprintf("caseId: must be 1 to %d characters", MaxEvalCaseIDLength)), nil
 		}
 		arrowBytes, _, err := ds.ReadArrow(ctx, "getEvalCase", []any{runIDs, caseID})
 		if err != nil {
@@ -420,7 +433,10 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 			"caseId": caseID,
 		}
 		if base64.StdEncoding.EncodedLen(len(arrowBytes)) > resolver.maxInlineBytes {
-			handleID := cache.Put(arrowBytes)
+			handleID, err := cache.Put(arrowBytes)
+			if err != nil {
+				return toolError(fmt.Sprintf("inspect_eval_case failed: %v", err)), nil
+			}
 			sc["encoding"] = string(EncodingArrowHandle)
 			sc["caseHandleId"] = handleID
 		} else {
@@ -454,8 +470,8 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 			return toolError(fmt.Sprintf("invalid inspect_eval_step arguments: %v", err)), nil
 		}
 		stepID := strings.TrimSpace(args.StepID)
-		if stepID == "" {
-			return toolError("stepId: must be a non-empty string"), nil
+		if stepID == "" || len(stepID) > MaxEvalCaseIDLength {
+			return toolError(fmt.Sprintf("stepId: must be 1 to %d characters", MaxEvalCaseIDLength)), nil
 		}
 		var runID string
 		var runIDParam any
@@ -478,7 +494,10 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 			sc["runId"] = runID
 		}
 		if base64.StdEncoding.EncodedLen(len(arrowBytes)) > resolver.maxInlineBytes {
-			handleID := cache.Put(arrowBytes)
+			handleID, err := cache.Put(arrowBytes)
+			if err != nil {
+				return toolError(fmt.Sprintf("inspect_eval_step failed: %v", err)), nil
+			}
 			sc["encoding"] = string(EncodingArrowHandle)
 			sc["stepHandleId"] = handleID
 		} else {

@@ -543,7 +543,7 @@ func OpenRPCDocument() map[string]any {
 				description = "Optional exact service.name filter."
 			case "where":
 				schema = map[string]any{"type": "object", "additionalProperties": text}
-				description = "Optional exact key=value attribute filters applied to series."
+				description = "Optional exact key=value attribute filters. Prefix keys with datapoint., resource., or scope. (also accepting .attributes.) to target one scope, or omit the prefix to match datapoint then resource attributes."
 			case "groupBy":
 				schema = rpcArray(text)
 				description = "Fields or attribute keys to group by."

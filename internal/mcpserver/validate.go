@@ -895,8 +895,14 @@ func isValidTone(t Tone) bool {
 
 func normalizeHexID(raw string, hexLen int) (string, error) {
 	cleaned := strings.ToLower(strings.TrimSpace(raw))
-	if hexLen == 32 {
-		cleaned = strings.ReplaceAll(cleaned, "-", "")
+	if hexLen == 32 && len(cleaned) == 36 {
+		if cleaned[8] != '-' || cleaned[13] != '-' || cleaned[18] != '-' || cleaned[23] != '-' {
+			return "", errors.New("dashed 32-hex ID must use canonical 8-4-4-4-12 UUID format")
+		}
+		cleaned = cleaned[:8] + cleaned[9:13] + cleaned[14:18] + cleaned[19:23] + cleaned[24:]
+		if strings.ContainsRune(cleaned, '-') {
+			return "", errors.New("dashed 32-hex ID must use canonical 8-4-4-4-12 UUID format")
+		}
 	}
 	if len(cleaned) != hexLen {
 		return "", fmt.Errorf("expected %d hex characters, got %d", hexLen, len(cleaned))

@@ -148,6 +148,7 @@
 
   type Props = {
     baseRun: EvalRunDetail
+    title?: string
     baseDisplayName?: string
     runDisplayNames?: ReadonlyMap<string, string>
     targetRuns: readonly EvalRunDetail[]
@@ -183,6 +184,7 @@
 
   let {
     baseRun: incomingBase,
+    title,
     baseDisplayName,
     runDisplayNames,
     targetRuns,
@@ -1620,11 +1622,12 @@
   <PaneHeader
     pill
     mode="title"
-    title={showBasePicker
-      ? ''
-      : onChangeBase
-        ? (baseDisplayName ?? evalRunDisplayName(baseRun))
-        : baseRun.dataset.trim() || 'Compare'}
+    title={title ??
+      (showBasePicker
+        ? ''
+        : onChangeBase
+          ? (baseDisplayName ?? evalRunDisplayName(baseRun))
+          : baseRun.dataset.trim() || 'Compare')}
     ariaLabel="Evaluation comparison"
     titleAction={showBasePicker || onExitCompare
       ? compareTitleActions

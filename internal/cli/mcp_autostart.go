@@ -24,6 +24,7 @@ const (
 	mcpStartupTimeout   = 10 * time.Second
 	mcpStartupPollEvery = 50 * time.Millisecond
 	mcpLogTailMaxBytes  = 2048
+	mcpMaxSpawnAttempts = 2
 )
 
 type mcpAutostartOptions struct {
@@ -127,7 +128,10 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 	if err != nil {
 		return "", err
 	}
-	shortHash := storageID[:16]
+	if len(storageID) < 32 {
+		return "", fmt.Errorf("unexpected storage ID %q: expected at least 32 characters", storageID)
+	}
+	shortHash := storageID[:32]
 	lockPath := filepath.Join(settingsDir, "mcp-autostart-"+shortHash+".lock")
 	statePath := filepath.Join(settingsDir, "mcp-autostart-"+shortHash+".json")
 	logPath := filepath.Join(settingsDir, "mcp-viewer-"+shortHash+".log")
@@ -138,7 +142,12 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 	}
 	defer unlock()
 
-	probeClient := &http.Client{Timeout: mcpProbeTimeout}
+	probeClient := &http.Client{
+		Timeout: mcpProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	configuredURL := viewerEndpointURL(effective.Host, effective.BrowserPort)
 
 	// 1. Prefer an existing viewer on the configured browser port.
@@ -156,22 +165,7 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 	}
 
 	// 3. Allocate free, distinct ports and spawn a detached background viewer.
-	usedPorts := map[int]bool{}
-	browserPort, err := chooseViewerPort(effective.Host, effective.BrowserPort, opts.BrowserPortSet, "browser-port", usedPorts)
-	if err != nil {
-		return "", err
-	}
-	usedPorts[browserPort] = true
-	httpPort, err := chooseViewerPort(effective.Host, effective.HTTPPort, opts.HTTPPortSet, "http", usedPorts)
-	if err != nil {
-		return "", err
-	}
-	usedPorts[httpPort] = true
-	grpcPort, err := chooseViewerPort(effective.Host, effective.GRPCPort, opts.GRPCPortSet, "grpc", usedPorts)
-	if err != nil {
-		return "", err
-	}
-
+	// Retry once if the child exits immediately before readiness.
 	exePath := opts.ExecutablePath
 	if exePath == "" {
 		exePath, err = os.Executable()
@@ -180,17 +174,77 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 		}
 	}
 
+	timeout := opts.StartupTimeout
+	if timeout <= 0 {
+		timeout = mcpStartupTimeout
+	}
+
+	var lastErr error
+	for attempt := range mcpMaxSpawnAttempts {
+		targetURL, exitedEarly, spawnErr := spawnAndWaitForViewer(
+			ctx,
+			probeClient,
+			effective.Host,
+			effective.BrowserPort,
+			opts.BrowserPortSet,
+			effective.HTTPPort,
+			opts.HTTPPortSet,
+			effective.GRPCPort,
+			opts.GRPCPortSet,
+			exePath,
+			appDataDir,
+			dbPath,
+			storageID,
+			statePath,
+			logPath,
+			timeout,
+		)
+		if spawnErr == nil {
+			return targetURL, nil
+		}
+		lastErr = spawnErr
+		if !exitedEarly || attempt+1 >= mcpMaxSpawnAttempts {
+			break
+		}
+	}
+	return "", lastErr
+}
+
+func spawnAndWaitForViewer(
+	ctx context.Context,
+	probeClient *http.Client,
+	host string,
+	browserPref int,
+	browserExplicit bool,
+	httpPref int,
+	httpExplicit bool,
+	grpcPref int,
+	grpcExplicit bool,
+	exePath string,
+	appDataDir string,
+	dbPath string,
+	storageID string,
+	statePath string,
+	logPath string,
+	timeout time.Duration,
+) (string, bool, error) {
+	ports, err := reserveViewerPorts(host, browserPref, httpPref, grpcPref, browserExplicit, httpExplicit, grpcExplicit)
+	if err != nil {
+		return "", false, err
+	}
+	defer ports.close()
+
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return "", fmt.Errorf("open viewer log %s: %w", logPath, err)
+		return "", false, fmt.Errorf("open viewer log %s: %w", logPath, err)
 	}
 
 	args := []string{
 		"--open-browser=false",
-		"--host", effective.Host,
-		"--browser-port", strconv.Itoa(browserPort),
-		"--http", strconv.Itoa(httpPort),
-		"--grpc", strconv.Itoa(grpcPort),
+		"--host", host,
+		"--browser-port", strconv.Itoa(ports.browserPort),
+		"--http", strconv.Itoa(ports.httpPort),
+		"--grpc", strconv.Itoa(ports.grpcPort),
 	}
 	if dbPath != "" {
 		args = append(args, "--db", dbPath)
@@ -203,9 +257,13 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 	child.Env = buildChildEnv(appDataDir)
 	setDetachedProcessAttrs(child)
 
+	// Hold all three listeners open until right before spawning so they remain distinct and free.
+	targetURL := viewerEndpointURL(host, ports.browserPort)
+	ports.close()
+
 	if err := child.Start(); err != nil {
 		_ = logFile.Close()
-		return "", fmt.Errorf("start background viewer: %w", err)
+		return "", false, fmt.Errorf("start background viewer: %w", err)
 	}
 	// Close the parent's descriptor immediately so the child owns its log file with no pipe coupling.
 	_ = logFile.Close()
@@ -215,11 +273,6 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 		exitedCh <- child.Wait()
 	}()
 
-	targetURL := viewerEndpointURL(effective.Host, browserPort)
-	timeout := opts.StartupTimeout
-	if timeout <= 0 {
-		timeout = mcpStartupTimeout
-	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(mcpStartupPollEvery)
@@ -232,37 +285,42 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 				StorageID: storageID,
 				PID:       child.Process.Pid,
 			}
-			_ = writeMCPAutostartRecord(statePath, rec)
-			return targetURL, nil
+			if err := writeMCPAutostartRecord(statePath, rec); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not save MCP autostart state to %s: %v\n", statePath, err)
+			}
+			return targetURL, false, nil
 		}
 		select {
 		case waitErr := <-exitedCh:
 			tail := readLogTail(logPath, mcpLogTailMaxBytes)
 			if tail != "" {
-				return "", fmt.Errorf("background viewer exited before ready (%v): %s", waitErr, tail)
+				return "", true, fmt.Errorf("background viewer exited before ready (%v): %s", waitErr, tail)
 			}
-			return "", fmt.Errorf("background viewer exited before ready: %v", waitErr)
+			return "", true, fmt.Errorf("background viewer exited before ready: %v", waitErr)
 		case <-ctx.Done():
 			_ = child.Process.Kill()
 			<-exitedCh
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		case <-deadline.C:
 			_ = child.Process.Kill()
 			<-exitedCh
 			tail := readLogTail(logPath, mcpLogTailMaxBytes)
 			if tail != "" {
-				return "", fmt.Errorf("timed out waiting for background viewer at %s: %s", targetURL, tail)
+				return "", false, fmt.Errorf("timed out waiting for background viewer at %s: %s", targetURL, tail)
 			}
-			return "", fmt.Errorf("timed out waiting for background viewer at %s", targetURL)
+			return "", false, fmt.Errorf("timed out waiting for background viewer at %s", targetURL)
 		case <-ticker.C:
 		}
 	}
 }
 
 func resolveMCPAppDataDir(settingsPath string) (string, string, error) {
-	if strings.TrimSpace(settingsPath) != "" {
-		clean := filepath.Clean(settingsPath)
-		return filepath.Dir(filepath.Dir(clean)), clean, nil
+	if trimmed := strings.TrimSpace(settingsPath); trimmed != "" {
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve settings path %q: %w", settingsPath, err)
+		}
+		return filepath.Dir(filepath.Dir(abs)), abs, nil
 	}
 	appDataDir, err := settings.DefaultAppDataDir()
 	if err != nil {
@@ -342,23 +400,74 @@ func probeImportConfig(ctx context.Context, client *http.Client, baseURL string)
 	return cfg.OTLPHTTPPort > 0
 }
 
-func chooseViewerPort(host string, preferred int, explicit bool, flagName string, used map[int]bool) (int, error) {
-	if !used[preferred] && isTCPPortFree(host, preferred) {
-		return preferred, nil
-	}
-	if explicit {
-		return 0, fmt.Errorf("requested --%s %d is already in use on %s", flagName, preferred, host)
-	}
-	return pickFreeTCPPort(host, used)
+type reservedViewerPorts struct {
+	browserPort int
+	httpPort    int
+	grpcPort    int
+	listeners   []net.Listener
 }
 
-func isTCPPortFree(host string, port int) bool {
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-	if err != nil {
-		return false
+func (r *reservedViewerPorts) close() {
+	for _, ln := range r.listeners {
+		if ln != nil {
+			_ = ln.Close()
+		}
 	}
-	_ = ln.Close()
-	return true
+	r.listeners = nil
+}
+
+func reserveViewerPorts(host string, browserPref, httpPref, grpcPref int, browserExplicit, httpExplicit, grpcExplicit bool) (*reservedViewerPorts, error) {
+	res := &reservedViewerPorts{}
+	used := map[int]bool{}
+	var err error
+	var ln net.Listener
+
+	res.browserPort, ln, err = reserveViewerPort(host, browserPref, browserExplicit, "browser-port", used)
+	if err != nil {
+		res.close()
+		return nil, err
+	}
+	res.listeners = append(res.listeners, ln)
+	used[res.browserPort] = true
+
+	res.httpPort, ln, err = reserveViewerPort(host, httpPref, httpExplicit, "http", used)
+	if err != nil {
+		res.close()
+		return nil, err
+	}
+	res.listeners = append(res.listeners, ln)
+	used[res.httpPort] = true
+
+	res.grpcPort, ln, err = reserveViewerPort(host, grpcPref, grpcExplicit, "grpc", used)
+	if err != nil {
+		res.close()
+		return nil, err
+	}
+	res.listeners = append(res.listeners, ln)
+	return res, nil
+}
+
+func reserveViewerPort(host string, preferred int, explicit bool, flagName string, used map[int]bool) (int, net.Listener, error) {
+	if !used[preferred] {
+		if ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(preferred))); err == nil {
+			return ln.Addr().(*net.TCPAddr).Port, ln, nil
+		}
+	}
+	if explicit {
+		return 0, nil, fmt.Errorf("requested --%s %d is already in use on %s", flagName, preferred, host)
+	}
+	for range 16 {
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			return 0, nil, fmt.Errorf("allocate free port on %s: %w", host, err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if !used[port] {
+			return port, ln, nil
+		}
+		_ = ln.Close()
+	}
+	return 0, nil, fmt.Errorf("could not allocate distinct free port on %s", host)
 }
 
 func pickFreeTCPPort(host string, used map[int]bool) (int, error) {

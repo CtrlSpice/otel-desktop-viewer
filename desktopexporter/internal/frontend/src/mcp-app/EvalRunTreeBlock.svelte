@@ -1072,8 +1072,27 @@
     }
   }
 
-  function markUserInteracted() {
-    userInteracted = true
+  function isTreeRowInteractionTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false
+    return target.closest('[data-selectable-row]') !== null
+  }
+
+  function observeTreeRowInteraction(node: HTMLDivElement) {
+    const markIfRow = (event: Event) => {
+      if (isTreeRowInteractionTarget(event.target)) {
+        userInteracted = true
+      }
+    }
+    node.addEventListener('pointerdown', markIfRow, true)
+    node.addEventListener('click', markIfRow, true)
+    node.addEventListener('keydown', markIfRow, true)
+    return {
+      destroy() {
+        node.removeEventListener('pointerdown', markIfRow, true)
+        node.removeEventListener('click', markIfRow, true)
+        node.removeEventListener('keydown', markIfRow, true)
+      },
+    }
   }
 
   function handleToggleAttach() {
@@ -1126,16 +1145,11 @@
     {#if inspectError}
       <p class="px-4 py-1 text-xs text-papaya" role="alert">{inspectError}</p>
     {/if}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="mcp-eval-tree-block__tree"
-      onpointerdowncapture={markUserInteracted}
-      onclickcapture={markUserInteracted}
-      onkeydowncapture={markUserInteracted}
-    >
+    <div class="mcp-eval-tree-block__tree" use:observeTreeRowInteraction>
       {#if isCompareMode}
         <EvalCompareTree
           {baseRun}
+          title={stackTitle}
           baseDisplayName={displayNames.get(baseRun.id)}
           runDisplayNames={displayNames}
           {targetRuns}

@@ -98,7 +98,7 @@
 
   const attachCtx = getDetailPropertyAttachContext()
   const attachPayload = $derived.by(() => {
-    if (!attachCtx?.canAttach) return undefined
+    if (!interactive || !showCopy || !attachCtx?.canAttach) return undefined
     const valueText =
       copyValue ?? (typedValue ? attributeValueCopy(typedValue) : fieldValue)
     return {
@@ -256,7 +256,7 @@
         contextual
       />
     {/if}
-    {#if attachCtx?.canAttach && attachPayload}
+    {#if interactive && showCopy && attachCtx?.canAttach && attachPayload}
       <button
         type="button"
         class="header-icon-button detail-property__attach tooltip tooltip-left"

@@ -787,10 +787,6 @@ func fetchDiscoverErrorLogs(ctx context.Context, ds DataSource, startStr, endStr
 	return lines, true
 }
 
-func writeStatsSection(b *strings.Builder, stats discoverStatsPayload) {
-	writeStatsSectionWithBounds(b, stats, discoverSignalBounds{})
-}
-
 func writeStatsSectionWithBounds(b *strings.Builder, stats discoverStatsPayload, bounds discoverSignalBounds) {
 	formatSpan := func(minNs, maxNs uint64, fallback *string) string {
 		if minNs > 0 && maxNs > 0 {
@@ -1101,10 +1097,6 @@ func decodeQueryResult(raw json.RawMessage) (queryResult, error) {
 
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
-}
-
-func formatQueryTable(result queryResult) string {
-	return formatQueryTableWithLimit(result, defaultMaxQueryBytes)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

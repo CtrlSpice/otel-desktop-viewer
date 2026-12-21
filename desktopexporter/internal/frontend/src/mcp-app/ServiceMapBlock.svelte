@@ -86,10 +86,21 @@
   let activeOrientation = $state<ServiceMapOrientation>('lr')
   let selected = $state.raw<LocalSelection | null>(null)
   let hoveredIdentity = $state<string | null>(null)
+  let focusedEdgeKey = $state<string | null>(null)
   let viewRevision = $state(0)
 
   const nodes = $derived(graphServices(data.services, data.connections))
   const spotlightIdentity = $derived(hoveredIdentity)
+  const focusedEdge = $derived(
+    focusedEdgeKey
+      ? (data.connections.find(
+          edge => connectionIdentity(edge) === focusedEdgeKey
+        ) ?? null)
+      : null
+  )
+  const hasSpotlight = $derived(
+    spotlightIdentity !== null || focusedEdge !== null
+  )
   const headerTitle = $derived(stackTitle || 'Service map')
   const mapContextKey = $derived(
     `service-map:${blockId}:${data.scopedService ?? ''}:${data.services.length}:${data.connections.length}`
@@ -157,6 +168,7 @@
     const focus = overlay?.focusService
     activeOrientation = nextOrientation
     hoveredIdentity = null
+    focusedEdgeKey = null
     const match = findFocusService(
       graphServices(current.services, current.connections),
       focus
@@ -507,17 +519,18 @@
             {#each data.connections as edge (connectionIdentity(edge))}
               {@const sourceID = serviceIdentity(edge.source)}
               {@const targetID = serviceIdentity(edge.target)}
+              {@const edgeKey = connectionIdentity(edge)}
               {@const chosen =
                 selected?.kind === 'connection' &&
-                connectionIdentity(selected.connection) ===
-                  connectionIdentity(edge)}
+                connectionIdentity(selected.connection) === edgeKey}
               {@const hasError = edge.errorSpanCount > 0}
+              {@const edgeFocused = focusedEdgeKey === edgeKey}
               {@const spotlit =
-                spotlightIdentity !== null &&
-                (sourceID === spotlightIdentity ||
-                  targetID === spotlightIdentity)}
-              {@const dimmed =
-                spotlightIdentity !== null && !spotlit && !chosen}
+                edgeFocused ||
+                (spotlightIdentity !== null &&
+                  (sourceID === spotlightIdentity ||
+                    targetID === spotlightIdentity))}
+              {@const dimmed = hasSpotlight && !spotlit && !chosen}
               {@const edgeColor = hasError
                 ? 'var(--color-error)'
                 : chosen || spotlit
@@ -528,7 +541,7 @@
                 : chosen || spotlit
                   ? markerPrimaryID
                   : markerID}
-              {@const path = paths.get(connectionIdentity(edge)) ?? ''}
+              {@const path = paths.get(edgeKey) ?? ''}
               <g
                 class="service-map__edge"
                 class:service-map__edge--selected={chosen}
@@ -540,7 +553,11 @@
                   d={path}
                   fill="none"
                   stroke={edgeColor}
-                  stroke-width={chosen ? 2 : hasError || spotlit ? 1.5 : 1}
+                  stroke-width={chosen || edgeFocused
+                    ? 2
+                    : hasError || spotlit
+                      ? 1.5
+                      : 1}
                   marker-end={`url(#${edgeMarker})`}
                 />
                 <path
@@ -553,6 +570,10 @@
                   tabindex="0"
                   aria-pressed={chosen}
                   aria-label={`${displayServiceName(edge.source)} → ${displayServiceName(edge.target)}: ${edge.spanCount.toLocaleString()} spans in ${edge.traceCount.toLocaleString()} traces${hasError ? `, ${edge.errorSpanCount.toLocaleString()} error spans` : ''}`}
+                  onfocus={() => (focusedEdgeKey = edgeKey)}
+                  onblur={() => {
+                    if (focusedEdgeKey === edgeKey) focusedEdgeKey = null
+                  }}
                   onclick={() => handleSelectConnection(edge)}
                   onkeydown={event => {
                     panKey(event)
@@ -589,9 +610,15 @@
                 selected?.kind === 'service' &&
                 serviceIdentity(selected.service) === identity}
               {@const errorCount = node.errorSpanCount + node.errorLogCount}
+              {@const focusedEdgeEndpoint =
+                focusedEdge !== null &&
+                (serviceIdentity(focusedEdge.source) === identity ||
+                  serviceIdentity(focusedEdge.target) === identity)}
+              {@const nodeSpotlit =
+                connectedToSpotlight.has(identity) || focusedEdgeEndpoint}
               {@const dimmed =
-                spotlightIdentity !== null &&
-                !connectedToSpotlight.has(identity) &&
+                hasSpotlight &&
+                !nodeSpotlit &&
                 !(
                   selected?.kind === 'connection' &&
                   (serviceIdentity(selected.connection.source) === identity ||
@@ -1031,6 +1058,18 @@
 
   .service-map__edge-target {
     cursor: pointer;
+  }
+
+  .service-map__edge-target:focus {
+    outline: none;
+  }
+
+  .service-map__edge-target:focus-visible {
+    outline: none;
+    stroke: var(--focus-ring-color);
+    stroke-opacity: 0.45;
+    stroke-width: 6;
+    stroke-linecap: round;
   }
 
   .service-map__shelf-label {

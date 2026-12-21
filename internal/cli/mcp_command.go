@@ -67,6 +67,6 @@ func runMCPStdio(
 	transport mcp.Transport,
 ) error {
 	ds := mcpserver.NewHTTPDataSource(endpoint, client)
-	srv := mcpserver.NewServer(ds, mcpserver.WithVersion(version))
+	srv := mcpserver.NewServer(ds, mcpserver.WithVersion(version), mcpserver.WithLocalTimezone())
 	return srv.Run(ctx, transport)
 }

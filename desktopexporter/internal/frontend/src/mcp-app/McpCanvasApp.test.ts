@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { App } from '@modelcontextprotocol/ext-apps'
 import {
   fireEvent,
   render,
@@ -1086,7 +1087,7 @@ describe('McpCanvasApp', () => {
       name: 'Evaluation Pareto overview',
     })
     expect(within(header).getByText('orca-bench')).toBeInTheDocument()
-    expect(within(header).getByText('2 runs')).toBeInTheDocument()
+    expect(within(header).getByText('[2 runs]')).toBeInTheDocument()
     expect(container.querySelector('.series-colour-edit')).toBeNull()
 
     const families = screen.getByRole('group', { name: 'Model families' })
@@ -3738,9 +3739,10 @@ describe('McpCanvasApp', () => {
     await fireEvent.click(excBtn)
     expect(latestAttached).toHaveLength(2)
     expect(latestAttached[1]?.key).toBe(
-      `span-field:${TRACE_ID}:0000000000000001::exception.type:CardDeclinedError`
+      `event-field:${TRACE_ID}:0000000000000001:0:2150000000::exception.type:CardDeclinedError`
     )
-    expect(latestAttached[1]?.label).toBe('POST /checkout · exception.type')
+    expect(latestAttached[1]?.label).toBe('exception · exception.type')
+    expect(latestAttached[1]?.text).toContain('Event field: exception.type')
     expect(latestAttached[1]?.text).toContain(
       'exception.type=CardDeclinedError'
     )
@@ -4469,5 +4471,1058 @@ describe('McpCanvasApp', () => {
     expect(latestAttached[0]?.key).not.toBe(latestAttached[1]?.key)
     expect(latestAttached[0]?.label).toBe('grep_logs · input')
     expect(latestAttached[1]?.label).toBe('read_file · input')
+  })
+
+  it('renders block.notice on ok blocks and preserves authored block.title for single-block stack illustrations', async () => {
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Outer wrapper title',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf-single',
+              kind: 'trace_waterfall',
+              title: 'Authored trace title',
+              status: 'ok',
+              notice: 'Showing the first 2 spans.',
+              summary: '2 spans',
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 2,
+                logCount: 0,
+                encoding: 'arrow-ipc-base64',
+                traceFrame: buildTraceArrowBase64(),
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Showing the first 2 spans.'
+    )
+    const wfHeader = await screen.findByRole('region', {
+      name: 'Trace waterfall',
+    })
+    expect(
+      within(wfHeader).getByText('Authored trace title')
+    ).toBeInTheDocument()
+  })
+
+  it('renders bracketed [1 run] badge for single-run eval_pareto', async () => {
+    const runsTable = evalRunSummariesTable([
+      {
+        id: 'run-solo',
+        evaluation: 'orca-bench',
+        name: 'solo-run',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_100_000_000_000n,
+        duration: 12_000_000_000n,
+        totalTokens: 4_000n,
+        totalCost: 0.08,
+        costCurrency: 'USD',
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 2,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 1,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ])
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Solo pareto',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'pareto-solo',
+              kind: 'eval_pareto',
+              status: 'ok',
+              summary: '1 run',
+              evalPareto: {
+                runCount: 1,
+                datasets: ['orca-bench'],
+                encoding: 'arrow-ipc-base64',
+                runsFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(runsTable, 'stream'))
+                ),
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    const header = await screen.findByRole('region', {
+      name: 'Evaluation Pareto overview',
+    })
+    expect(within(header).getByText('[1 run]')).toBeInTheDocument()
+  })
+
+  it('spotlights edge endpoints and dims unrelated nodes and edges on keyboard focus of a service_map edge', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360)
+    const baseCounts = {
+      logSeverityCounts: {
+        trace: 0,
+        debug: 0,
+        info: 0,
+        warn: 0,
+        error: 0,
+        fatal: 0,
+        other: 0,
+      },
+      exemplarCount: 0,
+      lastSeen: '1700000000000000000',
+    }
+    const api: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","api"]',
+      serviceNamespace: 'prod',
+      serviceName: 'api',
+      traceCount: 5,
+      spanCount: 10,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+    }
+    const db: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","db"]',
+      serviceNamespace: 'prod',
+      serviceName: 'db',
+      traceCount: 5,
+      spanCount: 5,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+    }
+    const worker: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","worker"]',
+      serviceNamespace: 'prod',
+      serviceName: 'worker',
+      traceCount: 3,
+      spanCount: 3,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+    }
+    const queue: ServiceSummary = {
+      ...baseCounts,
+      serviceIdentity: '["prod","queue"]',
+      serviceNamespace: 'prod',
+      serviceName: 'queue',
+      traceCount: 3,
+      spanCount: 3,
+      errorSpanCount: 0,
+      logCount: 0,
+      errorLogCount: 0,
+      metricCount: 0,
+      dataPointCount: 0,
+    }
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Service map focus',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'sm-focus',
+              kind: 'service_map',
+              status: 'ok',
+              summary: '4 services',
+              serviceMap: {
+                services: [api, db, worker, queue],
+                connections: [
+                  {
+                    source: api,
+                    target: db,
+                    spanCount: 5,
+                    traceCount: 5,
+                    errorSpanCount: 0,
+                  },
+                  {
+                    source: worker,
+                    target: queue,
+                    spanCount: 3,
+                    traceCount: 3,
+                    errorSpanCount: 0,
+                  },
+                ],
+                totalServices: 4,
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    const edgeTargets = await waitFor(() => {
+      const targets = [
+        ...container.querySelectorAll<SVGPathElement>(
+          '.service-map__edge-target'
+        ),
+      ]
+      expect(targets).toHaveLength(2)
+      return targets
+    })
+
+    await fireEvent.focus(edgeTargets[0]!)
+    const apiPill = container.querySelector(
+      '[data-service-identity=\'["prod","api"]\']'
+    )!
+    const dbPill = container.querySelector(
+      '[data-service-identity=\'["prod","db"]\']'
+    )!
+    const workerPill = container.querySelector(
+      '[data-service-identity=\'["prod","worker"]\']'
+    )!
+    const edges = [...container.querySelectorAll('.service-map__edge')]
+    expect(apiPill).not.toHaveAttribute('data-dimmed')
+    expect(dbPill).not.toHaveAttribute('data-dimmed')
+    expect(workerPill).toHaveAttribute('data-dimmed', 'true')
+    expect(edges[0]).not.toHaveAttribute('data-dimmed')
+    expect(edges[1]).toHaveAttribute('data-dimmed', 'true')
+
+    await fireEvent.blur(edgeTargets[0]!)
+    expect(workerPill).not.toHaveAttribute('data-dimmed')
+    expect(edges[1]).not.toHaveAttribute('data-dimmed')
+  })
+
+  it('honours stackTitle in eval_run_tree compare mode and ignores header clicks for userInteracted', async () => {
+    resetEvalCollapseStoreForTests()
+    const makeRun = (id: string, name: string, model: string) =>
+      encodeBase64(
+        new Uint8Array(
+          tableToIPC(
+            evalRunViewTable({
+              run: {
+                id,
+                evaluation: 'orca-bench',
+                name,
+                source: 'harbor',
+                model,
+                observedTimestamp: 1_700_000_000_000_000_000n,
+                caseCount: 1,
+                resultCount: 1,
+                passedCount: 1,
+                failedCount: 0,
+                hasPassRule: true,
+                hasError: false,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+              comparableRunIDs: [],
+              graders: ['reward'],
+              cases: [
+                {
+                  id: `${id}-case`,
+                  sourceCaseID: 'case-1',
+                  compareKey: 'case-1',
+                  ordinal: 0,
+                  name: 'Header interaction case',
+                  hasError: false,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              results: [
+                {
+                  id: `${id}-res`,
+                  caseID: `${id}-case`,
+                  ordinal: 0,
+                  status: 'passed',
+                  hasError: false,
+                  stepCount: 0,
+                  turnCount: 0,
+                  toolCallCount: 0,
+                  hasToolError: false,
+                },
+              ],
+              grades: [
+                {
+                  id: `${id}-grade`,
+                  resultID: `${id}-res`,
+                  caseID: `${id}-case`,
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                },
+              ],
+              steps: [],
+            }),
+            'stream'
+          )
+        )
+      )
+
+    render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Compare wrapper',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'cmp-title',
+              kind: 'eval_run_tree',
+              title: 'Authored compare title',
+              status: 'ok',
+              summary: '2 runs',
+              evalRunTree: {
+                baseRunId: 'run-a',
+                compareRunIds: ['run-b'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  {
+                    runId: 'run-a',
+                    frame: makeRun('run-a', 'alpha', 'claude-sonnet-4-6'),
+                  },
+                  {
+                    runId: 'run-b',
+                    frame: makeRun('run-b', 'beta', 'openai/gpt-5-mini'),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    const header = await screen.findByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    expect(
+      within(header).getByText('Authored compare title')
+    ).toBeInTheDocument()
+
+    // Clicking a header control must not open the detail drawer
+    const baseTrigger = within(header).getByRole('button', {
+      name: 'Base alpha',
+    })
+    await fireEvent.click(baseTrigger)
+    expect(
+      screen.queryByRole('region', { name: 'Selected case details' })
+    ).toBeNull()
+
+    // Clicking the case row itself opens the detail drawer
+    const caseLabel = await screen.findByText('Header interaction case')
+    await fireEvent.click(caseLabel)
+    expect(
+      await screen.findByRole('region', { name: 'Selected case details' })
+    ).toBeInTheDocument()
+  })
+
+  it('shows span loading and errors without overlay.fields, disables attach while loading, and scopes event, log, and link attach keys', async () => {
+    let resolveSpan!: (result: SpanInspectResult | null) => void
+    const onInspectSpan = vi.fn(
+      () =>
+        new Promise<SpanInspectResult | null>(resolve => {
+          resolveSpan = resolve
+        })
+    )
+    const richFixture: TraceFixture = {
+      ...buildTraceFixture(),
+      spans: [
+        {
+          ...buildTraceFixture().spans[0]!,
+          spanData: {
+            ...buildTraceFixture().spans[0]!.spanData,
+            events: [
+              {
+                name: 'retry',
+                timestamp: '2150000000',
+                attributes: [
+                  {
+                    key: 'retry.reason',
+                    value: { kind: 'string', value: 'timeout' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+              },
+              {
+                name: 'retry',
+                timestamp: '2250000000',
+                attributes: [
+                  {
+                    key: 'retry.reason',
+                    value: { kind: 'string', value: 'timeout' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+              },
+            ],
+            links: [
+              {
+                traceId: '11111111111111111111111111111111',
+                spanId: 'aaaaaaaaaaaaaaaa',
+                traceState: 'rojo=00f067aa0ba902b7',
+                attributes: [
+                  {
+                    key: 'link.kind',
+                    value: { kind: 'string', value: 'follows_from' },
+                  },
+                ],
+                droppedAttributesCount: 0,
+                flags: 0,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    const logsFixture = [
+      {
+        logRef: 'log-ref-1',
+        spanId: '0000000000000001',
+        timestamp: '2200000000',
+        severityNumber: 17,
+        severityText: 'ERROR',
+        eventName: 'checkout.failed',
+        serviceName: 'checkout',
+        bodyPreview: 'Payment timed out',
+      },
+    ]
+    const traceFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(telemetryDataset('getTraceView', richFixture), 'stream')
+      )
+    )
+    const logsFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          telemetryDataset('getTraceLogSummaries', logsFixture),
+          'stream'
+        )
+      )
+    )
+    let latestAttached: AttachedContextItem[] = []
+    const onAttachedContextsChange = vi.fn((items: AttachedContextItem[]) => {
+      latestAttached = items
+    })
+
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Span scopes',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf-scopes',
+              kind: 'trace_waterfall',
+              status: 'ok',
+              summary: '1 span',
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 1,
+                logCount: 1,
+                encoding: 'arrow-ipc-base64',
+                traceFrame,
+                logsFrame,
+              },
+            },
+          ],
+        },
+        onInspectSpan,
+        onAttachedContextsChange,
+      },
+    })
+
+    const row = await waitFor(() => {
+      const el = container.querySelector('tr[data-span-id="0000000000000001"]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(row)
+
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    // Loading state visible and attach disabled even when overlay.fields is empty
+    const addSpanBtn = within(detail).getByRole('button', {
+      name: 'Add span to chat',
+    })
+    expect(addSpanBtn).toBeDisabled()
+    expect(await within(detail).findByRole('status')).toHaveTextContent(
+      'Loading span…'
+    )
+
+    // Resolve full span and verify attach becomes enabled
+    resolveSpan({
+      traceId: TRACE_ID,
+      spanId: '0000000000000001',
+      encoding: 'arrow-ipc-base64',
+      spanFrame: encodeBase64(
+        new Uint8Array(
+          tableToIPC(telemetryDataset('getSpan', richFixture), 'stream')
+        )
+      ),
+    })
+    await waitFor(() => {
+      expect(addSpanBtn).not.toBeDisabled()
+    })
+
+    // Expand both events with identical retry.reason=timeout attributes
+    const event0 = detail.querySelector<HTMLElement>('#span-event-0')!
+    const event1 = detail.querySelector<HTMLElement>('#span-event-1')!
+    await fireEvent.click(
+      within(event0).getByRole('button', { name: /Span event retry/i })
+    )
+    await fireEvent.click(
+      within(event1).getByRole('button', { name: /Span event retry/i })
+    )
+    await fireEvent.click(
+      await within(event0).findByRole('button', {
+        name: 'Add retry.reason to chat',
+      })
+    )
+    await fireEvent.click(
+      await within(event1).findByRole('button', {
+        name: 'Add retry.reason to chat',
+      })
+    )
+    expect(latestAttached).toHaveLength(2)
+    expect(latestAttached[0]?.key).not.toBe(latestAttached[1]?.key)
+    expect(latestAttached[0]?.text).toContain('Event field: retry.reason')
+    expect(latestAttached[1]?.text).toContain('Event field: retry.reason')
+
+    // Expand correlated log and attach its bodyPreview field
+    const logSection = detail.querySelector<HTMLElement>('#span-log-log-ref-1')!
+    await fireEvent.click(
+      within(logSection).getByRole('button', { name: /checkout\.failed/i })
+    )
+    await fireEvent.click(
+      await within(logSection).findByRole('button', {
+        name: 'Add bodyPreview to chat',
+      })
+    )
+    expect(latestAttached).toHaveLength(3)
+    expect(latestAttached[2]?.key).toContain('log-field:log-ref-1:')
+    expect(latestAttached[2]?.text).toContain('Log field: bodyPreview')
+
+    // Expand link and attach its link.kind attribute
+    const linksRegion = within(detail).getByLabelText('Span links')
+    await fireEvent.click(
+      within(linksRegion).getByRole('button', { name: /Link/i })
+    )
+    await fireEvent.click(
+      await within(linksRegion).findByRole('button', {
+        name: 'Add link.kind to chat',
+      })
+    )
+    expect(latestAttached).toHaveLength(4)
+    expect(latestAttached[3]?.key).toContain('link-field:')
+    expect(latestAttached[3]?.text).toContain('Link field: link.kind')
+  })
+
+  it('surfaces inspect_span error even when overlay.fields is empty', async () => {
+    const onInspectSpan = vi.fn(() =>
+      Promise.reject(new Error('Span lookup failed'))
+    )
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: buildIllustration(),
+        onInspectSpan,
+      },
+    })
+    const dbRow = await waitFor(() => {
+      const el = container.querySelector('tr[data-span-id="0000000000000002"]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(dbRow)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    await waitFor(() => {
+      expect(within(detail).getByRole('alert')).toHaveTextContent(
+        'Span lookup failed'
+      )
+    })
+  })
+
+  it('validates block status, tone, optional strings, per-kind overlay, and optional frame fields strictly', () => {
+    const validBase = {
+      version: 1,
+      title: 'Strict validation',
+      mode: 'stack' as const,
+      blocks: [
+        {
+          id: 'b1',
+          kind: 'trace_waterfall' as const,
+          title: 'Trace',
+          note: 'Note',
+          notice: 'Notice',
+          tone: 'warning' as const,
+          status: 'ok' as const,
+          summary: 'ok',
+          overlay: {
+            focusSpanId: 'sp1',
+            highlightSpanIds: ['sp1'],
+            fields: ['http.route'],
+          },
+          traceWaterfall: {
+            traceId: TRACE_ID,
+            spanCount: 1,
+            logCount: 0,
+            encoding: 'arrow-handle' as const,
+            traceHandleId: 'h1',
+          },
+        },
+      ],
+    }
+    expect(isResolvedIllustration(validBase)).toBe(true)
+
+    const withBlock = (override: Record<string, unknown>) =>
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [{ ...validBase.blocks[0], ...override }],
+      })
+
+    expect(withBlock({ status: 'unknown' })).toBe(false)
+    expect(withBlock({ tone: 'loud' })).toBe(false)
+    expect(withBlock({ title: 123 })).toBe(false)
+    expect(withBlock({ note: false })).toBe(false)
+    expect(withBlock({ notice: {} })).toBe(false)
+    expect(withBlock({ overlay: { highlightSpanIds: [123] } })).toBe(false)
+    expect(withBlock({ overlay: { fields: 'http.route' } })).toBe(false)
+    expect(
+      withBlock({
+        traceWaterfall: {
+          traceId: TRACE_ID,
+          encoding: 'arrow-handle',
+          traceHandleId: 42,
+        },
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'm1',
+            kind: 'metric_chart',
+            status: 'ok',
+            summary: 'm',
+            overlay: { view: 'bogus' },
+            metricChart: {
+              metricRef: 'r',
+              name: 'n',
+              metricType: 'Sum',
+              encoding: 'arrow-ipc-base64',
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'm2',
+            kind: 'metric_chart',
+            status: 'ok',
+            summary: 'm',
+            metricChart: {
+              metricRef: 'r',
+              name: 'n',
+              metricType: 'Sum',
+              encoding: 'arrow-ipc-base64',
+              isMonotonic: 'yes',
+            },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'm3',
+            kind: 'metric_chart',
+            status: 'ok',
+            summary: 'm',
+            metricChart: {
+              metricRef: 'r',
+              name: 'n',
+              metricType: 'Sum',
+              encoding: 'arrow-ipc-base64',
+              serviceName: 'checkout',
+              unit: 'ms',
+              isMonotonic: true,
+              metricFrame: 'abc',
+              aggregateHandleId: 'h2',
+            },
+          },
+        ],
+      })
+    ).toBe(true)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'sm',
+            kind: 'service_map',
+            status: 'truncated',
+            summary: 'sm',
+            overlay: { orientation: 'diagonal' },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'p1',
+            kind: 'eval_pareto',
+            status: 'truncated',
+            summary: 'p',
+            overlay: { xScaleMode: 'sqrt' },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    expect(
+      isResolvedIllustration({
+        ...validBase,
+        blocks: [
+          {
+            id: 'rt',
+            kind: 'eval_run_tree',
+            status: 'truncated',
+            summary: 'rt',
+            overlay: { outcomes: ['invalid_outcome'] },
+          },
+        ],
+      })
+    ).toBe(false)
+
+    for (const badIndex of [1.5, Number.NaN, Number.POSITIVE_INFINITY, '0']) {
+      expect(
+        isResolvedIllustration({
+          ...validBase,
+          blocks: [
+            {
+              id: 'sc',
+              kind: 'eval_step_chart',
+              status: 'truncated',
+              summary: 'sc',
+              overlay: { metric: 'tokens', activeStepIndex: badIndex },
+            },
+          ],
+        })
+      ).toBe(false)
+    }
+  })
+})
+
+describe('McpCanvasApp host bridge', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function stubAppBridge(options?: {
+    connectImpl?: () => Promise<void>
+    canAttach?: boolean
+  }) {
+    const connectSpy = vi
+      .spyOn(App.prototype, 'connect')
+      .mockImplementation(() =>
+        options?.connectImpl ? options.connectImpl() : Promise.resolve()
+      )
+    vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({ theme: 'dark' })
+    vi.spyOn(App.prototype, 'getHostCapabilities').mockReturnValue(
+      options?.canAttach === false ? {} : { updateModelContext: {} }
+    )
+    const closeSpy = vi.spyOn(App.prototype, 'close').mockResolvedValue()
+    return {
+      get app(): App {
+        const ctx = connectSpy.mock.contexts[0]
+        if (!(ctx instanceof App)) {
+          throw new Error('Expected App instance to be connected')
+        }
+        return ctx
+      },
+      get connected() {
+        return connectSpy.mock.contexts.length > 0
+      },
+      closeSpy,
+    }
+  }
+
+  it('handles ontoolresult errors, invalid payloads, clearing attachedItems, and teardown cleanup', async () => {
+    const bridge = stubAppBridge()
+    const updateSpy = vi
+      .spyOn(App.prototype, 'updateModelContext')
+      .mockResolvedValue({})
+    const { container, unmount } = render(McpCanvasApp)
+
+    await waitFor(() => {
+      expect(bridge.connected).toBe(true)
+    })
+
+    // Deliver a valid trace illustration and attach a span
+    const valid = buildIllustration()
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: valid,
+    })
+    const dbRow = await waitFor(() => {
+      const el = container.querySelector('tr[data-span-id="0000000000000002"]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    vi.spyOn(App.prototype, 'callServerTool').mockResolvedValue({
+      content: [],
+      structuredContent: {
+        traceId: TRACE_ID,
+        spanId: '0000000000000002',
+        encoding: 'arrow-ipc-base64',
+        spanFrame: buildSpanArrowBase64('0000000000000002'),
+      },
+    })
+    await fireEvent.click(dbRow)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    const addBtn = within(detail).getByRole('button', {
+      name: 'Add span to chat',
+    })
+    await waitFor(() => {
+      expect(addBtn).not.toBeDisabled()
+    })
+    await fireEvent.click(addBtn)
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+    })
+
+    // Delivering a new valid illustration clears attachedItems
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: buildIllustration(),
+    })
+    await tick()
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: 'Remove span from chat' })
+      ).toBeNull()
+    })
+
+    // isError: true clears the stale illustration and surfaces server text
+    bridge.app.ontoolresult?.({
+      isError: true,
+      content: [{ type: 'text', text: 'Query timed out' }],
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Query timed out')
+    })
+
+    // Invalid structuredContent renders error instead of staying waiting/stale
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: {
+        version: 1,
+        title: 'Bad',
+        mode: 'stack',
+        blocks: 'no',
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Telemetry illustration payload was invalid or missing.'
+      )
+    })
+
+    expect(bridge.app.onteardown).toBeTypeOf('function')
+    unmount()
+    expect(bridge.closeSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('surfaces connect rejection cleanly without throwing', async () => {
+    stubAppBridge({
+      connectImpl: () => Promise.reject(new Error('Host refused handshake')),
+    })
+    render(McpCanvasApp)
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Failed to connect to MCP host: Host refused handshake'
+      )
+    })
+  })
+
+  it('throws server error messages when callServerTool returns isError: true', async () => {
+    const bridge = stubAppBridge()
+    vi.spyOn(App.prototype, 'callServerTool').mockResolvedValue({
+      isError: true,
+      content: [{ type: 'text', text: 'Arrow handle expired' }],
+    })
+    const { container } = render(McpCanvasApp)
+    await waitFor(() => {
+      expect(bridge.connected).toBe(true)
+    })
+
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: {
+        version: 1,
+        title: 'Spilled trace',
+        mode: 'stack',
+        blocks: [
+          {
+            id: 'spilled',
+            kind: 'trace_waterfall',
+            status: 'ok',
+            summary: 'Spilled trace',
+            traceWaterfall: {
+              traceId: TRACE_ID,
+              spanCount: 2,
+              logCount: 0,
+              encoding: 'arrow-handle',
+              traceHandleId: 'expired-handle',
+            },
+          },
+        ],
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Arrow handle expired'
+      )
+    })
+
+    // inspect_span isError: true surfaces real server message
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: buildIllustration(),
+    })
+    vi.spyOn(App.prototype, 'callServerTool').mockResolvedValue({
+      isError: true,
+      content: [{ type: 'text', text: 'Span access denied' }],
+    })
+    const dbRow = await waitFor(() => {
+      const el = container.querySelector('tr[data-span-id="0000000000000002"]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(dbRow)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    await waitFor(() => {
+      expect(within(detail).getByRole('alert')).toHaveTextContent(
+        'Span access denied'
+      )
+    })
+  })
+
+  it('rolls back attachedItems when updateModelContext fails and serializes consecutive toggles', async () => {
+    const bridge = stubAppBridge()
+    let rejectFirst!: (err: Error) => void
+    let callCount = 0
+    const updateSpy = vi
+      .spyOn(App.prototype, 'updateModelContext')
+      .mockImplementation(() => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise((_, reject) => {
+            rejectFirst = reject
+          })
+        }
+        return Promise.resolve({})
+      })
+    vi.spyOn(App.prototype, 'callServerTool').mockResolvedValue({
+      content: [],
+      structuredContent: {
+        traceId: TRACE_ID,
+        spanId: '0000000000000002',
+        encoding: 'arrow-ipc-base64',
+        spanFrame: buildSpanArrowBase64('0000000000000002'),
+      },
+    })
+    const { container } = render(McpCanvasApp)
+    await waitFor(() => {
+      expect(bridge.connected).toBe(true)
+    })
+    bridge.app.ontoolresult?.({
+      content: [],
+      structuredContent: buildIllustration(),
+    })
+    const dbRow = await waitFor(() => {
+      const el = container.querySelector('tr[data-span-id="0000000000000002"]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(dbRow)
+    const detail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    const addBtn = within(detail).getByRole('button', {
+      name: 'Add span to chat',
+    })
+    await waitFor(() => {
+      expect(addBtn).not.toBeDisabled()
+    })
+
+    // First click optimistically marks attached, then fails and rolls back
+    await fireEvent.click(addBtn)
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(
+      within(detail).getByRole('button', { name: 'Remove span from chat' })
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    rejectFirst(new Error('Context quota exceeded'))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Context quota exceeded'
+      )
+    })
+    expect(
+      within(detail).getByRole('button', { name: 'Add span to chat' })
+    ).toHaveAttribute('aria-pressed', 'false')
+
+    // Second click succeeds and stays attached
+    await fireEvent.click(
+      within(detail).getByRole('button', { name: 'Add span to chat' })
+    )
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(
+        within(detail).getByRole('button', { name: 'Remove span from chat' })
+      ).toHaveAttribute('aria-pressed', 'true')
+    })
   })
 })

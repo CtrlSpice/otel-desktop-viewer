@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"sync"
 )
 
@@ -17,7 +18,7 @@ type cacheEntry struct {
 	data []byte
 }
 
-// arrowCache is a bounded FIFO/LRU spill store for Arrow frames that would
+// arrowCache is a bounded FIFO spill store for Arrow frames that would
 // push CallToolResult.StructuredContent past the MCP App 1 MiB cap.
 type arrowCache struct {
 	mu         sync.Mutex
@@ -42,7 +43,10 @@ func newArrowCache(maxItems, maxBytes int) *arrowCache {
 	}
 }
 
-func (c *arrowCache) Put(data []byte) string {
+func (c *arrowCache) Put(data []byte) (string, error) {
+	if len(data) > c.maxBytes {
+		return "", fmt.Errorf("arrow frame size %d bytes exceeds cache limit of %d bytes", len(data), c.maxBytes)
+	}
 	copied := make([]byte, len(data))
 	copy(copied, data)
 	id := randomHandleID()
@@ -54,7 +58,7 @@ func (c *arrowCache) Put(data []byte) string {
 	c.order = append(c.order, id)
 	c.totalBytes += len(copied)
 	c.evictLocked()
-	return id
+	return id, nil
 }
 
 func (c *arrowCache) Get(id string) ([]byte, bool) {

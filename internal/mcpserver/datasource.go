@@ -11,7 +11,40 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const (
+	defaultHTTPTimeout    = 30 * time.Second
+	maxArrowResponseBytes = 64 << 20 // 64 MiB
+	maxRPCResponseBytes   = 16 << 20 // 16 MiB
+
+	// JSON-RPC error codes returned by desktopexporter/internal/server/rpc
+	// for missing records. Duplicated here because Go internal package rules
+	// prevent importing desktopexporter/internal/server/rpc.
+	rpcCodeTraceNotFound                = -32001
+	rpcCodeLogNotFound                  = -32002
+	rpcCodeMetricNotFound               = -32003
+	rpcCodeEvalRunNotFound              = -32012
+	rpcCodeEvalCaseNotFound             = -32014
+	rpcCodeEvalStepNotFound             = -32017
+	rpcCodeEvalAnnotationTargetNotFound = -32023
+)
+
+func isRecordNotFoundRPCCode(code int) bool {
+	switch code {
+	case rpcCodeTraceNotFound,
+		rpcCodeLogNotFound,
+		rpcCodeMetricNotFound,
+		rpcCodeEvalRunNotFound,
+		rpcCodeEvalCaseNotFound,
+		rpcCodeEvalStepNotFound,
+		rpcCodeEvalAnnotationTargetNotFound:
+		return true
+	default:
+		return false
+	}
+}
 
 // DataSource supplies Arrow IPC frames and JSON-RPC results to the MCP server.
 // Implementations exist for both in-process server calls and HTTP proxy calls
@@ -32,8 +65,13 @@ type HTTPDataSource struct {
 
 // NewHTTPDataSource creates a DataSource backed by a running viewer's HTTP API.
 func NewHTTPDataSource(endpoint string, client *http.Client) *HTTPDataSource {
-	if client == nil {
-		client = http.DefaultClient
+	if client == nil || client == http.DefaultClient {
+		client = &http.Client{
+			Timeout: defaultHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &HTTPDataSource{
 		endpoint: strings.TrimRight(strings.TrimSpace(endpoint), "/"),
@@ -71,9 +109,12 @@ func (d *HTTPDataSource) ReadArrow(ctx context.Context, method string, params an
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, 0, fmt.Errorf("viewer %s returned HTTP %s: %s", method, resp.Status, strings.TrimSpace(string(msg)))
 	}
-	payload, err := io.ReadAll(resp.Body)
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxArrowResponseBytes+1))
 	if err != nil {
 		return nil, 0, fmt.Errorf("read %s arrow response: %w", method, err)
+	}
+	if int64(len(payload)) > maxArrowResponseBytes {
+		return nil, 0, fmt.Errorf("viewer %s arrow response exceeds %d bytes", method, maxArrowResponseBytes)
 	}
 	rows, _ := strconv.ParseInt(resp.Header.Get("X-Arrow-Rows"), 10, 64)
 	return payload, rows, nil
@@ -129,12 +170,19 @@ func (d *HTTPDataSource) CallRPC(ctx context.Context, method string, params any)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("viewer %s returned HTTP %s", method, resp.Status)
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s rpc response: %w", method, err)
+	}
+	if int64(len(raw)) > maxRPCResponseBytes {
+		return nil, fmt.Errorf("viewer %s rpc response exceeds %d bytes", method, maxRPCResponseBytes)
+	}
 	var env rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("decode %s rpc response: %w", method, err)
 	}
 	if env.Error != nil {
-		if strings.Contains(strings.ToLower(env.Error.Message), "not found") {
+		if isRecordNotFoundRPCCode(env.Error.Code) {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, env.Error.Message)
 		}
 		return nil, fmt.Errorf("viewer %s error %d: %s", method, env.Error.Code, env.Error.Message)

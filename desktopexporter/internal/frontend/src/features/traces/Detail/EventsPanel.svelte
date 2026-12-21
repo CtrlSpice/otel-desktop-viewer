@@ -4,6 +4,8 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { BarChartHorizontalIcon } from '@hugeicons/core-free-icons'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
+  import DetailPropertyAttachScope from '@/components/shared/Detail/DetailPropertyAttachScope.svelte'
+  import type { DetailPropertyAttachContext } from '@/components/shared/Detail/detail-property-attach-context'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
@@ -20,6 +22,10 @@
     spanStartTime: bigint
     spanKey?: string
     selectedEventIndex?: number | null
+    attachContextForEvent?: (
+      event: EventData,
+      index: number
+    ) => DetailPropertyAttachContext
   }
 
   let {
@@ -27,6 +33,7 @@
     spanStartTime,
     spanKey,
     selectedEventIndex = null,
+    attachContextForEvent,
   }: Props = $props()
 
   let timeContext = getTimeContext()
@@ -60,6 +67,41 @@
     class="w-full"
     aria-label="Event {event.name}"
   >
+    {#snippet eventFieldsTable()}
+      <table class="detail-fields w-full" aria-label="Event {event.name}">
+        <tbody>
+          <SpanField
+            fieldName="timeUnixNano"
+            fieldValue={event.timestamp.toString()}
+            timestampLabel={formatTimestamp(
+              event.timestamp,
+              timeContext.tz,
+              'milliseconds'
+            )}
+            fieldType="fixed64"
+          />
+          {#if name !== event.name}
+            <SpanField
+              fieldName="name"
+              fieldType="string"
+              fieldValue={event.name}
+            />
+          {/if}
+          <AttributeRows
+            attributes={event.attributes}
+            owner={`event ${index + 1}`}
+            source="event"
+          />
+          {#if event.droppedAttributesCount > 0}
+            <SpanField
+              fieldName="droppedAttributesCount"
+              fieldValue={event.droppedAttributesCount.toString()}
+              fieldType="uint32"
+            />
+          {/if}
+        </tbody>
+      </table>
+    {/snippet}
     <DisclosureSignalCard
       identity={JSON.stringify([
         spanKey,
@@ -125,39 +167,15 @@
           {formatSignedDuration(event.timestamp - spanStartTime)}
         </span>
       {/snippet}
-      <table class="detail-fields w-full" aria-label="Event {event.name}">
-        <tbody>
-          <SpanField
-            fieldName="timeUnixNano"
-            fieldValue={event.timestamp.toString()}
-            timestampLabel={formatTimestamp(
-              event.timestamp,
-              timeContext.tz,
-              'milliseconds'
-            )}
-            fieldType="fixed64"
-          />
-          {#if name !== event.name}
-            <SpanField
-              fieldName="name"
-              fieldType="string"
-              fieldValue={event.name}
-            />
-          {/if}
-          <AttributeRows
-            attributes={event.attributes}
-            owner={`event ${index + 1}`}
-            source="event"
-          />
-          {#if event.droppedAttributesCount > 0}
-            <SpanField
-              fieldName="droppedAttributesCount"
-              fieldValue={event.droppedAttributesCount.toString()}
-              fieldType="uint32"
-            />
-          {/if}
-        </tbody>
-      </table>
+      {#if attachContextForEvent}
+        <DetailPropertyAttachScope
+          context={attachContextForEvent(event, index)}
+        >
+          {@render eventFieldsTable()}
+        </DetailPropertyAttachScope>
+      {:else}
+        {@render eventFieldsTable()}
+      {/if}
     </DisclosureSignalCard>
   </section>
 {/each}
