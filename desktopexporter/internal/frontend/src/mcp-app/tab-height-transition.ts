@@ -13,7 +13,7 @@ export type HeightTransitionController = {
 
 const TRANSITION_DURATION_MS = 180
 const TRANSITION_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
-const TRANSITION_FALLBACK_MS = 220
+const TRANSITION_FALLBACK_MS = 260
 const ASYNC_SETTLE_MAX_MS = 350
 const HEIGHT_EPSILON_PX = 2
 
@@ -115,11 +115,11 @@ export function createHeightTransitionController(): HeightTransitionController {
       }
     }
     el.addEventListener('transitionend', transitionEndHandler)
-    fallbackTimer = setTimeout(finish, TRANSITION_FALLBACK_MS)
 
     rafId = globalThis.requestAnimationFrame(() => {
       rafId = null
       if (myGen !== generation) return
+      fallbackTimer = setTimeout(finish, TRANSITION_FALLBACK_MS)
       el.style.transition = `height ${TRANSITION_DURATION_MS}ms ${TRANSITION_EASING}`
       el.style.height = `${toHeight}px`
     })
@@ -142,12 +142,14 @@ export function createHeightTransitionController(): HeightTransitionController {
     if (!container || prevHeight <= 0) return
     const myGen = generation
     activeEl = container
-    container.style.minHeight = `${prevHeight}px`
+    container.style.overflow = 'hidden'
+    container.style.height = `${prevHeight}px`
 
     const settle = () => {
       if (myGen !== generation) return
       clearTimersAndObservers()
-      container.style.minHeight = ''
+      container.style.height = ''
+      container.style.overflow = ''
       const nextHeight = Math.round(
         (target ?? container).getBoundingClientRect().height
       )
@@ -160,7 +162,6 @@ export function createHeightTransitionController(): HeightTransitionController {
     const initialTargetHeight = Math.round(
       target.getBoundingClientRect().height
     )
-    let sawResize = false
     let lastHeight = initialTargetHeight
 
     const scheduleStableCheck = () => {
@@ -203,7 +204,6 @@ export function createHeightTransitionController(): HeightTransitionController {
         if (myGen !== generation) return
         const current = Math.round(target.getBoundingClientRect().height)
         if (Math.abs(current - lastHeight) > HEIGHT_EPSILON_PX) {
-          sawResize = true
           lastHeight = current
           scheduleStableCheck()
         }
@@ -212,11 +212,11 @@ export function createHeightTransitionController(): HeightTransitionController {
       observer = ro
     }
 
-    if (!sawResize && initialTargetHeight > 0) {
-      // Wait for an async change up to ASYNC_SETTLE_MAX_MS, unless already tall enough.
-      if (initialTargetHeight >= Math.round(prevHeight * 0.8)) {
-        scheduleStableCheck()
-      }
+    if (
+      initialTargetHeight > 0 &&
+      initialTargetHeight >= Math.round(prevHeight * 0.8)
+    ) {
+      scheduleStableCheck()
     }
   }
 

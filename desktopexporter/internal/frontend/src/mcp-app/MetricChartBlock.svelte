@@ -85,12 +85,14 @@
   let valuesMetricRef: string | undefined
   let surfaceEl = $state<HTMLDivElement | null>(null)
   const heightTransition = createHeightTransitionController()
+  let transitionEpoch = 0
 
   $effect(() => {
     const metricRef = metricCtx.metric?.metricRef
     if (metricRef !== valuesMetricRef) {
       valuesMetricRef = metricRef
       lastValuesView = 'raw'
+      transitionEpoch += 1
       heightTransition.reset()
     }
     if (metricCtx.aggregationView !== 'rate') {
@@ -99,15 +101,18 @@
   })
 
   function animateSurfaceOnTabSwitch() {
+    const myEpoch = ++transitionEpoch
     const prevHeight = surfaceEl
       ? Math.round(surfaceEl.getBoundingClientRect().height)
       : 0
     void tick().then(() => {
+      if (myEpoch !== transitionEpoch) return
       heightTransition.animateNow(surfaceEl, prevHeight)
     })
   }
 
   onDestroy(() => {
+    transitionEpoch += 1
     heightTransition.reset()
   })
 

@@ -262,7 +262,11 @@
   )
 
   const selectedRun = $derived(
-    selectedRunID ? (visibleRunsByID.get(selectedRunID) ?? null) : null
+    selectedRunID
+      ? (visibleRunsByID.get(selectedRunID) ?? null)
+      : selectedRuns.length === 1
+        ? selectedRuns[0]!
+        : null
   )
 
   const selectedContextKey = $derived(
@@ -446,10 +450,10 @@
       return
     }
     const combined: string[] =
-      selectedRunIDs.length > 0
-        ? [...selectedRunIDs]
-        : selectedRunID !== null
-          ? [selectedRunID]
+      selectedRuns.length > 0
+        ? selectedRuns.map(run => run.id)
+        : selectedRun !== null
+          ? [selectedRun.id]
           : []
     for (const id of valid) {
       if (!combined.includes(id)) {
@@ -466,9 +470,9 @@
   function handleToggleCompareRun(runID: string) {
     if (!visibleRunsByID.has(runID)) return
     const base =
-      selectedRunIDs.length > 0
-        ? selectedRunIDs.filter(id => visibleRunsByID.has(id))
-        : [...overlayComparedRunIDs]
+      selectedRuns.length > 0
+        ? selectedRuns.map(run => run.id)
+        : overlayComparedRunIDs.filter(id => visibleRunsByID.has(id))
     userOverrodeOverlay = true
     const idx = base.indexOf(runID)
     if (idx >= 0) {
@@ -615,8 +619,8 @@
         {xScaleMode}
         {compareMode}
         showCompareBase={!hasBrushedSelection}
-        activeRunID={compareMode ? null : selectedRunID}
-        activeRingRunID={hasBrushedSelection ? null : selectedRunID}
+        activeRunID={compareMode ? null : (selectedRun?.id ?? null)}
+        activeRingRunID={hasBrushedSelection ? null : (selectedRun?.id ?? null)}
         {compareBaseRunID}
         comparedRunIDs={compareMode ? comparedRunIDs : []}
         hoveredFamilyKey={effectiveHoveredLegendFamilyKey}
@@ -645,7 +649,11 @@
         {canAttachContext}
         isAttached={attachedKeys.has(selectedContextKey)}
         onToggleAttach={handleToggleAttach}
-        onClose={() => (selectedRunID = null)}
+        onClose={() => {
+          userOverrodeOverlay = true
+          selectedRunID = null
+          selectedRunIDs = []
+        }}
       />
     {:else if selectedRuns.length > 1}
       <section class="mcp-eval-selection" aria-label="Selected runs">

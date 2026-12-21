@@ -141,9 +141,12 @@ export function summarizeOverviewRange(
   for (const item of items) {
     if (hiddenGroupKeys.has(item.groupKey)) continue
     const win = bucketTimeWindow(item.bucket.bucketStart, bucketWidthNs)
-    const overlaps = win.hasWidth
-      ? win.endMs > startMs && win.startMs <= endMs
-      : win.startMs >= startMs && win.startMs <= endMs
+    const overlaps =
+      win.endMs > win.startMs
+        ? startMs < endMs
+          ? win.endMs > startMs && win.startMs < endMs
+          : win.endMs >= startMs && win.startMs <= endMs
+        : win.startMs >= startMs && win.startMs <= endMs
     if (overlaps) matched.push(item)
   }
 

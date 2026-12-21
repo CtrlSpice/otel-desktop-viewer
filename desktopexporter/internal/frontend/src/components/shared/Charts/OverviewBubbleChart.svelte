@@ -9,7 +9,7 @@
 </script>
 
 <script lang="ts" generics="T extends OverviewBubbleDatum">
-  import type { Snippet } from 'svelte'
+  import { onDestroy, type Snippet } from 'svelte'
   import {
     layoutOverviewBubbles,
     resolveOverviewLegendClick,
@@ -346,8 +346,30 @@
     brushPointerId = null
   }
 
+  let clearSuppressClickTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearSuppressClickTimeout() {
+    if (clearSuppressClickTimer !== null) {
+      clearTimeout(clearSuppressClickTimer)
+      clearSuppressClickTimer = null
+    }
+  }
+
+  function scheduleClearSuppressBubbleClick() {
+    clearSuppressClickTimeout()
+    clearSuppressClickTimer = setTimeout(() => {
+      clearSuppressClickTimer = null
+      suppressBubbleClick = false
+    }, 0)
+  }
+
+  onDestroy(() => {
+    clearSuppressClickTimeout()
+  })
+
   function handleBrushPointerDown(event: PointerEvent) {
     if (!onZoomRange || !timeDomain || event.button !== 0) return
+    clearSuppressClickTimeout()
     const x = clientXToPlotX(event.clientX)
     brushStartX = x
     brushEndX = x
@@ -381,22 +403,16 @@
     const endX = clientXToPlotX(event.clientX)
     resetBrush()
     if (startX === null || !onZoomRange || !timeDomain) {
-      setTimeout(() => {
-        suppressBubbleClick = false
-      }, 0)
+      scheduleClearSuppressBubbleClick()
       return
     }
     const dragDistance = Math.abs(endX - startX)
     if (dragDistance < MIN_BRUSH_DRAG_PX) {
-      setTimeout(() => {
-        suppressBubbleClick = false
-      }, 0)
+      scheduleClearSuppressBubbleClick()
       return
     }
     suppressBubbleClick = true
-    setTimeout(() => {
-      suppressBubbleClick = false
-    }, 0)
+    scheduleClearSuppressBubbleClick()
     const rawStart = Math.floor(plotXToMs(Math.min(startX, endX)))
     const rawEnd = Math.ceil(plotXToMs(Math.max(startX, endX)))
     if (rawEnd > rawStart) {
@@ -407,9 +423,7 @@
   function handleBrushPointerCancel(event: PointerEvent) {
     if (brushPointerId === null || event.pointerId !== brushPointerId) return
     resetBrush()
-    setTimeout(() => {
-      suppressBubbleClick = false
-    }, 0)
+    scheduleClearSuppressBubbleClick()
   }
 
   function handleBubbleEnter(bubble: OverviewPlacedBubble<T>) {
@@ -1011,9 +1025,6 @@
 
   .overview-bubble__error-ring {
     pointer-events: none;
-  }
-
-  .overview-bubble__error-ring {
     transition: opacity var(--motion-feedback-duration)
       var(--motion-settle-easing);
   }

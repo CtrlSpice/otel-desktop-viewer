@@ -107,4 +107,30 @@ describe('overview-bubble-selection', () => {
     expect(ctx.text).toContain('startTime: 2023-11-14T22:13:20Z')
     expect(ctx.text).toContain('endTime: 2023-11-14T22:14:20Z')
   })
+
+  it('handles sub-millisecond bucket widths and symmetric half-open range ends', () => {
+    const startNs = 1_700_000_000_000_000_000n
+    const items = [
+      homeDatum('b1', startNs.toString(), 'api', 'prod', 0),
+      homeDatum('b2', (startNs + 60_000_000_000n).toString(), 'db', 'prod', 0),
+    ]
+    const halfOpen = summarizeOverviewRange(
+      items,
+      new Set(),
+      1_700_000_000_000,
+      1_700_000_060_000,
+      '60000000000'
+    )
+    expect(halfOpen.bucketCount).toBe(1)
+    expect(halfOpen.services[0]?.serviceName).toBe('api')
+
+    const subMs = summarizeOverviewRange(
+      [items[0]!],
+      new Set(),
+      1_700_000_000_000,
+      1_700_000_000_000,
+      '500000'
+    )
+    expect(subMs.bucketCount).toBe(1)
+  })
 })

@@ -73,10 +73,12 @@
   let contextGeneration = 0
   let attachQueue: Promise<void> = Promise.resolve()
   const tabHeightTransition = createHeightTransitionController()
+  let transitionEpoch = 0
 
   const attachedKeys = $derived(new Set(attachedItems.keys()))
 
   function resetTabsForIllustration(next: ResolvedIllustration | null) {
+    transitionEpoch += 1
     tabHeightTransition.reset()
     activeTabIndex = 0
     visitedBlockIds =
@@ -120,9 +122,11 @@
       visitedBlockIds = nextVisited
     }
     if (prevHeight > 0 && tabPanelEl) {
+      const myEpoch = ++transitionEpoch
       const targetId = nextBlock.id
       const syncTarget = alreadyVisited || isSyncTabBlock(nextBlock)
       void tick().then(() => {
+        if (myEpoch !== transitionEpoch) return
         if (syncTarget) {
           tabHeightTransition.animateNow(tabPanelEl, prevHeight)
         } else {
@@ -134,11 +138,13 @@
         }
       })
     } else {
+      transitionEpoch += 1
       tabHeightTransition.reset()
     }
   }
 
   onDestroy(() => {
+    transitionEpoch += 1
     tabHeightTransition.reset()
   })
 

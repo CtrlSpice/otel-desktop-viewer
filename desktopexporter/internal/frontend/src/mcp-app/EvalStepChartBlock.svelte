@@ -23,10 +23,7 @@
   } from '@/features/evals/eval-compare'
   import { buildConciseRunLabels, conciseStepToken } from './eval-step-labels'
   import { createHeightTransitionController } from './tab-height-transition'
-  import {
-    isEvalStepFailed,
-    isModelStepKind,
-  } from '@/features/evals/eval-steps'
+  import { isEvalStepFailed } from '@/features/evals/eval-steps'
   import { themeSignal } from '@/state/theme.svelte'
   import type { EvalCaseDetail, EvalStep } from '@/types/eval-types'
   import { decodeEvalCaseDetailBase64 } from './decode-arrow'
@@ -86,17 +83,21 @@
   let activeStepIndex = $state<number | null>(null)
   let surfaceEl = $state<HTMLDivElement | null>(null)
   const heightTransition = createHeightTransitionController()
+  let transitionEpoch = 0
 
   function animateSurfaceOnTabSwitch() {
+    const myEpoch = ++transitionEpoch
     const prevHeight = surfaceEl
       ? Math.round(surfaceEl.getBoundingClientRect().height)
       : 0
     void tick().then(() => {
+      if (myEpoch !== transitionEpoch) return
       heightTransition.animateNow(surfaceEl, prevHeight)
     })
   }
 
   onDestroy(() => {
+    transitionEpoch += 1
     heightTransition.reset()
   })
 
@@ -121,6 +122,7 @@
     stepDetailsByKey = new Map()
     inFlightSteps.clear()
     activeGroupKey = null
+    transitionEpoch += 1
     heightTransition.reset()
     activeStepIndex =
       overlayStepIndex !== undefined && overlayStepIndex >= 0
@@ -488,7 +490,8 @@
     const cacheKey = stepCacheKey(runId, stepId)
     const existing = inFlightSteps.get(cacheKey)
     if (existing) return existing
-    const promise = (async () => {
+    let promise: Promise<EvalStep | null> | null = null
+    promise = (async () => {
       try {
         const decoded = await fetchEvalStepPayload(
           runId,
@@ -503,7 +506,9 @@
         }
         return decoded
       } finally {
-        inFlightSteps.delete(cacheKey)
+        if (promise !== null && inFlightSteps.get(cacheKey) === promise) {
+          inFlightSteps.delete(cacheKey)
+        }
       }
     })()
     inFlightSteps.set(cacheKey, promise)
