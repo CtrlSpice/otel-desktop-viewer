@@ -14,7 +14,7 @@ type GeneratedFile struct {
 const (
 	CLISkillPath     = "skills/otel-desktop-viewer/SKILL.md"
 	MCPSkillPath     = "plugins/otel-desktop-viewer/skills/otel/SKILL.md"
-	MCPReferencePath = "plugins/otel-desktop-viewer/skills/otel/references/sql-and-evals.md"
+	MCPReferencePath = "plugins/otel-desktop-viewer/skills/otel/references/sql-guide.md"
 )
 
 const sharedTablesMarkdown = `| Table | Timestamp | Joins and gotchas |
@@ -273,7 +273,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `+"`draw_telemetry`"
 
 ## Deep references
 
-- Read `+"`otel://guide`"+` (or `+"`references/sql-and-evals.md`"+`) for table joins, cumulative counter `+"`lag()`"+` SQL, and `+"`eval_*`"+` schemas.
+- Read `+"`otel://guide`"+` (or `+"`references/sql-guide.md`"+`) for table joins, cumulative counter `+"`lag()`"+` SQL, and `+"`eval_*`"+` schemas.
 - Read `+"`otel://ir-guide`"+` for full `+"`draw_telemetry`"+` JSON examples.`) + "\n"
 }
 
