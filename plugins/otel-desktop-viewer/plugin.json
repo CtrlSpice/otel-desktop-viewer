@@ -1,7 +1,7 @@
 {
   "name": "otel-desktop-viewer",
   "displayName": "OTel Desktop Viewer",
-  "description": "Query local OpenTelemetry traces, logs, metrics, and evals, and draw interactive service maps, waterfalls, and charts inline in chat.",
+  "description": "Query local OpenTelemetry traces, logs, and metrics. Compare AI evaluation runs side by side. Draw interactive service maps, waterfalls, and charts inline in chat.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/CtrlSpice/otel-desktop-viewer",
   "repository": "https://github.com/CtrlSpice/otel-desktop-viewer",
