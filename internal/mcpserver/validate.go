@@ -360,7 +360,7 @@ func validateBlock(index int, block *BlockSpec) error {
 		return &ValidationError{
 			Field:   prefix + ".kind",
 			Message: fmt.Sprintf("unsupported block kind %q", block.Kind),
-			Hint:    `allowed kinds: "trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart". Read resource "otel://ir-guide" for examples`,
+			Hint:    `allowed kinds: "trace_waterfall", "metric_chart", "overview_bubble", "service_map", "eval_pareto", "eval_run_tree", "eval_step_chart". Read resource otel://ir-guide for examples`,
 		}
 	}
 }

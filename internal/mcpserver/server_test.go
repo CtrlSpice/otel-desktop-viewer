@@ -989,7 +989,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 		{
 			name: "multiple statements hint",
 			sql:  "select 1; select 2",
-			want: []string{"one SELECT, SHOW, or DESCRIBE", "otel://guide"},
+			want: []string{"one SELECT, SHOW, or DESCRIBE"},
 		},
 		{
 			name: "missing table hint lists core and eval tables",

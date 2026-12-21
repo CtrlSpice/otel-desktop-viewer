@@ -11,7 +11,7 @@ EXAMPLES
 FLAGS
       --browser-port int   Viewer HTTP port when autostarting a local viewer
       --db string          DuckDB file path for autostarted or matched viewer (omit for managed sessions)
-      --endpoint string    Viewer HTTP endpoint (disables autostart when set explicitly) (default "http://localhost:8000")
+      --endpoint string    Viewer HTTP endpoint (disables autostart when set)
       --grpc int           OTLP gRPC port when autostarting a local viewer
       --host string        Address used when autostarting a local viewer
       --http int           OTLP HTTP port when autostarting a local viewer

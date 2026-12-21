@@ -15,6 +15,7 @@ flowchart LR
   Exporter -->|Arrow batches| DB[(DuckDB)]
   Frontend[Frontend] <-->|Arrow and JSON-RPC over HTTP| HTTP[HTTP server]
   CLI[CLI] <-->|JSON-RPC over HTTP| HTTP
+  MCP[MCP client] <-->|Streamable HTTP or stdio| HTTP
   HTTP <-->|SQL queries and results| DB
 ```
 
@@ -30,7 +31,9 @@ Start here when following data through the code.
 | Database, server and retention lifecycle | [`desktopexporter/duckdbextension/extension.go`](../desktopexporter/duckdbextension/extension.go) |
 | Telemetry ingestion | [`desktopexporter/exporter.go`](../desktopexporter/exporter.go) |
 | Database access and query packages | [`desktopexporter/internal/store/`](../desktopexporter/internal/store/) |
-| HTTP routes | [`desktopexporter/internal/server/server.go`](../desktopexporter/internal/server/server.go) |
+| HTTP routes | [`desktopexporter/internal/server/server.go`](../desktopexporter/internal/server/server.go), [`mcp.go`](../desktopexporter/internal/server/mcp.go) |
+| MCP server and inline visuals | [`internal/mcpserver/`](../internal/mcpserver/) |
+| Generated skills and guides | [`skills/`](../skills/) |
 | Frontend pages and layout | [`desktopexporter/internal/frontend/src/App.svelte`](../desktopexporter/internal/frontend/src/App.svelte) |
 | Frontend data requests | [`desktopexporter/internal/frontend/src/services/telemetry-service.ts`](../desktopexporter/internal/frontend/src/services/telemetry-service.ts) |
 
@@ -100,7 +103,7 @@ Storage preserves the types and precision of received values.
 
 - Attributes, log bodies and Metric metadata use `VARIANT` to keep types with
   nested values. JSON-looking strings remain strings.
-- Timestamps and histogram counts use unsigned 64-bit integers; integer
+- Timestamps and histogram counts use unsigned 64-bit integers. Integer
   measurements use signed 64-bit integers.
 - Optional fields retain absence, including histogram `sum`, `min` and `max`.
 - Each attribute collection or nested map keeps the last received value per key,
@@ -132,7 +135,7 @@ Defaults and limits: [Command-line options](command-line-options.md).
 DuckDB filters and reduces data before sending it to the frontend.
 
 - Query builders use templates in [`store/queries`](../desktopexporter/internal/store/queries/)
-  and bound parameters. They apply time bounds, sorting and limits; lists use
+  and bound parameters. They apply time bounds, sorting and limits. Lists use
   summaries, while selected records load complete values.
   Signal searches live in [`spans/search.go`](../desktopexporter/internal/store/spans/search.go),
   [`logs/search.go`](../desktopexporter/internal/store/logs/search.go) and
@@ -144,7 +147,7 @@ DuckDB filters and reduces data before sending it to the frontend.
   the Go functions that DuckDB calls for native values, metric labels and sorting.
 - [`store/search`](../desktopexporter/internal/store/search/) compiles search
   trees into SQL. Conditions keep the attribute owner, exact key and type.
-  Two event conditions joined by AND must match one event; conditions on its
+  Two event conditions joined by AND must match one event. Conditions on its
   span's Resource can match alongside them.
 - [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records structured attribute discovery metadata in `search_paths`, `search_values` and `search_postings`, and untargeted word-and-trigram tokens in `search_tokens` and `search_token_postings`. It updates in ingestion, deletion and retention transactions.
 - DuckDB computes metric reductions, histogram merges, rates and quantiles.
@@ -212,6 +215,8 @@ The server delegates protocol and settings work across these packages:
 | --- | --- |
 | `POST /api/data/{method}` | JSON parameters in, Arrow IPC datasets out. |
 | `POST /rpc` | Telemetry JSON-RPC for the CLI and frontend. |
+| `GET / POST / DELETE /mcp` | Stateful Streamable HTTP Model Context Protocol endpoint. |
+| `GET /llms.txt` | Bundled CLI agent usage guide. |
 | `GET /api/import-config` | OTLP receiver port discovery for CLI and UI imports. |
 | `GET / POST /api/databases`, `PUT /api/databases/active` | Managed session database listing, creation, and switching. |
 | `GET / PUT /api/settings` | Running, saved, and default startup settings plus restart state. |
@@ -220,7 +225,7 @@ The server delegates protocol and settings work across these packages:
 | `GET /export/{signal}/{id}` | OTLP JSON downloads. |
 | `GET /` | Frontend files, with fallback for client-side routes. |
 
-Arrow requests contain parameters directly; RPC requests use a JSON-RPC envelope.
+Arrow requests contain parameters directly, and RPC requests use a JSON-RPC envelope.
 Both share parameter validation and query builders. DuckDB tables and views use
 `snake_case` (`trace_id`, `span_id`, `schema_url`), Go symbols keep Go
 initialisms (`TraceID`, `SpanID`, `SchemaURL`), and wire JSON, Arrow, CLI output,
@@ -228,7 +233,7 @@ and search fields use OTLP camelCase (`traceId`, `spanId`, `parentSpanId`,
 `schemaUrl`).
 
 - **Arrow** carries frontend lists, details, charts and most discovery.
-  `arrowbridge` reads native DuckDB batches;
+  `arrowbridge` reads native DuckDB batches.
   [`arrowread`](../desktopexporter/internal/store/arrowread/) retains their schema
   and writes those batches as binary IPC. `VARIANT` uses the
   `arrow.parquet.variant` extension: a struct with `metadata` and `value` binary
@@ -272,7 +277,7 @@ and keeping displayed records bound during refreshes.
   fill three panes: List for lists and supporting controls, Main for charts,
   tables, timelines or service maps, and Details for selected records or connections.
   Side-pane widths and open/closed states are shared across signals.
-- Route context handles navigation; time context tracks the selected range.
+- Route context handles navigation. Time context tracks the selected range.
 - The waterfall loads its tree and previews separately from full span Details.
   [`waterfall-layout.ts`](../desktopexporter/internal/frontend/src/features/traces/Waterfall/waterfall-layout.ts)
   calculates trace bounds, bar geometry and rows, including colour lookups.
@@ -281,7 +286,7 @@ and keeping displayed records bound during refreshes.
   [`WaterfallView.svelte`](../desktopexporter/internal/frontend/src/features/traces/Waterfall/WaterfallView.svelte)
   handles selection, collapse state, keyboard navigation and column resizing.
   Charts lay out server-computed data and handle series visibility and selection.
-- Shared components handle disclosure, resizing and record inspection; generated
+- Shared components handle disclosure, resizing and record inspection. Generated
   themes supply colours. Formatting and collapsed sections do not change stored
   or copied values.
 - Copy and Download controls use complete stored values, including redactions
@@ -290,7 +295,9 @@ and keeping displayed records bound during refreshes.
 ## Development
 
 The [Makefile](../Makefile) builds the unified frontend assets into
-`desktopexporter/internal/server/static/` via `make build-ts` for Go to embed.
+`desktopexporter/internal/server/static/` and the MCP App bundle into
+`internal/mcpserver/assets/mcp-app.html` via `make build-ts` for Go to embed.
+After editing `skills/generator.go`, run `make generate-skills`.
 Startup checks the [database schema and migration chain](database-upgrades.md)
 before ingestion.
 

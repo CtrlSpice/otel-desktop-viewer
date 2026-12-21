@@ -270,7 +270,7 @@ func registerResources(server *mcp.Server) {
 	server.AddResource(&mcp.Resource{
 		URI:         IRGuideResourceURI,
 		Name:        "otel-desktop-viewer-ir-guide",
-		Title:       "OTel Desktop Viewer Illustration IR Guide",
+		Title:       "OTel Desktop Viewer Draw Spec Guide",
 		Description: "Reference examples for authoring draw_telemetry specs.",
 		MIMEType:    "text/markdown",
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {

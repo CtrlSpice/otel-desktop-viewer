@@ -72,10 +72,17 @@ Read [Architecture](architecture.md) for code and UI conventions, and follow
 
 After frontend source, dependency or build-configuration changes, regenerate
 the embedded assets from the repository root and commit the updated
-`desktopexporter/internal/server/static/` files:
+`desktopexporter/internal/server/static/` and
+`internal/mcpserver/assets/mcp-app.html` files:
 
 ```bash
 make build-ts
+```
+
+After editing `skills/generator.go`, regenerate the bundled skill and reference files:
+
+```bash
+make generate-skills
 ```
 
 Before marking the PR ready, run from the repository root:

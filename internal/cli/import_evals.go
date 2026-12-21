@@ -21,7 +21,7 @@ const (
 	importCommandLong  = "📥 Import OTLP JSON/JSONL files (split at 20 MiB) or Evals inputs into a running viewer. " +
 		"Supported Evals inputs: bare-row or envelope JSON/JSONL, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect .eval/SQLite/JSON, and Harbor directories or trial/trajectory JSON. " +
 		"Later paths continue after a failure."
-	importCommandExample = "  otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000\n" +
+	importCommandExample = "  otel-desktop-viewer import telemetry.json --endpoint http://localhost:8000\n" +
 		"  otel-desktop-viewer import ./harbor-job ./inspect-run.eval"
 )
 

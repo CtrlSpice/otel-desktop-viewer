@@ -49,7 +49,7 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	require.Equal(t, "3.1.0", doc.OpenAPI)
 	for _, path := range []string{
-		"/openapi.json", "/openrpc.json", "/openrpc/index.json", "/llms.txt", "/rpc",
+		"/openapi.json", "/openrpc.json", "/openrpc/index.json", "/llms.txt", "/rpc", "/mcp",
 		"/api/import-config", "/api/databases", "/api/databases/active", "/api/settings", "/api/data/{method}", "/export/{signal}/{id}",
 	} {
 		require.Contains(t, doc.Paths, path)

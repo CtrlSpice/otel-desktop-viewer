@@ -36,7 +36,7 @@ the web UI alone is not enough.
 Use an existing viewer. `--endpoint` selects its HTTP endpoint, not the OTLP port:
 
 ```sh
-otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000
+otel-desktop-viewer import telemetry.json --endpoint http://localhost:8000
 otel-desktop-viewer import trace.json logs.json metrics.jsonl
 otel-desktop-viewer import ./harbor-job ./inspect-run.eval
 ```
@@ -115,7 +115,7 @@ selectors are supplied, the datapoint must also belong to that series.
 
 Metric exports accept `includeDatapoints=false` for metadata only, without
 reconstructing points or exemplars. The default is `true`. This option works
-with either selector; membership is still checked.
+with either selector. Membership is still checked.
 
 ### HTTP responses
 
@@ -128,7 +128,7 @@ Errors return plain text without an attachment:
 
 | Status | Cause |
 | --- | --- |
-| `400` | Invalid IDs; unknown, misplaced, empty or repeated selectors; invalid, empty or repeated `includeDatapoints`; unsupported or repeated `format`. |
+| `400` | Invalid IDs, unknown/misplaced/empty/repeated selectors, invalid/empty/repeated `includeDatapoints`, or unsupported/repeated `format`. |
 | `404` | Missing record or a selector that does not belong to it. |
 | `422` | Unsupported stored Metric type. |
 | `500` | Reconstruction or encoding failure. |
@@ -137,7 +137,7 @@ Errors return plain text without an attachment:
 
 The metric Details JSON tab loads metadata only, while Copy and Download return
 the complete metric. Its preview is limited to 2 MiB. Formatting also has depth
-and output-size limits; exceeding them preserves the source whitespace in the preview.
+and output-size limits. Exceeding them preserves the source whitespace in the preview.
 
 ## Import limits
 
@@ -153,10 +153,10 @@ Resource and Scope data with each record.
 
 DuckDB selects, orders and groups records. A Go function converts native
 `VARIANT` values to OTLP `AnyValue` JSON. The store's `GetTraceOTLP`, `GetLogOTLP`
-and `GetMetricOTLP` methods reconstruct these documents; the public `getMetric`
+and `GetMetricOTLP` methods reconstruct these documents. The public `getMetric`
 and `getMetricSeries` methods instead return normalized viewer data.
 
-- IDs use OTLP hexadecimal form; bytes use base64.
+- IDs use OTLP hexadecimal form, and bytes use base64.
 - 64-bit integers use decimal strings and enums use numbers.
 - Non-finite doubles use `NaN`, `Infinity` and `-Infinity`.
 - Absent optional fields, IDs and oneof alternatives are omitted.

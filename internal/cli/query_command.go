@@ -152,7 +152,7 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 			"  otel-desktop-viewer query \"select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name\" --limit 50\n" +
 			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json\n" +
 			"  otel-desktop-viewer query 'describe eval_cases'\n" +
-			`  otel-desktop-viewer query "select e.model, avg(case when g.passed then 1.0 else 0.0 end) as pass_rate from eval_experiments e join eval_cases c on c.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.case_id = c.id join eval_grades g on g.experiment_id = e.id and g.result_id = r.id and g.target_kind = 'result' where e.evaluation = 'orca-bench' and c.name not like 'flaky-%' group by e.model"`,
+			"  otel-desktop-viewer query \"select evaluation, model, count(*) from eval_experiments group by evaluation, model\"",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
@@ -313,7 +313,7 @@ func queryErrorHint(statement string, err error) string {
 		return "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
-		return "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
+		return "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps."
 	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Scalar Function") {
 		if strings.Contains(msg, "parent_span_id_wire") {

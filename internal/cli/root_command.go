@@ -459,9 +459,8 @@ COMMANDS
 `, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
 	writeRootCommandsHelpTo(cmd, writer)
 	_, _ = fmt.Fprintf(writer, `
-WORKFLOW
-  Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces, logs, or metrics with --where) before raw query SQL.
+AGENT GUIDE
+  Run 'otel-desktop-viewer skills' for the CLI agent guide, or 'otel-desktop-viewer mcp' to start the MCP server.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")

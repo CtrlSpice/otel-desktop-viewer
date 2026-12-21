@@ -21,21 +21,22 @@ const sharedTablesMarkdown = `| Table | Timestamp | Joins and gotchas |
 | --- | --- | --- |
 | ` + "`spans`" + ` | ` + "`start_time`, `end_time`" + ` | Duration ` + "`end_time - start_time`" + ` (ns). ` + "`status_code`" + `: ` + "`0`" + ` Unset, ` + "`1`" + ` Ok, ` + "`2`" + ` Error. |
 | ` + "`logs`" + ` | ` + "`timestamp`" + ` | Join ` + "`trace_id`, `span_id`" + `. ` + "`body`" + ` is ` + "`VARIANT`" + `. |
-| ` + "`metrics`" + ` | none | Descriptor (` + "`id`, `name`, `metric_type`, `service_name`" + `). |
+| ` + "`metrics`" + ` | none | Descriptor (` + "`id`, `name`, `unit`, `metric_type`, `aggregation_temporality`, `service_name`" + `). |
 | ` + "`metric_series`" + ` | none | Join ` + "`metric_id = metrics.id`" + ` (no ` + "`service_name`" + `). |
-| ` + "`metric_datapoints`" + ` | ` + "`timestamp`" + ` | Join ` + "`series_id = metric_series.id`, `metric_id = metrics.id`" + `. Scalar: ` + "`coalesce(double_value, int_value::double)`" + `. Hist: ` + "`count`, `sum`" + `. |`
+| ` + "`metric_datapoints`" + ` | ` + "`timestamp`" + ` | Join ` + "`series_id = metric_series.id`, `metric_id = metrics.id`" + `. Scalar: ` + "`coalesce(double_value, int_value::double)`" + `. Hist: ` + "`count`, `sum`, `bucket_counts`, `explicit_bounds`" + `. |`
 
 const sharedHelpersMarkdown = `| Helper | Use when |
 | --- | --- |
 | ` + "`epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint`" + ` | SQL timestamp bounds |
 | ` + "`to_timestamp(ts / 1e9)`" + ` | Readable UTC from ns ` + "`ubigint`" + ` |
 | ` + "`otel_value_text(attributes['key'])`" + ` | Read attributes or ` + "`logs.body`" + ` |
+| ` + "`json_keys(attributes::json)`" + ` | List attribute keys |
 | ` + "`otel_value_json(col)` / `otel_value_kind(col)`" + ` | Nested OTel types or kind |
 | ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |`
 
 const sharedCoreRulesMarkdown = `- **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
 - **Attributes (` + "`--where`" + `):** Repeatable ` + "`key=value`" + ` on ` + "`traces`, `logs`, `metrics`, and `metric`" + ` (prefixes ` + "`span.`/`log.`/`datapoint.`/`resource.`/`scope.`" + `, unprefixed checks primary or ` + "`resource`" + `).
-- **Time windows:** Search/discovery default to 1h from ` + "`now`" + ` (` + "`logs --trace-id/--span-id`" + ` default to all time). Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, half-open ` + "`--start`/`--end`" + `). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
+- **Time windows:** Search/discovery default to 1h from ` + "`now`" + ` (` + "`logs --trace-id/--span-id`" + ` default to all time). Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, single-sided ` + "`--start`" + ` or ` + "`--end`" + ` (both inclusive)). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
 - **Buckets and limits:** ` + "`--step <dur>`" + ` buckets ` + "`metric`" + ` or ` + "`logs`" + ` (multi-bucket ` + "`metric`" + ` adds ` + "`PEAKS`" + `). On ` + "`--limit`" + ` cutoffs, narrow filters or raise ` + "`--limit`" + `. Use ` + "`attributes keys`" + ` and ` + "`attributes values <key>`" + ` for keys, kinds, and counts.`
 
 const sharedEvalsGuidance = "`evals` returns imported runs across all stored time by default (not in-flight, filter with `--dataset`, `--query`, `--sort`, or time flags). On `evals overview`, `--query` narrows runs only and `--min-runs` drops rarer cases from hardest-cases:"
@@ -59,10 +60,9 @@ const sharedTraceLookupExample = "```sh\n" +
 	"select trace_id_wire(s.trace_id) as trace_id,\n" +
 	"       span_id_wire(s.span_id) as span_id, s.service_name, s.name\n" +
 	"from spans s\n" +
-	"where s.service_name = 'checkout'\n" +
+	"where s.service_name = 'api'\n" +
 	"  and s.start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint\n" +
 	"  and s.start_time <= epoch_ns(timestamptz '2026-10-02T09:00:00Z')::ubigint\n" +
-	"  and otel_value_kind(s.attributes['http.request.method']) = 'string'\n" +
 	"  and otel_value_text(s.attributes['http.request.method']) = 'POST'\n" +
 	"order by s.start_time desc, s.trace_id, s.span_id\"\n" +
 	"```"
@@ -81,10 +81,9 @@ const sharedPureSQLAttributeLookup = "```sql\n" +
 	"select trace_id_wire(s.trace_id) as trace_id,\n" +
 	"       span_id_wire(s.span_id) as span_id, s.service_name, s.name\n" +
 	"from spans s\n" +
-	"where s.service_name = 'checkout'\n" +
+	"where s.service_name = 'api'\n" +
 	"  and s.start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint\n" +
 	"  and s.start_time <= epoch_ns(timestamptz '2026-10-02T09:00:00Z')::ubigint\n" +
-	"  and otel_value_kind(s.attributes['http.request.method']) = 'string'\n" +
 	"  and otel_value_text(s.attributes['http.request.method']) = 'POST'\n" +
 	"order by s.start_time desc, s.trace_id, s.span_id\n" +
 	"```"
@@ -96,7 +95,7 @@ const sharedPureSQLCounterRate = "```sql\n" +
 	"         lag(coalesce(d.double_value, d.int_value::double)) over (partition by d.series_id order by d.timestamp) as prev\n" +
 	"  from metric_datapoints d\n" +
 	"  join metrics m on m.id = d.metric_id\n" +
-	"  where m.name = 'http.server.request.duration' and m.aggregation_temporality = 2\n" +
+	"  where m.name = 'http.server.request.count' and m.metric_type = 'Sum' and m.aggregation_temporality = 2\n" +
 	")\n" +
 	"select sum(case when prev is null then 0 when val >= prev then val - prev else val end) as increase\n" +
 	"from points\n" +
@@ -146,7 +145,15 @@ Also available: `+"`events`"+`, `+"`links`"+`, and `+"`exemplars`"+`. Run `+"`de
 
 ## Evaluation tables
 
-Imported runs span all stored time (not in-flight). Query `+"`eval_experiments`"+`, `+"`eval_cases`"+`, `+"`eval_results`"+`, `+"`eval_grades`"+`, and `+"`eval_steps`"+` (run `+"`describe <table>`"+` for columns).
+Imported runs span all stored time (not in-flight). Columns `+"`input`"+`, `+"`output`"+`, `+"`target`"+`, `+"`metadata`"+`, `+"`config`"+`, and `+"`extras`"+` are `+"`VARIANT`"+`. Run `+"`describe <table>`"+` for columns.
+
+| Table | Key columns |
+| --- | --- |
+| `+"`eval_experiments`"+` | `+"`id`, `evaluation`, `name`, `model`, `agent`, `prompt_variant`, `observed_timestamp`, `duration`, `total_tokens`, `cost`"+` |
+| `+"`eval_cases`"+` | `+"`experiment_id`, `id`, `source_case_id`, `ordinal`, `name`, `input`, `target`, `metadata`"+` |
+| `+"`eval_results`"+` | `+"`experiment_id`, `id`, `case_id`, `repeat_index`, `status`, `error_message`, `output`, `duration`, `total_tokens`, `cost`"+` |
+| `+"`eval_grades`"+` | `+"`experiment_id`, `target_kind`, `result_id`, `case_id`, `name`, `grader`, `passed`, `score`, `explanation`"+` |
+| `+"`eval_steps`"+` | `+"`experiment_id`, `result_id`, `case_id`, `id`, `parent_step_id`, `step_order`, `kind`, `name`, `status`, `total_tokens`, `cost`"+` |
 `,
 		sharedTablesMarkdown,
 		sharedHelpersMarkdown,
@@ -239,7 +246,7 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 ## Start here
 
 1. Call `+"`discover_telemetry`"+` first. It anchors a shared 1h window at the latest stored telemetry and returns totals, earliest to latest bounds, services, recent traces, error logs with trace links, metrics, and eval runs.
-2. Pass optional `+"`service`"+`, `+"`signals`"+` (`+"`traces`, `logs`, `metrics`, `evals`"+`), `+"`startTime`"+`, `+"`endTime`"+`, `+"`limit`"+`, or `+"`errorsOnly: true`"+` to narrow scope.
+2. Pass optional `+"`serviceName`"+`, `+"`signals`"+` (`+"`traces`, `logs`, `metrics`, `evals`"+`), `+"`startTime`"+`, `+"`endTime`"+`, `+"`limit`"+`, or `+"`errorsOnly: true`"+` to narrow scope.
 
 ## Read-only SQL (`+"`query_telemetry`"+`)
 

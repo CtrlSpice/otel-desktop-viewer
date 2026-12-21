@@ -12,14 +12,14 @@ otel-desktop-viewer --version
 
 ## Client commands
 
-Client commands connect to a running viewer via `--endpoint` (default `http://localhost:8000`, or the address saved in `settings.json`). Parent commands (`services`, `attributes`, `export`) accept `--endpoint` before or after their subcommands.
+Client commands connect to a running viewer via `--endpoint` (default `http://localhost:8000`, or the address saved in `settings.json`). Parent commands (`services`, `attributes`, `evals`, `export`) accept `--endpoint` before or after their subcommands.
 
 | Command | Behaviour |
 | --- | --- |
 | `stats` | Show stored record counts, storage usage, latest timestamps, and rejections. |
 | `services` | List services and telemetry counts (`services connections <service-identity>` shows parent-child edges). |
-| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor` (`now`, `latest`, `now-<duration>`, `latest-<duration>`), `--since` (combinable with `--anchor`, `--start`, or `--end`), `--all-time`, `--start`, `--end`, `--service`, `--where`, `--limit`, and `--json`, plus `--name`, `--status`, and `--min-duration` on `traces`, `--severity`, `--body`, `--trace-id`, `--span-id`, `--count`, `--by`, and `--step` on `logs`, and `--name` on `metrics`. |
-| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, `--anchor`, `--since`, `--start`, `--end`, and `--all-time`). |
+| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports time window, `--service`, `--where`, `--limit`, `--json`, and signal-specific flags. Run `<command> --help` for full options. |
+| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--service`, `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, time flags, and `--json`). |
 | `evals` | Search evaluation runs (all stored time by default), summarize dataset rollups and hardest cases (`evals overview`), aggregate failing tools and error patterns (`evals errors`), or manage local tags and notes (`evals tags`, `evals tag`, `evals note`). |
 | `eval [run-id...]` | Inspect or compare evaluation runs, drill into a case (`--case`) or step (`--step`), or delete runs (`--delete`, `--all`). |
 | `attributes keys`, `attributes values <key>` | List distinct attribute keys and types, or count typed values for one key. |
@@ -28,7 +28,7 @@ Client commands connect to a running viewer via `--endpoint` (default `http://lo
 | `import <path> [path...]` | Send OTLP JSON/JSONL files or evaluation inputs (Harbor directories, Inspect `.eval`/SQLite/JSON, Promptfoo SQLite/JSON/JSONL, Parquet, and JSON/JSONL) sequentially to the viewer. |
 | `settings` | Inspect or update saved startup settings and live custom redaction rules. |
 | `skills` | Print the bundled agent usage guide. |
-| `mcp` | Run the stdio MCP server, attaching to a matching local viewer or starting a quiet background viewer automatically (`--db`, `--endpoint`, `--host`, `--browser-port`, `--http`, `--grpc`). |
+| `mcp` | Run the stdio MCP server, attaching to a matching local viewer or starting a quiet background viewer automatically. Omit `--endpoint` for autostart. Running viewers also serve Streamable HTTP MCP at `/mcp`. |
 
 For agent workflows and SQL examples, see the [Agent guide](../skills/otel-desktop-viewer/SKILL.md).
 
@@ -37,7 +37,7 @@ For agent workflows and SQL examples, see the [Agent guide](../skills/otel-deskt
 | Option | Default | Behaviour |
 | --- | --- | --- |
 | `--host <address>` | `localhost` | Hostname or IP address for the viewer HTTP server and both OTLP receivers. |
-| `--browser-port <port>` | `8000` | Web UI and viewer API port. |
+| `--browser-port <port>` | `8000` | Web UI, viewer API, and Streamable HTTP MCP (`/mcp`) port. |
 | `--http <port>` | `4318` | OTLP HTTP receiver port. |
 | `--grpc <port>` | `4317` | OTLP gRPC receiver port. |
 | `--open-browser=<bool>` | `true` | Open the web UI after startup. `--open-browser=false` leaves it available without opening a browser. |

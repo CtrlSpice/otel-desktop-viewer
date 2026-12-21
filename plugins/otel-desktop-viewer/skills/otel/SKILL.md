@@ -8,7 +8,7 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 ## Start here
 
 1. Call `discover_telemetry` first. It anchors a shared 1h window at the latest stored telemetry and returns totals, earliest to latest bounds, services, recent traces, error logs with trace links, metrics, and eval runs.
-2. Pass optional `service`, `signals` (`traces`, `logs`, `metrics`, `evals`), `startTime`, `endTime`, `limit`, or `errorsOnly: true` to narrow scope.
+2. Pass optional `serviceName`, `signals` (`traces`, `logs`, `metrics`, `evals`), `startTime`, `endTime`, `limit`, or `errorsOnly: true` to narrow scope.
 
 ## Read-only SQL (`query_telemetry`)
 

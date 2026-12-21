@@ -33,6 +33,15 @@ func TestMCPCommandHelp(t *testing.T) {
 	assert.Contains(t, out.String(), "--db")
 	assert.Contains(t, out.String(), "--browser-port")
 	assert.Contains(t, out.String(), "stdio")
+	assert.NotContains(t, out.String(), `(default "http://localhost:8000")`)
+}
+
+func TestMCPCommandRejectsEmptyEndpoint(t *testing.T) {
+	cmd := newMCPCommand(http.DefaultClient, "0.10.0")
+	cmd.SetArgs([]string{"--endpoint", ""})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "URL cannot be empty")
 }
 
 func TestRunMCPStdioViaHTTPProxy(t *testing.T) {

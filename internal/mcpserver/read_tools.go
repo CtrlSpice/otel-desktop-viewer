@@ -317,7 +317,7 @@ func isZeroTraceID(id string) bool {
 }
 
 func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, supportsUI bool) *mcp.CallToolResult {
-	const argsHint = `expected optional {"serviceName": "...", "service": "...", "signals": ["traces","logs","metrics","evals"], "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
+	const argsHint = `expected optional {"serviceName": "...", "signals": ["traces","logs","metrics","evals"], "startTime": "<unix-ns-or-rfc3339>", "endTime": "<unix-ns-or-rfc3339>", "limit": 1..50, "errorsOnly": bool}`
 	var args struct {
 		ServiceName string   `json:"serviceName"`
 		Service     string   `json:"service"`
@@ -1291,7 +1291,7 @@ func queryToolErrorHint(statement string, err error) string {
 
 	if strings.Contains(msg, "multiple statements") ||
 		(strings.Contains(msg, "Expected a single SELECT statement") && hasMultipleSQLStatements(statement)) {
-		return "Hint: query_telemetry runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately. " + querySchemaGuideSuffix
+		return "Hint: query_telemetry runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
 		return "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps. " + querySchemaGuideSuffix
@@ -1322,7 +1322,7 @@ func queryToolErrorHint(statement string, err error) string {
 		return "Hint: run query_telemetry with 'describe <table>' for exact columns (spans use end_time - start_time). " + querySchemaGuideSuffix
 	}
 	if strings.Contains(strings.ToLower(msg), "read-only") || strings.Contains(strings.ToLower(msg), "query rejected") {
-		return "Hint: query_telemetry runs one read-only SELECT, SHOW, or DESCRIBE statement. " + querySchemaGuideSuffix
+		return "Hint: query_telemetry runs one read-only SELECT, SHOW, or DESCRIBE statement."
 	}
 	return "Hint: " + querySchemaGuideSuffix
 }

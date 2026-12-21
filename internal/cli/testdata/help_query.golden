@@ -9,7 +9,7 @@ EXAMPLES
   otel-desktop-viewer query "select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name" --limit 50
   otel-desktop-viewer query "select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'" --json
   otel-desktop-viewer query 'describe eval_cases'
-  otel-desktop-viewer query "select e.model, avg(case when g.passed then 1.0 else 0.0 end) as pass_rate from eval_experiments e join eval_cases c on c.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.case_id = c.id join eval_grades g on g.experiment_id = e.id and g.result_id = r.id and g.target_kind = 'result' where e.evaluation = 'orca-bench' and c.name not like 'flaky-%' group by e.model"
+  otel-desktop-viewer query "select evaluation, model, count(*) from eval_experiments group by evaluation, model"
 
 FLAGS
       --endpoint string   Running viewer HTTP endpoint (default "http://localhost:8000")

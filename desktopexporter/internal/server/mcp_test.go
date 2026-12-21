@@ -406,7 +406,7 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 		require.NotEmpty(t, mutRes.Content)
 		mutText, ok := mutRes.Content[0].(*mcp.TextContent)
 		require.True(t, ok)
-		assert.Contains(t, mutText.Text, "otel://guide")
+		assert.Contains(t, mutText.Text, "one read-only SELECT, SHOW, or DESCRIBE statement")
 	}
 }
 

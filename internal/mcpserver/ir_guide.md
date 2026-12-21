@@ -1,4 +1,4 @@
-# OTel Desktop Viewer Illustration IR (v1)
+# OTel Desktop Viewer Draw Spec (v1)
 
 Use `draw_telemetry` to render deterministic visuals backed by DuckDB.
 Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals text cannot draw.
@@ -8,7 +8,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
 ```json
 {
   "version": 1,
-  "title": "Checkout latency spike",
+  "title": "API latency spike",
   "mode": "stack",
   "blocks": [ ... ]
 }
@@ -25,7 +25,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
 ```json
 {
   "kind": "trace_waterfall",
-  "title": "Slowest checkout trace",
+  "title": "Slowest API trace",
   "note": "db.query retried twice before timing out",
   "ref": {
     "traceId": "fedcba9876543210fedcba9876543210",
@@ -47,7 +47,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
 ```json
 {
   "kind": "metric_chart",
-  "title": "Checkout request latency",
+  "title": "API request latency",
   "ref": {
     "metricRef": "11111111-2222-3333-4444-555555555555",
     "startTime": "2026-10-02T08:00:00Z",
@@ -73,7 +73,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
   "title": "Trace latency overview",
   "ref": {
     "signal": "traces",
-    "serviceName": "checkout",
+    "serviceName": "api",
     "startTime": "2026-10-02T08:00:00Z",
     "endTime": "2026-10-02T09:00:00Z"
   }
@@ -90,13 +90,13 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
   "kind": "service_map",
   "title": "Observed service dependencies",
   "ref": {
-    "serviceName": "checkout",
+    "serviceName": "api",
     "startTime": "2026-10-02T08:00:00Z",
     "endTime": "2026-10-02T09:00:00Z",
     "maxNodes": 16
   },
   "overlay": {
-    "focusService": "checkout",
+    "focusService": "api",
     "orientation": "lr"
   }
 }
@@ -112,7 +112,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
   "kind": "eval_pareto",
   "title": "Accuracy vs cost across runs",
   "ref": {
-    "datasets": ["orca-bench"],
+    "datasets": ["eval-suite"],
     "startTime": "2026-10-02T00:00:00Z",
     "endTime": "2026-10-03T00:00:00Z",
     "runIds": ["11111111-1111-1111-1111-111111111111"],
@@ -144,7 +144,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
   "overlay": {
     "failedOnly": false,
     "outcomes": ["regressed", "improved"],
-    "focusCaseId": "case-shared"
+    "focusCaseId": "case-1"
   }
 }
 ```
@@ -157,10 +157,10 @@ Keep prose, log excerpts, and Markdown tables in chat. Use this tool for visuals
 ```json
 {
   "kind": "eval_step_chart",
-  "title": "Step tokens for case-shared",
+  "title": "Step tokens for case-1",
   "ref": {
     "runIds": ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"],
-    "caseId": "case-shared"
+    "caseId": "case-1"
   },
   "overlay": {
     "metric": "tokens",

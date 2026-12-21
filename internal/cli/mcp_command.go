@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,7 +33,11 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			target := endpoint
-			if !cmd.Flags().Changed("endpoint") {
+			if cmd.Flags().Changed("endpoint") {
+				if strings.TrimSpace(endpoint) == "" {
+					return fmt.Errorf("invalid --endpoint value %q: URL cannot be empty (omit --endpoint for autostart)", endpoint)
+				}
+			} else {
 				var err error
 				target, err = ensureMCPViewer(
 					cmd.Context(),
@@ -44,7 +50,7 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 			return runMCPStdio(cmd.Context(), client, target, version, &mcp.StdioTransport{})
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP endpoint (disables autostart when set explicitly)")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "Viewer HTTP endpoint (disables autostart when set)")
 	cmd.Flags().StringVar(&dbPath, "db", "", "DuckDB file path for autostarted or matched viewer (omit for managed sessions)")
 	cmd.Flags().StringVar(&host, "host", "", "Address used when autostarting a local viewer")
 	cmd.Flags().IntVar(&browserPort, "browser-port", 0, "Viewer HTTP port when autostarting a local viewer")

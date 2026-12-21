@@ -233,12 +233,12 @@ func TestAttributeSkillRecordLookup(t *testing.T) {
 	}
 	_, err := db.Exec(`alter table spans add column name varchar default 'request';
 insert into spans (trace_id, span_id, start_time, service_name, attributes) values
- ('00000000-0000-0000-0000-000000000001', 42, 1790928000000000000, 'checkout', {'http.request.method':'POST'}::variant),
- ('00000000-0000-0000-0000-000000000002', 42, 1790931600000000000, 'checkout', {'http.request.method':'POST'}::variant),
- ('00000000-0000-0000-0000-000000000003', 42, 1790931600000000000, 'checkout', {'http.request.method':'GET'}::variant),
- ('00000000-0000-0000-0000-000000000004', 42, 1790931600000000001, 'checkout', {'http.request.method':'POST'}::variant),
+ ('00000000-0000-0000-0000-000000000001', 42, 1790928000000000000, 'api', {'http.request.method':'POST'}::variant),
+ ('00000000-0000-0000-0000-000000000002', 42, 1790931600000000000, 'api', {'http.request.method':'POST'}::variant),
+ ('00000000-0000-0000-0000-000000000003', 42, 1790931600000000000, 'api', {'http.request.method':'GET'}::variant),
+ ('00000000-0000-0000-0000-000000000004', 42, 1790931600000000001, 'api', {'http.request.method':'POST'}::variant),
  ('00000000-0000-0000-0000-000000000005', 42, 1790931600000000000, 'other', {'http.request.method':'POST'}::variant),
- ('00000000-0000-0000-0000-000000000006', 42, 1790931600000000000, 'checkout', {'other.key':'POST'}::variant)`)
+ ('00000000-0000-0000-0000-000000000006', 42, 1790931600000000000, 'api', {'other.key':'POST'}::variant)`)
 	require.NoError(t, err)
 	guide, err := os.ReadFile("../../skills/otel-desktop-viewer/SKILL.md")
 	require.NoError(t, err)
@@ -256,7 +256,7 @@ insert into spans (trace_id, span_id, start_time, service_name, attributes) valu
 		var traceID, spanID, service, name string
 		require.NoError(t, rows.Scan(&traceID, &spanID, &service, &name))
 		assert.Equal(t, "000000000000002a", spanID)
-		assert.Equal(t, "checkout", service)
+		assert.Equal(t, "api", service)
 		traces = append(traces, traceID)
 	}
 	require.NoError(t, rows.Err())

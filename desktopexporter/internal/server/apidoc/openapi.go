@@ -352,9 +352,42 @@ func OpenAPIDocument() map[string]any {
 		"get":  map[string]any{"operationId": "exportOTLP", "summary": "Download retained telemetry as OTLP JSON", "tags": []string{"Export"}, "description": "Rebuilds the payload from stored telemetry and its context. Search and time filters do not apply. Export trace-linked logs separately. Unknown or inapplicable parameters return 400.", "responses": exportResponses},
 		"head": map[string]any{"operationId": "exportOTLPHeaders", "summary": "Check the export size without downloading the payload", "tags": []string{"Export"}, "responses": exportHeaders},
 	}
+	paths["/mcp"] = map[string]any{
+		"post": map[string]any{
+			"operationId": "mcpPost",
+			"summary":     "Send a Model Context Protocol request over Streamable HTTP",
+			"tags":        []string{"MCP"},
+			"description": "Stateful Streamable HTTP MCP endpoint. Clients can also run `otel-desktop-viewer mcp` over stdio.",
+			"responses": map[string]any{
+				"200": map[string]any{"description": "MCP JSON-RPC or SSE response."},
+				"400": map[string]any{"description": "Invalid MCP request or session."},
+			},
+		},
+		"get": map[string]any{
+			"operationId": "mcpStream",
+			"summary":     "Open a Streamable HTTP MCP event stream",
+			"tags":        []string{"MCP"},
+			"description": "Opens a server-to-client SSE stream for an existing MCP session.",
+			"responses": map[string]any{
+				"200": map[string]any{"description": "Server-sent event stream."},
+				"400": map[string]any{"description": "Missing or invalid MCP session."},
+			},
+		},
+		"delete": map[string]any{
+			"operationId": "mcpCloseSession",
+			"summary":     "Close a Streamable HTTP MCP session",
+			"tags":        []string{"MCP"},
+			"description": "Terminates an existing MCP session.",
+			"responses": map[string]any{
+				"200": map[string]any{"description": "Session closed."},
+				"404": map[string]any{"description": "Unknown MCP session."},
+			},
+		},
+	}
 	tags := []map[string]string{
 		{"name": "Discovery"},
 		{"name": "JSON-RPC"},
+		{"name": "MCP"},
 		{"name": "Export"},
 		{"name": "Viewer UI", "description": "These routes serve viewer screens. Use /rpc to inspect records."},
 	}
