@@ -30,6 +30,7 @@ type Server struct {
 	server         http.Server
 	store          *store.Store
 	databases      DatabaseManager
+	storageID      string
 	settings       SettingsManager
 	redactor       func() *redaction.Redactor
 	otlpHTTPPort   int
@@ -57,6 +58,11 @@ func WithOTLPGRPCPort(port int) Option {
 // WithDatabaseManager attaches a managed session controller to the server.
 func WithDatabaseManager(manager DatabaseManager) Option {
 	return func(s *Server) { s.databases = manager }
+}
+
+// WithStorageID attaches an opaque SHA-256 storage identifier to /api/databases responses.
+func WithStorageID(id string) Option {
+	return func(s *Server) { s.storageID = strings.TrimSpace(id) }
 }
 
 // WithSettingsManager attaches a persistent startup settings controller to the server.
@@ -219,6 +225,7 @@ func (s *Server) initHandler() error {
 		return err
 	}
 	mux.Handle("GET /llms.txt", apidoc.LLMsTextHandler())
+	mux.Handle("/mcp", s.mcpHandler())
 	mux.HandleFunc("GET /export/{signal}/{id}", s.exportHandler)
 
 	// Single-page app: serve a static asset when one exists at the request path,
@@ -235,7 +242,7 @@ func (s *Server) initHandler() error {
 	// CORS restricted to loopback origins (e.g. the local Vite dev server).
 	c := cors.New(cors.Options{
 		AllowOriginFunc: isLoopbackOrigin,
-		AllowedMethods:  []string{"GET", "POST", "PUT", "OPTIONS"},
+		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"*"},
 		ExposedHeaders:  []string{"X-Arrow-Rows"},
 	})

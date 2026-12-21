@@ -37,6 +37,12 @@
     graphServices,
     type MapSelection,
     type ConnectionReading,
+    SERVICE_MAP_ARROW_PATH,
+    SERVICE_MAP_ARROW_REF_X,
+    SERVICE_MAP_ARROW_REF_Y,
+    SERVICE_MAP_ARROW_SIZE,
+    SERVICE_MAP_ARROW_STROKE_WIDTH,
+    SERVICE_MAP_ARROW_VIEWBOX,
     SERVICE_PILL_WIDTH,
     SERVICE_PILL_HEIGHT,
     type ServicePoint,
@@ -654,36 +660,60 @@
           {#snippet defs()}
             <marker
               id={markerID}
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
+              viewBox={SERVICE_MAP_ARROW_VIEWBOX}
+              refX={SERVICE_MAP_ARROW_REF_X}
+              refY={SERVICE_MAP_ARROW_REF_Y}
+              markerWidth={SERVICE_MAP_ARROW_SIZE}
+              markerHeight={SERVICE_MAP_ARROW_SIZE}
+              markerUnits="userSpaceOnUse"
               orient="auto-start-reverse"
             >
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-muted)" />
+              <path
+                d={SERVICE_MAP_ARROW_PATH}
+                fill="none"
+                stroke="var(--color-muted)"
+                stroke-width={SERVICE_MAP_ARROW_STROKE_WIDTH}
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
             </marker>
             <marker
               id={markerPrimaryID}
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
+              viewBox={SERVICE_MAP_ARROW_VIEWBOX}
+              refX={SERVICE_MAP_ARROW_REF_X}
+              refY={SERVICE_MAP_ARROW_REF_Y}
+              markerWidth={SERVICE_MAP_ARROW_SIZE}
+              markerHeight={SERVICE_MAP_ARROW_SIZE}
+              markerUnits="userSpaceOnUse"
               orient="auto-start-reverse"
             >
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-primary)" />
+              <path
+                d={SERVICE_MAP_ARROW_PATH}
+                fill="none"
+                stroke="var(--color-primary)"
+                stroke-width={SERVICE_MAP_ARROW_STROKE_WIDTH}
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
             </marker>
             <marker
               id={markerErrorID}
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
+              viewBox={SERVICE_MAP_ARROW_VIEWBOX}
+              refX={SERVICE_MAP_ARROW_REF_X}
+              refY={SERVICE_MAP_ARROW_REF_Y}
+              markerWidth={SERVICE_MAP_ARROW_SIZE}
+              markerHeight={SERVICE_MAP_ARROW_SIZE}
+              markerUnits="userSpaceOnUse"
               orient="auto-start-reverse"
             >
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-error)" />
+              <path
+                d={SERVICE_MAP_ARROW_PATH}
+                fill="none"
+                stroke="var(--color-error)"
+                stroke-width={SERVICE_MAP_ARROW_STROKE_WIDTH}
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
             </marker>
           {/snippet}
           <ServiceMapLayout

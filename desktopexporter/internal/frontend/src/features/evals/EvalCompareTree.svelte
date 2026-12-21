@@ -148,6 +148,7 @@
 
   type Props = {
     baseRun: EvalRunDetail
+    title?: string
     baseDisplayName?: string
     runDisplayNames?: ReadonlyMap<string, string>
     targetRuns: readonly EvalRunDetail[]
@@ -161,6 +162,7 @@
     revealSelectionRequest?: EvalCompareRevealSelectionRequest | null
     pendingTargets?: boolean
     hasActiveSearch?: boolean
+    showTraceLinks?: boolean
     compareErrors?: readonly EvalCompareRunError[]
     stepErrorFacets?: EvalStepErrorFacets | null
     stepErrorFacetsError?: string | null
@@ -182,6 +184,7 @@
 
   let {
     baseRun: incomingBase,
+    title,
     baseDisplayName,
     runDisplayNames,
     targetRuns,
@@ -195,6 +198,7 @@
     revealSelectionRequest = null,
     pendingTargets = false,
     hasActiveSearch = false,
+    showTraceLinks = true,
     compareErrors = [],
     stepErrorFacets = null,
     stepErrorFacetsError = null,
@@ -1618,11 +1622,12 @@
   <PaneHeader
     pill
     mode="title"
-    title={showBasePicker
-      ? ''
-      : onChangeBase
-        ? (baseDisplayName ?? evalRunDisplayName(baseRun))
-        : baseRun.dataset.trim() || 'Compare'}
+    title={title ??
+      (showBasePicker
+        ? ''
+        : onChangeBase
+          ? (baseDisplayName ?? evalRunDisplayName(baseRun))
+          : baseRun.dataset.trim() || 'Compare')}
     ariaLabel="Evaluation comparison"
     titleAction={showBasePicker || onExitCompare
       ? compareTitleActions
@@ -2247,7 +2252,7 @@
                       <span class="truncate">{row.localTags!.join(', ')}</span>
                     </span>
                   {/if}
-                  {#if row.traceRef !== null}
+                  {#if showTraceLinks && row.traceRef !== null}
                     <span class="ml-1 inline-flex shrink-0 items-center">
                       <StepTraceLink
                         variant="icon"

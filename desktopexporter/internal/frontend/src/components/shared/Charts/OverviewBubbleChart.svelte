@@ -42,24 +42,26 @@
     onZoomRange?: (startMs: number, endMs: number) => void
     onBubbleClick?: (datum: T) => void
     bubbleLabel?: (datum: T) => string
+    bare?: boolean
     leading?: Snippet
     controls?: Snippet
     tooltip?: Snippet<[datum: T]>
   }
 
   const MIN_BRUSH_DRAG_PX = 4
-  const DEFAULT_HEIGHT = 116
+  const DEFAULT_HEIGHT = 136
   const DEFAULT_WIDTH = 560
-  const PAD_TOP_BEESWARM = 10
-  const PAD_TOP_Y_AXIS = 18
+  const PAD_TOP_BEESWARM = 14
+  const PAD_TOP_Y_AXIS = 24
   const PAD_BOTTOM_BEESWARM = 24
-  const PAD_BOTTOM_Y_AXIS = 30
+  const PAD_BOTTOM_Y_AXIS = 38
   const PAD_LEFT_BEESWARM = 24
   const PAD_LEFT_Y_AXIS = 72
   const PAD_LEFT_CATEGORICAL = 92
   const PAD_RIGHT = 24
   const TOOLTIP_OFFSET_PX = 12
   const TOOLTIP_MARGIN_PX = 8
+  const AXIS_CORNER_RADIUS_PX = 12
 
   let {
     items,
@@ -82,6 +84,7 @@
     onZoomRange,
     onBubbleClick,
     bubbleLabel,
+    bare = false,
     leading,
     controls,
     tooltip,
@@ -410,10 +413,54 @@
   const plotBottomY = $derived(padTop + innerHeight)
   const axisStartX = $derived(isBeeswarm ? 0 : padLeft)
   const brushSurfaceWidth = $derived(isBeeswarm ? effectiveWidth : innerWidth)
+  const axisCornerRadius = $derived(
+    !isBeeswarm
+      ? Math.min(AXIS_CORNER_RADIUS_PX, innerWidth / 2, innerHeight / 2)
+      : 0
+  )
+  const axisFramePath = $derived(
+    !isBeeswarm
+      ? axisCornerRadius > 0
+        ? `M ${padLeft} ${padTop} L ${padLeft} ${plotBottomY - axisCornerRadius} A ${axisCornerRadius} ${axisCornerRadius} 0 0 0 ${padLeft + axisCornerRadius} ${plotBottomY} L ${effectiveWidth} ${plotBottomY}`
+        : `M ${padLeft} ${padTop} L ${padLeft} ${plotBottomY} L ${effectiveWidth} ${plotBottomY}`
+      : ''
+  )
+
+  function horizontalGridStartX(y: number): number {
+    if (
+      isBeeswarm ||
+      axisCornerRadius <= 0 ||
+      y <= plotBottomY - axisCornerRadius
+    ) {
+      return padLeft
+    }
+    const dy = y - (plotBottomY - axisCornerRadius)
+    return (
+      padLeft +
+      axisCornerRadius -
+      Math.sqrt(Math.max(0, axisCornerRadius * axisCornerRadius - dy * dy))
+    )
+  }
+
+  function verticalGridEndY(x: number): number {
+    if (
+      isBeeswarm ||
+      axisCornerRadius <= 0 ||
+      x >= padLeft + axisCornerRadius
+    ) {
+      return plotBottomY
+    }
+    const dx = padLeft + axisCornerRadius - x
+    return (
+      plotBottomY -
+      axisCornerRadius +
+      Math.sqrt(Math.max(0, axisCornerRadius * axisCornerRadius - dx * dx))
+    )
+  }
 </script>
 
 <section class="overview-bubble" aria-label={ariaLabel}>
-  <div class="overview-bubble__card">
+  <div class="overview-bubble__card" class:overview-bubble__card--bare={bare}>
     {#if leading}
       <div class="overview-bubble__leading">
         {@render leading()}
@@ -506,7 +553,7 @@
                 {#each yAxisTicks as tick (tick.y)}
                   {#if tick.y < plotBottomY - 0.5}
                     <line
-                      x1={padLeft}
+                      x1={horizontalGridStartX(tick.y)}
                       x2={effectiveWidth}
                       y1={tick.y}
                       y2={tick.y}
@@ -517,28 +564,34 @@
               {/if}
               {#each categoryLanes as lane (lane.label)}
                 <line
-                  x1={padLeft}
+                  x1={horizontalGridStartX(lane.y)}
                   x2={effectiveWidth}
                   y1={lane.y}
                   y2={lane.y}
                   class="overview-bubble__grid-line overview-bubble__grid-line--lane"
                 />
               {/each}
-              <line
-                x1={axisStartX}
-                x2={effectiveWidth}
-                y1={plotBottomY}
-                y2={plotBottomY}
-                class="overview-bubble__grid-line"
-              />
-              {#each axisTicks as tick (tick.ms)}
+              {#if isBeeswarm}
                 <line
-                  x1={tick.x}
-                  x2={tick.x}
-                  y1={padTop}
+                  x1={axisStartX}
+                  x2={effectiveWidth}
+                  y1={plotBottomY}
                   y2={plotBottomY}
-                  class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
+                  class="overview-bubble__grid-line"
                 />
+              {:else}
+                <path d={axisFramePath} class="overview-bubble__axis-frame" />
+              {/if}
+              {#each axisTicks as tick (tick.ms)}
+                {#if isBeeswarm || tick.x > padLeft + 0.5}
+                  <line
+                    x1={tick.x}
+                    x2={tick.x}
+                    y1={padTop}
+                    y2={verticalGridEndY(tick.x)}
+                    class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
+                  />
+                {/if}
               {/each}
             </g>
 
@@ -608,18 +661,53 @@
                     stroke="none"
                     class="overview-bubble__hit"
                   />
+                  {#if hasError}
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={bubble.r + 3.5}
+                      fill="none"
+                      stroke="var(--color-error)"
+                      stroke-width="1.75"
+                      class="overview-bubble__error-ring"
+                      aria-hidden="true"
+                    />
+                    {#if !bare}
+                      <circle
+                        cx={bubble.cx}
+                        cy={bubble.cy}
+                        r={bubble.r + 1.5}
+                        fill="var(--color-base-200)"
+                        stroke="none"
+                        class="overview-bubble__error-moat"
+                        aria-hidden="true"
+                      />
+                    {/if}
+                  {/if}
                   <circle
                     cx={bubble.cx}
                     cy={bubble.cy}
                     r={bubble.r}
                     fill={bubble.datum.color}
-                    fill-opacity={isActive ? 1 : 0.88}
+                    fill-opacity={isActive ? 1 : 0.9}
                     stroke={hasError
-                      ? 'var(--color-error)'
+                      ? isActive
+                        ? 'var(--color-base-content)'
+                        : 'none'
                       : isActive
                         ? 'var(--color-base-content)'
-                        : 'var(--color-base-200)'}
-                    stroke-width={hasError ? 2 : 1.5}
+                        : bare
+                          ? 'none'
+                          : 'var(--color-base-200)'}
+                    stroke-width={hasError
+                      ? isActive
+                        ? 1.5
+                        : 0
+                      : isActive
+                        ? 1.5
+                        : bare
+                          ? 0
+                          : 1.5}
                     class="overview-bubble__circle"
                   />
                 </g>
@@ -720,6 +808,12 @@
     gap: 0.75rem 1.25rem;
   }
 
+  .overview-bubble__card--bare {
+    background-color: transparent;
+    border-radius: 0;
+    padding: 0.25rem var(--header-padding-inline);
+  }
+
   .overview-bubble__leading {
     @apply shrink-0;
   }
@@ -806,6 +900,13 @@
     cursor: crosshair;
   }
 
+  .overview-bubble__axis-frame {
+    fill: none;
+    stroke: var(--color-muted);
+    stroke-width: 1;
+    pointer-events: none;
+  }
+
   .overview-bubble__grid-line {
     stroke: color-mix(in srgb, var(--color-muted) 40%, transparent);
     stroke-width: 1;
@@ -841,6 +942,11 @@
   .overview-bubble__node:focus-visible .overview-bubble__circle {
     stroke: var(--color-primary);
     stroke-width: 2;
+  }
+
+  .overview-bubble__error-ring,
+  .overview-bubble__error-moat {
+    pointer-events: none;
   }
 
   .overview-bubble__circle {

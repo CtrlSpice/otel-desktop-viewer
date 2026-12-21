@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -1891,6 +1892,16 @@ func TestGetCaseProjectsToolInputPreviewOnly(t *testing.T) {
 		err := db.QueryRowContext(ctx, `select native_body_preview(p.input) from eval_step_rows s join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id where s.experiment_id = $1::uuid and s.source_step_id = 't-1'`, runID).Scan(&expectedPreview)
 		require.NoError(t, err)
 		assert.Equal(t, `{command: "otel-desktop-viewer stats"}`, expectedPreview)
+
+		var mediumPreview, longPreview string
+		mediumCmd := `otel-desktop-viewer query "select timestamp, service_name, name, duration_ms from spans where status_code = 2 limit 20"`
+		err = db.QueryRowContext(ctx, `select native_body_preview(json_object('command', $1::varchar)::variant)`, mediumCmd).Scan(&mediumPreview)
+		require.NoError(t, err)
+		assert.Equal(t, `{command: "otel-desktop-viewer query \"select timestamp, service_name, name, duration_ms from spans where status_code = 2 limit 20\""}`, mediumPreview)
+		longCmd := strings.Repeat("x", 240)
+		err = db.QueryRowContext(ctx, `select native_body_preview(json_object('command', $1::varchar)::variant)`, longCmd).Scan(&longPreview)
+		require.NoError(t, err)
+		assert.Equal(t, `{command: "`+strings.Repeat("x", 200)+`…"}`, longPreview)
 
 		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{runID}, "case-preview")
 		require.NoError(t, cjErr)

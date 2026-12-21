@@ -187,6 +187,15 @@ jobs:
           export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
           go test -v -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals 2>&1 | tee "${LOG_FILE}"
 
+      - name: Verify skill and MCP guide drift
+        id: skills
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/drift-summary/skills.log"
+          mkdir -p "${RUNNER_TEMP}/drift-summary"
+          go test -v ./skills/... ./internal/mcpserver/... 2>&1 | tee "${LOG_FILE}"
+
       - name: Write Agent To-Do List summary
         if: always()
         env:
@@ -197,6 +206,7 @@ jobs:
           HARBOR_OUTCOME: ${{ steps.harbor.outcome }}
           HARBOR_VERSION: ${{ steps.harbor.outputs.version }}
           INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+          SKILLS_OUTCOME: ${{ steps.skills.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -213,12 +223,14 @@ jobs:
             echo "| Inspect AI CLI | \`${INSPECT_VERSION:-unknown}\` | ${INSPECT_OUTCOME:-not_run} |"
             echo "| Harbor CLI | \`${HARBOR_VERSION:-unknown}\` | ${HARBOR_OUTCOME:-not_run} |"
             echo "| Go Evals ingestion | repo HEAD | ${INGEST_OUTCOME:-not_run} |"
+            echo "| Skill and MCP guide drift | repo HEAD | ${SKILLS_OUTCOME:-not_run} |"
             echo ""
 
             if [ "${PROMPTFOO_OUTCOME:-}" = "success" ] && \
                [ "${INSPECT_OUTCOME:-}" = "success" ] && \
                [ "${HARBOR_OUTCOME:-}" = "success" ] && \
-               [ "${INGEST_OUTCOME:-}" = "success" ]
+               [ "${INGEST_OUTCOME:-}" = "success" ] && \
+               [ "${SKILLS_OUTCOME:-}" = "success" ]
             then
               echo "All upstream eval CLI checks passed. No action needed."
             else
@@ -270,13 +282,23 @@ jobs:
                   echo '  ```'
                 fi
               fi
+              if [ "${SKILLS_OUTCOME:-}" != "success" ]
+              then
+                echo "- [ ] Run \`make generate-skills\` and update \`skills/ir_guide.md\` so skills match the current MCP block schema."
+                if [ -f "${SUMMARY_DIR}/skills.log" ]
+                then
+                  echo '  ```text'
+                  (grep -E '--- FAIL:|Error:|Messages:' "${SUMMARY_DIR}/skills.log" || tail -n 15 "${SUMMARY_DIR}/skills.log") | head -n 20 | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              fi
             fi
           } > "${TODO_FILE}"
 
           cat "${TODO_FILE}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload drift failure bundle
-        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success')
+        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success' || steps.skills.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
           name: evals-drift-failure-bundle
@@ -287,5 +309,5 @@ jobs:
           retention-days: 7
 
       - name: Fail run if any drift check failed
-        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success')
+        if: always() && (steps.promptfoo.outcome != 'success' || steps.inspect.outcome != 'success' || steps.harbor.outcome != 'success' || steps.ingest.outcome != 'success' || steps.skills.outcome != 'success')
         run: exit 1

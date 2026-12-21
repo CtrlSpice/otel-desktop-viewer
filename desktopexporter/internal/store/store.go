@@ -235,6 +235,25 @@ func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int6
 	if err != nil {
 		return databaseHandles{}, err
 	}
+	var externalAccessEnabled bool
+	if err := db.QueryRowContext(ctx, "select current_setting('enable_external_access')::boolean").Scan(&externalAccessEnabled); err != nil {
+		return databaseHandles{}, fmt.Errorf("%w while checking DuckDB external access: %w", ErrStoreInitFailed, err)
+	}
+	if externalAccessEnabled {
+		// Lock down external access after extension loading and migrations finish so
+		// read-only SQL queries cannot read host files or fetch remote extensions.
+		// Allowlist only the virtual Arrow COPY sink used by arrowbridge.Query.
+		for _, stmt := range []string{
+			"set allow_community_extensions = false",
+			"set autoinstall_known_extensions = false",
+			fmt.Sprintf("set allowed_paths = ['%s']", arrowbridge.OutputTarget),
+			"set enable_external_access = false",
+		} {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				return databaseHandles{}, fmt.Errorf("%w while locking down DuckDB external access: %w", ErrStoreInitFailed, err)
+			}
+		}
+	}
 
 	initialized = true
 	return databaseHandles{

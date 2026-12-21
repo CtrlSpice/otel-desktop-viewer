@@ -24,6 +24,7 @@ const (
 var defaultMetricQuantiles = []float64{0.5, 0.95, 0.99}
 
 type metricWhereCondition struct {
+	Scope string
 	Key   string
 	Value string
 }
@@ -38,6 +39,8 @@ type metricCatalog struct {
 	Name          string
 	MetricType    string
 	Series        []metricSeriesEntry
+	ResourceAttrs map[string]string
+	ScopeAttrs    map[string]string
 	AvailableKeys []string
 }
 
@@ -69,12 +72,16 @@ type metricAggregateGroupResult struct {
 func parseMetricWhere(rawValues []string) ([]metricWhereCondition, error) {
 	conditions := make([]metricWhereCondition, 0, len(rawValues))
 	for _, raw := range rawValues {
-		key, value, ok := strings.Cut(raw, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
+		key, _, ok := strings.Cut(raw, "=")
+		if !ok || strings.TrimSpace(key) == "" {
 			return nil, fmt.Errorf("invalid --where %q: use key=value, for example --where status=500", raw)
 		}
-		conditions = append(conditions, metricWhereCondition{Key: key, Value: value})
+		specs, err := parseTelemetryWhere([]string{raw}, "metric", []string{"datapoint", "resource", "scope"})
+		if err != nil {
+			return nil, err
+		}
+		spec := specs[0]
+		conditions = append(conditions, metricWhereCondition{Scope: spec.Scope, Key: spec.Key, Value: spec.Value})
 	}
 	return conditions, nil
 }
@@ -292,7 +299,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				}
 				selectedSeries := catalog.Series
 				if len(whereConditions) > 0 {
-					selectedSeries = filterMetricSeries(catalog.Series, whereConditions)
+					selectedSeries = filterMetricSeries(catalog, whereConditions)
 					if len(selectedSeries) == 0 {
 						return noMatchingSeriesError(whereConditions, catalog, rawTarget)
 					}
@@ -377,7 +384,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
 	cmd.Flags().StringVar(&options.Service, "service", "", "Only match this service when resolving a metric name")
-	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter series by attribute key=value (repeatable)")
+	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter series by attribute key=value (repeatable, prefixes: datapoint., resource., scope.)")
 	cmd.Flags().StringVar(&byRaw, "by", "", "Group aggregate view by comma-separated attribute keys")
 	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Inspect all stored time")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
@@ -454,6 +461,13 @@ func fetchMetricSeriesCatalog(ctx context.Context, client *http.Client, endpoint
 		return metricCatalog{}, fmt.Errorf("decode viewer getMetric result: missing or invalid series")
 	}
 	name, _ := doc["name"].(string)
+	resourceAttrs := extractDocAttributes(doc["resource"])
+	if _, hasService := resourceAttrs["service"]; !hasService {
+		if serviceName, ok := resourceAttrs["service.name"]; ok && serviceName != "" {
+			resourceAttrs["service"] = serviceName
+		}
+	}
+	scopeAttrs := extractDocAttributes(doc["scope"])
 	keySet := make(map[string]bool)
 	series := make([]metricSeriesEntry, 0, len(seriesList))
 	for _, rawItem := range seriesList {
@@ -493,17 +507,62 @@ func fetchMetricSeriesCatalog(ctx context.Context, client *http.Client, endpoint
 		Name:          name,
 		MetricType:    metricType,
 		Series:        series,
+		ResourceAttrs: resourceAttrs,
+		ScopeAttrs:    scopeAttrs,
 		AvailableKeys: slices.Sorted(maps.Keys(keySet)),
 	}, nil
 }
 
-func filterMetricSeries(series []metricSeriesEntry, conditions []metricWhereCondition) []metricSeriesEntry {
-	matched := make([]metricSeriesEntry, 0, len(series))
-	for _, entry := range series {
+func extractDocAttributes(rawOwner any) map[string]string {
+	owner, ok := rawOwner.(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawAttrs, ok := owner["attributes"].([]any)
+	if !ok || len(rawAttrs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(rawAttrs))
+	for _, rawAttr := range rawAttrs {
+		attr, ok := rawAttr.(map[string]any)
+		if !ok {
+			continue
+		}
+		key, ok := attr["key"].(string)
+		if !ok {
+			continue
+		}
+		out[key] = extractSeriesAttributeText(attr["value"])
+	}
+	return out
+}
+
+func matchMetricSeriesCondition(entry metricSeriesEntry, catalog metricCatalog, cond metricWhereCondition) bool {
+	switch cond.Scope {
+	case "datapoint":
+		value, ok := entry.Attrs[cond.Key]
+		return ok && value == cond.Value
+	case "resource":
+		value, ok := catalog.ResourceAttrs[cond.Key]
+		return ok && value == cond.Value
+	case "scope":
+		value, ok := catalog.ScopeAttrs[cond.Key]
+		return ok && value == cond.Value
+	default:
+		if value, ok := entry.Attrs[cond.Key]; ok && value == cond.Value {
+			return true
+		}
+		value, ok := catalog.ResourceAttrs[cond.Key]
+		return ok && value == cond.Value
+	}
+}
+
+func filterMetricSeries(catalog metricCatalog, conditions []metricWhereCondition) []metricSeriesEntry {
+	matched := make([]metricSeriesEntry, 0, len(catalog.Series))
+	for _, entry := range catalog.Series {
 		keep := true
 		for _, cond := range conditions {
-			value, ok := entry.Attrs[cond.Key]
-			if !ok || value != cond.Value {
+			if !matchMetricSeriesCondition(entry, catalog, cond) {
 				keep = false
 				break
 			}
@@ -518,7 +577,11 @@ func filterMetricSeries(series []metricSeriesEntry, conditions []metricWhereCond
 func noMatchingSeriesError(conditions []metricWhereCondition, catalog metricCatalog, rawTarget string) error {
 	parts := make([]string, len(conditions))
 	for i, cond := range conditions {
-		parts[i] = cond.Key + "=" + cond.Value
+		if cond.Scope != "" {
+			parts[i] = cond.Scope + "." + cond.Key + "=" + cond.Value
+		} else {
+			parts[i] = cond.Key + "=" + cond.Value
+		}
 	}
 	metricLabel := catalog.Name
 	if metricLabel == "" {
@@ -1316,7 +1379,11 @@ func runCrossServiceMetricAggregate(
 	if len(whereConditions) > 0 {
 		whereMap := make(map[string]string, len(whereConditions))
 		for _, c := range whereConditions {
-			whereMap[c.Key] = c.Value
+			if c.Scope != "" {
+				whereMap[c.Scope+"."+c.Key] = c.Value
+			} else {
+				whereMap[c.Key] = c.Value
+			}
 		}
 		params["where"] = whereMap
 	}

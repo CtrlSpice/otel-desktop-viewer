@@ -559,3 +559,59 @@ func TestSaveFileEnforcesMaxSettingsFileBytesBeforeWrite(t *testing.T) {
 	_, statErr := os.Stat(filepath.Dir(freshPath))
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
+
+func TestDefaultAppDataDirEnvOverride(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "custom-data")
+	t.Setenv(AppDataDirEnv, customDir)
+	got, err := DefaultAppDataDir()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Clean(customDir), got)
+
+	t.Setenv(AppDataDirEnv, "relative/path")
+	_, err = DefaultAppDataDir()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid application data directory")
+
+	t.Setenv(AppDataDirEnv, filepath.Join(t.TempDir(), "bad?dir"))
+	_, err = DefaultAppDataDir()
+	require.Error(t, err)
+
+	t.Setenv(AppDataDirEnv, filepath.Join(t.TempDir(), "bad%dir"))
+	_, err = DefaultAppDataDir()
+	require.Error(t, err)
+}
+
+func TestStorageID(t *testing.T) {
+	base := t.TempDir()
+	managedDir := filepath.Join(base, "managed")
+	require.NoError(t, os.MkdirAll(managedDir, 0o700))
+
+	linkDir := filepath.Join(base, "managed-link")
+	require.NoError(t, os.Symlink(managedDir, linkDir))
+
+	managedID, err := StorageID(managedDir, "")
+	require.NoError(t, err)
+	assert.Len(t, managedID, 64)
+
+	linkID, err := StorageID(linkDir, "")
+	require.NoError(t, err)
+	assert.Equal(t, managedID, linkID, "symlinks to the same managed directory must match")
+
+	dbA := filepath.Join(base, "a.duckdb")
+	dbB := filepath.Join(base, "b.duckdb")
+	idA, err := StorageID(managedDir, dbA)
+	require.NoError(t, err)
+	idB, err := StorageID(managedDir, dbB)
+	require.NoError(t, err)
+	assert.NotEqual(t, managedID, idA)
+	assert.NotEqual(t, idA, idB)
+
+	// Relative path to the same file produces the same ID.
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(base))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	idARel, err := StorageID("", "a.duckdb")
+	require.NoError(t, err)
+	assert.Equal(t, idA, idARel)
+}

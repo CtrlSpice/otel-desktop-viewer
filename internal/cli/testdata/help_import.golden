@@ -4,7 +4,7 @@ USAGE
   otel-desktop-viewer import <path> [path...] [flags]
 
 EXAMPLES
-  otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000
+  otel-desktop-viewer import telemetry.json --endpoint http://localhost:8000
   otel-desktop-viewer import ./harbor-job ./inspect-run.eval
 
 FLAGS

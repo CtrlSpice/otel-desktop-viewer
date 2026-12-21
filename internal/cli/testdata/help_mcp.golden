@@ -1,0 +1,20 @@
+🔌 Run the OTel Desktop Viewer Model Context Protocol (MCP) server over stdio. Without --endpoint, attaches to a matching local viewer or starts one automatically in the background.
+
+USAGE
+  otel-desktop-viewer mcp [flags]
+
+EXAMPLES
+  otel-desktop-viewer mcp
+  otel-desktop-viewer mcp --db ./capture.duckdb
+  otel-desktop-viewer mcp --endpoint http://localhost:8000
+
+FLAGS
+      --browser-port int   Viewer HTTP port when autostarting a local viewer
+      --db string          DuckDB file path for autostarted or matched viewer (omit for managed sessions)
+      --endpoint string    Viewer HTTP endpoint (disables autostart when set)
+      --grpc int           OTLP gRPC port when autostarting a local viewer
+      --host string        Address used when autostarting a local viewer
+      --http int           OTLP HTTP port when autostarting a local viewer
+
+GLOBAL FLAGS
+  -h, --help   Help for this command

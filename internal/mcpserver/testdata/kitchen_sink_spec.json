@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "title": "Checkout latency regression",
+  "mode": "tabs",
+  "blocks": [
+    {
+      "kind": "trace_waterfall",
+      "title": "Healthy baseline trace",
+      "note": "Normal request duration before deploy",
+      "ref": {
+        "traceId": "00000000000000000000000000000001"
+      }
+    },
+    {
+      "kind": "trace_waterfall",
+      "title": "Slow checkout trace",
+      "note": "Retry span caused tail latency",
+      "ref": {
+        "traceId": "00000000000000000000000000000002",
+        "includeLogs": true
+      },
+      "overlay": {
+        "focusSpanId": "0000000000000001",
+        "highlightSpanIds": ["0000000000000002"],
+        "fields": ["error.type", "server.address"]
+      }
+    },
+    {
+      "kind": "metric_chart",
+      "title": "Checkout request latency",
+      "ref": {
+        "metricRef": "11111111-2222-3333-4444-555555555555"
+      },
+      "overlay": {
+        "view": "heatmap"
+      }
+    },
+    {
+      "kind": "trace_waterfall",
+      "title": "Pruned trace",
+      "ref": {
+        "traceId": "00000000000000000000000000000099"
+      }
+    },
+    {
+      "kind": "eval_pareto",
+      "title": "Eval accuracy vs cost",
+      "ref": {
+        "datasets": ["orca-bench"],
+        "limit": 50
+      },
+      "overlay": {
+        "yMetric": "passPowK",
+        "xMetric": "cost",
+        "xScaleMode": "linear",
+        "baseRunId": "33333333-3333-3333-3333-333333333331",
+        "highlightRunIds": ["33333333-3333-3333-3333-333333333332"]
+      }
+    },
+    {
+      "kind": "eval_run_tree",
+      "title": "Eval run diff",
+      "ref": {
+        "baseRunId": "33333333-3333-3333-3333-333333333331",
+        "compareRunIds": ["33333333-3333-3333-3333-333333333332"]
+      },
+      "overlay": {
+        "outcomes": ["regressed"],
+        "focusCaseId": "case-shared"
+      }
+    },
+    {
+      "kind": "eval_step_chart",
+      "title": "Step tokens",
+      "ref": {
+        "runIds": [
+          "33333333-3333-3333-3333-333333333331",
+          "33333333-3333-3333-3333-333333333332"
+        ],
+        "caseId": "case-shared"
+      },
+      "overlay": {
+        "metric": "tokens",
+        "activeStepIndex": 0
+      }
+    }
+  ]
+}

@@ -78,6 +78,6 @@ func TestQueryEmptyFailureAndSnapshot(t *testing.T) {
 	outputs.Lock()
 	require.Empty(t, outputs.calls)
 	outputs.Unlock()
-	_, err = db.Exec(`copy (select 1) to 'otel-arrow-0' (format otel_arrow_output)`)
+	_, err = db.Exec(`copy (select 1) to 'otel://arrow-output' (format otel_arrow_output, token '0')`)
 	require.ErrorContains(t, err, "consumer failed")
 }

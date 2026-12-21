@@ -1237,3 +1237,55 @@ describe('WaterfallView virtual row identity', () => {
     expect(document.activeElement).toHaveAttribute('data-span-id', 'error-1')
   })
 })
+
+describe('WaterfallView embedded seams', () => {
+  it('supports highlightedSpanIds, hides column picker, and avoids localStorage when persistLayout is false', async () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const spans = [
+      spanNode('root', null, 0),
+      spanNode('child-a', 'root', 1),
+      spanNode('child-b', 'root', 1),
+    ]
+    const { container } = renderWithContexts(WaterfallView, {
+      spans,
+      selectedSpanId: null,
+      highlightedSpanIds: new Set(['child-a']),
+      showColumnPicker: false,
+      persistLayout: false,
+      onSelectSpan: vi.fn(),
+      onSelectTimelineRecord: vi.fn(),
+    })
+    await tick()
+
+    expect(
+      container.querySelector('tr[data-span-id="child-a"]')
+    ).toHaveAttribute('data-highlighted', 'true')
+    expect(
+      container.querySelector('tr[data-span-id="child-a"]')
+    ).not.toHaveClass('waterfall-row--dimmed')
+    expect(
+      container.querySelector('tr[data-span-id="child-b"]')
+    ).not.toHaveAttribute('data-highlighted')
+    expect(container.querySelector('tr[data-span-id="child-b"]')).toHaveClass(
+      'waterfall-row--dimmed'
+    )
+    expect(screen.queryByRole('button', { name: /columns/i })).toBeNull()
+    const layoutWrites = setItemSpy.mock.calls.filter(([key]) =>
+      key.includes('waterfall')
+    )
+    expect(layoutWrites).toHaveLength(0)
+  })
+
+  it('does not dim any row when neither search nor highlights are active', async () => {
+    const spans = [spanNode('root', null, 0), spanNode('child-a', 'root', 1)]
+    const { container } = renderWithContexts(WaterfallView, {
+      spans,
+      selectedSpanId: null,
+      onSelectSpan: vi.fn(),
+      onSelectTimelineRecord: vi.fn(),
+    })
+    await tick()
+
+    expect(container.querySelectorAll('.waterfall-row--dimmed')).toHaveLength(0)
+  })
+})

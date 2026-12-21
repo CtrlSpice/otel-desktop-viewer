@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "telemetry": {
+      "command": "otel-desktop-viewer",
+      "args": ["mcp"]
+    }
+  }
+}

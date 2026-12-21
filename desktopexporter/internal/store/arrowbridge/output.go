@@ -17,6 +17,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/cdata"
 )
 
+// OutputTarget is the fixed virtual COPY target used by Query so DuckDB's
+// allowed_paths setting can permit Arrow export while enable_external_access
+// stays false.
+const OutputTarget = "otel://arrow-output"
+
 // QueryExecer is implemented by sql.DB, sql.Conn and sql.Tx. Reads use the
 // caller's connection/transaction, including its snapshot and cancellation.
 type QueryExecer interface {
@@ -62,7 +67,7 @@ func Query(ctx context.Context, db QueryExecer, query string, args []any,
 		delete(outputs.calls, token)
 		outputs.Unlock()
 	}()
-	_, err := db.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO 'otel-arrow-%d' (FORMAT otel_arrow_output)", query, token), args...)
+	_, err := db.ExecContext(ctx, fmt.Sprintf("COPY (%s) TO '%s' (FORMAT otel_arrow_output, token '%d')", query, OutputTarget, token), args...)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

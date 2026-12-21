@@ -100,7 +100,7 @@ func previewVariant(v parquetvariant.Value, top, column bool) (string, error) {
 		if top {
 			return previewText(text, 300, true), nil
 		}
-		return quotePreview(previewText(text, 48, false)), nil
+		return quotePreview(previewText(text, 200, false)), nil
 	case []byte:
 		if column {
 			text := base64.StdEncoding.EncodeToString(value[:min(len(value), 36)])

@@ -26,7 +26,7 @@ FLAGS
       --start string        Inclusive RFC3339 start time
       --step duration       Bucket width for time-series views (e.g. 1m, 5m), mutually exclusive with --buckets
       --view                Return computed series stats, rates, and buckets
-      --where stringArray   Filter series by attribute key=value (repeatable)
+      --where stringArray   Filter series by attribute key=value (repeatable, prefixes: datapoint., resource., scope.)
 
 GLOBAL FLAGS
   -h, --help   Help for this command

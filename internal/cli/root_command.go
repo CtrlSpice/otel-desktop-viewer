@@ -79,6 +79,7 @@ func newRootCommandWithDefaults(
 		Short:         "View OpenTelemetry data locally or inspect a running viewer.",
 		Version:       set.BuildInfo.Version,
 		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
@@ -192,6 +193,7 @@ func newRootCommandWithDefaults(
 		newSettingsCommand(client),
 		newSkillsCommand(),
 		newStatsCommand(client),
+		newMCPCommand(client, set.BuildInfo.Version),
 	}
 	commands = append(commands, evalsCommands(client, now)...)
 	for _, command := range commands {
@@ -208,11 +210,13 @@ func newRootCommandWithDefaults(
 			command.Hidden = true
 		}
 	}
-	setFlagErrorHints(root)
+	configureCommandErrors(root)
 	return root
 }
 
-func setFlagErrorHints(cmd *cobra.Command) {
+func configureCommandErrors(cmd *cobra.Command) {
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
 	cmd.SetFlagErrorFunc(func(target *cobra.Command, err error) error {
 		if err == nil {
 			return nil
@@ -220,10 +224,22 @@ func setFlagErrorHints(cmd *cobra.Command) {
 		if hint := unknownFlagHint(target.Name(), err.Error()); hint != "" {
 			return fmt.Errorf("%w\n%s", err, hint)
 		}
-		return err
+		return fmt.Errorf("%w\nRun '%s --help' for flags.", err, target.CommandPath())
 	})
+	if origArgs := cmd.Args; origArgs != nil {
+		cmd.Args = func(target *cobra.Command, args []string) error {
+			err := origArgs(target, args)
+			if err == nil {
+				return nil
+			}
+			if strings.Contains(err.Error(), "--help") {
+				return err
+			}
+			return fmt.Errorf("%w\nRun '%s --help' for usage.", err, target.CommandPath())
+		}
+	}
 	for _, child := range cmd.Commands() {
-		setFlagErrorHints(child)
+		configureCommandErrors(child)
 	}
 }
 
@@ -248,10 +264,16 @@ func unknownFlagHint(cmdName, errMsg string) string {
 	switch cmdName {
 	case "logs":
 		switch flag {
-		case "trace", "trace-id":
-			return "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect trace-linked logs, or filter trace_id with 'otel-desktop-viewer query'."
+		case "trace":
+			return "Hint: use --trace-id <traceId> on 'otel-desktop-viewer logs', or 'otel-desktop-viewer trace <traceId>' for the full trace."
+		case "span":
+			return "Hint: use --span-id <spanId> on 'otel-desktop-viewer logs', or 'otel-desktop-viewer span <spanId>' for the full span."
 		case "search":
 			return "Hint: use --body <text> to filter log bodies."
+		case "app", "application", "service-name":
+			return "Hint: use --service <name> to filter by service.name, or --where <key>=<value> to filter attributes."
+		case "label", "tag", "attr", "attribute", "attributes", "filter":
+			return "Hint: use --where <key>=<value> to filter attributes, or discover keys with 'otel-desktop-viewer attributes keys --all-time'."
 		}
 	case "span":
 		switch flag {
@@ -259,8 +281,33 @@ func unknownFlagHint(cmdName, errMsg string) string {
 			return "Hint: pass the trace ID first as 'otel-desktop-viewer span <traceId> <spanId>' or inspect the whole trace with 'otel-desktop-viewer trace <traceId>'."
 		}
 	case "traces":
-		if flag == "status" {
-			return "Hint: use --status-code <Unset|Ok|Error> to filter traces by span status."
+		switch flag {
+		case "trace", "trace-id":
+			return "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect one trace."
+		case "app", "application", "service-name":
+			return "Hint: use --service <name> to filter by service.name, or --where <key>=<value> to filter attributes."
+		case "label", "tag", "attr", "attribute", "attributes", "filter":
+			return "Hint: use --where <key>=<value> to filter attributes, or discover keys with 'otel-desktop-viewer attributes keys --all-time'."
+		}
+	case "metrics":
+		switch flag {
+		case "label", "tag", "attr", "attribute", "filter", "app":
+			return "Hint: use --service <name> or --where <key>=<value> on 'otel-desktop-viewer metrics', or 'otel-desktop-viewer metric <name> --view' for series rates and quantiles."
+		}
+	case "metric":
+		switch flag {
+		case "service-name", "app":
+			return "Hint: use --service <name> or --where service.name=<name> on 'otel-desktop-viewer metric <name>' to filter by service."
+		}
+	case "services":
+		switch flag {
+		case "where", "filter", "app":
+			return "Hint: 'otel-desktop-viewer services' lists services in the time window. Use --service <name> to check one service."
+		}
+	case "evals":
+		switch flag {
+		case "where", "filter", "model":
+			return "Hint: use --dataset <name> or --query <text> to filter evaluation runs."
 		}
 	case "trace":
 		switch flag {
@@ -412,9 +459,8 @@ COMMANDS
 `, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
 	writeRootCommandsHelpTo(cmd, writer)
 	_, _ = fmt.Fprintf(writer, `
-WORKFLOW
-  Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces or logs with --where for records) before raw query SQL.
+AGENT GUIDE
+  Run 'otel-desktop-viewer skills' for the CLI agent guide, or 'otel-desktop-viewer mcp' to start the MCP server.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
@@ -448,7 +494,7 @@ func writeRootCommandsHelpTo(cmd *cobra.Command, writer io.Writer) {
 		"metrics", "metric",
 		"evals", "eval",
 		"traces", "trace", "span",
-		"attributes", "services", "query", "export", "import", "settings",
+		"attributes", "services", "query", "export", "import", "settings", "mcp",
 	}
 	seen := make(map[string]bool, len(order))
 	for _, name := range order {

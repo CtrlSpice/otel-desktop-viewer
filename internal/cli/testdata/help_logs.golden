@@ -1,4 +1,4 @@
-🪵 Search existing log summaries or count grouped logs in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --severity, --body, or --where key=value, and aggregate with --count, --by, or --step.
+🪵 Search existing log summaries or count grouped logs in the running viewer. The default window is the last hour (or all stored time with --trace-id or --span-id), and output uses aligned columns unless --json is set. Filter by --service, --severity, --body, --trace-id, --span-id, or --where key=value, and aggregate with --count, --by, or --step.
 
 USAGE
   otel-desktop-viewer logs [flags]
@@ -6,6 +6,7 @@ USAGE
 EXAMPLES
   otel-desktop-viewer logs
   otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest
+  otel-desktop-viewer logs --trace-id 0123456789abcdef0123456789abcdef
   otel-desktop-viewer logs --where http.route=/orders --by service,severity --all-time
   otel-desktop-viewer logs --severity ERROR --by service --step 5m --anchor latest --since 30m
   otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
@@ -23,8 +24,10 @@ FLAGS
       --service string      Only summaries for this service
       --severity string     Only logs matching severityText (e.g. ERROR, WARN, INFO)
       --since duration      Lookback window (e.g. 30m, 6h) (default 1h0m0s)
+      --span-id string      Only logs linked to this 16-hex span ID
       --start string        Inclusive RFC3339 start time
       --step duration       Bucket counts by fixed time step (e.g. 1m, 5m)
+      --trace-id string     Only logs linked to this 32-hex or UUID trace ID
       --where stringArray   Filter by attribute key=value (repeatable, prefixes: log., resource., scope.)
 
 GLOBAL FLAGS

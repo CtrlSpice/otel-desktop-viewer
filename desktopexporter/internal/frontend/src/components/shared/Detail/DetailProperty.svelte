@@ -14,9 +14,15 @@
     valuePresentationKey,
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import {
+    BubbleChatAddIcon,
+    BubbleChatDoneIcon,
+    UnfoldLessIcon,
+    UnfoldMoreIcon,
+  } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import { floatingTooltip } from '../utils/floating-tooltip'
+  import { getDetailPropertyAttachContext } from './detail-property-attach-context'
   import {
     attributeValueCopy,
     hasFoldableJsonChildren,
@@ -89,6 +95,24 @@
     markdown?: boolean
     preformatted?: boolean
   } = $props()
+
+  const attachCtx = getDetailPropertyAttachContext()
+  const attachPayload = $derived.by(() => {
+    if (!interactive || !showCopy || !attachCtx?.canAttach) return undefined
+    const valueText =
+      copyValue ?? (typedValue ? attributeValueCopy(typedValue) : fieldValue)
+    return {
+      fieldName,
+      fieldType,
+      origin,
+      valueText,
+    }
+  })
+  const isAttached = $derived(
+    attachPayload !== undefined && attachCtx !== undefined
+      ? attachCtx.isAttached(attachPayload)
+      : false
+  )
 
   const copyLoader = $derived.by(() => {
     const exact = copyValue
@@ -232,6 +256,33 @@
         contextual
       />
     {/if}
+    {#if interactive && showCopy && attachCtx?.canAttach && attachPayload}
+      <button
+        type="button"
+        class="header-icon-button detail-property__attach tooltip tooltip-left"
+        class:detail-property__attach--after-control={showCopy ||
+          canFoldStructured}
+        class:detail-property__attach--active={isAttached}
+        aria-pressed={isAttached}
+        aria-label={isAttached
+          ? `Remove ${fieldName} from chat`
+          : `Add ${fieldName} to chat`}
+        data-tip={isAttached ? 'Remove from chat' : 'Add to chat'}
+        onclick={event => {
+          event.stopPropagation()
+          attachCtx.toggleAttach(attachPayload)
+        }}
+      >
+        <HugeiconsIcon
+          icon={BubbleChatAddIcon}
+          altIcon={BubbleChatDoneIcon}
+          showAlt={isAttached}
+          size={16}
+          strokeWidth={1.5}
+          aria-hidden="true"
+        />
+      </button>
+    {/if}
   </div>
 {/snippet}
 
@@ -365,6 +416,12 @@
   .detail-property__folding + :global(.value-copy) {
     margin-left: -0.25rem;
   }
+  .detail-property__attach {
+    @apply ml-auto size-5 shrink-0 self-start;
+  }
+  .detail-property__attach--after-control {
+    margin-left: -0.25rem;
+  }
   @media (hover: hover) and (pointer: fine) {
     .detail-property__folding {
       opacity: 0;
@@ -373,6 +430,26 @@
     .detail-property__card:focus-within .detail-property__folding {
       opacity: 1;
     }
+    .detail-property__attach:not(.detail-property__attach--active) {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .detail-property__card:hover
+      > .detail-property__header
+      > .detail-property__attach,
+    .detail-property__card:focus-within
+      > .detail-property__header
+      > .detail-property__attach,
+    .detail-property__attach:focus-visible {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+  .detail-property__attach--active {
+    opacity: 1;
+    pointer-events: auto;
+    background-color: var(--item-selected-bg);
+    color: var(--color-primary);
   }
   .detail-property__heading {
     min-width: 0;

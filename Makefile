@@ -3,12 +3,14 @@
 FRONTEND := desktopexporter/internal/frontend
 DESKTOP := desktop
 FRONTEND_DIST := $(FRONTEND)/dist
+FRONTEND_MCP_DIST := $(FRONTEND)/dist-mcp
 STATIC := desktopexporter/internal/server/static
+MCP_ASSETS := internal/mcpserver/assets
 
 OTLP_DATASET ?= $(CURDIR)/testdata/otlp/small
 OTLP_ENDPOINT ?= http://localhost:4318
 
-.PHONY: install-clean build build-ts build-ts-check package-desktop test-desktop run-go dev-ts
+.PHONY: install-clean build build-ts build-ts-check generate-skills package-desktop test-desktop run-go dev-ts
 install-clean:
 	cd $(FRONTEND) && npm ci
 	cd $(FRONTEND) && npx playwright install chromium
@@ -18,20 +20,29 @@ build: build-ts
 	go build -o otel-desktop-viewer
 
 build-ts:
-	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
+	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build && npm run build:mcp
 	rm -rf $(STATIC)/*
 	mkdir -p $(STATIC)
 	cp -R $(FRONTEND_DIST)/. $(STATIC)/
+	mkdir -p $(MCP_ASSETS)
+	cp $(FRONTEND_MCP_DIST)/mcp-app.html $(MCP_ASSETS)/mcp-app.html
 
 # Used by CI and `make test`.
 build-ts-check:
-	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build
+	cd $(FRONTEND) && node scripts/check-lockfile.ts && npm run build && npm run build:mcp
 	@diff -r --exclude=.gitkeep \
 		$(FRONTEND_DIST) \
 		$(STATIC) \
 		|| (echo ""; \
 		    echo "$(STATIC) is stale. Run 'make build-ts' and commit the result."; \
 		    exit 1)
+	@diff -u $(FRONTEND_MCP_DIST)/mcp-app.html $(MCP_ASSETS)/mcp-app.html \
+		|| (echo ""; \
+		    echo "$(MCP_ASSETS)/mcp-app.html is stale. Run 'make build-ts' and commit the result."; \
+		    exit 1)
+
+generate-skills:
+	go run ./skills/cmd/generate-skills
 
 run-go:
 	go run . --browser-port 8000
@@ -113,6 +124,7 @@ help:
 	@echo "  install-clean  - Install locked frontend/desktop dependencies and Playwright Chromium"
 	@echo "  build          - Build embedded frontend and Go binary"
 	@echo "  build-ts       - Check lockfile sync, build frontend, and copy embedded assets"
+	@echo "  generate-skills - Regenerate CLI and MCP skills from shared fragments"
 	@echo "  package-desktop - Package the Electron desktop installer for the host OS"
 	@echo "  run-go         - Run server with managed sessions (port 8000)"
 	@echo "  dev-ts         - Start Vite frontend dev server (port 3001)"

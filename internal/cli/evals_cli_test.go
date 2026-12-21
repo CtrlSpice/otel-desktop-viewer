@@ -1054,7 +1054,7 @@ func TestEvalsHelpGuidanceAndQueryExampleSQL(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
 	_ = runImportIntegrationCLI(t, viewer, harborDir)
 
-	const exampleSQL = "select e.model, avg(case when g.passed then 1.0 else 0.0 end) as pass_rate from eval_experiments e join eval_cases c on c.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.case_id = c.id join eval_grades g on g.experiment_id = e.id and g.result_id = r.id and g.target_kind = 'result' where e.evaluation = 'orca-bench' and c.name not like 'flaky-%' group by e.model"
+	const exampleSQL = "select evaluation, model, count(*) from eval_experiments group by evaluation, model"
 	assert.Contains(t, queryHelp, exampleSQL)
 
 	out, _, err := execCLI(t, cliOptions{}, "query", exampleSQL, "--endpoint", viewer, "--json")
@@ -1064,4 +1064,11 @@ func TestEvalsHelpGuidanceAndQueryExampleSQL(t *testing.T) {
 	descOut, _, err := execCLI(t, cliOptions{}, "query", "describe eval_cases", "--endpoint", viewer)
 	require.NoError(t, err)
 	assert.Contains(t, descOut, "experiment_id")
+
+	emptyOut, errOut, err := execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--dataset", "missing-bench", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", emptyOut)
+	assert.Contains(t, errOut, `Hint: dataset "missing-bench" not found. Available datasets: orca-bench.`)
+	assert.NotContains(t, errOut, ";")
+	assert.NotContains(t, errOut, "\u2014")
 }

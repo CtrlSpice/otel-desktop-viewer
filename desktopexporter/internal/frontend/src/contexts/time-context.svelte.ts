@@ -460,6 +460,38 @@ function createTimeContext(): TimeContext {
   return timeContext
 }
 
+/** In-memory time context for read-only embedded views without storage or URL access. */
+function createReadonlyTimeContext(initialTz: Timezone = 'local'): TimeContext {
+  const selection: TimeSelection = { type: 'all' }
+  let tz = $state<Timezone>(initialTz)
+
+  const timeContext: TimeContext = {
+    get selection() {
+      return selection
+    },
+    get tz() {
+      return tz
+    },
+    presetAnchor: 'now',
+    latestDataMs: null,
+    lastPresetDurationMs: 3_600_000,
+    setSelection() {},
+    setPresetAnchor() {},
+    snapToLiveWindow() {
+      return false
+    },
+    setLatestDataNs() {},
+    resetSessionLatestData() {},
+    adoptUrlWindow() {},
+    setTz(newTz: Timezone) {
+      tz = newTz
+    },
+  }
+
+  setTimeContext(timeContext)
+  return timeContext
+}
+
 function getTimeContextOptional(): TimeContext | undefined {
   try {
     return getTimeContext()
@@ -468,5 +500,10 @@ function getTimeContextOptional(): TimeContext | undefined {
   }
 }
 
-export { createTimeContext, getTimeContext, getTimeContextOptional }
+export {
+  createReadonlyTimeContext,
+  createTimeContext,
+  getTimeContext,
+  getTimeContextOptional,
+}
 export type { TimeContext, TimeSelection }

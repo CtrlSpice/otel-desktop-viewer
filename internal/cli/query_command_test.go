@@ -178,7 +178,7 @@ func TestFormatQueryColumnsAlignsUnicodeTerminalCellsGolden(t *testing.T) {
 func TestQueryErrorHintPriority(t *testing.T) {
 	const (
 		hintMulti     = "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
-		hintCatalog   = "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
+		hintCatalog   = "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes."
 		hintVariant   = "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
 		hintVarJSON   = "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'."
 		hintTimestamp = "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
@@ -386,7 +386,7 @@ func TestQueryErrorHintsAndTruncationThroughProductionServer(t *testing.T) {
 		{
 			name:     "unknown table",
 			sql:      "select * from no_such_table",
-			wantHint: "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links.",
+			wantHint: "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes.",
 		},
 		{
 			name:     "VARIANT cast error",

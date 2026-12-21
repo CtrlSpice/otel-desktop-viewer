@@ -1390,6 +1390,7 @@
                 timestamp={selectionTimestampText}
                 rows={selectionLegendRows}
                 aggregateRows={selectionAggregateRows}
+                onClear={onClearSelection}
               />
             </div>
           </ChartSticky>

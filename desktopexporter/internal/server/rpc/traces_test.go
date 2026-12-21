@@ -686,7 +686,7 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 	values := previews.Column(previews.Schema().FieldIndices("values")[0]).(*array.List)
 	texts := traceStructField(t, values.ListValues().(*array.Struct), "preview").(*array.String)
 	require.Contains(t, texts.Value(0), "+253 items")
-	require.Less(t, len(texts.Value(0)), 500)
+	require.Less(t, len(texts.Value(0)), 800)
 	start, end := values.ValueOffsets(1)
 	require.Equal(t, start, end, "missing is not received null")
 	for _, id := range []string{testTraceIDHex, "00000000000000000000000000000002"} {

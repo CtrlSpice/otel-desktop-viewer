@@ -59,6 +59,7 @@
     xScaleMode?: EvalOverviewXScaleMode | null
     compareMode?: boolean
     activeRunID?: string | null
+    activeRingRunID?: string | null
     compareBaseRunID?: string | null
     comparedRunIDs?: readonly string[]
     hoveredRunID?: string | null
@@ -97,6 +98,7 @@
     xScaleMode = null,
     compareMode = false,
     activeRunID = null,
+    activeRingRunID = null,
     compareBaseRunID = null,
     comparedRunIDs = [],
     hoveredRunID: externalHoveredRunID = null,
@@ -620,6 +622,7 @@
         upEvent.clientY - tap.startY
       )
       const brushActiveDrag = Boolean(
+        onAddCompareRuns &&
         chartContext?.brushState &&
         isMeaningfulBrushDrag(chartContext.brushState)
       )
@@ -740,6 +743,7 @@
   }
 
   function handleBrushStart() {
+    if (!onAddCompareRuns) return
     isBrushing = true
     setLocalHoveredRunID(null)
     pointerMovedBeyondTap = false
@@ -747,6 +751,7 @@
   }
 
   function handleBrushChange(brush: ParetoBrushState) {
+    if (!onAddCompareRuns) return
     if (isMeaningfulBrushDrag(brush)) {
       pointerMovedBeyondTap = true
       pendingPlotTap = null
@@ -759,6 +764,7 @@
   }
 
   function handleBrushEnd(brush: ParetoBrushState) {
+    if (!onAddCompareRuns) return
     const additive =
       gestureModifiers.shiftKey ||
       gestureModifiers.metaKey ||
@@ -916,7 +922,7 @@
                 padding={PLOT_PADDING}
                 tooltipContext={TOOLTIP_CONTEXT_CONFIG}
                 highlight={false}
-                brush={BRUSH_CONFIG}
+                brush={onAddCompareRuns ? BRUSH_CONFIG : false}
                 rule={false}
                 props={chartAxes}
               >
@@ -992,8 +998,11 @@
                       {@const yPx = context.yScale(pt.y)}
                       {@const isCompared =
                         compareMode && comparedSet.has(pt.runID)}
+                      {@const isRingSelected =
+                        activeRingRunID !== null &&
+                        activeRingRunID === pt.runID}
                       {@const isHighlighted = compareMode
-                        ? isCompared
+                        ? isCompared || isRingSelected
                         : activeRunID === pt.runID}
                       {@const isBrushed = brushedRunIDs.has(pt.runID)}
                       {@const isHovered = activeHoverPoint?.runID === pt.runID}
@@ -1009,13 +1018,16 @@
                         : activeFamilySpotlight !== null
                           ? !matchesHoveredFamily && !isHovered
                           : compareMode
-                            ? !isCompared && !isHovered
+                            ? !isCompared && !isRingSelected && !isHovered
                             : hasHoverFocus && !isHovered}
                       {@const isEmphasized =
                         isHighlighted || isActive || isBrushed}
-                      {@const showActiveRing = compareMode
-                        ? resolvedCompareBaseRunID === pt.runID
-                        : activeRunID === pt.runID}
+                      {@const showActiveRing =
+                        activeRingRunID !== null
+                          ? activeRingRunID === pt.runID
+                          : compareMode
+                            ? resolvedCompareBaseRunID === pt.runID
+                            : activeRunID === pt.runID}
                       {#if showActiveRing}
                         <circle
                           cx={xPx}

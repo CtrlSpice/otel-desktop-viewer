@@ -28,6 +28,7 @@ type DatabaseEntry struct {
 type DatabaseList struct {
 	Managed   bool            `json:"managed"`
 	Active    string          `json:"active"`
+	StorageID string          `json:"storageId,omitempty"`
 	Databases []DatabaseEntry `json:"databases"`
 }
 
@@ -54,6 +55,7 @@ func (s *Server) listDatabasesHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, DatabaseList{
 			Managed:   false,
 			Active:    active,
+			StorageID: s.storageID,
 			Databases: []DatabaseEntry{},
 		})
 		return
@@ -62,6 +64,9 @@ func (s *Server) listDatabasesHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDatabaseError(r.Context(), w, s.logger, err)
 		return
+	}
+	if list.StorageID == "" && s.storageID != "" {
+		list.StorageID = s.storageID
 	}
 	if list.Databases == nil {
 		list.Databases = []DatabaseEntry{}
@@ -108,6 +113,9 @@ func (s *Server) handleDatabaseAction(
 	if err != nil {
 		writeDatabaseError(r.Context(), w, s.logger, err)
 		return
+	}
+	if list.StorageID == "" && s.storageID != "" {
+		list.StorageID = s.storageID
 	}
 	if list.Databases == nil {
 		list.Databases = []DatabaseEntry{}

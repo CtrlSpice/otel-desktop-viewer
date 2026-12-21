@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:mcp": "vite build --config vite.mcp.config.ts",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-check --tsconfig ./tsconfig.json --watch",
@@ -37,6 +38,7 @@
     "@internationalized/date": "^3.12.4",
     "@lezer/highlight": "^1.2.5",
     "@lezer/lr": "^1.4.14",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@noble/hashes": "^2.5.0",
     "@streamparser/json": "0.0.26",
     "apache-arrow": "21.2.0",
@@ -82,6 +84,7 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
     "vite": "^8.4.4",
+    "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^5.1.2"
   }
 }

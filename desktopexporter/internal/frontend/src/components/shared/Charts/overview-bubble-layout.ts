@@ -6,7 +6,7 @@ export type OverviewBubbleDatum = {
   groupLabel: string
   /** Bucket start in Unix milliseconds (converted safely from decimal ns). */
   timeMs: number
-  /** Numeric count driving sublinear area-proportional radius. */
+  /** Numeric count driving area-proportional radius. */
   count: number
   errorCount: number
   color: string
@@ -26,6 +26,8 @@ export type OverviewPlacedBubble<
 
 export const OVERVIEW_MIN_BUBBLE_RADIUS = 4
 export const OVERVIEW_MAX_BUBBLE_RADIUS = 15
+export const OVERVIEW_RADIUS_SCALE_FLOOR = 10
+export const OVERVIEW_ERROR_RING_EXTENT = 4.5
 const BEESWARM_PAD_PX = 2
 
 /**
@@ -38,8 +40,8 @@ export function nsStringToMs(value: string): number {
 }
 
 /**
- * Computes a sublinear area-proportional bubble radius so 1 trace and 500
- * metric datapoints stay visually comparable on the same axis.
+ * Computes a single-stage area-proportional bubble radius anchored at count = 1
+ * with a scale floor so small batches still separate meaningfully.
  */
 export function overviewBubbleRadius(
   count: number,
@@ -48,10 +50,14 @@ export function overviewBubbleRadius(
   maxRadius = OVERVIEW_MAX_BUBBLE_RADIUS
 ): number {
   if (count <= 0 || maxCount <= 0) return minRadius
-  const logMax = Math.log1p(maxCount)
-  if (logMax <= 0) return minRadius
-  const normalized = Math.min(1, Math.max(0, Math.log1p(count) / logMax))
+  const effectiveMax = Math.max(maxCount, OVERVIEW_RADIUS_SCALE_FLOOR)
+  const clamped = Math.min(effectiveMax, Math.max(1, count))
+  const normalized = (clamped - 1) / (effectiveMax - 1)
   return minRadius + Math.sqrt(normalized) * (maxRadius - minRadius)
+}
+
+function visualRadius(r: number, errorCount: number): number {
+  return errorCount > 0 ? r + OVERVIEW_ERROR_RING_EXTENT : r
 }
 
 /**
@@ -166,11 +172,12 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
   const minY = padTop + OVERVIEW_MIN_BUBBLE_RADIUS
   const maxY = padTop + innerHeight - OVERVIEW_MIN_BUBBLE_RADIUS
 
-  const collides = (cx: number, cy: number, r: number): boolean => {
+  const collides = (cx: number, cy: number, vr: number): boolean => {
     for (const other of placed) {
       const dx = cx - other.cx
       const dy = cy - other.cy
-      const minDist = r + other.r + BEESWARM_PAD_PX
+      const minDist =
+        vr + visualRadius(other.r, other.datum.errorCount) + BEESWARM_PAD_PX
       if (dx * dx + dy * dy < minDist * minDist) {
         return true
       }
@@ -180,26 +187,28 @@ export function layoutOverviewBubbles<T extends OverviewBubbleDatum>(
 
   for (const datum of ordered) {
     const cx = xFor(datum.timeMs)
+    const ringExtent = datum.errorCount > 0 ? OVERVIEW_ERROR_RING_EXTENT : 0
     const r = Math.min(
       overviewBubbleRadius(datum.count, maxCount),
-      Math.max(OVERVIEW_MIN_BUBBLE_RADIUS, innerHeight / 2)
+      Math.max(OVERVIEW_MIN_BUBBLE_RADIUS, innerHeight / 2 - ringExtent)
     )
-    const low = Math.min(centerY, Math.max(minY, padTop + r))
-    const high = Math.max(centerY, Math.min(maxY, padTop + innerHeight - r))
+    const vr = visualRadius(r, datum.errorCount)
+    const low = Math.min(centerY, Math.max(minY, padTop + vr))
+    const high = Math.max(centerY, Math.min(maxY, padTop + innerHeight - vr))
 
     let bestY = centerY
-    if (collides(cx, centerY, r)) {
+    if (collides(cx, centerY, vr)) {
       const maxOffset = Math.ceil(Math.max(centerY - low, high - centerY))
       let found = false
       for (let step = 1; step <= maxOffset; step += 1) {
         const up = centerY - step
-        if (up >= low && !collides(cx, up, r)) {
+        if (up >= low && !collides(cx, up, vr)) {
           bestY = up
           found = true
           break
         }
         const down = centerY + step
-        if (down <= high && !collides(cx, down, r)) {
+        if (down <= high && !collides(cx, down, vr)) {
           bestY = down
           found = true
           break

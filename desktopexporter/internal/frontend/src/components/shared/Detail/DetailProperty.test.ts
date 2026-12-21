@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import DetailProperty from './DetailProperty.svelte'
+import DetailPropertyAttachHarness from '@/test/harnesses/DetailPropertyAttachHarness.svelte'
 import AttributeValue from './AttributeValue.svelte'
 import { foldAll, foldedRanges } from '@codemirror/language'
 import { jsonEditorView } from '@/test/json-editor-helpers'
@@ -948,7 +949,86 @@ describe('DetailProperty copy controls', () => {
     expect(card).not.toBeNull()
     expect(card).not.toHaveClass('item-state')
     expect(screen.queryByRole('button', { name: 'Copy note' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: /Add note to chat/i })
+    ).toBeNull()
 
     view.unmount()
   })
+
+  it('omits Add to chat without attach context and toggles it next to Copy when context is provided', async () => {
+    const user = userEvent.setup()
+    const desktopView = render(DetailProperty, {
+      fieldName: 'http.route',
+      fieldType: 'string',
+      fieldValue: '/checkout',
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Add http.route to chat' })
+    ).toBeNull()
+    desktopView.unmount()
+
+    const onToggleAttach = vi.fn()
+    const mcpView = render(DetailPropertyAttachHarness, {
+      fieldName: 'http.route',
+      fieldType: 'string',
+      typedValue: { kind: 'string', value: '/checkout' },
+      origin: 'span',
+      onToggleAttach,
+    })
+
+    const header = mcpView.container.querySelector('.detail-property__header')!
+    const copy = screen.getByRole('button', {
+      name: 'Copy http.route (span)',
+    })
+    const addBtn = screen.getByRole('button', {
+      name: 'Add http.route to chat',
+    })
+    expect(header.querySelector(':scope > .value-copy')).toBe(copy)
+    expect(header.querySelector(':scope > .detail-property__attach')).toBe(
+      addBtn
+    )
+    expect(addBtn).toHaveAttribute('aria-pressed', 'false')
+
+    await user.click(addBtn)
+    expect(onToggleAttach).toHaveBeenCalledExactlyOnceWith({
+      fieldName: 'http.route',
+      fieldType: 'string',
+      origin: 'span',
+      valueText: '/checkout',
+    })
+    const removeBtn = screen.getByRole('button', {
+      name: 'Remove http.route from chat',
+    })
+    expect(removeBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(removeBtn).toHaveClass('detail-property__attach--active')
+
+    await user.click(removeBtn)
+    expect(
+      screen.getByRole('button', { name: 'Add http.route to chat' })
+    ).toHaveAttribute('aria-pressed', 'false')
+
+    mcpView.unmount()
+  })
+
+  it.each([
+    { interactive: false, showCopy: true },
+    { interactive: true, showCopy: false },
+  ])(
+    'hides Add to chat when interactive=$interactive and showCopy=$showCopy even with attach context',
+    ({ interactive, showCopy }) => {
+      const view = render(DetailPropertyAttachHarness, {
+        fieldName: 'http.route',
+        fieldType: 'string',
+        typedValue: { kind: 'string', value: '/checkout' },
+        origin: 'span',
+        interactive,
+        showCopy,
+      })
+      expect(
+        screen.queryByRole('button', { name: 'Add http.route to chat' })
+      ).toBeNull()
+      view.unmount()
+    }
+  )
 })
