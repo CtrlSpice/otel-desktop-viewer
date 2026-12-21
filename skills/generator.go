@@ -271,34 +271,5 @@ Keep prose, log excerpts, and Markdown tables in chat. Call `+"`draw_telemetry`"
 }
 
 func renderMCPReference() string {
-	return fmt.Sprintf(`%s
-## CLI fallback when MCP tools are unavailable
-
-1. `+"`otel-desktop-viewer stats`"+` for counts, latest timestamps, and rejections.
-2. `+"`otel-desktop-viewer services --all-time`"+` for service names and `+"`serviceIdentity`"+`.
-
-%s
-
-## Core rules
-
-%s
-
-## Evaluation CLI
-
-%s
-
-%s
-
-%s
-
-%s
-`,
-		MCPGuide(),
-		sharedCLITable,
-		sharedCoreRulesMarkdown,
-		sharedEvalsGuidance,
-		sharedEvalsCommands,
-		sharedEvalTablesSentence,
-		sharedImportSentence,
-	)
+	return MCPGuide()
 }
