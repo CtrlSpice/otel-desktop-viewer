@@ -1,12 +1,13 @@
 package mcpserver
 
-import _ "embed"
+import (
+	_ "embed"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
+)
 
 //go:embed assets/mcp-app.html
 var mcpAppHTML string
-
-//go:embed ir_guide.md
-var irGuideMarkdown string
 
 // AppHTML returns the embedded single-file MCP App HTML bundle.
 func AppHTML() string {
@@ -15,5 +16,5 @@ func AppHTML() string {
 
 // IRGuide returns the on-demand authoring guide for draw_telemetry.
 func IRGuide() string {
-	return irGuideMarkdown
+	return skills.MCPIRGuide()
 }

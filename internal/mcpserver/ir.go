@@ -409,12 +409,7 @@ var illustrateInputSchema = json.RawMessage(`{
           "ref": { "type": "object" },
           "overlay": {
             "type": "object",
-            "properties": {
-              "focusSpanId": {
-                "type": "string",
-                "description": "trace_waterfall only: crops the waterfall to that span's subtree. Omit and use highlightSpanIds to show the full trace with spans spotlighted."
-              }
-            }
+            "description": "Optional view overlay. For trace_waterfall, focusSpanId crops the waterfall to a subtree. Use highlightSpanIds alone to keep the full trace."
           }
         }
       }
@@ -471,14 +466,13 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
   "additionalProperties": false,
   "properties": {
     "serviceName": { "type": "string" },
-    "service": { "type": "string", "description": "Alias for serviceName." },
     "signals": {
       "type": "array",
       "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] },
       "description": "Optional list of signal sections to include. Omit to include all."
     },
-    "startTime": { "type": "string" },
-    "endTime": { "type": "string" },
+    "startTime": { "type": "string", "description": "RFC3339 or Unix ns." },
+    "endTime": { "type": "string", "description": "RFC3339 or Unix ns." },
     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
     "errorsOnly": { "type": "boolean", "description": "When true, filter Recent traces to traces containing error spans." }
   }

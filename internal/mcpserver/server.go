@@ -290,7 +290,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
-		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (errorsOnly: true), error logs, metrics (metricRef), and evals (runId).",
+		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (traceId, optional errorsOnly), error logs, metrics (metricRef), and evals (runId).",
 		InputSchema: discoverTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments, clientSupportsMCPApps(req.Session.InitializeParams())), nil
@@ -299,7 +299,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "One read-only DuckDB query (SELECT, SHOW, DESCRIBE). Core columns: spans(trace_id, span_id, parent_span_id, service_name, name, start_time, end_time, status_code, attributes) (status_code: 0 Unset, 1 Ok, 2 Error), logs(id, timestamp, trace_id, span_id, service_name, severity_text, body, attributes), metrics(id, name, unit, metric_type, aggregation_temporality, service_name), metric_series(id, metric_id, attributes) (no service_name, join metrics), metric_datapoints(metric_id, series_id, timestamp, double_value, int_value, count, sum, bucket_counts, explicit_bounds, attributes) (scalar: coalesce(double_value, int_value::double)). Also: events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes (DESCRIBE <table> for columns). Use metric counters (lag() per series for aggregation_temporality = 2) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns(timestamptz '...')::ubigint, to_timestamp(ts / 1e9). See otel://guide.",
+		Description: "One read-only DuckDB query (SELECT, WITH...SELECT, SHOW, DESCRIBE; default limit 25, max 500, 10s, 64 KiB cap, 2 KiB/cell). Core: spans(trace_id, span_id, parent_span_id, service_name, name, start_time, end_time, status_code, attributes) (status_code: 0 Unset, 1 Ok, 2 Error), logs(id, timestamp, trace_id, span_id, service_name, severity_text, body, attributes), metrics(id, name, unit, metric_type, aggregation_temporality, service_name), metric_series(id, metric_id, attributes) (no service_name, join metrics), metric_datapoints(metric_id, series_id, timestamp, double_value, int_value, count, sum, bucket_counts, explicit_bounds, attributes) (scalar: coalesce(double_value, int_value::double)). Also: events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes (DESCRIBE <table>). Use counters (lag() per series for cumulative monotonic sums) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns(timestamptz '...')::ubigint, to_timestamp(ts / 1e9). See otel://guide.",
 		InputSchema: queryTelemetryInputSchema,
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleQueryTelemetry(ctx, ds, req.Params.Arguments, cfg.queryTimeout, cfg.maxQueryBytes), nil
@@ -308,7 +308,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDraw,
 		Title:       "Draw Telemetry",
-		Description: "Render DuckDB-backed visuals from exact IDs (never raw numbers). Kinds(ref): overview_bubble(signal,serviceName?,startTime?,endTime?), service_map(serviceName?,maxNodes?), trace_waterfall(traceId,includeLogs?), metric_chart(metricRef,seriesRefs?), eval_pareto(datasets?,runIds?), eval_run_tree(baseRunId,compareRunIds?), eval_step_chart(runIds,caseId). See otel://ir-guide.",
+		Description: "Render DuckDB-backed visuals from stored IDs and filters, never inline datapoints. Kinds and required ref: overview_bubble(signal: home|traces|logs|metrics), service_map(ref: {}), trace_waterfall(traceId), metric_chart(metricRef), eval_pareto(ref: {}), eval_run_tree(baseRunId), eval_step_chart(runIds, caseId). See otel://ir-guide for optional filters, overlays, and examples.",
 		InputSchema: illustrateInputSchema,
 		Meta: mcp.Meta{
 			"ui": map[string]any{

@@ -690,9 +690,13 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	assert.Nil(t, byName[ToolDraw].OutputSchema)
 	illustrateSchemaRaw, err := json.Marshal(byName[ToolDraw].InputSchema)
 	require.NoError(t, err)
-	assert.Contains(t, string(illustrateSchemaRaw), `"focusSpanId"`)
+	assert.Contains(t, string(illustrateSchemaRaw), "focusSpanId")
 	assert.Contains(t, string(illustrateSchemaRaw), "crops the waterfall")
 	assert.Contains(t, string(illustrateSchemaRaw), "highlightSpanIds")
+	var drawSchema map[string]any
+	require.NoError(t, json.Unmarshal(illustrateSchemaRaw, &drawSchema))
+	overlaySchema := drawSchema["properties"].(map[string]any)["blocks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)["overlay"].(map[string]any)
+	assert.NotContains(t, overlaySchema, "properties", "overlay should use description guidance rather than a one-off focusSpanId property")
 
 	for _, uri := range []string{GuideResourceURI, IRGuideResourceURI} {
 		res, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
@@ -923,6 +927,7 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 			stubKey("query", map[string]any{"sql": "select * from spans where start_time >= '2026-10-02T08:00:00Z'", "limit": uint64(25)}): errors.New("Conversion Error: Could not convert string '2026-10-02T08:00:00Z' to UINT64"),
 			stubKey("query", map[string]any{"sql": "select 1; select 2", "limit": uint64(25)}):                                             errors.New("Parser Error: Cannot execute multiple statements"),
 			stubKey("query", map[string]any{"sql": "select * from nope", "limit": uint64(25)}):                                             errors.New("Catalog Error: Table with name nope does not exist!"),
+			stubKey("query", map[string]any{"sql": "select * from spans where span_id = '0123456789abcdef'", "limit": uint64(25)}):         errors.New("Conversion Error: Could not convert string '0123456789abcdef' to UINT64"),
 		},
 	}
 
@@ -995,6 +1000,11 @@ func TestQueryTelemetryFormattingBoundsAndHints(t *testing.T) {
 			name: "missing table hint lists core and eval tables",
 			sql:  "select * from nope",
 			want: []string{"spans, logs, metrics", "eval_experiments, eval_cases, eval_results, eval_grades, eval_steps", "otel://guide"},
+		},
+		{
+			name: "span_id hex conversion hint",
+			sql:  "select * from spans where span_id = '0123456789abcdef'",
+			want: []string{"span_id_wire(span_id)", "otel://guide"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

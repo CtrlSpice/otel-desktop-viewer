@@ -44,8 +44,8 @@ const (
 
 const (
 	querySchemaGuideSuffix = "Read resource otel://guide for schema helpers."
-	discoverNextLine       = "Next: call query_telemetry for read-only DuckDB SQL (see otel://guide) or draw_telemetry to render visuals."
-	discoverNextLineNoUI   = "Next: call query_telemetry for read-only DuckDB SQL (see otel://guide)."
+	discoverNextLine       = "Next: when you need deeper filters, details, or calculations, call query_telemetry (see otel://guide) or draw_telemetry for visuals."
+	discoverNextLineNoUI   = "Next: when you need deeper filters, details, or calculations, call query_telemetry (see otel://guide)."
 )
 
 type queryColumn struct {
@@ -1312,6 +1312,11 @@ func queryToolErrorHint(statement string, err error) string {
 	}
 	if isTimestampMismatchError(statement, msg) {
 		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint. " + querySchemaGuideSuffix
+	}
+	lower := strings.ToLower(statement)
+	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "to UINT64") &&
+		(strings.Contains(lower, "span_id") || strings.Contains(lower, "parent_span_id")) {
+		return "Hint: span_id and parent_span_id are ubigint. Filter 16-hex IDs with span_id_wire(span_id) = '<16-hex>'. " + querySchemaGuideSuffix
 	}
 	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "Could not convert string") &&
 		(!strings.Contains(msg, "to UINT64") || strings.Contains(strings.ToLower(statement), "otel_value_text")) {

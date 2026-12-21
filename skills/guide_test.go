@@ -73,4 +73,10 @@ func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
 	assert.NotContains(t, noUI, "otel://ir-guide")
 	assert.NotContains(t, noUI, "\u2014")
 	assert.NotContains(t, noUI, ";")
+
+	irGuide := MCPIRGuide()
+	assert.NotEmpty(t, irGuide)
+	assert.NotContains(t, irGuide, "otel-desktop-viewer ")
+	assert.NotContains(t, irGuide, "\u2014")
+	assert.NotContains(t, irGuide, ";")
 }

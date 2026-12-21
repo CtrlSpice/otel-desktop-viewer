@@ -33,22 +33,23 @@ Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by c
 
 | Table | Timestamp | Joins and gotchas |
 | --- | --- | --- |
-| `spans` | `start_time`, `end_time` | Duration `end_time - start_time` (ns). `status_code`: `0` Unset, `1` Ok, `2` Error. |
-| `logs` | `timestamp` | Join `trace_id`, `span_id`. `body` is `VARIANT`. |
-| `metrics` | none | Descriptor (`id`, `name`, `unit`, `metric_type`, `aggregation_temporality`, `service_name`). |
+| `spans` | `start_time`, `end_time` | Duration `end_time - start_time` (ns). `status_code`: `0` Unset, `1` Ok, `2` Error. `trace_id` auto-renders hex only when aliased `trace_id` (use `trace_id_wire`/`span_id_wire`). |
+| `logs` | `coalesce(nullif(timestamp, 0), observed_timestamp)` | `severity_number >= 17` is Error. Filter `trace_id` directly on `logs` to keep spanless logs. `body` is `VARIANT`. |
+| `metrics` | none | Descriptor (`id`, `name`, `unit`, `metric_type`, `aggregation_temporality`, `is_monotonic`, `service_name`). |
 | `metric_series` | none | Join `metric_id = metrics.id` (no `service_name`). |
-| `metric_datapoints` | `timestamp` | Join `series_id = metric_series.id`, `metric_id = metrics.id`. Scalar: `coalesce(double_value, int_value::double)`. Hist: `count`, `sum`, `bucket_counts`, `explicit_bounds`. |
+| `metric_datapoints` | `timestamp` | Join `series_id = metric_series.id`, `metric_id = metrics.id`. Scalar: `coalesce(double_value, int_value::double)`. Hist: `count`, `sum`, `bucket_counts`, `explicit_bounds`. ExpHist: `scale`, `zero_count`, `positive_bucket_offset`, `positive_bucket_counts`. |
 
 | Helper | Use when |
 | --- | --- |
 | `epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint` | SQL timestamp bounds |
 | `to_timestamp(ts / 1e9)` | Readable UTC from ns `ubigint` |
-| `otel_value_text(attributes['key'])` | Read attributes or `logs.body` |
-| `json_keys(attributes::json)` | List attribute keys |
+| `trace_id_wire(trace_id)` / `span_id_wire(span_id)` | Wire hex for `SELECT`, visuals, and 16-hex `WHERE` filters |
+| `otel_value_text(attributes['key'])` | Read record attributes, `resource.attributes['key']`, or `logs.body` |
+| `json_keys(attributes::json)` | List keys on map/object columns (check `otel_value_kind(col) = 'map'` on mixed `eval_*` values) |
 | `otel_value_json(col)` / `otel_value_kind(col)` | Nested OTel types or kind |
 | `try_cast(otel_value_text(col) as double)` | Safe numeric cast |
 
-For cumulative counters (`aggregation_temporality = 2`), use `lag()` per series (handling resets) rather than summing raw values. Use `quantile_cont` (not `approx_quantile`) for exact SQL percentiles.
+For monotonic cumulative counters (`metric_type = 'Sum'`, `aggregation_temporality = 2`, `is_monotonic = true`), run `lag()` per `series_id` before filtering the outer window so boundary deltas stay intact, and treat `val < prev` as a reset. Delta counters (`aggregation_temporality = 1`) use `sum(val)`. For histograms, diff cumulative `bucket_counts`/`sum`/`count` per `series_id` (`sum / count` is the mean, `ExponentialHistogram` leaves `bucket_counts` null and uses `positive_bucket_counts`). Use `quantile_cont` (not `approx_quantile`) only on unbucketed scalar rows (`spans`, `eval_results`), never `quantile_cont(sum / count)`.
 
 ### Record lookup by attribute value
 
