@@ -733,7 +733,18 @@ func TestMCPStreamableHTTPHeadlessAndUISessions(t *testing.T) {
 	for _, tool := range headlessTools.Tools {
 		headlessToolNames = append(headlessToolNames, tool.Name)
 	}
-	assert.ElementsMatch(t, []string{mcpserver.ToolDiscover, mcpserver.ToolQuery}, headlessToolNames)
+	assert.ElementsMatch(t, []string{
+		mcpserver.ToolDiscover,
+		mcpserver.ToolSearchTraces,
+		mcpserver.ToolGetTrace,
+		mcpserver.ToolSearchLogs,
+		mcpserver.ToolGetLog,
+		mcpserver.ToolSearchMetrics,
+		mcpserver.ToolGetMetric,
+		mcpserver.ToolSearchEvals,
+		mcpserver.ToolGetEval,
+		mcpserver.ToolQuery,
+	}, headlessToolNames)
 
 	headlessResources, err := headlessSession.ListResources(ctx, nil)
 	require.NoError(t, err)
