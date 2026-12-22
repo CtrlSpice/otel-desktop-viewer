@@ -329,6 +329,24 @@ func TestQueryErrorHintPriority(t *testing.T) {
 			msg:       `Binder Error: Referenced column "duration" not found in FROM clause!`,
 			want:      hintBinder,
 		},
+		{
+			name:      "WITHIN GROUP syntax error suggests quantile_cont",
+			statement: "select quantile_cont(0.95) within group (order by dur) from logs",
+			msg:       `Parser Error: syntax error at or near "within"`,
+			want:      "Hint: DuckDB uses quantile_cont(expr, 0.95) instead of WITHIN GROUP (do not use approx_quantile for exact quantiles).",
+		},
+		{
+			name:      "metric_series service_name binder error suggests metrics join",
+			statement: "select * from metric_series where service_name = 'api'",
+			msg:       `Binder Error: Referenced column "service_name" not found in FROM clause!`,
+			want:      "Hint: metric_series has no service_name column. Join metrics m on m.id = metric_series.metric_id.",
+		},
+		{
+			name:      "epoch_ns overload error emits timestamp hint",
+			statement: "select epoch_ns('2026-10-19T18:00:00Z')",
+			msg:       `Binder Error: Could not choose a best candidate function for the function call "epoch_ns(STRING_LITERAL)".`,
+			want:      hintTimestamp,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, queryErrorHint(tc.statement, errMsg(tc.msg)))

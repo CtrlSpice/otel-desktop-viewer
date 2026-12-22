@@ -312,6 +312,9 @@ func queryErrorHint(statement string, err error) string {
 		(strings.Contains(msg, "Expected a single SELECT statement") && hasMultipleSQLStatements(statement)) {
 		return "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 	}
+	if strings.Contains(strings.ToLower(statement), "within group") || strings.Contains(msg, "WITHIN GROUP") {
+		return "Hint: DuckDB uses quantile_cont(expr, 0.95) instead of WITHIN GROUP (do not use approx_quantile for exact quantiles)."
+	}
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
 		return "Hint: tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes."
 	}
@@ -338,6 +341,9 @@ func queryErrorHint(statement string, err error) string {
 	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "Could not convert string") &&
 		(!strings.Contains(msg, "to UINT64") || strings.Contains(strings.ToLower(statement), "otel_value_text")) {
 		return "Hint: use try_cast(otel_value_text(col) as double) or bigint so empty or non-numeric values return null instead of failing."
+	}
+	if strings.Contains(msg, "Binder Error:") && strings.Contains(msg, "service_name") && strings.Contains(strings.ToLower(statement), "metric_series") {
+		return "Hint: metric_series has no service_name column. Join metrics m on m.id = metric_series.metric_id."
 	}
 	if strings.Contains(msg, "Binder Error:") &&
 		(strings.Contains(msg, "not found") || strings.Contains(msg, "does not have a column")) {
@@ -416,6 +422,9 @@ func hasMultipleSQLStatements(statement string) bool {
 }
 
 func isTimestampMismatchError(statement, msg string) bool {
+	if strings.Contains(msg, "epoch_ns(") {
+		return true
+	}
 	if strings.Contains(msg, "Epoch seconds out of range for TIMESTAMP") {
 		return true
 	}

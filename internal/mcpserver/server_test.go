@@ -2387,6 +2387,42 @@ func TestAllToolsDeclareReadOnlyAnnotations(t *testing.T) {
 	}
 }
 
+func TestQueryToolErrorHint(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+		msg       string
+		want      string
+	}{
+		{
+			name:      "WITHIN GROUP syntax error suggests quantile_cont",
+			statement: "select quantile_cont(0.95) within group (order by dur) from logs",
+			msg:       `Parser Error: syntax error at or near "within"`,
+			want:      "Hint: DuckDB uses quantile_cont(expr, 0.95) instead of WITHIN GROUP (do not use approx_quantile for exact quantiles). " + querySchemaGuideSuffix,
+		},
+		{
+			name:      "metric_series service_name binder error suggests metrics join",
+			statement: "select * from metric_series where service_name = 'api'",
+			msg:       `Binder Error: Referenced column "service_name" not found in FROM clause!`,
+			want:      "Hint: metric_series has no service_name column. Join metrics m on m.id = metric_series.metric_id. " + querySchemaGuideSuffix,
+		},
+		{
+			name:      "epoch_ns overload error emits timestamp hint",
+			statement: "select epoch_ns('2026-10-19T18:00:00Z')",
+			msg:       `Binder Error: Could not choose a best candidate function for the function call "epoch_ns(STRING_LITERAL)".`,
+			want:      "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint. " + querySchemaGuideSuffix,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, queryToolErrorHint(tc.statement, errString(tc.msg)))
+		})
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(v)
