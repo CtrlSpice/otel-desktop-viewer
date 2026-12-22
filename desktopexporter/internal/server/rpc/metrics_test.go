@@ -705,4 +705,34 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		assert.Contains(t, parsed.Peaks.MaxQuantiles, "0.99")
 		assert.NotEmpty(t, parsed.Peaks.MaxQuantiles["0.95"].BucketStart)
 	})
+
+	t.Run("datapoint service.name takes precedence over descriptor service", func(t *testing.T) {
+		handler := setupHandlerWithData(t)
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "gateway")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("upstream.calls")
+		sum := m.SetEmptySum()
+		sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		sum.SetIsMonotonic(true)
+		dp := sum.DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(7)
+		dp.Attributes().PutStr("service.name", "upstream")
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, md)
+		}))
+
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "upstream.calls",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		require.Len(t, parsed.Groups, 1)
+		assert.Equal(t, "upstream", parsed.Groups[0].Values["service"])
+	})
 }

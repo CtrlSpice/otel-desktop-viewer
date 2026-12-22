@@ -317,8 +317,18 @@ func TestParseSearchEvalsAndGetEvalMatrices(t *testing.T) {
 		res := handleSearchEvals(context.Background(), ds, json.RawMessage(`{"kind":"tags","limit":1}`), defaultMaxQueryBytes)
 		require.False(t, res.IsError)
 		text := textFromCallResult(t, res)
+		assert.Contains(t, text, "LOCAL TAGS (showing 1 of 2)")
+		assert.Contains(t, text, "up to 200")
+		assert.NotContains(t, text, "WHERE")
 		assert.Contains(t, text, "alpha")
 		assert.NotContains(t, text, "beta")
+	})
+
+	t.Run("get_eval invalid runIds uses get_eval hint", func(t *testing.T) {
+		_, err := parseGetEvalRequest(json.RawMessage(`{"runIds":["not-a-uuid"]}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stepId")
+		assert.NotContains(t, err.Error(), `"kind": "runs"`)
 	})
 
 	t.Run("search_evals resolveWindow error keeps Hint", func(t *testing.T) {

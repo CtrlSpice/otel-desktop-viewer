@@ -243,15 +243,21 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
-	if truncated {
-		b.WriteString("\nTip: pass countOnly: true or groupBy: [\"<attr>\"] for exact counts.")
-	} else if len(rows) > 0 {
+	tableText, byteCapped := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes, maxSearchLimit)
+	b.WriteString(tableText)
+	if !truncated && len(rows) > 0 {
 		noun := "logs"
 		if len(rows) == 1 {
 			noun = "log"
 		}
 		fmt.Fprintf(&b, "\n\nMatched: %d %s", len(rows), noun)
+	}
+	if truncated || byteCapped {
+		sep := "\n"
+		if !truncated && len(rows) > 0 {
+			sep = "\n\n"
+		}
+		b.WriteString(sep + `Tip: pass countOnly: true or groupBy: ["<attr>"] for exact counts.`)
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }

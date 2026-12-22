@@ -28,7 +28,7 @@ func TestSearchAndGetMetricsTools(t *testing.T) {
 			stubKey("searchMetricSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
-				"limit":     25,
+				"limit":     26,
 				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_request_duration_seconds"),
 			}): json.RawMessage(`[
 				{"metricRef": "` + metricRef + `", "name": "http_request_duration_seconds", "unit": "s", "metricType": "Histogram", "serviceName": "user-service"}
@@ -87,7 +87,11 @@ func TestSearchAndGetMetricsTools(t *testing.T) {
 	assert.NotContains(t, catText, "METRIC "+metricRef+" | METRIC ")
 	assert.Contains(t, catText, seriesRef)
 
-	catWinRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"metricRef": metricRef, "mode": "metadata", "allTime": true}), defaultMaxQueryBytes)
+	catAllRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"metricRef": metricRef, "mode": "metadata", "allTime": true}), defaultMaxQueryBytes)
+	require.False(t, catAllRes.IsError)
+	assert.NotContains(t, textFromCallResult(t, catAllRes), "series metadata spans all stored time")
+
+	catWinRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"metricRef": metricRef, "mode": "metadata", "startTime": "2026-10-02T09:00:00Z"}), defaultMaxQueryBytes)
 	require.False(t, catWinRes.IsError)
 	assert.Contains(t, textFromCallResult(t, catWinRes), "series metadata spans all stored time")
 
@@ -111,7 +115,7 @@ func TestGetMetricCrossServiceAndGroupBy(t *testing.T) {
 			stubKey("searchMetricSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
-				"limit":     25,
+				"limit":     26,
 				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_requests_total"),
 			}): json.RawMessage(`[
 				{"metricRef": "` + refA + `", "name": "http_requests_total", "metricType": "Sum", "serviceName": "api"},
@@ -164,7 +168,7 @@ func TestGetMetricMultiServiceSeriesMode(t *testing.T) {
 			stubKey("searchMetricSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
-				"limit":     25,
+				"limit":     26,
 				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_requests_total"),
 			}): json.RawMessage(`[
 				{"metricRef": "` + refA + `", "name": "http_requests_total", "metricType": "Sum", "serviceName": "api"},
@@ -217,8 +221,18 @@ func TestParseMetricToolRequestMatrix(t *testing.T) {
 			name: "metadata allows time window fields",
 			args: map[string]any{"name": "http_requests_total", "mode": "metadata", "startTime": "2026-10-19T12:00:00Z", "endTime": "2026-10-20T00:00:00Z"},
 			check: func(t *testing.T, req metricToolRequest) {
-				_, ok := req.(metricMetadataRequest)
-				assert.True(t, ok)
+				m, ok := req.(metricMetadataRequest)
+				require.True(t, ok)
+				assert.True(t, m.HasTimeFilter)
+			},
+		},
+		{
+			name: "metadata allTime does not mark narrowing time filter",
+			args: map[string]any{"name": "http_requests_total", "mode": "metadata", "allTime": true},
+			check: func(t *testing.T, req metricToolRequest) {
+				m, ok := req.(metricMetadataRequest)
+				require.True(t, ok)
+				assert.False(t, m.HasTimeFilter)
 			},
 		},
 		{
@@ -377,7 +391,7 @@ func TestSearchMetricsMultiServiceTipAndSummaryHeaderAndAbsentHint(t *testing.T)
 			stubKey("searchMetricSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
-				"limit":     25,
+				"limit":     26,
 				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_requests_total"),
 			}): json.RawMessage(`[
 				{"metricRef": "` + refA + `", "name": "http_requests_total", "metricType": "Sum", "serviceName": "api"},

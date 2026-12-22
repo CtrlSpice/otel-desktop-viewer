@@ -81,7 +81,11 @@ func fetchDiscoverServiceRecords(ctx context.Context, ds DataSource, startStr, e
 }
 
 func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, signals map[string]bool, signalsFiltered bool, limit int) *mcp.CallToolResult {
-	services, err := fetchDiscoverServiceRecords(ctx, ds, win.StartStr, win.EndStr, serviceName, limit)
+	fetchLimit := max(limit, 50)
+	if signalsFiltered {
+		fetchLimit = int(maxQueryLimit)
+	}
+	services, err := fetchDiscoverServiceRecords(ctx, ds, win.StartStr, win.EndStr, serviceName, fetchLimit)
 	if err != nil {
 		return toolError(fmt.Sprintf("discover_telemetry services failed: %v", err))
 	}

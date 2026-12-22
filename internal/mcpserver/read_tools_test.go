@@ -561,6 +561,7 @@ func TestEmptyQueryRecoveryHintEpochNs(t *testing.T) {
 	ds := &stubDataSource{
 		rpc: map[string]json.RawMessage{
 			stubKey("getStats", []any{}): json.RawMessage(`{
+				"traces": {"spanCount": 5, "lastReceived": "1792400000000000000"},
 				"logs": {"logCount": 12, "lastReceived": "1792454386000000000"}
 			}`),
 		},
@@ -569,8 +570,22 @@ func TestEmptyQueryRecoveryHintEpochNs(t *testing.T) {
 	assert.Contains(t, hintRaw, "epoch_ns('2026-10-19T23:59:46Z')")
 	assert.Contains(t, hintRaw, "hand-computed Unix nanoseconds")
 
-	hintEpoch := emptyQueryRecoveryHint(ctx, ds, "select count(*) from logs where timestamp >= epoch_ns('2026-10-19T18:00:00Z')")
+	hintSpans := emptyQueryRecoveryHint(ctx, ds, "select count(*) from spans where start_time >= 1760875200000000000")
+	assert.Contains(t, hintSpans, "epoch_ns('2026-10-19T08:53:20Z')")
+
+	hintEpoch := emptyQueryRecoveryHint(ctx, ds, "select count(*) from logs where timestamp >= epoch_ns ('2026-10-19T18:00:00Z')")
 	assert.NotContains(t, hintEpoch, "hand-computed Unix nanoseconds")
+
+	hintProjOnly := emptyQueryRecoveryHint(ctx, ds, "select timestamp from logs where service_name = 'missing'")
+	assert.NotContains(t, hintProjOnly, "hand-computed Unix nanoseconds")
+
+	evalOnlyDS := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("getStats", []any{}): json.RawMessage(`{"evals": {"runCount": 2}}`),
+		},
+	}
+	hintEvalOnly := emptyQueryRecoveryHint(ctx, evalOnlyDS, "select * from logs where timestamp >= 123")
+	assert.NotContains(t, hintEvalOnly, "epoch_ns(")
 }
 
 func TestParseDiscoverToolRequestMatrix(t *testing.T) {
@@ -599,6 +614,11 @@ func TestParseDiscoverToolRequestMatrix(t *testing.T) {
 			name:    "connections rejects signals",
 			args:    map[string]any{"kind": "connections", "signals": []string{"logs"}},
 			wantErr: `connections are derived from trace spans only and do not accept signals`,
+		},
+		{
+			name:    "services rejects evals signal",
+			args:    map[string]any{"kind": "services", "signals": []string{"evals"}},
+			wantErr: `services cover traces, logs, and metrics only`,
 		},
 		{
 			name:    "attributeKeys rejects invalid signal at boundary",

@@ -169,7 +169,11 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 		}
 		row := []any{s.TraceID, svc, root, startText, durText, int64(s.SpanCount), int64(s.ErrorCount)}
 		if hasErrorServices {
-			if errSvcs := errorServices[strings.ToLower(strings.TrimSpace(s.TraceID))]; errSvcs != "" {
+			key := strings.ToLower(strings.TrimSpace(s.TraceID))
+			if norm, err := normalizeHexID(s.TraceID, 32); err == nil {
+				key = norm
+			}
+			if errSvcs := errorServices[key]; errSvcs != "" {
 				row = append(row, errSvcs)
 			} else {
 				row = append(row, nil)
@@ -227,7 +231,9 @@ func fetchTraceErrorServices(ctx context.Context, ds DataSource, traceIDs []stri
 		"select trace_id_wire(trace_id) as trace_id, string_agg(distinct coalesce(nullif(service_name, ''), '(unknown)'), ', ' order by coalesce(nullif(service_name, ''), '(unknown)')) as error_services from spans where status_code = 2 and trace_id in (%s) group by trace_id",
 		strings.Join(literals, ", "),
 	)
-	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+	qCtx, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
+	defer cancel()
+	raw, err := ds.CallRPC(qCtx, "query", map[string]any{
 		"sql":   sqlText,
 		"limit": len(validIDs),
 	})
@@ -240,7 +246,7 @@ func fetchTraceErrorServices(ctx context.Context, ds DataSource, traceIDs []stri
 	}
 	out := make(map[string]string, len(result.Rows))
 	for _, row := range result.Rows {
-		if len(row) < 2 {
+		if len(row) < 2 || row[0] == nil || row[1] == nil {
 			continue
 		}
 		tID := strings.ToLower(strings.TrimSpace(formatQueryValue(row[0])))
@@ -373,7 +379,7 @@ func fetchTraceOverview(ctx context.Context, ds DataSource, traceID string, maxB
 		res.Trace.TraceID, res.Trace.SpanCount, res.Trace.LogCount, startRFC, fmtNs(res.Trace.DurationNs))
 	b.WriteString("\nSPANS\n")
 	b.WriteString(formatQueryTableWithLimit(queryResult{
-		Columns: []queryColumn{{Name: "spanId"}, {Name: "parentSpanId"}, {Name: "service"}, {Name: "name"}, {Name: "status"}, {Name: "startOffset"}, {Name: "duration"}, {Name: "selfDuration"}},
+		Columns: []queryColumn{{Name: "spanId"}, {Name: "parentSpanId"}, {Name: "service"}, {Name: "name"}, {Name: "statusCode"}, {Name: "startOffset"}, {Name: "duration"}, {Name: "selfDuration"}},
 		Rows:    spanRows,
 	}, maxBytes))
 	if len(logRows) > 0 {

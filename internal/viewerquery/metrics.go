@@ -101,11 +101,19 @@ func GroupMetricSeriesWithResource(series []MetricSeriesEntry, resourceAttrs map
 		parts := make([]string, len(keys))
 		for i, key := range keys {
 			val, ok := entry.Attrs[key]
-			if (!ok || (absentOnEmpty && val == "")) && (key == "service" || key == "service.name") && len(resourceAttrs) > 0 {
-				if rv, rok := resourceAttrs["service"]; rok && (!absentOnEmpty || rv != "") {
-					val, ok = rv, true
-				} else if rv, rok := resourceAttrs["service.name"]; rok && (!absentOnEmpty || rv != "") {
-					val, ok = rv, true
+			if (!ok || (absentOnEmpty && val == "")) && (key == "service" || key == "service.name") {
+				altKey := "service.name"
+				if key == "service.name" {
+					altKey = "service"
+				}
+				if av, aok := entry.Attrs[altKey]; aok && (!absentOnEmpty || av != "") {
+					val, ok = av, true
+				} else if len(resourceAttrs) > 0 {
+					if rv, rok := resourceAttrs["service"]; rok && (!absentOnEmpty || rv != "") {
+						val, ok = rv, true
+					} else if rv, rok := resourceAttrs["service.name"]; rok && (!absentOnEmpty || rv != "") {
+						val, ok = rv, true
+					}
 				}
 			}
 			if !ok || (absentOnEmpty && val == "") {
@@ -165,9 +173,6 @@ func NormalizeMetricGroupByKey(raw string) string {
 // NormalizeMetricGroupByKeys trims, normalizes service aliases, rejects empty keys,
 // deduplicates preserving order, and enforces maxKeys when maxKeys > 0.
 func NormalizeMetricGroupByKeys(raw []string, maxKeys int) ([]string, error) {
-	if maxKeys > 0 && len(raw) > maxKeys {
-		return nil, fmt.Errorf("groupBy supports at most %d keys (got %d)", maxKeys, len(raw))
-	}
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]bool, len(raw))
 	for _, item := range raw {
@@ -179,6 +184,9 @@ func NormalizeMetricGroupByKeys(raw []string, maxKeys int) ([]string, error) {
 			seen[key] = true
 			out = append(out, key)
 		}
+	}
+	if maxKeys > 0 && len(out) > maxKeys {
+		return nil, fmt.Errorf("groupBy supports at most %d keys (got %d)", maxKeys, len(out))
 	}
 	return out, nil
 }

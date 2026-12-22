@@ -111,10 +111,43 @@ func TestSearchAndGetTracesTools(t *testing.T) {
 	assert.Contains(t, fallbackText, "rootService")
 	assert.NotContains(t, fallbackText, "errorServices")
 
+	// Hyphenated traceId matches normalized errorServices, and nil cells are skipped.
+	dsHyphen := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("searchTraceSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+				"query":     expectedQuery,
+			}): json.RawMessage(`[
+				{"traceId": "00000000-0000-0000-0000-0000000000a1", "rootSpan": {"serviceName": "checkout", "name": "POST /api/orders"}, "startTime": "1790935200000000000", "durationNs": "750000000", "spanCount": 4, "errorCount": 1, "matchedSpans": 2}
+			]`),
+			stubKey("query", map[string]any{
+				"sql":   "select trace_id_wire(trace_id) as trace_id, string_agg(distinct coalesce(nullif(service_name, ''), '(unknown)'), ', ' order by coalesce(nullif(service_name, ''), '(unknown)')) as error_services from spans where status_code = 2 and trace_id in ('" + traceID + "'::uuid) group by trace_id",
+				"limit": 1,
+			}): json.RawMessage(`{
+				"columns": [{"name": "trace_id", "type": "VARCHAR"}, {"name": "error_services", "type": "VARCHAR"}],
+				"rows": [["` + traceID + `", "billing"], ["` + traceID + `", null]],
+				"truncated": false
+			}`),
+		},
+	}
+	hyphenRes := handleSearchTraces(ctx, dsHyphen, mustJSON(t, map[string]any{
+		"serviceName": "checkout",
+		"status":      "Error",
+		"minDuration": "500ms",
+		"where":       []string{"http.route=/api/orders"},
+		"allTime":     true,
+	}), defaultMaxQueryBytes)
+	assert.False(t, hyphenRes.IsError)
+	hyphenText := textFromCallResult(t, hyphenRes)
+	assert.Contains(t, hyphenText, "billing")
+	assert.NotContains(t, hyphenText, "null")
+
 	ovRes := handleGetTrace(ctx, ds, mustJSON(t, map[string]any{"traceId": traceID}), defaultMaxQueryBytes)
 	assert.False(t, ovRes.IsError)
 	ovText := textFromCallResult(t, ovRes)
-	assert.Contains(t, ovText, "status")
+	assert.Contains(t, ovText, "statusCode")
 	assert.Contains(t, ovText, "Error")
 	assert.Contains(t, ovText, "250 ms")
 	assert.Contains(t, ovText, "TRACE LOGS")
@@ -143,6 +176,15 @@ func TestSearchAndGetLogsTools(t *testing.T) {
 	)
 	ds := &stubDataSource{
 		rpc: map[string]json.RawMessage{
+			stubKey("searchLogSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     3,
+				"query":     buildFieldCondition("mcp-trace-id", "traceId", "=", traceID),
+			}): json.RawMessage(`[
+				{"logRef": "` + logRef + `", "timestamp": "1790935200000000000", "severityText": "ERROR", "severityNumber": 17, "serviceName": "checkout", "bodyPreview": "boom"},
+				{"logRef": "22222222-2222-2222-2222-222222222222", "timestamp": "1790935201000000000", "severityText": "INFO", "severityNumber": 9, "serviceName": "checkout", "bodyPreview": "later"}
+			]`),
 			stubKey("searchLogSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
@@ -201,7 +243,16 @@ func TestSearchAndGetLogsTools(t *testing.T) {
 	require.False(t, truncRes.IsError)
 	truncText := textFromCallResult(t, truncRes)
 	assert.Contains(t, truncText, `countOnly: true or groupBy: ["<attr>"]`)
+	assert.Contains(t, truncText, "up to 200")
+	assert.NotContains(t, truncText, "WHERE")
 	assert.NotContains(t, truncText, "Matched:")
+
+	byteCapRes := handleSearchLogs(ctx, ds, mustJSON(t, map[string]any{"traceId": traceID, "limit": 2}), 250)
+	require.False(t, byteCapRes.IsError)
+	byteCapText := textFromCallResult(t, byteCapRes)
+	assert.Contains(t, byteCapText, "byte response cap")
+	assert.Contains(t, byteCapText, `countOnly: true or groupBy: ["<attr>"]`)
+	assert.Contains(t, byteCapText, "Matched: 2 logs")
 
 	aggRes := handleSearchLogs(ctx, ds, mustJSON(t, map[string]any{
 		"severity": "error",

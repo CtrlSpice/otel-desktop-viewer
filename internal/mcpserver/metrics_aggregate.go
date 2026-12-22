@@ -131,9 +131,13 @@ func runMCPCrossServiceMetric(
 		fmt.Fprintf(&b, "\n\nPEAKS: %s", string(encoded))
 	}
 	if absentKeys := findAbsentGroupByKeys(resp.GroupBy, resp.Groups); len(absentKeys) > 0 {
-		availKeys := lookupMetricDatapointKeys(ctx, ds, matches, absentKeys)
+		availKeys, partial := lookupMetricDatapointKeys(ctx, ds, matches, absentKeys)
 		if len(availKeys) > 0 {
-			fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes. Available keys: %s.", strings.Join(absentKeys, ", "), strings.Join(availKeys, ", "))
+			suffix := ""
+			if partial {
+				suffix = " (from first 10 descriptors)"
+			}
+			fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes. Available keys%s: %s.", strings.Join(absentKeys, ", "), suffix, strings.Join(availKeys, ", "))
 		} else {
 			fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes.", strings.Join(absentKeys, ", "))
 		}
@@ -167,7 +171,7 @@ func findAbsentGroupByKeys(groupBy []string, groups []struct {
 	return absent
 }
 
-func lookupMetricDatapointKeys(ctx context.Context, ds DataSource, matches []mcpMetricDescriptorMatch, absentKeys []string) []string {
+func lookupMetricDatapointKeys(ctx context.Context, ds DataSource, matches []mcpMetricDescriptorMatch, absentKeys []string) ([]string, bool) {
 	hasNamedService := false
 	for _, m := range matches {
 		if strings.TrimSpace(m.ServiceName) != "" {
@@ -180,6 +184,7 @@ func lookupMetricDatapointKeys(ctx context.Context, ds DataSource, matches []mcp
 		out = append(out, "service")
 	}
 	seen := make(map[string]bool)
+	partial := len(matches) > 10
 	limit := min(len(matches), 10)
 	for _, m := range matches[:limit] {
 		catalog, _, err := fetchMCPMetricCatalog(ctx, ds, m.MetricRef)
@@ -193,14 +198,14 @@ func lookupMetricDatapointKeys(ctx context.Context, ds DataSource, matches []mcp
 		}
 	}
 	if len(seen) == 0 {
-		return out
+		return out, partial
 	}
 	attrs := make([]string, 0, len(seen))
 	for k := range seen {
 		attrs = append(attrs, k)
 	}
 	slices.Sort(attrs)
-	return append(out, attrs...)
+	return append(out, attrs...), partial
 }
 
 func runMCPMetricSummary(

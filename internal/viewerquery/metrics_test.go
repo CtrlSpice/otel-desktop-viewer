@@ -40,7 +40,7 @@ func TestMetricHelpers(t *testing.T) {
 	assert.True(t, HasServiceGroupByKey([]string{"resource.service.name"}))
 	assert.False(t, HasServiceGroupByKey([]string{"status"}))
 
-	normKeys, err := NormalizeMetricGroupByKeys([]string{" service_name ", "service.name", "serviceName", "resource.service.name", "resource.service_name", "status"}, 0)
+	normKeys, err := NormalizeMetricGroupByKeys([]string{" service_name ", "service.name", "serviceName", "resource.service.name", "resource.service_name", "status"}, 5)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"service", "status"}, normKeys)
 
@@ -48,6 +48,12 @@ func TestMetricHelpers(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resGroups, 1)
 	assert.Equal(t, "service=api, status=200", resGroups[0].Label)
+
+	dpSvcSeries := []MetricSeriesEntry{{SeriesRef: "s4", Attrs: map[string]string{"service.name": "upstream"}}}
+	dpSvcGroups, _, err := GroupMetricSeriesWithResource(dpSvcSeries, map[string]string{"service": "api"}, []string{"service"}, true, MaxMetricGroupByGroups)
+	require.NoError(t, err)
+	require.Len(t, dpSvcGroups, 1)
+	assert.Equal(t, "service=upstream", dpSvcGroups[0].Label)
 	_, err = NormalizeMetricGroupByKeys([]string{""}, 5)
 	assert.Error(t, err)
 	_, err = NormalizeMetricGroupByKeys([]string{"a", "b", "c", "d", "e", "f"}, 5)

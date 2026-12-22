@@ -962,6 +962,16 @@ func TestMacros_HistogramQuantile(t *testing.T) {
 			null:  true,
 		},
 		{
+			name:  "unsorted bounds returns null",
+			query: "select histogram_quantile(0.5, [5.0, 1.0], [0, 2, 0])",
+			null:  true,
+		},
+		{
+			name:  "small negative double count returns null",
+			query: "select histogram_quantile(0.5, [1.0, 2.0], [0.0, -0.1, 2.0])",
+			null:  true,
+		},
+		{
 			name:  "empty bounds returns null",
 			query: "select histogram_quantile(0.5, []::double[], [5])",
 			null:  true,

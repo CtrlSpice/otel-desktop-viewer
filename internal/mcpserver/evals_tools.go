@@ -457,13 +457,18 @@ func handleSearchEvalTags(ctx context.Context, ds DataSource, datasets []string,
 		return toolError(fmt.Sprintf("decode search_evals tags result: %v", err))
 	}
 	tagsList := sliceOfMaps(payload["tags"])
-	truncated := limit > 0 && len(tagsList) > limit
+	total := len(tagsList)
+	truncated := limit > 0 && total > limit
 	if truncated {
 		tagsList = tagsList[:limit]
 	}
 	fields := []string{"tag", "scopeKind", "count", "lastUsedAt"}
-	out := fmt.Sprintf("LOCAL TAGS (%d)\n", len(tagsList)) +
-		formatQueryTableWithLimit(mapTableResult(fields, tagsList, truncated), maxBytes)
+	header := fmt.Sprintf("LOCAL TAGS (%d)\n", total)
+	if truncated {
+		header = fmt.Sprintf("LOCAL TAGS (showing %d of %d)\n", len(tagsList), total)
+	}
+	tableText, _ := formatSearchTableWithLimit(mapTableResult(fields, tagsList, truncated), maxBytes, maxSearchLimit)
+	out := header + tableText
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(out, maxBytes)}}}
 }
 
@@ -551,7 +556,7 @@ func parseGetEvalRequest(rawArgs json.RawMessage) (getEvalRequest, error) {
 	}
 	runIDs, err := normalizeUUIDList(args.RunIDs, "runIds", MaxEvalStepChartRunIDs, evalRunIDHint)
 	if err != nil {
-		return nil, fmt.Errorf("%v. Hint: %s", err, searchEvalsArgsHint)
+		return nil, fmt.Errorf("%v. Hint: %s", err, argsHint)
 	}
 
 	if caseID != "" {

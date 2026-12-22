@@ -1040,7 +1040,7 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 
 	// 3. get_trace (traceId + spanId)
 	traceText := callOK(mcpserver.ToolGetTrace, map[string]any{"traceId": traceIDHex})
-	assert.Contains(t, traceText, "status")
+	assert.Contains(t, traceText, "statusCode")
 	assert.Contains(t, traceText, "Error")
 	callOK(mcpserver.ToolGetTrace, map[string]any{"spanId": spanRootHex, "traceId": traceIDHex})
 	callOK(mcpserver.ToolGetTrace, map[string]any{"spanId": spanRootHex})

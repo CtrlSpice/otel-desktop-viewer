@@ -345,6 +345,9 @@ func parseDiscoverToolRequest(rawArgs json.RawMessage) (discoverToolRequest, err
 
 	switch kind {
 	case "services":
+		if len(args.Signals) > 0 && signalsEnabled["evals"] {
+			return nil, fmt.Errorf("services cover traces, logs, and metrics only (not evals). Hint: %s", argsHint)
+		}
 		return discoverServicesRequest{
 			ServiceName:     serviceName,
 			Signals:         signalsEnabled,

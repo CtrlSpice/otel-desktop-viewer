@@ -427,7 +427,9 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 	name := req.metricName()
 	serviceName := req.metricService()
 
+	const maxDescriptorMatches = 25
 	var matches []mcpMetricDescriptorMatch
+	var matchesTruncated bool
 	if ref == "" {
 		var conds []map[string]any
 		if c := buildServiceCondition("searchMetricSummaries", serviceName); c != nil {
@@ -438,7 +440,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 			"startTime": nil,
 			"endTime":   nil,
 			"query":     combineConditions(conds...),
-			"limit":     25,
+			"limit":     maxDescriptorMatches + 1,
 		})
 		if err != nil {
 			return toolError(fmt.Sprintf("get_metric lookup failed: %v", err))
@@ -449,13 +451,17 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		if len(matches) == 0 {
 			return toolError(fmt.Sprintf("metric %q not found. Call search_metrics to list available metrics.", name))
 		}
+		if len(matches) > maxDescriptorMatches {
+			matchesTruncated = true
+			matches = matches[:maxDescriptorMatches]
+		}
 	}
 
 	switch r := req.(type) {
 	case metricMetadataRequest:
 		if ref == "" {
 			if len(matches) > 1 {
-				return runMCPMultiDescriptorMetadataCatalog(ctx, ds, name, matches, r.HasTimeFilter, maxBytes)
+				return runMCPMultiDescriptorMetadataCatalog(ctx, ds, name, matches, matchesTruncated, r.HasTimeFilter, maxBytes)
 			}
 			ref = matches[0].MetricRef
 		}
@@ -468,7 +474,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		}
 		if ref == "" {
 			if len(matches) > 1 {
-				return toolError(formatMultipleMetricMatchesError(name, matches))
+				return toolError(formatMultipleMetricMatchesError(name, matches, matchesTruncated))
 			}
 			ref = matches[0].MetricRef
 		}
@@ -493,7 +499,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 				return runMCPCrossServiceMetric(ctx, ds, r.Name, matches, r.Where, r.GroupBy, win, buckets, r.Quantiles, maxBytes)
 			}
 			if len(matches) > 1 {
-				return toolError(formatMultipleMetricMatchesError(r.Name, matches))
+				return toolError(formatMultipleMetricMatchesError(r.Name, matches, matchesTruncated))
 			}
 			ref = matches[0].MetricRef
 		}
@@ -504,9 +510,13 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 	}
 }
 
-func formatMultipleMetricMatchesError(name string, matches []mcpMetricDescriptorMatch) string {
+func formatMultipleMetricMatchesError(name string, matches []mcpMetricDescriptorMatch, truncated bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Metric %q matched %d descriptors. Pass metricRef or serviceName.\n", name, len(matches))
+	if truncated {
+		fmt.Fprintf(&b, "Metric %q matched more than %d descriptors (showing first %d). Pass metricRef or serviceName.\n", name, len(matches), len(matches))
+	} else {
+		fmt.Fprintf(&b, "Metric %q matched %d descriptors. Pass metricRef or serviceName.\n", name, len(matches))
+	}
 	for _, m := range matches {
 		fmt.Fprintf(&b, "- %s | %s | %s\n", m.MetricRef, m.ServiceName, m.MetricType)
 	}
@@ -682,7 +692,7 @@ func runMCPMetricMetadataCatalog(ctx context.Context, ds DataSource, metricRef s
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
-func runMCPMultiDescriptorMetadataCatalog(ctx context.Context, ds DataSource, name string, matches []mcpMetricDescriptorMatch, hasTimeFilter bool, maxBytes int) *mcp.CallToolResult {
+func runMCPMultiDescriptorMetadataCatalog(ctx context.Context, ds DataSource, name string, matches []mcpMetricDescriptorMatch, truncated, hasTimeFilter bool, maxBytes int) *mcp.CallToolResult {
 	cols := []queryColumn{
 		{Name: "serviceName"},
 		{Name: "metricRef"},
@@ -735,7 +745,11 @@ func runMCPMultiDescriptorMetadataCatalog(ctx context.Context, ds DataSource, na
 		groupExample = fmt.Sprintf(`["service", %q]`, keys[0])
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "METRIC %s (%d descriptors, %d series)\n", name, len(matches), len(rows))
+	if truncated {
+		fmt.Fprintf(&b, "METRIC %s (%d+ descriptors, %d series shown)\n", name, len(matches), len(rows))
+	} else {
+		fmt.Fprintf(&b, "METRIC %s (%d descriptors, %d series)\n", name, len(matches), len(rows))
+	}
 	if hasTimeFilter {
 		b.WriteString("Note: series metadata spans all stored time.\n")
 	}

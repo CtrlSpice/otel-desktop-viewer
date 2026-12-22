@@ -508,7 +508,11 @@ func computeCrossServiceMetricAggregate(
 				attrs[a.Key] = formatTypedAttrValue(a.Value.Kind, a.Value.Value)
 			}
 			if _, ok := attrs["service"]; !ok {
-				attrs["service"] = m.ServiceName
+				if svcName, hasSvcName := attrs["service.name"]; hasSvcName && strings.TrimSpace(svcName) != "" {
+					attrs["service"] = svcName
+				} else {
+					attrs["service"] = m.ServiceName
+				}
 			}
 			if _, ok := attrs["service.name"]; !ok {
 				attrs["service.name"] = m.ServiceName

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -158,6 +159,51 @@ func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
 	})
 }
 
+func formatSearchTableWithLimit(result queryResult, maxBytes, maxLimit int) (string, bool) {
+	text := viewerquery.FormatTable(result, viewerquery.TableOptions{
+		EmptyColumnsText: "(0 rows)",
+		EmptyRowsText:    "(0 rows)",
+		CellMaxBytes:     maxQueryCellBytes,
+		MaxBytes:         maxBytes,
+		ByteCappedFooter: func(shown, total, capBytes int) string {
+			return fmt.Sprintf("[%d of %d rows shown (%d byte response cap). Narrow filters or lower limit.]\n", shown, total, capBytes)
+		},
+		TruncatedFooter: func(shown int) string {
+			return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow filters to see more.]\n", shown, maxLimit)
+		},
+		TrimTrailingNewline: true,
+	})
+	return text, strings.Contains(text, "byte response cap")
+}
+
+var reEpochNsCall = regexp.MustCompile(`epoch_ns\s*\(`)
+
+func hasRawTimeFilter(lowerSQL string) bool {
+	if reEpochNsCall.MatchString(lowerSQL) {
+		return false
+	}
+	idx := -1
+	for _, kw := range []string{" where ", "\nwhere ", "\twhere ", " having ", "\nhaving ", "\thaving "} {
+		if pos := strings.Index(lowerSQL, kw); pos != -1 && (idx == -1 || pos < idx) {
+			idx = pos
+		}
+	}
+	if idx == -1 {
+		return false
+	}
+	clause := lowerSQL[idx:]
+	hasCol := strings.Contains(clause, "timestamp") || strings.Contains(clause, "start_time") || strings.Contains(clause, "end_time")
+	if !hasCol {
+		return false
+	}
+	for _, op := range []string{">=", "<=", ">", "<", "=", " between "} {
+		if strings.Contains(clause, op) {
+			return true
+		}
+	}
+	return false
+}
+
 func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) string {
 	raw, err := ds.CallRPC(ctx, "getStats", []any{})
 	if err != nil {
@@ -169,16 +215,33 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 	}
 	var parts []string
 	var total uint64
-	var exampleTS string
+	var tracesTS, logsTS, metricsTS string
+	var maxLastNs uint64
+	var maxTS string
+	recordLatest := func(rawTS *string, target *string) {
+		latest := formatUnixNanoShort(rawTS)
+		if latest == "" {
+			return
+		}
+		*target = latest
+		if rawTS != nil {
+			if ns, err := strconv.ParseUint(strings.TrimSpace(*rawTS), 10, 64); err == nil && ns >= maxLastNs {
+				maxLastNs = ns
+				maxTS = latest
+			} else if maxTS == "" {
+				maxTS = latest
+			}
+		} else if maxTS == "" {
+			maxTS = latest
+		}
+	}
 	if stats.Traces != nil {
 		total += stats.Traces.SpanCount
 		if stats.Traces.SpanCount > 0 {
 			entry := fmt.Sprintf("%d spans", stats.Traces.SpanCount)
-			if latest := formatUnixNanoShort(stats.Traces.LastReceived); latest != "" {
-				entry += fmt.Sprintf(" (latest %s)", latest)
-				if exampleTS == "" {
-					exampleTS = latest
-				}
+			recordLatest(stats.Traces.LastReceived, &tracesTS)
+			if tracesTS != "" {
+				entry += fmt.Sprintf(" (latest %s)", tracesTS)
 			}
 			parts = append(parts, entry)
 		}
@@ -187,11 +250,9 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 		total += stats.Logs.LogCount
 		if stats.Logs.LogCount > 0 {
 			entry := fmt.Sprintf("%d logs", stats.Logs.LogCount)
-			if latest := formatUnixNanoShort(stats.Logs.LastReceived); latest != "" {
-				entry += fmt.Sprintf(" (latest %s)", latest)
-				if exampleTS == "" {
-					exampleTS = latest
-				}
+			recordLatest(stats.Logs.LastReceived, &logsTS)
+			if logsTS != "" {
+				entry += fmt.Sprintf(" (latest %s)", logsTS)
 			}
 			parts = append(parts, entry)
 		}
@@ -200,11 +261,9 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 		total += stats.Metrics.MetricCount
 		if stats.Metrics.MetricCount > 0 {
 			entry := fmt.Sprintf("%d metrics", stats.Metrics.MetricCount)
-			if latest := formatUnixNanoShort(stats.Metrics.LastReceived); latest != "" {
-				entry += fmt.Sprintf(" (latest %s)", latest)
-				if exampleTS == "" {
-					exampleTS = latest
-				}
+			recordLatest(stats.Metrics.LastReceived, &metricsTS)
+			if metricsTS != "" {
+				entry += fmt.Sprintf(" (latest %s)", metricsTS)
 			}
 			parts = append(parts, entry)
 		}
@@ -223,11 +282,16 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 	if strings.Contains(lower, "attributes[") || strings.Contains(lower, "otel_value_text") {
 		extra = "Verify exact service_name and attribute keys with discover_telemetry or json_keys(attributes::json)."
 	}
-	if (strings.Contains(lower, "timestamp") || strings.Contains(lower, "start_time") || strings.Contains(lower, "end_time")) &&
-		!strings.Contains(lower, "epoch_ns(") {
-		if exampleTS == "" {
-			exampleTS = "2026-10-19T18:00:00Z"
-		}
+	exampleTS := maxTS
+	switch {
+	case strings.Contains(lower, "logs") && logsTS != "":
+		exampleTS = logsTS
+	case strings.Contains(lower, "spans") && tracesTS != "":
+		exampleTS = tracesTS
+	case (strings.Contains(lower, "metric_datapoints") || strings.Contains(lower, "metric_series") || strings.Contains(lower, "metrics")) && metricsTS != "":
+		exampleTS = metricsTS
+	}
+	if exampleTS != "" && hasRawTimeFilter(lower) {
 		extra += fmt.Sprintf(" For time filters, use epoch_ns('%s') instead of hand-computed Unix nanoseconds.", exampleTS)
 	}
 	return fmt.Sprintf("Hint: active database has %s. %s", strings.Join(parts, ", "), extra)
