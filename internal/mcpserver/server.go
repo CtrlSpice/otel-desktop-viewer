@@ -311,7 +311,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
-		Description: "Orient on stored telemetry (1h window at latest data). Returns totals, bounds, services, traces (traceId, optional errorsOnly), error logs, metrics (metricRef), and evals (runId).",
+		Description: "Orient on stored telemetry (default 1h at latest; evals all time). Supports kind: overview (default), services, connections, attributeKeys, attributeValues (needs attributeKey). Time: startTime/endTime (RFC3339 or Unix ns), since, anchor (latest, now, latest-1h), allTime.",
 		InputSchema: discoverTelemetryInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

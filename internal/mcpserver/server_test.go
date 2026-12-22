@@ -671,7 +671,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 4000, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 4800, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -754,8 +754,8 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                       tracesJSON,
 			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                      metricsJSON,
 			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                     evalsJSON,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                     tracesJSON,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                    metricsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchTraceSummaries", "CHECKOUT")}):   tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchMetricSummaries", "CHECKOUT")}): metricsJSON,
 			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5}):                                      evalsJSON,
 			stubKey("searchTraceSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):   tracesJSON,
 			stubKey("searchMetricSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):  metricsJSON,
@@ -868,10 +868,10 @@ func TestDiscoverTelemetryErrorTraces(t *testing.T) {
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                               recentOKTraces,
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5, "query": errorSpansQuery()}):                    errorTraces,
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10, "query": errorSpansQuery()}):                   errorTraces,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                             recentOKTraces,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": errorSpansQuery()}): errorTraces,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                              emptyJSON,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit}):                            emptyJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchTraceSummaries", "CHECKOUT")}):                                            recentOKTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": combineConditions(buildServiceCondition("searchTraceSummaries", "CHECKOUT"), errorSpansQuery())}): errorTraces,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                                                               emptyJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchMetricSummaries", "CHECKOUT")}):                                        emptyJSON,
 			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                             emptyJSON,
 		},
 	}
@@ -1513,7 +1513,7 @@ func TestDiscoverTelemetryEnrichedAnchoredWindow(t *testing.T) {
 	assert.False(t, res.IsError)
 	text := textFromCallResult(t, res)
 	assert.Contains(t, text, "earliest 2026-10-02T09:00:00Z to latest 2026-10-02T10:00:00Z")
-	assert.Contains(t, text, "Window: 2026-10-02T09:00:00Z to 2026-10-02T10:00:00Z (1h anchored at latest stored telemetry)")
+	assert.Contains(t, text, "Window: 2026-10-02T09:00:00Z..2026-10-02T10:00:00Z (1h at latest, stored from 2026-10-02T06:00:00Z, pass allTime: true for all)")
 	assert.Contains(t, text, "Uncovered signals: logs ends at 2026-10-02T07:00:00Z")
 	assert.Contains(t, text, "Services:\n- prod/checkout | 30 spans (2 errors), 8 logs (1 errors), 1 metrics\n- billing |")
 	assert.Contains(t, text, "Recent error logs:\n- log-99 | checkout | ERROR | connection reset by peer | traceId=000000000000000000000000000000a1")
@@ -1817,7 +1817,7 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 
 	visibleToolsJSON, err := json.Marshal(toolsRes.Tools)
 	require.NoError(t, err)
-	assert.Less(t, len(visibleToolsJSON), 2600, "headless visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 3600, "headless visible MCP tools must stay compact")
 
 	resourcesRes, err := clientSession.ListResources(ctx, nil)
 	require.NoError(t, err)

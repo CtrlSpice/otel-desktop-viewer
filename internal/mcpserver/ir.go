@@ -465,16 +465,18 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "kind": { "type": "string", "enum": ["overview", "services", "connections", "attributeKeys", "attributeValues"] },
     "serviceName": { "type": "string" },
-    "signals": {
-      "type": "array",
-      "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] },
-      "description": "Optional list of signal sections to include. Omit to include all."
-    },
-    "startTime": { "type": "string", "description": "RFC3339 or Unix ns." },
-    "endTime": { "type": "string", "description": "RFC3339 or Unix ns." },
+    "signals": { "type": "array", "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] } },
+    "attributeKey": { "type": "string" },
+    "ownerType": { "type": "string", "enum": ["span", "event", "link", "log", "datapoint", "exemplar", "metadata", "resource", "scope"] },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string", "description": "e.g. 5m, 1h, 1d" },
+    "anchor": { "type": "string", "description": "latest, now, latest-1h" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-    "errorsOnly": { "type": "boolean", "description": "When true, filter Recent traces to traces containing error spans." }
+    "errorsOnly": { "type": "boolean" }
   }
 }`)
 
