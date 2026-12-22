@@ -114,11 +114,11 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 			ServiceName string `json:"serviceName"`
 			Name        string `json:"name"`
 		} `json:"rootSpan"`
-		StartTime    string `json:"startTime"`
-		DurationNs   string `json:"durationNs"`
-		SpanCount    int64  `json:"spanCount"`
-		ErrorCount   int64  `json:"errorCount"`
-		MatchedSpans *int64 `json:"matchedSpans"`
+		StartTime    string          `json:"startTime"`
+		DurationNs   string          `json:"durationNs"`
+		SpanCount    flexInt64       `json:"spanCount"`
+		ErrorCount   flexInt64       `json:"errorCount"`
+		MatchedSpans json.RawMessage `json:"matchedSpans"`
 	}
 	if err := json.Unmarshal(raw, &summaries); err != nil {
 		return toolError(fmt.Sprintf("decode search_traces result: %v", err))
@@ -153,11 +153,22 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 		if ns, err := strconv.ParseInt(strings.TrimSpace(s.DurationNs), 10, 64); err == nil && ns >= 0 {
 			durText = formatDurationNs(ns)
 		}
-		row := []any{s.TraceID, svc, root, startText, durText, s.SpanCount, s.ErrorCount}
+		row := []any{s.TraceID, svc, root, startText, durText, int64(s.SpanCount), int64(s.ErrorCount)}
 		if hasFilter {
 			var m any
-			if s.MatchedSpans != nil {
-				m = *s.MatchedSpans
+			rawMatched := bytes.TrimSpace(s.MatchedSpans)
+			if len(rawMatched) > 0 && !bytes.Equal(rawMatched, []byte("null")) {
+				if rawMatched[0] == '[' {
+					var arr []json.RawMessage
+					if json.Unmarshal(rawMatched, &arr) == nil {
+						m = len(arr)
+					}
+				} else {
+					var v flexInt64
+					if json.Unmarshal(rawMatched, &v) == nil {
+						m = int64(v)
+					}
+				}
 			}
 			row = append(row, m)
 		}
@@ -225,11 +236,11 @@ func fetchTraceOverview(ctx context.Context, ds DataSource, traceID string, maxB
 	}
 	var res struct {
 		Trace struct {
-			TraceID    string `json:"traceId"`
-			SpanCount  int64  `json:"spanCount"`
-			LogCount   int64  `json:"logCount"`
-			StartTime  string `json:"startTime"`
-			DurationNs string `json:"durationNs"`
+			TraceID    string    `json:"traceId"`
+			SpanCount  flexInt64 `json:"spanCount"`
+			LogCount   flexInt64 `json:"logCount"`
+			StartTime  string    `json:"startTime"`
+			DurationNs string    `json:"durationNs"`
 		} `json:"trace"`
 		Spans []struct {
 			SpanID         string  `json:"spanId"`
@@ -318,10 +329,10 @@ func fetchSpanDetail(ctx context.Context, ds DataSource, spanID, traceID string,
 		return toolError(fmt.Sprintf("get_trace span failed: %v", err))
 	}
 	var res struct {
-		Status     string  `json:"status"`
-		SpanID     string  `json:"spanId"`
-		TraceID    *string `json:"traceId"`
-		MatchCount int64   `json:"matchCount"`
+		Status     string    `json:"status"`
+		SpanID     string    `json:"spanId"`
+		TraceID    *string   `json:"traceId"`
+		MatchCount flexInt64 `json:"matchCount"`
 		Summaries  []struct {
 			TraceID      string  `json:"traceId"`
 			SpanID       string  `json:"spanId"`

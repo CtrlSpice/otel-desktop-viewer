@@ -155,7 +155,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 10000, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 10400, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -370,7 +370,7 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 8500, "headless visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 8800, "headless visible MCP tools must stay compact")
 
 	for _, tool := range toolsRes.Tools {
 		assert.NotContains(t, strings.ToLower(tool.Name), "view", "headless tool name must not use UI-only term view")

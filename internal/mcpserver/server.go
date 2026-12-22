@@ -409,7 +409,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "Last-mile read-only DuckDB SQL (SELECT, WITH...SELECT, SHOW, DESCRIBE, limit 25..500, 10s, 64 KiB) for custom joins or analysis beyond search_*/get_*. Tables: spans, logs, metrics, metric_series(id, metric_id, attributes, join metrics), metric_datapoints, events, links, exemplars, eval_* (DESCRIBE <table>). Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns, to_timestamp(ts/1e9), lag() for cumulative counters. See otel://guide.",
+		Description: "Last-mile read-only DuckDB SQL (SELECT, WITH...SELECT, SHOW, DESCRIBE, limit 25..500, 10s, 64 KiB) for custom joins or analysis beyond search_*/get_*. Tables: spans(trace_id, span_id, parent_span_id, service_name, name, start_time, end_time, status_code 0/1/2, attributes), logs(id, timestamp, trace_id, span_id, service_name, severity_text, body, attributes), metrics(id, name, unit, metric_type, aggregation_temporality, service_name), metric_series(id, metric_id, attributes, join metrics), metric_datapoints(metric_id, series_id, timestamp, double_value, int_value, count, sum, bucket_counts, explicit_bounds), events, links, exemplars, eval_* (DESCRIBE <table>). Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns, to_timestamp(ts/1e9), lag() for cumulative counters. See otel://guide.",
 		InputSchema: queryTelemetryInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

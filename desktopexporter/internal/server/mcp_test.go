@@ -13,6 +13,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
@@ -862,4 +864,233 @@ func TestMCPOriginAndHostGuard(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, send(s, method, "192.168.1.50:8000", map[string]string{"Origin": "http://evil.example"}).Code, method)
 		}
 	})
+}
+
+func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+	ctx := context.Background()
+
+	// Ingest traces: root + child span with error and attributes.
+	traceIDBytes := [16]byte{15: 9}
+	traceIDHex := "00000000000000000000000000000009"
+	spanRootHex := "0000000000000001"
+	const baseNs = uint64(1790928000_000_000_000) // 2026-10-02T08:00:00Z
+	trData := ptrace.NewTraces()
+	rs := trData.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "api")
+	spRoot := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spRoot.SetTraceID(traceIDBytes)
+	spRoot.SetSpanID([8]byte{7: 1})
+	spRoot.SetName("POST /orders")
+	spRoot.SetStartTimestamp(pcommon.Timestamp(baseNs))
+	spRoot.SetEndTimestamp(pcommon.Timestamp(baseNs + 500_000_000))
+	spRoot.Status().SetCode(ptrace.StatusCodeError)
+	spRoot.Attributes().PutStr("http.route", "/orders")
+
+	rs2 := trData.ResourceSpans().AppendEmpty()
+	rs2.Resource().Attributes().PutStr("service.name", "payments")
+	spChild := rs2.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spChild.SetTraceID(traceIDBytes)
+	spChild.SetSpanID([8]byte{7: 2})
+	spChild.SetParentSpanID([8]byte{7: 1})
+	spChild.SetName("charge")
+	spChild.SetStartTimestamp(pcommon.Timestamp(baseNs + 50_000_000))
+	spChild.SetEndTimestamp(pcommon.Timestamp(baseNs + 400_000_000))
+	spChild.Status().SetCode(ptrace.StatusCodeError)
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return spans.Ingest(ctx, conn, trData)
+	}))
+
+	// Ingest logs correlated to trace and span.
+	lgData := plog.NewLogs()
+	lrs := lgData.ResourceLogs().AppendEmpty()
+	lrs.Resource().Attributes().PutStr("service.name", "api")
+	lr := lrs.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(baseNs + 100_000_000))
+	lr.SetSeverityNumber(plog.SeverityNumberError)
+	lr.SetSeverityText("ERROR")
+	lr.SetTraceID(traceIDBytes)
+	lr.SetSpanID([8]byte{7: 1})
+	lr.Body().SetStr("payment timeout")
+	lr.Attributes().PutStr("http.status", "500")
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(ctx, conn, lgData)
+	}))
+
+	// Ingest multi-service counter metric.
+	mData := pmetric.NewMetrics()
+	for _, entry := range []struct {
+		svc    string
+		status string
+		val1   int64
+		val2   int64
+	}{
+		{"api", "200", 10, 30},
+		{"api", "500", 1, 3},
+		{"payments", "200", 5, 15},
+	} {
+		rm := mData.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", entry.svc)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("http_requests_total")
+		s := m.SetEmptySum()
+		s.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		s.SetIsMonotonic(true)
+		dp1 := s.DataPoints().AppendEmpty()
+		dp1.SetTimestamp(pcommon.Timestamp(baseNs))
+		dp1.SetIntValue(entry.val1)
+		dp1.Attributes().PutStr("status", entry.status)
+		dp2 := s.DataPoints().AppendEmpty()
+		dp2.SetTimestamp(pcommon.Timestamp(baseNs + 60_000_000_000))
+		dp2.SetIntValue(entry.val2)
+		dp2.Attributes().PutStr("status", entry.status)
+	}
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(ctx, conn, mData)
+	}))
+
+	// Ingest two eval runs with a shared case and step.
+	strPtr := func(s string) *string { return &s }
+	u64Ptr := func(v uint64) *uint64 { return &v }
+	f64Ptr := func(v float64) *float64 { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	sharedCase := "case-shared"
+	var run1ID, run2ID string
+	for i, spec := range []struct {
+		name   string
+		model  string
+		status string
+		passed bool
+		score  float64
+	}{
+		{"r1", "deepseek", "passed", true, 1.0},
+		{"r2", "qwen", "failed", false, 0.0},
+	} {
+		batch := evals.ExperimentBatch{
+			Evaluation:        "orca-bench",
+			Name:              spec.name,
+			Source:            "harbor",
+			Model:             strPtr(spec.model),
+			ObservedTimestamp: baseNs,
+			StartTime:         u64Ptr(baseNs),
+			EndTime:           u64Ptr(baseNs + 5_000_000_000),
+			Duration:          u64Ptr(5_000_000_000),
+			CostCurrency:      strPtr("USD"),
+			Results: []evals.ResultInput{
+				{
+					Case: evals.CaseInput{
+						SourceCaseID: &sharedCase,
+						Ordinal:      u64Ptr(1),
+						Name:         strPtr("Shared Case"),
+						Input:        evals.MapValue(map[string]evals.Value{"prompt": evals.StringValue("check")}),
+					},
+					SourceResultID:    strPtr("res-1"),
+					RepeatIndex:       u64Ptr(0),
+					Status:            strPtr(spec.status),
+					ObservedTimestamp: u64Ptr(baseNs),
+					Duration:          u64Ptr(3_000_000_000),
+					Cost:              f64Ptr(0.01),
+					Grades:            []evals.GradeInput{{Name: strPtr("ok"), Grader: strPtr("rule"), Passed: boolPtr(spec.passed), Score: f64Ptr(spec.score)}},
+					Steps:             []evals.StepInput{{SourceStepID: strPtr("step-1"), Ordinal: u64Ptr(1), Kind: strPtr("tool"), Name: strPtr("search_traces"), Status: strPtr("ok")}},
+				},
+			},
+		}
+		out, inErr := evals.IngestExperiment(ctx, str, batch, nil)
+		require.NoError(t, inErr)
+		id := ingest.FormatUUID(out.ExperimentID)
+		if i == 0 {
+			run1ID = id
+		} else {
+			run2ID = id
+		}
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "headless-e2e", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: testServer.URL + "/mcp"}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	callOK := func(tool string, args map[string]any) string {
+		t.Helper()
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+		require.NoError(t, callErr, "%s(%v) transport error", tool, args)
+		require.NotEmpty(t, res.Content, "%s(%v) empty content", tool, args)
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		require.True(t, ok, "%s(%v) expected TextContent", tool, args)
+		assert.False(t, res.IsError, "%s(%v) returned error: %s", tool, args, tc.Text)
+		return tc.Text
+	}
+
+	// 1. discover_telemetry
+	callOK(mcpserver.ToolDiscover, map[string]any{"kind": "overview", "allTime": true})
+	callOK(mcpserver.ToolDiscover, map[string]any{"kind": "services", "allTime": true})
+	callOK(mcpserver.ToolDiscover, map[string]any{"kind": "connections", "allTime": true})
+	callOK(mcpserver.ToolDiscover, map[string]any{"kind": "attributeKeys", "signals": []string{"traces"}, "allTime": true})
+	callOK(mcpserver.ToolDiscover, map[string]any{"kind": "attributeValues", "signals": []string{"traces"}, "attributeKey": "http.route", "allTime": true})
+
+	// 2. search_traces (unfiltered + filtered with real matchedSpans array)
+	callOK(mcpserver.ToolSearchTraces, map[string]any{"allTime": true})
+	trFiltered := callOK(mcpserver.ToolSearchTraces, map[string]any{"serviceName": "api", "name": "POST /orders", "status": "Error", "where": []string{"http.route=/orders"}, "allTime": true})
+	assert.Contains(t, trFiltered, traceIDHex)
+	assert.Contains(t, trFiltered, "matchedSpans")
+
+	// 3. get_trace (traceId + spanId)
+	callOK(mcpserver.ToolGetTrace, map[string]any{"traceId": traceIDHex})
+	callOK(mcpserver.ToolGetTrace, map[string]any{"spanId": spanRootHex, "traceId": traceIDHex})
+	callOK(mcpserver.ToolGetTrace, map[string]any{"spanId": spanRootHex})
+
+	// 4. search_logs (summaries + aggregate modes)
+	logsText := callOK(mcpserver.ToolSearchLogs, map[string]any{"allTime": true})
+	assert.Contains(t, logsText, "payment timeout")
+	callOK(mcpserver.ToolSearchLogs, map[string]any{"countOnly": true, "allTime": true})
+	callOK(mcpserver.ToolSearchLogs, map[string]any{"groupBy": []string{"severity"}, "allTime": true})
+	callOK(mcpserver.ToolSearchLogs, map[string]any{"step": "1m", "allTime": true})
+	callOK(mcpserver.ToolSearchLogs, map[string]any{"traceId": traceIDHex})
+
+	// 5. get_log
+	var logRef string
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, "select id::varchar from logs limit 1").Scan(&logRef)
+	}))
+	assert.Contains(t, callOK(mcpserver.ToolGetLog, map[string]any{"logRef": logRef}), "payment timeout")
+
+	// 6. search_metrics
+	callOK(mcpserver.ToolSearchMetrics, map[string]any{"allTime": true})
+	callOK(mcpserver.ToolSearchMetrics, map[string]any{"name": "http_requests_total", "allTime": true})
+
+	// 7. get_metric (summary single & cross-service, series single & multi-service, datapoints)
+	callOK(mcpserver.ToolGetMetric, map[string]any{"name": "http_requests_total", "groupBy": []string{"service.name", "status"}})
+	callOK(mcpserver.ToolGetMetric, map[string]any{"name": "http_requests_total", "serviceName": "api"})
+	multiSeries := callOK(mcpserver.ToolGetMetric, map[string]any{"name": "http_requests_total", "mode": "series"})
+	assert.Contains(t, multiSeries, "status=200")
+	assert.Contains(t, multiSeries, "status=500")
+	callOK(mcpserver.ToolGetMetric, map[string]any{"name": "http_requests_total", "serviceName": "api", "mode": "series"})
+	var apiRef, apiSeriesRef string
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, "select m.id::varchar, ms.id::varchar from metrics m join metric_series ms on ms.metric_id = m.id where m.service_name = 'api' limit 1").Scan(&apiRef, &apiSeriesRef)
+	}))
+	callOK(mcpserver.ToolGetMetric, map[string]any{"metricRef": apiRef, "seriesRef": apiSeriesRef, "mode": "datapoints"})
+
+	// 8. search_evals
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "runs"})
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "overview", "datasets": []string{"orca-bench"}})
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "overview", "datasets": []string{"orca-bench"}, "caseKey": sharedCase})
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "errors", "datasets": []string{"orca-bench"}})
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "errors", "runIds": []string{run1ID}})
+	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "tags"})
+
+	// 9. get_eval
+	callOK(mcpserver.ToolGetEval, map[string]any{"runIds": []string{run1ID}})
+	callOK(mcpserver.ToolGetEval, map[string]any{"runIds": []string{run1ID, run2ID}})
+	callOK(mcpserver.ToolGetEval, map[string]any{"runIds": []string{run1ID, run2ID}, "caseId": sharedCase})
+	var stepID string
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, "select id::varchar from eval_steps limit 1").Scan(&stepID)
+	}))
+	callOK(mcpserver.ToolGetEval, map[string]any{"stepId": stepID, "runIds": []string{run1ID}})
+
+	// 10. query_telemetry (with epoch_ns string overload)
+	qText := callOK(mcpserver.ToolQuery, map[string]any{"sql": "select trace_id_wire(trace_id) as trace_id from spans where start_time >= epoch_ns('2026-10-02T08:00:00Z')::ubigint"})
+	assert.Contains(t, qText, traceIDHex)
 }

@@ -76,17 +76,17 @@ func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMes
 		return toolError(fmt.Sprintf("search_metrics failed: %v", err))
 	}
 	var summaries []struct {
-		MetricRef              string  `json:"metricRef"`
-		Name                   string  `json:"name"`
-		Unit                   string  `json:"unit"`
-		MetricType             string  `json:"metricType"`
-		AggregationTemporality *string `json:"aggregationTemporality"`
-		IsMonotonic            *bool   `json:"isMonotonic"`
-		ServiceName            string  `json:"serviceName"`
-		SeriesCount            int64   `json:"seriesCount"`
-		DataPointCount         int64   `json:"dataPointCount"`
-		LastValue              any     `json:"lastValue"`
-		LastSeen               string  `json:"lastSeen"`
+		MetricRef              string    `json:"metricRef"`
+		Name                   string    `json:"name"`
+		Unit                   string    `json:"unit"`
+		MetricType             string    `json:"metricType"`
+		AggregationTemporality *string   `json:"aggregationTemporality"`
+		IsMonotonic            *bool     `json:"isMonotonic"`
+		ServiceName            string    `json:"serviceName"`
+		SeriesCount            flexInt64 `json:"seriesCount"`
+		DataPointCount         flexInt64 `json:"dataPointCount"`
+		LastValue              any       `json:"lastValue"`
+		LastSeen               string    `json:"lastSeen"`
 	}
 	if err := json.Unmarshal(raw, &summaries); err != nil {
 		return toolError(fmt.Sprintf("decode search_metrics result: %v", err))
@@ -448,7 +448,7 @@ func runMCPMetricSeriesCatalog(ctx context.Context, ds DataSource, metricRef str
 		Series     []struct {
 			SeriesRef               string          `json:"seriesRef"`
 			Attributes              json.RawMessage `json:"attributes"`
-			DatapointCount          int64           `json:"datapointCount"`
+			DatapointCount          flexInt64       `json:"datapointCount"`
 			FirstDatapointTimestamp string          `json:"firstDatapointTimestamp"`
 			LastDatapointTimestamp  string          `json:"lastDatapointTimestamp"`
 		} `json:"series"`
@@ -496,7 +496,7 @@ func runMCPMultiDescriptorSeriesCatalog(ctx context.Context, ds DataSource, name
 			Series []struct {
 				SeriesRef               string          `json:"seriesRef"`
 				Attributes              json.RawMessage `json:"attributes"`
-				DatapointCount          int64           `json:"datapointCount"`
+				DatapointCount          flexInt64       `json:"datapointCount"`
 				FirstDatapointTimestamp string          `json:"firstDatapointTimestamp"`
 				LastDatapointTimestamp  string          `json:"lastDatapointTimestamp"`
 			} `json:"series"`

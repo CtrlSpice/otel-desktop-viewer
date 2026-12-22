@@ -26,6 +26,39 @@ const (
 type queryColumn = viewerquery.QueryColumn
 type queryResult = viewerquery.QueryResult
 
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(v)
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexInt64(v)
+	return nil
+}
+
 func handleQueryTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, timeout time.Duration, maxBytes int) *mcp.CallToolResult {
 	const argsHint = `expected {"sql": "<read-only SELECT, SHOW, or DESCRIBE>", "limit": 1..500}`
 	if timeout <= 0 {

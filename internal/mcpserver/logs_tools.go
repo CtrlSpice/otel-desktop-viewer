@@ -145,14 +145,14 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 			return toolError(fmt.Sprintf("search_logs aggregate failed: %v", err))
 		}
 		var agg struct {
-			Total     int64    `json:"total"`
-			GroupBy   []string `json:"groupBy"`
-			StepNs    *string  `json:"stepNs"`
-			Truncated bool     `json:"truncated"`
+			Total     flexInt64 `json:"total"`
+			GroupBy   []string  `json:"groupBy"`
+			StepNs    *string   `json:"stepNs"`
+			Truncated bool      `json:"truncated"`
 			Groups    []struct {
 				BucketStart *string           `json:"bucketStart"`
 				Values      map[string]string `json:"values"`
-				Count       int64             `json:"count"`
+				Count       flexInt64         `json:"count"`
 			} `json:"groups"`
 		}
 		if err := json.Unmarshal(raw, &agg); err != nil {
@@ -212,12 +212,12 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		return toolError(fmt.Sprintf("search_logs failed: %v", err))
 	}
 	var summaries []struct {
-		LogRef         string `json:"logRef"`
-		Timestamp      string `json:"timestamp"`
-		SeverityText   string `json:"severityText"`
-		SeverityNumber int64  `json:"severityNumber"`
-		ServiceName    string `json:"serviceName"`
-		BodyPreview    string `json:"bodyPreview"`
+		LogRef         string    `json:"logRef"`
+		Timestamp      string    `json:"timestamp"`
+		SeverityText   string    `json:"severityText"`
+		SeverityNumber flexInt64 `json:"severityNumber"`
+		ServiceName    string    `json:"serviceName"`
+		BodyPreview    string    `json:"bodyPreview"`
 	}
 	if err := json.Unmarshal(raw, &summaries); err != nil {
 		return toolError(fmt.Sprintf("decode search_logs result: %v", err))
