@@ -1,0 +1,370 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func runMCPCrossServiceMetric(
+	ctx context.Context,
+	ds DataSource,
+	name string,
+	whereSpecs []whereSpec,
+	groupBy []string,
+	win resolvedWindow,
+	buckets int64,
+	quantiles []float64,
+	maxBytes int,
+) *mcp.CallToolResult {
+	whereMap := viewerquery.MetricWhereMap(whereSpecs)
+	if len(groupBy) == 0 {
+		groupBy = []string{"service"}
+	}
+	params := map[string]any{
+		"name":          name,
+		"startTime":     win.startParam(),
+		"endTime":       win.endParam(),
+		"where":         whereMap,
+		"groupBy":       groupBy,
+		"targetBuckets": strconv.FormatInt(buckets, 10),
+		"quantiles":     quantiles,
+		"tzOffsetNs":    "0",
+	}
+	raw, err := ds.CallRPC(ctx, "getCrossServiceMetricAggregate", params)
+	if err != nil {
+		return toolError(fmt.Sprintf("get_metric cross-service aggregate failed: %v", err))
+	}
+	var resp struct {
+		Name       string   `json:"name"`
+		Unit       string   `json:"unit"`
+		MetricType string   `json:"metricType"`
+		Services   []string `json:"services"`
+		GroupBy    []string `json:"groupBy"`
+		Groups     []struct {
+			Values           map[string]string `json:"values"`
+			SeriesCount      int               `json:"seriesCount"`
+			ScalarBuckets    []map[string]any  `json:"scalarBuckets"`
+			HistogramBuckets []map[string]any  `json:"histogramBuckets"`
+		} `json:"groups"`
+		Totals    []map[string]any `json:"totals"`
+		Peaks     map[string]any   `json:"peaks"`
+		Truncated bool             `json:"truncated"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return toolError(fmt.Sprintf("decode cross-service aggregate: %v", err))
+	}
+
+	isHist := viewerquery.IsHistogramMetricType(resp.MetricType)
+	cols := make([]queryColumn, 0, len(resp.GroupBy)+8)
+	for _, g := range resp.GroupBy {
+		cols = append(cols, queryColumn{Name: g})
+	}
+	cols = append(cols, queryColumn{Name: "series"})
+	if buckets > 1 {
+		cols = append(cols, queryColumn{Name: "bucketStart"})
+	}
+	if isHist {
+		cols = append(cols, queryColumn{Name: "count"}, queryColumn{Name: "sum"}, queryColumn{Name: "min"}, queryColumn{Name: "max"})
+		for _, q := range quantiles {
+			cols = append(cols, queryColumn{Name: "q" + strconv.FormatFloat(q, 'g', -1, 64)})
+		}
+	} else {
+		cols = append(cols, queryColumn{Name: "sampleCount"}, queryColumn{Name: "sum"}, queryColumn{Name: "avg"}, queryColumn{Name: "increase"}, queryColumn{Name: "rate"}, queryColumn{Name: "hasReset"})
+	}
+	rows := make([][]any, 0)
+	for _, grp := range resp.Groups {
+		list := grp.ScalarBuckets
+		if isHist {
+			list = grp.HistogramBuckets
+		}
+		for _, entry := range list {
+			row := make([]any, 0, len(cols))
+			for _, g := range resp.GroupBy {
+				row = append(row, grp.Values[g])
+			}
+			row = append(row, grp.SeriesCount)
+			if buckets > 1 {
+				row = append(row, formatBucketTimestamp(entry["bucketStart"]))
+			}
+			if isHist {
+				row = append(row, entry["count"], entry["sum"], entry["min"], entry["max"])
+				qMap, _ := entry["quantiles"].(map[string]any)
+				for _, q := range quantiles {
+					row = append(row, lookupMCPQuantile(qMap, q))
+				}
+			} else {
+				row = append(row, entry["sampleCount"], entry["sum"], entry["avg"], entry["increase"], entry["rate"], entry["hasReset"])
+			}
+			rows = append(rows, row)
+		}
+	}
+
+	var b strings.Builder
+	if winLine := formatWindowLine(win); winLine != "" {
+		b.WriteString(winLine)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "METRIC %s (%s, %s) | services: %s\n\nGROUPS\n", resp.Name, resp.MetricType, resp.Unit, strings.Join(resp.Services, ", "))
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: resp.Truncated}, maxBytes))
+	if len(resp.Totals) > 0 {
+		b.WriteString("\n\nFLEET TOTAL\n")
+		tCols := []queryColumn{{Name: "bucketStart"}, {Name: "sum"}, {Name: "avgOfAvgs"}, {Name: "sumOfAvgs"}, {Name: "increase"}, {Name: "rate"}, {Name: "count"}}
+		tRows := make([][]any, 0, len(resp.Totals))
+		for _, t := range resp.Totals {
+			tRows = append(tRows, []any{formatBucketTimestamp(t["bucketStart"]), t["sum"], t["avgOfAvgs"], t["sumOfAvgs"], t["increase"], t["rate"], t["count"]})
+		}
+		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: tCols, Rows: tRows}, maxBytes))
+	}
+	if len(resp.Peaks) > 0 {
+		encoded, _ := json.Marshal(resp.Peaks)
+		fmt.Fprintf(&b, "\n\nPEAKS: %s", string(encoded))
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func runMCPMetricSummary(
+	ctx context.Context,
+	ds DataSource,
+	metricRef, seriesRef string,
+	whereSpecs []whereSpec,
+	groupBy []string,
+	win resolvedWindow,
+	buckets int64,
+	quantiles []float64,
+	maxBytes int,
+) *mcp.CallToolResult {
+	var matchedSeriesRefs []string
+	var selectedOnly bool
+	var catalog mcpMetricCatalog
+	if len(whereSpecs) > 0 || len(groupBy) > 0 {
+		var err error
+		catalog, _, err = fetchMCPMetricCatalog(ctx, ds, metricRef)
+		if err != nil {
+			return toolError(fmt.Sprintf("get_metric failed loading series: %v", err))
+		}
+		selected := make([]mcpMetricCatalogEntry, 0, len(catalog.Series))
+		for _, entry := range catalog.Series {
+			if matchMCPMetricWhere(entry, catalog.ResourceAttrs, catalog.ScopeAttrs, whereSpecs) {
+				selected = append(selected, entry)
+			}
+		}
+		if len(selected) == 0 {
+			return toolError(fmt.Sprintf("no series matched where filter for metric %s. Available keys: %s", catalog.Name, strings.Join(catalog.AvailableKeys, ", ")))
+		}
+		selectedOnly = len(selected) < len(catalog.Series)
+		if len(groupBy) > 0 {
+			return runMCPGroupedMetricAggregate(ctx, ds, catalog, selected, groupBy, win, buckets, quantiles, maxBytes)
+		}
+		for _, entry := range selected {
+			matchedSeriesRefs = append(matchedSeriesRefs, entry.SeriesRef)
+		}
+	}
+
+	bucketText := strconv.FormatInt(buckets, 10)
+	params := map[string]any{
+		"metricRef":        metricRef,
+		"startTime":        win.startParam(),
+		"endTime":          win.endParam(),
+		"targetBuckets":    bucketText,
+		"viewBuckets":      bucketText,
+		"sparklineBuckets": "0",
+		"tzOffsetNs":       "0",
+		"quantiles":        quantiles,
+	}
+	if seriesRef != "" {
+		params["seriesRefs"] = []string{seriesRef}
+		params["selectedSeriesRefs"] = []string{seriesRef}
+		selectedOnly = true
+	} else if len(matchedSeriesRefs) > 0 {
+		params["seriesRefs"] = matchedSeriesRefs
+		params["selectedSeriesRefs"] = matchedSeriesRefs
+	}
+
+	raw, err := ds.CallRPC(ctx, "getMetricView", params)
+	if err != nil {
+		return toolError(fmt.Sprintf("get_metric summary failed: %v", err))
+	}
+	var doc struct {
+		Metric struct {
+			Name                   string `json:"name"`
+			Unit                   string `json:"unit"`
+			MetricType             string `json:"metricType"`
+			AggregationTemporality string `json:"aggregationTemporality"`
+		} `json:"metric"`
+		Aggregate       []map[string]any `json:"aggregate"`
+		ScalarAggregate struct {
+			Selected []map[string]any `json:"selected"`
+			All      []map[string]any `json:"all"`
+		} `json:"scalarAggregate"`
+		Timeseries []struct {
+			SeriesRef string         `json:"seriesRef"`
+			Stats     map[string]any `json:"stats"`
+			RateStats map[string]any `json:"rateStats"`
+		} `json:"timeseries"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return toolError(fmt.Sprintf("decode getMetricView result: %v", err))
+	}
+
+	var b strings.Builder
+	if winLine := formatWindowLine(win); winLine != "" {
+		b.WriteString(winLine)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "METRIC %s (%s, %s, %s)\n", doc.Metric.Name, doc.Metric.MetricType, doc.Metric.AggregationTemporality, doc.Metric.Unit)
+
+	if len(doc.Aggregate) > 0 {
+		cols := []queryColumn{{Name: "timestamp"}, {Name: "count"}, {Name: "sum"}, {Name: "min"}, {Name: "max"}}
+		for _, q := range quantiles {
+			cols = append(cols, queryColumn{Name: "q" + strconv.FormatFloat(q, 'g', -1, 64)})
+		}
+		rows := make([][]any, 0, len(doc.Aggregate))
+		for _, a := range doc.Aggregate {
+			row := []any{formatBucketTimestamp(a["timestamp"]), a["count"], a["sum"], a["min"], a["max"]}
+			qMap, _ := a["quantiles"].(map[string]any)
+			for _, q := range quantiles {
+				row = append(row, lookupMCPQuantile(qMap, q))
+			}
+			rows = append(rows, row)
+		}
+		b.WriteString("\nHISTOGRAM AGGREGATE\n")
+		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	} else {
+		pool := doc.ScalarAggregate.All
+		if selectedOnly || len(pool) == 0 {
+			pool = doc.ScalarAggregate.Selected
+		}
+		cols := []queryColumn{{Name: "bucketStart"}, {Name: "sampleCount"}, {Name: "sum"}, {Name: "avg"}, {Name: "increase"}, {Name: "rate"}, {Name: "hasReset"}}
+		rows := make([][]any, 0, len(pool))
+		for _, s := range pool {
+			rows = append(rows, []any{formatBucketTimestamp(s["bucketStart"]), s["sampleCount"], s["sum"], s["avg"], s["increase"], s["rate"], s["hasReset"]})
+		}
+		b.WriteString("\nSCALAR AGGREGATE\n")
+		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	}
+	if len(doc.Timeseries) > 0 {
+		b.WriteString("\n\nSERIES\n")
+		limit := min(len(doc.Timeseries), 10)
+		sCols := []queryColumn{{Name: "seriesRef"}, {Name: "min"}, {Name: "avg"}, {Name: "max"}, {Name: "sum"}, {Name: "maxRate"}}
+		sRows := make([][]any, 0, limit)
+		for i := range limit {
+			ts := doc.Timeseries[i]
+			sRows = append(sRows, []any{ts.SeriesRef, ts.Stats["min"], ts.Stats["avg"], ts.Stats["max"], ts.Stats["sum"], ts.RateStats["max"]})
+		}
+		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: sCols, Rows: sRows}, maxBytes))
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func runMCPGroupedMetricAggregate(
+	ctx context.Context,
+	ds DataSource,
+	catalog mcpMetricCatalog,
+	selected []mcpMetricCatalogEntry,
+	groupBy []string,
+	win resolvedWindow,
+	buckets int64,
+	quantiles []float64,
+	maxBytes int,
+) *mcp.CallToolResult {
+	groups, count, err := viewerquery.GroupMetricSeries(selected, groupBy, true, maxMCPMetricGroups)
+	if err != nil {
+		return toolError(fmt.Sprintf("groupBy matched %d groups (max %d): add a narrower where filter or use query_telemetry", count, maxMCPMetricGroups))
+	}
+
+	isHist := viewerquery.IsHistogramMetricType(catalog.MetricType)
+	cols := []queryColumn{{Name: "group"}, {Name: "series"}}
+	if buckets > 1 {
+		cols = append(cols, queryColumn{Name: "bucketStart"})
+	}
+	if isHist {
+		cols = append(cols, queryColumn{Name: "count"}, queryColumn{Name: "sum"}, queryColumn{Name: "min"}, queryColumn{Name: "max"})
+		for _, q := range quantiles {
+			cols = append(cols, queryColumn{Name: "q" + strconv.FormatFloat(q, 'g', -1, 64)})
+		}
+	} else {
+		cols = append(cols, queryColumn{Name: "sampleCount"}, queryColumn{Name: "sum"}, queryColumn{Name: "avg"}, queryColumn{Name: "increase"}, queryColumn{Name: "rate"}, queryColumn{Name: "hasReset"})
+	}
+
+	bucketText := strconv.FormatInt(buckets, 10)
+	rows := make([][]any, 0)
+	for _, g := range groups {
+		raw, err := ds.CallRPC(ctx, "getMetricAggregateView", map[string]any{
+			"metricRef":          catalog.MetricRef,
+			"startTime":          win.startParam(),
+			"endTime":            win.endParam(),
+			"targetBuckets":      bucketText,
+			"viewBuckets":        bucketText,
+			"tzOffsetNs":         "0",
+			"quantiles":          quantiles,
+			"seriesRefs":         g.SeriesRefs,
+			"selectedSeriesRefs": g.SeriesRefs,
+		})
+		if err != nil {
+			return toolError(fmt.Sprintf("get_metric group %s failed: %v", g.Label, err))
+		}
+		var doc struct {
+			Aggregate       []map[string]any `json:"aggregate"`
+			ScalarAggregate struct {
+				Selected []map[string]any `json:"selected"`
+			} `json:"scalarAggregate"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return toolError(fmt.Sprintf("decode grouped aggregate: %v", err))
+		}
+		list := doc.ScalarAggregate.Selected
+		if isHist {
+			list = doc.Aggregate
+		}
+		for _, entry := range list {
+			row := []any{g.Label, len(g.SeriesRefs)}
+			if buckets > 1 {
+				tsKey := "bucketStart"
+				if isHist {
+					tsKey = "timestamp"
+				}
+				row = append(row, formatBucketTimestamp(entry[tsKey]))
+			}
+			if isHist {
+				row = append(row, entry["count"], entry["sum"], entry["min"], entry["max"])
+				qMap, _ := entry["quantiles"].(map[string]any)
+				for _, q := range quantiles {
+					row = append(row, lookupMCPQuantile(qMap, q))
+				}
+			} else {
+				row = append(row, entry["sampleCount"], entry["sum"], entry["avg"], entry["increase"], entry["rate"], entry["hasReset"])
+			}
+			rows = append(rows, row)
+		}
+	}
+
+	var b strings.Builder
+	if winLine := formatWindowLine(win); winLine != "" {
+		b.WriteString(winLine)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "GROUPED AGGREGATE (by %s) | %s\n", strings.Join(groupBy, ", "), catalog.Name)
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func formatBucketTimestamp(v any) any {
+	if v == nil {
+		return nil
+	}
+	s := strings.TrimSpace(formatQueryValue(v))
+	if ns, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return formatNsRFC3339(ns)
+	}
+	return s
+}
+
+func lookupMCPQuantile(qMap map[string]any, q float64) any {
+	return viewerquery.LookupQuantileValue(qMap, q)
+}
