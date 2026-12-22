@@ -142,19 +142,20 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 	options := telemetrySearchOptions{Limit: telemetryDefaultLimit}
 	var seriesRef, quantilesRaw, byRaw string
 	var whereRaw []string
-	var view, aggregate, jsonOutput bool
+	var view, aggregate, metadata, jsonOutput bool
 	var buckets int64
 	var step time.Duration
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref-or-name>",
-		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
-		Long: "📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. " +
-			"Pass --series for datapoints, or --view, --aggregate, --where, --by, or --step for computed rates, increases, quantiles, and peaks, bounded by --since/--anchor, --start/--end, or --all-time. " +
-			"In view modes, naming a metric emitted by multiple services automatically aggregates across services.",
-		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --view --quantiles 0.5,0.95,0.99\n" +
+		Short: "📈 Inspect one Metric, its computed summary, or series datapoints",
+		Long: "📈 Compute rates, increases, quantiles, and peaks for a Metric by metricRef or metric name by default. " +
+			"Pass --metadata for only the descriptor and series catalogue, --series for raw datapoints, or --aggregate, --where, --by, or --step for filtered or bucketed rollups, bounded by --since/--anchor, --start/--end, or --all-time. " +
+			"Naming a metric emitted by multiple services automatically aggregates across services.",
+		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --quantiles 0.5,0.95,0.99\n" +
 			"  otel-desktop-viewer metric process.memory.usage --anchor latest --since 30m --step 5m\n" +
 			"  otel-desktop-viewer metric http.server.duration --where method=GET --by route --all-time\n" +
 			"  otel-desktop-viewer metric http.server.duration --aggregate --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z\n" +
+			"  otel-desktop-viewer metric http.server.duration --metadata --json\n" +
 			"  otel-desktop-viewer metric http.server.duration --series <series-ref> --json",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -204,10 +205,15 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 
 			hasTimeBound := windowFlags.StartChanged || windowFlags.EndChanged || options.AllTime || windowFlags.SinceChanged || windowFlags.AnchorChanged
 			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets") || stepChanged || len(whereConditions) > 0 || len(groupByKeys) > 0
-			if !view && !aggregate && (hasViewOpt || (hasTimeBound && seriesRef == "")) {
+			if metadata {
+				if aggregate || view || seriesRef != "" || hasViewOpt || hasTimeBound {
+					return fmt.Errorf("--metadata cannot be combined with --aggregate, --series, --where, --by, --step, --buckets, --quantiles, or time bounds")
+				}
+			}
+			if !metadata && !aggregate && (hasViewOpt || view || seriesRef == "") {
 				view = true
 			}
-			viewMode := view || aggregate
+			viewMode := !metadata && (view || aggregate)
 
 			var quantiles []float64
 			if cmd.Flags().Changed("quantiles") {
@@ -385,13 +391,15 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
 	cmd.Flags().StringVar(&options.Service, "service", "", "Only match this service when resolving a metric name")
 	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter series by attribute key=value (repeatable, prefixes: datapoint., resource., scope.)")
-	cmd.Flags().StringVar(&byRaw, "by", "", "Group aggregate view by comma-separated attribute keys")
+	cmd.Flags().StringVar(&byRaw, "by", "", "Group aggregate summary by comma-separated attribute keys")
 	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Inspect all stored time")
+	cmd.Flags().BoolVar(&metadata, "metadata", false, "Return only the metric descriptor, attributes, and series catalogue")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
-	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
-	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)")
-	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
-	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m), mutually exclusive with --buckets")
+	_ = cmd.Flags().MarkHidden("view")
+	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate summary")
+	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99)")
+	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1)")
+	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series summaries (e.g. 1m, 5m), mutually exclusive with --buckets")
 	cmd.Flags().DurationVar(&options.Since, "since", 0, "Lookback window (e.g. 15m, 1h)")
 	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now, latest, now-<duration>, or latest-<duration>")
 	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")

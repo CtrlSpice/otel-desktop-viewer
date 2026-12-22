@@ -21,6 +21,8 @@ const (
 	ToolGetTrace        = "get_trace"
 	ToolSearchLogs      = "search_logs"
 	ToolGetLog          = "get_log"
+	ToolSearchMetrics   = "search_metrics"
+	ToolGetMetric       = "get_metric"
 	ToolQuery           = "query_telemetry"
 	ToolDraw            = "draw_telemetry"
 	ToolInspectSpan     = "inspect_span"
@@ -360,6 +362,26 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleGetLog(ctx, ds, req.Params.Arguments), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolSearchMetrics,
+		Title:       "Search Metrics",
+		Description: "Find metrics and metadata (default 1h at latest). Supports serviceName, name, where, and time bounds.",
+		InputSchema: searchMetricsInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleSearchMetrics(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolGetMetric,
+		Title:       "Get Metric",
+		Description: "Compute reset-safe counter rates, increases, histogram quantiles, peaks, grouping, and cross-service rollups (default mode: summary, all stored time). Modes: summary, series, datapoints (needs seriesRef).",
+		InputSchema: getMetricInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleGetMetric(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
 	})
 
 	server.AddTool(&mcp.Tool{
