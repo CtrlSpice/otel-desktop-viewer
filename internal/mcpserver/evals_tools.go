@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +18,6 @@ const (
 	maxEvalDatasets       = 16
 	maxEvalErrorRunIDs    = 64
 )
-
-var evalTimestampRunNameRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:__|[T ])\d{2}[-:]\d{2}[-:]\d{2}(?:\.\d+)?Z?$`)
 
 func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
 	const argsHint = `expected optional {"kind": "runs"|"overview"|"errors"|"tags", "datasets": ["..."], "query": "...", "runIds": ["..."], "caseKey": "...", "minRuns": 1, "sort": "field:asc|desc", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200}`
@@ -615,75 +611,17 @@ func handleGetEvalRuns(ctx context.Context, ds DataSource, runIDs []string, maxB
 
 	// Side-by-side comparison across 2 or more runs.
 	runFields := []string{"id", "evaluation", "name", "model", "caseCount", "passedCount", "failedCount", "errorCount", "passRate", "passAt1", "passPowK", "passAtK", "repeatScope", "primaryMetricMean", "totalTokens", "totalCost", "duration"}
-	runMaps := make([]map[string]any, 0, len(views))
-	for _, v := range views {
-		if runMap, ok := v["run"].(map[string]any); ok {
-			runMaps = append(runMaps, runMap)
-		} else {
-			runMaps = append(runMaps, map[string]any{})
-		}
-	}
-	displayNames := evalRunDisplayNames(runMaps)
-
-	type compareCase struct {
-		key          string
-		id           string
-		sourceCaseID any
-		name         any
-	}
-	var orderedCases []compareCase
-	seenCases := make(map[string]bool)
-	runCaseStatus := make([]map[string]string, len(views))
-
-	for i, v := range views {
-		runCaseStatus[i] = make(map[string]string)
-		resultsByCase := make(map[string][]map[string]any)
-		for _, rm := range sliceOfMaps(v["results"]) {
-			cid, _ := rm["caseID"].(string)
-			resultsByCase[cid] = append(resultsByCase[cid], rm)
-		}
-		for _, cm := range sliceOfMaps(v["cases"]) {
-			cid, _ := cm["id"].(string)
-			key := evalCompareCaseKey(cm)
-			if !seenCases[key] {
-				seenCases[key] = true
-				orderedCases = append(orderedCases, compareCase{
-					key:          key,
-					id:           cid,
-					sourceCaseID: cm["sourceCaseID"],
-					name:         cm["name"],
-				})
-			}
-			runCaseStatus[i][key] = summarizeEvalRunCase(cm, resultsByCase[cid])
-		}
-	}
-
-	compareCols := []queryColumn{{Name: "caseID"}, {Name: "sourceCaseID"}, {Name: "name"}}
-	for i := range views {
-		colName := strings.TrimSpace(displayNames[i])
-		if colName == "" {
-			colName = "run[" + strconv.Itoa(i) + "]"
-		}
-		compareCols = append(compareCols, queryColumn{Name: colName})
-	}
-	compareRows := make([][]any, 0, len(orderedCases))
-	for _, cc := range orderedCases {
-		row := []any{cc.id, cc.sourceCaseID, cc.name}
-		for i := range views {
-			if st, ok := runCaseStatus[i][cc.key]; ok {
-				row = append(row, st)
-			} else {
-				row = append(row, "missing")
-			}
-		}
-		compareRows = append(compareRows, row)
+	comparison := viewerquery.BuildEvalComparison(views)
+	compareCols := make([]queryColumn, len(comparison.Columns))
+	for i, c := range comparison.Columns {
+		compareCols[i] = queryColumn{Name: c}
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "COMPARED RUNS (%d)\n", len(runMaps))
-	b.WriteString(formatQueryTableWithLimit(mapTableResult(runFields, runMaps, false), maxBytes))
-	fmt.Fprintf(&b, "\n\nCASES COMPARISON (%d)\n", len(compareRows))
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: compareCols, Rows: compareRows}, maxBytes))
+	fmt.Fprintf(&b, "COMPARED RUNS (%d)\n", len(comparison.RunMaps))
+	b.WriteString(formatQueryTableWithLimit(mapTableResult(runFields, comparison.RunMaps, false), maxBytes))
+	fmt.Fprintf(&b, "\n\nCASES COMPARISON (%d)\n", len(comparison.Rows))
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: compareCols, Rows: comparison.Rows}, maxBytes))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(b.String(), maxBytes)}}}
 }
 
@@ -706,112 +644,19 @@ func cleanEvalDatasets(raw []string) ([]string, error) {
 }
 
 func parseEvalQueryInput(raw string) (any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, nil
+	node, err := viewerquery.ParseEvalQuery(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid query JSON: %w", err)
 	}
-	if strings.HasPrefix(trimmed, "{") {
-		var node any
-		if err := decodeExactJSON([]byte(trimmed), &node); err != nil {
-			return nil, fmt.Errorf("invalid query JSON: %w", err)
-		}
-		return node, nil
-	}
-	return map[string]any{
-		"type": "text",
-		"query": map[string]any{
-			"fieldOperator": "CONTAINS",
-			"value":         trimmed,
-		},
-	}, nil
+	return node, nil
 }
 
 func parseEvalSortInput(raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, nil
+	spec, err := viewerquery.ParseEvalSort(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sort %w", err)
 	}
-	field := trimmed
-	direction := "desc"
-	if idx := strings.LastIndexByte(trimmed, ':'); idx >= 0 {
-		field = strings.TrimSpace(trimmed[:idx])
-		direction = strings.ToLower(strings.TrimSpace(trimmed[idx+1:]))
-	}
-	if field == "" {
-		return nil, fmt.Errorf("invalid sort %q: field name cannot be empty", raw)
-	}
-	if direction != "asc" && direction != "desc" {
-		return nil, fmt.Errorf("invalid sort direction %q: expected asc or desc", direction)
-	}
-	return map[string]any{
-		"field":     field,
-		"direction": direction,
-	}, nil
-}
-
-func evalRunDisplayName(runMap map[string]any) string {
-	rawName, _ := runMap["name"].(string)
-	trimmedName := strings.TrimSpace(rawName)
-	model, _ := runMap["model"].(string)
-	trimmedModel := strings.TrimSpace(model)
-	if trimmedName != "" && evalTimestampRunNameRE.MatchString(trimmedName) && trimmedModel != "" {
-		return trimmedModel
-	}
-	return rawName
-}
-
-func evalRunDisplayNames(runMaps []map[string]any) []string {
-	baseNames := make([]string, len(runMaps))
-	counts := make(map[string]int, len(runMaps))
-	for i, runMap := range runMaps {
-		name := evalRunDisplayName(runMap)
-		baseNames[i] = name
-		counts[name]++
-	}
-	out := make([]string, len(runMaps))
-	for i, runMap := range runMaps {
-		rawName, _ := runMap["name"].(string)
-		display := baseNames[i]
-		if counts[display] > 1 && display != rawName && rawName != "" {
-			out[i] = display + " (" + rawName + ")"
-		} else {
-			out[i] = display
-		}
-	}
-	return out
-}
-
-func evalCompareCaseKey(caseMap map[string]any) string {
-	if sc, ok := caseMap["sourceCaseID"].(string); ok {
-		if trimmed := strings.TrimSpace(sc); trimmed != "" {
-			return trimmed
-		}
-	}
-	cid, _ := caseMap["id"].(string)
-	return cid
-}
-
-func summarizeEvalRunCase(caseMap map[string]any, results []map[string]any) string {
-	if len(results) == 0 {
-		return "no results"
-	}
-	parts := make([]string, 0, len(results))
-	for _, r := range results {
-		status := "ok"
-		if hasErr, _ := r["hasError"].(bool); hasErr {
-			status = "error"
-		} else if s, ok := r["status"].(string); ok && s != "" {
-			status = s
-		}
-		parts = append(parts, status)
-	}
-	if len(parts) == 1 {
-		return parts[0]
-	}
-	if errFlag, _ := caseMap["hasError"].(bool); errFlag {
-		return fmt.Sprintf("%s (%d runs, err)", parts[0], len(parts))
-	}
-	return fmt.Sprintf("%d results (%s)", len(parts), strings.Join(parts, ","))
+	return spec, nil
 }
 
 func sliceOfMaps(raw any) []map[string]any {
@@ -854,18 +699,7 @@ func mapTableResult(fields []string, items []map[string]any, truncated bool) que
 }
 
 func compactEvalTaggedScalar(raw any) string {
-	if raw == nil {
-		return "null"
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return formatQueryValue(raw)
-	}
-	kind, _ := m["kind"].(string)
-	if kind == "empty" || kind == "" {
-		return "null"
-	}
-	return formatQueryValue(m["value"])
+	return viewerquery.CompactEvalTaggedScalar(raw)
 }
 
 func formatEvalTaggedBlock(raw any) string {
