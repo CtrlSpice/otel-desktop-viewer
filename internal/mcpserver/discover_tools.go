@@ -211,7 +211,62 @@ func isZeroTraceID(id string) bool {
 	return true
 }
 
-func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, supportsUI bool) *mcp.CallToolResult {
+type discoverToolRequest interface {
+	isDiscoverToolRequest()
+}
+
+type discoverOverviewRequest struct {
+	ServiceName     string
+	Signals         map[string]bool
+	SignalsFiltered bool
+	ErrorsOnly      bool
+	Limit           int
+	LimitSet        bool
+	Window          timeWindowInput
+}
+
+func (discoverOverviewRequest) isDiscoverToolRequest() {}
+
+type discoverServicesRequest struct {
+	ServiceName     string
+	Signals         map[string]bool
+	SignalsFiltered bool
+	Limit           int
+	Window          timeWindowInput
+}
+
+func (discoverServicesRequest) isDiscoverToolRequest() {}
+
+type discoverConnectionsRequest struct {
+	ServiceName string
+	Limit       int
+	Window      timeWindowInput
+}
+
+func (discoverConnectionsRequest) isDiscoverToolRequest() {}
+
+type discoverAttributeKeysRequest struct {
+	ServiceName string
+	Signal      string
+	OwnerType   string
+	Limit       int
+	Window      timeWindowInput
+}
+
+func (discoverAttributeKeysRequest) isDiscoverToolRequest() {}
+
+type discoverAttributeValuesRequest struct {
+	ServiceName  string
+	Signal       string
+	OwnerType    string
+	AttributeKey string
+	Limit        int
+	Window       timeWindowInput
+}
+
+func (discoverAttributeValuesRequest) isDiscoverToolRequest() {}
+
+func parseDiscoverToolRequest(rawArgs json.RawMessage) (discoverToolRequest, error) {
 	const argsHint = `expected optional {"kind": "overview"|"services"|"connections"|"attributeKeys"|"attributeValues", "serviceName": "...", "signals": ["traces","logs","metrics","evals"], "attributeKey": "...", "ownerType": "...", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..50, "errorsOnly": bool}`
 	var args struct {
 		Kind         string   `json:"kind"`
@@ -231,7 +286,7 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	trimmed := bytes.TrimSpace(rawArgs)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if err := decodeStrictJSON(trimmed, &args); err != nil {
-			return toolError(fmt.Sprintf("invalid discover_telemetry arguments: %v. Hint: %s", err, argsHint))
+			return nil, fmt.Errorf("invalid discover_telemetry arguments: %v. Hint: %s", err, argsHint)
 		}
 	}
 
@@ -242,13 +297,13 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	switch kind {
 	case "overview", "services", "connections", "attributeKeys", "attributeValues":
 	default:
-		return toolError(fmt.Sprintf("invalid kind %q: expected overview, services, connections, attributeKeys, or attributeValues. Hint: %s", kind, argsHint))
+		return nil, fmt.Errorf("invalid kind %q: expected overview, services, connections, attributeKeys, or attributeValues. Hint: %s", kind, argsHint)
 	}
 
 	svcName := strings.TrimSpace(args.ServiceName)
 	svcAlias := strings.TrimSpace(args.Service)
 	if svcName != "" && svcAlias != "" && !strings.EqualFold(svcName, svcAlias) {
-		return toolError("service and serviceName conflict. Pass only one service filter. Hint: " + argsHint)
+		return nil, fmt.Errorf("service and serviceName conflict. Pass only one service filter. Hint: %s", argsHint)
 	}
 	serviceName := svcName
 	if serviceName == "" {
@@ -257,42 +312,134 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 
 	signalsEnabled, err := parseDiscoverSignals(args.Signals)
 	if err != nil {
-		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+		return nil, fmt.Errorf("%v. Hint: %s", err, argsHint)
 	}
-	signalsFiltered := len(args.Signals) > 0
 
 	limit := defaultDiscoverLimit
 	if args.Limit != nil {
 		limit = *args.Limit
 	}
 	if limit < 1 || limit > maxDiscoverLimit {
-		return toolError(fmt.Sprintf("limit must be between 1 and %d (got %d). Hint: %s", maxDiscoverLimit, limit, argsHint))
+		return nil, fmt.Errorf("limit must be between 1 and %d (got %d). Hint: %s", maxDiscoverLimit, limit, argsHint)
 	}
 
-	win, err := resolveWindow(ctx, ds, timeWindowInput{
+	attrKey := strings.TrimSpace(args.AttributeKey)
+	ownerType := strings.TrimSpace(args.OwnerType)
+	if attrKey != "" && kind != "attributeValues" {
+		return nil, fmt.Errorf(`attributeKey is only valid with kind "attributeValues" (got %q). Hint: %s`, kind, argsHint)
+	}
+	if ownerType != "" && kind != "attributeKeys" && kind != "attributeValues" {
+		return nil, fmt.Errorf(`ownerType is only valid with kind "attributeKeys" or "attributeValues" (got %q). Hint: %s`, kind, argsHint)
+	}
+	if args.ErrorsOnly && kind != "overview" {
+		return nil, fmt.Errorf(`errorsOnly is only valid with kind "overview" (got %q). Hint: %s`, kind, argsHint)
+	}
+
+	window := timeWindowInput{
 		StartTime: args.StartTime,
 		EndTime:   args.EndTime,
 		Since:     args.Since,
 		Anchor:    args.Anchor,
 		AllTime:   args.AllTime,
-	}, scopeAll, false, time.Now())
-	if err != nil {
-		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
 	}
 
 	switch kind {
 	case "services":
-		return handleDiscoverServices(ctx, ds, win, serviceName, limit)
+		return discoverServicesRequest{
+			ServiceName:     serviceName,
+			Signals:         signalsEnabled,
+			SignalsFiltered: len(args.Signals) > 0,
+			Limit:           limit,
+			Window:          window,
+		}, nil
 	case "connections":
-		return handleDiscoverConnections(ctx, ds, win, serviceName, limit)
-	case "attributeKeys":
-		return handleDiscoverAttributeKeys(ctx, ds, win, serviceName, args.Signals, args.OwnerType, limit)
-	case "attributeValues":
-		attrKey := strings.TrimSpace(args.AttributeKey)
-		if attrKey == "" {
-			return toolError("attributeKey is required when kind is attributeValues. Hint: " + argsHint)
+		if len(args.Signals) > 0 {
+			return nil, fmt.Errorf("connections are derived from trace spans only and do not accept signals. Hint: %s", argsHint)
 		}
-		return handleDiscoverAttributeValues(ctx, ds, win, serviceName, args.Signals, args.OwnerType, attrKey, limit)
+		return discoverConnectionsRequest{ServiceName: serviceName, Limit: limit, Window: window}, nil
+	case "attributeKeys":
+		sig, sigErr := resolveDiscoverAttrSignal(args.Signals)
+		if sigErr != nil {
+			return nil, fmt.Errorf("%v. Hint: %s", sigErr, argsHint)
+		}
+		return discoverAttributeKeysRequest{ServiceName: serviceName, Signal: sig, OwnerType: ownerType, Limit: limit, Window: window}, nil
+	case "attributeValues":
+		if attrKey == "" {
+			return nil, fmt.Errorf("attributeKey is required when kind is attributeValues. Hint: %s", argsHint)
+		}
+		sig, sigErr := resolveDiscoverAttrSignal(args.Signals)
+		if sigErr != nil {
+			return nil, fmt.Errorf("%v. Hint: %s", sigErr, argsHint)
+		}
+		return discoverAttributeValuesRequest{ServiceName: serviceName, Signal: sig, OwnerType: ownerType, AttributeKey: attrKey, Limit: limit, Window: window}, nil
+	default:
+		return discoverOverviewRequest{
+			ServiceName:     serviceName,
+			Signals:         signalsEnabled,
+			SignalsFiltered: len(args.Signals) > 0,
+			ErrorsOnly:      args.ErrorsOnly,
+			Limit:           limit,
+			LimitSet:        args.Limit != nil,
+			Window:          window,
+		}, nil
+	}
+}
+
+func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, supportsUI bool) *mcp.CallToolResult {
+	const argsHint = `expected optional {"kind": "overview"|"services"|"connections"|"attributeKeys"|"attributeValues", "serviceName": "...", "signals": ["traces","logs","metrics","evals"], "attributeKey": "...", "ownerType": "...", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..50, "errorsOnly": bool}`
+	req, err := parseDiscoverToolRequest(rawArgs)
+	if err != nil {
+		return toolError(err.Error())
+	}
+
+	var overview discoverOverviewRequest
+	switch r := req.(type) {
+	case discoverServicesRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeAll, false, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+		}
+		return handleDiscoverServices(ctx, ds, win, r.ServiceName, r.Signals, r.SignalsFiltered, r.Limit)
+	case discoverConnectionsRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeAll, false, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+		}
+		return handleDiscoverConnections(ctx, ds, win, r.ServiceName, r.Limit)
+	case discoverAttributeKeysRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeAll, false, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+		}
+		return handleDiscoverAttributeKeys(ctx, ds, win, r.ServiceName, r.Signal, r.OwnerType, r.Limit)
+	case discoverAttributeValuesRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeAll, false, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+		}
+		return handleDiscoverAttributeValues(ctx, ds, win, r.ServiceName, r.Signal, r.OwnerType, r.AttributeKey, r.Limit)
+	case discoverOverviewRequest:
+		overview = r
+	default:
+		return toolError("unsupported discover_telemetry request type")
+	}
+
+	win, err := resolveWindow(ctx, ds, overview.Window, scopeAll, false, time.Now())
+	if err != nil {
+		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+	}
+	serviceName := overview.ServiceName
+	signalsEnabled := overview.Signals
+	signalsFiltered := overview.SignalsFiltered
+	limit := overview.Limit
+	args := struct {
+		Limit      *int
+		ErrorsOnly bool
+	}{
+		ErrorsOnly: overview.ErrorsOnly,
+	}
+	if overview.LimitSet {
+		args.Limit = &limit
 	}
 
 	bounds := win.Bounds

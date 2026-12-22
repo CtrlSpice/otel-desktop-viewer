@@ -112,6 +112,7 @@ type compactTraceSpan struct {
 	ParentSpanID   *string `json:"parentSpanId"`
 	Service        string  `json:"service"`
 	Name           string  `json:"name"`
+	StatusCode     string  `json:"statusCode"`
 	StartOffsetNs  string  `json:"startOffsetNs"`
 	DurationNs     string  `json:"durationNs"`
 	SelfDurationNs *string `json:"selfDurationNs"`

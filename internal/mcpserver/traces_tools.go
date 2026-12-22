@@ -128,10 +128,24 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 		summaries = summaries[:limit]
 	}
 
+	errorServices := fetchTraceErrorServices(ctx, ds, func() []string {
+		ids := make([]string, 0, len(summaries))
+		for _, s := range summaries {
+			if s.ErrorCount > 0 {
+				ids = append(ids, s.TraceID)
+			}
+		}
+		return ids
+	}())
+
 	hasFilter := len(conds) > 0
+	hasErrorServices := len(errorServices) > 0
 	cols := []queryColumn{
-		{Name: "traceId"}, {Name: "serviceName"}, {Name: "rootSpan"},
+		{Name: "traceId"}, {Name: "rootService"}, {Name: "rootSpan"},
 		{Name: "startTime"}, {Name: "duration"}, {Name: "spanCount"}, {Name: "errorCount"},
+	}
+	if hasErrorServices {
+		cols = append(cols, queryColumn{Name: "errorServices"})
 	}
 	if hasFilter {
 		cols = append(cols, queryColumn{Name: "matchedSpans"})
@@ -154,6 +168,13 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 			durText = formatDurationNs(ns)
 		}
 		row := []any{s.TraceID, svc, root, startText, durText, int64(s.SpanCount), int64(s.ErrorCount)}
+		if hasErrorServices {
+			if errSvcs := errorServices[strings.ToLower(strings.TrimSpace(s.TraceID))]; errSvcs != "" {
+				row = append(row, errSvcs)
+			} else {
+				row = append(row, nil)
+			}
+		}
 		if hasFilter {
 			var m any
 			rawMatched := bytes.TrimSpace(s.MatchedSpans)
@@ -182,6 +203,53 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 	}
 	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func fetchTraceErrorServices(ctx context.Context, ds DataSource, traceIDs []string) map[string]string {
+	seen := make(map[string]bool, len(traceIDs))
+	validIDs := make([]string, 0, len(traceIDs))
+	for _, rawID := range traceIDs {
+		norm, err := normalizeHexID(rawID, 32)
+		if err != nil || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		validIDs = append(validIDs, norm)
+	}
+	if len(validIDs) == 0 {
+		return nil
+	}
+	literals := make([]string, len(validIDs))
+	for i, id := range validIDs {
+		literals[i] = "'" + id + "'::uuid"
+	}
+	sqlText := fmt.Sprintf(
+		"select trace_id_wire(trace_id) as trace_id, string_agg(distinct coalesce(nullif(service_name, ''), '(unknown)'), ', ' order by coalesce(nullif(service_name, ''), '(unknown)')) as error_services from spans where status_code = 2 and trace_id in (%s) group by trace_id",
+		strings.Join(literals, ", "),
+	)
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+		"sql":   sqlText,
+		"limit": len(validIDs),
+	})
+	if err != nil {
+		return nil
+	}
+	result, err := decodeQueryResult(raw)
+	if err != nil || len(result.Rows) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(result.Rows))
+	for _, row := range result.Rows {
+		if len(row) < 2 {
+			continue
+		}
+		tID := strings.ToLower(strings.TrimSpace(formatQueryValue(row[0])))
+		svcs := strings.TrimSpace(formatQueryValue(row[1]))
+		if tID != "" && svcs != "" {
+			out[tID] = svcs
+		}
+	}
+	return out
 }
 
 func handleGetTrace(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
@@ -247,6 +315,7 @@ func fetchTraceOverview(ctx context.Context, ds DataSource, traceID string, maxB
 			ParentSpanID   *string `json:"parentSpanId"`
 			Service        string  `json:"service"`
 			Name           string  `json:"name"`
+			StatusCode     string  `json:"statusCode"`
 			StartOffsetNs  string  `json:"startOffsetNs"`
 			DurationNs     string  `json:"durationNs"`
 			SelfDurationNs *string `json:"selfDurationNs"`
@@ -284,7 +353,7 @@ func fetchTraceOverview(ctx context.Context, ds DataSource, traceID string, maxB
 		if sp.SelfDurationNs != nil {
 			self = fmtNs(*sp.SelfDurationNs)
 		}
-		spanRows = append(spanRows, []any{sp.SpanID, parent, sp.Service, sp.Name, fmtNs(sp.StartOffsetNs), fmtNs(sp.DurationNs), self})
+		spanRows = append(spanRows, []any{sp.SpanID, parent, sp.Service, sp.Name, sp.StatusCode, fmtNs(sp.StartOffsetNs), fmtNs(sp.DurationNs), self})
 	}
 	logRows := make([][]any, 0, len(res.Logs))
 	for _, lg := range res.Logs {
@@ -304,7 +373,7 @@ func fetchTraceOverview(ctx context.Context, ds DataSource, traceID string, maxB
 		res.Trace.TraceID, res.Trace.SpanCount, res.Trace.LogCount, startRFC, fmtNs(res.Trace.DurationNs))
 	b.WriteString("\nSPANS\n")
 	b.WriteString(formatQueryTableWithLimit(queryResult{
-		Columns: []queryColumn{{Name: "spanId"}, {Name: "parentSpanId"}, {Name: "service"}, {Name: "name"}, {Name: "startOffset"}, {Name: "duration"}, {Name: "selfDuration"}},
+		Columns: []queryColumn{{Name: "spanId"}, {Name: "parentSpanId"}, {Name: "service"}, {Name: "name"}, {Name: "status"}, {Name: "startOffset"}, {Name: "duration"}, {Name: "selfDuration"}},
 		Rows:    spanRows,
 	}, maxBytes))
 	if len(logRows) > 0 {

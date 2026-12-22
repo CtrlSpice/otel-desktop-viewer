@@ -578,7 +578,7 @@ var getMetricInputSchema = json.RawMessage(`{
     "buckets": { "type": "integer", "minimum": 1, "maximum": 1000 },
     "quantiles": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 } },
     "seriesRef": { "type": "string" },
-    "mode": { "type": "string", "enum": ["summary", "series", "datapoints"] },
+    "mode": { "type": "string", "enum": ["summary", "metadata", "datapoints"] },
     "startTime": { "type": "string" },
     "endTime": { "type": "string" },
     "since": { "type": "string" },

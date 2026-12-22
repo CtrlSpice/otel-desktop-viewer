@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSearchEvalsRunsOverviewErrorsTags(t *testing.T) {
@@ -292,5 +293,55 @@ func TestGetEvalRunCompareCaseStep(t *testing.T) {
 			res := handleGetEval(ctx, ds, json.RawMessage(raw), defaultMaxQueryBytes)
 			assert.True(t, res.IsError, "expected error for %s", raw)
 		}
+	})
+}
+
+func TestParseSearchEvalsAndGetEvalMatrices(t *testing.T) {
+	const (
+		run1  = "11111111-1111-1111-1111-111111111111"
+		step1 = "33333333-3333-3333-3333-333333333333"
+	)
+
+	t.Run("tags preserves limit and handleSearchEvalTags slices", func(t *testing.T) {
+		req, err := parseSearchEvalsRequest(json.RawMessage(`{"kind":"tags","limit":1}`))
+		require.NoError(t, err)
+		tr, ok := req.(evalTagsRequest)
+		require.True(t, ok)
+		assert.Equal(t, 1, tr.Limit)
+
+		ds := &stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("listEvalTags", map[string]any{}): json.RawMessage(`{"tags":[{"tag":"alpha","scopeKind":"case","count":2,"lastUsedAt":"1"},{"tag":"beta","scopeKind":"case","count":1,"lastUsedAt":"2"}]}`),
+			},
+		}
+		res := handleSearchEvals(context.Background(), ds, json.RawMessage(`{"kind":"tags","limit":1}`), defaultMaxQueryBytes)
+		require.False(t, res.IsError)
+		text := textFromCallResult(t, res)
+		assert.Contains(t, text, "alpha")
+		assert.NotContains(t, text, "beta")
+	})
+
+	t.Run("search_evals resolveWindow error keeps Hint", func(t *testing.T) {
+		ds := &stubDataSource{rpc: map[string]json.RawMessage{}}
+		res := handleSearchEvals(context.Background(), ds, json.RawMessage(`{"kind":"runs","startTime":"bogus"}`), defaultMaxQueryBytes)
+		require.True(t, res.IsError)
+		assert.Contains(t, textFromCallResult(t, res), "Hint:")
+	})
+
+	t.Run("get_eval rejects limit except ambiguous stepId lookup", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"runIds":["` + run1 + `"],"limit":5}`,
+			`{"runIds":["` + run1 + `"],"caseId":"c1","limit":5}`,
+			`{"runIds":["` + run1 + `"],"stepId":"` + step1 + `","limit":5}`,
+		} {
+			_, err := parseGetEvalRequest(json.RawMessage(raw))
+			require.Error(t, err, "expected error for %s", raw)
+			assert.Contains(t, err.Error(), "limit is only valid when looking up a stepId without runIds")
+		}
+		req, err := parseGetEvalRequest(json.RawMessage(`{"stepId":"` + step1 + `","limit":5}`))
+		require.NoError(t, err)
+		sr, ok := req.(evalGetStepRequest)
+		require.True(t, ok)
+		assert.Equal(t, 5, sr.Limit)
 	})
 }

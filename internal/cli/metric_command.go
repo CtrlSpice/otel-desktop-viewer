@@ -78,18 +78,9 @@ func parseMetricGroupBy(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("--by requires comma-separated attribute keys, for example --by route,status")
 	}
-	parts := strings.Split(raw, ",")
-	seen := make(map[string]bool, len(parts))
-	keys := make([]string, 0, len(parts))
-	for _, part := range parts {
-		key := strings.TrimSpace(part)
-		if key == "" {
-			return nil, fmt.Errorf("invalid --by %q: attribute keys cannot be empty. Try: --by route,status", raw)
-		}
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
+	keys, err := viewerquery.NormalizeMetricGroupByKeys(strings.Split(raw, ","), 0)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --by %q: %v. Try: --by route,status", raw, err)
 	}
 	return keys, nil
 }
@@ -290,7 +281,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 					matchedSubset = len(selectedSeries) < len(catalog.Series)
 				}
 				if len(groupByKeys) > 0 {
-					groups, err := groupMetricSeries(selectedSeries, groupByKeys)
+					groups, err := groupMetricSeries(selectedSeries, catalog.ResourceAttrs, groupByKeys)
 					if err != nil {
 						return err
 					}

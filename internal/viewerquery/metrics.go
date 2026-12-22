@@ -89,12 +89,25 @@ func FilterMetricSeries(series []MetricSeriesEntry, resourceAttrs, scopeAttrs ma
 // GroupMetricSeries groups series by keys and sorts groups lexicographically by tuple.
 // When maxGroups > 0 and distinct groups exceed maxGroups, it returns the group count in an error.
 func GroupMetricSeries(series []MetricSeriesEntry, keys []string, absentOnEmpty bool, maxGroups int) ([]MetricSeriesGroup, int, error) {
+	return GroupMetricSeriesWithResource(series, nil, keys, absentOnEmpty, maxGroups)
+}
+
+// GroupMetricSeriesWithResource groups series by keys, falling back to resourceAttrs for
+// service keys ("service" / "service.name") when absent on individual datapoints.
+func GroupMetricSeriesWithResource(series []MetricSeriesEntry, resourceAttrs map[string]string, keys []string, absentOnEmpty bool, maxGroups int) ([]MetricSeriesGroup, int, error) {
 	byTuple := make(map[string]*MetricSeriesGroup)
 	for _, entry := range series {
 		tuple := make([]string, len(keys))
 		parts := make([]string, len(keys))
 		for i, key := range keys {
 			val, ok := entry.Attrs[key]
+			if (!ok || (absentOnEmpty && val == "")) && (key == "service" || key == "service.name") && len(resourceAttrs) > 0 {
+				if rv, rok := resourceAttrs["service"]; rok && (!absentOnEmpty || rv != "") {
+					val, ok = rv, true
+				} else if rv, rok := resourceAttrs["service.name"]; rok && (!absentOnEmpty || rv != "") {
+					val, ok = rv, true
+				}
+			}
 			if !ok || (absentOnEmpty && val == "") {
 				val = "(absent)"
 			}
@@ -138,9 +151,47 @@ func MetricWhereMap(specs []WhereSpec) map[string]string {
 	return out
 }
 
-// HasServiceGroupByKey reports whether keys includes "service" or "service.name".
+// NormalizeMetricGroupByKey trims raw and maps common service attribute aliases to "service".
+func NormalizeMetricGroupByKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	switch key {
+	case "service.name", "service_name", "serviceName", "resource.service.name", "resource.service_name":
+		return "service"
+	default:
+		return key
+	}
+}
+
+// NormalizeMetricGroupByKeys trims, normalizes service aliases, rejects empty keys,
+// deduplicates preserving order, and enforces maxKeys when maxKeys > 0.
+func NormalizeMetricGroupByKeys(raw []string, maxKeys int) ([]string, error) {
+	if maxKeys > 0 && len(raw) > maxKeys {
+		return nil, fmt.Errorf("groupBy supports at most %d keys (got %d)", maxKeys, len(raw))
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		key := NormalizeMetricGroupByKey(item)
+		if key == "" {
+			return nil, fmt.Errorf("groupBy keys cannot be empty")
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	return out, nil
+}
+
+// HasServiceGroupByKey reports whether keys includes "service", "service.name", or a normalized alias.
 func HasServiceGroupByKey(keys []string) bool {
-	return slices.Contains(keys, "service") || slices.Contains(keys, "service.name")
+	for _, key := range keys {
+		norm := NormalizeMetricGroupByKey(key)
+		if norm == "service" || norm == "service.name" {
+			return true
+		}
+	}
+	return false
 }
 
 // LookupQuantileValue looks up target inside a JSON-decoded quantile map.

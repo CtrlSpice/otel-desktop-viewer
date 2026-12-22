@@ -116,6 +116,47 @@ func exactTimeUnixNano(t time.Time) uint64 {
 	return ns
 }
 
+// validateTimeWindowInputSyntax checks time window field conflicts and syntax
+// without making any RPC calls. It reports whether any time field was supplied.
+func validateTimeWindowInputSyntax(in timeWindowInput) (bool, error) {
+	hasStart := strings.TrimSpace(in.StartTime) != ""
+	hasEnd := strings.TrimSpace(in.EndTime) != ""
+	hasSince := strings.TrimSpace(in.Since) != ""
+	hasAnchor := strings.TrimSpace(in.Anchor) != ""
+	hasAny := in.AllTime || hasStart || hasEnd || hasSince || hasAnchor
+
+	if in.AllTime && (hasStart || hasEnd || hasSince || hasAnchor) {
+		return hasAny, fmt.Errorf("allTime cannot be combined with startTime, endTime, since, or anchor")
+	}
+	if hasSince && hasStart && hasEnd {
+		return hasAny, fmt.Errorf("since cannot be combined with both startTime and endTime")
+	}
+	if hasAnchor && (hasStart || hasEnd) {
+		return hasAny, fmt.Errorf("anchor cannot be combined with startTime or endTime")
+	}
+	if hasSince {
+		if _, err := parseMCPDuration(in.Since); err != nil {
+			return hasAny, fmt.Errorf("since: %w", err)
+		}
+	}
+	if hasAnchor {
+		if _, _, err := parseAnchor(in.Anchor); err != nil {
+			return hasAny, err
+		}
+	}
+	if hasStart {
+		if _, _, err := normalizeTimestampBound(in.StartTime); err != nil {
+			return hasAny, fmt.Errorf("startTime: %w", err)
+		}
+	}
+	if hasEnd {
+		if _, _, err := normalizeTimestampBound(in.EndTime); err != nil {
+			return hasAny, fmt.Errorf("endTime: %w", err)
+		}
+	}
+	return hasAny, nil
+}
+
 func resolveWindow(
 	ctx context.Context,
 	ds DataSource,

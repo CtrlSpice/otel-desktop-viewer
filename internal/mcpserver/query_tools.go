@@ -169,12 +169,16 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 	}
 	var parts []string
 	var total uint64
+	var exampleTS string
 	if stats.Traces != nil {
 		total += stats.Traces.SpanCount
 		if stats.Traces.SpanCount > 0 {
 			entry := fmt.Sprintf("%d spans", stats.Traces.SpanCount)
 			if latest := formatUnixNanoShort(stats.Traces.LastReceived); latest != "" {
 				entry += fmt.Sprintf(" (latest %s)", latest)
+				if exampleTS == "" {
+					exampleTS = latest
+				}
 			}
 			parts = append(parts, entry)
 		}
@@ -185,6 +189,9 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 			entry := fmt.Sprintf("%d logs", stats.Logs.LogCount)
 			if latest := formatUnixNanoShort(stats.Logs.LastReceived); latest != "" {
 				entry += fmt.Sprintf(" (latest %s)", latest)
+				if exampleTS == "" {
+					exampleTS = latest
+				}
 			}
 			parts = append(parts, entry)
 		}
@@ -195,6 +202,9 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 			entry := fmt.Sprintf("%d metrics", stats.Metrics.MetricCount)
 			if latest := formatUnixNanoShort(stats.Metrics.LastReceived); latest != "" {
 				entry += fmt.Sprintf(" (latest %s)", latest)
+				if exampleTS == "" {
+					exampleTS = latest
+				}
 			}
 			parts = append(parts, entry)
 		}
@@ -212,6 +222,13 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 	extra := "Call discover_telemetry to inspect available service names, time bounds, and IDs."
 	if strings.Contains(lower, "attributes[") || strings.Contains(lower, "otel_value_text") {
 		extra = "Verify exact service_name and attribute keys with discover_telemetry or json_keys(attributes::json)."
+	}
+	if (strings.Contains(lower, "timestamp") || strings.Contains(lower, "start_time") || strings.Contains(lower, "end_time")) &&
+		!strings.Contains(lower, "epoch_ns(") {
+		if exampleTS == "" {
+			exampleTS = "2026-10-19T18:00:00Z"
+		}
+		extra += fmt.Sprintf(" For time filters, use epoch_ns('%s') instead of hand-computed Unix nanoseconds.", exampleTS)
 	}
 	return fmt.Sprintf("Hint: active database has %s. %s", strings.Join(parts, ", "), extra)
 }

@@ -19,8 +19,61 @@ const (
 	maxEvalErrorRunIDs    = 64
 )
 
-func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
-	const argsHint = `expected optional {"kind": "runs"|"overview"|"errors"|"tags", "datasets": ["..."], "query": "...", "runIds": ["..."], "caseKey": "...", "minRuns": 1, "sort": "field:asc|desc", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200}`
+type searchEvalsRequest interface {
+	isSearchEvalsRequest()
+}
+
+type evalRunsRequest struct {
+	Window   timeWindowInput
+	Datasets []string
+	Query    any
+	Sort     map[string]any
+	Limit    int
+}
+
+func (evalRunsRequest) isSearchEvalsRequest() {}
+
+type evalOverviewRequest struct {
+	Window   timeWindowInput
+	Datasets []string
+	Query    any
+	MinRuns  int
+	Sort     map[string]any
+	Limit    int
+}
+
+func (evalOverviewRequest) isSearchEvalsRequest() {}
+
+type evalOverviewCaseRequest struct {
+	Window   timeWindowInput
+	Datasets []string
+	Query    any
+	CaseKey  string
+	Limit    int
+}
+
+func (evalOverviewCaseRequest) isSearchEvalsRequest() {}
+
+type evalErrorsRequest struct {
+	RunIDs   []string
+	Window   timeWindowInput
+	Datasets []string
+	Query    any
+	Limit    int
+}
+
+func (evalErrorsRequest) isSearchEvalsRequest() {}
+
+const searchEvalsArgsHint = `expected optional {"kind": "runs"|"overview"|"errors"|"tags", "datasets": ["..."], "query": "...", "runIds": ["..."], "caseKey": "...", "minRuns": 1, "sort": "field:asc|desc", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200}`
+
+type evalTagsRequest struct {
+	Datasets []string
+	Limit    int
+}
+
+func (evalTagsRequest) isSearchEvalsRequest() {}
+
+func parseSearchEvalsRequest(rawArgs json.RawMessage) (searchEvalsRequest, error) {
 	var args struct {
 		Kind     string   `json:"kind"`
 		Datasets []string `json:"datasets"`
@@ -35,7 +88,7 @@ func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessa
 	trimmed := bytes.TrimSpace(rawArgs)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if err := decodeStrictJSON(trimmed, &args); err != nil {
-			return toolError(fmt.Sprintf("invalid search_evals arguments: %v. Hint: %s", err, argsHint))
+			return nil, fmt.Errorf("invalid search_evals arguments: %v. Hint: %s", err, searchEvalsArgsHint)
 		}
 	}
 
@@ -46,7 +99,7 @@ func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessa
 	switch kind {
 	case "runs", "overview", "errors", "tags":
 	default:
-		return toolError(fmt.Sprintf("invalid kind %q: expected runs, overview, errors, or tags. Hint: %s", args.Kind, argsHint))
+		return nil, fmt.Errorf("invalid kind %q: expected runs, overview, errors, or tags. Hint: %s", args.Kind, searchEvalsArgsHint)
 	}
 
 	maxLimit := maxSearchLimit
@@ -58,12 +111,12 @@ func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessa
 		limit = *args.Limit
 	}
 	if limit < 1 || limit > maxLimit {
-		return toolError(fmt.Sprintf("limit must be between 1 and %d (got %d). Hint: %s", maxLimit, limit, argsHint))
+		return nil, fmt.Errorf("limit must be between 1 and %d (got %d). Hint: %s", maxLimit, limit, searchEvalsArgsHint)
 	}
 
 	datasets, err := cleanEvalDatasets(args.Datasets)
 	if err != nil {
-		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+		return nil, fmt.Errorf("%v. Hint: %s", err, searchEvalsArgsHint)
 	}
 	caseKey := strings.TrimSpace(args.CaseKey)
 	hasQuery := strings.TrimSpace(args.Query) != ""
@@ -75,91 +128,119 @@ func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessa
 		args.AllTime
 
 	if len(args.RunIDs) > 0 && kind != "errors" {
-		return toolError(fmt.Sprintf("runIds is only valid with kind: \"errors\". Hint: %s", argsHint))
+		return nil, fmt.Errorf("runIds is only valid with kind: \"errors\". Hint: %s", searchEvalsArgsHint)
 	}
 	if caseKey != "" && kind != "overview" {
-		return toolError(fmt.Sprintf("caseKey is only valid with kind: \"overview\". Hint: %s", argsHint))
+		return nil, fmt.Errorf("caseKey is only valid with kind: \"overview\". Hint: %s", searchEvalsArgsHint)
 	}
 	if args.MinRuns != nil && kind != "overview" {
-		return toolError(fmt.Sprintf("minRuns is only valid with kind: \"overview\". Hint: %s", argsHint))
+		return nil, fmt.Errorf("minRuns is only valid with kind: \"overview\". Hint: %s", searchEvalsArgsHint)
 	}
 	if args.MinRuns != nil && *args.MinRuns < 1 {
-		return toolError(fmt.Sprintf("minRuns must be at least 1 (got %d). Hint: %s", *args.MinRuns, argsHint))
+		return nil, fmt.Errorf("minRuns must be at least 1 (got %d). Hint: %s", *args.MinRuns, searchEvalsArgsHint)
 	}
 	if caseKey != "" && (args.MinRuns != nil || hasSort) {
-		return toolError(fmt.Sprintf("caseKey cannot be combined with minRuns or sort. Hint: %s", argsHint))
+		return nil, fmt.Errorf("caseKey cannot be combined with minRuns or sort. Hint: %s", searchEvalsArgsHint)
 	}
 	if hasSort && kind != "runs" && kind != "overview" {
-		return toolError(fmt.Sprintf("sort is only valid with kind: \"runs\" or \"overview\". Hint: %s", argsHint))
+		return nil, fmt.Errorf("sort is only valid with kind: \"runs\" or \"overview\". Hint: %s", searchEvalsArgsHint)
 	}
 
 	switch kind {
 	case "tags":
 		if hasQuery || hasSort || len(args.RunIDs) > 0 || caseKey != "" || args.MinRuns != nil || hasExplicitTime {
-			return toolError(fmt.Sprintf("kind \"tags\" accepts only optional datasets (at most 1) and limit. Hint: %s", argsHint))
+			return nil, fmt.Errorf("kind \"tags\" accepts only optional datasets (at most 1) and limit. Hint: %s", searchEvalsArgsHint)
 		}
 		if len(datasets) > 1 {
-			return toolError(fmt.Sprintf("kind \"tags\" accepts at most 1 dataset. Hint: %s", argsHint))
+			return nil, fmt.Errorf("kind \"tags\" accepts at most 1 dataset. Hint: %s", searchEvalsArgsHint)
 		}
-		return handleSearchEvalTags(ctx, ds, datasets, maxBytes)
+		return evalTagsRequest{Datasets: datasets, Limit: limit}, nil
 
 	case "errors":
 		if len(args.RunIDs) > 0 {
 			if len(datasets) > 0 || hasQuery || hasExplicitTime {
-				return toolError(fmt.Sprintf("cannot combine runIds with datasets, query, or time fields. Hint: %s", argsHint))
+				return nil, fmt.Errorf("cannot combine runIds with datasets, query, or time fields. Hint: %s", searchEvalsArgsHint)
 			}
 			runIDs, normErr := normalizeUUIDList(args.RunIDs, "runIds", maxEvalErrorRunIDs, evalRunIDHint)
 			if normErr != nil {
-				return toolError(fmt.Sprintf("%v. Hint: %s", normErr, argsHint))
+				return nil, fmt.Errorf("%v. Hint: %s", normErr, searchEvalsArgsHint)
 			}
-			return handleSearchEvalErrors(ctx, ds, runIDs, resolvedWindow{}, nil, nil, limit, maxBytes)
+			return evalErrorsRequest{RunIDs: runIDs, Limit: limit}, nil
 		}
 		queryNode, qErr := parseEvalQueryInput(args.Query)
 		if qErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", qErr, argsHint))
+			return nil, fmt.Errorf("%v. Hint: %s", qErr, searchEvalsArgsHint)
 		}
-		win, wErr := resolveWindow(ctx, ds, args.timeWindowInput, scopeEvals, true, time.Now())
-		if wErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
-		}
-		return handleSearchEvalErrors(ctx, ds, nil, win, datasets, queryNode, limit, maxBytes)
+		return evalErrorsRequest{Window: args.timeWindowInput, Datasets: datasets, Query: queryNode, Limit: limit}, nil
 
 	case "overview":
 		queryNode, qErr := parseEvalQueryInput(args.Query)
 		if qErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", qErr, argsHint))
-		}
-		win, wErr := resolveWindow(ctx, ds, args.timeWindowInput, scopeEvals, true, time.Now())
-		if wErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+			return nil, fmt.Errorf("%v. Hint: %s", qErr, searchEvalsArgsHint)
 		}
 		if caseKey != "" {
-			return handleSearchEvalOverviewCase(ctx, ds, win, datasets, queryNode, caseKey, limit, maxBytes)
+			return evalOverviewCaseRequest{Window: args.timeWindowInput, Datasets: datasets, Query: queryNode, CaseKey: caseKey, Limit: limit}, nil
 		}
 		sortSpec, sErr := parseEvalSortInput(args.Sort)
 		if sErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", sErr, argsHint))
+			return nil, fmt.Errorf("%v. Hint: %s", sErr, searchEvalsArgsHint)
 		}
 		minRuns := 1
 		if args.MinRuns != nil {
 			minRuns = *args.MinRuns
 		}
-		return handleSearchEvalOverview(ctx, ds, win, datasets, queryNode, minRuns, sortSpec, limit, maxBytes)
+		return evalOverviewRequest{Window: args.timeWindowInput, Datasets: datasets, Query: queryNode, MinRuns: minRuns, Sort: sortSpec, Limit: limit}, nil
 
 	default: // "runs"
 		queryNode, qErr := parseEvalQueryInput(args.Query)
 		if qErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", qErr, argsHint))
+			return nil, fmt.Errorf("%v. Hint: %s", qErr, searchEvalsArgsHint)
 		}
 		sortSpec, sErr := parseEvalSortInput(args.Sort)
 		if sErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", sErr, argsHint))
+			return nil, fmt.Errorf("%v. Hint: %s", sErr, searchEvalsArgsHint)
 		}
-		win, wErr := resolveWindow(ctx, ds, args.timeWindowInput, scopeEvals, true, time.Now())
+		return evalRunsRequest{Window: args.timeWindowInput, Datasets: datasets, Query: queryNode, Sort: sortSpec, Limit: limit}, nil
+	}
+}
+
+func handleSearchEvals(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
+	req, err := parseSearchEvalsRequest(rawArgs)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	switch r := req.(type) {
+	case evalTagsRequest:
+		return handleSearchEvalTags(ctx, ds, r.Datasets, r.Limit, maxBytes)
+	case evalErrorsRequest:
+		if len(r.RunIDs) > 0 {
+			return handleSearchEvalErrors(ctx, ds, r.RunIDs, resolvedWindow{}, nil, nil, r.Limit, maxBytes)
+		}
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeEvals, true, time.Now())
 		if wErr != nil {
-			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, argsHint))
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, searchEvalsArgsHint))
 		}
-		return handleSearchEvalRuns(ctx, ds, win, datasets, queryNode, sortSpec, limit, maxBytes)
+		return handleSearchEvalErrors(ctx, ds, nil, win, r.Datasets, r.Query, r.Limit, maxBytes)
+	case evalOverviewCaseRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeEvals, true, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, searchEvalsArgsHint))
+		}
+		return handleSearchEvalOverviewCase(ctx, ds, win, r.Datasets, r.Query, r.CaseKey, r.Limit, maxBytes)
+	case evalOverviewRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeEvals, true, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, searchEvalsArgsHint))
+		}
+		return handleSearchEvalOverview(ctx, ds, win, r.Datasets, r.Query, r.MinRuns, r.Sort, r.Limit, maxBytes)
+	case evalRunsRequest:
+		win, wErr := resolveWindow(ctx, ds, r.Window, scopeEvals, true, time.Now())
+		if wErr != nil {
+			return toolError(fmt.Sprintf("%v. Hint: %s", wErr, searchEvalsArgsHint))
+		}
+		return handleSearchEvalRuns(ctx, ds, win, r.Datasets, r.Query, r.Sort, r.Limit, maxBytes)
+	default:
+		return toolError("unsupported search_evals request type")
 	}
 }
 
@@ -362,7 +443,7 @@ func handleSearchEvalErrors(ctx context.Context, ds DataSource, runIDs []string,
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(b.String(), maxBytes)}}}
 }
 
-func handleSearchEvalTags(ctx context.Context, ds DataSource, datasets []string, maxBytes int) *mcp.CallToolResult {
+func handleSearchEvalTags(ctx context.Context, ds DataSource, datasets []string, limit, maxBytes int) *mcp.CallToolResult {
 	params := map[string]any{}
 	if len(datasets) == 1 {
 		params["evaluation"] = datasets[0]
@@ -376,13 +457,42 @@ func handleSearchEvalTags(ctx context.Context, ds DataSource, datasets []string,
 		return toolError(fmt.Sprintf("decode search_evals tags result: %v", err))
 	}
 	tagsList := sliceOfMaps(payload["tags"])
+	truncated := limit > 0 && len(tagsList) > limit
+	if truncated {
+		tagsList = tagsList[:limit]
+	}
 	fields := []string{"tag", "scopeKind", "count", "lastUsedAt"}
 	out := fmt.Sprintf("LOCAL TAGS (%d)\n", len(tagsList)) +
-		formatQueryTableWithLimit(mapTableResult(fields, tagsList, false), maxBytes)
+		formatQueryTableWithLimit(mapTableResult(fields, tagsList, truncated), maxBytes)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(out, maxBytes)}}}
 }
 
-func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
+type getEvalRequest interface {
+	isGetEvalRequest()
+}
+
+type evalGetRunsRequest struct {
+	RunIDs []string
+}
+
+func (evalGetRunsRequest) isGetEvalRequest() {}
+
+type evalGetCaseRequest struct {
+	RunIDs []string
+	CaseID string
+}
+
+func (evalGetCaseRequest) isGetEvalRequest() {}
+
+type evalGetStepRequest struct {
+	StepID string
+	RunID  string
+	Limit  int
+}
+
+func (evalGetStepRequest) isGetEvalRequest() {}
+
+func parseGetEvalRequest(rawArgs json.RawMessage) (getEvalRequest, error) {
 	const argsHint = `expected {"runIds": ["<uuid>"]} (1 to inspect, 2+ to compare), {"runIds": ["<uuid>"], "caseId": "..."}, or {"stepId": "<uuid>", "runIds": ["<optional uuid>"], "limit": 1..100}`
 	var args struct {
 		RunIDs []string `json:"runIds"`
@@ -393,7 +503,7 @@ func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, 
 	trimmed := bytes.TrimSpace(rawArgs)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if err := decodeStrictJSON(trimmed, &args); err != nil {
-			return toolError(fmt.Sprintf("invalid get_eval arguments: %v. Hint: %s", err, argsHint))
+			return nil, fmt.Errorf("invalid get_eval arguments: %v. Hint: %s", err, argsHint)
 		}
 	}
 
@@ -402,51 +512,78 @@ func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, 
 		limit = *args.Limit
 	}
 	if limit < 1 || limit > maxEvalErrorLimit {
-		return toolError(fmt.Sprintf("limit must be between 1 and %d (got %d). Hint: %s", maxEvalErrorLimit, limit, argsHint))
+		return nil, fmt.Errorf("limit must be between 1 and %d (got %d). Hint: %s", maxEvalErrorLimit, limit, argsHint)
 	}
 
 	caseID := strings.TrimSpace(args.CaseID)
 	stepID := strings.TrimSpace(args.StepID)
 	if caseID != "" && stepID != "" {
-		return toolError(fmt.Sprintf("cannot combine caseId and stepId. Hint: %s", argsHint))
+		return nil, fmt.Errorf("cannot combine caseId and stepId. Hint: %s", argsHint)
 	}
 
 	if stepID != "" {
 		if len(args.RunIDs) > 1 {
-			return toolError(fmt.Sprintf("stepId accepts at most 1 runId. Hint: %s", argsHint))
+			return nil, fmt.Errorf("stepId accepts at most 1 runId. Hint: %s", argsHint)
+		}
+		if len(args.RunIDs) == 1 && args.Limit != nil {
+			return nil, fmt.Errorf("limit is only valid when looking up a stepId without runIds. Hint: %s", argsHint)
 		}
 		normStepID, err := normalizeUUIDID(stepID)
 		if err != nil {
-			return toolError(fmt.Sprintf("stepId: %v (expected 32-char hex or dashed UUID). Hint: %s", err, argsHint))
+			return nil, fmt.Errorf("stepId: %v (expected 32-char hex or dashed UUID). Hint: %s", err, argsHint)
 		}
-		params := map[string]any{"stepID": normStepID}
+		var normRunID string
 		if len(args.RunIDs) == 1 {
-			normRunID, rErr := normalizeUUIDID(args.RunIDs[0])
-			if rErr != nil {
-				return toolError(fmt.Sprintf("runIds[0]: %v (%s). Hint: %s", rErr, evalRunIDHint, argsHint))
+			normRunID, err = normalizeUUIDID(args.RunIDs[0])
+			if err != nil {
+				return nil, fmt.Errorf("runIds[0]: %v (%s). Hint: %s", err, evalRunIDHint, argsHint)
 			}
-			params["runID"] = normRunID
-		} else {
-			params["limit"] = limit
 		}
-		return handleGetEvalStep(ctx, ds, params, maxBytes)
+		return evalGetStepRequest{StepID: normStepID, RunID: normRunID, Limit: limit}, nil
+	}
+
+	if args.Limit != nil {
+		return nil, fmt.Errorf("limit is only valid when looking up a stepId without runIds. Hint: %s", argsHint)
 	}
 
 	if len(args.RunIDs) == 0 {
-		return toolError(fmt.Sprintf("provide at least 1 runId (or pass stepId). Hint: %s", argsHint))
+		return nil, fmt.Errorf("provide at least 1 runId (or pass stepId). Hint: %s", argsHint)
 	}
 	runIDs, err := normalizeUUIDList(args.RunIDs, "runIds", MaxEvalStepChartRunIDs, evalRunIDHint)
 	if err != nil {
-		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+		return nil, fmt.Errorf("%v. Hint: %s", err, searchEvalsArgsHint)
 	}
 
 	if caseID != "" {
 		if len(caseID) > MaxEvalCaseIDLength {
-			return toolError(fmt.Sprintf("caseId must be 1 to %d characters. Hint: %s", MaxEvalCaseIDLength, argsHint))
+			return nil, fmt.Errorf("caseId must be 1 to %d characters. Hint: %s", MaxEvalCaseIDLength, argsHint)
 		}
-		return handleGetEvalCase(ctx, ds, runIDs, caseID, maxBytes)
+		return evalGetCaseRequest{RunIDs: runIDs, CaseID: caseID}, nil
 	}
-	return handleGetEvalRuns(ctx, ds, runIDs, maxBytes)
+	return evalGetRunsRequest{RunIDs: runIDs}, nil
+}
+
+func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
+	req, err := parseGetEvalRequest(rawArgs)
+	if err != nil {
+		return toolError(err.Error())
+	}
+	switch r := req.(type) {
+	case evalGetStepRequest:
+		params := map[string]any{"stepID": r.StepID}
+		if r.RunID != "" {
+			params["runID"] = r.RunID
+		} else {
+			params["limit"] = r.Limit
+		}
+		return handleGetEvalStep(ctx, ds, params, maxBytes)
+	case evalGetCaseRequest:
+		return handleGetEvalCase(ctx, ds, r.RunIDs, r.CaseID, maxBytes)
+	case evalGetRunsRequest:
+		return handleGetEvalRuns(ctx, ds, r.RunIDs, maxBytes)
+	default:
+		return toolError("unsupported get_eval request type")
+	}
 }
 
 func handleGetEvalStep(ctx context.Context, ds DataSource, params map[string]any, maxBytes int) *mcp.CallToolResult {

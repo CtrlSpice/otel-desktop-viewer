@@ -80,10 +80,22 @@ func fetchDiscoverServiceRecords(ctx context.Context, ds DataSource, startStr, e
 	return services, nil
 }
 
-func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, limit int) *mcp.CallToolResult {
+func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, signals map[string]bool, signalsFiltered bool, limit int) *mcp.CallToolResult {
 	services, err := fetchDiscoverServiceRecords(ctx, ds, win.StartStr, win.EndStr, serviceName, limit)
 	if err != nil {
 		return toolError(fmt.Sprintf("discover_telemetry services failed: %v", err))
+	}
+	if signalsFiltered {
+		filtered := make([]discoverServiceRecord, 0, len(services))
+		for _, s := range services {
+			keep := (signals["traces"] && (s.TraceCount > 0 || s.SpanCount > 0)) ||
+				(signals["logs"] && s.LogCount > 0) ||
+				(signals["metrics"] && (s.MetricCount > 0 || s.DataPointCount > 0))
+			if keep {
+				filtered = append(filtered, s)
+			}
+		}
+		services = filtered
 	}
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
@@ -256,11 +268,7 @@ func resolveDiscoverAttrSignal(signals []string) (string, error) {
 	}
 }
 
-func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, signals []string, ownerType string, limit int) *mcp.CallToolResult {
-	signal, err := resolveDiscoverAttrSignal(signals)
-	if err != nil {
-		return toolError(err.Error())
-	}
+func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolvedWindow, serviceName, signal, ownerType string, limit int) *mcp.CallToolResult {
 	q := discovery.Query{StartTime: stringPtrIfNonEmpty(win.StartStr), EndTime: stringPtrIfNonEmpty(win.EndStr), Service: serviceName}
 	var builder discovery.Builder
 	records, err := builder.AttributeKeyRecords(q, signal, strings.TrimSpace(ownerType))
@@ -311,11 +319,7 @@ func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolve
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }
 
-func handleDiscoverAttributeValues(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, signals []string, ownerType, attrKey string, limit int) *mcp.CallToolResult {
-	signal, err := resolveDiscoverAttrSignal(signals)
-	if err != nil {
-		return toolError(err.Error())
-	}
+func handleDiscoverAttributeValues(ctx context.Context, ds DataSource, win resolvedWindow, serviceName, signal, ownerType, attrKey string, limit int) *mcp.CallToolResult {
 	q := discovery.Query{StartTime: stringPtrIfNonEmpty(win.StartStr), EndTime: stringPtrIfNonEmpty(win.EndStr), Service: serviceName}
 	var builder discovery.Builder
 	records, err := builder.AttributeRecords(q, signal, strings.TrimSpace(ownerType))

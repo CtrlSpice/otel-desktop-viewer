@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,7 @@ func runMCPCrossServiceMetric(
 	ctx context.Context,
 	ds DataSource,
 	name string,
+	matches []mcpMetricDescriptorMatch,
 	whereSpecs []whereSpec,
 	groupBy []string,
 	win resolvedWindow,
@@ -41,12 +43,13 @@ func runMCPCrossServiceMetric(
 		return toolError(fmt.Sprintf("get_metric cross-service aggregate failed: %v", err))
 	}
 	var resp struct {
-		Name       string   `json:"name"`
-		Unit       string   `json:"unit"`
-		MetricType string   `json:"metricType"`
-		Services   []string `json:"services"`
-		GroupBy    []string `json:"groupBy"`
-		Groups     []struct {
+		Name                   string   `json:"name"`
+		Unit                   string   `json:"unit"`
+		MetricType             string   `json:"metricType"`
+		AggregationTemporality string   `json:"aggregationTemporality"`
+		Services               []string `json:"services"`
+		GroupBy                []string `json:"groupBy"`
+		Groups                 []struct {
 			Values           map[string]string `json:"values"`
 			SeriesCount      int               `json:"seriesCount"`
 			ScalarBuckets    []map[string]any  `json:"scalarBuckets"`
@@ -110,7 +113,9 @@ func runMCPCrossServiceMetric(
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "METRIC %s (%s, %s) | services: %s\n\nGROUPS\n", resp.Name, resp.MetricType, resp.Unit, strings.Join(resp.Services, ", "))
+	fmt.Fprintf(&b, "%s | services: %s\n\nGROUPS\n",
+		formatMetricHeaderLine(resp.Name, resp.MetricType, resp.AggregationTemporality, resp.Unit),
+		strings.Join(resp.Services, ", "))
 	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: resp.Truncated}, maxBytes))
 	if len(resp.Totals) > 0 {
 		b.WriteString("\n\nFLEET TOTAL\n")
@@ -125,7 +130,77 @@ func runMCPCrossServiceMetric(
 		encoded, _ := json.Marshal(resp.Peaks)
 		fmt.Fprintf(&b, "\n\nPEAKS: %s", string(encoded))
 	}
+	if absentKeys := findAbsentGroupByKeys(resp.GroupBy, resp.Groups); len(absentKeys) > 0 {
+		availKeys := lookupMetricDatapointKeys(ctx, ds, matches, absentKeys)
+		if len(availKeys) > 0 {
+			fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes. Available keys: %s.", strings.Join(absentKeys, ", "), strings.Join(availKeys, ", "))
+		} else {
+			fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes.", strings.Join(absentKeys, ", "))
+		}
+	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func findAbsentGroupByKeys(groupBy []string, groups []struct {
+	Values           map[string]string `json:"values"`
+	SeriesCount      int               `json:"seriesCount"`
+	ScalarBuckets    []map[string]any  `json:"scalarBuckets"`
+	HistogramBuckets []map[string]any  `json:"histogramBuckets"`
+}) []string {
+	if len(groups) == 0 || len(groupBy) == 0 {
+		return nil
+	}
+	var absent []string
+	for _, key := range groupBy {
+		allAbsent := true
+		for _, grp := range groups {
+			val := strings.TrimSpace(grp.Values[key])
+			if val != "" && val != "(absent)" {
+				allAbsent = false
+				break
+			}
+		}
+		if allAbsent {
+			absent = append(absent, key)
+		}
+	}
+	return absent
+}
+
+func lookupMetricDatapointKeys(ctx context.Context, ds DataSource, matches []mcpMetricDescriptorMatch, absentKeys []string) []string {
+	hasNamedService := false
+	for _, m := range matches {
+		if strings.TrimSpace(m.ServiceName) != "" {
+			hasNamedService = true
+			break
+		}
+	}
+	var out []string
+	if hasNamedService && !slices.Contains(absentKeys, "service") {
+		out = append(out, "service")
+	}
+	seen := make(map[string]bool)
+	limit := min(len(matches), 10)
+	for _, m := range matches[:limit] {
+		catalog, _, err := fetchMCPMetricCatalog(ctx, ds, m.MetricRef)
+		if err != nil {
+			continue
+		}
+		for _, k := range catalog.AvailableKeys {
+			if k != "" && k != "service" && !seen[k] {
+				seen[k] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return out
+	}
+	attrs := make([]string, 0, len(seen))
+	for k := range seen {
+		attrs = append(attrs, k)
+	}
+	slices.Sort(attrs)
+	return append(out, attrs...)
 }
 
 func runMCPMetricSummary(
@@ -191,7 +266,11 @@ func runMCPMetricSummary(
 		return toolError(fmt.Sprintf("get_metric summary failed: %v", err))
 	}
 	var doc struct {
-		Metric struct {
+		Name                   string `json:"name"`
+		Unit                   string `json:"unit"`
+		MetricType             string `json:"metricType"`
+		AggregationTemporality string `json:"aggregationTemporality"`
+		Metric                 struct {
 			Name                   string `json:"name"`
 			Unit                   string `json:"unit"`
 			MetricType             string `json:"metricType"`
@@ -217,7 +296,13 @@ func runMCPMetricSummary(
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "METRIC %s (%s, %s, %s)\n", doc.Metric.Name, doc.Metric.MetricType, doc.Metric.AggregationTemporality, doc.Metric.Unit)
+	header := formatMetricHeaderLine(
+		firstNonEmpty(doc.Name, doc.Metric.Name),
+		firstNonEmpty(doc.MetricType, doc.Metric.MetricType),
+		firstNonEmpty(doc.AggregationTemporality, doc.Metric.AggregationTemporality),
+		firstNonEmpty(doc.Unit, doc.Metric.Unit),
+	)
+	fmt.Fprintf(&b, "%s\n", header)
 
 	if len(doc.Aggregate) > 0 {
 		cols := []queryColumn{{Name: "timestamp"}, {Name: "count"}, {Name: "sum"}, {Name: "min"}, {Name: "max"}}
@@ -273,7 +358,7 @@ func runMCPGroupedMetricAggregate(
 	quantiles []float64,
 	maxBytes int,
 ) *mcp.CallToolResult {
-	groups, count, err := viewerquery.GroupMetricSeries(selected, groupBy, true, maxMCPMetricGroups)
+	groups, count, err := viewerquery.GroupMetricSeriesWithResource(selected, catalog.ResourceAttrs, groupBy, true, maxMCPMetricGroups)
 	if err != nil {
 		return toolError(fmt.Sprintf("groupBy matched %d groups (max %d): add a narrower where filter or use query_telemetry", count, maxMCPMetricGroups))
 	}
@@ -351,6 +436,37 @@ func runMCPGroupedMetricAggregate(
 	}
 	fmt.Fprintf(&b, "GROUPED AGGREGATE (by %s) | %s\n", strings.Join(groupBy, ", "), catalog.Name)
 	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	if len(groups) > 0 {
+		var absentKeys []string
+		for idx, key := range groupBy {
+			allAbsent := true
+			for _, g := range groups {
+				if idx < len(g.Tuple) && g.Tuple[idx] != "" && g.Tuple[idx] != "(absent)" {
+					allAbsent = false
+					break
+				}
+			}
+			if allAbsent {
+				absentKeys = append(absentKeys, key)
+			}
+		}
+		if len(absentKeys) > 0 {
+			var avail []string
+			if strings.TrimSpace(catalog.ResourceAttrs["service"]) != "" && !slices.Contains(absentKeys, "service") {
+				avail = append(avail, "service")
+			}
+			for _, k := range catalog.AvailableKeys {
+				if k != "" && k != "service" {
+					avail = append(avail, k)
+				}
+			}
+			if len(avail) > 0 {
+				fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes. Available keys: %s.", strings.Join(absentKeys, ", "), strings.Join(avail, ", "))
+			} else {
+				fmt.Fprintf(&b, "\n\nTip: groupBy key %s matched no attributes.", strings.Join(absentKeys, ", "))
+			}
+		}
+	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 

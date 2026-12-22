@@ -30,6 +30,7 @@ type traceSpan struct {
 	ParentSpanID   *string `json:"parentSpanId"`
 	Service        string  `json:"service"`
 	Name           string  `json:"name"`
+	StatusCode     string  `json:"statusCode"`
 	StartOffsetNs  string  `json:"startOffsetNs"`
 	DurationNs     string  `json:"durationNs"`
 	SelfDurationNs *string `json:"selfDurationNs"`
@@ -116,7 +117,7 @@ func formatTrace(result traceResult) string {
 	spanRows := make([][]any, len(result.Spans))
 	for i, span := range result.Spans {
 		spanRows[i] = []any{span.SpanID, nullableString(span.ParentSpanID), span.Service,
-			span.Name, span.StartOffsetNs, span.DurationNs, nullableString(span.SelfDurationNs)}
+			span.Name, span.StatusCode, span.StartOffsetNs, span.DurationNs, nullableString(span.SelfDurationNs)}
 	}
 	logRows := make([][]any, len(result.Logs))
 	for i, log := range result.Logs {
@@ -127,7 +128,7 @@ func formatTrace(result traceResult) string {
 	traceTable := formatQueryColumns(queryResult{Columns: traceColumns("traceId", "spanCount", "logCount", "startTime", "durationNs"), Rows: [][]any{{
 		result.Trace.TraceID, result.Trace.SpanCount, result.Trace.LogCount, result.Trace.StartTime, result.Trace.DurationNs,
 	}}})
-	spanTable := formatQueryColumns(queryResult{Columns: traceColumns("spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs", "selfDurationNs"), Rows: spanRows})
+	spanTable := formatQueryColumns(queryResult{Columns: traceColumns("spanId", "parentSpanId", "service", "name", "statusCode", "startOffsetNs", "durationNs", "selfDurationNs"), Rows: spanRows})
 	logTable := formatQueryColumns(queryResult{Columns: traceColumns("timestamp", "spanId", "severity", "service", "eventName", "body"), Rows: logRows})
 	return "TRACE\n" + traceTable + "\nSPANS\n" + spanTable + "\nTRACE LOGS\n" + logTable
 }

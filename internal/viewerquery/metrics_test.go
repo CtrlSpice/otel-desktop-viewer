@@ -36,7 +36,22 @@ func TestMetricHelpers(t *testing.T) {
 		{Key: "env", Value: "prod"},
 	}))
 	assert.True(t, HasServiceGroupByKey([]string{"service.name", "status"}))
+	assert.True(t, HasServiceGroupByKey([]string{"service_name", "status"}))
+	assert.True(t, HasServiceGroupByKey([]string{"resource.service.name"}))
 	assert.False(t, HasServiceGroupByKey([]string{"status"}))
+
+	normKeys, err := NormalizeMetricGroupByKeys([]string{" service_name ", "service.name", "serviceName", "resource.service.name", "resource.service_name", "status"}, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"service", "status"}, normKeys)
+
+	resGroups, _, err := GroupMetricSeriesWithResource(series[:1], map[string]string{"service.name": "api"}, []string{"service", "status"}, true, MaxMetricGroupByGroups)
+	require.NoError(t, err)
+	require.Len(t, resGroups, 1)
+	assert.Equal(t, "service=api, status=200", resGroups[0].Label)
+	_, err = NormalizeMetricGroupByKeys([]string{""}, 5)
+	assert.Error(t, err)
+	_, err = NormalizeMetricGroupByKeys([]string{"a", "b", "c", "d", "e", "f"}, 5)
+	assert.Error(t, err)
 
 	assert.Equal(t, 10.0, LookupQuantileValue(map[string]any{"0.95": 10.0}, 0.95))
 	assert.Equal(t, 1.0, LookupQuantileValue(map[string]any{"1.0": 1.0}, 1))

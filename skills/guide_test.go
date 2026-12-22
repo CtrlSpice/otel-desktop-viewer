@@ -56,7 +56,7 @@ func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
 	assert.NotContains(t, instructions, ";")
 
 	guide := MCPGuide()
-	for _, want := range []string{"metric_datapoints", "lag()", "eval_experiments"} {
+	for _, want := range []string{"metric_datapoints", "lag()", "histogram_quantile", "eval_experiments"} {
 		assert.Contains(t, guide, want)
 	}
 	assert.NotContains(t, guide, "otel-desktop-viewer ")

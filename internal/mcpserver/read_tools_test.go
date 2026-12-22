@@ -555,3 +555,88 @@ func TestQueryToolErrorHint(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyQueryRecoveryHintEpochNs(t *testing.T) {
+	ctx := context.Background()
+	ds := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("getStats", []any{}): json.RawMessage(`{
+				"logs": {"logCount": 12, "lastReceived": "1792454386000000000"}
+			}`),
+		},
+	}
+	hintRaw := emptyQueryRecoveryHint(ctx, ds, "select count(*) from logs where timestamp >= 1760875200000000000")
+	assert.Contains(t, hintRaw, "epoch_ns('2026-10-19T23:59:46Z')")
+	assert.Contains(t, hintRaw, "hand-computed Unix nanoseconds")
+
+	hintEpoch := emptyQueryRecoveryHint(ctx, ds, "select count(*) from logs where timestamp >= epoch_ns('2026-10-19T18:00:00Z')")
+	assert.NotContains(t, hintEpoch, "hand-computed Unix nanoseconds")
+}
+
+func TestParseDiscoverToolRequestMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    map[string]any
+		wantErr string
+		check   func(*testing.T, discoverToolRequest)
+	}{
+		{
+			name:    "attributeKey rejected outside attributeValues",
+			args:    map[string]any{"kind": "overview", "attributeKey": "http.route"},
+			wantErr: `attributeKey is only valid with kind "attributeValues"`,
+		},
+		{
+			name:    "ownerType rejected outside attributeKeys or attributeValues",
+			args:    map[string]any{"kind": "services", "ownerType": "span"},
+			wantErr: `ownerType is only valid with kind "attributeKeys" or "attributeValues"`,
+		},
+		{
+			name:    "errorsOnly rejected outside overview",
+			args:    map[string]any{"kind": "connections", "errorsOnly": true},
+			wantErr: `errorsOnly is only valid with kind "overview"`,
+		},
+		{
+			name:    "connections rejects signals",
+			args:    map[string]any{"kind": "connections", "signals": []string{"logs"}},
+			wantErr: `connections are derived from trace spans only and do not accept signals`,
+		},
+		{
+			name:    "attributeKeys rejects invalid signal at boundary",
+			args:    map[string]any{"kind": "attributeKeys", "signals": []string{"evals"}},
+			wantErr: `invalid attribute signal`,
+		},
+		{
+			name: "signals allowed on services",
+			args: map[string]any{"kind": "services", "signals": []string{"metrics"}},
+			check: func(t *testing.T, req discoverToolRequest) {
+				r, ok := req.(discoverServicesRequest)
+				require.True(t, ok)
+				assert.True(t, r.SignalsFiltered)
+				assert.True(t, r.Signals["metrics"])
+			},
+		},
+		{
+			name: "attributeValues accepts attributeKey and ownerType",
+			args: map[string]any{"kind": "attributeValues", "attributeKey": "http.route", "ownerType": "span"},
+			check: func(t *testing.T, req discoverToolRequest) {
+				r, ok := req.(discoverAttributeValuesRequest)
+				require.True(t, ok)
+				assert.Equal(t, "http.route", r.AttributeKey)
+				assert.Equal(t, "span", r.OwnerType)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := parseDiscoverToolRequest(mustJSON(t, tc.args))
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tc.check != nil {
+				tc.check(t, req)
+			}
+		})
+	}
+}

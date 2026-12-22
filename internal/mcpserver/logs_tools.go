@@ -244,6 +244,15 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		b.WriteByte('\n')
 	}
 	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
+	if truncated {
+		b.WriteString("\nTip: pass countOnly: true or groupBy: [\"<attr>\"] for exact counts.")
+	} else if len(rows) > 0 {
+		noun := "logs"
+		if len(rows) == 1 {
+			noun = "log"
+		}
+		fmt.Fprintf(&b, "\n\nMatched: %d %s", len(rows), noun)
+	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 

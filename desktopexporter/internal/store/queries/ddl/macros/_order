@@ -55,3 +55,4 @@ bucket_width_ns.sql
 samples_from_arrays.sql
 merge_samples.sql
 epoch_ns.sql
+histogram_quantile.sql

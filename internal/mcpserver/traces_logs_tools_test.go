@@ -31,9 +31,17 @@ func TestSearchAndGetTracesTools(t *testing.T) {
 			}): json.RawMessage(`[
 				{"traceId": "` + traceID + `", "rootSpan": {"serviceName": "checkout", "name": "POST /api/orders"}, "startTime": "1790935200000000000", "durationNs": "750000000", "spanCount": 4, "errorCount": 1, "matchedSpans": 2}
 			]`),
+			stubKey("query", map[string]any{
+				"sql":   "select trace_id_wire(trace_id) as trace_id, string_agg(distinct coalesce(nullif(service_name, ''), '(unknown)'), ', ' order by coalesce(nullif(service_name, ''), '(unknown)')) as error_services from spans where status_code = 2 and trace_id in ('" + traceID + "'::uuid) group by trace_id",
+				"limit": 1,
+			}): json.RawMessage(`{
+				"columns": [{"name": "trace_id", "type": "VARCHAR"}, {"name": "error_services", "type": "VARCHAR"}],
+				"rows": [["` + traceID + `", "payment-service"]],
+				"truncated": false
+			}`),
 			stubKey("getTraceOverview", map[string]any{"traceId": traceID}): json.RawMessage(`{
 				"trace": {"traceId": "` + traceID + `", "spanCount": 1, "logCount": 1, "startTime": "1790935200000000000", "durationNs": "750000000"},
-				"spans": [{"spanId": "` + spanID + `", "parentSpanId": null, "service": "checkout", "name": "POST /api/orders", "startOffsetNs": "0", "durationNs": "750000000", "selfDurationNs": "250000000"}],
+				"spans": [{"spanId": "` + spanID + `", "parentSpanId": null, "service": "checkout", "name": "POST /api/orders", "statusCode": "Error", "startOffsetNs": "0", "durationNs": "750000000", "selfDurationNs": "250000000"}],
 				"logs": [{"timestamp": "1790935200000000000", "spanId": "` + spanID + `", "severity": "ERROR", "service": "checkout", "eventName": "fail", "body": "timeout"}]
 			}`),
 			stubKey("getSpan", map[string]any{"spanId": spanID, "traceId": traceID}): json.RawMessage(`{
@@ -70,13 +78,44 @@ func TestSearchAndGetTracesTools(t *testing.T) {
 	assert.False(t, searchRes.IsError)
 	searchText := textFromCallResult(t, searchRes)
 	assert.Contains(t, searchText, "Window: all stored")
+	assert.Contains(t, searchText, "rootService")
+	assert.NotContains(t, searchText, "serviceName")
+	assert.Contains(t, searchText, "errorServices")
+	assert.Contains(t, searchText, "payment-service")
 	assert.Contains(t, searchText, traceID)
 	assert.Contains(t, searchText, "750 ms")
 	assert.Contains(t, searchText, "matchedSpans")
 
+	// Graceful fallback when query RPC is unavailable on stub.
+	dsNoQuery := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("searchTraceSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+				"query":     expectedQuery,
+			}): json.RawMessage(`[
+				{"traceId": "` + traceID + `", "rootSpan": {"serviceName": "checkout", "name": "POST /api/orders"}, "startTime": "1790935200000000000", "durationNs": "750000000", "spanCount": 4, "errorCount": 1, "matchedSpans": 2}
+			]`),
+		},
+	}
+	fallbackRes := handleSearchTraces(ctx, dsNoQuery, mustJSON(t, map[string]any{
+		"serviceName": "checkout",
+		"status":      "Error",
+		"minDuration": "500ms",
+		"where":       []string{"http.route=/api/orders"},
+		"allTime":     true,
+	}), defaultMaxQueryBytes)
+	assert.False(t, fallbackRes.IsError)
+	fallbackText := textFromCallResult(t, fallbackRes)
+	assert.Contains(t, fallbackText, "rootService")
+	assert.NotContains(t, fallbackText, "errorServices")
+
 	ovRes := handleGetTrace(ctx, ds, mustJSON(t, map[string]any{"traceId": traceID}), defaultMaxQueryBytes)
 	assert.False(t, ovRes.IsError)
 	ovText := textFromCallResult(t, ovRes)
+	assert.Contains(t, ovText, "status")
+	assert.Contains(t, ovText, "Error")
 	assert.Contains(t, ovText, "250 ms")
 	assert.Contains(t, ovText, "TRACE LOGS")
 
@@ -104,6 +143,15 @@ func TestSearchAndGetLogsTools(t *testing.T) {
 	)
 	ds := &stubDataSource{
 		rpc: map[string]json.RawMessage{
+			stubKey("searchLogSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     2,
+				"query":     buildFieldCondition("mcp-trace-id", "traceId", "=", traceID),
+			}): json.RawMessage(`[
+				{"logRef": "` + logRef + `", "timestamp": "1790935200000000000", "severityText": "ERROR", "severityNumber": 17, "serviceName": "checkout", "bodyPreview": "boom"},
+				{"logRef": "22222222-2222-2222-2222-222222222222", "timestamp": "1790935201000000000", "severityText": "INFO", "severityNumber": 9, "serviceName": "checkout", "bodyPreview": "later"}
+			]`),
 			stubKey("searchLogSummaries", map[string]any{
 				"startTime": nil,
 				"endTime":   nil,
@@ -147,6 +195,13 @@ func TestSearchAndGetLogsTools(t *testing.T) {
 	require.False(t, res.IsError)
 	assert.Contains(t, textFromCallResult(t, res), "Window: all stored")
 	assert.Contains(t, textFromCallResult(t, res), "boom")
+	assert.Contains(t, textFromCallResult(t, res), "Matched: 1 log")
+
+	truncRes := handleSearchLogs(ctx, ds, mustJSON(t, map[string]any{"traceId": traceID, "limit": 1}), defaultMaxQueryBytes)
+	require.False(t, truncRes.IsError)
+	truncText := textFromCallResult(t, truncRes)
+	assert.Contains(t, truncText, `countOnly: true or groupBy: ["<attr>"]`)
+	assert.NotContains(t, truncText, "Matched:")
 
 	aggRes := handleSearchLogs(ctx, ds, mustJSON(t, map[string]any{
 		"severity": "error",

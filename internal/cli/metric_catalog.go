@@ -206,8 +206,8 @@ func formatAvailableWhereValues(key string, values []string) string {
 	return fmt.Sprintf(". Available values for %s: %s.", key, strings.Join(values, ", ")+suffix)
 }
 
-func groupMetricSeries(series []metricSeriesEntry, keys []string) ([]metricSeriesGroup, error) {
-	groups, count, err := viewerquery.GroupMetricSeries(series, keys, false, maxMetricGroupByGroups)
+func groupMetricSeries(series []metricSeriesEntry, resourceAttrs map[string]string, keys []string) ([]metricSeriesGroup, error) {
+	groups, count, err := viewerquery.GroupMetricSeriesWithResource(series, resourceAttrs, keys, false, maxMetricGroupByGroups)
 	if err != nil {
 		return nil, fmt.Errorf("--by %s matched %d groups (max %d): add a narrower --where filter or use 'otel-desktop-viewer query' with SQL GROUP BY", strings.Join(keys, ","), count, maxMetricGroupByGroups)
 	}

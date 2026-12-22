@@ -14,7 +14,7 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 | --- | --- | --- |
 | Traces | `search_traces` | `get_trace` (trace or single span) |
 | Logs | `search_logs` (filters or counts) | `get_log` |
-| Metrics | `search_metrics` | `get_metric` (summary, series, datapoints) |
+| Metrics | `search_metrics` | `get_metric` (summary, metadata, datapoints) |
 | Evals | `search_evals` (runs, overview, errors, tags) | `get_eval` (run, compare, case, step) |
 
 3. Use `query_telemetry` as the last mile for custom joins, cross-signal queries, or analysis beyond the structured tools (one read-only `SELECT`, `WITH...SELECT`, `SHOW`, or `DESCRIBE` per call).

@@ -34,7 +34,8 @@ const sharedHelpersMarkdown = `| Helper | Use when |
 | ` + "`otel_value_text(attributes['key'])`" + ` | Read record attributes, ` + "`resource.attributes['key']`" + `, or ` + "`logs.body`" + ` |
 | ` + "`json_keys(attributes::json)`" + ` | List keys on map/object columns (check ` + "`otel_value_kind(col) = 'map'`" + ` on mixed ` + "`eval_*`" + ` values) |
 | ` + "`otel_value_json(col)` / `otel_value_kind(col)`" + ` | Nested OTel types or kind |
-| ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |`
+| ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |
+| ` + "`histogram_quantile(q, explicit_bounds, bucket_counts)`" + ` | Linear quantile on explicit-bound histograms (matches viewer quantiles) |`
 
 const sharedCoreRulesMarkdown = `- **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
 - **Attributes (` + "`--where`" + `):** Repeatable ` + "`key=value`" + ` on ` + "`traces`, `logs`, `metrics`, and `metric`" + ` (prefixes ` + "`span.`/`log.`/`datapoint.`/`resource.`/`scope.`" + `, unprefixed checks primary or ` + "`resource`" + `).
@@ -69,7 +70,7 @@ const sharedTraceLookupExample = "```sh\n" +
 	"order by s.start_time desc, s.trace_id, s.span_id\"\n" +
 	"```"
 
-const sharedCounterNote = "For monotonic cumulative counters (`metric_type = 'Sum'`, `aggregation_temporality = 2`, `is_monotonic = true`), run `lag()` per `series_id` before filtering the outer window so boundary deltas stay intact, and treat `val < prev` as a reset. Delta counters (`aggregation_temporality = 1`) use `sum(val)`. For histograms, diff cumulative `bucket_counts`/`sum`/`count` per `series_id` (`sum / count` is the mean, `ExponentialHistogram` leaves `bucket_counts` null and uses `positive_bucket_counts`). Use `quantile_cont` (not `approx_quantile`) only on unbucketed scalar rows (`spans`, `eval_results`), never `quantile_cont(sum / count)`."
+const sharedCounterNote = "For monotonic cumulative counters (`metric_type = 'Sum'`, `aggregation_temporality = 2`, `is_monotonic = true`), run `lag()` per `series_id` before filtering the outer window so boundary deltas stay intact, and treat `val < prev` as a reset. Delta counters (`aggregation_temporality = 1`) use `sum(val)`. For histograms, diff cumulative `bucket_counts`/`sum`/`count` per `series_id` with `diff_bucket_vectors` and compute quantiles with `histogram_quantile(q, explicit_bounds, bucket_counts)` (`sum / count` is the mean, `ExponentialHistogram` leaves `bucket_counts` null and uses `positive_bucket_counts`). Use `quantile_cont` (not `approx_quantile`) only on unbucketed scalar rows (`spans`, `eval_results`), never `quantile_cont(sum / count)`."
 
 const sharedCLITable = `| Looking for | List or filter | Inspect |
 | --- | --- | --- |
@@ -268,7 +269,7 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 | --- | --- | --- |
 | Traces | `+"`search_traces`"+` | `+"`get_trace`"+` (trace or single span) |
 | Logs | `+"`search_logs`"+` (filters or counts) | `+"`get_log`"+` |
-| Metrics | `+"`search_metrics`"+` | `+"`get_metric`"+` (summary, series, datapoints) |
+| Metrics | `+"`search_metrics`"+` | `+"`get_metric`"+` (summary, metadata, datapoints) |
 | Evals | `+"`search_evals`"+` (runs, overview, errors, tags) | `+"`get_eval`"+` (run, compare, case, step) |
 
 3. Use `+"`query_telemetry`"+` as the last mile for custom joins, cross-signal queries, or analysis beyond the structured tools (one read-only `+"`SELECT`"+`, `+"`WITH...SELECT`"+`, `+"`SHOW`"+`, or `+"`DESCRIBE`"+` per call).
