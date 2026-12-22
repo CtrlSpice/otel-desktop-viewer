@@ -17,6 +17,10 @@ const (
 	IRGuideResourceURI = "otel://ir-guide"
 
 	ToolDiscover        = "discover_telemetry"
+	ToolSearchTraces    = "search_traces"
+	ToolGetTrace        = "get_trace"
+	ToolSearchLogs      = "search_logs"
+	ToolGetLog          = "get_log"
 	ToolQuery           = "query_telemetry"
 	ToolDraw            = "draw_telemetry"
 	ToolInspectSpan     = "inspect_span"
@@ -316,6 +320,46 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleDiscoverTelemetry(ctx, ds, req.Params.Arguments, sessionSupportsUI(req)), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolSearchTraces,
+		Title:       "Search Traces",
+		Description: "Filter trace summaries (default 1h at latest). Supports serviceName, name, status, minDuration, where, and time bounds.",
+		InputSchema: searchTracesInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleSearchTraces(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolGetTrace,
+		Title:       "Get Trace",
+		Description: "Get one trace (spans with selfDuration and linked logs) by traceId, or one span with attributes, events, links, and logs by spanId (optional traceId).",
+		InputSchema: getTraceInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleGetTrace(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolSearchLogs,
+		Title:       "Search Logs",
+		Description: "Search logs or aggregate counts (default 1h at latest; all stored when traceId or spanId is set). Use countOnly, groupBy, or step for server-side counts.",
+		InputSchema: searchLogsInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleSearchLogs(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolGetLog,
+		Title:       "Get Log",
+		Description: "Get one complete log with full body, attributes, resource, and scope by logRef.",
+		InputSchema: getLogInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleGetLog(ctx, ds, req.Params.Arguments), nil
 	})
 
 	server.AddTool(&mcp.Tool{

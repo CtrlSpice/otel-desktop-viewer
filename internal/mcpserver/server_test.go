@@ -663,7 +663,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		modelVisible = append(modelVisible, tool.Name)
 		visibleTools = append(visibleTools, tool)
 	}
-	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery, ToolDraw}, modelVisible)
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolQuery, ToolDraw}, modelVisible)
 
 	visibleToolsJSON, err := json.Marshal(visibleTools)
 	require.NoError(t, err)
@@ -671,7 +671,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 4800, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 7600, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -1813,11 +1813,11 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 	for _, tool := range toolsRes.Tools {
 		names = append(names, tool.Name)
 	}
-	assert.ElementsMatch(t, []string{ToolDiscover, ToolQuery}, names)
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolQuery}, names)
 
 	visibleToolsJSON, err := json.Marshal(toolsRes.Tools)
 	require.NoError(t, err)
-	assert.Less(t, len(visibleToolsJSON), 3600, "headless visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 6000, "headless visible MCP tools must stay compact")
 
 	resourcesRes, err := clientSession.ListResources(ctx, nil)
 	require.NoError(t, err)
@@ -1964,11 +1964,11 @@ func TestSharedServerDoesNotMutateListResultsAcrossClients(t *testing.T) {
 
 	headlessTools, err := headlessCS.ListTools(ctx, nil)
 	require.NoError(t, err)
-	assert.Len(t, headlessTools.Tools, 2)
+	assert.Len(t, headlessTools.Tools, 6)
 
 	uiTools, err := uiCS.ListTools(ctx, nil)
 	require.NoError(t, err)
-	assert.Len(t, uiTools.Tools, 7)
+	assert.Len(t, uiTools.Tools, 11)
 
 	headlessResources, err := headlessCS.ListResources(ctx, nil)
 	require.NoError(t, err)
@@ -2375,7 +2375,7 @@ func TestAllToolsDeclareReadOnlyAnnotations(t *testing.T) {
 
 	toolsRes, err := clientSession.ListTools(ctx, nil)
 	require.NoError(t, err)
-	require.Len(t, toolsRes.Tools, 7)
+	require.Len(t, toolsRes.Tools, 11)
 	for _, tool := range toolsRes.Tools {
 		require.NotNil(t, tool.Annotations, "tool %s missing annotations", tool.Name)
 		assert.True(t, tool.Annotations.ReadOnlyHint, "tool %s must be read-only", tool.Name)

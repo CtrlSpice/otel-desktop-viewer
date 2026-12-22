@@ -489,3 +489,62 @@ var queryTelemetryInputSchema = json.RawMessage(`{
     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
   }
 }`)
+
+var searchTracesInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "name": { "type": "string" },
+    "status": { "type": "string", "enum": ["Unset", "Ok", "Error"] },
+    "minDuration": { "type": "string", "description": "e.g. 500ms, 2s" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (span., event., link., resource., scope.)" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string", "description": "e.g. 5m, 1h, 1d" },
+    "anchor": { "type": "string", "description": "latest, now, latest-1h" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getTraceInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "traceId": { "type": "string" },
+    "spanId": { "type": "string" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+  }
+}`)
+
+var searchLogsInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "severity": { "type": "string" },
+    "body": { "type": "string" },
+    "traceId": { "type": "string" },
+    "spanId": { "type": "string" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (log., resource., scope.)" },
+    "countOnly": { "type": "boolean" },
+    "groupBy": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
+    "step": { "type": "string", "description": "e.g. 1m, 5m" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string", "description": "e.g. 5m, 1h, 1d" },
+    "anchor": { "type": "string", "description": "latest, now, latest-1h" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getLogInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["logRef"],
+  "properties": {
+    "logRef": { "type": "string", "minLength": 1 }
+  }
+}`)
