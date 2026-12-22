@@ -23,6 +23,8 @@ const (
 	ToolGetLog          = "get_log"
 	ToolSearchMetrics   = "search_metrics"
 	ToolGetMetric       = "get_metric"
+	ToolSearchEvals     = "search_evals"
+	ToolGetEval         = "get_eval"
 	ToolQuery           = "query_telemetry"
 	ToolDraw            = "draw_telemetry"
 	ToolInspectSpan     = "inspect_span"
@@ -317,7 +319,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolDiscover,
 		Title:       "Discover Telemetry",
-		Description: "Orient on stored telemetry (default 1h at latest; evals all time). Supports kind: overview (default), services, connections, attributeKeys, attributeValues (needs attributeKey). Time: startTime/endTime (RFC3339 or Unix ns), since, anchor (latest, now, latest-1h), allTime.",
+		Description: "Orient on stored telemetry (default 1h at latest, evals all time). Kinds: overview (default), services, connections, attributeKeys, attributeValues (needs attributeKey). Time: startTime/endTime (RFC3339 or Unix ns), since, anchor (latest, now, latest-1h), allTime.",
 		InputSchema: discoverTelemetryInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -347,7 +349,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolSearchLogs,
 		Title:       "Search Logs",
-		Description: "Search logs or aggregate counts (default 1h at latest; all stored when traceId or spanId is set). Use countOnly, groupBy, or step for server-side counts.",
+		Description: "Search logs or aggregate counts (default 1h at latest, all stored when traceId or spanId is set). Use countOnly, groupBy, or step for server-side counts.",
 		InputSchema: searchLogsInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -385,9 +387,29 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	})
 
 	server.AddTool(&mcp.Tool{
+		Name:        ToolSearchEvals,
+		Title:       "Search Evals",
+		Description: "Search imported evaluation runs, dataset overviews, step error facets, or local tags (default all stored time, kind: runs). Kinds: runs, overview (optional caseKey), errors (runIds or filters), tags.",
+		InputSchema: searchEvalsInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleSearchEvals(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolGetEval,
+		Title:       "Get Eval",
+		Description: "Inspect one evaluation run, compare 2+ runs side by side, inspect one case across runs (caseId), or inspect one step (stepId).",
+		InputSchema: getEvalInputSchema,
+		Annotations: readOnlyToolAnnotations(),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleGetEval(ctx, ds, req.Params.Arguments, cfg.maxQueryBytes), nil
+	})
+
+	server.AddTool(&mcp.Tool{
 		Name:        ToolQuery,
 		Title:       "Query Telemetry",
-		Description: "One read-only DuckDB query (SELECT, WITH...SELECT, SHOW, DESCRIBE; default limit 25, max 500, 10s, 64 KiB cap, 2 KiB/cell). Core: spans(trace_id, span_id, parent_span_id, service_name, name, start_time, end_time, status_code, attributes) (status_code: 0 Unset, 1 Ok, 2 Error), logs(id, timestamp, trace_id, span_id, service_name, severity_text, body, attributes), metrics(id, name, unit, metric_type, aggregation_temporality, service_name), metric_series(id, metric_id, attributes) (no service_name, join metrics), metric_datapoints(metric_id, series_id, timestamp, double_value, int_value, count, sum, bucket_counts, explicit_bounds, attributes) (scalar: coalesce(double_value, int_value::double)). Also: events, links, exemplars, eval_experiments, eval_cases, eval_results, eval_grades, eval_steps, eval_tags, eval_notes (DESCRIBE <table>). Use counters (lag() per series for cumulative monotonic sums) and histograms for rates/quantiles, not span counts. Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns(timestamptz '...')::ubigint, to_timestamp(ts / 1e9). See otel://guide.",
+		Description: "Last-mile read-only DuckDB SQL (SELECT, WITH...SELECT, SHOW, DESCRIBE, limit 25..500, 10s, 64 KiB) for custom joins or analysis beyond search_*/get_*. Tables: spans, logs, metrics, metric_series(id, metric_id, attributes, join metrics), metric_datapoints, events, links, exemplars, eval_* (DESCRIBE <table>). Helpers: trace_id_wire(trace_id), span_id_wire(span_id), otel_value_text(attributes['key']), otel_value_text(body), epoch_ns, to_timestamp(ts/1e9), lag() for cumulative counters. See otel://guide.",
 		InputSchema: queryTelemetryInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

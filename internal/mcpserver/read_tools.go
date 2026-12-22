@@ -44,8 +44,8 @@ const (
 
 const (
 	querySchemaGuideSuffix = "Read resource otel://guide for schema helpers."
-	discoverNextLine       = "Next: when you need deeper filters, details, or calculations, call query_telemetry (see otel://guide) or draw_telemetry for visuals."
-	discoverNextLineNoUI   = "Next: when you need deeper filters, details, or calculations, call query_telemetry (see otel://guide)."
+	discoverNextLine       = "Next: use search_*/get_* tools for traces, logs, metrics, and evals, query_telemetry for custom SQL (see otel://guide), or draw_telemetry for visuals."
+	discoverNextLineNoUI   = "Next: use search_*/get_* tools for traces, logs, metrics, and evals, or query_telemetry for custom SQL (see otel://guide)."
 )
 
 type queryColumn struct {

@@ -663,7 +663,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		modelVisible = append(modelVisible, tool.Name)
 		visibleTools = append(visibleTools, tool)
 	}
-	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolSearchMetrics, ToolGetMetric, ToolQuery, ToolDraw}, modelVisible)
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolSearchMetrics, ToolGetMetric, ToolSearchEvals, ToolGetEval, ToolQuery, ToolDraw}, modelVisible)
 
 	visibleToolsJSON, err := json.Marshal(visibleTools)
 	require.NoError(t, err)
@@ -671,7 +671,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 9500, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 10000, "model-visible MCP tools must stay compact")
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -685,7 +685,7 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 	assert.Contains(t, byName[ToolQuery].Description, "span_id_wire(span_id)")
 	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(attributes['key'])")
 	assert.Contains(t, byName[ToolQuery].Description, "otel_value_text(body)")
-	assert.Contains(t, byName[ToolQuery].Description, "metric_series(id, metric_id, attributes)")
+	assert.Contains(t, byName[ToolQuery].Description, "metric_series(id, metric_id, attributes")
 	assert.Contains(t, byName[ToolQuery].Description, "lag()")
 
 	require.NotNil(t, byName[ToolDraw])
@@ -751,15 +751,15 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 	ds := &stubDataSource{
 		rpc: map[string]json.RawMessage{
 			stubKey("getStats", []any{}): statsJSON,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                       tracesJSON,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                      metricsJSON,
-			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                     evalsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                         tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                        metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                       evalsJSON,
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchTraceSummaries", "CHECKOUT")}):   tracesJSON,
 			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchMetricSummaries", "CHECKOUT")}): metricsJSON,
-			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5}):                                      evalsJSON,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):   tracesJSON,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):  metricsJSON,
-			stubKey("searchEvalRunSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}): evalsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5}):                                                                                        evalsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                     tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                    metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                   evalsJSON,
 		},
 	}
 
@@ -865,14 +865,14 @@ func TestDiscoverTelemetryErrorTraces(t *testing.T) {
 	ds := &stubDataSource{
 		rpc: map[string]json.RawMessage{
 			stubKey("getStats", []any{}): statsWithErrors,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                               recentOKTraces,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5, "query": errorSpansQuery()}):                    errorTraces,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10, "query": errorSpansQuery()}):                   errorTraces,
-			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchTraceSummaries", "CHECKOUT")}):                                            recentOKTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                                                             recentOKTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 5, "query": errorSpansQuery()}):                                                                                                  errorTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10, "query": errorSpansQuery()}):                                                                                                 errorTraces,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchTraceSummaries", "CHECKOUT")}):                                       recentOKTraces,
 			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": combineConditions(buildServiceCondition("searchTraceSummaries", "CHECKOUT"), errorSpansQuery())}): errorTraces,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                                                               emptyJSON,
-			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchMetricSummaries", "CHECKOUT")}):                                        emptyJSON,
-			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                             emptyJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                                                            emptyJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": minServiceFetchLimit, "query": buildServiceCondition("searchMetricSummaries", "CHECKOUT")}):                                     emptyJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 10}):                                                                                                                           emptyJSON,
 		},
 	}
 
@@ -1813,11 +1813,30 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 	for _, tool := range toolsRes.Tools {
 		names = append(names, tool.Name)
 	}
-	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolSearchMetrics, ToolGetMetric, ToolQuery}, names)
+	assert.ElementsMatch(t, []string{ToolDiscover, ToolSearchTraces, ToolGetTrace, ToolSearchLogs, ToolGetLog, ToolSearchMetrics, ToolGetMetric, ToolSearchEvals, ToolGetEval, ToolQuery}, names)
 
 	visibleToolsJSON, err := json.Marshal(toolsRes.Tools)
 	require.NoError(t, err)
-	assert.Less(t, len(visibleToolsJSON), 7800, "headless visible MCP tools must stay compact")
+	t.Logf("MCP headless footprint: instructions=%d bytes, visibleTools=%d bytes, total=%d bytes (~%d tokens)",
+		len(initResult.Instructions), len(visibleToolsJSON),
+		len(initResult.Instructions)+len(visibleToolsJSON),
+		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
+	assert.Less(t, len(visibleToolsJSON), 8500, "headless visible MCP tools must stay compact")
+
+	for _, tool := range toolsRes.Tools {
+		assert.NotContains(t, strings.ToLower(tool.Name), "view", "headless tool name must not use UI-only term view")
+		assert.NotContains(t, tool.Description, "\u2014", "tool %s description must not contain em dashes", tool.Name)
+		assert.NotContains(t, tool.Description, ";", "tool %s description must not contain semicolons", tool.Name)
+		schemaRaw, mErr := json.Marshal(tool.InputSchema)
+		require.NoError(t, mErr)
+		var schemaMap map[string]any
+		require.NoError(t, json.Unmarshal(schemaRaw, &schemaMap))
+		if props, ok := schemaMap["properties"].(map[string]any); ok {
+			for key := range props {
+				assert.NotContains(t, strings.ToLower(key), "view", "tool %s param %s must not use UI-only term view", tool.Name, key)
+			}
+		}
+	}
 
 	resourcesRes, err := clientSession.ListResources(ctx, nil)
 	require.NoError(t, err)
@@ -1964,11 +1983,11 @@ func TestSharedServerDoesNotMutateListResultsAcrossClients(t *testing.T) {
 
 	headlessTools, err := headlessCS.ListTools(ctx, nil)
 	require.NoError(t, err)
-	assert.Len(t, headlessTools.Tools, 8)
+	assert.Len(t, headlessTools.Tools, 10)
 
 	uiTools, err := uiCS.ListTools(ctx, nil)
 	require.NoError(t, err)
-	assert.Len(t, uiTools.Tools, 13)
+	assert.Len(t, uiTools.Tools, 15)
 
 	headlessResources, err := headlessCS.ListResources(ctx, nil)
 	require.NoError(t, err)
@@ -2375,7 +2394,7 @@ func TestAllToolsDeclareReadOnlyAnnotations(t *testing.T) {
 
 	toolsRes, err := clientSession.ListTools(ctx, nil)
 	require.NoError(t, err)
-	require.Len(t, toolsRes.Tools, 13)
+	require.Len(t, toolsRes.Tools, 15)
 	for _, tool := range toolsRes.Tools {
 		require.NotNil(t, tool.Annotations, "tool %s missing annotations", tool.Name)
 		assert.True(t, tool.Annotations.ReadOnlyHint, "tool %s must be read-only", tool.Name)

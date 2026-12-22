@@ -48,7 +48,7 @@ func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
 	instructions := MCPInstructions()
 	assert.NotEmpty(t, instructions)
 	assert.Less(t, len(instructions), 900, "MCP initialize instructions must stay compact")
-	for _, want := range []string{"discover_telemetry", "query_telemetry", "lag()", "epoch_ns", "otel_value_text", "trace_id_wire"} {
+	for _, want := range []string{"discover_telemetry", "search_traces", "get_trace", "search_logs", "get_log", "search_metrics", "get_metric", "search_evals", "get_eval", "query_telemetry", "lag()", "epoch_ns", "otel_value_text", "trace_id_wire"} {
 		assert.Contains(t, instructions, want)
 	}
 	assert.NotContains(t, instructions, "otel-desktop-viewer ")
@@ -66,7 +66,7 @@ func TestMCPInstructionsAndGuideStayLeanAndClean(t *testing.T) {
 	noUI := MCPInstructionsNoUI()
 	assert.NotEmpty(t, noUI)
 	assert.Less(t, len(noUI), 900, "MCP headless initialize instructions must stay compact")
-	for _, want := range []string{"discover_telemetry", "query_telemetry", "otel://guide"} {
+	for _, want := range []string{"discover_telemetry", "search_traces", "get_trace", "search_logs", "get_log", "search_metrics", "get_metric", "search_evals", "get_eval", "query_telemetry", "otel://guide"} {
 		assert.Contains(t, noUI, want)
 	}
 	assert.NotContains(t, noUI, "draw_telemetry")
