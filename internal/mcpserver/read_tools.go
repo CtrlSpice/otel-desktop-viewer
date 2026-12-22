@@ -11,12 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/rivo/uniseg"
 )
 
 const (
@@ -48,16 +46,8 @@ const (
 	discoverNextLineNoUI   = "Next: use search_*/get_* tools for traces, logs, metrics, and evals, or query_telemetry for custom SQL (see otel://guide)."
 )
 
-type queryColumn struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
-
-type queryResult struct {
-	Columns   []queryColumn `json:"columns"`
-	Rows      [][]any       `json:"rows"`
-	Truncated bool          `json:"truncated"`
-}
+type queryColumn = viewerquery.QueryColumn
+type queryResult = viewerquery.QueryResult
 
 type discoverStatsPayload struct {
 	Storage    *discoverStatsStorage    `json:"storage"`
@@ -1394,171 +1384,38 @@ func formatPassRate(raw json.RawMessage) string {
 }
 
 func decodeQueryResult(raw json.RawMessage) (queryResult, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return queryResult{}, err
-	}
-	if fields == nil {
-		return queryResult{}, errors.New("result must be an object")
-	}
-
-	columnsRaw, ok := fields["columns"]
-	if !ok {
-		return queryResult{}, errors.New("missing columns")
-	}
-	if isJSONNull(columnsRaw) {
-		return queryResult{}, errors.New("columns must be an array")
-	}
-	var columnValues []json.RawMessage
-	if err := json.Unmarshal(columnsRaw, &columnValues); err != nil {
-		return queryResult{}, fmt.Errorf("decode columns: %w", err)
-	}
-	columns := make([]queryColumn, len(columnValues))
-	for i, rawColumn := range columnValues {
-		var columnFields map[string]json.RawMessage
-		if err := json.Unmarshal(rawColumn, &columnFields); err != nil || columnFields == nil {
-			return queryResult{}, fmt.Errorf("decode columns[%d]: must be an object", i)
-		}
-		name, nameOK := columnFields["name"]
-		columnType, typeOK := columnFields["type"]
-		if !nameOK || !typeOK {
-			return queryResult{}, fmt.Errorf("decode columns[%d]: missing name or type", i)
-		}
-		if isJSONNull(name) || isJSONNull(columnType) {
-			return queryResult{}, fmt.Errorf("decode columns[%d]: name and type must be strings", i)
-		}
-		if err := json.Unmarshal(name, &columns[i].Name); err != nil {
-			return queryResult{}, fmt.Errorf("decode columns[%d].name: %w", i, err)
-		}
-		if err := json.Unmarshal(columnType, &columns[i].Type); err != nil {
-			return queryResult{}, fmt.Errorf("decode columns[%d].type: %w", i, err)
-		}
-	}
-
-	rowsRaw, ok := fields["rows"]
-	if !ok {
-		return queryResult{}, errors.New("missing rows")
-	}
-	if isJSONNull(rowsRaw) {
-		return queryResult{}, errors.New("rows must be an array")
-	}
-	var rowValues []json.RawMessage
-	if err := json.Unmarshal(rowsRaw, &rowValues); err != nil {
-		return queryResult{}, fmt.Errorf("decode rows: %w", err)
-	}
-	rows := make([][]any, len(rowValues))
-	for i, rawRow := range rowValues {
-		if isJSONNull(rawRow) {
-			return queryResult{}, fmt.Errorf("decode rows[%d]: must be an array", i)
-		}
-		dec := json.NewDecoder(bytes.NewReader(rawRow))
-		dec.UseNumber()
-		if err := dec.Decode(&rows[i]); err != nil {
-			return queryResult{}, fmt.Errorf("decode rows[%d]: %w", i, err)
-		}
-		if len(rows[i]) != len(columns) {
-			return queryResult{}, fmt.Errorf("decode rows[%d]: got %d values for %d columns", i, len(rows[i]), len(columns))
-		}
-	}
-
-	truncatedRaw, ok := fields["truncated"]
-	if !ok {
-		return queryResult{}, errors.New("missing truncated")
-	}
-	if isJSONNull(truncatedRaw) {
-		return queryResult{}, errors.New("truncated must be a boolean")
-	}
-	var truncated bool
-	if err := json.Unmarshal(truncatedRaw, &truncated); err != nil {
-		return queryResult{}, fmt.Errorf("decode truncated: %w", err)
-	}
-
-	return queryResult{Columns: columns, Rows: rows, Truncated: truncated}, nil
+	return viewerquery.DecodeQueryResult(raw)
 }
 
 func isJSONNull(raw json.RawMessage) bool {
-	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	return viewerquery.IsJSONNull(raw)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
+	return viewerquery.TruncateUTF8Bytes(s, maxBytes)
+}
+
+func formatTimestampCell(raw string) string {
+	if ns, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil {
+		return formatNsRFC3339(ns)
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "...[truncated]"
+	return raw
 }
 
 func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
-	if len(result.Columns) == 0 {
-		return "(0 rows)"
-	}
-
-	widths := make([]int, len(result.Columns))
-	headers := make([]string, len(result.Columns))
-	for i, column := range result.Columns {
-		headers[i] = escapeQueryDisplay(column.Name)
-		widths[i] = uniseg.StringWidth(headers[i])
-	}
-
-	rows := make([][]string, len(result.Rows))
-	for rowIndex, row := range result.Rows {
-		rows[rowIndex] = make([]string, len(result.Columns))
-		for columnIndex := range result.Columns {
-			value := "NULL"
-			if columnIndex < len(row) && row[columnIndex] != nil {
-				value = formatQueryValue(row[columnIndex])
-			}
-			value = truncateUTF8Bytes(value, maxQueryCellBytes)
-			value = escapeQueryDisplay(value)
-			rows[rowIndex][columnIndex] = value
-			widths[columnIndex] = max(widths[columnIndex], uniseg.StringWidth(value))
-		}
-	}
-
-	formatLine := func(values []string) string {
-		var line strings.Builder
-		for i, value := range values {
-			if i > 0 {
-				line.WriteString("  ")
-			}
-			line.WriteString(value)
-			line.WriteString(strings.Repeat(" ", widths[i]-uniseg.StringWidth(value)))
-		}
-		line.WriteByte('\n')
-		return line.String()
-	}
-
-	var output strings.Builder
-	output.WriteString(formatLine(headers))
-	underlines := make([]string, len(widths))
-	for i, width := range widths {
-		underlines[i] = strings.Repeat("-", width)
-	}
-	output.WriteString(formatLine(underlines))
-	if len(rows) == 0 {
-		output.WriteString("(0 rows)")
-		return output.String()
-	}
-	shown := 0
-	byteCapped := false
-	for _, row := range rows {
-		line := formatLine(row)
-		if maxBytes > 0 && shown > 0 && output.Len()+len(line) > maxBytes {
-			byteCapped = true
-			break
-		}
-		output.WriteString(line)
-		shown++
-	}
-	if byteCapped {
-		fmt.Fprintf(&output, "[%d of %d rows shown (%d byte response cap). Project fewer columns, truncate large text or attributes, or aggregate with GROUP BY.]\n", shown, len(rows), maxBytes)
-	} else if result.Truncated {
-		fmt.Fprintf(&output, "[%d rows shown. Pass a higher limit (up to %d) or narrow with WHERE to see more.]\n", shown, maxQueryLimit)
-	}
-	return strings.TrimRight(output.String(), "\n")
+	return viewerquery.FormatTable(result, viewerquery.TableOptions{
+		EmptyColumnsText: "(0 rows)",
+		EmptyRowsText:    "(0 rows)",
+		CellMaxBytes:     maxQueryCellBytes,
+		MaxBytes:         maxBytes,
+		ByteCappedFooter: func(shown, total, capBytes int) string {
+			return fmt.Sprintf("[%d of %d rows shown (%d byte response cap). Project fewer columns, truncate large text or attributes, or aggregate with GROUP BY.]\n", shown, total, capBytes)
+		},
+		TruncatedFooter: func(shown int) string {
+			return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow with WHERE to see more.]\n", shown, maxQueryLimit)
+		},
+		TrimTrailingNewline: true,
+	})
 }
 
 func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) string {
@@ -1620,50 +1477,18 @@ func emptyQueryRecoveryHint(ctx context.Context, ds DataSource, sqlText string) 
 }
 
 func formatQueryValue(value any) string {
-	switch value := value.(type) {
-	case string:
-		return value
-	case bool:
-		return strconv.FormatBool(value)
-	case json.Number:
-		return value.String()
-	default:
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			return fmt.Sprint(value)
-		}
-		return string(encoded)
-	}
+	return viewerquery.FormatQueryValue(value)
 }
 
 func escapeQueryDisplay(value string) string {
-	var escaped strings.Builder
-	for _, r := range value {
-		switch r {
-		case '\n':
-			escaped.WriteString(`\n`)
-		case '\r':
-			escaped.WriteString(`\r`)
-		case '\t':
-			escaped.WriteString(`\t`)
-		case '\x1b':
-			escaped.WriteString(`\u001b`)
-		default:
-			if unicode.IsControl(r) {
-				fmt.Fprintf(&escaped, `\u%04x`, r)
-			} else {
-				escaped.WriteRune(r)
-			}
-		}
-	}
-	return escaped.String()
+	return viewerquery.EscapeQueryDisplay(value)
 }
 
 func queryToolErrorHint(statement string, err error) string {
-	msg := duckDBDiagnosticHeader(err.Error())
+	msg := viewerquery.DuckDBDiagnosticHeader(err.Error())
 
 	if strings.Contains(msg, "multiple statements") ||
-		(strings.Contains(msg, "Expected a single SELECT statement") && hasMultipleSQLStatements(statement)) {
+		(strings.Contains(msg, "Expected a single SELECT statement") && viewerquery.HasMultipleSQLStatements(statement)) {
 		return "Hint: query_telemetry runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 	}
 	if strings.Contains(strings.ToLower(statement), "within group") || strings.Contains(msg, "WITHIN GROUP") {
@@ -1683,10 +1508,10 @@ func queryToolErrorHint(statement string, err error) string {
 			return "Hint: use try_cast(otel_value_text(col) as bigint) instead of otel_value_int. " + querySchemaGuideSuffix
 		}
 	}
-	if isVariantJSONOrMapError(msg) || strings.Contains(msg, "VARIANT") {
+	if viewerquery.IsVariantJSONOrMapError(msg) || strings.Contains(msg, "VARIANT") {
 		return "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing, or json_keys(attributes::json) to list attribute keys. " + querySchemaGuideSuffix
 	}
-	if isTimestampMismatchError(statement, msg) {
+	if viewerquery.IsTimestampMismatchError(statement, msg) {
 		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint. " + querySchemaGuideSuffix
 	}
 	lower := strings.ToLower(statement)
@@ -1709,117 +1534,4 @@ func queryToolErrorHint(statement string, err error) string {
 		return "Hint: query_telemetry runs one read-only SELECT, SHOW, or DESCRIBE statement."
 	}
 	return "Hint: " + querySchemaGuideSuffix
-}
-
-func isVariantJSONOrMapError(msg string) bool {
-	if strings.Contains(msg, "Malformed JSON") {
-		return true
-	}
-	if (strings.Contains(msg, "Function") || strings.Contains(msg, "Scalar Function") || strings.Contains(msg, "No function matches")) &&
-		(strings.Contains(msg, "json_keys") || strings.Contains(msg, "json_extract") || strings.Contains(msg, "map_keys")) {
-		return true
-	}
-	return strings.Contains(msg, "VARIANT") && (strings.Contains(msg, "UNNEST") || strings.Contains(msg, "unnest"))
-}
-
-func duckDBDiagnosticHeader(errMsg string) string {
-	header, _, _ := strings.Cut(errMsg, "\nLINE ")
-	return header
-}
-
-func hasMultipleSQLStatements(statement string) bool {
-	sawSemicolon := false
-	blockCommentDepth := 0
-	for i := 0; i < len(statement); i++ {
-		ch := statement[i]
-		if blockCommentDepth > 0 {
-			if ch == '/' && i+1 < len(statement) && statement[i+1] == '*' {
-				blockCommentDepth++
-				i++
-			} else if ch == '*' && i+1 < len(statement) && statement[i+1] == '/' {
-				blockCommentDepth--
-				i++
-			}
-			continue
-		}
-		if ch == '-' && i+1 < len(statement) && statement[i+1] == '-' {
-			for i+1 < len(statement) && statement[i+1] != '\n' {
-				i++
-			}
-			continue
-		}
-		if ch == '/' && i+1 < len(statement) && statement[i+1] == '*' {
-			blockCommentDepth++
-			i++
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			quote := ch
-			for i++; i < len(statement); i++ {
-				if statement[i] == quote {
-					if i+1 < len(statement) && statement[i+1] == quote {
-						i++
-						continue
-					}
-					break
-				}
-			}
-			if sawSemicolon {
-				return true
-			}
-			continue
-		}
-		if ch == ';' {
-			sawSemicolon = true
-			continue
-		}
-		if sawSemicolon && !unicode.IsSpace(rune(ch)) {
-			return true
-		}
-	}
-	return false
-}
-
-func isTimestampMismatchError(statement, msg string) bool {
-	if strings.Contains(msg, "epoch_ns(") {
-		return true
-	}
-	if strings.Contains(msg, "Epoch seconds out of range for TIMESTAMP") {
-		return true
-	}
-	if strings.Contains(msg, "UBIGINT") &&
-		(strings.Contains(msg, "TIMESTAMP") || strings.Contains(msg, "DATE") || strings.Contains(msg, "INTERVAL")) {
-		return true
-	}
-	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "to UINT64") {
-		return mentionsTimestampColumn(statement) || containsTimestampLiteral(msg)
-	}
-	return false
-}
-
-func mentionsTimestampColumn(statement string) bool {
-	lower := strings.ToLower(statement)
-	for _, col := range []string{"start_time", "end_time", "timestamp", "observed_timestamp"} {
-		if strings.Contains(lower, col) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsTimestampLiteral(msg string) bool {
-	const prefix = "Could not convert string '"
-	_, rest, ok := strings.Cut(msg, prefix)
-	if !ok {
-		return false
-	}
-	literal, _, ok := strings.Cut(rest, "'")
-	if !ok || len(literal) < 10 {
-		return false
-	}
-	return literal[4] == '-' && literal[7] == '-' &&
-		literal[0] >= '0' && literal[0] <= '9' &&
-		literal[1] >= '0' && literal[1] <= '9' &&
-		literal[2] >= '0' && literal[2] <= '9' &&
-		literal[3] >= '0' && literal[3] <= '9'
 }

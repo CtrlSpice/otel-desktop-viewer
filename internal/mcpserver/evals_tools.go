@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -887,9 +888,7 @@ func formatEvalTaggedBlock(raw any) string {
 }
 
 func decodeExactJSON(raw []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return dec.Decode(dst)
+	return viewerquery.DecodeExactJSON(raw, dst)
 }
 
 func capMCPText(text string, maxBytes int) string {
