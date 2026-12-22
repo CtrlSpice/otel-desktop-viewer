@@ -23,11 +23,7 @@ const (
 
 var defaultMetricQuantiles = []float64{0.5, 0.95, 0.99}
 
-type metricWhereCondition struct {
-	Scope string
-	Key   string
-	Value string
-}
+type metricWhereCondition = telemetryWhereSpec
 
 type metricSeriesEntry struct {
 	SeriesRef string
