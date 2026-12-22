@@ -64,7 +64,7 @@ func runMCPCrossServiceMetric(
 	}
 
 	isHist := viewerquery.IsHistogramMetricType(resp.MetricType)
-	cols := make([]queryColumn, 0, len(resp.GroupBy)+8)
+	var cols []queryColumn
 	for _, g := range resp.GroupBy {
 		cols = append(cols, queryColumn{Name: g})
 	}

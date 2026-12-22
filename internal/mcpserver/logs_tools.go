@@ -158,7 +158,7 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		if err := json.Unmarshal(raw, &agg); err != nil {
 			return toolError(fmt.Sprintf("decode aggregateLogs result: %v", err))
 		}
-		cols := make([]queryColumn, 0, len(agg.GroupBy)+2)
+		var cols []queryColumn
 		if agg.StepNs != nil {
 			cols = append(cols, queryColumn{Name: "bucketStart"})
 		}
