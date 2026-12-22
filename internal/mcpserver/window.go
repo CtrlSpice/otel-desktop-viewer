@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 )
 
 type windowScope int
@@ -99,37 +101,19 @@ func parseMCPDuration(raw string) (time.Duration, error) {
 }
 
 func parseAnchor(raw string) (base string, offset time.Duration, err error) {
-	s := strings.TrimSpace(raw)
-	switch s {
-	case "now":
-		return "now", 0, nil
-	case "latest":
-		return "latest", 0, nil
+	spec, err := viewerquery.ParseAnchor(raw, parseMCPDuration, true)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid anchor %q: %v", raw, err)
 	}
-	for _, b := range []string{"now", "latest"} {
-		prefix := b + "-"
-		if !strings.HasPrefix(s, prefix) {
-			continue
-		}
-		offStr := strings.TrimPrefix(s, prefix)
-		if offStr == "" || offStr[0] == '+' || offStr[0] == '-' {
-			return "", 0, fmt.Errorf("invalid anchor %q: offset must be a positive duration like %s-1h", raw, b)
-		}
-		d, err := parseMCPDuration(offStr)
-		if err != nil {
-			return "", 0, fmt.Errorf("invalid anchor %q: use latest, now, latest-<duration>, or now-<duration>", raw)
-		}
-		return b, d, nil
-	}
-	return "", 0, fmt.Errorf("invalid anchor %q: use latest, now, latest-<duration>, or now-<duration>", raw)
+	return spec.Base, spec.Offset, nil
 }
 
 func exactTimeUnixNano(t time.Time) uint64 {
-	sec := t.Unix()
-	if sec < 0 {
+	ns, err := viewerquery.ExactUnixNano(t)
+	if err != nil {
 		return 0
 	}
-	return uint64(sec)*uint64(time.Second) + uint64(t.Nanosecond())
+	return ns
 }
 
 func resolveWindow(

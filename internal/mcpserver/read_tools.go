@@ -276,10 +276,7 @@ func fetchDiscoverBounds(ctx context.Context, ds DataSource) discoverSignalBound
 }
 
 func saturatingSubNs(a, b uint64) uint64 {
-	if a <= b {
-		return 0
-	}
-	return a - b
+	return viewerquery.SaturatingSubUint64(a, b)
 }
 
 func formatNsRFC3339(ns uint64) string {

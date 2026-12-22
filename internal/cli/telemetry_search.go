@@ -110,28 +110,18 @@ func telemetryWindowFlagsFromCommand(cmd *cobra.Command, defaultUnbounded bool) 
 }
 
 func parseTelemetryAnchor(raw string) (telemetryAnchor, error) {
-	switch raw {
-	case "now":
-		return telemetryAnchor{Base: "now"}, nil
-	case "latest":
-		return telemetryAnchor{Base: "latest"}, nil
-	}
-	for _, base := range []string{"now", "latest"} {
-		prefix := base + "-"
-		if !strings.HasPrefix(raw, prefix) {
-			continue
-		}
-		offsetText := strings.TrimPrefix(raw, prefix)
-		if offsetText == "" || offsetText[0] == '+' || offsetText[0] == '-' || strings.TrimSpace(offsetText) != offsetText {
+	spec, err := viewerquery.ParseAnchor(raw, time.ParseDuration, false)
+	if err != nil {
+		if strings.HasPrefix(raw, "now-") || strings.HasPrefix(raw, "latest-") {
+			base := "now"
+			if strings.HasPrefix(raw, "latest-") {
+				base = "latest"
+			}
 			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
 		}
-		offset, err := time.ParseDuration(offsetText)
-		if err != nil || offset <= 0 {
-			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
-		}
-		return telemetryAnchor{Base: base, Offset: offset}, nil
+		return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h", raw)
 	}
-	return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h", raw)
+	return telemetryAnchor{Base: spec.Base, Offset: spec.Offset}, nil
 }
 
 func validateTelemetryWindowOptions(options telemetrySearchOptions, flags telemetryWindowFlags) (telemetryAnchor, error) {
@@ -184,10 +174,7 @@ func windowUsesLatestAnchor(options telemetrySearchOptions, flags telemetryWindo
 }
 
 func saturatingSubUint64(value, delta uint64) uint64 {
-	if delta >= value {
-		return 0
-	}
-	return value - delta
+	return viewerquery.SaturatingSubUint64(value, delta)
 }
 
 func resolveTelemetryWindow(
@@ -697,11 +684,11 @@ func parseTelemetryTime(value, flag string) (*uint64, error) {
 }
 
 func exactTelemetryUnixNano(value time.Time, source string) (uint64, error) {
-	seconds := value.Unix()
-	if seconds < 0 || uint64(seconds) > (math.MaxUint64-uint64(value.Nanosecond()))/uint64(time.Second) {
+	ns, err := viewerquery.ExactUnixNano(value)
+	if err != nil {
 		return 0, fmt.Errorf("%s is outside the supported nanosecond timestamp range", source)
 	}
-	return uint64(seconds)*uint64(time.Second) + uint64(value.Nanosecond()), nil
+	return ns, nil
 }
 
 func telemetryDecimalString(value uint64) *string {
