@@ -1,0 +1,165 @@
+package viewerquery
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// MaxMetricGroupByGroups caps the number of series groups returned by metric grouping.
+const MaxMetricGroupByGroups = 50
+
+// DefaultMetricQuantiles lists the default histogram quantiles.
+var DefaultMetricQuantiles = []float64{0.5, 0.95, 0.99}
+
+// MetricSeriesEntry holds one metric series reference and its flattened attributes.
+type MetricSeriesEntry struct {
+	SeriesRef string
+	Attrs     map[string]string
+}
+
+// MetricSeriesGroup groups metric series that share identical values for group-by keys.
+type MetricSeriesGroup struct {
+	Label      string
+	Tuple      []string
+	SeriesRefs []string
+}
+
+// IsHistogramMetricType reports whether metricType is Histogram or ExponentialHistogram.
+func IsHistogramMetricType(metricType string) bool {
+	return metricType == "Histogram" || metricType == "ExponentialHistogram"
+}
+
+// ComputeStepBuckets computes the number of buckets covering spanNs at stepNs, clamped to [1, 1000].
+func ComputeStepBuckets(spanNs, stepNs uint64) int64 {
+	if stepNs == 0 || spanNs == 0 {
+		return 1
+	}
+	computed := int64((spanNs + stepNs - 1) / stepNs)
+	if computed < 1 {
+		return 1
+	}
+	if computed > 1000 {
+		return 1000
+	}
+	return computed
+}
+
+// MatchMetricSeriesWhere reports whether entry satisfies a single WhereSpec.
+func MatchMetricSeriesWhere(entry MetricSeriesEntry, resourceAttrs, scopeAttrs map[string]string, spec WhereSpec) bool {
+	switch spec.Scope {
+	case "datapoint":
+		val, ok := entry.Attrs[spec.Key]
+		return ok && val == spec.Value
+	case "resource":
+		val, ok := resourceAttrs[spec.Key]
+		return ok && val == spec.Value
+	case "scope":
+		val, ok := scopeAttrs[spec.Key]
+		return ok && val == spec.Value
+	default:
+		if val, ok := entry.Attrs[spec.Key]; ok && val == spec.Value {
+			return true
+		}
+		val, ok := resourceAttrs[spec.Key]
+		return ok && val == spec.Value
+	}
+}
+
+// FilterMetricSeries returns entries matching all specs.
+func FilterMetricSeries(series []MetricSeriesEntry, resourceAttrs, scopeAttrs map[string]string, specs []WhereSpec) []MetricSeriesEntry {
+	matched := make([]MetricSeriesEntry, 0, len(series))
+	for _, entry := range series {
+		keep := true
+		for _, spec := range specs {
+			if !MatchMetricSeriesWhere(entry, resourceAttrs, scopeAttrs, spec) {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			matched = append(matched, entry)
+		}
+	}
+	return matched
+}
+
+// GroupMetricSeries groups series by keys and sorts groups lexicographically by tuple.
+// When maxGroups > 0 and distinct groups exceed maxGroups, it returns the group count in an error.
+func GroupMetricSeries(series []MetricSeriesEntry, keys []string, absentOnEmpty bool, maxGroups int) ([]MetricSeriesGroup, int, error) {
+	byTuple := make(map[string]*MetricSeriesGroup)
+	for _, entry := range series {
+		tuple := make([]string, len(keys))
+		parts := make([]string, len(keys))
+		for i, key := range keys {
+			val, ok := entry.Attrs[key]
+			if !ok || (absentOnEmpty && val == "") {
+				val = "(absent)"
+			}
+			tuple[i] = val
+			parts[i] = key + "=" + val
+		}
+		mapKey := strings.Join(tuple, "\x00")
+		group, exists := byTuple[mapKey]
+		if !exists {
+			group = &MetricSeriesGroup{
+				Label: strings.Join(parts, ", "),
+				Tuple: tuple,
+			}
+			byTuple[mapKey] = group
+		}
+		group.SeriesRefs = append(group.SeriesRefs, entry.SeriesRef)
+	}
+	if maxGroups > 0 && len(byTuple) > maxGroups {
+		return nil, len(byTuple), fmt.Errorf("matched %d groups (max %d)", len(byTuple), maxGroups)
+	}
+	groups := make([]MetricSeriesGroup, 0, len(byTuple))
+	for _, group := range byTuple {
+		groups = append(groups, *group)
+	}
+	slices.SortFunc(groups, func(a, b MetricSeriesGroup) int {
+		return slices.Compare(a.Tuple, b.Tuple)
+	})
+	return groups, len(groups), nil
+}
+
+// MetricWhereMap flattens WhereSpecs into the RPC map format expected by cross-service aggregation.
+func MetricWhereMap(specs []WhereSpec) map[string]string {
+	out := make(map[string]string, len(specs))
+	for _, spec := range specs {
+		k := spec.Key
+		if spec.Scope != "" {
+			k = spec.Scope + "." + spec.Key
+		}
+		out[k] = spec.Value
+	}
+	return out
+}
+
+// HasServiceGroupByKey reports whether keys includes "service" or "service.name".
+func HasServiceGroupByKey(keys []string) bool {
+	return slices.Contains(keys, "service") || slices.Contains(keys, "service.name")
+}
+
+// LookupQuantileValue looks up target inside a JSON-decoded quantile map.
+func LookupQuantileValue(qMap map[string]any, target float64) any {
+	if len(qMap) == 0 {
+		return nil
+	}
+	if val, ok := qMap[strconv.FormatFloat(target, 'g', -1, 64)]; ok {
+		return val
+	}
+	if target == math.Trunc(target) {
+		if val, ok := qMap[fmt.Sprintf("%.1f", target)]; ok {
+			return val
+		}
+	}
+	for k, val := range qMap {
+		if parsed, err := strconv.ParseFloat(k, 64); err == nil && parsed == target {
+			return val
+		}
+	}
+	return nil
+}

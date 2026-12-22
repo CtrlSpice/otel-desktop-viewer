@@ -11,12 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const maxMCPMetricGroups = 50
+const maxMCPMetricGroups = viewerquery.MaxMetricGroupByGroups
 
-var defaultMCPQuantiles = []float64{0.5, 0.95, 0.99}
+var defaultMCPQuantiles = viewerquery.DefaultMetricQuantiles
 
 func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
 	const argsHint = `expected optional {"serviceName": "...", "name": "...", "where": ["key=value"], "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200}`
@@ -259,17 +260,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		if win.EndNs > win.StartNs {
 			spanNs = win.EndNs - win.StartNs
 		}
-		computed := int64(1)
-		if spanNs > 0 {
-			computed = int64((spanNs + stepNs - 1) / stepNs)
-		}
-		if computed < 1 {
-			computed = 1
-		}
-		if computed > 1000 {
-			computed = 1000
-		}
-		buckets = computed
+		buckets = viewerquery.ComputeStepBuckets(spanNs, stepNs)
 	}
 
 	if ref == "" {
@@ -298,7 +289,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		for _, m := range matches {
 			distinctSvcs[m.ServiceName] = true
 		}
-		hasServiceGroup := slices.Contains(groupBy, "service") || slices.Contains(groupBy, "service.name")
+		hasServiceGroup := viewerquery.HasServiceGroupByKey(groupBy)
 		if mode == "summary" && serviceName == "" && seriesRef == "" && (len(distinctSvcs) > 1 || hasServiceGroup) {
 			return runMCPCrossServiceMetric(ctx, ds, name, whereSpecs, groupBy, win, buckets, quantiles, maxBytes)
 		}
@@ -333,10 +324,7 @@ type mcpMetricDescriptorMatch struct {
 	MetricType  string `json:"metricType"`
 }
 
-type mcpMetricCatalogEntry struct {
-	SeriesRef string
-	Attrs     map[string]string
-}
+type mcpMetricCatalogEntry = viewerquery.MetricSeriesEntry
 
 type mcpMetricCatalog struct {
 	MetricRef     string
@@ -440,25 +428,8 @@ func fetchMCPMetricCatalog(ctx context.Context, ds DataSource, metricRef string)
 
 func matchMCPMetricWhere(entry mcpMetricCatalogEntry, resAttrs, scopeAttrs map[string]string, specs []whereSpec) bool {
 	for _, sp := range specs {
-		switch sp.Scope {
-		case "datapoint":
-			if v, ok := entry.Attrs[sp.Key]; !ok || v != sp.Value {
-				return false
-			}
-		case "resource":
-			if v, ok := resAttrs[sp.Key]; !ok || v != sp.Value {
-				return false
-			}
-		case "scope":
-			if v, ok := scopeAttrs[sp.Key]; !ok || v != sp.Value {
-				return false
-			}
-		default:
-			dv, dok := entry.Attrs[sp.Key]
-			rv, rok := resAttrs[sp.Key]
-			if (!dok || dv != sp.Value) && (!rok || rv != sp.Value) {
-				return false
-			}
+		if !viewerquery.MatchMetricSeriesWhere(entry, resAttrs, scopeAttrs, sp) {
+			return false
 		}
 	}
 	return true
@@ -584,7 +555,7 @@ func runMCPMetricDatapoints(ctx context.Context, ds DataSource, metricRef, serie
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return toolError(fmt.Sprintf("decode getMetricSeries result: %v", err))
 	}
-	isHist := doc.Metric.MetricType == "Histogram" || doc.Metric.MetricType == "ExponentialHistogram"
+	isHist := viewerquery.IsHistogramMetricType(doc.Metric.MetricType)
 	cols := []queryColumn{{Name: "timestamp"}}
 	if isHist {
 		cols = append(cols, queryColumn{Name: "count"}, queryColumn{Name: "sum"}, queryColumn{Name: "min"}, queryColumn{Name: "max"})
@@ -624,14 +595,7 @@ func runMCPCrossServiceMetric(
 	quantiles []float64,
 	maxBytes int,
 ) *mcp.CallToolResult {
-	whereMap := make(map[string]string, len(whereSpecs))
-	for _, sp := range whereSpecs {
-		key := sp.Key
-		if sp.Scope != "" {
-			key = sp.Scope + "." + sp.Key
-		}
-		whereMap[key] = sp.Value
-	}
+	whereMap := viewerquery.MetricWhereMap(whereSpecs)
 	if len(groupBy) == 0 {
 		groupBy = []string{"service"}
 	}
@@ -669,7 +633,7 @@ func runMCPCrossServiceMetric(
 		return toolError(fmt.Sprintf("decode cross-service aggregate: %v", err))
 	}
 
-	isHist := resp.MetricType == "Histogram" || resp.MetricType == "ExponentialHistogram"
+	isHist := viewerquery.IsHistogramMetricType(resp.MetricType)
 	cols := make([]queryColumn, 0, len(resp.GroupBy)+8)
 	for _, g := range resp.GroupBy {
 		cols = append(cols, queryColumn{Name: g})
@@ -882,41 +846,12 @@ func runMCPGroupedMetricAggregate(
 	quantiles []float64,
 	maxBytes int,
 ) *mcp.CallToolResult {
-	type grp struct {
-		label string
-		tuple []string
-		refs  []string
+	groups, count, err := viewerquery.GroupMetricSeries(selected, groupBy, true, maxMCPMetricGroups)
+	if err != nil {
+		return toolError(fmt.Sprintf("groupBy matched %d groups (max %d): add a narrower where filter or use query_telemetry", count, maxMCPMetricGroups))
 	}
-	byKey := make(map[string]*grp)
-	for _, entry := range selected {
-		tuple := make([]string, len(groupBy))
-		parts := make([]string, len(groupBy))
-		for i, k := range groupBy {
-			v, ok := entry.Attrs[k]
-			if !ok || v == "" {
-				v = "(absent)"
-			}
-			tuple[i] = v
-			parts[i] = k + "=" + v
-		}
-		key := strings.Join(tuple, "\x00")
-		g, exists := byKey[key]
-		if !exists {
-			g = &grp{label: strings.Join(parts, ", "), tuple: tuple}
-			byKey[key] = g
-		}
-		g.refs = append(g.refs, entry.SeriesRef)
-	}
-	if len(byKey) > maxMCPMetricGroups {
-		return toolError(fmt.Sprintf("groupBy matched %d groups (max %d): add a narrower where filter or use query_telemetry", len(byKey), maxMCPMetricGroups))
-	}
-	groups := make([]*grp, 0, len(byKey))
-	for _, g := range byKey {
-		groups = append(groups, g)
-	}
-	slices.SortFunc(groups, func(a, b *grp) int { return slices.Compare(a.tuple, b.tuple) })
 
-	isHist := catalog.MetricType == "Histogram" || catalog.MetricType == "ExponentialHistogram"
+	isHist := viewerquery.IsHistogramMetricType(catalog.MetricType)
 	cols := []queryColumn{{Name: "group"}, {Name: "series"}}
 	if buckets > 1 {
 		cols = append(cols, queryColumn{Name: "bucketStart"})
@@ -941,11 +876,11 @@ func runMCPGroupedMetricAggregate(
 			"viewBuckets":        bucketText,
 			"tzOffsetNs":         "0",
 			"quantiles":          quantiles,
-			"seriesRefs":         g.refs,
-			"selectedSeriesRefs": g.refs,
+			"seriesRefs":         g.SeriesRefs,
+			"selectedSeriesRefs": g.SeriesRefs,
 		})
 		if err != nil {
-			return toolError(fmt.Sprintf("get_metric group %s failed: %v", g.label, err))
+			return toolError(fmt.Sprintf("get_metric group %s failed: %v", g.Label, err))
 		}
 		var doc struct {
 			Aggregate       []map[string]any `json:"aggregate"`
@@ -961,7 +896,7 @@ func runMCPGroupedMetricAggregate(
 			list = doc.Aggregate
 		}
 		for _, entry := range list {
-			row := []any{g.label, len(g.refs)}
+			row := []any{g.Label, len(g.SeriesRefs)}
 			if buckets > 1 {
 				tsKey := "bucketStart"
 				if isHist {
@@ -1004,16 +939,5 @@ func formatBucketTimestamp(v any) any {
 }
 
 func lookupMCPQuantile(qMap map[string]any, q float64) any {
-	if len(qMap) == 0 {
-		return nil
-	}
-	if val, ok := qMap[strconv.FormatFloat(q, 'g', -1, 64)]; ok {
-		return val
-	}
-	for k, val := range qMap {
-		if parsed, err := strconv.ParseFloat(k, 64); err == nil && parsed == q {
-			return val
-		}
-	}
-	return nil
+	return viewerquery.LookupQuantileValue(qMap, q)
 }

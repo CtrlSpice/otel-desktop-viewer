@@ -13,22 +13,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
 const (
-	maxMetricGroupByGroups          = 50
+	maxMetricGroupByGroups          = viewerquery.MaxMetricGroupByGroups
 	maxMetricViewSeriesBucketTables = 10
 )
 
-var defaultMetricQuantiles = []float64{0.5, 0.95, 0.99}
+var defaultMetricQuantiles = viewerquery.DefaultMetricQuantiles
 
 type metricWhereCondition = telemetryWhereSpec
 
-type metricSeriesEntry struct {
-	SeriesRef string
-	Attrs     map[string]string
-}
+type metricSeriesEntry = viewerquery.MetricSeriesEntry
 
 type metricCatalog struct {
 	MetricRef     string
@@ -40,11 +38,7 @@ type metricCatalog struct {
 	AvailableKeys []string
 }
 
-type metricSeriesGroup struct {
-	Label      string
-	Tuple      []string
-	SeriesRefs []string
-}
+type metricSeriesGroup = viewerquery.MetricSeriesGroup
 
 type metricAggregateGroupRaw struct {
 	Group           string          `json:"group"`
@@ -244,17 +238,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				}
 				spanNs := window.EndNs - window.StartNs
 				stepNs := uint64(step.Nanoseconds())
-				computed := int64(1)
-				if spanNs > 0 {
-					computed = int64((spanNs + stepNs - 1) / stepNs)
-				}
-				if computed < 1 {
-					computed = 1
-				}
-				if computed > 1000 {
-					computed = 1000
-				}
-				buckets = computed
+				buckets = viewerquery.ComputeStepBuckets(spanNs, stepNs)
 			}
 
 			var ref string
@@ -542,40 +526,11 @@ func extractDocAttributes(rawOwner any) map[string]string {
 }
 
 func matchMetricSeriesCondition(entry metricSeriesEntry, catalog metricCatalog, cond metricWhereCondition) bool {
-	switch cond.Scope {
-	case "datapoint":
-		value, ok := entry.Attrs[cond.Key]
-		return ok && value == cond.Value
-	case "resource":
-		value, ok := catalog.ResourceAttrs[cond.Key]
-		return ok && value == cond.Value
-	case "scope":
-		value, ok := catalog.ScopeAttrs[cond.Key]
-		return ok && value == cond.Value
-	default:
-		if value, ok := entry.Attrs[cond.Key]; ok && value == cond.Value {
-			return true
-		}
-		value, ok := catalog.ResourceAttrs[cond.Key]
-		return ok && value == cond.Value
-	}
+	return viewerquery.MatchMetricSeriesWhere(entry, catalog.ResourceAttrs, catalog.ScopeAttrs, cond)
 }
 
 func filterMetricSeries(catalog metricCatalog, conditions []metricWhereCondition) []metricSeriesEntry {
-	matched := make([]metricSeriesEntry, 0, len(catalog.Series))
-	for _, entry := range catalog.Series {
-		keep := true
-		for _, cond := range conditions {
-			if !matchMetricSeriesCondition(entry, catalog, cond) {
-				keep = false
-				break
-			}
-		}
-		if keep {
-			matched = append(matched, entry)
-		}
-	}
-	return matched
+	return viewerquery.FilterMetricSeries(catalog.Series, catalog.ResourceAttrs, catalog.ScopeAttrs, conditions)
 }
 
 func noMatchingSeriesError(conditions []metricWhereCondition, catalog metricCatalog, rawTarget string) error {
@@ -649,39 +604,10 @@ func formatAvailableWhereValues(key string, values []string) string {
 }
 
 func groupMetricSeries(series []metricSeriesEntry, keys []string) ([]metricSeriesGroup, error) {
-	byTuple := make(map[string]*metricSeriesGroup)
-	for _, entry := range series {
-		tuple := make([]string, len(keys))
-		parts := make([]string, len(keys))
-		for i, key := range keys {
-			val, ok := entry.Attrs[key]
-			if !ok {
-				val = "(absent)"
-			}
-			tuple[i] = val
-			parts[i] = key + "=" + val
-		}
-		mapKey := strings.Join(tuple, "\x00")
-		group, exists := byTuple[mapKey]
-		if !exists {
-			group = &metricSeriesGroup{
-				Label: strings.Join(parts, ", "),
-				Tuple: tuple,
-			}
-			byTuple[mapKey] = group
-		}
-		group.SeriesRefs = append(group.SeriesRefs, entry.SeriesRef)
+	groups, count, err := viewerquery.GroupMetricSeries(series, keys, false, maxMetricGroupByGroups)
+	if err != nil {
+		return nil, fmt.Errorf("--by %s matched %d groups (max %d): add a narrower --where filter or use 'otel-desktop-viewer query' with SQL GROUP BY", strings.Join(keys, ","), count, maxMetricGroupByGroups)
 	}
-	if len(byTuple) > maxMetricGroupByGroups {
-		return nil, fmt.Errorf("--by %s matched %d groups (max %d): add a narrower --where filter or use 'otel-desktop-viewer query' with SQL GROUP BY", strings.Join(keys, ","), len(byTuple), maxMetricGroupByGroups)
-	}
-	groups := make([]metricSeriesGroup, 0, len(byTuple))
-	for _, group := range byTuple {
-		groups = append(groups, *group)
-	}
-	slices.SortFunc(groups, func(a, b metricSeriesGroup) int {
-		return slices.Compare(a.Tuple, b.Tuple)
-	})
 	return groups, nil
 }
 
@@ -792,7 +718,7 @@ func runMetricGroupedAggregate(
 
 func formatGroupedMetricAggregate(metricType string, groupByKeys []string, quantiles []float64, multiBucket bool, groups []metricAggregateGroupResult) string {
 	heading := fmt.Sprintf("GROUPED AGGREGATE (by %s)\n", strings.Join(groupByKeys, ", "))
-	isHistogram := metricType == "Histogram" || metricType == "ExponentialHistogram"
+	isHistogram := viewerquery.IsHistogramMetricType(metricType)
 	if metricType == "" {
 		for _, g := range groups {
 			if len(g.Aggregate) > 0 {
@@ -854,23 +780,7 @@ func formatGroupedMetricAggregate(metricType string, groupByKeys []string, quant
 }
 
 func lookupQuantileValue(qMap map[string]any, q float64) any {
-	if len(qMap) == 0 {
-		return nil
-	}
-	if val, ok := qMap[strconv.FormatFloat(q, 'g', -1, 64)]; ok {
-		return val
-	}
-	if q == math.Trunc(q) {
-		if val, ok := qMap[fmt.Sprintf("%.1f", q)]; ok {
-			return val
-		}
-	}
-	for k, val := range qMap {
-		if parsed, err := strconv.ParseFloat(k, 64); err == nil && parsed == q {
-			return val
-		}
-	}
-	return nil
+	return viewerquery.LookupQuantileValue(qMap, q)
 }
 
 func fetchMetricSummaryMatches(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) ([][]any, bool, error) {
@@ -896,12 +806,7 @@ func countDistinctMetricServices(rows [][]any) int {
 }
 
 func hasServiceGroupByKey(keys []string) bool {
-	for _, k := range keys {
-		if k == "service" || k == "service.name" {
-			return true
-		}
-	}
-	return false
+	return viewerquery.HasServiceGroupByKey(keys)
 }
 
 func formatAmbiguousMetricsError(rawTarget string, rows [][]any, truncated, allowViewHint bool) error {
@@ -1082,7 +987,7 @@ func formatMetricViewResult(raw json.RawMessage, selectedOnly bool) (string, err
 			} else {
 				omittedBucketTables++
 			}
-		case hasDPs && len(dps) > 0 && (kind == "Histogram" || kind == "ExponentialHistogram"):
+		case hasDPs && len(dps) > 0 && viewerquery.IsHistogramMetricType(kind):
 			if renderedBucketTables < maxMetricViewSeriesBucketTables {
 				out += formatHistogramBucketsSection(fmt.Sprintf("\nSERIES BUCKETS (%s)\n", ref), dps)
 				renderedBucketTables++
@@ -1381,15 +1286,7 @@ func runCrossServiceMetricAggregate(
 		"tzOffsetNs":    "0",
 	}
 	if len(whereConditions) > 0 {
-		whereMap := make(map[string]string, len(whereConditions))
-		for _, c := range whereConditions {
-			if c.Scope != "" {
-				whereMap[c.Scope+"."+c.Key] = c.Value
-			} else {
-				whereMap[c.Key] = c.Value
-			}
-		}
-		params["where"] = whereMap
+		params["where"] = viewerquery.MetricWhereMap(whereConditions)
 	}
 	if len(groupByKeys) > 0 {
 		params["groupBy"] = groupByKeys
@@ -1453,7 +1350,7 @@ func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
 
 	totalsList, _ := doc["totals"].([]any)
 	multiBucket := len(totalsList) > 1
-	isHist := metricType == "Histogram" || metricType == "ExponentialHistogram"
+	isHist := viewerquery.IsHistogramMetricType(metricType)
 
 	if groupsList, ok := doc["groups"].([]any); ok && len(groupsList) > 0 {
 		cols := append([]string{}, groupBy...)
