@@ -143,3 +143,44 @@ func TestGetMetricCrossServiceAndGroupBy(t *testing.T) {
 	assert.Contains(t, text, "0.7")
 	assert.Contains(t, text, "PEAKS:")
 }
+
+func TestGetMetricMultiServiceSeriesMode(t *testing.T) {
+	ctx := context.Background()
+	const (
+		refA    = "11111111-1111-1111-1111-111111111111"
+		refB    = "22222222-2222-2222-2222-222222222222"
+		seriesA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		seriesB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	)
+	ds := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     25,
+				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_requests_total"),
+			}): json.RawMessage(`[
+				{"metricRef": "` + refA + `", "name": "http_requests_total", "metricType": "Sum", "serviceName": "api"},
+				{"metricRef": "` + refB + `", "name": "http_requests_total", "metricType": "Sum", "serviceName": "orders"}
+			]`),
+			stubKey("getMetric", map[string]any{"metricRef": refA}): json.RawMessage(`{
+				"metricRef": "` + refA + `",
+				"series": [{"seriesRef": "` + seriesA + `", "attributes": [{"key": "status", "value": {"kind": "string", "value": "200"}}], "datapointCount": 10, "firstDatapointTimestamp": "1790931600000000000", "lastDatapointTimestamp": "1790935200000000000"}]
+			}`),
+			stubKey("getMetric", map[string]any{"metricRef": refB}): json.RawMessage(`{
+				"metricRef": "` + refB + `",
+				"series": [{"seriesRef": "` + seriesB + `", "attributes": [{"key": "status", "value": {"kind": "string", "value": "500"}}], "datapointCount": 5, "firstDatapointTimestamp": "1790931600000000000", "lastDatapointTimestamp": "1790935200000000000"}]
+			}`),
+		},
+	}
+
+	res := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "http_requests_total", "mode": "series"}), defaultMaxQueryBytes)
+	require.False(t, res.IsError)
+	text := textFromCallResult(t, res)
+	assert.Contains(t, text, "METRIC http_requests_total (2 descriptors, 2 series)")
+	assert.Contains(t, text, seriesA)
+	assert.Contains(t, text, seriesB)
+	assert.Contains(t, text, "status=200")
+	assert.Contains(t, text, "status=500")
+	assert.Contains(t, text, `groupBy (e.g. ["service.name", "status"])`)
+}

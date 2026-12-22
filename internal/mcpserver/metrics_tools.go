@@ -287,11 +287,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		if err != nil {
 			return toolError(fmt.Sprintf("get_metric lookup failed: %v", err))
 		}
-		var matches []struct {
-			MetricRef   string `json:"metricRef"`
-			ServiceName string `json:"serviceName"`
-			MetricType  string `json:"metricType"`
-		}
+		var matches []mcpMetricDescriptorMatch
 		if err := json.Unmarshal(matchRaw, &matches); err != nil {
 			return toolError(fmt.Sprintf("decode metric lookup: %v", err))
 		}
@@ -306,13 +302,17 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 		if mode == "summary" && serviceName == "" && seriesRef == "" && (len(distinctSvcs) > 1 || hasServiceGroup) {
 			return runMCPCrossServiceMetric(ctx, ds, name, whereSpecs, groupBy, win, buckets, quantiles, maxBytes)
 		}
+		if mode == "series" && len(matches) > 1 {
+			return runMCPMultiDescriptorSeriesCatalog(ctx, ds, name, matches, maxBytes)
+		}
 		if len(matches) > 1 {
 			var b strings.Builder
 			fmt.Fprintf(&b, "Metric %q matched %d descriptors. Pass metricRef or serviceName.\n", name, len(matches))
 			for _, m := range matches {
 				fmt.Fprintf(&b, "- %s | %s | %s\n", m.MetricRef, m.ServiceName, m.MetricType)
 			}
-			return toolError(strings.TrimRight(b.String(), "\n"))
+			b.WriteString("Tip: omit mode (default summary) with groupBy to compute across all matching services.")
+			return toolError(b.String())
 		}
 		ref = matches[0].MetricRef
 	}
@@ -325,6 +325,12 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 	default:
 		return runMCPMetricSummary(ctx, ds, ref, seriesRef, whereSpecs, groupBy, win, buckets, quantiles, maxBytes)
 	}
+}
+
+type mcpMetricDescriptorMatch struct {
+	MetricRef   string `json:"metricRef"`
+	ServiceName string `json:"serviceName"`
+	MetricType  string `json:"metricType"`
 }
 
 type mcpMetricCatalogEntry struct {
@@ -361,6 +367,23 @@ func extractMCPAttrs(raw json.RawMessage) map[string]string {
 		}
 	}
 	return out
+}
+
+func formatMCPAttrMap(raw json.RawMessage) string {
+	attrs := extractMCPAttrs(raw)
+	if len(attrs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+attrs[k])
+	}
+	return strings.Join(parts, ", ")
 }
 
 func fetchMCPMetricCatalog(ctx context.Context, ds DataSource, metricRef string) (mcpMetricCatalog, json.RawMessage, error) {
@@ -472,11 +495,71 @@ func runMCPMetricSeriesCatalog(ctx context.Context, ds DataSource, metricRef str
 		if ns, err := strconv.ParseUint(strings.TrimSpace(last), 10, 64); err == nil {
 			last = formatNsRFC3339(ns)
 		}
-		rows = append(rows, []any{s.SeriesRef, string(s.Attributes), s.DatapointCount, first, last})
+		rows = append(rows, []any{s.SeriesRef, formatMCPAttrMap(s.Attributes), s.DatapointCount, first, last})
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "METRIC %s | %s (%s, %s)\n\nSERIES\n", doc.MetricRef, doc.Name, doc.MetricType, doc.Unit)
 	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	b.WriteString("\n\nTip: omit mode (default summary) and pass groupBy to compute reset-safe rates, increases, or quantiles.")
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
+}
+
+func runMCPMultiDescriptorSeriesCatalog(ctx context.Context, ds DataSource, name string, matches []mcpMetricDescriptorMatch, maxBytes int) *mcp.CallToolResult {
+	cols := []queryColumn{
+		{Name: "serviceName"},
+		{Name: "metricRef"},
+		{Name: "seriesRef"},
+		{Name: "attributes"},
+		{Name: "datapoints"},
+		{Name: "firstSeen"},
+		{Name: "lastSeen"},
+	}
+	var rows [][]any
+	keysSeen := make(map[string]bool)
+	for _, m := range matches {
+		raw, err := ds.CallRPC(ctx, "getMetric", map[string]any{"metricRef": m.MetricRef})
+		if err != nil {
+			return toolError(fmt.Sprintf("get_metric series failed for %s (%s): %v", m.ServiceName, m.MetricRef, err))
+		}
+		var doc struct {
+			Series []struct {
+				SeriesRef               string          `json:"seriesRef"`
+				Attributes              json.RawMessage `json:"attributes"`
+				DatapointCount          int64           `json:"datapointCount"`
+				FirstDatapointTimestamp string          `json:"firstDatapointTimestamp"`
+				LastDatapointTimestamp  string          `json:"lastDatapointTimestamp"`
+			} `json:"series"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return toolError(fmt.Sprintf("decode getMetric result for %s: %v", m.MetricRef, err))
+		}
+		for _, s := range doc.Series {
+			for k := range extractMCPAttrs(s.Attributes) {
+				keysSeen[k] = true
+			}
+			first, last := s.FirstDatapointTimestamp, s.LastDatapointTimestamp
+			if ns, err := strconv.ParseUint(strings.TrimSpace(first), 10, 64); err == nil {
+				first = formatNsRFC3339(ns)
+			}
+			if ns, err := strconv.ParseUint(strings.TrimSpace(last), 10, 64); err == nil {
+				last = formatNsRFC3339(ns)
+			}
+			rows = append(rows, []any{m.ServiceName, m.MetricRef, s.SeriesRef, formatMCPAttrMap(s.Attributes), s.DatapointCount, first, last})
+		}
+	}
+	groupExample := `["service.name"]`
+	if len(keysSeen) > 0 {
+		keys := make([]string, 0, len(keysSeen))
+		for k := range keysSeen {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		groupExample = fmt.Sprintf(`["service.name", %q]`, keys[0])
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "METRIC %s (%d descriptors, %d series)\n\nSERIES\n", name, len(matches), len(rows))
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	fmt.Fprintf(&b, "\n\nTip: omit mode (default summary) and pass groupBy (e.g. %s) to compute reset-safe rates, increases, or quantiles across all services in one call.", groupExample)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
