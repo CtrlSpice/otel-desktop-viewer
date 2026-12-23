@@ -13,6 +13,7 @@
     getSupportedTimezones,
     resolveTimezoneName,
   } from '@/utils/time'
+  import { getTimezoneAbbreviations } from '@/utils/timezone-abbreviations'
   import CustomTimeRange from './CustomTimeRange.svelte'
   import FilterOption from './FilterOption.svelte'
 
@@ -45,8 +46,6 @@
   let timezoneFilterInput = $state<HTMLInputElement>()
   let timezoneList: HTMLDivElement | undefined = $state()
   let timezoneReferenceDate = $state(new Date())
-  let historicalAbbreviationSearch = $state(new Map<string, string>())
-  let historicalAbbreviationLoad: Promise<void> | undefined
   let timezoneOptions = $derived(
     timezoneChoices.map(timezone => {
       const shortLabel = formatTimezoneLabel(
@@ -69,7 +68,7 @@
             timezone.label,
             shortLabel,
             longLabel,
-            historicalAbbreviationSearch.get(timezone.zone),
+            getTimezoneAbbreviations(timezone.zone),
           ].join(' ')
         ),
       }
@@ -84,20 +83,6 @@
     timezoneOptions.find(timezone => timezone.name === ctx.tz)?.label ?? ctx.tz
   )
 
-  function loadHistoricalAbbreviations(): Promise<void> {
-    historicalAbbreviationLoad ??= import('moment-timezone').then(
-      ({ default: moment }) => {
-        historicalAbbreviationSearch = new Map(
-          timezoneChoices.map(({ zone }) => [
-            zone,
-            [...new Set(moment.tz.zone(zone)?.abbrs ?? [])].join(' '),
-          ])
-        )
-      }
-    )
-    return historicalAbbreviationLoad
-  }
-
   $effect(() => {
     if (openCalendar !== null) {
       timezoneOpen = false
@@ -106,7 +91,6 @@
 
   $effect(() => {
     if (!timezoneOpen) return
-    void loadHistoricalAbbreviations()
     timezoneSearch = ''
     const now = Date.now()
     const { endTime } = untrack(() =>
