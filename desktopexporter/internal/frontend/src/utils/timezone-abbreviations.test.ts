@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { getTimezoneAbbreviations } from './timezone-abbreviations'
+import {
+  getTimezoneAbbreviationEntries,
+  getTimezoneAbbreviations,
+} from './timezone-abbreviations'
 
 describe('getTimezoneAbbreviations', () => {
   it('returns modern and historical abbreviations for named zones', () => {
@@ -20,9 +23,37 @@ describe('getTimezoneAbbreviations', () => {
     expect(shanghai.split(' ')).toContain('CST')
   })
 
-  it('returns undefined for unknown and prototype-property keys', () => {
+  it('keeps matching abbreviations for renamed and aliased IANA zones', () => {
+    expect(getTimezoneAbbreviations('Asia/Calcutta')).toBe(
+      getTimezoneAbbreviations('Asia/Kolkata')
+    )
+    expect(getTimezoneAbbreviations('Europe/Kiev')).toBe(
+      getTimezoneAbbreviations('Europe/Kyiv')
+    )
+    expect(getTimezoneAbbreviations('UTC')).toBe('UTC')
+    expect(getTimezoneAbbreviations('Etc/UTC')).toBe('UTC')
+  })
+
+  it('returns undefined for offset-only, unknown, and prototype-property keys', () => {
+    expect(getTimezoneAbbreviations('America/Sao_Paulo')).toBeUndefined()
+    expect(getTimezoneAbbreviations('Asia/Dubai')).toBeUndefined()
     expect(getTimezoneAbbreviations('No/Such_Zone')).toBeUndefined()
     expect(getTimezoneAbbreviations('toString')).toBeUndefined()
     expect(getTimezoneAbbreviations('__proto__')).toBeUndefined()
+  })
+
+  it('stores only unique non-offset named abbreviations for every zone', () => {
+    const entries = [...getTimezoneAbbreviationEntries()]
+    expect(entries.length).toBeGreaterThan(0)
+    for (const [, value] of entries) {
+      expect(value.length).toBeGreaterThan(0)
+      const tokens = value.split(' ')
+      expect(new Set(tokens).size).toBe(tokens.length)
+      for (const token of tokens) {
+        expect(token.length).toBeGreaterThan(0)
+        expect(token).not.toBe('LMT')
+        expect(token).not.toMatch(/^[+-]\d/)
+      }
+    }
   })
 })

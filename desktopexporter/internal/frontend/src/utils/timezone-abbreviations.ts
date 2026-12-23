@@ -1,5 +1,7 @@
 // Static IANA timezone abbreviations extracted from moment-timezone@0.6.6 (tzdata 2026f).
-// Covers historical and modern named abbreviations without bundling transition history.
+// To refresh for a new tzdata release, collect all canonical zone names and IANA links
+// sorted by codepoint, keep unique abbreviations per zone excluding 'LMT' and /^[+-]\d/,
+// join them with single spaces, and omit zones that have no remaining named abbreviations.
 const TIMEZONE_ABBREVIATIONS = new Map<string, string>([
   ['Africa/Abidjan', 'GMT'],
   ['Africa/Accra', 'GMT'],
@@ -444,4 +446,8 @@ const TIMEZONE_ABBREVIATIONS = new Map<string, string>([
 
 export function getTimezoneAbbreviations(zone: string): string | undefined {
   return TIMEZONE_ABBREVIATIONS.get(zone)
+}
+
+export function getTimezoneAbbreviationEntries() {
+  return TIMEZONE_ABBREVIATIONS.entries()
 }

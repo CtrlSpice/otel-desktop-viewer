@@ -80,7 +80,7 @@
     )
   )
   let selectedTimezoneLabel = $derived(
-    timezoneOptions.find(timezone => timezone.name === ctx.tz)?.label ?? ctx.tz
+    timezoneChoices.find(timezone => timezone.name === ctx.tz)?.label ?? ctx.tz
   )
 
   $effect(() => {

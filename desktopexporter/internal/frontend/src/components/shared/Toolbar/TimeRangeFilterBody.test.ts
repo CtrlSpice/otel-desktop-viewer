@@ -122,7 +122,7 @@ describe('TimeRangeFilterBody', () => {
 
     await fireEvent.input(filter, { target: { value: 'EST' } })
     expect(
-      await screen.findByRole('button', { name: /\(Local\)/ })
+      screen.getByRole('button', { name: /\(Local\)/ })
     ).toBeInTheDocument()
 
     await fireEvent.input(filter, { target: { value: 'UTC' } })
@@ -141,6 +141,10 @@ describe('TimeRangeFilterBody', () => {
       screen.getByRole('button', { name: 'Coordinated Universal Time UTC' })
     )
     expect(localStorage.getItem('time-tz')).toBe('UTC')
+
+    await fireEvent.input(filter, { target: { value: 'undefined' } })
+    expect(list.querySelectorAll('button')).toHaveLength(0)
+    expect(screen.getByText('No matching timezones')).toBeInTheDocument()
 
     await fireEvent.input(filter, { target: { value: 'no-such-timezone' } })
     expect(list.querySelectorAll('button')).toHaveLength(0)
@@ -202,7 +206,7 @@ describe('TimeRangeFilterBody', () => {
 
     await fireEvent.input(filter, { target: { value: 'PWT' } })
     expect(
-      await screen.findByRole('button', { name: /^America\/Los_Angeles/ })
+      screen.getByRole('button', { name: /^America\/Los_Angeles/ })
     ).toBeInTheDocument()
 
     await fireEvent.input(filter, { target: { value: 'PST' } })
@@ -221,7 +225,7 @@ describe('TimeRangeFilterBody', () => {
       { target: { value: 'CST' } }
     )
     expect(
-      await screen.findByRole('button', { name: /^America\/Chicago/ })
+      screen.getByRole('button', { name: /^America\/Chicago/ })
     ).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: /^Asia\/Shanghai/ })
