@@ -181,7 +181,7 @@ func TestGetTraceReturnsOnlyCompactOverviewFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &shape))
 	require.ElementsMatch(t, []string{"trace", "spans", "logs"}, serverMapKeys(shape))
 	require.ElementsMatch(t, []string{"traceId", "spanCount", "logCount", "startTime", "durationNs"}, serverMapKeys(shape["trace"].(map[string]any)))
-	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs", "selfDurationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "statusCode", "startOffsetNs", "durationNs", "selfDurationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
 	require.ElementsMatch(t, []string{"timestamp", "spanId", "severity", "service", "eventName", "body"}, serverMapKeys(shape["logs"].([]any)[0].(map[string]any)))
 	require.NotContains(t, string(encoded), "attributes")
 	require.NotContains(t, string(encoded), "severityNumber")

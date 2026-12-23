@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"golang.org/x/exp/jsonrpc2"
 )
 
@@ -299,20 +300,9 @@ func parseCrossServiceMetricAggregateParams(raw json.RawMessage) (crossServiceMe
 	if err != nil {
 		return crossServiceMetricAggregateParams{}, err
 	}
-	if len(groupByRaw) > maxCrossServiceGroupBy {
-		return crossServiceMetricAggregateParams{}, fmt.Errorf("groupBy supports at most %d keys: %w", maxCrossServiceGroupBy, jsonrpc2.ErrInvalidParams)
-	}
-	groupBy := make([]string, 0, len(groupByRaw))
-	seen := make(map[string]bool, len(groupByRaw))
-	for _, rawKey := range groupByRaw {
-		key := strings.TrimSpace(rawKey)
-		if key == "" {
-			return crossServiceMetricAggregateParams{}, fmt.Errorf("groupBy keys cannot be empty: %w", jsonrpc2.ErrInvalidParams)
-		}
-		if !seen[key] {
-			seen[key] = true
-			groupBy = append(groupBy, key)
-		}
+	groupBy, err := viewerquery.NormalizeMetricGroupByKeys(groupByRaw, maxCrossServiceGroupBy)
+	if err != nil {
+		return crossServiceMetricAggregateParams{}, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 	}
 	if len(groupBy) == 0 {
 		groupBy = []string{"service"}
@@ -518,7 +508,11 @@ func computeCrossServiceMetricAggregate(
 				attrs[a.Key] = formatTypedAttrValue(a.Value.Kind, a.Value.Value)
 			}
 			if _, ok := attrs["service"]; !ok {
-				attrs["service"] = m.ServiceName
+				if svcName, hasSvcName := attrs["service.name"]; hasSvcName && strings.TrimSpace(svcName) != "" {
+					attrs["service"] = svcName
+				} else {
+					attrs["service"] = m.ServiceName
+				}
 			}
 			if _, ok := attrs["service.name"]; !ok {
 				attrs["service.name"] = m.ServiceName

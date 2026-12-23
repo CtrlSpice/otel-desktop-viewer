@@ -465,16 +465,18 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "kind": { "type": "string", "enum": ["overview", "services", "connections", "attributeKeys", "attributeValues"] },
     "serviceName": { "type": "string" },
-    "signals": {
-      "type": "array",
-      "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] },
-      "description": "Optional list of signal sections to include. Omit to include all."
-    },
-    "startTime": { "type": "string", "description": "RFC3339 or Unix ns." },
-    "endTime": { "type": "string", "description": "RFC3339 or Unix ns." },
+    "signals": { "type": "array", "items": { "type": "string", "enum": ["traces", "logs", "metrics", "evals"] } },
+    "attributeKey": { "type": "string" },
+    "ownerType": { "type": "string", "enum": ["span", "event", "link", "log", "datapoint", "exemplar", "metadata", "resource", "scope"] },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string", "description": "e.g. 5m, 1h, 1d" },
+    "anchor": { "type": "string", "description": "latest, now, latest-1h" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-    "errorsOnly": { "type": "boolean", "description": "When true, filter Recent traces to traces containing error spans." }
+    "errorsOnly": { "type": "boolean" }
   }
 }`)
 
@@ -485,5 +487,133 @@ var queryTelemetryInputSchema = json.RawMessage(`{
   "properties": {
     "sql": { "type": "string", "minLength": 1 },
     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+  }
+}`)
+
+var searchTracesInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "name": { "type": "string" },
+    "status": { "type": "string", "enum": ["Unset", "Ok", "Error"] },
+    "minDuration": { "type": "string", "description": "e.g. 500ms, 2s" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (span., event., link., resource., scope.)" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string" },
+    "anchor": { "type": "string" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getTraceInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "traceId": { "type": "string" },
+    "spanId": { "type": "string" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+  }
+}`)
+
+var searchLogsInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "severity": { "type": "string" },
+    "body": { "type": "string" },
+    "traceId": { "type": "string" },
+    "spanId": { "type": "string" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (log., resource., scope.)" },
+    "countOnly": { "type": "boolean" },
+    "groupBy": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
+    "step": { "type": "string", "description": "e.g. 1m, 5m" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string" },
+    "anchor": { "type": "string" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getLogInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["logRef"],
+  "properties": {
+    "logRef": { "type": "string", "minLength": 1 }
+  }
+}`)
+
+var searchMetricsInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "serviceName": { "type": "string" },
+    "name": { "type": "string" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (datapoint., resource., scope., exemplar., metadata.)" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string" },
+    "anchor": { "type": "string" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getMetricInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string" },
+    "metricRef": { "type": "string" },
+    "serviceName": { "type": "string" },
+    "where": { "type": "array", "items": { "type": "string" }, "description": "key=value (datapoint., resource., scope.)" },
+    "groupBy": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
+    "step": { "type": "string", "description": "e.g. 1m, 5m" },
+    "buckets": { "type": "integer", "minimum": 1, "maximum": 1000 },
+    "quantiles": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+    "seriesRef": { "type": "string" },
+    "mode": { "type": "string", "enum": ["summary", "metadata", "datapoints"] },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string" },
+    "anchor": { "type": "string" },
+    "allTime": { "type": "boolean" }
+  }
+}`)
+
+var searchEvalsInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "kind": { "type": "string", "enum": ["runs", "overview", "errors", "tags"] },
+    "datasets": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
+    "query": { "type": "string" },
+    "runIds": { "type": "array", "items": { "type": "string" }, "maxItems": 64 },
+    "caseKey": { "type": "string" },
+    "minRuns": { "type": "integer", "minimum": 1 },
+    "sort": { "type": "string", "description": "field or field:asc|desc" },
+    "startTime": { "type": "string" },
+    "endTime": { "type": "string" },
+    "since": { "type": "string" },
+    "anchor": { "type": "string" },
+    "allTime": { "type": "boolean" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+  }
+}`)
+
+var getEvalInputSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "runIds": { "type": "array", "items": { "type": "string" }, "maxItems": 22 },
+    "caseId": { "type": "string" },
+    "stepId": { "type": "string" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
   }
 }`)

@@ -896,3 +896,136 @@ func TestMacros_DiffBucketVectorsBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestMacros_HistogramQuantile(t *testing.T) {
+	db := macroDB(t)
+
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  float64
+		null  bool
+	}{
+		{
+			name:  "inner linear interpolation",
+			query: "select histogram_quantile(0.75, [0.5, 1.0, 2.0], [0, 50, 50, 0])",
+			want:  1.5,
+		},
+		{
+			name:  "open +Inf bucket clamped to top finite bound",
+			query: "select histogram_quantile(0.95, [1.0, 2.0, 5.0, 10.0], [0, 0, 0, 0, 5])",
+			want:  10.0,
+		},
+		{
+			name:  "open lower bucket clamped to lowest bound",
+			query: "select histogram_quantile(0.5, [1.0, 2.0, 5.0], [5, 0, 0, 0])",
+			want:  1.0,
+		},
+		{
+			name:  "q=0 selects first non-empty bucket lo",
+			query: "select histogram_quantile(0.0, [0.5, 1.0, 2.0], [0, 50, 50, 0])",
+			want:  0.5,
+		},
+		{
+			name:  "q=1 selects last non-empty bucket hi",
+			query: "select histogram_quantile(1.0, [0.5, 1.0, 2.0], [0, 50, 50, 0])",
+			want:  2.0,
+		},
+		{
+			name:  "ubigint counts accepted",
+			query: "select histogram_quantile(0.75, [0.5, 1.0, 2.0]::double[], [0, 50, 50, 0]::ubigint[])",
+			want:  1.5,
+		},
+		{
+			name:  "diff_bucket_vectors input accepted",
+			query: "select histogram_quantile(0.75, [0.5, 1.0, 2.0], diff_bucket_vectors([0, 60, 70, 0]::ubigint[], [0, 10, 20, 0]::ubigint[]))",
+			want:  1.5,
+		},
+		{
+			name:  "zero total returns null",
+			query: "select histogram_quantile(0.95, [1.0, 2.0], [0, 0, 0])",
+			null:  true,
+		},
+		{
+			name:  "q below 0 returns null",
+			query: "select histogram_quantile(-0.1, [1.0, 2.0], [0, 1, 0])",
+			null:  true,
+		},
+		{
+			name:  "q above 1 returns null",
+			query: "select histogram_quantile(1.1, [1.0, 2.0], [0, 1, 0])",
+			null:  true,
+		},
+		{
+			name:  "mismatched bounds and counts returns null",
+			query: "select histogram_quantile(0.5, [1.0, 2.0], [1, 2])",
+			null:  true,
+		},
+		{
+			name:  "unsorted bounds returns null",
+			query: "select histogram_quantile(0.5, [5.0, 1.0], [0, 2, 0])",
+			null:  true,
+		},
+		{
+			name:  "small negative double count returns null",
+			query: "select histogram_quantile(0.5, [1.0, 2.0], [0.0, -0.1, 2.0])",
+			null:  true,
+		},
+		{
+			name:  "empty bounds returns null",
+			query: "select histogram_quantile(0.5, []::double[], [5])",
+			null:  true,
+		},
+		{
+			name:  "null counts returns null",
+			query: "select histogram_quantile(0.5, [1.0, 2.0], null::bigint[])",
+			null:  true,
+		},
+		{
+			name:  "negative first bucket count returns null",
+			query: "select histogram_quantile(0.0, [1.0, 2.0], [-10, 20, 0])",
+			null:  true,
+		},
+		{
+			name:  "negative inner bucket count returns null",
+			query: "select histogram_quantile(0.5, [1.0, 2.0], [20, -15, 0])",
+			null:  true,
+		},
+		{
+			name:  "sum_bucket_vectors input accepted",
+			query: "select histogram_quantile(0.75, [0.5, 1.0, 2.0], sum_bucket_vectors([[0, 20, 30, 0]::ubigint[], [0, 30, 20, 0]::ubigint[]]))",
+			want:  1.5,
+		},
+		{
+			name:  "single-bound histogram clamps to bound",
+			query: "select histogram_quantile(0.5, [1.0], [5, 5])",
+			want:  1.0,
+		},
+		{
+			name:  "NaN q returns null",
+			query: "select histogram_quantile('nan'::double, [1.0, 2.0], [0, 1, 0])",
+			null:  true,
+		},
+		{
+			name:  "Inf q returns null",
+			query: "select histogram_quantile('inf'::double, [1.0, 2.0], [0, 1, 0])",
+			null:  true,
+		},
+		{
+			name:  "null element inside counts treated as zero",
+			query: "select histogram_quantile(0.5, [0.5, 1.0, 2.0], [0, null, 50, 0])",
+			want:  1.5,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got sql.NullFloat64
+			require.NoError(t, db.QueryRow(tc.query).Scan(&got))
+			if tc.null {
+				assert.False(t, got.Valid)
+				return
+			}
+			require.True(t, got.Valid)
+			assert.InDelta(t, tc.want, got.Float64, 1e-9)
+		})
+	}
+}

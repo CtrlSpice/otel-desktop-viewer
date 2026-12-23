@@ -34,11 +34,12 @@ const sharedHelpersMarkdown = `| Helper | Use when |
 | ` + "`otel_value_text(attributes['key'])`" + ` | Read record attributes, ` + "`resource.attributes['key']`" + `, or ` + "`logs.body`" + ` |
 | ` + "`json_keys(attributes::json)`" + ` | List keys on map/object columns (check ` + "`otel_value_kind(col) = 'map'`" + ` on mixed ` + "`eval_*`" + ` values) |
 | ` + "`otel_value_json(col)` / `otel_value_kind(col)`" + ` | Nested OTel types or kind |
-| ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |`
+| ` + "`try_cast(otel_value_text(col) as double)`" + ` | Safe numeric cast |
+| ` + "`histogram_quantile(q, explicit_bounds, bucket_counts)`" + ` | Linear quantile on explicit-bound histograms (matches viewer quantiles) |`
 
 const sharedCoreRulesMarkdown = `- **Metrics vs spans:** Use metric counters and histograms (not span counts) for rates, HTTP error shares, and bucketed latency quantiles.
 - **Attributes (` + "`--where`" + `):** Repeatable ` + "`key=value`" + ` on ` + "`traces`, `logs`, `metrics`, and `metric`" + ` (prefixes ` + "`span.`/`log.`/`datapoint.`/`resource.`/`scope.`" + `, unprefixed checks primary or ` + "`resource`" + `).
-- **Time windows:** Search/discovery default to 1h from ` + "`now`" + ` (` + "`logs --trace-id/--span-id`" + ` default to all time). Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, single-sided ` + "`--start`" + ` or ` + "`--end`" + ` (both inclusive)). ` + "`metric --view`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
+- **Time windows:** Search/discovery default to 1h from ` + "`now`" + ` (` + "`logs --trace-id/--span-id`" + ` default to all time). Use ` + "`--anchor latest --since 5m`" + ` for current rates, ` + "`--anchor latest-1h --since 5m`" + ` or ` + "`--end <time> --since 5m`" + ` for shifted windows (plus ` + "`--start`" + ` + ` + "`--since`" + `, ` + "`--all-time`" + `, single-sided ` + "`--start`" + ` or ` + "`--end`" + ` (both inclusive)). ` + "`metric`" + ` counts counter increases in ` + "`[start, end]`" + `. ` + "`query`" + ` bounds time in SQL.
 - **Buckets and limits:** ` + "`--step <dur>`" + ` buckets ` + "`metric`" + ` or ` + "`logs`" + ` (multi-bucket ` + "`metric`" + ` adds ` + "`PEAKS`" + `). On ` + "`--limit`" + ` cutoffs, narrow filters or raise ` + "`--limit`" + `. Use ` + "`attributes keys`" + ` and ` + "`attributes values <key>`" + ` for keys, kinds, and counts.`
 
 const sharedEvalsGuidance = "`evals` returns imported runs across all stored time by default (not in-flight, filter with `--dataset`, `--query`, `--sort`, or time flags). On `evals overview`, `--query` narrows runs only and `--min-runs` drops rarer cases from hardest-cases:"
@@ -69,11 +70,11 @@ const sharedTraceLookupExample = "```sh\n" +
 	"order by s.start_time desc, s.trace_id, s.span_id\"\n" +
 	"```"
 
-const sharedCounterNote = "For monotonic cumulative counters (`metric_type = 'Sum'`, `aggregation_temporality = 2`, `is_monotonic = true`), run `lag()` per `series_id` before filtering the outer window so boundary deltas stay intact, and treat `val < prev` as a reset. Delta counters (`aggregation_temporality = 1`) use `sum(val)`. For histograms, diff cumulative `bucket_counts`/`sum`/`count` per `series_id` (`sum / count` is the mean, `ExponentialHistogram` leaves `bucket_counts` null and uses `positive_bucket_counts`). Use `quantile_cont` (not `approx_quantile`) only on unbucketed scalar rows (`spans`, `eval_results`), never `quantile_cont(sum / count)`."
+const sharedCounterNote = "For monotonic cumulative counters (`metric_type = 'Sum'`, `aggregation_temporality = 2`, `is_monotonic = true`), run `lag()` per `series_id` before filtering the outer window so boundary deltas stay intact, and treat `val < prev` as a reset. Delta counters (`aggregation_temporality = 1`) use `sum(val)`. For histograms, diff cumulative `bucket_counts`/`sum`/`count` per `series_id` with `coalesce(diff_bucket_vectors(curr, prev), curr)` on reset and compute quantiles with `histogram_quantile(q, explicit_bounds, bucket_counts)` (`sum / count` is the mean, `ExponentialHistogram` leaves `bucket_counts` null and uses `positive_bucket_counts`). Use `quantile_cont` (not `approx_quantile`) only on unbucketed scalar rows (`spans`, `eval_results`), never `quantile_cont(sum / count)`."
 
 const sharedCLITable = `| Looking for | List or filter | Inspect |
 | --- | --- | --- |
-| Rates, quantiles | ` + "`metrics`" + ` (` + "`--name`, `--where`" + `) | ` + "`metric <name> --view`" + ` (` + "`--where`, `--by`, `--step`, `--anchor`, `--since`" + `) |
+| Rates, quantiles | ` + "`metrics`" + ` (` + "`--name`, `--where`" + `) | ` + "`metric <name>`" + ` (` + "`--where`, `--by`, `--step`, `--anchor`, `--since`, `--metadata`" + `) |
 | Slow/failing traces | ` + "`traces`" + ` (` + "`--name`, `--status`, `--min-duration`, `--where`" + `) | ` + "`trace <traceId>`" + ` (` + "`selfDurationNs`" + `), ` + "`span <spanId>`" + ` |
 | Logs, counts | ` + "`logs`" + ` (` + "`--severity`, `--body`, `--trace-id`, `--span-id`, `--where`, `--count`, `--by`, `--step`" + `) | ` + "`log <logRef>`" + ` |
 | Evaluation runs | ` + "`evals`" + ` (` + "`--dataset`, `--query`, `--sort`" + `) | ` + "`eval <run-id>`, `evals overview`, `evals errors`" + ` |
@@ -111,18 +112,18 @@ const sharedPureSQLCounterRate = "```sql\n" +
 // MCPInstructions returns the compact initialize instructions advertised by the MCP server.
 func MCPInstructions() string {
 	return strings.TrimSpace(`Inspect stored OpenTelemetry traces, logs, metrics, and evals in DuckDB.
-1. Start with discover_telemetry for a latest-anchored 1h overview (skip if you already have the exact ID or query).
-2. When you need deeper filters, details, or calculations, call query_telemetry (one read-only SELECT, WITH...SELECT, SHOW, or DESCRIBE). Use metric counters (lag() per series for cumulative monotonic sums) and histograms for rates and quantiles rather than counting spans.
-3. Timestamps are ubigint ns (epoch_ns, to_timestamp(ts/1e9)). Attributes/body are VARIANT (otel_value_text). Hex IDs use trace_id_wire and span_id_wire.
-4. Keep prose/tables in chat. Call draw_telemetry with stored IDs and filters for visuals. Guides: otel://guide, otel://ir-guide.`)
+1. Start with discover_telemetry (overview, services, connections, attributeKeys, attributeValues). Broad searches default to 1h at latest, evals all time.
+2. Prefer structured tools first: search_traces/get_trace, search_logs/get_log, search_metrics/get_metric (reset-safe counter rates, increases, histogram quantiles), search_evals/get_eval.
+3. Use query_telemetry as the last mile for custom joins or cross-signal SQL (epoch_ns, to_timestamp(ts/1e9), otel_value_text, trace_id_wire, lag() for cumulative counters).
+4. Keep prose/tables in chat. Call draw_telemetry with stored IDs for visuals. Guides: otel://guide, otel://ir-guide.`)
 }
 
 // MCPInstructionsNoUI returns the initialize instructions for clients without MCP Apps UI support.
 func MCPInstructionsNoUI() string {
 	return strings.TrimSpace(`Inspect stored OpenTelemetry traces, logs, metrics, and evals in DuckDB.
-1. Start with discover_telemetry for a latest-anchored 1h overview (skip if you already have the exact ID or query).
-2. When you need deeper filters, details, or calculations, call query_telemetry (one read-only SELECT, WITH...SELECT, SHOW, or DESCRIBE). Use metric counters (lag() per series for cumulative monotonic sums) and histograms for rates and quantiles rather than counting spans.
-3. Timestamps are ubigint ns (epoch_ns, to_timestamp(ts/1e9)). Attributes/body are VARIANT (otel_value_text). Hex IDs use trace_id_wire and span_id_wire.
+1. Start with discover_telemetry (overview, services, connections, attributeKeys, attributeValues). Broad searches default to 1h at latest, evals all time.
+2. Prefer structured tools first: search_traces/get_trace, search_logs/get_log, search_metrics/get_metric (reset-safe counter rates, increases, histogram quantiles), search_evals/get_eval.
+3. Use query_telemetry as the last mile for custom joins or cross-signal SQL (epoch_ns, to_timestamp(ts/1e9), otel_value_text, trace_id_wire, lag() for cumulative counters).
 4. Keep prose/tables in chat. Guide: otel://guide.`)
 }
 
@@ -261,19 +262,22 @@ description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation 
 
 ## Workflow
 
-1. Start with `+"`discover_telemetry`"+` for broad investigations (1h window anchored at latest stored telemetry, narrow with `+"`serviceName`"+`, `+"`signals`"+`, `+"`startTime`"+`, `+"`endTime`"+`, `+"`limit`"+`, or `+"`errorsOnly`"+`). Skip it when you already have an exact ID or query.
-2. Use `+"`query_telemetry`"+` when you need custom joins, filters, or aggregations (one read-only `+"`SELECT`"+`, `+"`WITH...SELECT`"+`, `+"`SHOW`"+`, or `+"`DESCRIBE`"+` per call). Prefer metric counters and histograms over span counts for rates and quantiles.
-3. When `+"`draw_telemetry`"+` is available (UI hosts), keep prose, log excerpts, and Markdown tables in chat and read `+"`otel://ir-guide`"+` (or `+"`references/ir-guide.md`"+`) before your first draw call:
-   - `+"`overview_bubble`"+` for a signal timeline overview
-   - `+"`service_map`"+` for parent-child service dependencies
-   - `+"`trace_waterfall`"+` for one trace and its correlated logs
-   - `+"`metric_chart`"+` for scalar series or histogram heatmaps
-   - `+"`eval_pareto`"+`, `+"`eval_run_tree`"+`, and `+"`eval_step_chart`"+` for evaluation comparisons
-   If `+"`draw_telemetry`"+` is not listed (headless host), answer with prose and Markdown tables only.
+1. Start with `+"`discover_telemetry`"+` (`+"`overview`"+`, `+"`services`"+`, `+"`connections`"+`, `+"`attributeKeys`"+`, `+"`attributeValues`"+`). Broad OTLP searches default to 1h anchored at `+"`latest`"+`, evals default to all stored time.
+2. Pick the matching structured tool:
+
+| Signal | Search or overview | Inspect |
+| --- | --- | --- |
+| Traces | `+"`search_traces`"+` | `+"`get_trace`"+` (trace or single span) |
+| Logs | `+"`search_logs`"+` (filters or counts) | `+"`get_log`"+` |
+| Metrics | `+"`search_metrics`"+` | `+"`get_metric`"+` (summary, metadata, datapoints) |
+| Evals | `+"`search_evals`"+` (runs, overview, errors, tags) | `+"`get_eval`"+` (run, compare, case, step) |
+
+3. Use `+"`query_telemetry`"+` as the last mile for custom joins, cross-signal queries, or analysis beyond the structured tools (one read-only `+"`SELECT`"+`, `+"`WITH...SELECT`"+`, `+"`SHOW`"+`, or `+"`DESCRIBE`"+` per call).
+4. When `+"`draw_telemetry`"+` is available (UI hosts), keep prose, log excerpts, and Markdown tables in chat and read `+"`otel://ir-guide`"+` (or `+"`references/ir-guide.md`"+`) before your first draw call (kinds: `+"`overview_bubble`"+`, `+"`service_map`"+`, `+"`trace_waterfall`"+`, `+"`metric_chart`"+`, `+"`eval_pareto`"+`, `+"`eval_run_tree`"+`, `+"`eval_step_chart`"+`). If `+"`draw_telemetry`"+` is not listed (headless host), answer with prose and Markdown tables only.
 
 ## Deep references
 
-- Read `+"`otel://guide`"+` (or `+"`references/sql-guide.md`"+`) before writing metric aggregations, `+"`logs`"+` filters, or `+"`eval_*`"+` joins.
+- Read `+"`otel://guide`"+` (or `+"`references/sql-guide.md`"+`) before writing custom SQL over metrics, `+"`logs`"+`, or `+"`eval_*`"+` tables.
 - Read `+"`otel://ir-guide`"+` (or `+"`references/ir-guide.md`"+`) for `+"`draw_telemetry`"+` JSON specs, optional filters, and overlays.`) + "\n"
 }
 

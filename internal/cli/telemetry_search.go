@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
@@ -109,28 +110,18 @@ func telemetryWindowFlagsFromCommand(cmd *cobra.Command, defaultUnbounded bool) 
 }
 
 func parseTelemetryAnchor(raw string) (telemetryAnchor, error) {
-	switch raw {
-	case "now":
-		return telemetryAnchor{Base: "now"}, nil
-	case "latest":
-		return telemetryAnchor{Base: "latest"}, nil
-	}
-	for _, base := range []string{"now", "latest"} {
-		prefix := base + "-"
-		if !strings.HasPrefix(raw, prefix) {
-			continue
-		}
-		offsetText := strings.TrimPrefix(raw, prefix)
-		if offsetText == "" || offsetText[0] == '+' || offsetText[0] == '-' || strings.TrimSpace(offsetText) != offsetText {
+	spec, err := viewerquery.ParseAnchor(raw, time.ParseDuration, false)
+	if err != nil {
+		if strings.HasPrefix(raw, "now-") || strings.HasPrefix(raw, "latest-") {
+			base := "now"
+			if strings.HasPrefix(raw, "latest-") {
+				base = "latest"
+			}
 			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
 		}
-		offset, err := time.ParseDuration(offsetText)
-		if err != nil || offset <= 0 {
-			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
-		}
-		return telemetryAnchor{Base: base, Offset: offset}, nil
+		return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h", raw)
 	}
-	return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h", raw)
+	return telemetryAnchor{Base: spec.Base, Offset: spec.Offset}, nil
 }
 
 func validateTelemetryWindowOptions(options telemetrySearchOptions, flags telemetryWindowFlags) (telemetryAnchor, error) {
@@ -183,10 +174,7 @@ func windowUsesLatestAnchor(options telemetrySearchOptions, flags telemetryWindo
 }
 
 func saturatingSubUint64(value, delta uint64) uint64 {
-	if delta >= value {
-		return 0
-	}
-	return value - delta
+	return viewerquery.SaturatingSubUint64(value, delta)
 }
 
 func resolveTelemetryWindow(
@@ -696,11 +684,11 @@ func parseTelemetryTime(value, flag string) (*uint64, error) {
 }
 
 func exactTelemetryUnixNano(value time.Time, source string) (uint64, error) {
-	seconds := value.Unix()
-	if seconds < 0 || uint64(seconds) > (math.MaxUint64-uint64(value.Nanosecond()))/uint64(time.Second) {
+	ns, err := viewerquery.ExactUnixNano(value)
+	if err != nil {
 		return 0, fmt.Errorf("%s is outside the supported nanosecond timestamp range", source)
 	}
-	return uint64(seconds)*uint64(time.Second) + uint64(value.Nanosecond()), nil
+	return ns, nil
 }
 
 func telemetryDecimalString(value uint64) *string {
@@ -709,163 +697,42 @@ func telemetryDecimalString(value uint64) *string {
 }
 
 func telemetryServiceQuery(method, service string) any {
-	if service == "" {
-		return nil
+	if cond := viewerquery.BuildServiceCondition("cli-service", method, service); cond != nil {
+		return cond
 	}
-	field := map[string]any{
-		"name":        "serviceName",
-		"searchScope": "field",
-		"type":        "string",
-	}
-	if method == "searchMetricSummaries" {
-		field = map[string]any{
-			"name":           "service.name",
-			"searchScope":    "attribute",
-			"attributeScope": "resource",
-			"type":           "string",
-		}
-	}
-	return map[string]any{
-		"id":   "cli-service",
-		"type": "condition",
-		"query": map[string]any{
-			"field":         field,
-			"fieldOperator": "=",
-			"value":         service,
-		},
-	}
+	return nil
 }
 
 func telemetryFieldCondition(id, fieldName, operator string, value any) map[string]any {
-	return map[string]any{
-		"id":   id,
-		"type": "condition",
-		"query": map[string]any{
-			"field": map[string]any{
-				"name":        fieldName,
-				"searchScope": "field",
-				"type":        "string",
-			},
-			"fieldOperator": operator,
-			"value":         value,
-		},
-	}
+	return viewerquery.BuildFieldCondition(id, fieldName, operator, value)
 }
 
-type telemetryWhereSpec struct {
-	Scope string
-	Key   string
-	Value string
-}
+type telemetryWhereSpec = viewerquery.WhereSpec
 
-var knownAttributeScopes = []string{"span", "event", "link", "log", "datapoint", "exemplar", "metadata", "resource", "scope"}
+var knownAttributeScopes = viewerquery.KnownAttributeScopes
 
 func parseTelemetryWhere(rawValues []string, signalLabel string, allowedScopes []string) ([]telemetryWhereSpec, error) {
-	specs := make([]telemetryWhereSpec, 0, len(rawValues))
-	for _, raw := range rawValues {
-		rawKey, value, ok := strings.Cut(raw, "=")
-		key := strings.TrimSpace(rawKey)
-		if !ok || key == "" {
-			return nil, fmt.Errorf("invalid --where %q: use key=value, for example --where http.request.method=GET", raw)
-		}
-		spec, err := parseTelemetryWhereKey(raw, key, value, signalLabel, allowedScopes)
-		if err != nil {
-			return nil, err
-		}
-		specs = append(specs, spec)
-	}
-	return specs, nil
-}
-
-func parseTelemetryWhereKey(raw, key, value, signalLabel string, allowedScopes []string) (telemetryWhereSpec, error) {
-	for _, scope := range knownAttributeScopes {
-		explicitPrefix := scope + ".attributes."
-		if strings.HasPrefix(key, explicitPrefix) {
-			if !slices.Contains(allowedScopes, scope) {
-				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute scope %q is not valid for %s (valid scopes: %s)", raw, scope, signalLabel, strings.Join(allowedScopes, ", "))
-			}
-			attrKey := strings.TrimPrefix(key, explicitPrefix)
-			if strings.TrimSpace(attrKey) == "" {
-				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute key cannot be empty", raw)
-			}
-			return telemetryWhereSpec{Scope: scope, Key: attrKey, Value: value}, nil
-		}
-	}
-	for _, scope := range knownAttributeScopes {
-		shortPrefix := scope + "."
-		if strings.HasPrefix(key, shortPrefix) {
-			if !slices.Contains(allowedScopes, scope) {
-				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute scope %q is not valid for %s (valid scopes: %s)", raw, scope, signalLabel, strings.Join(allowedScopes, ", "))
-			}
-			attrKey := strings.TrimPrefix(key, shortPrefix)
-			if strings.TrimSpace(attrKey) == "" {
-				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute key cannot be empty", raw)
-			}
-			return telemetryWhereSpec{Scope: scope, Key: attrKey, Value: value}, nil
-		}
-	}
-	return telemetryWhereSpec{Key: key, Value: value}, nil
+	return viewerquery.ParseWhereSpecs(rawValues, signalLabel, allowedScopes, viewerquery.WhereParseOptions{
+		FlagLabel:  "--where",
+		ScopeWord:  "attribute scope",
+		ValidLabel: "valid scopes",
+		Example:    "--where http.request.method=GET",
+	})
 }
 
 func telemetryAttributeCondition(id, scope, key, value string) map[string]any {
-	return map[string]any{
-		"id":   id,
-		"type": "condition",
-		"query": map[string]any{
-			"field": map[string]any{
-				"name":           key,
-				"searchScope":    "attribute",
-				"attributeScope": scope,
-				"type":           "",
-			},
-			"fieldOperator": "=",
-			"value":         value,
-		},
-	}
+	return viewerquery.BuildAttributeCondition(id, scope, key, value)
 }
 
 func telemetryWhereCondition(id, primaryScope string, spec telemetryWhereSpec) map[string]any {
-	if spec.Scope != "" {
-		return telemetryAttributeCondition(id, spec.Scope, spec.Key, spec.Value)
-	}
-	return map[string]any{
-		"id":   id,
-		"type": "group",
-		"group": map[string]any{
-			"logicalOperator": "OR",
-			"children": []map[string]any{
-				telemetryAttributeCondition(id+"-primary", primaryScope, spec.Key, spec.Value),
-				telemetryAttributeCondition(id+"-resource", "resource", spec.Key, spec.Value),
-			},
-		},
-	}
+	return viewerquery.BuildWhereCondition(id, primaryScope, spec)
 }
 
 func telemetrySearchCriteria(method string, query telemetrySearchQuery) any {
-	var children []any
-	if serviceCond := telemetryServiceQuery(method, query.Service); serviceCond != nil {
-		children = append(children, serviceCond)
-	}
-	for _, cond := range query.ExtraConditions {
-		if cond != nil {
-			children = append(children, cond)
-		}
-	}
-	switch len(children) {
-	case 0:
-		return nil
-	case 1:
-		return children[0]
-	default:
-		return map[string]any{
-			"id":   "cli-filter-group",
-			"type": "group",
-			"group": map[string]any{
-				"logicalOperator": "AND",
-				"children":        children,
-			},
-		}
-	}
+	conds := make([]map[string]any, 0, 1+len(query.ExtraConditions))
+	conds = append(conds, viewerquery.BuildServiceCondition("cli-service", method, query.Service))
+	conds = append(conds, query.ExtraConditions...)
+	return viewerquery.CombineConditions("cli-filter-group", conds...)
 }
 
 func requestTelemetrySearch(

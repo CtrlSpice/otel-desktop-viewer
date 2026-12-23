@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
@@ -303,9 +304,7 @@ func formatFoundSpan(result spanCommandResult) (string, error) {
 }
 
 func decodeExactJSON(raw json.RawMessage, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	return decoder.Decode(target)
+	return viewerquery.DecodeExactJSON(raw, target)
 }
 
 func detailTable(columns []string, rows [][]any) string {
