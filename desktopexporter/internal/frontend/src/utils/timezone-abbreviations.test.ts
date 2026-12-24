@@ -24,12 +24,14 @@ describe('getTimezoneAbbreviations', () => {
   })
 
   it('keeps matching abbreviations for renamed and aliased IANA zones', () => {
-    expect(getTimezoneAbbreviations('Asia/Calcutta')).toBe(
-      getTimezoneAbbreviations('Asia/Kolkata')
-    )
-    expect(getTimezoneAbbreviations('Europe/Kiev')).toBe(
-      getTimezoneAbbreviations('Europe/Kyiv')
-    )
+    const kolkata = getTimezoneAbbreviations('Asia/Kolkata')
+    expect(kolkata?.split(' ')).toContain('IST')
+    expect(getTimezoneAbbreviations('Asia/Calcutta')).toBe(kolkata)
+
+    const kyiv = getTimezoneAbbreviations('Europe/Kyiv')
+    expect(kyiv?.split(' ')).toContain('EET')
+    expect(getTimezoneAbbreviations('Europe/Kiev')).toBe(kyiv)
+
     expect(getTimezoneAbbreviations('UTC')).toBe('UTC')
     expect(getTimezoneAbbreviations('Etc/UTC')).toBe('UTC')
   })
@@ -45,7 +47,12 @@ describe('getTimezoneAbbreviations', () => {
   it('stores only unique non-offset named abbreviations for every zone', () => {
     const entries = [...getTimezoneAbbreviationEntries()]
     expect(entries.length).toBeGreaterThan(0)
-    for (const [, value] of entries) {
+    let prevKey: string | undefined
+    for (const [key, value] of entries) {
+      if (prevKey !== undefined) {
+        expect(prevKey < key).toBe(true)
+      }
+      prevKey = key
       expect(value.length).toBeGreaterThan(0)
       const tokens = value.split(' ')
       expect(new Set(tokens).size).toBe(tokens.length)

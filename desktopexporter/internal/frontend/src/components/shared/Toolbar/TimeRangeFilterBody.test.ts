@@ -57,7 +57,14 @@ describe('TimeRangeFilterBody', () => {
     fireEvent.click(
       screen.getByRole('button', { name: 'Coordinated Universal Time UTC' })
     )
+    await tick()
     expect(localStorage.getItem('time-tz')).toBe('UTC')
+    expect(
+      screen
+        .getByText('Timezone:')
+        .closest('summary')
+        ?.querySelector('.timezone-summary')
+    ).toHaveTextContent('Coordinated Universal Time')
   })
 
   it('orders the timezone header as label, current timezone, and globe', () => {
@@ -158,8 +165,15 @@ describe('TimeRangeFilterBody', () => {
       name: /^America\/Los_Angeles/,
     })
     fireEvent.click(option)
+    await tick()
     expect(localStorage.getItem('time-tz')).toBe('America/Los_Angeles')
     expect(option).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen
+        .getByText('Timezone:')
+        .closest('summary')
+        ?.querySelector('.timezone-summary')
+    ).toHaveTextContent('America/Los_Angeles')
   })
 
   it('does not repeat the machine zone among the named choices', async () => {
@@ -168,6 +182,33 @@ describe('TimeRangeFilterBody', () => {
     expect(
       screen.queryByRole('button', { name: /^America\/New_York/ })
     ).not.toBeInTheDocument()
+  })
+
+  it('skips formatting the full timezone option list while closed', async () => {
+    const spy = vi.spyOn(Intl, 'DateTimeFormat')
+    try {
+      renderComponent()
+      const closedLosAngelesCalls = spy.mock.calls.filter(
+        call =>
+          call[1]?.timeZone === 'America/Los_Angeles' &&
+          call[1]?.timeZoneName === 'long'
+      ).length
+      expect(closedLosAngelesCalls).toBe(0)
+
+      await openTimezoneOptions()
+      const openLosAngelesCalls = spy.mock.calls.filter(
+        call =>
+          call[1]?.timeZone === 'America/Los_Angeles' &&
+          call[1]?.timeZoneName === 'long'
+      ).length
+      const openNameCalls = spy.mock.calls.filter(
+        call => call[1]?.timeZoneName === 'long'
+      ).length
+      expect(openLosAngelesCalls).toBeGreaterThanOrEqual(1)
+      expect(openNameCalls).toBeGreaterThan(100)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('keeps the timezone choices in one scrollable list', async () => {
