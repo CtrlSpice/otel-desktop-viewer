@@ -572,7 +572,12 @@ func computeCrossServiceMetricAggregate(
 	}
 
 	isHist := isHistogramMetricType(metricType)
-	groups := make([]crossServiceGroupResult, 0, len(groupOrder))
+	type rawGroupResult struct {
+		spec       *crossServiceGroupSpec
+		scalarSets [][]crossServiceScalarBucket
+		histSets   [][]crossServiceHistogramBucket
+	}
+	rawGroups := make([]rawGroupResult, 0, len(groupOrder))
 
 	for _, spec := range groupOrder {
 		var scalarSets [][]crossServiceScalarBucket
@@ -582,7 +587,7 @@ func computeCrossServiceMetricAggregate(
 			refs := spec.seriesByMetric[metricRef]
 			aggRaw, err := metrics.GetMetricAggregateView(
 				ctx, db, metricRef, args.timeRange,
-				args.targetBuckets, refs, args.quantiles, args.tzOffsetNs,
+				viewBuckets, refs, args.quantiles, args.tzOffsetNs,
 				viewBuckets, refs, args.tzName, "",
 			)
 			if err != nil {
@@ -602,15 +607,83 @@ func computeCrossServiceMetricAggregate(
 				scalarSets = append(scalarSets, buckets)
 			}
 		}
+		rawGroups = append(rawGroups, rawGroupResult{
+			spec:       spec,
+			scalarSets: scalarSets,
+			histSets:   histSets,
+		})
+	}
 
+	if args.targetBuckets <= 1 {
+		var minNs uint64
+		var minStart string
+		var fallbackStart string
+		considerBucket := func(raw string) {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				return
+			}
+			if ns, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+				if ns > 0 {
+					if minStart == "" || ns < minNs {
+						minNs = ns
+						minStart = trimmed
+					}
+				} else if fallbackStart == "" {
+					fallbackStart = trimmed
+				}
+			} else if fallbackStart == "" {
+				fallbackStart = trimmed
+			}
+		}
+		for i := range rawGroups {
+			if isHist {
+				for _, list := range rawGroups[i].histSets {
+					if len(list) == 1 {
+						considerBucket(list[0].BucketStart)
+					}
+				}
+			} else {
+				for _, list := range rawGroups[i].scalarSets {
+					if len(list) == 1 {
+						considerBucket(list[0].BucketStart)
+					}
+				}
+			}
+		}
+		normStart := minStart
+		if normStart == "" {
+			normStart = fallbackStart
+		}
+		if normStart != "" {
+			for i := range rawGroups {
+				if isHist {
+					for j := range rawGroups[i].histSets {
+						if len(rawGroups[i].histSets[j]) == 1 {
+							rawGroups[i].histSets[j][0].BucketStart = normStart
+						}
+					}
+				} else {
+					for j := range rawGroups[i].scalarSets {
+						if len(rawGroups[i].scalarSets[j]) == 1 {
+							rawGroups[i].scalarSets[j][0].BucketStart = normStart
+						}
+					}
+				}
+			}
+		}
+	}
+
+	groups := make([]crossServiceGroupResult, 0, len(rawGroups))
+	for _, rg := range rawGroups {
 		res := crossServiceGroupResult{
-			Values:      spec.values,
-			SeriesCount: spec.seriesCount,
+			Values:      rg.spec.values,
+			SeriesCount: rg.spec.seriesCount,
 		}
 		if isHist {
-			res.HistogramBuckets = mergeGroupHistogramBuckets(histSets)
+			res.HistogramBuckets = mergeGroupHistogramBuckets(rg.histSets)
 		} else {
-			res.ScalarBuckets = mergeGroupScalarBuckets(metricType, scalarSets)
+			res.ScalarBuckets = mergeGroupScalarBuckets(metricType, rg.scalarSets)
 		}
 		groups = append(groups, res)
 	}

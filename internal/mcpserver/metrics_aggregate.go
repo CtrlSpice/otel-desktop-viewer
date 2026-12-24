@@ -22,6 +22,7 @@ func runMCPCrossServiceMetric(
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	whereMap := viewerquery.MetricWhereMap(whereSpecs)
@@ -108,6 +109,12 @@ func runMCPCrossServiceMetric(
 		}
 	}
 
+	truncated := resp.Truncated
+	if limit != nil && len(rows) > *limit {
+		rows = rows[:*limit]
+		truncated = true
+	}
+
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
 		b.WriteString(winLine)
@@ -116,7 +123,7 @@ func runMCPCrossServiceMetric(
 	fmt.Fprintf(&b, "%s | services: %s\n\nGROUPS\n",
 		formatMetricHeaderLine(resp.Name, resp.MetricType, resp.AggregationTemporality, resp.Unit),
 		strings.Join(resp.Services, ", "))
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: resp.Truncated}, maxBytes))
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
 	if len(resp.Totals) > 0 {
 		b.WriteString("\n\nFLEET TOTAL\n")
 		tCols := []queryColumn{{Name: "bucketStart"}, {Name: "sum"}, {Name: "avgOfAvgs"}, {Name: "sumOfAvgs"}, {Name: "increase"}, {Name: "rate"}, {Name: "count"}}
@@ -217,6 +224,7 @@ func runMCPMetricSummary(
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	var matchedSeriesRefs []string
@@ -239,7 +247,7 @@ func runMCPMetricSummary(
 		}
 		selectedOnly = len(selected) < len(catalog.Series)
 		if len(groupBy) > 0 {
-			return runMCPGroupedMetricAggregate(ctx, ds, catalog, selected, groupBy, win, buckets, quantiles, maxBytes)
+			return runMCPGroupedMetricAggregate(ctx, ds, catalog, selected, groupBy, win, buckets, quantiles, limit, maxBytes)
 		}
 		for _, entry := range selected {
 			matchedSeriesRefs = append(matchedSeriesRefs, entry.SeriesRef)
@@ -340,14 +348,18 @@ func runMCPMetricSummary(
 	}
 	if len(doc.Timeseries) > 0 {
 		b.WriteString("\n\nSERIES\n")
-		limit := min(len(doc.Timeseries), 10)
+		seriesCap := 10
+		if limit != nil {
+			seriesCap = *limit
+		}
+		shown := min(len(doc.Timeseries), seriesCap)
 		sCols := []queryColumn{{Name: "seriesRef"}, {Name: "min"}, {Name: "avg"}, {Name: "max"}, {Name: "sum"}, {Name: "maxRate"}}
-		sRows := make([][]any, 0, limit)
-		for i := range limit {
+		sRows := make([][]any, 0, shown)
+		for i := range shown {
 			ts := doc.Timeseries[i]
 			sRows = append(sRows, []any{ts.SeriesRef, ts.Stats["min"], ts.Stats["avg"], ts.Stats["max"], ts.Stats["sum"], ts.RateStats["max"]})
 		}
-		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: sCols, Rows: sRows}, maxBytes))
+		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: sCols, Rows: sRows, Truncated: len(doc.Timeseries) > shown}, maxBytes))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
@@ -361,6 +373,7 @@ func runMCPGroupedMetricAggregate(
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	groups, count, err := viewerquery.GroupMetricSeriesWithResource(selected, catalog.ResourceAttrs, groupBy, true, maxMCPMetricGroups)
@@ -434,13 +447,19 @@ func runMCPGroupedMetricAggregate(
 		}
 	}
 
+	truncated := false
+	if limit != nil && len(rows) > *limit {
+		rows = rows[:*limit]
+		truncated = true
+	}
+
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
 	fmt.Fprintf(&b, "GROUPED AGGREGATE (by %s) | %s\n", strings.Join(groupBy, ", "), catalog.Name)
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
 	if len(groups) > 0 {
 		var absentKeys []string
 		for idx, key := range groupBy {

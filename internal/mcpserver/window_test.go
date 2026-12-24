@@ -54,13 +54,71 @@ func TestResolveWindowAndFormatLine(t *testing.T) {
 		assert.Equal(t, "Window: 2026-10-19T16:00:00Z..2026-10-20T00:00:00Z (all stored)", formatWindowLine(w))
 	})
 
-	t.Run("invalid combinations rejected", func(t *testing.T) {
-		_, err := resolveWindow(ctx, ds, timeWindowInput{AllTime: true, Since: "5m"}, scopeAll, false, now)
-		assert.ErrorContains(t, err, "allTime cannot be combined")
+	t.Run("redundant combinations normalized cleanly", func(t *testing.T) {
+		w, err := resolveWindow(ctx, ds, timeWindowInput{AllTime: true, Since: "5m"}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T23:55:00Z..2026-10-20T00:00:00Z (5m at latest)", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			AllTime:   true,
+			StartTime: "2026-10-19T18:00:00Z",
+			EndTime:   "2026-10-19T19:00:00Z",
+			Anchor:    " LATEST ",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T18:00:00Z..2026-10-19T19:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			StartTime: "2026-10-19T18:00:00Z",
+			EndTime:   "2026-10-19T19:00:00Z",
+			Anchor:    "Now",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T18:00:00Z..2026-10-19T19:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			Anchor: "2026-10-20T00:00:00Z",
+			Since:  "12h",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T12:00:00Z..2026-10-20T00:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			EndTime: "2026-10-20T00:00:00Z",
+			Anchor:  maxNs,
+			Since:   "1h",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T23:00:00Z..2026-10-20T00:00:00Z", formatWindowLine(w))
+
+		hasNarrowing, err := validateTimeWindowInputSyntax(timeWindowInput{AllTime: true, Since: "15m"})
+		require.NoError(t, err)
+		assert.True(t, hasNarrowing)
+	})
+
+	t.Run("invalid combinations and bad syntax rejected", func(t *testing.T) {
+		_, err := resolveWindow(ctx, ds, timeWindowInput{AllTime: true, StartTime: "bogus"}, scopeAll, false, now)
+		assert.ErrorContains(t, err, "startTime:")
 		_, err = resolveWindow(ctx, ds, timeWindowInput{Anchor: "latest", StartTime: "2026-10-19T18:00:00Z"}, scopeAll, false, now)
+		assert.ErrorContains(t, err, "anchor cannot be combined")
+		_, err = resolveWindow(ctx, ds, timeWindowInput{
+			Anchor:    "latest-1h",
+			StartTime: "2026-10-19T18:00:00Z",
+			EndTime:   "2026-10-19T19:00:00Z",
+		}, scopeAll, false, now)
 		assert.ErrorContains(t, err, "anchor cannot be combined")
 		_, err = resolveWindow(ctx, ds, timeWindowInput{Since: "5m", StartTime: "2026-10-19T18:00:00Z", EndTime: "2026-10-19T19:00:00Z"}, scopeAll, false, now)
 		assert.ErrorContains(t, err, "since cannot be combined with both")
+		_, err = resolveWindow(ctx, ds, timeWindowInput{
+			EndTime: "2026-10-20T00:00:00Z",
+			Anchor:  "2026-10-19T23:00:00Z",
+		}, scopeAll, false, now)
+		assert.ErrorContains(t, err, "conflicts with endTime")
+		_, err = resolveWindow(ctx, ds, timeWindowInput{
+			StartTime: "2026-10-19T18:00:00Z",
+			Anchor:    "2026-10-19T19:00:00Z",
+		}, scopeAll, false, now)
+		assert.ErrorContains(t, err, "cannot be combined with startTime")
 	})
 }
 
@@ -86,6 +144,22 @@ func TestDiscoverTelemetryKinds(t *testing.T) {
 	ds := &dynamicQueryDataSource{
 		stubDataSource: stubDataSource{
 			rpc: map[string]json.RawMessage{
+				stubKey("discoverTelemetry", map[string]any{
+					"options": map[string]any{
+						"kind":            "connections",
+						"serviceIdentity": svcRef,
+						"limit":           150,
+						"offset":          uint64(0),
+					},
+				}): json.RawMessage(`{
+					"rows": [[{
+						"source": {"serviceIdentity": "` + svcRef + `", "serviceName": "api"},
+						"target": {"serviceIdentity": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "serviceName": "orders"},
+						"spanCount": 12,
+						"traceCount": 8,
+						"errorSpanCount": 2
+					}]]
+				}`),
 				stubKey("discoverTelemetry", map[string]any{
 					"options": map[string]any{
 						"kind":            "connections",
@@ -154,6 +228,10 @@ func TestDiscoverTelemetryKinds(t *testing.T) {
 	connRes := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"kind":"connections","serviceName":"api","allTime":true}`), false)
 	assert.False(t, connRes.IsError)
 	assert.Contains(t, textFromCallResult(t, connRes), "api -> orders | 12 spans, 8 traces, 2 errors")
+
+	connHighLimitRes := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"kind":"connections","serviceName":"api","limit":150,"allTime":true}`), false)
+	assert.False(t, connHighLimitRes.IsError)
+	assert.Contains(t, textFromCallResult(t, connHighLimitRes), "api -> orders | 12 spans, 8 traces, 2 errors")
 
 	keysRes := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"kind":"attributeKeys","signals":["traces"],"allTime":true}`), false)
 	assert.False(t, keysRes.IsError)

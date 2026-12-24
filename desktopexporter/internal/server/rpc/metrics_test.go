@@ -735,4 +735,75 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		require.Len(t, parsed.Groups, 1)
 		assert.Equal(t, "upstream", parsed.Groups[0].Values["service"])
 	})
+
+	t.Run("DeltaCounterStaggeredServicesSingleSummaryBucket", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		addDelta := func(svc, route string, ts pcommon.Timestamp, val float64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("http.requests.delta")
+			m.SetUnit("1")
+			sum := m.SetEmptySum()
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			sum.SetIsMonotonic(true)
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(val)
+			dp.Attributes().PutStr("route", route)
+		}
+		const (
+			tA1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+			tA2 = pcommon.Timestamp(1_700_000_100_000_000_000 - 1)
+			tB1 = pcommon.Timestamp(1_700_000_005_000_000_000)
+			tB2 = pcommon.Timestamp(1_700_000_105_000_000_000 - 1)
+		)
+		// Decreasing interval counts (10 < 50, 20 < 30) on staggered service min_ts.
+		addDelta("svc-a", "/checkout", tA1, 50)
+		addDelta("svc-a", "/checkout", tA2, 10)
+		addDelta("svc-b", "/checkout", tB1, 30)
+		addDelta("svc-b", "/checkout", tB2, 20)
+
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, md)
+		}))
+
+		bySvcRes, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "http.requests.delta",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var bySvc crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(bySvcRes.(json.RawMessage), &bySvc))
+		require.Len(t, bySvc.Groups, 2)
+		wantStart := strconv.FormatUint(uint64(tA1), 10)
+		for _, g := range bySvc.Groups {
+			require.Len(t, g.ScalarBuckets, 1)
+			assert.Equal(t, wantStart, g.ScalarBuckets[0].BucketStart)
+			assert.False(t, g.ScalarBuckets[0].HasReset)
+		}
+		require.Len(t, bySvc.Totals, 1, "staggered service min_ts must merge into a single 1-bucket fleet total")
+		assert.Equal(t, wantStart, bySvc.Totals[0].BucketStart)
+		assert.False(t, bySvc.Totals[0].HasReset)
+		require.NotNil(t, bySvc.Totals[0].Increase)
+		assert.InDelta(t, 110.0, *bySvc.Totals[0].Increase, 1e-9)
+		require.NotNil(t, bySvc.Totals[0].Rate)
+		assert.InDelta(t, 1.1, *bySvc.Totals[0].Rate, 1e-6)
+
+		byRouteRes, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "http.requests.delta",
+			"groupBy":       []string{"route"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var byRoute crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(byRouteRes.(json.RawMessage), &byRoute))
+		require.Len(t, byRoute.Groups, 1)
+		require.Len(t, byRoute.Groups[0].ScalarBuckets, 1, "cross-service group must merge staggered 1-bucket descriptors into 1 row")
+		assert.Equal(t, wantStart, byRoute.Groups[0].ScalarBuckets[0].BucketStart)
+		require.NotNil(t, byRoute.Groups[0].ScalarBuckets[0].Increase)
+		assert.InDelta(t, 110.0, *byRoute.Groups[0].ScalarBuckets[0].Increase, 1e-9)
+	})
 }

@@ -1088,6 +1088,12 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 		return db.QueryRowContext(ctx, "select m.id::varchar, ms.id::varchar from metrics m join metric_series ms on ms.metric_id = m.id where m.service_name = 'api' limit 1").Scan(&apiRef, &apiSeriesRef)
 	}))
 	callOK(mcpserver.ToolGetMetric, map[string]any{"metricRef": apiRef, "seriesRef": apiSeriesRef, "mode": "datapoints"})
+	callOK(mcpserver.ToolGetMetric, map[string]any{"seriesRef": apiSeriesRef})
+	callOK(mcpserver.ToolGetMetric, map[string]any{"metricRef": apiRef, "name": "http_requests_total", "serviceName": "API"})
+	emptyIDRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: mcpserver.ToolGetMetric, Arguments: map[string]any{}})
+	require.NoError(t, err)
+	assert.True(t, emptyIDRes.IsError)
+	assert.Contains(t, emptyIDRes.Content[0].(*mcp.TextContent).Text, "available metrics: http_requests_total")
 
 	// 8. search_evals
 	callOK(mcpserver.ToolSearchEvals, map[string]any{"kind": "runs"})

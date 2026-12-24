@@ -176,7 +176,7 @@ func handleDiscoverConnections(ctx context.Context, ds DataSource, win resolvedW
 		opts := map[string]any{
 			"kind":            "connections",
 			"serviceIdentity": ref,
-			"limit":           min(limit, 50),
+			"limit":           min(limit, maxDiscoverLimit),
 			"offset":          uint64(0),
 		}
 		if win.StartStr != "" {

@@ -155,7 +155,21 @@ func TestListToolsVisibilityAndMetadata(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 10400, "model-visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 11000, "model-visible MCP tools must stay compact")
+
+	require.NotNil(t, byName[ToolGetMetric])
+	assert.True(t, strings.HasPrefix(byName[ToolGetMetric].Description, "Requires name, metricRef, or seriesRef."))
+	getMetricSchemaRaw, err := json.Marshal(byName[ToolGetMetric].InputSchema)
+	require.NoError(t, err)
+	var getMetricSchema map[string]any
+	require.NoError(t, json.Unmarshal(getMetricSchemaRaw, &getMetricSchema))
+	assert.NotContains(t, getMetricSchema, "anyOf")
+	assert.NotContains(t, getMetricSchema, "oneOf")
+	getMetricProps := getMetricSchema["properties"].(map[string]any)
+	for _, key := range []string{"name", "metricRef", "seriesRef", "anchor", "allTime"} {
+		assert.NotEmpty(t, getMetricProps[key].(map[string]any)["description"], "get_metric.%s should carry a concise description", key)
+	}
+	assert.Equal(t, float64(500), getMetricProps["limit"].(map[string]any)["maximum"])
 
 	require.NotNil(t, byName[ToolDiscover])
 	assert.Nil(t, byName[ToolDiscover].Meta["ui"])
@@ -370,7 +384,7 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 		len(initResult.Instructions), len(visibleToolsJSON),
 		len(initResult.Instructions)+len(visibleToolsJSON),
 		(len(initResult.Instructions)+len(visibleToolsJSON))/4)
-	assert.Less(t, len(visibleToolsJSON), 8800, "headless visible MCP tools must stay compact")
+	assert.Less(t, len(visibleToolsJSON), 9500, "headless visible MCP tools must stay compact")
 
 	for _, tool := range toolsRes.Tools {
 		assert.NotContains(t, strings.ToLower(tool.Name), "view", "headless tool name must not use UI-only term view")
@@ -381,8 +395,14 @@ func TestHeadlessClientHidesUIToolsAndResources(t *testing.T) {
 		var schemaMap map[string]any
 		require.NoError(t, json.Unmarshal(schemaRaw, &schemaMap))
 		if props, ok := schemaMap["properties"].(map[string]any); ok {
-			for key := range props {
+			for key, propVal := range props {
 				assert.NotContains(t, strings.ToLower(key), "view", "tool %s param %s must not use UI-only term view", tool.Name, key)
+				if propMap, ok := propVal.(map[string]any); ok {
+					if desc, ok := propMap["description"].(string); ok {
+						assert.NotContains(t, desc, "\u2014", "tool %s param %s description must not contain em dashes", tool.Name, key)
+						assert.NotContains(t, desc, ";", "tool %s param %s description must not contain semicolons", tool.Name, key)
+					}
+				}
 			}
 		}
 	}

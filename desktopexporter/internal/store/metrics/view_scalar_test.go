@@ -2905,3 +2905,61 @@ func TestGetMetricView_ScalarSingleWholeWindowBucket(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(singleRaw), `"sampleCount":1`)
 }
+
+func TestGetMetricView_DeltaMonotonicSumRateAndNoFalseReset(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	start := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	dps := []sumTestDP{
+		{timestamp: start, value: 50, attrs: map[string]string{"route": "/pay"}},
+		{timestamp: start.Add(30 * time.Second), value: 10, attrs: map[string]string{"route": "/pay"}},
+		{timestamp: start.Add(60 * time.Second), value: 40, attrs: map[string]string{"route": "/pay"}},
+	}
+	fixture := makeSumFixtureT("delta.requests", pmetric.AggregationTemporalityDelta, dps)
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(ctx, conn, fixture)
+	}))
+
+	id := findMetricRef(t, s, ctx, "delta.requests")
+	// Inclusive span of exactly 100s: end - start + 1 = 100e9 ns.
+	window := store.BoundedTimeRange(start.UnixNano(), start.Add(100*time.Second).UnixNano()-1)
+
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.GetMetricView(ctx, db, id, window, 0, nil, nil, 0, 1, 0, nil, "", nil, 0)
+	})
+	require.NoError(t, err)
+
+	var view struct {
+		Timeseries []struct {
+			Views []struct {
+				SampleCount int64   `json:"sampleCount"`
+				Increase    float64 `json:"increase"`
+				Rate        float64 `json:"rate"`
+				HasReset    bool    `json:"hasReset"`
+			} `json:"views"`
+		} `json:"timeseries"`
+		ScalarAggregate struct {
+			All []struct {
+				SampleCount int64   `json:"sampleCount"`
+				Increase    float64 `json:"increase"`
+				Rate        float64 `json:"rate"`
+				HasReset    bool    `json:"hasReset"`
+			} `json:"all"`
+		} `json:"scalarAggregate"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &view))
+	require.Len(t, view.Timeseries, 1)
+	require.Len(t, view.Timeseries[0].Views, 1)
+	b := view.Timeseries[0].Views[0]
+	assert.Equal(t, int64(3), b.SampleCount)
+	assert.False(t, b.HasReset, "smaller delta interval must not be flagged as a counter reset")
+	assert.InDelta(t, 100.0, b.Increase, 1e-9)
+	assert.InDelta(t, 1.0, b.Rate, 1e-9)
+
+	require.Len(t, view.ScalarAggregate.All, 1)
+	pool := view.ScalarAggregate.All[0]
+	assert.False(t, pool.HasReset)
+	assert.InDelta(t, 100.0, pool.Increase, 1e-9)
+	assert.InDelta(t, 1.0, pool.Rate, 1e-9)
+}
