@@ -379,7 +379,7 @@ func registerTools(server *mcp.Server, ds DataSource, resolver *Resolver, cache 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolGetMetric,
 		Title:       "Get Metric",
-		Description: "Compute reset-safe counter rates, increases, histogram quantiles, peaks, grouping, and cross-service rollups (default mode: summary, all stored time). Pass name (not metricRef) for cross-service rollups. Modes: summary, metadata (list series), datapoints (needs seriesRef).",
+		Description: "Requires name, metricRef, or seriesRef. Compute reset-safe counter rates, increases, histogram quantiles, peaks, grouping, and cross-service rollups (default mode: summary, all stored time). Pass name (not metricRef) for cross-service rollups. Modes: summary, metadata (list series), datapoints.",
 		InputSchema: getMetricInputSchema,
 		Annotations: readOnlyToolAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

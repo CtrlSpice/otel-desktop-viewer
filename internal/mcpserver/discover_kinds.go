@@ -80,8 +80,15 @@ func fetchDiscoverServiceRecords(ctx context.Context, ds DataSource, startStr, e
 	return services, nil
 }
 
+func formatDiscoverTruncatedFooter(shown, limit int, noun, filterHint string) string {
+	if limit >= maxDiscoverLimit {
+		return fmt.Sprintf("[%d %s shown (max limit %d). Narrow with %s to see more.]", shown, noun, maxDiscoverLimit, filterHint)
+	}
+	return fmt.Sprintf("[%d %s shown. Pass a higher limit (up to %d) or narrow with %s to see more.]", shown, noun, maxDiscoverLimit, filterHint)
+}
+
 func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWindow, serviceName string, signals map[string]bool, signalsFiltered bool, limit int) *mcp.CallToolResult {
-	fetchLimit := max(limit, 50)
+	fetchLimit := max(limit+1, 50)
 	if signalsFiltered {
 		fetchLimit = int(maxQueryLimit)
 	}
@@ -110,7 +117,8 @@ func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWind
 		b.WriteString("Services: (none)")
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 	}
-	if len(services) > limit {
+	truncated := len(services) > limit
+	if truncated {
 		services = services[:limit]
 	}
 	b.WriteString("Services:\n")
@@ -128,6 +136,9 @@ func handleDiscoverServices(ctx context.Context, ds DataSource, win resolvedWind
 			fmt.Fprintf(&b, " | id=%s", s.ServiceIdentity)
 		}
 		b.WriteByte('\n')
+	}
+	if truncated {
+		b.WriteString(formatDiscoverTruncatedFooter(len(services), limit, "services", "serviceName, signals, or time bounds"))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }
@@ -176,7 +187,7 @@ func handleDiscoverConnections(ctx context.Context, ds DataSource, win resolvedW
 		opts := map[string]any{
 			"kind":            "connections",
 			"serviceIdentity": ref,
-			"limit":           min(limit, 50),
+			"limit":           min(limit, maxDiscoverLimit) + 1,
 			"offset":          uint64(0),
 		}
 		if win.StartStr != "" {
@@ -235,7 +246,8 @@ func handleDiscoverConnections(ctx context.Context, ds DataSource, win resolvedW
 		}
 		return edges[i].SpanCount > edges[j].SpanCount
 	})
-	if len(edges) > limit {
+	truncated := len(edges) > limit
+	if truncated {
 		edges = edges[:limit]
 	}
 
@@ -252,6 +264,9 @@ func handleDiscoverConnections(ctx context.Context, ds DataSource, win resolvedW
 	for _, e := range edges {
 		fmt.Fprintf(&b, "- %s -> %s | %d spans, %d traces, %d errors\n",
 			escapeQueryDisplay(e.SourceName), escapeQueryDisplay(e.TargetName), e.SpanCount, e.TraceCount, e.ErrorSpanCount)
+	}
+	if truncated {
+		b.WriteString(formatDiscoverTruncatedFooter(len(edges), limit, "connections", "serviceName or time bounds"))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }
@@ -280,13 +295,17 @@ func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolve
 		return toolError(err.Error())
 	}
 	sqlText := builder.Inline(builder.AttributeKeys(q, records))
-	raw, err := ds.CallRPC(ctx, "query", map[string]any{"sql": sqlText, "limit": uint64(limit)})
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{"sql": sqlText, "limit": uint64(limit + 1)})
 	if err != nil {
 		return toolError(fmt.Sprintf("discover_telemetry attributeKeys failed: %v", err))
 	}
 	res, err := decodeQueryResult(raw)
 	if err != nil {
 		return toolError(fmt.Sprintf("decode attributeKeys: %v", err))
+	}
+	truncated := res.Truncated || len(res.Rows) > limit
+	if len(res.Rows) > limit {
+		res.Rows = res.Rows[:limit]
 	}
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
@@ -298,6 +317,7 @@ func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolve
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 	}
 	b.WriteString("Attribute keys:\n")
+	shown := 0
 	for _, row := range res.Rows {
 		if len(row) != 1 || row[0] == nil {
 			continue
@@ -319,6 +339,10 @@ func handleDiscoverAttributeKeys(ctx context.Context, ds DataSource, win resolve
 			locs = append(locs, loc.Signal+"/"+loc.OwnerType)
 		}
 		fmt.Fprintf(&b, "- %s (%s) | %s\n", escapeQueryDisplay(entry.Key), escapeQueryDisplay(entry.Kind), strings.Join(locs, ", "))
+		shown++
+	}
+	if truncated {
+		b.WriteString(formatDiscoverTruncatedFooter(shown, limit, "attribute keys", "serviceName, signals, ownerType, or time bounds"))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }
@@ -331,13 +355,17 @@ func handleDiscoverAttributeValues(ctx context.Context, ds DataSource, win resol
 		return toolError(err.Error())
 	}
 	sqlText := builder.Inline(builder.AttributeValues(q, records, attrKey))
-	raw, err := ds.CallRPC(ctx, "query", map[string]any{"sql": sqlText, "limit": uint64(limit)})
+	raw, err := ds.CallRPC(ctx, "query", map[string]any{"sql": sqlText, "limit": uint64(limit + 1)})
 	if err != nil {
 		return toolError(fmt.Sprintf("discover_telemetry attributeValues failed: %v", err))
 	}
 	res, err := decodeQueryResult(raw)
 	if err != nil {
 		return toolError(fmt.Sprintf("decode attributeValues: %v", err))
+	}
+	truncated := res.Truncated || len(res.Rows) > limit
+	if len(res.Rows) > limit {
+		res.Rows = res.Rows[:limit]
 	}
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
@@ -349,6 +377,7 @@ func handleDiscoverAttributeValues(ctx context.Context, ds DataSource, win resol
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 	}
 	fmt.Fprintf(&b, "Attribute values for %s:\n", escapeQueryDisplay(attrKey))
+	shown := 0
 	for _, row := range res.Rows {
 		if len(row) != 1 || row[0] == nil {
 			continue
@@ -363,6 +392,10 @@ func handleDiscoverAttributeValues(ctx context.Context, ds DataSource, win resol
 			continue
 		}
 		fmt.Fprintf(&b, "- %s | %d (%.1f%%)\n", escapeQueryDisplay(string(entry.Value)), entry.Count, entry.RelativeFrequency*100)
+		shown++
+	}
+	if truncated {
+		b.WriteString(formatDiscoverTruncatedFooter(shown, limit, "attribute values", "serviceName, signals, ownerType, or time bounds"))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.TrimRight(b.String(), "\n")}}}
 }

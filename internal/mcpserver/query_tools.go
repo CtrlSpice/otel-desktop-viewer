@@ -159,6 +159,20 @@ func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
 	})
 }
 
+func formatMetricTable(result queryResult, maxBytes int, truncatedFooter func(shown int) string, byteCapAction string) string {
+	return viewerquery.FormatTable(result, viewerquery.TableOptions{
+		EmptyColumnsText: "(0 rows)",
+		EmptyRowsText:    "(0 rows)",
+		CellMaxBytes:     maxQueryCellBytes,
+		MaxBytes:         maxBytes,
+		ByteCappedFooter: func(shown, total, capBytes int) string {
+			return fmt.Sprintf("[%d of %d rows shown (%d byte response cap). %s]\n", shown, total, capBytes, byteCapAction)
+		},
+		TruncatedFooter:     truncatedFooter,
+		TrimTrailingNewline: true,
+	})
+}
+
 func formatSearchTableWithLimit(result queryResult, maxBytes, maxLimit int) (string, bool) {
 	text := viewerquery.FormatTable(result, viewerquery.TableOptions{
 		EmptyColumnsText: "(0 rows)",

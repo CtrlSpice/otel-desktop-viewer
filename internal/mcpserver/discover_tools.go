@@ -20,7 +20,8 @@ const (
 	compactDiscoverErrorTraces = 3
 	compactDiscoverErrorLogs   = 5
 	compactDiscoverEvalRuns    = 3
-	maxDiscoverLimit           = 50
+	maxDiscoverLimit           = 200
+	maxDiscoverOverviewLimit   = 50
 	minServiceFetchLimit       = 50
 	maxRecentErrorTraces       = 5
 	discoverBoundsSQL          = "select " +
@@ -266,8 +267,10 @@ type discoverAttributeValuesRequest struct {
 
 func (discoverAttributeValuesRequest) isDiscoverToolRequest() {}
 
+const discoverArgsHint = `expected optional {"kind": "overview"|"services"|"connections"|"attributeKeys"|"attributeValues", "serviceName": "...", "signals": ["traces","logs","metrics","evals"], "attributeKey": "...", "ownerType": "...", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200, "errorsOnly": bool}`
+
 func parseDiscoverToolRequest(rawArgs json.RawMessage) (discoverToolRequest, error) {
-	const argsHint = `expected optional {"kind": "overview"|"services"|"connections"|"attributeKeys"|"attributeValues", "serviceName": "...", "signals": ["traces","logs","metrics","evals"], "attributeKey": "...", "ownerType": "...", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..50, "errorsOnly": bool}`
+	const argsHint = discoverArgsHint
 	var args struct {
 		Kind         string   `json:"kind"`
 		ServiceName  string   `json:"serviceName"`
@@ -389,7 +392,7 @@ func parseDiscoverToolRequest(rawArgs json.RawMessage) (discoverToolRequest, err
 }
 
 func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.RawMessage, supportsUI bool) *mcp.CallToolResult {
-	const argsHint = `expected optional {"kind": "overview"|"services"|"connections"|"attributeKeys"|"attributeValues", "serviceName": "...", "signals": ["traces","logs","metrics","evals"], "attributeKey": "...", "ownerType": "...", "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..50, "errorsOnly": bool}`
+	const argsHint = discoverArgsHint
 	req, err := parseDiscoverToolRequest(rawArgs)
 	if err != nil {
 		return toolError(err.Error())
@@ -451,20 +454,21 @@ func handleDiscoverTelemetry(ctx context.Context, ds DataSource, rawArgs json.Ra
 	anchoredWindow := win.IsDefault1h
 	corrStartNs := win.StartNs
 
-	traceLimit := limit
+	overviewLimit := min(limit, maxDiscoverOverviewLimit)
+	traceLimit := overviewLimit
 	errTraceCap := maxRecentErrorTraces
 	serviceCap := compactDiscoverLimit
 	errorLogCap := compactDiscoverErrorLogs
-	metricLimit := limit
-	evalLimit := limit
+	metricLimit := overviewLimit
+	evalLimit := overviewLimit
 	if bounds.ok && args.Limit == nil {
 		traceLimit = compactDiscoverLimit
 		errTraceCap = compactDiscoverErrorTraces
 		metricLimit = compactDiscoverLimit
 		evalLimit = compactDiscoverEvalRuns
 	} else if args.Limit != nil {
-		serviceCap = min(limit, 15)
-		errorLogCap = min(limit, 15)
+		serviceCap = min(overviewLimit, 15)
+		errorLogCap = min(overviewLimit, 15)
 	}
 
 	startParam := win.startParam()

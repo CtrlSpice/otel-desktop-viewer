@@ -100,12 +100,28 @@ func parseMCPDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-func parseAnchor(raw string) (base string, offset time.Duration, err error) {
-	spec, err := viewerquery.ParseAnchor(raw, parseMCPDuration, true)
-	if err != nil {
-		return "", 0, fmt.Errorf("invalid anchor %q: %v", raw, err)
+func parseAnchor(raw string) (base string, offset time.Duration, canonical string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.EqualFold(trimmed, "now"):
+		trimmed = "now"
+	case strings.EqualFold(trimmed, "latest"):
+		trimmed = "latest"
+	case len(trimmed) > 4 && strings.EqualFold(trimmed[:4], "now-"):
+		trimmed = "now-" + trimmed[4:]
+	case len(trimmed) > 7 && strings.EqualFold(trimmed[:7], "latest-"):
+		trimmed = "latest-" + trimmed[7:]
 	}
-	return spec.Base, spec.Offset, nil
+	spec, err := viewerquery.ParseAnchor(trimmed, parseMCPDuration, true)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("invalid anchor %q: %v (or pass an RFC3339 or Unix-ns timestamp)", raw, err)
+	}
+	canonical = spec.Base
+	if spec.Offset > 0 {
+		offsetPart := strings.TrimSpace(trimmed[len(spec.Base)+1:])
+		canonical = spec.Base + "-" + offsetPart
+	}
+	return spec.Base, spec.Offset, canonical, nil
 }
 
 func exactTimeUnixNano(t time.Time) uint64 {
@@ -116,45 +132,139 @@ func exactTimeUnixNano(t time.Time) uint64 {
 	return ns
 }
 
+type normalizedTimeWindowInput struct {
+	hasNarrowing bool
+	allTime      bool
+	hasStart     bool
+	startStr     string
+	startNs      uint64
+	hasEnd       bool
+	endStr       string
+	endNs        uint64
+	hasSince     bool
+	sinceDur     time.Duration
+	sinceLabel   string
+	hasAnchor    bool
+	anchorBase   string
+	anchorOffset time.Duration
+	anchorRaw    string
+}
+
+func normalizeTimeWindowInput(in timeWindowInput) (normalizedTimeWindowInput, error) {
+	rawStart := strings.TrimSpace(in.StartTime)
+	rawEnd := strings.TrimSpace(in.EndTime)
+	rawSince := strings.TrimSpace(in.Since)
+	rawAnchor := strings.TrimSpace(in.Anchor)
+
+	out := normalizedTimeWindowInput{
+		hasStart:   rawStart != "",
+		hasEnd:     rawEnd != "",
+		hasSince:   rawSince != "",
+		hasAnchor:  rawAnchor != "",
+		allTime:    in.AllTime,
+		anchorBase: "latest",
+		anchorRaw:  "latest",
+	}
+	out.hasNarrowing = out.hasStart || out.hasEnd || out.hasSince || out.hasAnchor
+
+	if out.hasStart {
+		var err error
+		out.startStr, out.startNs, err = normalizeTimestampBound(rawStart)
+		if err != nil {
+			return out, fmt.Errorf("startTime: %w", err)
+		}
+	}
+	if out.hasEnd {
+		var err error
+		out.endStr, out.endNs, err = normalizeTimestampBound(rawEnd)
+		if err != nil {
+			return out, fmt.Errorf("endTime: %w", err)
+		}
+	}
+	if out.hasSince {
+		var err error
+		out.sinceDur, err = parseMCPDuration(rawSince)
+		if err != nil {
+			return out, fmt.Errorf("since: %w", err)
+		}
+		out.sinceLabel = rawSince
+	}
+	if out.hasAnchor {
+		base, offset, canonical, aErr := parseAnchor(rawAnchor)
+		if aErr == nil {
+			out.anchorBase = base
+			out.anchorOffset = offset
+			out.anchorRaw = canonical
+		} else {
+			tsStr, tsNs, tsErr := normalizeTimestampBound(rawAnchor)
+			if tsErr != nil {
+				return out, aErr
+			}
+			switch {
+			case !out.hasStart && !out.hasEnd:
+				out.hasEnd = true
+				out.endStr = tsStr
+				out.endNs = tsNs
+				out.hasAnchor = false
+				if !out.hasSince {
+					out.hasSince = true
+					out.sinceDur = time.Hour
+					out.sinceLabel = "1h"
+				}
+			case out.hasEnd && tsNs == out.endNs:
+				out.hasAnchor = false
+			case out.hasEnd:
+				return out, fmt.Errorf("anchor timestamp %q conflicts with endTime %q", rawAnchor, rawEnd)
+			default:
+				return out, fmt.Errorf("anchor timestamp %q cannot be combined with startTime without matching endTime", rawAnchor)
+			}
+		}
+	}
+
+	if out.allTime && !out.hasStart && !out.hasEnd && !out.hasSince && out.hasAnchor && out.anchorOffset == 0 {
+		out.hasAnchor = false
+		out.hasNarrowing = false
+	}
+
+	if out.hasSince && out.hasStart && out.hasEnd {
+		return out, fmt.Errorf("since cannot be combined with both startTime and endTime")
+	}
+	if out.hasAnchor && (out.hasStart || out.hasEnd) {
+		if out.anchorOffset == 0 && ((out.hasStart && out.hasEnd && !out.hasSince) || (out.hasSince && (out.hasStart != out.hasEnd))) {
+			out.hasAnchor = false
+		} else {
+			return out, fmt.Errorf("anchor cannot be combined with startTime or endTime")
+		}
+	}
+	if (out.hasStart || out.hasEnd) && out.hasSince {
+		delta := uint64(out.sinceDur)
+		if out.hasEnd {
+			out.startNs = saturatingSubNs(out.endNs, delta)
+			out.startStr = strconv.FormatUint(out.startNs, 10)
+			out.hasStart = true
+		} else if out.hasStart {
+			if out.startNs > math.MaxUint64-delta {
+				return out, fmt.Errorf("startTime plus since exceeds supported nanosecond range")
+			}
+			out.endNs = out.startNs + delta
+			out.endStr = strconv.FormatUint(out.endNs, 10)
+			out.hasEnd = true
+		}
+	}
+	if out.hasStart && out.hasEnd && out.startNs > out.endNs {
+		return out, fmt.Errorf("endTime must be greater than or equal to startTime")
+	}
+	if out.allTime && out.hasNarrowing {
+		out.allTime = false
+	}
+	return out, nil
+}
+
 // validateTimeWindowInputSyntax checks time window field conflicts and syntax
 // without making any RPC calls. It reports whether any narrowing time filter was supplied.
 func validateTimeWindowInputSyntax(in timeWindowInput) (bool, error) {
-	hasStart := strings.TrimSpace(in.StartTime) != ""
-	hasEnd := strings.TrimSpace(in.EndTime) != ""
-	hasSince := strings.TrimSpace(in.Since) != ""
-	hasAnchor := strings.TrimSpace(in.Anchor) != ""
-	hasNarrowing := hasStart || hasEnd || hasSince || hasAnchor
-
-	if in.AllTime && hasNarrowing {
-		return hasNarrowing, fmt.Errorf("allTime cannot be combined with startTime, endTime, since, or anchor")
-	}
-	if hasSince && hasStart && hasEnd {
-		return hasNarrowing, fmt.Errorf("since cannot be combined with both startTime and endTime")
-	}
-	if hasAnchor && (hasStart || hasEnd) {
-		return hasNarrowing, fmt.Errorf("anchor cannot be combined with startTime or endTime")
-	}
-	if hasSince {
-		if _, err := parseMCPDuration(in.Since); err != nil {
-			return hasNarrowing, fmt.Errorf("since: %w", err)
-		}
-	}
-	if hasAnchor {
-		if _, _, err := parseAnchor(in.Anchor); err != nil {
-			return hasNarrowing, err
-		}
-	}
-	if hasStart {
-		if _, _, err := normalizeTimestampBound(in.StartTime); err != nil {
-			return hasNarrowing, fmt.Errorf("startTime: %w", err)
-		}
-	}
-	if hasEnd {
-		if _, _, err := normalizeTimestampBound(in.EndTime); err != nil {
-			return hasNarrowing, fmt.Errorf("endTime: %w", err)
-		}
-	}
-	return hasNarrowing, nil
+	norm, err := normalizeTimeWindowInput(in)
+	return norm.hasNarrowing, err
 }
 
 func resolveWindow(
@@ -165,63 +275,26 @@ func resolveWindow(
 	defaultUnbounded bool,
 	now time.Time,
 ) (resolvedWindow, error) {
-	hasStart := strings.TrimSpace(in.StartTime) != ""
-	hasEnd := strings.TrimSpace(in.EndTime) != ""
-	hasSince := strings.TrimSpace(in.Since) != ""
-	hasAnchor := strings.TrimSpace(in.Anchor) != ""
-
-	if in.AllTime && (hasStart || hasEnd || hasSince || hasAnchor) {
-		return resolvedWindow{}, fmt.Errorf("allTime cannot be combined with startTime, endTime, since, or anchor")
-	}
-	if hasSince && hasStart && hasEnd {
-		return resolvedWindow{}, fmt.Errorf("since cannot be combined with both startTime and endTime")
-	}
-	if hasAnchor && (hasStart || hasEnd) {
-		return resolvedWindow{}, fmt.Errorf("anchor cannot be combined with startTime or endTime")
+	norm, err := normalizeTimeWindowInput(in)
+	if err != nil {
+		return resolvedWindow{}, err
 	}
 
-	var sinceDur time.Duration
-	if hasSince {
-		var err error
-		sinceDur, err = parseMCPDuration(in.Since)
-		if err != nil {
-			return resolvedWindow{}, fmt.Errorf("since: %w", err)
-		}
-	}
-
-	anchorBase := "latest"
-	var anchorOffset time.Duration
-	anchorRaw := "latest"
-	if hasAnchor {
-		var err error
-		anchorBase, anchorOffset, err = parseAnchor(in.Anchor)
-		if err != nil {
-			return resolvedWindow{}, err
-		}
-		anchorRaw = strings.TrimSpace(in.Anchor)
-	}
-
-	var startStr, endStr string
-	var startNs, endNs uint64
-	if hasStart {
-		var err error
-		startStr, startNs, err = normalizeTimestampBound(in.StartTime)
-		if err != nil {
-			return resolvedWindow{}, fmt.Errorf("startTime: %w", err)
-		}
-	}
-	if hasEnd {
-		var err error
-		endStr, endNs, err = normalizeTimestampBound(in.EndTime)
-		if err != nil {
-			return resolvedWindow{}, fmt.Errorf("endTime: %w", err)
-		}
-	}
+	hasStart := norm.hasStart
+	hasEnd := norm.hasEnd
+	hasSince := norm.hasSince
+	hasAnchor := norm.hasAnchor
+	startStr, startNs := norm.startStr, norm.startNs
+	endStr, endNs := norm.endStr, norm.endNs
+	sinceDur := norm.sinceDur
+	anchorBase := norm.anchorBase
+	anchorOffset := norm.anchorOffset
+	anchorRaw := norm.anchorRaw
 
 	bounds := fetchDiscoverBounds(ctx, ds)
 	storedMin, storedMax := bounds.rangeForScope(scope)
 
-	if in.AllTime || (defaultUnbounded && !hasStart && !hasEnd && !hasSince && !hasAnchor) {
+	if norm.allTime || (defaultUnbounded && !hasStart && !hasEnd && !hasSince && !hasAnchor) {
 		return resolvedWindow{
 			StoredMinNs: storedMin,
 			StoredMaxNs: storedMax,
@@ -232,24 +305,6 @@ func resolveWindow(
 	}
 
 	if hasStart || hasEnd {
-		if hasSince {
-			delta := uint64(sinceDur)
-			if hasEnd {
-				startNs = saturatingSubNs(endNs, delta)
-				startStr = strconv.FormatUint(startNs, 10)
-				hasStart = true
-			} else if hasStart {
-				if startNs > math.MaxUint64-delta {
-					return resolvedWindow{}, fmt.Errorf("startTime plus since exceeds supported nanosecond range")
-				}
-				endNs = startNs + delta
-				endStr = strconv.FormatUint(endNs, 10)
-				hasEnd = true
-			}
-		}
-		if hasStart && hasEnd && startNs > endNs {
-			return resolvedWindow{}, fmt.Errorf("endTime must be greater than or equal to startTime")
-		}
 		return resolvedWindow{
 			StartStr:    startStr,
 			EndStr:      endStr,
@@ -269,7 +324,7 @@ func resolveWindow(
 	sinceLabel := "1h"
 	if hasSince {
 		effectiveSince = sinceDur
-		sinceLabel = strings.TrimSpace(in.Since)
+		sinceLabel = norm.sinceLabel
 	}
 
 	// Minimal test mocks without query support fall back to unbounded on the default 1h window.

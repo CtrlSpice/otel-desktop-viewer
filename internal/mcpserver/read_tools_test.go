@@ -47,6 +47,9 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 			stubKey("searchTraceSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                     tracesJSON,
 			stubKey("searchMetricSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                    metricsJSON,
 			stubKey("searchEvalRunSummaries", map[string]any{"startTime": "1700000000000000000", "endTime": "1700000600000000000", "limit": 10}):                                                   evalsJSON,
+			stubKey("searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 50}):                                                                                         tracesJSON,
+			stubKey("searchMetricSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 50}):                                                                                        metricsJSON,
+			stubKey("searchEvalRunSummaries", map[string]any{"startTime": nil, "endTime": nil, "limit": 50}):                                                                                       evalsJSON,
 		},
 	}
 
@@ -117,8 +120,8 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 		{name: "bad startTime", args: map[string]any{"startTime": "not-a-time"}, want: "startTime:"},
 		{name: "bad endTime", args: map[string]any{"endTime": "yesterday"}, want: "endTime:"},
 		{name: "start after end", args: map[string]any{"startTime": "2026-10-02T09:00:00Z", "endTime": "2026-10-02T08:00:00Z"}, want: "endTime must be greater than or equal to startTime"},
-		{name: "limit too low", args: map[string]any{"limit": 0}, want: "limit must be between 1 and 50"},
-		{name: "limit too high", args: map[string]any{"limit": 51}, want: "limit must be between 1 and 50"},
+		{name: "limit too low", args: map[string]any{"limit": 0}, want: "limit must be between 1 and 200"},
+		{name: "limit too high", args: map[string]any{"limit": 201}, want: "limit must be between 1 and 200"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,6 +130,11 @@ func TestDiscoverTelemetryAllSectionsAndFilters(t *testing.T) {
 			assert.Contains(t, textFromCallResult(t, res), tc.want)
 		})
 	}
+
+	// Overview clamps high limit (e.g. 120) sub-section queries to 50 so overview stays compact.
+	clampedOverview := handleDiscoverTelemetry(ctx, ds, mustJSON(t, map[string]any{"limit": 120}), true)
+	assert.False(t, clampedOverview.IsError)
+	assert.Contains(t, textFromCallResult(t, clampedOverview), "POST /checkout")
 }
 
 func TestDiscoverTelemetryErrorTraces(t *testing.T) {

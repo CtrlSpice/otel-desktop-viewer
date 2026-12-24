@@ -163,7 +163,7 @@
 		-- Non-finite doubles remain in the datapoint response but not arithmetic.
 		scalar_sequence as (
 			select d.series_id, d.id, d.timestamp, d.tz_shift,
-				d.metric_type, d.is_monotonic,
+				d.metric_type, d.aggregation_temporality, d.is_monotonic,
 				d.double_value, d.int_value,
 				coalesce(d.double_value, d.int_value) as value,
 				case
@@ -213,7 +213,7 @@
 				case
 					when (int_value is null and double_value is null)
 					  or (prev_int_value is null and prev_double_value is null) then null
-					when metric_type = 'Sum' and is_monotonic then case
+					when metric_type = 'Sum' and aggregation_temporality = 2 and is_monotonic then case
 					when int_value is not null and prev_int_value is not null
 						then int_value < prev_int_value
 					when double_value is not null and prev_double_value is not null
@@ -372,7 +372,16 @@
 					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)
 						then sum(b.delta order by b.timestamp, b.id)
 				end as increase,
-				sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9) as rate,
+				case
+					when (select span_ns is null or span_ns <= 1 from reduction_span)
+						then null
+					when (select metric_type = 'Sum' and aggregation_temporality = 1 from selected_metric)
+						then sum(b.value order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)
+						then sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+					when (select metric_type <> 'Sum' from selected_metric)
+						then sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+				end as rate,
 				-- Mark any cumulative-counter reset within the bucket.
 				coalesce(bool_or(b.is_reset), false) as has_reset
 			from scalar_view_spine sp

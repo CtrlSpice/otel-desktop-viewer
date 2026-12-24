@@ -12,6 +12,27 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func formatMetricSummaryTable(result queryResult, limit *int, maxBytes int) string {
+	return formatMetricTable(result, maxBytes, func(shown int) string {
+		if limit != nil && *limit >= maxDatapointsLimit {
+			return fmt.Sprintf("[%d rows shown (max limit %d). Narrow with where or use a coarser step.]\n", shown, maxDatapointsLimit)
+		}
+		return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow with where to see more.]\n", shown, maxDatapointsLimit)
+	}, "Narrow with where or lower limit.")
+}
+
+func formatCrossServiceGroupsTable(result queryResult, limit *int, hitGroupCeiling, cappedByLimit bool, maxBytes int) string {
+	return formatMetricTable(result, maxBytes, func(shown int) string {
+		if !cappedByLimit && hitGroupCeiling {
+			return fmt.Sprintf("[%d rows shown (capped at %d groups). Narrow with where or serviceName, or use query_telemetry for higher-cardinality groupings.]\n", shown, maxMCPMetricGroups)
+		}
+		if limit != nil && *limit >= maxDatapointsLimit {
+			return fmt.Sprintf("[%d rows shown (max limit %d). Narrow with where, serviceName, or a coarser step.]\n", shown, maxDatapointsLimit)
+		}
+		return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow with where to see more.]\n", shown, maxDatapointsLimit)
+	}, "Narrow with where or lower limit.")
+}
+
 func runMCPCrossServiceMetric(
 	ctx context.Context,
 	ds DataSource,
@@ -22,6 +43,7 @@ func runMCPCrossServiceMetric(
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	whereMap := viewerquery.MetricWhereMap(whereSpecs)
@@ -108,6 +130,13 @@ func runMCPCrossServiceMetric(
 		}
 	}
 
+	cappedByLimit := false
+	if limit != nil && len(rows) > *limit {
+		rows = rows[:*limit]
+		cappedByLimit = true
+	}
+	truncated := resp.Truncated || cappedByLimit
+
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
 		b.WriteString(winLine)
@@ -116,7 +145,7 @@ func runMCPCrossServiceMetric(
 	fmt.Fprintf(&b, "%s | services: %s\n\nGROUPS\n",
 		formatMetricHeaderLine(resp.Name, resp.MetricType, resp.AggregationTemporality, resp.Unit),
 		strings.Join(resp.Services, ", "))
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: resp.Truncated}, maxBytes))
+	b.WriteString(formatCrossServiceGroupsTable(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, resp.Truncated, cappedByLimit, maxBytes))
 	if len(resp.Totals) > 0 {
 		b.WriteString("\n\nFLEET TOTAL\n")
 		tCols := []queryColumn{{Name: "bucketStart"}, {Name: "sum"}, {Name: "avgOfAvgs"}, {Name: "sumOfAvgs"}, {Name: "increase"}, {Name: "rate"}, {Name: "count"}}
@@ -212,21 +241,27 @@ func runMCPMetricSummary(
 	ctx context.Context,
 	ds DataSource,
 	metricRef, seriesRef string,
+	preloadedCatalog *mcpMetricCatalog,
 	whereSpecs []whereSpec,
 	groupBy []string,
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	var matchedSeriesRefs []string
 	var selectedOnly bool
 	var catalog mcpMetricCatalog
 	if len(whereSpecs) > 0 || len(groupBy) > 0 {
-		var err error
-		catalog, _, err = fetchMCPMetricCatalog(ctx, ds, metricRef)
-		if err != nil {
-			return toolError(fmt.Sprintf("get_metric failed loading series: %v", err))
+		if preloadedCatalog != nil && preloadedCatalog.MetricRef == metricRef {
+			catalog = *preloadedCatalog
+		} else {
+			var err error
+			catalog, _, err = fetchMCPMetricCatalog(ctx, ds, metricRef)
+			if err != nil {
+				return toolError(fmt.Sprintf("get_metric failed loading series: %v", err))
+			}
 		}
 		selected := make([]mcpMetricCatalogEntry, 0, len(catalog.Series))
 		for _, entry := range catalog.Series {
@@ -239,7 +274,7 @@ func runMCPMetricSummary(
 		}
 		selectedOnly = len(selected) < len(catalog.Series)
 		if len(groupBy) > 0 {
-			return runMCPGroupedMetricAggregate(ctx, ds, catalog, selected, groupBy, win, buckets, quantiles, maxBytes)
+			return runMCPGroupedMetricAggregate(ctx, ds, catalog, selected, groupBy, win, buckets, quantiles, limit, maxBytes)
 		}
 		for _, entry := range selected {
 			matchedSeriesRefs = append(matchedSeriesRefs, entry.SeriesRef)
@@ -340,14 +375,18 @@ func runMCPMetricSummary(
 	}
 	if len(doc.Timeseries) > 0 {
 		b.WriteString("\n\nSERIES\n")
-		limit := min(len(doc.Timeseries), 10)
+		seriesCap := 10
+		if limit != nil {
+			seriesCap = *limit
+		}
+		shown := min(len(doc.Timeseries), seriesCap)
 		sCols := []queryColumn{{Name: "seriesRef"}, {Name: "min"}, {Name: "avg"}, {Name: "max"}, {Name: "sum"}, {Name: "maxRate"}}
-		sRows := make([][]any, 0, limit)
-		for i := range limit {
+		sRows := make([][]any, 0, shown)
+		for i := range shown {
 			ts := doc.Timeseries[i]
 			sRows = append(sRows, []any{ts.SeriesRef, ts.Stats["min"], ts.Stats["avg"], ts.Stats["max"], ts.Stats["sum"], ts.RateStats["max"]})
 		}
-		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: sCols, Rows: sRows}, maxBytes))
+		b.WriteString(formatMetricSummaryTable(queryResult{Columns: sCols, Rows: sRows, Truncated: len(doc.Timeseries) > shown}, limit, maxBytes))
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
@@ -361,6 +400,7 @@ func runMCPGroupedMetricAggregate(
 	win resolvedWindow,
 	buckets int64,
 	quantiles []float64,
+	limit *int,
 	maxBytes int,
 ) *mcp.CallToolResult {
 	groups, count, err := viewerquery.GroupMetricSeriesWithResource(selected, catalog.ResourceAttrs, groupBy, true, maxMCPMetricGroups)
@@ -434,13 +474,19 @@ func runMCPGroupedMetricAggregate(
 		}
 	}
 
+	truncated := false
+	if limit != nil && len(rows) > *limit {
+		rows = rows[:*limit]
+		truncated = true
+	}
+
 	var b strings.Builder
 	if winLine := formatWindowLine(win); winLine != "" {
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
 	fmt.Fprintf(&b, "GROUPED AGGREGATE (by %s) | %s\n", strings.Join(groupBy, ", "), catalog.Name)
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows}, maxBytes))
+	b.WriteString(formatMetricSummaryTable(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, maxBytes))
 	if len(groups) > 0 {
 		var absentKeys []string
 		for idx, key := range groupBy {
