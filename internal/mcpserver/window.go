@@ -100,7 +100,7 @@ func parseMCPDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-func parseAnchor(raw string) (base string, offset time.Duration, err error) {
+func parseAnchor(raw string) (base string, offset time.Duration, canonical string, err error) {
 	trimmed := strings.TrimSpace(raw)
 	switch {
 	case strings.EqualFold(trimmed, "now"):
@@ -114,9 +114,14 @@ func parseAnchor(raw string) (base string, offset time.Duration, err error) {
 	}
 	spec, err := viewerquery.ParseAnchor(trimmed, parseMCPDuration, true)
 	if err != nil {
-		return "", 0, fmt.Errorf("invalid anchor %q: %v", raw, err)
+		return "", 0, "", fmt.Errorf("invalid anchor %q: %v (or pass an RFC3339 or Unix-ns timestamp)", raw, err)
 	}
-	return spec.Base, spec.Offset, nil
+	canonical = spec.Base
+	if spec.Offset > 0 {
+		offsetPart := strings.TrimSpace(trimmed[len(spec.Base)+1:])
+		canonical = spec.Base + "-" + offsetPart
+	}
+	return spec.Base, spec.Offset, canonical, nil
 }
 
 func exactTimeUnixNano(t time.Time) uint64 {
@@ -185,15 +190,11 @@ func normalizeTimeWindowInput(in timeWindowInput) (normalizedTimeWindowInput, er
 		out.sinceLabel = rawSince
 	}
 	if out.hasAnchor {
-		base, offset, aErr := parseAnchor(rawAnchor)
+		base, offset, canonical, aErr := parseAnchor(rawAnchor)
 		if aErr == nil {
 			out.anchorBase = base
 			out.anchorOffset = offset
-			if offset == 0 {
-				out.anchorRaw = base
-			} else {
-				out.anchorRaw = rawAnchor
-			}
+			out.anchorRaw = canonical
 		} else {
 			tsStr, tsNs, tsErr := normalizeTimestampBound(rawAnchor)
 			if tsErr != nil {
@@ -205,6 +206,11 @@ func normalizeTimeWindowInput(in timeWindowInput) (normalizedTimeWindowInput, er
 				out.endStr = tsStr
 				out.endNs = tsNs
 				out.hasAnchor = false
+				if !out.hasSince {
+					out.hasSince = true
+					out.sinceDur = time.Hour
+					out.sinceLabel = "1h"
+				}
 			case out.hasEnd && tsNs == out.endNs:
 				out.hasAnchor = false
 			case out.hasEnd:
@@ -215,14 +221,34 @@ func normalizeTimeWindowInput(in timeWindowInput) (normalizedTimeWindowInput, er
 		}
 	}
 
+	if out.allTime && !out.hasStart && !out.hasEnd && !out.hasSince && out.hasAnchor && out.anchorOffset == 0 {
+		out.hasAnchor = false
+		out.hasNarrowing = false
+	}
+
 	if out.hasSince && out.hasStart && out.hasEnd {
 		return out, fmt.Errorf("since cannot be combined with both startTime and endTime")
 	}
 	if out.hasAnchor && (out.hasStart || out.hasEnd) {
-		if out.hasStart && out.hasEnd && !out.hasSince && out.anchorOffset == 0 {
+		if out.anchorOffset == 0 && ((out.hasStart && out.hasEnd && !out.hasSince) || (out.hasSince && (out.hasStart != out.hasEnd))) {
 			out.hasAnchor = false
 		} else {
 			return out, fmt.Errorf("anchor cannot be combined with startTime or endTime")
+		}
+	}
+	if (out.hasStart || out.hasEnd) && out.hasSince {
+		delta := uint64(out.sinceDur)
+		if out.hasEnd {
+			out.startNs = saturatingSubNs(out.endNs, delta)
+			out.startStr = strconv.FormatUint(out.startNs, 10)
+			out.hasStart = true
+		} else if out.hasStart {
+			if out.startNs > math.MaxUint64-delta {
+				return out, fmt.Errorf("startTime plus since exceeds supported nanosecond range")
+			}
+			out.endNs = out.startNs + delta
+			out.endStr = strconv.FormatUint(out.endNs, 10)
+			out.hasEnd = true
 		}
 	}
 	if out.hasStart && out.hasEnd && out.startNs > out.endNs {
@@ -279,24 +305,6 @@ func resolveWindow(
 	}
 
 	if hasStart || hasEnd {
-		if hasSince {
-			delta := uint64(sinceDur)
-			if hasEnd {
-				startNs = saturatingSubNs(endNs, delta)
-				startStr = strconv.FormatUint(startNs, 10)
-				hasStart = true
-			} else if hasStart {
-				if startNs > math.MaxUint64-delta {
-					return resolvedWindow{}, fmt.Errorf("startTime plus since exceeds supported nanosecond range")
-				}
-				endNs = startNs + delta
-				endStr = strconv.FormatUint(endNs, 10)
-				hasEnd = true
-			}
-		}
-		if hasStart && hasEnd && startNs > endNs {
-			return resolvedWindow{}, fmt.Errorf("endTime must be greater than or equal to startTime")
-		}
 		return resolvedWindow{
 			StartStr:    startStr,
 			EndStr:      endStr,

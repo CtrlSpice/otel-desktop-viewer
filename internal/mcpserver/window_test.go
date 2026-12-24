@@ -39,11 +39,15 @@ func TestResolveWindowAndFormatLine(t *testing.T) {
 		assert.Equal(t, "Window: 2026-10-19T23:00:00Z..2026-10-20T00:00:00Z (1h at latest, stored from 2026-10-19T16:00:00Z, pass allTime: true for all)", formatWindowLine(w))
 	})
 
-	t.Run("shifted latest-1h with since 5m", func(t *testing.T) {
+	t.Run("shifted latest-1h with since 5m and canonical casing", func(t *testing.T) {
 		w, err := resolveWindow(ctx, ds, timeWindowInput{Anchor: "latest-1h", Since: "5m"}, scopeMetrics, false, now)
 		require.NoError(t, err)
 		assert.False(t, w.IsDefault1h)
 		assert.Equal(t, "Window: 2026-10-19T22:55:00Z..2026-10-19T23:00:00Z (5m at latest-1h)", formatWindowLine(w))
+
+		wUpper, err := resolveWindow(ctx, ds, timeWindowInput{Anchor: " LATEST-1h ", Since: "5m"}, scopeMetrics, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T22:55:00Z..2026-10-19T23:00:00Z (5m at latest-1h)", formatWindowLine(wUpper))
 	})
 
 	t.Run("allTime returns all stored bounds", func(t *testing.T) {
@@ -77,6 +81,34 @@ func TestResolveWindowAndFormatLine(t *testing.T) {
 		assert.Equal(t, "Window: 2026-10-19T18:00:00Z..2026-10-19T19:00:00Z", formatWindowLine(w))
 
 		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			AllTime: true,
+			Anchor:  "latest",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.False(t, w.HasStart)
+		assert.False(t, w.HasEnd)
+		assert.Equal(t, "Window: 2026-10-19T16:00:00Z..2026-10-20T00:00:00Z (all stored)", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			AllTime: true,
+			Anchor:  " NOW ",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.False(t, w.HasStart)
+		assert.False(t, w.HasEnd)
+		assert.Equal(t, "Window: 2026-10-19T16:00:00Z..2026-10-20T00:00:00Z (all stored)", formatWindowLine(w))
+
+		hasNarrowingBaseAnchor, err := validateTimeWindowInputSyntax(timeWindowInput{AllTime: true, Anchor: "latest"})
+		require.NoError(t, err)
+		assert.False(t, hasNarrowingBaseAnchor)
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			Anchor: "2026-10-20T00:00:00Z",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T23:00:00Z..2026-10-20T00:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
 			Anchor: "2026-10-20T00:00:00Z",
 			Since:  "12h",
 		}, scopeAll, false, now)
@@ -90,6 +122,22 @@ func TestResolveWindowAndFormatLine(t *testing.T) {
 		}, scopeAll, false, now)
 		require.NoError(t, err)
 		assert.Equal(t, "Window: 2026-10-19T23:00:00Z..2026-10-20T00:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			EndTime: "2026-10-20T00:00:00Z",
+			Since:   "2h",
+			Anchor:  "latest",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T22:00:00Z..2026-10-20T00:00:00Z", formatWindowLine(w))
+
+		w, err = resolveWindow(ctx, ds, timeWindowInput{
+			StartTime: "2026-10-19T18:00:00Z",
+			Since:     "2h",
+			Anchor:    "NOW",
+		}, scopeAll, false, now)
+		require.NoError(t, err)
+		assert.Equal(t, "Window: 2026-10-19T18:00:00Z..2026-10-19T20:00:00Z", formatWindowLine(w))
 
 		hasNarrowing, err := validateTimeWindowInputSyntax(timeWindowInput{AllTime: true, Since: "15m"})
 		require.NoError(t, err)
@@ -119,6 +167,16 @@ func TestResolveWindowAndFormatLine(t *testing.T) {
 			Anchor:    "2026-10-19T19:00:00Z",
 		}, scopeAll, false, now)
 		assert.ErrorContains(t, err, "cannot be combined with startTime")
+		_, err = resolveWindow(ctx, ds, timeWindowInput{Anchor: "bogus-anchor"}, scopeAll, false, now)
+		assert.ErrorContains(t, err, "RFC3339 or Unix-ns timestamp")
+
+		overflowIn := timeWindowInput{StartTime: "18446744073709551615", Since: "1h"}
+		_, syntaxErr := validateTimeWindowInputSyntax(overflowIn)
+		_, resolveErr := resolveWindow(ctx, ds, overflowIn, scopeAll, false, now)
+		require.Error(t, syntaxErr)
+		require.Error(t, resolveErr)
+		assert.ErrorContains(t, syntaxErr, "exceeds supported nanosecond range")
+		assert.Equal(t, syntaxErr.Error(), resolveErr.Error())
 	})
 }
 
@@ -148,7 +206,7 @@ func TestDiscoverTelemetryKinds(t *testing.T) {
 					"options": map[string]any{
 						"kind":            "connections",
 						"serviceIdentity": svcRef,
-						"limit":           150,
+						"limit":           151,
 						"offset":          uint64(0),
 					},
 				}): json.RawMessage(`{
@@ -164,7 +222,7 @@ func TestDiscoverTelemetryKinds(t *testing.T) {
 					"options": map[string]any{
 						"kind":            "connections",
 						"serviceIdentity": svcRef,
-						"limit":           10,
+						"limit":           11,
 						"offset":          uint64(0),
 					},
 				}): json.RawMessage(`{
@@ -244,4 +302,153 @@ func TestDiscoverTelemetryKinds(t *testing.T) {
 	missingKey := handleDiscoverTelemetry(ctx, ds, json.RawMessage(`{"kind":"attributeValues"}`), false)
 	assert.True(t, missingKey.IsError)
 	assert.Contains(t, textFromCallResult(t, missingKey), "attributeKey is required")
+}
+
+func TestDiscoverTelemetryTruncationFooters(t *testing.T) {
+	ctx := context.Background()
+	const svcRefA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const svcRefB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+	var manyServices [][]any
+	var manyConnRows [][]any
+	var manyKeyRows [][]any
+	var manyValRows [][]any
+	for i := range 201 {
+		id := svcRefA
+		targetID := svcRefB + "-" + time.Duration(i).String()
+		name := "svc-a"
+		if i > 0 {
+			id = targetID
+			name = "svc-b-" + time.Duration(i).String()
+		}
+		manyServices = append(manyServices, []any{map[string]any{
+			"serviceIdentity": id,
+			"serviceName":     name,
+			"traceCount":      10,
+			"spanCount":       20,
+		}})
+		manyConnRows = append(manyConnRows, []any{map[string]any{
+			"source":         map[string]any{"serviceIdentity": svcRefA, "serviceName": "svc-a"},
+			"target":         map[string]any{"serviceIdentity": targetID, "serviceName": name},
+			"spanCount":      10,
+			"traceCount":     5,
+			"errorSpanCount": 0,
+		}})
+		manyKeyRows = append(manyKeyRows, []any{map[string]any{
+			"key":     "attr." + name,
+			"kind":    "string",
+			"foundOn": []map[string]string{{"signal": "traces", "ownerType": "span"}},
+		}})
+		manyValRows = append(manyValRows, []any{map[string]any{
+			"value":             map[string]any{"kind": "string", "value": name},
+			"count":             5,
+			"relativeFrequency": 0.01,
+		}})
+	}
+
+	ds := &dynamicQueryDataSource{
+		stubDataSource: stubDataSource{
+			rpc: map[string]json.RawMessage{
+				stubKey("discoverTelemetry", map[string]any{
+					"options": map[string]any{
+						"kind":            "connections",
+						"serviceIdentity": svcRefA,
+						"limit":           2,
+						"offset":          uint64(0),
+					},
+				}): mustJSON(t, map[string]any{"rows": manyConnRows[:2]}),
+				stubKey("discoverTelemetry", map[string]any{
+					"options": map[string]any{
+						"kind":            "connections",
+						"serviceIdentity": svcRefA,
+						"limit":           201,
+						"offset":          uint64(0),
+					},
+				}): mustJSON(t, map[string]any{"rows": manyConnRows}),
+			},
+		},
+		onQuery: func(sql string, limit uint64) (json.RawMessage, error) {
+			switch {
+			case strings.Contains(sql, "spans_min"):
+				return mustJSON(t, map[string]any{
+					"columns": []queryColumn{
+						{Name: "spans_min", Type: "VARCHAR"}, {Name: "spans_max", Type: "VARCHAR"},
+						{Name: "logs_min", Type: "VARCHAR"}, {Name: "logs_max", Type: "VARCHAR"},
+						{Name: "metrics_min", Type: "VARCHAR"}, {Name: "metrics_max", Type: "VARCHAR"},
+					},
+					"rows":      [][]any{{nil, nil, nil, nil, nil, nil}},
+					"truncated": false,
+				}), nil
+			case strings.Contains(sql, "serviceIdentity"):
+				rows := manyServices
+				if int(limit) < len(rows) {
+					rows = rows[:limit]
+				}
+				return mustJSON(t, map[string]any{
+					"columns":   []queryColumn{{Name: "entry", Type: "JSON"}},
+					"rows":      rows,
+					"truncated": false,
+				}), nil
+			case strings.Contains(sql, "relativeFrequency"):
+				rows := manyValRows
+				if int(limit) < len(rows) {
+					rows = rows[:limit]
+				}
+				return mustJSON(t, map[string]any{
+					"columns":   []queryColumn{{Name: "entry", Type: "JSON"}},
+					"rows":      rows,
+					"truncated": false,
+				}), nil
+			default:
+				rows := manyKeyRows
+				if int(limit) < len(rows) {
+					rows = rows[:limit]
+				}
+				return mustJSON(t, map[string]any{
+					"columns":   []queryColumn{{Name: "entry", Type: "JSON"}},
+					"rows":      rows,
+					"truncated": false,
+				}), nil
+			}
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		raw1 string
+		rawM string
+	}{
+		{
+			name: "services",
+			raw1: `{"kind":"services","limit":1,"allTime":true}`,
+			rawM: `{"kind":"services","limit":200,"allTime":true}`,
+		},
+		{
+			name: "connections",
+			raw1: `{"kind":"connections","serviceName":"svc-a","limit":1,"allTime":true}`,
+			rawM: `{"kind":"connections","serviceName":"svc-a","limit":200,"allTime":true}`,
+		},
+		{
+			name: "attributeKeys",
+			raw1: `{"kind":"attributeKeys","signals":["traces"],"limit":1,"allTime":true}`,
+			rawM: `{"kind":"attributeKeys","signals":["traces"],"limit":200,"allTime":true}`,
+		},
+		{
+			name: "attributeValues",
+			raw1: `{"kind":"attributeValues","attributeKey":"http.method","signals":["traces"],"limit":1,"allTime":true}`,
+			rawM: `{"kind":"attributeValues","attributeKey":"http.method","signals":["traces"],"limit":200,"allTime":true}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res1 := handleDiscoverTelemetry(ctx, ds, json.RawMessage(tc.raw1), false)
+			require.False(t, res1.IsError)
+			text1 := textFromCallResult(t, res1)
+			assert.Contains(t, text1, "Pass a higher limit (up to 200)")
+
+			resMax := handleDiscoverTelemetry(ctx, ds, json.RawMessage(tc.rawM), false)
+			require.False(t, resMax.IsError)
+			textMax := textFromCallResult(t, resMax)
+			assert.Contains(t, textMax, "(max limit 200)")
+			assert.NotContains(t, textMax, "Pass a higher limit")
+		})
+	}
 }

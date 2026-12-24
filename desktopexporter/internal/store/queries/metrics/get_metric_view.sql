@@ -373,6 +373,8 @@
 						then sum(b.delta order by b.timestamp, b.id)
 				end as increase,
 				case
+					when (select span_ns is null or span_ns <= 1 from reduction_span)
+						then null
 					when (select metric_type = 'Sum' and aggregation_temporality = 1 from selected_metric)
 						then sum(b.value order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
 					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)

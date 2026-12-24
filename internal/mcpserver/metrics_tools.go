@@ -215,8 +215,9 @@ func (missingMetricIdentifierError) Error() string {
 }
 
 func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) {
-	if len(bytes.TrimSpace(rawArgs)) == 0 {
-		return nil, fmt.Errorf("invalid get_metric arguments: empty input. Hint: %s", getMetricArgsHint)
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, missingMetricIdentifierError{}
 	}
 	var args struct {
 		Name        string    `json:"name"`
@@ -232,7 +233,7 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 		Limit       *int      `json:"limit"`
 		timeWindowInput
 	}
-	if err := decodeStrictJSON(rawArgs, &args); err != nil {
+	if err := decodeStrictJSON(trimmed, &args); err != nil {
 		return nil, fmt.Errorf("invalid get_metric arguments: %v. Hint: %s", err, getMetricArgsHint)
 	}
 	if args.Limit != nil && (*args.Limit < 1 || *args.Limit > maxDatapointsLimit) {
@@ -478,8 +479,14 @@ func formatMissingMetricIdentifierError(ctx context.Context, ds DataSource) stri
 }
 
 func resolveMetricIDFromSeriesRef(ctx context.Context, ds DataSource, seriesRef string) (string, error) {
-	sqlText := "select distinct metric_id::varchar from metric_series where id = " + sqlStringLiteral(seriesRef) + "::uuid"
-	raw, err := ds.CallRPC(ctx, "query", map[string]any{
+	normSeries, err := normalizeUUIDID(seriesRef)
+	if err != nil {
+		return "", fmt.Errorf("seriesRef: %v", err)
+	}
+	qCtx, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
+	defer cancel()
+	sqlText := "select distinct metric_id::varchar from metric_series where id = " + sqlStringLiteral(normSeries) + "::uuid order by metric_id asc"
+	raw, err := ds.CallRPC(qCtx, "query", map[string]any{
 		"sql":   sqlText,
 		"limit": uint64(2),
 	})
@@ -491,16 +498,22 @@ func resolveMetricIDFromSeriesRef(ctx context.Context, ds DataSource, seriesRef 
 		return "", fmt.Errorf("decode seriesRef lookup: %v", err)
 	}
 	if len(res.Rows) == 0 || len(res.Rows[0]) == 0 {
-		return "", fmt.Errorf("seriesRef %q not found. Call get_metric with mode \"metadata\" or search_metrics to list available series.", seriesRef)
+		return "", fmt.Errorf("seriesRef %q not found. Call get_metric with mode \"metadata\" or search_metrics to list available series.", normSeries)
+	}
+	if len(res.Rows) > 1 {
+		return "", fmt.Errorf("seriesRef %q matched multiple metrics. Pass metricRef explicitly.", normSeries)
 	}
 	metricID := strings.TrimSpace(formatQueryValue(res.Rows[0][0]))
 	if metricID == "" {
-		return "", fmt.Errorf("seriesRef %q not found. Call get_metric with mode \"metadata\" or search_metrics to list available series.", seriesRef)
+		return "", fmt.Errorf("seriesRef %q not found. Call get_metric with mode \"metadata\" or search_metrics to list available series.", normSeries)
+	}
+	if normMetric, mErr := normalizeUUIDID(metricID); mErr == nil {
+		metricID = normMetric
 	}
 	return metricID, nil
 }
 
-func validateMetricRefDescriptor(catalog mcpMetricCatalog, ref, wantName, wantService string) error {
+func validateMetricRefDescriptor(catalog mcpMetricCatalog, ref, seriesRef string, callerHadMetricRef bool, wantName, wantService string) error {
 	actualName := strings.TrimSpace(catalog.Name)
 	actualSvc := strings.TrimSpace(catalog.ServiceName)
 	svcDesc := fmt.Sprintf("service %q", actualSvc)
@@ -508,11 +521,19 @@ func validateMetricRefDescriptor(catalog mcpMetricCatalog, ref, wantName, wantSe
 		svcDesc = "an unnamed service"
 	}
 	displayName := firstNonEmpty(actualName, "(unnamed)")
-	if wantName != "" && wantName != actualName {
-		return fmt.Errorf("metricRef %s belongs to metric %q on %s (got name %q). Omit metricRef for cross-service rollups or other metrics.", ref, displayName, svcDesc, wantName)
+	subject := fmt.Sprintf("metricRef %s", ref)
+	nameGuidance := "Omit metricRef for cross-service rollups or other metrics."
+	svcGuidance := "Omit metricRef for cross-service rollups or other services."
+	if !callerHadMetricRef && seriesRef != "" {
+		subject = fmt.Sprintf("seriesRef %s (metricRef %s)", seriesRef, ref)
+		nameGuidance = "Pass a seriesRef from the target metric or omit seriesRef."
+		svcGuidance = "Pass a seriesRef from the target service or omit seriesRef for cross-service rollups."
 	}
-	if wantService != "" && !strings.EqualFold(strings.TrimSpace(wantService), actualSvc) {
-		return fmt.Errorf("metricRef %s belongs to metric %q on %s (got serviceName %q). Omit metricRef for cross-service rollups or other services.", ref, displayName, svcDesc, wantService)
+	if wantName != "" && wantName != actualName {
+		return fmt.Errorf("%s belongs to metric %q on %s (got name %q). %s", subject, displayName, svcDesc, wantName, nameGuidance)
+	}
+	if wantService != "" && strings.TrimSpace(wantService) != actualSvc {
+		return fmt.Errorf("%s belongs to metric %q on %s (got serviceName %q). %s", subject, displayName, svcDesc, wantService, svcGuidance)
 	}
 	return nil
 }
@@ -566,24 +587,30 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 	name := req.metricName()
 	serviceName := req.metricService()
 	seriesRef := req.metricSeriesRef()
+	callerHadMetricRef := ref != ""
 
 	var preloadedCatalog *mcpMetricCatalog
-	if ref == "" && name == "" && seriesRef != "" {
+	var preloadedRaw json.RawMessage
+	if seriesRef != "" {
 		resolvedRef, sErr := resolveMetricIDFromSeriesRef(ctx, ds, seriesRef)
 		if sErr != nil {
 			return toolError(sErr.Error())
 		}
+		if ref != "" && ref != resolvedRef {
+			return toolError(fmt.Sprintf("seriesRef %s belongs to metricRef %s, not %s.", seriesRef, resolvedRef, ref))
+		}
 		ref = resolvedRef
 	}
 	if ref != "" && (name != "" || serviceName != "") {
-		cat, _, cErr := fetchMCPMetricCatalog(ctx, ds, ref)
+		cat, rawCat, cErr := fetchMCPMetricCatalog(ctx, ds, ref)
 		if cErr != nil {
 			return toolError(fmt.Sprintf("get_metric failed: %v", cErr))
 		}
-		if mErr := validateMetricRefDescriptor(cat, ref, name, serviceName); mErr != nil {
+		if mErr := validateMetricRefDescriptor(cat, ref, seriesRef, callerHadMetricRef, name, serviceName); mErr != nil {
 			return toolError(mErr.Error())
 		}
 		preloadedCatalog = &cat
+		preloadedRaw = rawCat
 	}
 
 	const maxDescriptorMatches = 25
@@ -624,7 +651,11 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 			}
 			ref = matches[0].MetricRef
 		}
-		return runMCPMetricMetadataCatalog(ctx, ds, ref, r.HasTimeFilter, r.Limit, maxBytes)
+		var rawForRef json.RawMessage
+		if preloadedCatalog != nil && preloadedCatalog.MetricRef == ref {
+			rawForRef = preloadedRaw
+		}
+		return runMCPMetricMetadataCatalog(ctx, ds, ref, rawForRef, r.HasTimeFilter, r.Limit, maxBytes)
 
 	case metricDatapointsRequest:
 		win, err := resolveWindow(ctx, ds, r.Window, scopeMetrics, true, time.Now())
@@ -683,7 +714,7 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 			}
 			ref = matches[0].MetricRef
 		}
-		return runMCPMetricSummary(ctx, ds, ref, r.SeriesRef, r.Where, r.GroupBy, win, buckets, r.Quantiles, r.Limit, maxBytes)
+		return runMCPMetricSummary(ctx, ds, ref, r.SeriesRef, preloadedCatalog, r.Where, r.GroupBy, win, buckets, r.Quantiles, r.Limit, maxBytes)
 
 	default:
 		return toolError("unsupported get_metric request type")
@@ -810,9 +841,9 @@ func fetchMCPMetricCatalog(ctx context.Context, ds DataSource, metricRef string)
 	}
 	slices.Sort(keys)
 	return mcpMetricCatalog{
-		MetricRef:     doc.MetricRef,
+		MetricRef:     firstNonEmpty(doc.MetricRef, metricRef),
 		Name:          doc.Name,
-		ServiceName:   firstNonEmpty(doc.ServiceName, resAttrs["service.name"], resAttrs["service"]),
+		ServiceName:   firstNonEmpty(doc.ServiceName, resAttrs["service.name"]),
 		MetricType:    doc.MetricType,
 		Unit:          doc.Unit,
 		Series:        entries,
@@ -831,10 +862,38 @@ func matchMCPMetricWhere(entry mcpMetricCatalogEntry, resAttrs, scopeAttrs map[s
 	return true
 }
 
-func runMCPMetricMetadataCatalog(ctx context.Context, ds DataSource, metricRef string, hasTimeFilter bool, limit *int, maxBytes int) *mcp.CallToolResult {
-	_, raw, err := fetchMCPMetricCatalog(ctx, ds, metricRef)
-	if err != nil {
-		return toolError(fmt.Sprintf("get_metric metadata failed: %v", err))
+func formatMetricMetadataTable(result queryResult, limit *int, multiService bool, maxBytes int) string {
+	return formatMetricTable(result, maxBytes, func(shown int) string {
+		if limit != nil && *limit >= maxDatapointsLimit {
+			if multiService {
+				return fmt.Sprintf("[%d rows shown (max limit %d). Filter by serviceName or use mode \"summary\" with groupBy.]\n", shown, maxDatapointsLimit)
+			}
+			return fmt.Sprintf("[%d rows shown (max limit %d). Use mode \"summary\" with groupBy to aggregate across series.]\n", shown, maxDatapointsLimit)
+		}
+		if multiService {
+			return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or filter by serviceName to see more.]\n", shown, maxDatapointsLimit)
+		}
+		return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) to see more.]\n", shown, maxDatapointsLimit)
+	}, "Lower limit or use mode \"summary\" with groupBy.")
+}
+
+func formatMetricDatapointsTable(result queryResult, limit *int, maxBytes int) string {
+	return formatMetricTable(result, maxBytes, func(shown int) string {
+		if limit != nil && *limit >= maxDatapointsLimit {
+			return fmt.Sprintf("[%d rows shown (max limit %d). Narrow the time window to see specific intervals.]\n", shown, maxDatapointsLimit)
+		}
+		return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow the time window to see more.]\n", shown, maxDatapointsLimit)
+	}, "Narrow the time window or lower limit.")
+}
+
+func runMCPMetricMetadataCatalog(ctx context.Context, ds DataSource, metricRef string, preloadedRaw json.RawMessage, hasTimeFilter bool, limit *int, maxBytes int) *mcp.CallToolResult {
+	raw := preloadedRaw
+	if len(raw) == 0 {
+		var err error
+		_, raw, err = fetchMCPMetricCatalog(ctx, ds, metricRef)
+		if err != nil {
+			return toolError(fmt.Sprintf("get_metric metadata failed: %v", err))
+		}
 	}
 	var doc struct {
 		MetricRef  string `json:"metricRef"`
@@ -875,7 +934,7 @@ func runMCPMetricMetadataCatalog(ctx context.Context, ds DataSource, metricRef s
 		b.WriteString("Note: series metadata spans all stored time.\n")
 	}
 	b.WriteString("\nSERIES\n")
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
+	b.WriteString(formatMetricMetadataTable(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, false, maxBytes))
 	b.WriteString("\n\nTip: omit mode (default summary) and pass groupBy to compute reset-safe rates, increases, or quantiles.")
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
@@ -950,7 +1009,7 @@ func runMCPMultiDescriptorMetadataCatalog(ctx context.Context, ds DataSource, na
 		b.WriteString("Note: series metadata spans all stored time.\n")
 	}
 	b.WriteString("\nSERIES\n")
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: rowsTruncated}, maxBytes))
+	b.WriteString(formatMetricMetadataTable(queryResult{Columns: cols, Rows: rows, Truncated: rowsTruncated}, limit, true, maxBytes))
 	fmt.Fprintf(&b, "\n\nTip: omit mode (default summary) and pass groupBy (e.g. %s) to compute reset-safe rates, increases, or quantiles across all services in one call.", groupExample)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
@@ -1012,7 +1071,7 @@ func runMCPMetricDatapoints(ctx context.Context, ds DataSource, metricRef, serie
 		b.WriteByte('\n')
 	}
 	fmt.Fprintf(&b, "%s | series %s\n\nDATAPOINTS\n", formatMetricHeaderLine(mName, mType, "", mUnit), seriesRef)
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
+	b.WriteString(formatMetricDatapointsTable(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, maxBytes))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
