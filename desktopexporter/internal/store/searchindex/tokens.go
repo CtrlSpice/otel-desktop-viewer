@@ -3,6 +3,7 @@ package searchindex
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,26 +41,43 @@ const (
 // TokenMeta holds the scalar search metadata persisted in search_tokens.
 type TokenMeta = texttokens.TokenMeta
 
-type rootTokenLink struct {
-	signal       uint8
-	rootID       string
-	tokenLocalID uint32
+type tokenRoot struct {
+	signal   uint8
+	rootID   string
+	firstPos int
+	firstLen int
+	multi    bool
+}
+
+type extraRootKey struct {
+	signal uint8
+	rootID string
 }
 
 type tokenStage struct {
-	tokens    []TokenMeta
-	tokenIDs  map[string]uint32
-	postings  []rootTokenLink
-	postSeen  map[rootTokenLink]struct{}
-	tokenSeen map[string]struct{}
-	buf       []string
+	tokens       []TokenMeta
+	tokenIDs     map[string]uint32
+	roots        []tokenRoot
+	rootIDs      [6]map[string]uint32
+	extraRootIDs map[extraRootKey]uint32
+	postings     []uint64
+	postSeen     map[uint64]struct{}
+	tokenSeen    map[string]struct{}
+	buf          []string
+	keyTokenIDs  map[string][]uint32
+	keySeen      map[string]struct{}
+	keyBuf       []string
+	tidSeen      map[uint32]struct{}
+	tidBuf       []uint32
 }
 
 func newTokenStage() *tokenStage {
 	return &tokenStage{
-		tokenIDs:  map[string]uint32{},
-		postSeen:  map[rootTokenLink]struct{}{},
-		tokenSeen: map[string]struct{}{},
+		tokenIDs:    map[string]uint32{},
+		tokenSeen:   map[string]struct{}{},
+		keyTokenIDs: map[string][]uint32{},
+		keySeen:     map[string]struct{}{},
+		tidSeen:     map[uint32]struct{}{},
 	}
 }
 
@@ -83,6 +101,56 @@ func PostingSignalCode(signal, owner string) uint8 {
 	}
 }
 
+func isLowerHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+func isCanonicalLowerUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !isLowerHex(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerHexByte(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9', b >= 'a' && b <= 'f':
+		return b, true
+	case b >= 'A' && b <= 'F':
+		return b + ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
+
+func formatCompactUUID(raw string, dst *[36]byte) bool {
+	if len(raw) != 32 {
+		return false
+	}
+	dst[8], dst[13], dst[18], dst[23] = '-', '-', '-', '-'
+	out := 0
+	for i := 0; i < 32; i++ {
+		if out == 8 || out == 13 || out == 18 || out == 23 {
+			out++
+		}
+		c, ok := lowerHexByte(raw[i])
+		if !ok {
+			return false
+		}
+		dst[out] = c
+		out++
+	}
+	return true
+}
+
 // CanonicalRootUUID extracts and normalizes the canonical hyphenated UUID string
 // for a root or shared context owner from (signal, rootKey, recordKey).
 func CanonicalRootUUID(signal, rootKey, recordKey string) (string, error) {
@@ -92,6 +160,9 @@ func CanonicalRootUUID(signal, rootKey, recordKey string) (string, error) {
 		raw = recordKey
 	case "span":
 		raw, _, _ = strings.Cut(rootKey, ":")
+	}
+	if isCanonicalLowerUUID(raw) {
+		return raw, nil
 	}
 	parsed, err := uuid.Parse(raw)
 	if err != nil {
@@ -205,24 +276,190 @@ func IsQuotedTextQuery(value string) bool {
 	return texttokens.IsQuotedTextQuery(value)
 }
 
-func (ts *tokenStage) addTokens(sigCode uint8, rootID string, toks []string) {
-	for _, tok := range toks {
-		tid, ok := ts.tokenIDs[tok]
-		if !ok {
-			tid = uint32(len(ts.tokens))
-			ts.tokenIDs[tok] = tid
-			ts.tokens = append(ts.tokens, ComputeTokenMeta(tok))
+func (ts *tokenStage) internToken(tok string) uint32 {
+	if tid, ok := ts.tokenIDs[tok]; ok {
+		return tid
+	}
+	tid := uint32(len(ts.tokens))
+	ts.tokenIDs[tok] = tid
+	ts.tokens = append(ts.tokens, ComputeTokenMeta(tok))
+	return tid
+}
+
+func (ts *tokenStage) internRoot(sigCode uint8, rootID string) (uint32, bool) {
+	if int(sigCode) < len(ts.rootIDs) {
+		m := ts.rootIDs[sigCode]
+		if m == nil {
+			m = map[string]uint32{}
+			ts.rootIDs[sigCode] = m
 		}
-		key := rootTokenLink{
-			signal:       sigCode,
-			rootID:       rootID,
-			tokenLocalID: tid,
+		if idx, ok := m[rootID]; ok {
+			return idx, true
 		}
-		if _, dup := ts.postSeen[key]; dup {
+		idx := uint32(len(ts.roots))
+		m[rootID] = idx
+		ts.roots = append(ts.roots, tokenRoot{signal: sigCode, rootID: rootID})
+		return idx, false
+	}
+	if ts.extraRootIDs == nil {
+		ts.extraRootIDs = map[extraRootKey]uint32{}
+	}
+	k := extraRootKey{signal: sigCode, rootID: rootID}
+	if idx, ok := ts.extraRootIDs[k]; ok {
+		return idx, true
+	}
+	idx := uint32(len(ts.roots))
+	ts.extraRootIDs[k] = idx
+	ts.roots = append(ts.roots, tokenRoot{signal: sigCode, rootID: rootID})
+	return idx, false
+}
+
+func (ts *tokenStage) internObjectRoot(sigCode uint8, signal, rootKey, recordKey string) (uint32, bool, error) {
+	raw := rootKey
+	switch signal {
+	case "":
+		raw = recordKey
+	case "span":
+		raw, _, _ = strings.Cut(rootKey, ":")
+	}
+	if isCanonicalLowerUUID(raw) {
+		idx, existed := ts.internRoot(sigCode, raw)
+		return idx, existed, nil
+	}
+	var uuidBuf [36]byte
+	if int(sigCode) < len(ts.rootIDs) && formatCompactUUID(raw, &uuidBuf) {
+		m := ts.rootIDs[sigCode]
+		if m != nil {
+			if idx, ok := m[string(uuidBuf[:])]; ok {
+				return idx, true, nil
+			}
+		} else {
+			m = map[string]uint32{}
+			ts.rootIDs[sigCode] = m
+		}
+		rootID := string(uuidBuf[:])
+		idx := uint32(len(ts.roots))
+		m[rootID] = idx
+		ts.roots = append(ts.roots, tokenRoot{signal: sigCode, rootID: rootID})
+		return idx, false, nil
+	}
+	rootID, err := CanonicalRootUUID(signal, rootKey, recordKey)
+	if err != nil {
+		return 0, false, err
+	}
+	idx, existed := ts.internRoot(sigCode, rootID)
+	return idx, existed, nil
+}
+
+func (ts *tokenStage) addUniqueTokenIDs(rootIdx uint32, existed bool, tids []uint32) {
+	hi := uint64(rootIdx) << 32
+	if !existed {
+		start := len(ts.postings)
+		ts.postings = slices.Grow(ts.postings, len(tids))
+		for _, tid := range tids {
+			ts.postings = append(ts.postings, hi|uint64(tid))
+		}
+		ts.roots[rootIdx].firstPos = start
+		ts.roots[rootIdx].firstLen = len(tids)
+		return
+	}
+	r := &ts.roots[rootIdx]
+	if !r.multi {
+		if ts.postSeen == nil {
+			ts.postSeen = make(map[uint64]struct{}, r.firstLen*2+len(tids))
+		}
+		for _, packed := range ts.postings[r.firstPos : r.firstPos+r.firstLen] {
+			ts.postSeen[packed] = struct{}{}
+		}
+		r.multi = true
+	}
+	for _, tid := range tids {
+		packed := hi | uint64(tid)
+		if _, dup := ts.postSeen[packed]; dup {
 			continue
 		}
-		ts.postSeen[key] = struct{}{}
-		ts.postings = append(ts.postings, key)
+		ts.postSeen[packed] = struct{}{}
+		ts.postings = append(ts.postings, packed)
+	}
+}
+
+func (ts *tokenStage) addUniqueTokens(sigCode uint8, rootID string, toks []string) {
+	if len(toks) == 0 {
+		return
+	}
+	rootIdx, existed := ts.internRoot(sigCode, rootID)
+	hi := uint64(rootIdx) << 32
+	if !existed {
+		start := len(ts.postings)
+		ts.postings = slices.Grow(ts.postings, len(toks))
+		for _, tok := range toks {
+			tid := ts.internToken(tok)
+			ts.postings = append(ts.postings, hi|uint64(tid))
+		}
+		ts.roots[rootIdx].firstPos = start
+		ts.roots[rootIdx].firstLen = len(toks)
+		return
+	}
+	r := &ts.roots[rootIdx]
+	if !r.multi {
+		if ts.postSeen == nil {
+			ts.postSeen = make(map[uint64]struct{}, r.firstLen*2+len(toks))
+		}
+		for _, packed := range ts.postings[r.firstPos : r.firstPos+r.firstLen] {
+			ts.postSeen[packed] = struct{}{}
+		}
+		r.multi = true
+	}
+	for _, tok := range toks {
+		tid := ts.internToken(tok)
+		packed := hi | uint64(tid)
+		if _, dup := ts.postSeen[packed]; dup {
+			continue
+		}
+		ts.postSeen[packed] = struct{}{}
+		ts.postings = append(ts.postings, packed)
+	}
+}
+
+func (ts *tokenStage) addTokens(sigCode uint8, rootID string, toks []string) {
+	if len(toks) == 0 {
+		return
+	}
+	rootIdx, existed := ts.internRoot(sigCode, rootID)
+	if !existed {
+		if len(ts.tidSeen) > 0 {
+			clear(ts.tidSeen)
+		}
+		ts.tidBuf = ts.tidBuf[:0]
+		for _, tok := range toks {
+			tid := ts.internToken(tok)
+			if _, dup := ts.tidSeen[tid]; !dup {
+				ts.tidSeen[tid] = struct{}{}
+				ts.tidBuf = append(ts.tidBuf, tid)
+			}
+		}
+		ts.addUniqueTokenIDs(rootIdx, false, ts.tidBuf)
+		return
+	}
+	r := &ts.roots[rootIdx]
+	if !r.multi {
+		if ts.postSeen == nil {
+			ts.postSeen = make(map[uint64]struct{}, r.firstLen*2+len(toks))
+		}
+		for _, packed := range ts.postings[r.firstPos : r.firstPos+r.firstLen] {
+			ts.postSeen[packed] = struct{}{}
+		}
+		r.multi = true
+	}
+	hi := uint64(rootIdx) << 32
+	for _, tok := range toks {
+		tid := ts.internToken(tok)
+		packed := hi | uint64(tid)
+		if _, dup := ts.postSeen[packed]; dup {
+			continue
+		}
+		ts.postSeen[packed] = struct{}{}
+		ts.postings = append(ts.postings, packed)
 	}
 }
 
@@ -230,25 +467,62 @@ func (ts *tokenStage) addObjectTokens(o Object) error {
 	if len(o.Entries) == 0 {
 		return nil
 	}
-	clear(ts.tokenSeen)
+	if len(ts.tokenSeen) > 0 {
+		clear(ts.tokenSeen)
+	}
+	if len(ts.tidSeen) > 0 {
+		clear(ts.tidSeen)
+	}
 	ts.buf = ts.buf[:0]
+	ts.tidBuf = ts.tidBuf[:0]
 	for _, e := range o.Entries {
 		if e.KeyText != "" {
-			ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, e.KeyText)
+			if tids, ok := ts.keyTokenIDs[e.KeyText]; ok {
+				for _, tid := range tids {
+					if _, dup := ts.tidSeen[tid]; !dup {
+						ts.tidSeen[tid] = struct{}{}
+						ts.tidBuf = append(ts.tidBuf, tid)
+					}
+				}
+			} else if len(ts.keyTokenIDs) < 4096 && len(e.KeyText) <= 256 {
+				if len(ts.keySeen) > 0 {
+					clear(ts.keySeen)
+				}
+				ts.keyBuf = AppendExtractedTokens(ts.keyBuf[:0], ts.keySeen, e.KeyText)
+				tids := make([]uint32, len(ts.keyBuf))
+				for i, tok := range ts.keyBuf {
+					tid := ts.internToken(tok)
+					tids[i] = tid
+					if _, dup := ts.tidSeen[tid]; !dup {
+						ts.tidSeen[tid] = struct{}{}
+						ts.tidBuf = append(ts.tidBuf, tid)
+					}
+				}
+				ts.keyTokenIDs[e.KeyText] = tids
+			} else {
+				ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, e.KeyText)
+			}
 		}
-		if !e.Container && e.NativeText != nil {
+		if !e.Container && e.NativeText != nil && *e.NativeText != "" {
 			ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, *e.NativeText)
 		}
 	}
-	if len(ts.buf) == 0 {
+	for _, tok := range ts.buf {
+		tid := ts.internToken(tok)
+		if _, dup := ts.tidSeen[tid]; !dup {
+			ts.tidSeen[tid] = struct{}{}
+			ts.tidBuf = append(ts.tidBuf, tid)
+		}
+	}
+	if len(ts.tidBuf) == 0 {
 		return nil
 	}
 	sigCode := PostingSignalCode(o.Signal, o.Owner)
-	rootID, err := CanonicalRootUUID(o.Signal, o.RootKey, o.RecordKey)
+	rootIdx, existed, err := ts.internObjectRoot(sigCode, o.Signal, o.RootKey, o.RecordKey)
 	if err != nil {
 		return err
 	}
-	ts.addTokens(sigCode, rootID, ts.buf)
+	ts.addUniqueTokenIDs(rootIdx, existed, ts.tidBuf)
 	return nil
 }
 
@@ -268,10 +542,12 @@ func (w *RootTokenWriter) AddText(signalCode uint8, rootID, text string) {
 	if text == "" {
 		return
 	}
-	clear(w.stage.tokenSeen)
+	if len(w.stage.tokenSeen) > 0 {
+		clear(w.stage.tokenSeen)
+	}
 	w.stage.buf = AppendExtractedTokens(w.stage.buf[:0], w.stage.tokenSeen, text)
 	if len(w.stage.buf) > 0 {
-		w.stage.addTokens(signalCode, rootID, w.stage.buf)
+		w.stage.addUniqueTokens(signalCode, rootID, w.stage.buf)
 	}
 }
 
@@ -284,13 +560,15 @@ func (w *RootTokenWriter) AddVariant(signalCode uint8, rootID string, meta, val 
 	if err != nil {
 		return err
 	}
-	clear(w.stage.tokenSeen)
+	if len(w.stage.tokenSeen) > 0 {
+		clear(w.stage.tokenSeen)
+	}
 	w.stage.buf, err = texttokens.AppendVariantValueTokens(w.stage.buf[:0], w.stage.tokenSeen, v, includeRoot)
 	if err != nil {
 		return err
 	}
 	if len(w.stage.buf) > 0 {
-		w.stage.addTokens(signalCode, rootID, w.stage.buf)
+		w.stage.addUniqueTokens(signalCode, rootID, w.stage.buf)
 	}
 	return nil
 }
@@ -442,16 +720,24 @@ func (ts *tokenStage) stageTokens(ctx context.Context, exec Executor) error {
 			end := min(start+tokenChunkSize, len(ts.tokens))
 			b := array.NewRecordBuilder(arrowbridge.Allocator(), schema)
 			b.Reserve(end - start)
+			localCol := b.Field(0).(*array.Uint32Builder)
+			hashCol := b.Field(1).(*array.Uint64Builder)
+			lenCol := b.Field(2).(*array.Uint32Builder)
+			sig0Col := b.Field(3).(*array.Uint64Builder)
+			sig1Col := b.Field(4).(*array.Uint64Builder)
+			sig2Col := b.Field(5).(*array.Uint64Builder)
+			sig3Col := b.Field(6).(*array.Uint64Builder)
+			tokCol := b.Field(7).(*array.StringBuilder)
 			for i := start; i < end; i++ {
 				m := ts.tokens[i]
-				b.Field(0).(*array.Uint32Builder).Append(uint32(i))
-				b.Field(1).(*array.Uint64Builder).Append(m.Hash)
-				b.Field(2).(*array.Uint32Builder).Append(m.Len)
-				b.Field(3).(*array.Uint64Builder).Append(m.Sig0)
-				b.Field(4).(*array.Uint64Builder).Append(m.Sig1)
-				b.Field(5).(*array.Uint64Builder).Append(m.Sig2)
-				b.Field(6).(*array.Uint64Builder).Append(m.Sig3)
-				b.Field(7).(*array.StringBuilder).Append(m.Token)
+				localCol.Append(uint32(i))
+				hashCol.Append(m.Hash)
+				lenCol.Append(m.Len)
+				sig0Col.Append(m.Sig0)
+				sig1Col.Append(m.Sig1)
+				sig2Col.Append(m.Sig2)
+				sig3Col.Append(m.Sig3)
+				tokCol.Append(m.Token)
 			}
 			rec := b.NewRecordBatch()
 			err := arrowbridge.Insert(ctx, c.Conn, "insert into stream_tokens select * from appended_data", rec)
@@ -512,11 +798,15 @@ func (ts *tokenStage) stageTokenLinks(ctx context.Context, exec Executor) error 
 			end := min(start+tokenChunkSize, len(ts.postings))
 			b := array.NewRecordBuilder(arrowbridge.Allocator(), schema)
 			b.Reserve(end - start)
+			sigCol := b.Field(0).(*array.Uint8Builder)
+			rootCol := b.Field(1).(*array.StringBuilder)
+			tokCol := b.Field(2).(*array.Uint32Builder)
 			for i := start; i < end; i++ {
-				p := ts.postings[i]
-				b.Field(0).(*array.Uint8Builder).Append(p.signal)
-				b.Field(1).(*array.StringBuilder).Append(p.rootID)
-				b.Field(2).(*array.Uint32Builder).Append(p.tokenLocalID)
+				packed := ts.postings[i]
+				r := &ts.roots[packed>>32]
+				sigCol.Append(r.signal)
+				rootCol.Append(r.rootID)
+				tokCol.Append(uint32(packed))
 			}
 			rec := b.NewRecordBatch()
 			err := arrowbridge.Insert(ctx, c.Conn, "insert into stream_token_links select * from appended_data", rec)
@@ -536,10 +826,11 @@ func (ts *tokenStage) stageTokenLinks(ctx context.Context, exec Executor) error 
 		toks := make([]uint32, n)
 		for i := start; i < end; i++ {
 			idx := i - start
-			p := ts.postings[i]
-			sigs[idx] = int32(p.signal)
-			roots[idx] = p.rootID
-			toks[idx] = p.tokenLocalID
+			packed := ts.postings[i]
+			r := &ts.roots[packed>>32]
+			sigs[idx] = int32(r.signal)
+			roots[idx] = r.rootID
+			toks[idx] = uint32(packed)
 		}
 		if _, err := exec.ExecContext(ctx, `insert into stream_token_links
 			select unnest(?::integer[])::utinyint, unnest(?::varchar[]), unnest(?::uinteger[])`,

@@ -9,34 +9,142 @@ import (
 	"strings"
 )
 
+type valDigestKey struct {
+	kind, value string
+}
+
 // Batch-local dictionaries are populated as native records are encoded. Only
 // unique dictionary rows and compact integer associations survive each Add.
 // Go-owned slices allow an abandoned ingestion attempt to release everything
 // without requiring native Arrow allocations to outlive the write call.
 type streamCatalogue struct {
-	owners, paths, values       [][]string
+	owners                      []ownerRow
+	paths                       []pathRow
+	values                      []valueRow
 	links                       [][3]uint32
 	ownerIDs, pathIDs, valueIDs map[string]uint32
+	pathMemo                    pathMemo
+	valDigestMemo               map[valDigestKey]string
+	seen                        map[[2]uint32]struct{}
+	identities                  [][2]string
 	tokens                      *tokenStage
 }
 
-func intern(rows *[][]string, ids map[string]uint32, key string, row func() []string) uint32 {
-	if id, ok := ids[key]; ok {
+func (c *streamCatalogue) internPath(pkey, owner, path string, e Entry) uint32 {
+	if id, ok := c.pathIDs[pkey]; ok {
 		return id
 	}
-	id := uint32(len(*rows))
-	ids[key] = id
-	*rows = append(*rows, row())
+	id := uint32(len(c.paths))
+	c.pathIDs[pkey] = id
+	c.paths = append(c.paths, buildPathRow(pkey, owner, path, e))
 	return id
+}
+
+func (c *streamCatalogue) internValue(vkey string, e Entry) uint32 {
+	if id, ok := c.valueIDs[vkey]; ok {
+		return id
+	}
+	id := uint32(len(c.values))
+	c.valueIDs[vkey] = id
+	c.values = append(c.values, buildValueRow(vkey, e))
+	return id
+}
+
+func (c *streamCatalogue) resolveStreamPath(owner string, e Entry) (pkey string, pathID uint32) {
+	switch len(e.Path) {
+	case 1:
+		if p0, ok := e.Path[0].(string); ok {
+			k := pathKey1{owner: owner, p0: p0, kind: e.Kind}
+			entry, hit := c.pathMemo.m1[k]
+			if !hit {
+				path := jsonText1(p0)
+				entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
+				if c.pathMemo.m1 == nil {
+					c.pathMemo.m1 = map[pathKey1]pathMemoEntry{}
+				}
+				if e.Attribute {
+					entry.localID = c.internPath(entry.pkey, owner, path, e)
+					entry.hasLocal = true
+				}
+				c.pathMemo.m1[k] = entry
+				return entry.pkey, entry.localID
+			}
+			if e.Attribute && !entry.hasLocal {
+				entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
+				entry.hasLocal = true
+				c.pathMemo.m1[k] = entry
+			}
+			return entry.pkey, entry.localID
+		}
+	case 2:
+		if p0, ok0 := e.Path[0].(string); ok0 {
+			if p1, ok1 := e.Path[1].(string); ok1 {
+				k := pathKey2{owner: owner, p0: p0, p1: p1, kind: e.Kind}
+				entry, hit := c.pathMemo.m2[k]
+				if !hit {
+					path := jsonText2(p0, p1)
+					entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
+					if c.pathMemo.m2 == nil {
+						c.pathMemo.m2 = map[pathKey2]pathMemoEntry{}
+					}
+					if e.Attribute {
+						entry.localID = c.internPath(entry.pkey, owner, path, e)
+						entry.hasLocal = true
+					}
+					c.pathMemo.m2[k] = entry
+					return entry.pkey, entry.localID
+				}
+				if e.Attribute && !entry.hasLocal {
+					entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
+					entry.hasLocal = true
+					c.pathMemo.m2[k] = entry
+				}
+				return entry.pkey, entry.localID
+			}
+		}
+	}
+	path := jsonText(e.Path)
+	pkey = digest(owner, path, e.Kind)
+	if e.Attribute {
+		pathID = c.internPath(pkey, owner, path, e)
+	}
+	return pkey, pathID
+}
+
+func (c *streamCatalogue) resolveValueIdentity(e Entry) string {
+	if e.NativeIdentity != "" {
+		return e.NativeIdentity
+	}
+	value := ""
+	if e.NativeText != nil {
+		value = *e.NativeText
+	}
+	if e.Kind == "string" && value == "" {
+		return emptyStringDigest
+	}
+	if len(value) <= 64 {
+		k := valDigestKey{kind: e.Kind, value: value}
+		if hit, ok := c.valDigestMemo[k]; ok {
+			return hit
+		}
+		vkey := digest(e.Kind, value)
+		if len(c.valDigestMemo) < 1024 {
+			c.valDigestMemo[k] = vkey
+		}
+		return vkey
+	}
+	return digest(e.Kind, value)
 }
 
 func (b *Batch) addStream(o Object) {
 	if b.stream == nil {
 		b.stream = &streamCatalogue{
-			ownerIDs: map[string]uint32{},
-			pathIDs:  map[string]uint32{},
-			valueIDs: map[string]uint32{},
-			tokens:   newTokenStage(),
+			ownerIDs:      map[string]uint32{},
+			pathIDs:       map[string]uint32{},
+			valueIDs:      map[string]uint32{},
+			valDigestMemo: map[valDigestKey]string{},
+			seen:          map[[2]uint32]struct{}{},
+			tokens:        newTokenStage(),
 		}
 	}
 	c := b.stream
@@ -45,26 +153,22 @@ func (b *Batch) addStream(o Object) {
 	}
 	ownerID := uint32(len(c.owners))
 	c.ownerIDs[o.Ref] = ownerID
-	identities := make([]string, 0, len(o.Entries))
-	seen := map[[2]uint32]bool{}
+	c.identities = c.identities[:0]
+	if len(c.seen) > 0 {
+		clear(c.seen)
+	}
 	for _, e := range o.Entries {
-		path := jsonText(e.Path)
-		pkey := digest(o.Owner, path, e.Kind)
-		vkey := entryValueIdentity(e)
-		identities = append(identities, pkey+vkey)
+		pkey, pi := c.resolveStreamPath(o.Owner, e)
+		vkey := c.resolveValueIdentity(e)
+		c.identities = append(c.identities, [2]string{pkey, vkey})
 		if !e.Attribute {
 			continue
 		}
-		pi := intern(&c.paths, c.pathIDs, pkey, func() []string {
-			return entryPathColumns(o.Owner, path, e)
-		})
-		vi := intern(&c.values, c.valueIDs, vkey, func() []string {
-			return entryValueColumns(e)
-		})
+		vi := c.internValue(vkey, e)
 		pair := [2]uint32{pi, vi}
-		if !seen[pair] {
+		if _, dup := c.seen[pair]; !dup {
 			c.links = append(c.links, [3]uint32{ownerID, pi, vi})
-			seen[pair] = true
+			c.seen[pair] = struct{}{}
 		}
 	}
 	if b.streamErr != nil {
@@ -74,22 +178,75 @@ func (b *Batch) addStream(o Object) {
 		b.streamErr = err
 		return
 	}
-	fingerprint := ownerFingerprint(o, identities)
-	c.owners = append(c.owners, []string{o.Ref, o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, fingerprint})
+	fingerprint := ownerFingerprintPairs(o, c.identities)
+	c.owners = append(c.owners, ownerRow{o.Ref, o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, fingerprint})
 }
 
-func dictionaryColumns(names []string, rows [][]string) *array.RecordBuilder {
+func ownerColumns(rows []ownerRow) *array.RecordBuilder {
+	names := [9]string{"ref", "signal", "owner", "root_key", "record_key", "parent_ref", "resource_ref", "scope_ref", "fingerprint"}
 	fields := make([]arrow.Field, len(names)+1)
 	for i, name := range names {
 		fields[i] = arrow.Field{Name: name, Type: arrow.BinaryTypes.String}
 	}
 	fields[len(names)] = arrow.Field{Name: "local_id", Type: arrow.PrimitiveTypes.Uint32}
 	b := array.NewRecordBuilder(arrowbridge.Allocator(), arrow.NewSchema(fields, nil))
+	b.Reserve(len(rows))
+	var cols [9]*array.StringBuilder
+	for i := range cols {
+		cols[i] = b.Field(i).(*array.StringBuilder)
+	}
+	localID := b.Field(len(names)).(*array.Uint32Builder)
 	for id, row := range rows {
 		for i, v := range row {
-			b.Field(i).(*array.StringBuilder).Append(v)
+			cols[i].Append(v)
 		}
-		b.Field(len(names)).(*array.Uint32Builder).Append(uint32(id))
+		localID.Append(uint32(id))
+	}
+	return b
+}
+
+func pathColumns(rows []pathRow) *array.RecordBuilder {
+	names := [8]string{"identity", "owner", "path", "kind", "key", "key_text", "attribute_scope", "is_attribute"}
+	fields := make([]arrow.Field, len(names)+1)
+	for i, name := range names {
+		fields[i] = arrow.Field{Name: name, Type: arrow.BinaryTypes.String}
+	}
+	fields[len(names)] = arrow.Field{Name: "local_id", Type: arrow.PrimitiveTypes.Uint32}
+	b := array.NewRecordBuilder(arrowbridge.Allocator(), arrow.NewSchema(fields, nil))
+	b.Reserve(len(rows))
+	var cols [8]*array.StringBuilder
+	for i := range cols {
+		cols[i] = b.Field(i).(*array.StringBuilder)
+	}
+	localID := b.Field(len(names)).(*array.Uint32Builder)
+	for id, row := range rows {
+		for i, v := range row {
+			cols[i].Append(v)
+		}
+		localID.Append(uint32(id))
+	}
+	return b
+}
+
+func valueColumns(rows []valueRow) *array.RecordBuilder {
+	names := [3]string{"identity", "kind", "value"}
+	fields := make([]arrow.Field, len(names)+1)
+	for i, name := range names {
+		fields[i] = arrow.Field{Name: name, Type: arrow.BinaryTypes.String}
+	}
+	fields[len(names)] = arrow.Field{Name: "local_id", Type: arrow.PrimitiveTypes.Uint32}
+	b := array.NewRecordBuilder(arrowbridge.Allocator(), arrow.NewSchema(fields, nil))
+	b.Reserve(len(rows))
+	var cols [3]*array.StringBuilder
+	for i := range cols {
+		cols[i] = b.Field(i).(*array.StringBuilder)
+	}
+	localID := b.Field(len(names)).(*array.Uint32Builder)
+	for id, row := range rows {
+		for i, v := range row {
+			cols[i].Append(v)
+		}
+		localID.Append(uint32(id))
 	}
 	return b
 }
@@ -141,7 +298,7 @@ func (b *Batch) writeStream(ctx context.Context, conn driver.Conn) error {
 	dropAll()
 	defer dropAll()
 
-	owners := dictionaryColumns([]string{"ref", "signal", "owner", "root_key", "record_key", "parent_ref", "resource_ref", "scope_ref", "fingerprint"}, c.owners)
+	owners := ownerColumns(c.owners)
 	defer owners.Release()
 	releaseOwners, err := streamRegister(ctx, conn, "stream_owners", owners)
 	if err != nil {
@@ -170,16 +327,20 @@ func (b *Batch) writeStream(ctx context.Context, conn driver.Conn) error {
 	}
 
 	if len(c.links) > 0 {
-		paths := dictionaryColumns([]string{"identity", "owner", "path", "kind", "key", "key_text", "attribute_scope", "is_attribute"}, c.paths)
+		paths := pathColumns(c.paths)
 		defer paths.Release()
-		values := dictionaryColumns([]string{"identity", "kind", "value"}, c.values)
+		values := valueColumns(c.values)
 		defer values.Release()
 		links := array.NewRecordBuilder(arrowbridge.Allocator(), arrow.NewSchema([]arrow.Field{{Name: "owner_id", Type: arrow.PrimitiveTypes.Uint32}, {Name: "path_id", Type: arrow.PrimitiveTypes.Uint32}, {Name: "value_id", Type: arrow.PrimitiveTypes.Uint32}}, nil))
 		defer links.Release()
+		links.Reserve(len(c.links))
+		ownerCol := links.Field(0).(*array.Uint32Builder)
+		pathCol := links.Field(1).(*array.Uint32Builder)
+		valueCol := links.Field(2).(*array.Uint32Builder)
 		for _, link := range c.links {
-			for i, v := range link {
-				links.Field(i).(*array.Uint32Builder).Append(v)
-			}
+			ownerCol.Append(link[0])
+			pathCol.Append(link[1])
+			valueCol.Append(link[2])
 		}
 		for i, columns := range []*array.RecordBuilder{paths, values, links} {
 			release, err := streamRegister(ctx, conn, []string{"stream_paths", "stream_values", "stream_links"}[i], columns)
