@@ -1,6 +1,7 @@
 package sqlfunctions
 
 import (
+	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
@@ -25,25 +26,30 @@ type goFloatTextUDF struct {
 	config duckdb.ScalarFuncConfig
 }
 
-type tokenMaskScratch struct {
-	seen   map[string]struct{}
-	tokens []string
+type tokenMaskCacheEntry struct {
+	terms    [][]string
+	compiled *texttokens.CompiledTerms
 }
 
 type boundedTokenMaskCache struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	order   []string
-	entries map[string][][]string
+	entries map[string]tokenMaskCacheEntry
+}
+
+func (c *boundedTokenMaskCache) getEntry(spec string) (tokenMaskCacheEntry, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[spec]
+	c.mu.RUnlock()
+	return entry, ok
 }
 
 func (c *boundedTokenMaskCache) get(spec string) ([][]string, bool) {
-	c.mu.Lock()
-	terms, ok := c.entries[spec]
-	c.mu.Unlock()
-	return terms, ok
+	entry, ok := c.getEntry(spec)
+	return entry.terms, ok
 }
 
-func (c *boundedTokenMaskCache) put(spec string, terms [][]string) {
+func (c *boundedTokenMaskCache) put(spec string, entry tokenMaskCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.entries[spec]; ok {
@@ -55,42 +61,47 @@ func (c *boundedTokenMaskCache) put(spec string, terms [][]string) {
 		c.order = c.order[:len(c.order)-1]
 		delete(c.entries, evict)
 	}
-	c.entries[spec] = terms
+	c.entries[spec] = entry
 	c.order = append(c.order, spec)
 }
 
 func (c *boundedTokenMaskCache) len() int {
-	c.mu.Lock()
+	c.mu.RLock()
 	n := len(c.entries)
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return n
 }
 
-var (
-	tokenMaskTermCache = boundedTokenMaskCache{
-		entries: make(map[string][][]string, maxTokenMaskCacheEntries),
-	}
-	tokenMaskPool = sync.Pool{
-		New: func() any {
-			return &tokenMaskScratch{seen: make(map[string]struct{}, 64)}
-		},
-	}
-)
+var tokenMaskTermCache = boundedTokenMaskCache{
+	entries: make(map[string]tokenMaskCacheEntry, maxTokenMaskCacheEntries),
+}
 
-func parseTokenMaskTerms(spec string) ([][]string, error) {
+func parseTokenMaskEntry(spec string) (tokenMaskCacheEntry, error) {
 	if len(spec) <= maxTokenMaskSpecBytes {
-		if cached, ok := tokenMaskTermCache.get(spec); ok {
+		if cached, ok := tokenMaskTermCache.getEntry(spec); ok {
 			return cached, nil
 		}
 	}
 	var terms [][]string
 	if err := json.Unmarshal([]byte(spec), &terms); err != nil {
-		return nil, fmt.Errorf("otel_token_mask invalid spec: %w", err)
+		return tokenMaskCacheEntry{}, fmt.Errorf("otel_token_mask invalid spec: %w", err)
+	}
+	entry := tokenMaskCacheEntry{
+		terms:    terms,
+		compiled: texttokens.CompileTerms(terms),
 	}
 	if len(spec) <= maxTokenMaskSpecBytes {
-		tokenMaskTermCache.put(spec, terms)
+		tokenMaskTermCache.put(spec, entry)
 	}
-	return terms, nil
+	return entry, nil
+}
+
+func parseTokenMaskTerms(spec string) ([][]string, error) {
+	entry, err := parseTokenMaskEntry(spec)
+	if err != nil {
+		return nil, err
+	}
+	return entry.terms, nil
 }
 
 func (f *goFloatTextUDF) Config() duckdb.ScalarFuncConfig { return f.config }
@@ -123,58 +134,79 @@ func variantPartsType(blob duckdb.TypeInfo) (duckdb.TypeInfo, error) {
 func (f *tokenMaskUDF) Config() duckdb.ScalarFuncConfig { return f.config }
 
 func (f *tokenMaskUDF) Executor() duckdb.ScalarFuncExecutor {
-	return duckdb.ScalarFuncExecutor{RowExecutor: func(args []driver.Value) (any, error) {
-		if len(args) < 2 || args[0] == nil {
-			return uint64(0), nil
-		}
-		spec, ok := args[0].(string)
-		if !ok || spec == "" {
-			return uint64(0), nil
-		}
-		terms, err := parseTokenMaskTerms(spec)
-		if err != nil {
-			return nil, err
-		}
-		if len(terms) == 0 {
-			return uint64(0), nil
-		}
+	return duckdb.ScalarFuncExecutor{
+		ChunkContextExecutor: func(_ context.Context, chunk *duckdb.ChunkIteratorState) error {
+			var (
+				lastSpec     string
+				hasLastSpec  bool
+				lastCompiled *texttokens.CompiledTerms
+				state        texttokens.TermMatchState
+			)
+			for row, err := range chunk.Rows() {
+				if err != nil {
+					return err
+				}
+				colCount := row.ColumnCount()
+				if colCount < 2 {
+					if err := row.SetResult(uint64(0)); err != nil {
+						return err
+					}
+					continue
+				}
+				spec, ok := (*row.GetValuePtr(0)).(string)
+				if !ok || spec == "" {
+					if err := row.SetResult(uint64(0)); err != nil {
+						return err
+					}
+					continue
+				}
+				if !hasLastSpec || spec != lastSpec {
+					entry, pErr := parseTokenMaskEntry(spec)
+					if pErr != nil {
+						return pErr
+					}
+					lastSpec = spec
+					hasLastSpec = true
+					lastCompiled = entry.compiled
+				}
+				if lastCompiled == nil || lastCompiled.Empty() {
+					if err := row.SetResult(uint64(0)); err != nil {
+						return err
+					}
+					continue
+				}
 
-		scratch := tokenMaskPool.Get().(*tokenMaskScratch)
-		clear(scratch.seen)
-		scratch.tokens = scratch.tokens[:0]
-		defer func() {
-			clear(scratch.seen)
-			scratch.tokens = scratch.tokens[:0]
-			tokenMaskPool.Put(scratch)
-		}()
-
-		if fields, ok := args[1].(string); ok && fields != "" {
-			scratch.tokens = texttokens.AppendExtractedTokens(scratch.tokens, scratch.seen, fields)
-		}
-
-		for _, rawArg := range args[2:] {
-			if rawArg == nil {
-				continue
+				state.Reset(lastCompiled)
+				if fields, ok := (*row.GetValuePtr(1)).(string); ok && fields != "" {
+					state.MatchText(fields)
+				}
+				for colIdx := 2; colIdx < colCount && !state.Done(); colIdx++ {
+					rawArg := *row.GetValuePtr(colIdx)
+					if rawArg == nil {
+						continue
+					}
+					parts, ok := rawArg.(map[string]any)
+					if !ok {
+						continue
+					}
+					meta, _ := parts["metadata"].([]byte)
+					val, _ := parts["value"].([]byte)
+					if len(meta) == 0 && len(val) == 0 {
+						continue
+					}
+					v, vErr := pv.New(meta, val)
+					if vErr != nil {
+						return vErr
+					}
+					if err := state.MatchVariantValue(v, false); err != nil {
+						return err
+					}
+				}
+				if err := row.SetResult(state.Mask()); err != nil {
+					return err
+				}
 			}
-			parts, ok := rawArg.(map[string]any)
-			if !ok {
-				continue
-			}
-			meta, _ := parts["metadata"].([]byte)
-			val, _ := parts["value"].([]byte)
-			if len(meta) == 0 && len(val) == 0 {
-				continue
-			}
-			v, vErr := pv.New(meta, val)
-			if vErr != nil {
-				return nil, vErr
-			}
-			scratch.tokens, err = texttokens.AppendVariantValueTokens(scratch.tokens, scratch.seen, v, false)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		return texttokens.MatchTermsMask(scratch.tokens, terms), nil
-	}}
+			return nil
+		},
+	}
 }
