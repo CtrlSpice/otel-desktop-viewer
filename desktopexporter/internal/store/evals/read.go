@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -358,45 +359,209 @@ func combineSearchQuery(opts ListRunsOptions) *search.QueryNode {
 	}
 }
 
-var listRunsRollupSQL = `with target_experiments as (
-    select e.id,
-           e.evaluation,
-           e.name,
-           e.source,
-           e.source_eval_id,
-           e.model,
-           e.agent,
-           e.prompt_variant,
-           ` + reasoningEffortExprSQL("e") + ` as reasoning_effort,
-           e.observed_timestamp,
-           e.start_time,
-           e.end_time,
-           e.duration,
-           e.input_tokens,
-           e.output_tokens,
-           e.total_tokens,
-           e.cost,
-           e.cost_currency,
-           e.summary_grades
-    from eval_experiments e
-    where ($1::boolean or e.id in (select id from uuid_list($2)))
-      and ($3::boolean or e.evaluation = any($4::varchar[]))
-),
-latest_result_records as (
-    select record_id, received_order, r.id as result_id
+type runRollupQueryOpts struct {
+	singleRunID         string
+	matchedIDs          []string
+	datasets            []string
+	limit               int
+	includeDetailHeader bool
+}
+
+func buildRunRollupPlan(opts runRollupQueryOpts) (string, []any) {
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+
+	idWhere := "true"
+	expRevExpr := "row_number() over (partition by er.id order by er.received_order desc) as exp_rev"
+	stepSourceSQL := `from eval_step_rows s
+    join target_experiments te on te.id = s.experiment_id`
+	if opts.singleRunID != "" {
+		idParam := bind(opts.singleRunID)
+		idWhere = "er.id = " + idParam + "::uuid"
+		expRevExpr = "row_number() over (order by er.received_order desc) as exp_rev"
+		stepSourceSQL = `from eval_step_rows s
+    where s.experiment_id = ` + idParam + `::uuid`
+	} else if len(opts.matchedIDs) > 0 {
+		idWhere = "er.id in (select id from uuid_list(" + bind(opts.matchedIDs) + "))"
+	}
+
+	latestEvalCol := ""
+	datasetWhereClause := ""
+	if len(opts.datasets) > 0 {
+		latestEvalCol = `
+               first_value(er.evaluation) over (partition by er.id order by er.received_order desc) as latest_evaluation,`
+		datasetWhereClause = `
+    where latest_evaluation = any(` + bind(opts.datasets) + `::varchar[])`
+	}
+
+	limitClause := ""
+	if opts.limit > 0 {
+		limitClause = ` limit ` + bind(opts.limit)
+	}
+
+	detailRecordCols := ""
+	detailRankedCols := ""
+	detailTargetCols := ""
+	detailAssembledCols := ""
+	detailSelectCols := ""
+	var excludeCols []string
+	if opts.includeDetailHeader {
+		detailRecordCols = `
+           trace_id,
+           span_id,`
+		detailRankedCols = `
+               er.trace_id,
+               er.span_id,`
+		detailTargetCols = `
+           tr.trace_id,
+           tr.span_id,`
+		detailAssembledCols = `,
+           te.trace_id,
+           te.span_id,
+           te.config,
+           te.metadata`
+		detailSelectCols = `,
+       trace_id_wire(trace_id),
+       case when span_id is null then null else span_id_wire(span_id) end,
+       case when config is null then null else otel_value_json(config)::varchar end,
+       case when metadata is null then null else otel_value_json(metadata)::varchar end`
+	} else {
+		excludeCols = []string{"config", "metadata"}
+	}
+
+	targetExpInnerSQL := `select tr.id,
+           tr.evaluation,
+           tr.name,
+           tr.source,
+           tr.source_eval_id,
+           tr.model,
+           tr.agent,
+           tr.prompt_variant,
+           tr.config,
+           tr.metadata,
+           tr.observed_timestamp,
+           tr.start_time,
+           tr.end_time,
+           tr.duration,
+           tr.input_tokens,
+           tr.output_tokens,
+           tr.total_tokens,
+           tr.cost,
+           tr.cost_currency,` + detailTargetCols + `
+           tr.summary_grades
+    from target_records tr
+    where tr.exp_rev = 1`
+
+	sqlText := `with target_records as materialized (
+    select id,
+           record_id,
+           received_order,
+           exp_rev,
+           evaluation,
+           name,
+           source,
+           source_eval_id,
+           model,
+           agent,
+           prompt_variant,
+           case when exp_rev = 1 then config else null::variant end as config,
+           case when exp_rev = 1 then metadata else null::variant end as metadata,
+           observed_timestamp,
+           start_time,
+           end_time,
+           duration,
+           input_tokens,
+           output_tokens,
+           total_tokens,
+           cost,
+           cost_currency,` + detailRecordCols + `
+           case when exp_rev = 1 then summary_grades else null end as summary_grades,
+           cases,
+           results,
+           grades
     from (
-        select record_id, received_order, unnest(results) as r
-        from eval_records
-        where id in (select id from target_experiments)
-    ) raw_results
-    qualify row_number() over(partition by r.id order by received_order desc) = 1
+        select er.id,
+               er.record_id,
+               er.received_order,
+               ` + expRevExpr + `,` + latestEvalCol + `
+               er.evaluation,
+               er.name,
+               er.source,
+               er.source_eval_id,
+               er.model,
+               er.agent,
+               er.prompt_variant,
+               er.config,
+               er.metadata,
+               er.observed_timestamp,
+               er.start_time,
+               er.end_time,
+               er.duration,
+               er.input_tokens,
+               er.output_tokens,
+               er.total_tokens,
+               er.cost,
+               er.cost_currency,` + detailRankedCols + `
+               er.summary_grades,
+               list_transform(er.cases, lambda c: struct_pack(id := c.id)) as cases,
+               list_transform(er.results, lambda r: struct_pack(
+                   id := r.id,
+                   case_id := r.case_id,
+                   status := r.status,
+                   error_message := r.error_message,
+                   start_time := r.start_time,
+                   end_time := r.end_time,
+                   duration := r.duration,
+                   input_tokens := r.input_tokens,
+                   output_tokens := r.output_tokens,
+                   total_tokens := r.total_tokens,
+                   cost := r.cost,
+                   cost_currency := r.cost_currency
+               )) as results,
+               list_transform(er.grades, lambda g: struct_pack(
+                   result_id := g.result_id,
+                   name := g.name,
+                   grader := g.grader,
+                   passed := g.passed,
+                   score := g.score
+               )) as grades
+        from eval_records er
+        where ` + idWhere + `
+    ) ranked` + datasetWhereClause + `
 ),
-ordered_result_grades as (
+target_experiments as materialized (
+    ` + wrapWithReasoningEffortSQL(targetExpInnerSQL, excludeCols...) + `
+),
+exp_results as materialized (
+    select raw_r.experiment_id,
+           raw_r.record_id,
+           raw_r.received_order,
+           raw_r.r.id,
+           raw_r.r.case_id,
+           raw_r.r.status,
+           raw_r.r.error_message,
+           raw_r.r.start_time,
+           raw_r.r.end_time,
+           raw_r.r.duration,
+           raw_r.r.input_tokens,
+           raw_r.r.output_tokens,
+           raw_r.r.total_tokens,
+           raw_r.r.cost,
+           raw_r.r.cost_currency
+    from (
+        select id as experiment_id, record_id, received_order, unnest(results) as r
+        from target_records
+    ) raw_r
+    qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1
+),
+ordered_result_grades as materialized (
     select g_rows.experiment_id,
            win.received_order,
            g_rows.ord as grade_ord,
            g_rows.g.result_id,
-           g_rows.g.case_id,
            coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
            g_rows.g.passed,
            g_rows.g.score
@@ -405,11 +570,10 @@ ordered_result_grades as (
                record_id,
                unnest(grades) as g,
                generate_subscripts(grades, 1) as ord
-        from eval_records
-        where id in (select id from target_experiments)
+        from target_records
     ) g_rows
-    join latest_result_records win
-      on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+    join exp_results win
+      on win.record_id = g_rows.record_id and win.id = g_rows.g.result_id
 ),
 ordered_summary_grades as (
     select sg.experiment_id,
@@ -424,7 +588,7 @@ ordered_summary_grades as (
         from target_experiments
     ) sg
 ),
-primary_result_grader as (
+primary_result_grader as materialized (
     select experiment_id,
            arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name,
            coalesce(bool_or(passed is not null), false) as any_grade_passed_rule
@@ -450,7 +614,16 @@ result_primary_grades as (
       on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name
     qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1
 ),
-result_rollups as (
+exp_cases as materialized (
+    select raw_c.experiment_id,
+           raw_c.c.id
+    from (
+        select id as experiment_id, received_order, unnest(cases) as c
+        from target_records
+    ) raw_c
+    qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+),
+result_rollups as materialized (
     select r.experiment_id,
            r.id as result_id,
            r.case_id,
@@ -476,10 +649,9 @@ result_rollups as (
            end as effective_total_tokens,
            r.cost,
            nullif(trim(r.cost_currency), '') as cost_currency
-    from eval_results r
+    from exp_results r
     left join result_primary_grades rpg
       on rpg.experiment_id = r.experiment_id and rpg.result_id = r.id
-    where r.experiment_id in (select id from target_experiments)
 ),
 result_totals as (
     select experiment_id,
@@ -511,10 +683,9 @@ case_rollups as (
            count(*) filter (where rr.is_error) as res_error_count,
            count(*) filter (where rr.result_id is not null and rr.effective_passed is null and not rr.is_error) as res_ungraded_count,
            avg(rr.primary_score) as case_mean_score
-    from eval_cases c
+    from exp_cases c
     left join result_rollups rr
       on rr.experiment_id = c.experiment_id and rr.case_id = c.id
-    where c.experiment_id in (select id from target_experiments)
     group by c.experiment_id, c.id
 ),
 case_totals as (
@@ -537,16 +708,15 @@ case_totals as (
     group by experiment_id
 ),
 step_totals as (
-    select experiment_id,
-           count(*) filter (where lower(coalesce(kind, '')) = 'tool') as tool_call_count,
+    select s.experiment_id,
+           count(*) filter (where lower(coalesce(s.kind, '')) = 'tool') as tool_call_count,
            coalesce(bool_or(
-               lower(coalesce(kind, '')) = 'tool' and
-               ((error_message is not null and trim(error_message) <> '') or
-                lower(coalesce(status, '')) in ('error', 'errored', 'fail', 'failed'))
+               lower(coalesce(s.kind, '')) = 'tool' and
+               ((s.error_message is not null and trim(s.error_message) <> '') or
+                lower(coalesce(s.status, '')) in ('error', 'errored', 'fail', 'failed'))
            ), false) as has_tool_error
-    from eval_step_rows
-    where experiment_id in (select id from target_experiments)
-    group by experiment_id
+    ` + stepSourceSQL + `
+    group by s.experiment_id
 ),
 assembled as (
     select te.id,
@@ -644,7 +814,7 @@ assembled as (
                when prg.metric_name is not null then ct.mean_primary_score
                else psg.first_score
            end as primary_metric_mean,
-           psg.first_passed as summary_first_passed
+           psg.first_passed as summary_first_passed` + detailAssembledCols + `
     from target_experiments te
     left join result_totals rt on rt.experiment_id = te.id
     left join case_totals ct on ct.experiment_id = te.id
@@ -724,11 +894,14 @@ select id::varchar,
        tool_call_count,
        has_tool_error,
        primary_metric_name,
-       primary_metric_mean
+       primary_metric_mean` + detailSelectCols + `
 from assembled
 order by effective_time desc,
          observed_timestamp desc,
-         id::varchar asc`
+         id::varchar asc` + limitClause
+
+	return sqlText, args
+}
 
 func queryExperimentIDs(ctx context.Context, db *sql.DB, query string, args []any) ([]string, error) {
 	idRows, qErr := db.QueryContext(ctx, query, args...)
@@ -943,10 +1116,8 @@ func ListRuns(ctx context.Context, st *store.Store, opts ListRunsOptions) ([]Run
 
 	var runs []RunSummary
 	err := st.WithDBRead(func(db *sql.DB) error {
-		noIDFilter := true
 		var matchedIDs []string
 		if queryNode != nil {
-			noIDFilter = false
 			var findErr error
 			matchedIDs, findErr = findMatchingExperimentIDs(ctx, db, queryNode)
 			if findErr != nil {
@@ -958,13 +1129,11 @@ func ListRuns(ctx context.Context, st *store.Store, opts ListRunsOptions) ([]Run
 			}
 		}
 
-		noDatasetFilter := len(cleanedDatasets) == 0
-		sqlQuery := listRunsRollupSQL
-		args := []any{noIDFilter, matchedIDs, noDatasetFilter, cleanedDatasets}
-		if opts.Limit > 0 {
-			sqlQuery += ` limit $5`
-			args = append(args, opts.Limit)
-		}
+		sqlQuery, args := buildRunRollupPlan(runRollupQueryOpts{
+			matchedIDs: matchedIDs,
+			datasets:   cleanedDatasets,
+			limit:      opts.Limit,
+		})
 
 		rows, err := db.QueryContext(ctx, sqlQuery, args...)
 		if err != nil {
@@ -1026,8 +1195,12 @@ func loadSummaryGradesByExperiments(ctx context.Context, db *sql.DB, expIDs []st
 		select id as experiment_id,
 		       unnest(summary_grades) as g,
 		       generate_subscripts(summary_grades, 1) as ord
-		from eval_experiments
-		where id in (select id from uuid_list($1))
+		from (
+			select id, summary_grades
+			from eval_records
+			where id in (select id from uuid_list($1))
+			qualify row_number() over(partition by id order by received_order desc) = 1
+		) latest_e
 	) sg
 	order by sg.experiment_id::varchar asc, sg.ord asc`, expIDs)
 	if err != nil {
@@ -1052,6 +1225,54 @@ func loadSummaryGradesByExperiments(ctx context.Context, db *sql.DB, expIDs []st
 	return out, nil
 }
 
+func loadSummaryGradesForRun(ctx context.Context, db *sql.DB, expID string) ([]GradeDetail, error) {
+	rows, err := db.QueryContext(ctx, `select
+		sg.experiment_id::varchar,
+		sg.g.id::varchar,
+		sg.g.source_grade_id,
+		sg.g.name,
+		sg.g.grader,
+		sg.g.passed,
+		sg.g.score,
+		sg.g.explanation,
+		trace_id_wire(sg.g.trace_id),
+		case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		sg.g.observed_timestamp::varchar,
+		case when sg.g.extras is null then null else otel_value_json(sg.g.extras)::varchar end
+	from (
+		select id as experiment_id,
+		       unnest(summary_grades) as g,
+		       generate_subscripts(summary_grades, 1) as ord
+		from (
+			select id, summary_grades
+			from eval_records
+			where id = $1::uuid
+			qualify row_number() over(order by received_order desc) = 1
+		) latest_e
+	) sg
+	order by sg.ord asc`, expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	grades := []GradeDetail{}
+	for rows.Next() {
+		var (
+			ownerID string
+			gd      GradeDetail
+		)
+		if sErr := scanGradeDetail(rows, &ownerID, &gd); sErr != nil {
+			return nil, sErr
+		}
+		grades = append(grades, gd)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, rErr
+	}
+	return grades, nil
+}
+
 // GetRun returns the full single-Run header plus ordered Test cases, executions,
 // attached grades, and chronological steps.
 func GetRun(ctx context.Context, st *store.Store, runID string) (*RunDetail, error) {
@@ -1063,32 +1284,12 @@ func GetRun(ctx context.Context, st *store.Store, runID string) (*RunDetail, err
 
 	var detail *RunDetail
 	err = st.WithDBRead(func(db *sql.DB) error {
-		summaries, listErr := queryRunSummaryByID(ctx, db, canonical)
+		summary, traceID, spanID, config, metadata, found, listErr := queryRunHeaderByID(ctx, db, canonical)
 		if listErr != nil {
 			return listErr
 		}
-		if len(summaries) == 0 {
+		if !found {
 			return ErrRunNotFound
-		}
-		summary := summaries[0]
-
-		var (
-			traceID  sql.NullString
-			spanID   sql.NullString
-			config   sql.NullString
-			metadata sql.NullString
-		)
-		if hErr := db.QueryRowContext(ctx, `select
-			trace_id_wire(trace_id),
-			case when span_id is null then null else span_id_wire(span_id) end,
-			case when config is null then null else otel_value_json(config)::varchar end,
-			case when metadata is null then null else otel_value_json(metadata)::varchar end
-		from eval_experiments
-		where id = $1::uuid`, canonical).Scan(&traceID, &spanID, &config, &metadata); hErr != nil {
-			if errors.Is(hErr, sql.ErrNoRows) {
-				return ErrRunNotFound
-			}
-			return hErr
 		}
 
 		cases, caseIndexByID, cErr := loadCasesForRun(ctx, db, canonical)
@@ -1163,7 +1364,7 @@ func GetRun(ctx context.Context, st *store.Store, runID string) (*RunDetail, err
 	return detail, nil
 }
 
-func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
+func scanRunSummaryWithExtra(rows *sql.Rows, extra ...any) (RunSummary, error) {
 	var (
 		item              RunSummary
 		sourceEvalID      sql.NullString
@@ -1193,7 +1394,7 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 		primaryMetricName sql.NullString
 		primaryMeanScore  sql.NullFloat64
 	)
-	if err := rows.Scan(
+	dests := []any{
 		&item.ID,
 		&item.Dataset,
 		&item.Name,
@@ -1243,7 +1444,9 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 		&item.HasToolError,
 		&primaryMetricName,
 		&primaryMeanScore,
-	); err != nil {
+	}
+	dests = append(dests, extra...)
+	if err := rows.Scan(dests...); err != nil {
 		return RunSummary{}, err
 	}
 	item.SourceEvalID = nullStringPtr(sourceEvalID)
@@ -1280,37 +1483,52 @@ func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
 	return item, nil
 }
 
-func queryRunSummaryByID(ctx context.Context, db *sql.DB, canonicalID string) ([]RunSummary, error) {
-	rows, err := db.QueryContext(ctx, listRunsRollupSQL, false, []string{canonicalID}, true, []string(nil))
+func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
+	return scanRunSummaryWithExtra(rows)
+}
+
+func queryRunHeaderByID(ctx context.Context, db *sql.DB, canonicalID string) (RunSummary, sql.NullString, sql.NullString, sql.NullString, sql.NullString, bool, error) {
+	sqlQuery, args := buildRunRollupPlan(runRollupQueryOpts{
+		singleRunID:         canonicalID,
+		includeDetailHeader: true,
+	})
+	rows, err := db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return nil, err
+		return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, err
 	}
-	var runList []RunSummary
-	for rows.Next() {
-		item, sErr := scanRunSummary(rows)
+	var (
+		summary  RunSummary
+		traceID  sql.NullString
+		spanID   sql.NullString
+		config   sql.NullString
+		metadata sql.NullString
+		found    bool
+	)
+	if rows.Next() {
+		var sErr error
+		summary, sErr = scanRunSummaryWithExtra(rows, &traceID, &spanID, &config, &metadata)
 		if sErr != nil {
 			_ = rows.Close()
-			return nil, sErr
+			return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, sErr
 		}
-		runList = append(runList, item)
+		found = true
 	}
 	if rErr := rows.Err(); rErr != nil {
 		_ = rows.Close()
-		return nil, rErr
+		return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, rErr
 	}
 	if cErr := rows.Close(); cErr != nil {
-		return nil, cErr
+		return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, cErr
 	}
-	if len(runList) > 0 {
-		sgByExp, sgErr := loadSummaryGradesByExperiments(ctx, db, []string{canonicalID})
-		if sgErr != nil {
-			return nil, sgErr
-		}
-		if sg, ok := sgByExp[canonicalID]; ok {
-			runList[0].SummaryGrades = sg
-		}
+	if !found {
+		return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, nil
 	}
-	return runList, nil
+	sg, sgErr := loadSummaryGradesForRun(ctx, db, canonicalID)
+	if sgErr != nil {
+		return RunSummary{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, false, sgErr
+	}
+	summary.SummaryGrades = sg
+	return summary, traceID, spanID, config, metadata, true, nil
 }
 
 func loadCasesForRun(ctx context.Context, db *sql.DB, expID string) ([]CaseDetail, map[string]int, error) {
@@ -1322,8 +1540,12 @@ func loadCasesForRun(ctx context.Context, db *sql.DB, expID string) ([]CaseDetai
 		case when c.input is null then null else otel_value_json(c.input)::varchar end,
 		case when c.target is null then null else otel_value_json(c.target)::varchar end,
 		case when c.metadata is null then null else otel_value_json(c.metadata)::varchar end
-	from eval_cases c
-	where c.experiment_id = $1::uuid
+	from (
+		select received_order, unnest(cases) as c
+		from eval_records
+		where id = $1::uuid
+	) raw_cases
+	qualify row_number() over(partition by c.id order by received_order desc) = 1
 	order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc`, expID)
 	if err != nil {
 		return nil, nil, err
@@ -1370,28 +1592,80 @@ func loadCasesForRun(ctx context.Context, db *sql.DB, expID string) ([]CaseDetai
 }
 
 func loadComparableRunIDs(ctx context.Context, db *sql.DB, expID string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `select distinct other_exp.id::varchar
-	from eval_experiments base_exp
-	join eval_cases base
-	  on base.experiment_id = base_exp.id
-	join eval_cases other
-	  on other.experiment_id <> base.experiment_id
-	join eval_experiments other_exp
-	  on other_exp.id = other.experiment_id
-	where base_exp.id = $1::uuid
-	  and (
-	    other.id = base.id
-	    or (
-	      nullif(trim(base.source_case_id), '') is not null
-	      and trim(other.source_case_id) = trim(base.source_case_id)
-	      and (
-	        base_exp.evaluation = other_exp.evaluation
-	        or trim(base_exp.evaluation) = ''
-	        or trim(other_exp.evaluation) = ''
-	      )
-	    )
-	  )
-	order by other_exp.id::varchar asc`, expID)
+	rows, err := db.QueryContext(ctx, `with base_records as materialized (
+		select er.received_order,
+		       er.evaluation,
+		       row_number() over (order by er.received_order desc) as exp_rev,
+		       list_transform(er.cases, lambda c: struct_pack(
+		           id := c.id,
+		           source_case_id := c.source_case_id
+		       )) as cases
+		from eval_records er
+		where er.id = $1::uuid
+	),
+	base_exp as (
+		select evaluation
+		from base_records
+		where exp_rev = 1
+	),
+	base_cases as materialized (
+		select raw_c.c.id as case_id,
+		       nullif(trim(raw_c.c.source_case_id), '') as source_key
+		from (
+			select received_order, unnest(cases) as c
+			from base_records
+		) raw_c
+		qualify row_number() over(partition by raw_c.c.id order by raw_c.received_order desc) = 1
+	),
+	other_records as materialized (
+		select er.id,
+		       er.received_order,
+		       er.evaluation,
+		       row_number() over (partition by er.id order by er.received_order desc) as exp_rev,
+		       list_transform(er.cases, lambda c: struct_pack(
+		           id := c.id,
+		           source_case_id := c.source_case_id
+		       )) as cases
+		from eval_records er
+		where er.id <> $1::uuid
+	),
+	other_exps as materialized (
+		select id, evaluation
+		from other_records
+		where exp_rev = 1
+	),
+	other_cases as materialized (
+		select raw_c.experiment_id,
+		       raw_c.c.id as case_id,
+		       nullif(trim(raw_c.c.source_case_id), '') as source_key
+		from (
+			select id as experiment_id, received_order, unnest(cases) as c
+			from other_records
+		) raw_c
+		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+	)
+	select id
+	from (
+		select oc.experiment_id::varchar as id
+		from other_cases oc
+		join (select distinct case_id from base_cases) bc
+		  on bc.case_id = oc.case_id
+		union
+		select oc.experiment_id::varchar as id
+		from other_cases oc
+		join other_exps oe on oe.id = oc.experiment_id
+		join (
+			select distinct bc.source_key, be.evaluation
+			from base_cases bc
+			cross join base_exp be
+			where bc.source_key is not null
+		) bs
+		  on bs.source_key = oc.source_key
+		where bs.evaluation = oe.evaluation
+		   or trim(bs.evaluation) = ''
+		   or trim(oe.evaluation) = ''
+	) matched_runs
+	order by id asc`, expID)
 	if err != nil {
 		return nil, err
 	}
@@ -1440,8 +1714,12 @@ func loadResultsForRun(ctx context.Context, db *sql.DB, expID string) (map[strin
 		trace_id_wire(r.trace_id),
 		case when r.span_id is null then null else span_id_wire(r.span_id) end,
 		case when r.extras is null then null else otel_value_json(r.extras)::varchar end
-	from eval_results r
-	where r.experiment_id = $1::uuid
+	from (
+		select received_order, unnest(results) as r
+		from eval_records
+		where id = $1::uuid
+	) raw_results
+	qualify row_number() over(partition by r.id order by received_order desc) = 1
 	order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc`, expID)
 	if err != nil {
 		return nil, nil, err
@@ -1534,14 +1812,21 @@ func loadResultsForRun(ctx context.Context, db *sql.DB, expID string) (map[strin
 }
 
 func attachGradesForRun(ctx context.Context, db *sql.DB, expID string, byID map[string]*ResultDetail) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `with latest_result_records as (
-		select record_id, received_order, r.id as result_id
+	rows, err := db.QueryContext(ctx, `with run_records as materialized (
+		select record_id,
+		       received_order,
+		       list_transform(results, lambda r: r.id) as result_ids,
+		       grades
+		from eval_records
+		where id = $1::uuid
+	),
+	latest_result_records as materialized (
+		select record_id, received_order, result_id
 		from (
-			select record_id, received_order, unnest(results) as r
-			from eval_records
-			where id = $1::uuid
+			select record_id, received_order, unnest(result_ids) as result_id
+			from run_records
 		) raw_results
-		qualify row_number() over(partition by r.id order by received_order desc) = 1
+		qualify row_number() over(partition by result_id order by received_order desc) = 1
 	)
 	select g_rows.g.result_id::varchar,
 	       g_rows.g.id::varchar,
@@ -1559,8 +1844,7 @@ func attachGradesForRun(ctx context.Context, db *sql.DB, expID string, byID map[
 		select record_id,
 		       unnest(grades) as g,
 		       generate_subscripts(grades, 1) as ord
-		from eval_records
-		where id = $1::uuid
+		from run_records
 	) g_rows
 	join latest_result_records win
 	  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
