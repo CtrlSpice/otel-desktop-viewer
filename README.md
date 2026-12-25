@@ -6,12 +6,15 @@
 `otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, and a queryable CLI into one local install.
 
 <p align="center">
-  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: service map and matching logs. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Traces: an agent investigation with nested tool-call attributes. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: service map and matching checkout telemetry. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Traces: a failing checkout request with span events and correlated log. Open the full-size screenshot."></a>
 </p>
 <p align="center">
-  <a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Metrics: latency heatmap, percentile curves and datapoints. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Logs: structured records with expanded retry details. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Metrics: latency heatmap, percentile curves, and series metadata. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Logs: severity overview, structured records, and linked trace context. Open the full-size screenshot."></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/evals.png"><img src="docs/screenshots/evals-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Evals: four-model Pareto frontier, trial results, and failing step details. Open the full-size screenshot."></a>
 </p>
 
 ## 1. Install the viewer
@@ -203,6 +206,12 @@ https://github.com/user-attachments/assets/9e18264d-58f6-47a7-a248-892a008cf8cd
 https://github.com/user-attachments/assets/f62da1fb-c926-434e-bbff-c5c3b8072df5
 
 <p align="center"><em>Explore retry details in a structured log.</em></p>
+
+**Evals**
+
+<!-- Replace with GitHub video asset URL after uploading evals-demo.mp4 -->
+
+<p align="center"><em>Compare evaluation runs, inspect failing steps, and jump to linked traces.</em></p>
 
 ### 🤖 For agents
 

@@ -221,3 +221,94 @@ func TestSmallMetricCoverageAndBucketCounts(t *testing.T) {
 		pmetric.MetricTypeHistogram: true, pmetric.MetricTypeExponentialHistogram: true,
 	}, seen)
 }
+
+type evalsDatasetManifest struct {
+	Dataset      string   `json:"dataset"`
+	OTLPDataset  string   `json:"otlpDataset"`
+	Files        []string `json:"files"`
+	StoredCounts struct {
+		Experiments int `json:"experiments"`
+		Cases       int `json:"cases"`
+		Results     int `json:"results"`
+	} `json:"storedCounts"`
+}
+
+func TestEvalsDatasets(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "..", "testdata", "evals", "*", "manifest.json"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+
+	for _, manifestPath := range files {
+		dir := filepath.Dir(manifestPath)
+		dataset := filepath.Base(dir)
+		t.Run(dataset, func(t *testing.T) {
+			var manifest evalsDatasetManifest
+			require.NoError(t, json.Unmarshal(readRequest(t, manifestPath), &manifest))
+			assert.Equal(t, dataset, manifest.Dataset)
+			assert.Len(t, manifest.Files, manifest.StoredCounts.Experiments)
+
+			// Load trace IDs from the paired OTLP dataset.
+			otlpTraceIDs := map[string]bool{}
+			otlpTraceFiles, err := filepath.Glob(filepath.Join("..", "..", manifest.OTLPDataset, "traces*.json"))
+			require.NoError(t, err)
+			require.NotEmpty(t, otlpTraceFiles)
+			for _, tf := range otlpTraceFiles {
+				data, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces(readRequest(t, tf))
+				require.NoError(t, err)
+				for _, rs := range data.ResourceSpans().All() {
+					for _, ss := range rs.ScopeSpans().All() {
+						for _, sp := range ss.Spans().All() {
+							otlpTraceIDs[sp.TraceID().String()] = true
+						}
+					}
+				}
+			}
+
+			listed := map[string]bool{}
+			caseIDs := map[string]bool{}
+			resultCount := 0
+			for _, name := range manifest.Files {
+				require.Equal(t, filepath.Base(name), name)
+				require.False(t, listed[name], "duplicate file in manifest")
+				listed[name] = true
+
+				var env struct {
+					Results []struct {
+						SourceCaseID string `json:"source_case_id"`
+						TraceID      string `json:"trace_id"`
+						Steps        []struct {
+							TraceID string `json:"trace_id"`
+						} `json:"steps"`
+					} `json:"results"`
+				}
+				raw := readRequest(t, filepath.Join(dir, name))
+				require.NoError(t, json.Unmarshal(raw, &env))
+				for _, res := range env.Results {
+					resultCount++
+					caseIDs[res.SourceCaseID] = true
+					if res.TraceID != "" {
+						assert.True(t, otlpTraceIDs[res.TraceID], "missing result trace_id %s in %s", res.TraceID, manifest.OTLPDataset)
+					}
+					for _, step := range res.Steps {
+						if step.TraceID != "" {
+							assert.True(t, otlpTraceIDs[step.TraceID], "missing step trace_id %s in %s", step.TraceID, manifest.OTLPDataset)
+						}
+					}
+				}
+			}
+
+			diskFiles, err := filepath.Glob(filepath.Join(dir, "*.json"))
+			require.NoError(t, err)
+			for _, f := range diskFiles {
+				base := filepath.Base(f)
+				if base == "manifest.json" {
+					continue
+				}
+				assert.True(t, listed[base], "eval file %s missing from manifest", base)
+			}
+
+			assert.Equal(t, manifest.StoredCounts.Cases, len(caseIDs))
+			assert.Equal(t, manifest.StoredCounts.Results, resultCount)
+		})
+	}
+}

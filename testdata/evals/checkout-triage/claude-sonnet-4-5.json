@@ -1,0 +1,3275 @@
+{
+  "evaluation": "checkout-triage",
+  "name": "checkout-triage-claude-sonnet-4-5-k3",
+  "source": "json",
+  "source_eval_id": "checkout-triage-claude-sonnet-4-5-k3",
+  "model": "claude-sonnet-4-5",
+  "agent": "checkout-triage-agent",
+  "start_time": "2026-10-07T08:19:00Z",
+  "end_time": "2026-10-07T08:22:36Z",
+  "duration_ms": 216000,
+  "input_tokens": 1902460,
+  "output_tokens": 144000,
+  "total_tokens": 2046460,
+  "cost": 0.41486,
+  "cost_currency": "USD",
+  "metadata": {
+    "otlp_dataset": "testdata/otlp/small",
+    "repeats": 3
+  },
+  "results": [
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:19:00Z",
+      "end_time": "2026-10-07T08:19:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 94160,
+      "output_tokens": 7200,
+      "total_tokens": 101360,
+      "cost": 0.02053,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 23540,
+          "output_tokens": 1440,
+          "total_tokens": 24980,
+          "cost": 0.004517,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:19:00Z",
+          "end_time": "2026-10-07T08:19:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t1",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t2",
+          "turn_step_id": "checkout-payment-decline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 32956,
+          "output_tokens": 1800,
+          "total_tokens": 34756,
+          "cost": 0.006159,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:19:02Z",
+          "end_time": "2026-10-07T08:19:03Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t3",
+          "turn_step_id": "checkout-payment-decline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 23540,
+          "output_tokens": 1440,
+          "total_tokens": 24980,
+          "cost": 0.005132,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:19:04Z",
+          "end_time": "2026-10-07T08:19:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-t4",
+          "turn_step_id": "checkout-payment-decline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 14124,
+          "output_tokens": 2520,
+          "total_tokens": 16644,
+          "cost": 0.004722,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:19:06Z",
+          "end_time": "2026-10-07T08:19:07Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:19:12Z",
+      "end_time": "2026-10-07T08:19:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 97370,
+      "output_tokens": 8000,
+      "total_tokens": 105370,
+      "cost": 0.02123,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24343,
+          "output_tokens": 1600,
+          "total_tokens": 25943,
+          "cost": 0.004671,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:19:12Z",
+          "end_time": "2026-10-07T08:19:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t1",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t2",
+          "turn_step_id": "checkout-payment-decline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 34080,
+          "output_tokens": 2000,
+          "total_tokens": 36080,
+          "cost": 0.006369,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:19:14Z",
+          "end_time": "2026-10-07T08:19:15Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t3",
+          "turn_step_id": "checkout-payment-decline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24343,
+          "output_tokens": 1600,
+          "total_tokens": 25943,
+          "cost": 0.005307,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:19:16Z",
+          "end_time": "2026-10-07T08:19:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-t4",
+          "turn_step_id": "checkout-payment-decline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 14604,
+          "output_tokens": 2800,
+          "total_tokens": 17404,
+          "cost": 0.004883,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:19:18Z",
+          "end_time": "2026-10-07T08:19:19Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-payment-decline",
+      "case_name": "checkout-payment-decline",
+      "input": "Investigate the failing POST /api/v2/orders request in trace 00000000000000000000000000000011. Identify the failing service, root error, and whether downstream retries are recommended.",
+      "target": "payment-service failed on stripe/create-charge with Card declined: insufficient funds. Do not retry automatically because it is a permanent customer-side decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline.",
+      "start_time": "2026-10-07T08:19:24Z",
+      "end_time": "2026-10-07T08:19:33Z",
+      "duration_ms": 9000,
+      "input_tokens": 100580,
+      "output_tokens": 8800,
+      "total_tokens": 109380,
+      "cost": 0.02193,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000011",
+      "span_id": "0000000000000006",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-payment-decline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000011."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-payment-decline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25145,
+          "output_tokens": 1760,
+          "total_tokens": 26905,
+          "cost": 0.004825,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:19:24Z",
+          "end_time": "2026-10-07T08:19:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000011 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t1",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000011",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t2",
+          "turn_step_id": "checkout-payment-decline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000011",
+          "span_id": "0000000000000006",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "span_id": "0000000000000006"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 35203,
+          "output_tokens": 2200,
+          "total_tokens": 37403,
+          "cost": 0.006579,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:19:26Z",
+          "end_time": "2026-10-07T08:19:27Z",
+          "extras": {
+            "reasoning_content": "Span 0000000000000006 under payment-service returned status Error with message 'Card declined: insufficient funds'. Catalog, inventory, and order creation all completed OK."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t3",
+          "turn_step_id": "checkout-payment-decline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000011",
+          "input": {
+            "trace_id": "00000000000000000000000000000011",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Card declined: insufficient funds"
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25145,
+          "output_tokens": 1760,
+          "total_tokens": 26905,
+          "cost": 0.005483,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:19:28Z",
+          "end_time": "2026-10-07T08:19:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-t4",
+          "turn_step_id": "checkout-payment-decline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "checkout-payment-decline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15087,
+          "output_tokens": 3080,
+          "total_tokens": 18167,
+          "cost": 0.005043,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:19:30Z",
+          "end_time": "2026-10-07T08:19:31Z",
+          "output": "The order failed in `payment-service` on `stripe/create-charge` with `Card declined: insufficient funds`. Upstream `catalog-service`, `inventory-service`, and `order-service` spans succeeded. Automatic retries should not be used because this is a permanent decline."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:19:36Z",
+      "end_time": "2026-10-07T08:19:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 101650,
+      "output_tokens": 7200,
+      "total_tokens": 108850,
+      "cost": 0.02217,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25413,
+          "output_tokens": 1440,
+          "total_tokens": 26853,
+          "cost": 0.004877,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:19:36Z",
+          "end_time": "2026-10-07T08:19:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t1",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t2",
+          "turn_step_id": "checkout-success-baseline-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 35578,
+          "output_tokens": 1800,
+          "total_tokens": 37378,
+          "cost": 0.006651,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:19:38Z",
+          "end_time": "2026-10-07T08:19:39Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t3",
+          "turn_step_id": "checkout-success-baseline-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25413,
+          "output_tokens": 1440,
+          "total_tokens": 26853,
+          "cost": 0.005542,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:19:40Z",
+          "end_time": "2026-10-07T08:19:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-t4",
+          "turn_step_id": "checkout-success-baseline-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15246,
+          "output_tokens": 2520,
+          "total_tokens": 17766,
+          "cost": 0.0051,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:19:42Z",
+          "end_time": "2026-10-07T08:19:43Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:19:48Z",
+      "end_time": "2026-10-07T08:19:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 104860,
+      "output_tokens": 8000,
+      "total_tokens": 112860,
+      "cost": 0.02287,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 26215,
+          "output_tokens": 1600,
+          "total_tokens": 27815,
+          "cost": 0.005031,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:19:48Z",
+          "end_time": "2026-10-07T08:19:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t1",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t2",
+          "turn_step_id": "checkout-success-baseline-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 36701,
+          "output_tokens": 2000,
+          "total_tokens": 38701,
+          "cost": 0.006861,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:19:50Z",
+          "end_time": "2026-10-07T08:19:51Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t3",
+          "turn_step_id": "checkout-success-baseline-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 26215,
+          "output_tokens": 1600,
+          "total_tokens": 27815,
+          "cost": 0.005718,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:19:52Z",
+          "end_time": "2026-10-07T08:19:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-t4",
+          "turn_step_id": "checkout-success-baseline-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15729,
+          "output_tokens": 2800,
+          "total_tokens": 18529,
+          "cost": 0.00526,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:19:54Z",
+          "end_time": "2026-10-07T08:19:55Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "checkout-success-baseline",
+      "case_name": "checkout-success-baseline",
+      "input": "Verify whether checkout trace 00000000000000000000000000000012 completed cleanly across all downstream services and summarize the call path.",
+      "target": "All 6 spans succeeded: api-gateway -> catalog-service -> inventory-service -> order-service -> payment-service -> stripe/create-charge.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`.",
+      "start_time": "2026-10-07T08:20:00Z",
+      "end_time": "2026-10-07T08:20:10Z",
+      "duration_ms": 10000,
+      "input_tokens": 108070,
+      "output_tokens": 8800,
+      "total_tokens": 116870,
+      "cost": 0.02357,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000012",
+      "span_id": "0000000000000001",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-checkout-success-baseline-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified api-gateway and the observed telemetry outcome for trace 00000000000000000000000000000012."
+        }
+      ],
+      "steps": [
+        {
+          "id": "checkout-success-baseline-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27018,
+          "output_tokens": 1760,
+          "total_tokens": 28778,
+          "cost": 0.005185,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:20:00Z",
+          "end_time": "2026-10-07T08:20:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000012 and inspect spans across api-gateway and api-gateway."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t1",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000012",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t2",
+          "turn_step_id": "checkout-success-baseline-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000012",
+          "span_id": "0000000000000001",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "span_id": "0000000000000001"
+          },
+          "output": {
+            "service": "api-gateway",
+            "span_name": "POST /api/v2/orders",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 37825,
+          "output_tokens": 2200,
+          "total_tokens": 40025,
+          "cost": 0.007071,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:20:02Z",
+          "end_time": "2026-10-07T08:20:03Z",
+          "extras": {
+            "reasoning_content": "All spans in trace 00000000000000000000000000000012 have status Ok and zero error logs were emitted."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t3",
+          "turn_step_id": "checkout-success-baseline-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000012",
+          "input": {
+            "trace_id": "00000000000000000000000000000012",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27018,
+          "output_tokens": 1760,
+          "total_tokens": 28778,
+          "cost": 0.005893,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:20:04Z",
+          "end_time": "2026-10-07T08:20:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-t4",
+          "turn_step_id": "checkout-success-baseline-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "checkout-success-baseline-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 16209,
+          "output_tokens": 3080,
+          "total_tokens": 19289,
+          "cost": 0.005421,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:20:06Z",
+          "end_time": "2026-10-07T08:20:07Z",
+          "output": "Trace `00000000000000000000000000000012` succeeded cleanly across all 6 spans: `api-gateway` called `catalog-service`, `inventory-service`, `order-service`, `payment-service`, and `stripe/create-charge` with status `Ok`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:20:12Z",
+      "end_time": "2026-10-07T08:20:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 109140,
+      "output_tokens": 7200,
+      "total_tokens": 116340,
+      "cost": 0.0238,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27285,
+          "output_tokens": 1440,
+          "total_tokens": 28725,
+          "cost": 0.005236,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:20:12Z",
+          "end_time": "2026-10-07T08:20:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t1",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t2",
+          "turn_step_id": "slow-provider-latency-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 38199,
+          "output_tokens": 1800,
+          "total_tokens": 39999,
+          "cost": 0.00714,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:20:14Z",
+          "end_time": "2026-10-07T08:20:15Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t3",
+          "turn_step_id": "slow-provider-latency-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27285,
+          "output_tokens": 1440,
+          "total_tokens": 28725,
+          "cost": 0.00595,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:20:16Z",
+          "end_time": "2026-10-07T08:20:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-t4",
+          "turn_step_id": "slow-provider-latency-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 16371,
+          "output_tokens": 2520,
+          "total_tokens": 18891,
+          "cost": 0.005474,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:20:18Z",
+          "end_time": "2026-10-07T08:20:19Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:20:24Z",
+      "end_time": "2026-10-07T08:20:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 112350,
+      "output_tokens": 8000,
+      "total_tokens": 120350,
+      "cost": 0.0245,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 28088,
+          "output_tokens": 1600,
+          "total_tokens": 29688,
+          "cost": 0.00539,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:20:24Z",
+          "end_time": "2026-10-07T08:20:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t1",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t2",
+          "turn_step_id": "slow-provider-latency-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 39323,
+          "output_tokens": 2000,
+          "total_tokens": 41323,
+          "cost": 0.00735,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:20:26Z",
+          "end_time": "2026-10-07T08:20:27Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t3",
+          "turn_step_id": "slow-provider-latency-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 28088,
+          "output_tokens": 1600,
+          "total_tokens": 29688,
+          "cost": 0.006125,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:20:28Z",
+          "end_time": "2026-10-07T08:20:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-t4",
+          "turn_step_id": "slow-provider-latency-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 16851,
+          "output_tokens": 2800,
+          "total_tokens": 19651,
+          "cost": 0.005635,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:20:30Z",
+          "end_time": "2026-10-07T08:20:31Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "slow-provider-latency",
+      "case_name": "slow-provider-latency",
+      "input": "Check trace 00000000000000000000000000000013 to see whether checkout succeeded and which downstream span drove the request latency.",
+      "target": "The checkout succeeded, and stripe/create-charge in payment-service accounted for the dominant share of total latency.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`.",
+      "start_time": "2026-10-07T08:20:36Z",
+      "end_time": "2026-10-07T08:20:43Z",
+      "duration_ms": 7000,
+      "input_tokens": 115560,
+      "output_tokens": 8800,
+      "total_tokens": 124360,
+      "cost": 0.0252,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000013",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-slow-provider-latency-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000013."
+        }
+      ],
+      "steps": [
+        {
+          "id": "slow-provider-latency-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 28890,
+          "output_tokens": 1760,
+          "total_tokens": 30650,
+          "cost": 0.005544,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:20:36Z",
+          "end_time": "2026-10-07T08:20:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000013 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t1",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000013",
+            "root_span": "POST /api/v2/orders",
+            "error_found": false
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t2",
+          "turn_step_id": "slow-provider-latency-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000013",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Ok",
+            "status_message": ""
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 40446,
+          "output_tokens": 2200,
+          "total_tokens": 42646,
+          "cost": 0.00756,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:20:38Z",
+          "end_time": "2026-10-07T08:20:39Z",
+          "extras": {
+            "reasoning_content": "api-gateway and payment/charge waited on stripe/create-charge. Status remained Ok despite elevated provider duration."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t3",
+          "turn_step_id": "slow-provider-latency-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000013",
+          "input": {
+            "trace_id": "00000000000000000000000000000013",
+            "severity": "INFO",
+            "limit": 10
+          },
+          "output": {
+            "matches": 1,
+            "sample": "Checkout completed successfully"
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 28890,
+          "output_tokens": 1760,
+          "total_tokens": 30650,
+          "cost": 0.0063,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:20:40Z",
+          "end_time": "2026-10-07T08:20:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-t4",
+          "turn_step_id": "slow-provider-latency-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 185
+          }
+        },
+        {
+          "id": "slow-provider-latency-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 17334,
+          "output_tokens": 3080,
+          "total_tokens": 20414,
+          "cost": 0.005796,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:20:42Z",
+          "end_time": "2026-10-07T08:20:43Z",
+          "output": "The checkout succeeded with status `Ok` on all 3 spans. The dominant latency contributor was `stripe/create-charge` inside `payment-service`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout.",
+      "start_time": "2026-10-07T08:20:48Z",
+      "end_time": "2026-10-07T08:20:58Z",
+      "duration_ms": 10000,
+      "input_tokens": 116630,
+      "output_tokens": 7200,
+      "total_tokens": 123830,
+      "cost": 0.02543,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000014."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 29158,
+          "output_tokens": 1440,
+          "total_tokens": 30598,
+          "cost": 0.005595,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:20:48Z",
+          "end_time": "2026-10-07T08:20:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t1",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t2",
+          "turn_step_id": "payment-provider-timeout-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 40821,
+          "output_tokens": 1800,
+          "total_tokens": 42621,
+          "cost": 0.007629,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:20:50Z",
+          "end_time": "2026-10-07T08:20:51Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t3",
+          "turn_step_id": "payment-provider-timeout-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 29158,
+          "output_tokens": 1440,
+          "total_tokens": 30598,
+          "cost": 0.006358,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:20:52Z",
+          "end_time": "2026-10-07T08:20:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-t4",
+          "turn_step_id": "payment-provider-timeout-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 17493,
+          "output_tokens": 2520,
+          "total_tokens": 20013,
+          "cost": 0.005848,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:20:54Z",
+          "end_time": "2026-10-07T08:20:55Z",
+          "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout.",
+      "start_time": "2026-10-07T08:21:00Z",
+      "end_time": "2026-10-07T08:21:07Z",
+      "duration_ms": 7000,
+      "input_tokens": 119840,
+      "output_tokens": 8000,
+      "total_tokens": 127840,
+      "cost": 0.02613,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000014."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 29960,
+          "output_tokens": 1600,
+          "total_tokens": 31560,
+          "cost": 0.005749,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:21:00Z",
+          "end_time": "2026-10-07T08:21:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t1",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t2",
+          "turn_step_id": "payment-provider-timeout-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "0000000000000003"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "stripe/create-charge",
+            "status": "Error",
+            "status_message": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 41944,
+          "output_tokens": 2000,
+          "total_tokens": 43944,
+          "cost": 0.007839,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:21:02Z",
+          "end_time": "2026-10-07T08:21:03Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t3",
+          "turn_step_id": "payment-provider-timeout-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 29960,
+          "output_tokens": 1600,
+          "total_tokens": 31560,
+          "cost": 0.006533,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:21:04Z",
+          "end_time": "2026-10-07T08:21:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-t4",
+          "turn_step_id": "payment-provider-timeout-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 17976,
+          "output_tokens": 2800,
+          "total_tokens": 20776,
+          "cost": 0.006009,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:21:06Z",
+          "end_time": "2026-10-07T08:21:07Z",
+          "output": "Root cause is `stripe/create-charge` in `payment-service` failing with `Payment provider timed out`, which propagated `Payment unavailable` to `api-gateway`. Unlike trace `...0011` (card decline), this is a transient upstream provider timeout."
+        }
+      ]
+    },
+    {
+      "source_case_id": "payment-provider-timeout",
+      "case_name": "payment-provider-timeout",
+      "input": "Triage the failed checkout in trace 00000000000000000000000000000014. Name the root cause span, correlate any matching error logs, and distinguish it from a card decline.",
+      "target": "stripe/create-charge in payment-service timed out (Payment provider timed out), propagating Payment unavailable to api-gateway. It is a transient upstream timeout, not a card decline.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r2",
+      "repeat_index": 2,
+      "status": "error",
+      "error_message": "log filter returned 0 rows: unknown attribute key 'service'",
+      "output": "payment-service failed on stripe/create-charge with an error status. The matching error log was not found during lookup.",
+      "start_time": "2026-10-07T08:21:12Z",
+      "end_time": "2026-10-07T08:21:20Z",
+      "duration_ms": 8000,
+      "input_tokens": 96300,
+      "output_tokens": 8800,
+      "total_tokens": 105100,
+      "cost": 0.021,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000014",
+      "span_id": "0000000000000003",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-payment-provider-timeout-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": false,
+          "score": 0,
+          "explanation": "Identified the timeout in payment-service but did not correlate the matching error log or distinguish it from a card decline."
+        }
+      ],
+      "steps": [
+        {
+          "id": "payment-provider-timeout-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24075,
+          "output_tokens": 1760,
+          "total_tokens": 25835,
+          "cost": 0.00462,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:21:12Z",
+          "end_time": "2026-10-07T08:21:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000014 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t1",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000014",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t2",
+          "turn_step_id": "payment-provider-timeout-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "error",
+          "error_message": "log filter returned 0 rows: unknown attribute key 'service'",
+          "duration_ms": 420,
+          "trace_id": "00000000000000000000000000000014",
+          "span_id": "0000000000000003",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "span_id": "000000000000"
+          },
+          "output": null
+        },
+        {
+          "id": "payment-provider-timeout-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 33705,
+          "output_tokens": 2200,
+          "total_tokens": 35905,
+          "cost": 0.0063,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:21:14Z",
+          "end_time": "2026-10-07T08:21:15Z",
+          "extras": {
+            "reasoning_content": "Inspecting span 0000000000000003 shows Payment provider timed out. Correlated logs confirm upstream timeout rather than insufficient funds."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t3",
+          "turn_step_id": "payment-provider-timeout-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000014",
+          "input": {
+            "trace_id": "00000000000000000000000000000014",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment provider timed out"
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24075,
+          "output_tokens": 1760,
+          "total_tokens": 25835,
+          "cost": 0.00525,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:21:16Z",
+          "end_time": "2026-10-07T08:21:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-t4",
+          "turn_step_id": "payment-provider-timeout-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "payment-provider-timeout-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 14445,
+          "output_tokens": 3080,
+          "total_tokens": 17525,
+          "cost": 0.00483,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:21:18Z",
+          "end_time": "2026-10-07T08:21:19Z",
+          "output": "payment-service failed on stripe/create-charge with an error status. The matching error log was not found during lookup."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:21:24Z",
+      "end_time": "2026-10-07T08:21:31Z",
+      "duration_ms": 7000,
+      "input_tokens": 97370,
+      "output_tokens": 7200,
+      "total_tokens": 104570,
+      "cost": 0.02123,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24343,
+          "output_tokens": 1440,
+          "total_tokens": 25783,
+          "cost": 0.004671,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:21:24Z",
+          "end_time": "2026-10-07T08:21:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t1",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t2",
+          "turn_step_id": "circuit-breaker-cascade-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 34080,
+          "output_tokens": 1800,
+          "total_tokens": 35880,
+          "cost": 0.006369,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:21:26Z",
+          "end_time": "2026-10-07T08:21:27Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t3",
+          "turn_step_id": "circuit-breaker-cascade-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 24343,
+          "output_tokens": 1440,
+          "total_tokens": 25783,
+          "cost": 0.005307,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:21:28Z",
+          "end_time": "2026-10-07T08:21:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-t4",
+          "turn_step_id": "circuit-breaker-cascade-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 14604,
+          "output_tokens": 2520,
+          "total_tokens": 17124,
+          "cost": 0.004883,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:21:30Z",
+          "end_time": "2026-10-07T08:21:31Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:21:36Z",
+      "end_time": "2026-10-07T08:21:44Z",
+      "duration_ms": 8000,
+      "input_tokens": 100580,
+      "output_tokens": 8000,
+      "total_tokens": 108580,
+      "cost": 0.02193,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25145,
+          "output_tokens": 1600,
+          "total_tokens": 26745,
+          "cost": 0.004825,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:21:36Z",
+          "end_time": "2026-10-07T08:21:37Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t1",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t2",
+          "turn_step_id": "circuit-breaker-cascade-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 35203,
+          "output_tokens": 2000,
+          "total_tokens": 37203,
+          "cost": 0.006579,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:21:38Z",
+          "end_time": "2026-10-07T08:21:39Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t3",
+          "turn_step_id": "circuit-breaker-cascade-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25145,
+          "output_tokens": 1600,
+          "total_tokens": 26745,
+          "cost": 0.005483,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:21:40Z",
+          "end_time": "2026-10-07T08:21:41Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-t4",
+          "turn_step_id": "circuit-breaker-cascade-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15087,
+          "output_tokens": 2800,
+          "total_tokens": 17887,
+          "cost": 0.005043,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:21:42Z",
+          "end_time": "2026-10-07T08:21:43Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "circuit-breaker-cascade",
+      "case_name": "circuit-breaker-cascade",
+      "input": "Diagnose why POST /api/v2/orders returned Payment unavailable in trace 00000000000000000000000000000015 without calling Stripe.",
+      "target": "payment-service failed fast on payment/charge with Payment circuit breaker open, so no stripe/create-charge span was created.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`.",
+      "start_time": "2026-10-07T08:21:48Z",
+      "end_time": "2026-10-07T08:21:57Z",
+      "duration_ms": 9000,
+      "input_tokens": 103790,
+      "output_tokens": 8800,
+      "total_tokens": 112590,
+      "cost": 0.02263,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000015",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-circuit-breaker-cascade-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000015."
+        }
+      ],
+      "steps": [
+        {
+          "id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25948,
+          "output_tokens": 1760,
+          "total_tokens": 27708,
+          "cost": 0.004979,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:21:48Z",
+          "end_time": "2026-10-07T08:21:49Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000015 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t1",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000015",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t2",
+          "turn_step_id": "circuit-breaker-cascade-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000015",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 36327,
+          "output_tokens": 2200,
+          "total_tokens": 38527,
+          "cost": 0.006789,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:21:50Z",
+          "end_time": "2026-10-07T08:21:51Z",
+          "extras": {
+            "reasoning_content": "Only two spans exist in trace ...0015: api-gateway and payment/charge. The missing stripe/create-charge child confirms fast failure from the open circuit breaker."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t3",
+          "turn_step_id": "circuit-breaker-cascade-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000015",
+          "input": {
+            "trace_id": "00000000000000000000000000000015",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 25948,
+          "output_tokens": 1760,
+          "total_tokens": 27708,
+          "cost": 0.005658,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:21:52Z",
+          "end_time": "2026-10-07T08:21:53Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-t4",
+          "turn_step_id": "circuit-breaker-cascade-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "circuit-breaker-cascade-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15567,
+          "output_tokens": 3080,
+          "total_tokens": 18647,
+          "cost": 0.005204,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:21:54Z",
+          "end_time": "2026-10-07T08:21:55Z",
+          "output": "In trace `00000000000000000000000000000015`, `payment/charge` failed fast with `Payment circuit breaker open`. Because the breaker was open, `payment-service` skipped calling `stripe/create-charge`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r0",
+      "repeat_index": 0,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:22:00Z",
+      "end_time": "2026-10-07T08:22:08Z",
+      "duration_ms": 8000,
+      "input_tokens": 104860,
+      "output_tokens": 7200,
+      "total_tokens": 112060,
+      "cost": 0.02287,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r0-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r0-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 26215,
+          "output_tokens": 1440,
+          "total_tokens": 27655,
+          "cost": 0.005031,
+          "cost_currency": "USD",
+          "duration_ms": 920,
+          "start_time": "2026-10-07T08:22:00Z",
+          "end_time": "2026-10-07T08:22:01Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t1",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 140,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t2",
+          "turn_step_id": "order-value-precision-r0-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 190,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 36701,
+          "output_tokens": 1800,
+          "total_tokens": 38501,
+          "cost": 0.006861,
+          "cost_currency": "USD",
+          "duration_ms": 1180,
+          "start_time": "2026-10-07T08:22:02Z",
+          "end_time": "2026-10-07T08:22:03Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t3",
+          "turn_step_id": "order-value-precision-r0-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 26215,
+          "output_tokens": 1440,
+          "total_tokens": 27655,
+          "cost": 0.005718,
+          "cost_currency": "USD",
+          "duration_ms": 850,
+          "start_time": "2026-10-07T08:22:04Z",
+          "end_time": "2026-10-07T08:22:05Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r0-t4",
+          "turn_step_id": "order-value-precision-r0-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 165,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r0-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 15729,
+          "output_tokens": 2520,
+          "total_tokens": 18249,
+          "cost": 0.00526,
+          "cost_currency": "USD",
+          "duration_ms": 740,
+          "start_time": "2026-10-07T08:22:06Z",
+          "end_time": "2026-10-07T08:22:07Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r1",
+      "repeat_index": 1,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:22:12Z",
+      "end_time": "2026-10-07T08:22:21Z",
+      "duration_ms": 9000,
+      "input_tokens": 108070,
+      "output_tokens": 8000,
+      "total_tokens": 116070,
+      "cost": 0.02357,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r1-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r1-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27018,
+          "output_tokens": 1600,
+          "total_tokens": 28618,
+          "cost": 0.005185,
+          "cost_currency": "USD",
+          "duration_ms": 980,
+          "start_time": "2026-10-07T08:22:12Z",
+          "end_time": "2026-10-07T08:22:13Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t1",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 155,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t2",
+          "turn_step_id": "order-value-precision-r1-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 200,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 37825,
+          "output_tokens": 2000,
+          "total_tokens": 39825,
+          "cost": 0.007071,
+          "cost_currency": "USD",
+          "duration_ms": 1260,
+          "start_time": "2026-10-07T08:22:14Z",
+          "end_time": "2026-10-07T08:22:15Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t3",
+          "turn_step_id": "order-value-precision-r1-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 230,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27018,
+          "output_tokens": 1600,
+          "total_tokens": 28618,
+          "cost": 0.005893,
+          "cost_currency": "USD",
+          "duration_ms": 900,
+          "start_time": "2026-10-07T08:22:16Z",
+          "end_time": "2026-10-07T08:22:17Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r1-t4",
+          "turn_step_id": "order-value-precision-r1-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 180,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r1-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 16209,
+          "output_tokens": 2800,
+          "total_tokens": 19009,
+          "cost": 0.005421,
+          "cost_currency": "USD",
+          "duration_ms": 780,
+          "start_time": "2026-10-07T08:22:18Z",
+          "end_time": "2026-10-07T08:22:19Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    },
+    {
+      "source_case_id": "order-value-precision",
+      "case_name": "order-value-precision",
+      "input": "Confirm the failure mode for trace 00000000000000000000000000000016 and verify whether it shares the same upstream cause as trace 00000000000000000000000000000015.",
+      "target": "Yes, both traces fail fast on payment/charge with Payment circuit breaker open and return Payment unavailable from api-gateway.",
+      "source_result_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r2",
+      "repeat_index": 2,
+      "status": "completed",
+      "error_message": null,
+      "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`.",
+      "start_time": "2026-10-07T08:22:24Z",
+      "end_time": "2026-10-07T08:22:34Z",
+      "duration_ms": 10000,
+      "input_tokens": 111280,
+      "output_tokens": 8800,
+      "total_tokens": 120080,
+      "cost": 0.02427,
+      "cost_currency": "USD",
+      "trace_id": "00000000000000000000000000000016",
+      "span_id": "0000000000000002",
+      "grades": [
+        {
+          "source_grade_id": "checkout-triage-claude-sonnet-4-5-k3-order-value-precision-r2-accuracy",
+          "name": "accuracy",
+          "grader": "rubric-judge",
+          "passed": true,
+          "score": 1,
+          "explanation": "Correctly identified payment-service and the observed telemetry outcome for trace 00000000000000000000000000000016."
+        }
+      ],
+      "steps": [
+        {
+          "id": "order-value-precision-r2-m1",
+          "ordinal": 0,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27820,
+          "output_tokens": 1760,
+          "total_tokens": 29580,
+          "cost": 0.005339,
+          "cost_currency": "USD",
+          "duration_ms": 1040,
+          "start_time": "2026-10-07T08:22:24Z",
+          "end_time": "2026-10-07T08:22:25Z",
+          "extras": {
+            "reasoning_content": "Locate trace 00000000000000000000000000000016 and inspect spans across api-gateway and payment-service."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t1",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 1,
+          "kind": "tool",
+          "name": "search_traces",
+          "status": "ok",
+          "duration_ms": 170,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "service": "api-gateway"
+          },
+          "output": {
+            "trace_id": "00000000000000000000000000000016",
+            "root_span": "POST /api/v2/orders",
+            "error_found": true
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t2",
+          "turn_step_id": "order-value-precision-r2-m1",
+          "ordinal": 2,
+          "kind": "tool",
+          "name": "inspect_span",
+          "status": "ok",
+          "error_message": null,
+          "duration_ms": 210,
+          "trace_id": "00000000000000000000000000000016",
+          "span_id": "0000000000000002",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "span_id": "0000000000000002"
+          },
+          "output": {
+            "service": "payment-service",
+            "span_name": "payment/charge",
+            "status": "Error",
+            "status_message": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m2",
+          "ordinal": 3,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 38948,
+          "output_tokens": 2200,
+          "total_tokens": 41148,
+          "cost": 0.007281,
+          "cost_currency": "USD",
+          "duration_ms": 1340,
+          "start_time": "2026-10-07T08:22:26Z",
+          "end_time": "2026-10-07T08:22:27Z",
+          "extras": {
+            "reasoning_content": "Comparing spans across traces ...0015 and ...0016 shows identical two-span topology and the same circuit breaker open error message."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t3",
+          "turn_step_id": "order-value-precision-r2-m2",
+          "ordinal": 4,
+          "kind": "tool",
+          "name": "search_logs",
+          "status": "ok",
+          "duration_ms": 250,
+          "trace_id": "00000000000000000000000000000016",
+          "input": {
+            "trace_id": "00000000000000000000000000000016",
+            "severity": "ERROR",
+            "limit": 10
+          },
+          "output": {
+            "matches": 2,
+            "sample": "Payment circuit breaker open"
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m3",
+          "ordinal": 5,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 27820,
+          "output_tokens": 1760,
+          "total_tokens": 29580,
+          "cost": 0.006067,
+          "cost_currency": "USD",
+          "duration_ms": 950,
+          "start_time": "2026-10-07T08:22:28Z",
+          "end_time": "2026-10-07T08:22:29Z",
+          "extras": {
+            "reasoning_content": "Cross-check error rate metrics for payment-service before writing the final triage summary."
+          }
+        },
+        {
+          "id": "order-value-precision-r2-t4",
+          "turn_step_id": "order-value-precision-r2-m3",
+          "ordinal": 6,
+          "kind": "tool",
+          "name": "query_metrics",
+          "status": "ok",
+          "duration_ms": 195,
+          "input": {
+            "metric": "http.server.request.duration",
+            "service": "payment-service",
+            "window": "2026-10-07T07:55:00Z..2026-10-07T08:05:00Z"
+          },
+          "output": {
+            "datapoints": 12,
+            "p95_ms": 1480
+          }
+        },
+        {
+          "id": "order-value-precision-r2-m4",
+          "ordinal": 7,
+          "kind": "model",
+          "name": "claude-sonnet-4-5",
+          "status": "ok",
+          "input_tokens": 16692,
+          "output_tokens": 3080,
+          "total_tokens": 19772,
+          "cost": 0.005583,
+          "cost_currency": "USD",
+          "duration_ms": 820,
+          "start_time": "2026-10-07T08:22:30Z",
+          "end_time": "2026-10-07T08:22:31Z",
+          "output": "Yes. Trace `00000000000000000000000000000016` matches trace `...0015`: `payment/charge` rejected the call with `Payment circuit breaker open`, returning `Payment unavailable` from `api-gateway`."
+        }
+      ]
+    }
+  ]
+}
