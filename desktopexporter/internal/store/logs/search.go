@@ -173,7 +173,7 @@ func logSummaryOrderBy(sortOption *search.Sort) (string, error) {
 		"severity":  "coalesce(l.severity_number, 0)",
 		"service":   "coalesce(l.service_name, '')",
 		"name":      "coalesce(l.event_name, '')",
-		"body":      "coalesce(body_preview(otel_value_json(l.body)), '')",
+		"body":      "coalesce(native_body_preview(l.body), '')",
 	}
 	expression, ok := expressions[sortOption.Field]
 	if !ok {

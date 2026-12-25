@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"math"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -966,4 +967,186 @@ func TestSearchLogsHardeningLikeRegexpAndBooleanCasing(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{`100%_a\b`}, gotArr)
+}
+
+func TestSearchLogsBodySortMatchesNativePreview(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	ld := plog.NewLogs()
+	sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+	add := func(eventName string, severity plog.SeverityNumber, set func(pcommon.Value)) {
+		r := sl.LogRecords().AppendEmpty()
+		r.SetTimestamp(1000)
+		r.SetEventName(eventName)
+		r.SetSeverityNumber(severity)
+		if severity >= plog.SeverityNumberError {
+			r.SetSeverityText("ERROR")
+		} else {
+			r.SetSeverityText("INFO")
+		}
+		set(r.Body())
+	}
+
+	add("empty_value", plog.SeverityNumberInfo, func(v pcommon.Value) {})
+	add("sql_null_body", plog.SeverityNumberInfo, func(v pcommon.Value) {})
+	add("empty_string", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetStr("") })
+	add("plain_string", plog.SeverityNumberError, func(v pcommon.Value) { v.SetStr("hello world") })
+	add("whitespace_string", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetStr("line1\r\n\t  line2\f line3") })
+	add("json_string", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetStr(`{"a":1,"b":"two"}`) })
+	add("long_string_301", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetStr(strings.Repeat("x", 301)) })
+	add("int_zero", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetInt(0) })
+	add("int_min", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetInt(math.MinInt64) })
+	add("int_max", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetInt(math.MaxInt64) })
+	add("float_normal", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(123.456) })
+	add("float_neg_zero", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(math.Copysign(0, -1)) })
+	add("float_nan", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(math.NaN()) })
+	add("float_pos_inf", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(math.Inf(1)) })
+	add("float_neg_inf", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(math.Inf(-1)) })
+	add("float_sci_large", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(1e25) })
+	add("float_sci_small", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetDouble(1e-7) })
+	add("bool_true", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetBool(true) })
+	add("bool_false", plog.SeverityNumberError, func(v pcommon.Value) { v.SetBool(false) })
+	add("bytes_empty", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptyBytes() })
+	add("bytes_short", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte{0x00, 0x01, 0x02}) })
+	add("bytes_long", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte(strings.Repeat("z", 40))) })
+	add("map_empty", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptyMap() })
+	add("array_empty", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptySlice() })
+	add("map_1", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptyMap().PutStr("only", "one") })
+	add("map_3", plog.SeverityNumberInfo, func(v pcommon.Value) {
+		m := v.SetEmptyMap()
+		m.PutStr("b", "two")
+		m.PutInt("a", 1)
+		m.PutEmptyMap("c").PutStr("inner", "x")
+	})
+	add("map_5", plog.SeverityNumberError, func(v pcommon.Value) {
+		m := v.SetEmptyMap()
+		m.PutStr("k5", "v5")
+		m.PutStr("k1", "v1")
+		m.PutInt("k2", 2)
+		m.PutBool("k3", true)
+		m.PutEmptySlice("k4").AppendEmpty().SetStr("el")
+	})
+	add("array_1", plog.SeverityNumberInfo, func(v pcommon.Value) { v.SetEmptySlice().AppendEmpty().SetStr("solo") })
+	add("array_3", plog.SeverityNumberInfo, func(v pcommon.Value) {
+		a := v.SetEmptySlice()
+		a.AppendEmpty().SetInt(1)
+		a.AppendEmpty().SetDouble(math.Copysign(0, -1))
+		a.AppendEmpty().SetEmptyMap().PutStr("k", "v")
+	})
+	add("array_5", plog.SeverityNumberInfo, func(v pcommon.Value) {
+		a := v.SetEmptySlice()
+		a.AppendEmpty().SetStr("a\nb")
+		a.AppendEmpty().SetBool(false)
+		a.AppendEmpty().SetEmptySlice().AppendEmpty().SetInt(9)
+		a.AppendEmpty().SetInt(4)
+		a.AppendEmpty().SetInt(5)
+	})
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
+		_, err := db.ExecContext(ctx, `update logs set body = null where event_name = 'sql_null_body'`)
+		return err
+	}))
+
+	// Verify preview parity between the native sort key, the displayed bodyPreview
+	// column, and the legacy JSON macro across every OTel VARIANT kind.
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		rows, err := db.QueryContext(ctx, `
+			select event_name,
+			       body is null as is_sql_null,
+			       coalesce(native_body_preview(body), '') as native_sort,
+			       native_body_preview(body) as displayed,
+			       coalesce(body_preview(otel_value_json(body)), '') as legacy_sort
+			from logs`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		seen := 0
+		for rows.Next() {
+			var name, nativeSort, displayed, legacySort string
+			var isSQLNull bool
+			require.NoError(t, rows.Scan(&name, &isSQLNull, &nativeSort, &displayed, &legacySort))
+			seen++
+			if name == "sql_null_body" {
+				require.True(t, isSQLNull, "sql_null_body row must store SQL NULL")
+			} else {
+				require.False(t, isSQLNull, "%s row must not be SQL NULL", name)
+			}
+			require.Equal(t, displayed, nativeSort, "sort key must match displayed bodyPreview for %s", name)
+			if name == "float_sci_large" {
+				// Go json.Marshal formats 1e25 as "1e+25" (matching displayed bodyPreview);
+				// DuckDB's JSON cast drops the '+' in the legacy path.
+				require.Equal(t, "1e+25", nativeSort)
+				require.Equal(t, "1e25", legacySort)
+				continue
+			}
+			require.Equal(t, legacySort, nativeSort, "native sort key must match legacy preview for %s", name)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, 30, seen)
+		return nil
+	}))
+
+	window := store.BoundedTimeRange(0, ^uint64(0))
+	for _, direction := range []string{"asc", "desc"} {
+		t.Run(direction, func(t *testing.T) {
+			opts := search.ResultOptions{Sort: &search.Sort{Field: "body", Direction: direction}}
+			rawSummaries, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+				return logs.SearchSummariesWithOptions(ctx, db, window, nil, opts)
+			})
+			require.NoError(t, err)
+			var summaries []logSummaryJSON
+			require.NoError(t, json.Unmarshal(rawSummaries, &summaries))
+			require.Len(t, summaries, 30)
+
+			expected := append([]logSummaryJSON(nil), summaries...)
+			sort.Slice(expected, func(i, j int) bool {
+				if expected[i].BodyPreview != expected[j].BodyPreview {
+					if direction == "asc" {
+						return expected[i].BodyPreview < expected[j].BodyPreview
+					}
+					return expected[i].BodyPreview > expected[j].BodyPreview
+				}
+				return expected[i].LogRef < expected[j].LogRef
+			})
+			require.Equal(t, expected, summaries, "summaries must be ordered by displayed bodyPreview (%s), tie-broken by logRef asc", direction)
+
+			// Verify SearchPage returns the exact same ordering across pages.
+			var paged []logSummaryJSON
+			for offset := int64(0); offset < int64(len(expected)); offset += 7 {
+				rawPage, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+					return logs.SearchPage(ctx, db, window, nil, opts, logs.PageOptions{Size: 7, Offset: offset})
+				})
+				require.NoError(t, err)
+				var page struct {
+					Total int              `json:"total"`
+					Logs  []logSummaryJSON `json:"logs"`
+				}
+				require.NoError(t, json.Unmarshal(rawPage, &page))
+				require.Equal(t, len(expected), page.Total)
+				paged = append(paged, page.Logs...)
+			}
+			require.Equal(t, expected, paged)
+
+			// Verify GetErrorNavigation locates error offsets in the body-sorted order.
+			rawNav, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+				return logs.GetErrorNavigation(ctx, db, window, nil, opts, "")
+			})
+			require.NoError(t, err)
+			var nav struct {
+				Count int `json:"count"`
+				Next  *struct {
+					LogRef string `json:"logRef"`
+					Offset int    `json:"offset"`
+				} `json:"next"`
+			}
+			require.NoError(t, json.Unmarshal(rawNav, &nav))
+			require.Equal(t, 3, nav.Count)
+			require.NotNil(t, nav.Next)
+			require.Equal(t, expected[nav.Next.Offset].LogRef, nav.Next.LogRef)
+		})
+	}
 }
