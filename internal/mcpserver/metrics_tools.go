@@ -17,11 +17,22 @@ import (
 )
 
 const (
-	maxMCPMetricGroups = viewerquery.MaxMetricGroupByGroups
-	maxDatapointsLimit = int(maxQueryLimit)
+	maxMCPMetricGroups        = viewerquery.MaxMetricGroupByGroups
+	maxDatapointsLimit        = int(maxQueryLimit)
+	bareGetMetricFallbackNote = "Note: no metric name or metricRef was provided, listing matching metrics (pass name or metricRef to inspect one metric)."
 )
 
 var defaultMCPQuantiles = viewerquery.DefaultMetricQuantiles
+
+type searchMetricsQuery struct {
+	ServiceName string
+	Name        string
+	Where       []whereSpec
+	Window      timeWindowInput
+	Limit       int
+	ArgsHint    string
+	PrefixNote  string
+}
 
 func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMessage, maxBytes int) *mcp.CallToolResult {
 	const argsHint = `expected optional {"serviceName": "...", "name": "...", "where": ["key=value"], "startTime": "...", "endTime": "...", "since": "1h", "anchor": "latest", "allTime": bool, "limit": 1..200}`
@@ -52,27 +63,38 @@ func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMes
 		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
 	}
 
-	win, err := resolveWindow(ctx, ds, args.timeWindowInput, scopeMetrics, false, time.Now())
+	return runSearchMetrics(ctx, ds, searchMetricsQuery{
+		ServiceName: strings.TrimSpace(args.ServiceName),
+		Name:        strings.TrimSpace(args.Name),
+		Where:       whereSpecs,
+		Window:      args.timeWindowInput,
+		Limit:       limit,
+		ArgsHint:    argsHint,
+	}, maxBytes)
+}
+
+func runSearchMetrics(ctx context.Context, ds DataSource, q searchMetricsQuery, maxBytes int) *mcp.CallToolResult {
+	win, err := resolveWindow(ctx, ds, q.Window, scopeMetrics, false, time.Now())
 	if err != nil {
-		return toolError(fmt.Sprintf("%v. Hint: %s", err, argsHint))
+		return toolError(fmt.Sprintf("%v. Hint: %s", err, q.ArgsHint))
 	}
 
 	var conds []map[string]any
-	if c := buildServiceCondition("searchMetricSummaries", strings.TrimSpace(args.ServiceName)); c != nil {
+	if c := buildServiceCondition("searchMetricSummaries", q.ServiceName); c != nil {
 		conds = append(conds, c)
 	}
-	if n := strings.TrimSpace(args.Name); n != "" {
-		conds = append(conds, buildFieldCondition("mcp-metric-name", "name", "=", n))
+	if q.Name != "" {
+		conds = append(conds, buildFieldCondition("mcp-metric-name", "name", "=", q.Name))
 	}
-	conds = append(conds, buildWhereConditions("datapoint", whereSpecs)...)
+	conds = append(conds, buildWhereConditions("datapoint", q.Where)...)
 
 	params := map[string]any{
 		"startTime": win.startParam(),
 		"endTime":   win.endParam(),
-		"limit":     limit + 1,
+		"limit":     q.Limit + 1,
 	}
-	if q := combineConditions(conds...); q != nil {
-		params["query"] = q
+	if query := combineConditions(conds...); query != nil {
+		params["query"] = query
 	}
 
 	raw, err := ds.CallRPC(ctx, "searchMetricSummaries", params)
@@ -95,9 +117,9 @@ func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMes
 	if err := json.Unmarshal(raw, &summaries); err != nil {
 		return toolError(fmt.Sprintf("decode search_metrics result: %v", err))
 	}
-	truncated := len(summaries) > limit
+	truncated := len(summaries) > q.Limit
 	if truncated {
-		summaries = summaries[:limit]
+		summaries = summaries[:q.Limit]
 	}
 
 	cols := []queryColumn{
@@ -122,11 +144,16 @@ func handleSearchMetrics(ctx context.Context, ds DataSource, rawArgs json.RawMes
 	}
 
 	var b strings.Builder
+	if q.PrefixNote != "" {
+		b.WriteString(q.PrefixNote)
+		b.WriteByte('\n')
+	}
 	if winLine := formatWindowLine(win); winLine != "" {
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
+	tableText, _ := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, q.Limit, maxSearchLimit, maxBytes)
+	b.WriteString(tableText)
 	servicesByName := make(map[string]map[string]bool)
 	hasMultiService := false
 	for _, s := range summaries {
@@ -206,6 +233,18 @@ func (r metricDatapointsRequest) metricRefID() string     { return r.MetricRef }
 func (r metricDatapointsRequest) metricService() string   { return r.ServiceName }
 func (r metricDatapointsRequest) metricSeriesRef() string { return r.SeriesRef }
 
+type metricSearchFallbackRequest struct {
+	ServiceName string
+	Limit       *int
+	Window      timeWindowInput
+}
+
+func (metricSearchFallbackRequest) isMetricToolRequest()    {}
+func (metricSearchFallbackRequest) metricName() string      { return "" }
+func (metricSearchFallbackRequest) metricRefID() string     { return "" }
+func (r metricSearchFallbackRequest) metricService() string { return r.ServiceName }
+func (metricSearchFallbackRequest) metricSeriesRef() string { return "" }
+
 const getMetricArgsHint = `expected {"name": "...", "metricRef": "<uuid>", or "seriesRef": "<uuid>", optional "serviceName", "where": ["k=v"], "groupBy": ["k"], "step": "5m" or "buckets": 1..1000, "quantiles": [0.5,0.95,0.99], "mode": "summary"|"metadata"|"datapoints", "limit": 1..500, time window}`
 
 type missingMetricIdentifierError struct{}
@@ -215,10 +254,6 @@ func (missingMetricIdentifierError) Error() string {
 }
 
 func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) {
-	trimmed := bytes.TrimSpace(rawArgs)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, missingMetricIdentifierError{}
-	}
 	var args struct {
 		Name        string    `json:"name"`
 		MetricRef   string    `json:"metricRef"`
@@ -233,29 +268,32 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 		Limit       *int      `json:"limit"`
 		timeWindowInput
 	}
-	if err := decodeStrictJSON(trimmed, &args); err != nil {
-		return nil, fmt.Errorf("invalid get_metric arguments: %v. Hint: %s", err, getMetricArgsHint)
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := decodeStrictJSON(trimmed, &args); err != nil {
+			return nil, fmt.Errorf("invalid get_metric arguments: %v. Hint: %s", err, getMetricArgsHint)
+		}
 	}
 	if args.Limit != nil && (*args.Limit < 1 || *args.Limit > maxDatapointsLimit) {
 		return nil, fmt.Errorf("limit must be between 1 and %d (got %d). Hint: %s", maxDatapointsLimit, *args.Limit, getMetricArgsHint)
 	}
 
 	name := strings.TrimSpace(args.Name)
-	ref := strings.TrimSpace(args.MetricRef)
+	if args.Name != "" && name == "" {
+		return nil, fmt.Errorf("name cannot be whitespace-only. Hint: %s", getMetricArgsHint)
+	}
 	serviceName := strings.TrimSpace(args.ServiceName)
-	seriesRef := strings.TrimSpace(args.SeriesRef)
-	if seriesRef != "" {
-		norm, err := normalizeUUIDID(seriesRef)
+	var seriesRef string
+	if args.SeriesRef != "" {
+		norm, err := normalizeUUIDID(args.SeriesRef)
 		if err != nil {
 			return nil, fmt.Errorf("seriesRef: %v. Hint: %s", err, getMetricArgsHint)
 		}
 		seriesRef = norm
 	}
-	if name == "" && ref == "" && seriesRef == "" {
-		return nil, missingMetricIdentifierError{}
-	}
-	if ref != "" {
-		norm, err := normalizeUUIDID(ref)
+	var ref string
+	if args.MetricRef != "" {
+		norm, err := normalizeUUIDID(args.MetricRef)
 		if err != nil {
 			return nil, fmt.Errorf("metricRef: %v. Hint: %s", err, getMetricArgsHint)
 		}
@@ -269,6 +307,7 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 			name = ""
 		}
 	}
+	hasIdentifier := name != "" || ref != "" || seriesRef != ""
 
 	groupBy, err := viewerquery.NormalizeMetricGroupByKeys(args.GroupBy, 5)
 	if err != nil {
@@ -330,6 +369,13 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 		if wErr != nil {
 			return nil, fmt.Errorf("%v. Hint: %s", wErr, getMetricArgsHint)
 		}
+		if !hasIdentifier {
+			return metricSearchFallbackRequest{
+				ServiceName: serviceName,
+				Limit:       args.Limit,
+				Window:      args.timeWindowInput,
+			}, nil
+		}
 		return metricMetadataRequest{
 			Name:          name,
 			MetricRef:     ref,
@@ -340,6 +386,12 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 	case "datapoints":
 		if bad := collectSummaryOpts(); len(bad) > 0 {
 			return nil, fmt.Errorf(`mode "datapoints" does not accept %s: use mode "summary" for aggregated values and bucketed time series`, strings.Join(bad, ", "))
+		}
+		if _, wErr := validateTimeWindowInputSyntax(args.timeWindowInput); wErr != nil {
+			return nil, fmt.Errorf("%v. Hint: %s", wErr, getMetricArgsHint)
+		}
+		if !hasIdentifier {
+			return nil, missingMetricIdentifierError{}
 		}
 		return metricDatapointsRequest{
 			Name:        name,
@@ -356,6 +408,15 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 		if step != "" && args.Buckets != nil {
 			return nil, fmt.Errorf("step and buckets cannot be combined. Hint: %s", getMetricArgsHint)
 		}
+		if step != "" {
+			stepNs, sErr := parseDurationOrNs(step)
+			if sErr != nil {
+				return nil, fmt.Errorf("step: %v. Hint: %s", sErr, getMetricArgsHint)
+			}
+			if stepNs == 0 {
+				return nil, fmt.Errorf("step: duration must be positive. Hint: %s", getMetricArgsHint)
+			}
+		}
 		if args.Buckets != nil && (*args.Buckets < 1 || *args.Buckets > 1000) {
 			return nil, fmt.Errorf("buckets must be between 1 and 1000 (got %d)", *args.Buckets)
 		}
@@ -367,6 +428,19 @@ func parseMetricToolRequest(rawArgs json.RawMessage) (metricToolRequest, error) 
 			if math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
 				return nil, fmt.Errorf("invalid quantile %v: must be between 0 and 1", q)
 			}
+		}
+		if _, wErr := validateTimeWindowInputSyntax(args.timeWindowInput); wErr != nil {
+			return nil, fmt.Errorf("%v. Hint: %s", wErr, getMetricArgsHint)
+		}
+		if !hasIdentifier {
+			if hasSummaryOpt {
+				return nil, missingMetricIdentifierError{}
+			}
+			return metricSearchFallbackRequest{
+				ServiceName: serviceName,
+				Limit:       args.Limit,
+				Window:      args.timeWindowInput,
+			}, nil
 		}
 		return metricSummaryRequest{
 			Name:        name,
@@ -396,6 +470,9 @@ func resolveMetricBuckets(win *resolvedWindow, step string, explicitBuckets *int
 	stepNs, err := parseDurationOrNs(step)
 	if err != nil {
 		return 0, fmt.Errorf("step: %v. Hint: %s", err, getMetricArgsHint)
+	}
+	if stepNs == 0 {
+		return 0, fmt.Errorf("step: duration must be positive. Hint: %s", getMetricArgsHint)
 	}
 	if !win.HasStart && win.StoredMinNs > 0 {
 		win.StartNs = win.StoredMinNs
@@ -581,6 +658,20 @@ func handleGetMetric(ctx context.Context, ds DataSource, rawArgs json.RawMessage
 			return toolError(formatMissingMetricIdentifierError(ctx, ds))
 		}
 		return toolError(err.Error())
+	}
+
+	if fallbackReq, ok := req.(metricSearchFallbackRequest); ok {
+		limit := defaultSearchLimit
+		if fallbackReq.Limit != nil {
+			limit = min(*fallbackReq.Limit, maxSearchLimit)
+		}
+		return runSearchMetrics(ctx, ds, searchMetricsQuery{
+			ServiceName: fallbackReq.ServiceName,
+			Window:      fallbackReq.Window,
+			Limit:       limit,
+			ArgsHint:    getMetricArgsHint,
+			PrefixNote:  bareGetMetricFallbackNote,
+		}, maxBytes)
 	}
 
 	ref := req.metricRefID()
@@ -776,20 +867,7 @@ func extractMCPAttrs(raw json.RawMessage) map[string]string {
 }
 
 func formatMCPAttrMap(raw json.RawMessage) string {
-	attrs := extractMCPAttrs(raw)
-	if len(attrs) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(attrs))
-	for k := range attrs {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		parts = append(parts, k+"="+attrs[k])
-	}
-	return strings.Join(parts, ", ")
+	return formatCatalogAttrMap(extractMCPAttrs(raw))
 }
 
 func fetchMCPMetricCatalog(ctx context.Context, ds DataSource, metricRef string) (mcpMetricCatalog, json.RawMessage, error) {
@@ -851,15 +929,6 @@ func fetchMCPMetricCatalog(ctx context.Context, ds DataSource, metricRef string)
 		ScopeAttrs:    scopeAttrs,
 		AvailableKeys: keys,
 	}, raw, nil
-}
-
-func matchMCPMetricWhere(entry mcpMetricCatalogEntry, resAttrs, scopeAttrs map[string]string, specs []whereSpec) bool {
-	for _, sp := range specs {
-		if !viewerquery.MatchMetricSeriesWhere(entry, resAttrs, scopeAttrs, sp) {
-			return false
-		}
-	}
-	return true
 }
 
 func formatMetricMetadataTable(result queryResult, limit *int, multiService bool, maxBytes int) string {

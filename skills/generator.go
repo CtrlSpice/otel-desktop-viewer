@@ -149,6 +149,8 @@ Also available: `+"`events`"+` and `+"`links`"+` (join `+"`trace_id`, `span_id`"
 
 ### Cumulative counter increase (retained data, reset-aware)
 
+Prefer `+"`get_metric`"+` for standard counter rates, increases, and fleet rollups unless writing a custom cross-signal SQL join.
+
 %s
 
 ## Evaluation tables

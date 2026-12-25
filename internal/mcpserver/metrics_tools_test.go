@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -145,22 +146,275 @@ func TestGetMetricCrossServiceAndGroupBy(t *testing.T) {
 				"services": ["api", "orders"],
 				"groupBy": ["service"],
 				"groups": [
-					{"values": {"service": "api"}, "seriesCount": 2, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 10, "sum": 100, "avg": 10, "increase": 50, "rate": 0.5, "hasReset": false}]},
-					{"values": {"service": "orders"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 5, "sum": 40, "avg": 8, "increase": 20, "rate": 0.2, "hasReset": false}]}
+					{"values": {"service": "api"}, "seriesCount": 2, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 10, "sum": 100, "avg": 10, "increase": 50, "rate": 0.5}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 5, "sum": 40, "avg": 8, "increase": 20, "rate": 0.2}]}
 				],
-				"totals": [{"bucketStart": "1790935200000000000", "sum": 140, "increase": 70, "rate": 0.7}],
-				"peaks": {"maxRate": 0.7},
+				"totals": [{"bucketStart": "1790935200000000000", "groupCount": 2, "sampleCount": 15, "sum": 140, "increase": 70, "rate": 0.7}],
+				"peaks": {"maxRate": {"bucketStart": "1790935200000000000", "value": 0.7}},
+				"truncated": false
+			}`),
+			stubKey("getCrossServiceMetricAggregate", map[string]any{
+				"name":          "http_requests_total",
+				"startTime":     nil,
+				"endTime":       nil,
+				"where":         map[string]string{},
+				"groupBy":       []string{"service"},
+				"targetBuckets": "2",
+				"quantiles":     defaultMCPQuantiles,
+				"tzOffsetNs":    "0",
+			}): json.RawMessage(`{
+				"name": "http_requests_total",
+				"unit": "1",
+				"metricType": "Sum",
+				"services": ["api", "orders"],
+				"groupBy": ["service"],
+				"groups": [
+					{"values": {"service": "api"}, "seriesCount": 2, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 10, "sum": 100, "avg": 10, "increase": 50, "rate": 0.5, "hasReset": false}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935260000000000", "sampleCount": 5, "sum": 40, "avg": 8, "increase": 20, "rate": 0.2, "hasReset": false}]}
+				],
+				"totals": [
+					{"bucketStart": "1790935200000000000", "groupCount": 1, "sampleCount": 10, "sum": 100, "increase": 50, "rate": 0.5, "hasReset": false},
+					{"bucketStart": "1790935260000000000", "groupCount": 1, "sampleCount": 5, "sum": 40, "increase": 20, "rate": 0.2, "hasReset": false}
+				],
+				"peaks": {"maxRate": {"bucketStart": "1790935200000000000", "value": 0.5}},
+				"truncated": false
+			}`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "process_resident_memory_bytes"),
+			}): json.RawMessage(`[
+				{"metricRef": "` + refA + `", "name": "process_resident_memory_bytes", "metricType": "Gauge", "serviceName": "api"},
+				{"metricRef": "` + refB + `", "name": "process_resident_memory_bytes", "metricType": "Gauge", "serviceName": "orders"}
+			]`),
+			stubKey("getCrossServiceMetricAggregate", map[string]any{
+				"name":          "process_resident_memory_bytes",
+				"startTime":     nil,
+				"endTime":       nil,
+				"where":         map[string]string{},
+				"groupBy":       []string{"service"},
+				"targetBuckets": "1",
+				"quantiles":     defaultMCPQuantiles,
+				"tzOffsetNs":    "0",
+			}): json.RawMessage(`{
+				"name": "process_resident_memory_bytes",
+				"unit": "By",
+				"metricType": "Gauge",
+				"services": ["api", "orders"],
+				"groupBy": ["service"],
+				"groups": [
+					{"values": {"service": "api"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 4, "avg": 200.5, "min": 190, "max": 210}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 4, "avg": 100.5, "min": 95, "max": 105}]}
+				],
+				"totals": [{"bucketStart": "1790935200000000000", "groupCount": 2, "sampleCount": 8, "sumOfAvgs": 301.0, "avgOfAvgs": 150.5, "min": 95, "max": 210}],
+				"peaks": {
+					"maxSumOfAvgs": {"bucketStart": "1790935200000000000", "value": 301.0},
+					"maxAvg": {"bucketStart": "1790935200000000000", "value": 150.5}
+				},
+				"truncated": false
+			}`),
+			stubKey("getCrossServiceMetricAggregate", map[string]any{
+				"name":          "process_resident_memory_bytes",
+				"startTime":     nil,
+				"endTime":       nil,
+				"where":         map[string]string{},
+				"groupBy":       []string{"service"},
+				"targetBuckets": "2",
+				"quantiles":     defaultMCPQuantiles,
+				"tzOffsetNs":    "0",
+			}): json.RawMessage(`{
+				"name": "process_resident_memory_bytes",
+				"unit": "By",
+				"metricType": "Gauge",
+				"services": ["api", "orders"],
+				"groupBy": ["service"],
+				"groups": [
+					{"values": {"service": "api"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935200000000000", "sampleCount": 4, "avg": 200.5, "min": 190, "max": 210}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "scalarBuckets": [{"bucketStart": "1790935260000000000", "sampleCount": 4, "avg": 100.5, "min": 95, "max": 105}]}
+				],
+				"totals": [
+					{"bucketStart": "1790935200000000000", "groupCount": 2, "sampleCount": 8, "sumOfAvgs": 301.0, "avgOfAvgs": 150.5, "min": 95, "max": 210},
+					{"bucketStart": "1790935260000000000", "groupCount": 2, "sampleCount": 8, "sumOfAvgs": 320.0, "avgOfAvgs": 160.0, "min": 100, "max": 220}
+				],
+				"peaks": {
+					"maxSumOfAvgs": {"bucketStart": "1790935260000000000", "value": 320.0},
+					"minSumOfAvgs": {"bucketStart": "1790935200000000000", "value": 301.0},
+					"maxAvg": {"bucketStart": "1790935260000000000", "value": 160.0},
+					"minAvg": {"bucketStart": "1790935200000000000", "value": 150.5}
+				},
+				"truncated": false
+			}`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+				"query":     buildFieldCondition("mcp-metric-name", "name", "=", "http_request_duration_seconds"),
+			}): json.RawMessage(`[
+				{"metricRef": "` + refA + `", "name": "http_request_duration_seconds", "metricType": "Histogram", "serviceName": "api"},
+				{"metricRef": "` + refB + `", "name": "http_request_duration_seconds", "metricType": "Histogram", "serviceName": "orders"}
+			]`),
+			stubKey("getCrossServiceMetricAggregate", map[string]any{
+				"name":          "http_request_duration_seconds",
+				"startTime":     nil,
+				"endTime":       nil,
+				"where":         map[string]string{},
+				"groupBy":       []string{"service"},
+				"targetBuckets": "1",
+				"quantiles":     defaultMCPQuantiles,
+				"tzOffsetNs":    "0",
+			}): json.RawMessage(`{
+				"name": "http_request_duration_seconds",
+				"unit": "s",
+				"metricType": "Histogram",
+				"services": ["api", "orders"],
+				"groupBy": ["service"],
+				"groups": [
+					{"values": {"service": "api"}, "seriesCount": 1, "histogramBuckets": [{"bucketStart": "1790935200000000000", "count": 20, "sum": 12.5, "min": 0.1, "max": 2.4, "quantiles": {"0.5": 0.4, "0.95": 1.8, "0.99": 2.3}}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "histogramBuckets": [{"bucketStart": "1790935200000000000", "count": 10, "sum": 5.5, "min": 0.2, "max": 1.2, "quantiles": {"0.5": 0.5, "0.95": 1.1, "0.99": 1.2}}]}
+				],
+				"totals": [{"bucketStart": "1790935200000000000", "groupCount": 2, "count": 30, "sum": 18.0, "min": 0.1, "max": 2.4}],
+				"peaks": {"maxCount": {"bucketStart": "1790935200000000000", "value": 30}},
+				"truncated": false
+			}`),
+			stubKey("getCrossServiceMetricAggregate", map[string]any{
+				"name":          "http_request_duration_seconds",
+				"startTime":     nil,
+				"endTime":       nil,
+				"where":         map[string]string{},
+				"groupBy":       []string{"service"},
+				"targetBuckets": "2",
+				"quantiles":     defaultMCPQuantiles,
+				"tzOffsetNs":    "0",
+			}): json.RawMessage(`{
+				"name": "http_request_duration_seconds",
+				"unit": "s",
+				"metricType": "Histogram",
+				"services": ["api", "orders"],
+				"groupBy": ["service"],
+				"groups": [
+					{"values": {"service": "api"}, "seriesCount": 1, "histogramBuckets": [{"bucketStart": "1790935200000000000", "count": 20, "sum": 12.5, "min": 0.1, "max": 2.4, "quantiles": {"0.5": 0.4, "0.95": 1.8, "0.99": 2.3}}]},
+					{"values": {"service": "orders"}, "seriesCount": 1, "histogramBuckets": [{"bucketStart": "1790935260000000000", "count": 10, "sum": 5.5, "min": 0.2, "max": 1.2, "quantiles": {"0.5": 0.5, "0.95": 2.1, "0.99": 2.4}}]}
+				],
+				"totals": [
+					{"bucketStart": "1790935200000000000", "groupCount": 1, "count": 20, "sum": 12.5, "min": 0.1, "max": 2.4},
+					{"bucketStart": "1790935260000000000", "groupCount": 1, "count": 10, "sum": 5.5, "min": 0.2, "max": 1.2}
+				],
+				"peaks": {
+					"maxCount": {"bucketStart": "1790935200000000000", "value": 20},
+					"maxQuantiles": {
+						"0.95": {"bucketStart": "1790935260000000000", "value": 2.1}
+					}
+				},
 				"truncated": false
 			}`),
 		},
 	}
 
+	fleetSection := func(t *testing.T, out string) string {
+		t.Helper()
+		_, after, ok := strings.Cut(out, "\n\nFLEET TOTAL\n")
+		require.True(t, ok, "missing FLEET TOTAL section in:\n%s", out)
+		return after
+	}
+
+	// Counter (Sum) single-bucket FLEET TOTAL uses Sum columns and omits 1-bucket PEAKS.
 	res := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "http_requests_total"}), defaultMaxQueryBytes)
 	require.False(t, res.IsError)
 	text := textFromCallResult(t, res)
-	assert.Contains(t, text, "FLEET TOTAL")
-	assert.Contains(t, text, "0.7")
-	assert.Contains(t, text, "PEAKS:")
+	sumFleet := fleetSection(t, text)
+	sumHeader := strings.SplitN(sumFleet, "\n", 2)[0]
+	assert.Contains(t, sumHeader, "bucketStart")
+	assert.Contains(t, sumHeader, "groupCount")
+	assert.Contains(t, sumHeader, "sampleCount")
+	assert.Contains(t, sumHeader, "sum")
+	assert.Contains(t, sumHeader, "increase")
+	assert.Contains(t, sumHeader, "rate")
+	assert.Contains(t, sumHeader, "hasReset")
+	assert.NotContains(t, sumHeader, "avgOfAvgs")
+	assert.NotContains(t, sumHeader, "sumOfAvgs")
+	assert.NotContains(t, sumHeader, "fleetTotal")
+	assert.NotContains(t, sumHeader, "perServiceAvg")
+	assert.NotContains(t, strings.Fields(sumHeader), "count")
+	assert.Contains(t, sumFleet, "0.7")
+	assert.Contains(t, sumFleet, "false")
+	assert.NotContains(t, text, "NULL")
+	assert.NotContains(t, text, "PEAKS:")
+
+	// Counter (Sum) multi-bucket includes PEAKS.
+	sumMultiRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "http_requests_total", "buckets": 2}), defaultMaxQueryBytes)
+	require.False(t, sumMultiRes.IsError)
+	sumMultiText := textFromCallResult(t, sumMultiRes)
+	assert.Contains(t, sumMultiText, "PEAKS:")
+	assert.Contains(t, sumMultiText, `"maxRate"`)
+
+	// Gauge single-bucket GROUPS and FLEET TOTAL omit dead counter columns and 1-bucket PEAKS.
+	gaugeRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "process_resident_memory_bytes"}), defaultMaxQueryBytes)
+	require.False(t, gaugeRes.IsError)
+	gaugeText := textFromCallResult(t, gaugeRes)
+	beforeFleet, gaugeFleet, hasFleet := strings.Cut(gaugeText, "\n\nFLEET TOTAL\n")
+	require.True(t, hasFleet)
+	_, groupsPart, hasGroups := strings.Cut(beforeFleet, "\n\nGROUPS\n")
+	require.True(t, hasGroups)
+	gaugeGroupsHeader := strings.SplitN(groupsPart, "\n", 2)[0]
+	for _, wantCol := range []string{"service", "series", "sampleCount", "avg", "min", "max"} {
+		assert.Contains(t, gaugeGroupsHeader, wantCol)
+	}
+	for _, deadCol := range []string{"sum", "increase", "rate", "hasReset"} {
+		assert.NotContains(t, gaugeGroupsHeader, deadCol)
+	}
+	assert.NotContains(t, gaugeText, "NULL")
+	gaugeHeader := strings.SplitN(gaugeFleet, "\n", 2)[0]
+	for _, wantCol := range []string{"bucketStart", "groupCount", "sampleCount", "fleetTotal", "perServiceAvg", "min", "max"} {
+		assert.Contains(t, gaugeHeader, wantCol)
+	}
+	assert.Less(t, strings.Index(gaugeHeader, "fleetTotal"), strings.Index(gaugeHeader, "perServiceAvg"))
+	assert.NotContains(t, gaugeHeader, "increase")
+	assert.NotContains(t, gaugeHeader, "rate")
+	assert.NotContains(t, strings.Fields(gaugeHeader), "count")
+	assert.NotContains(t, gaugeHeader, "sumOfAvgs")
+	assert.NotContains(t, gaugeHeader, "avgOfAvgs")
+	assert.Contains(t, gaugeFleet, "301")
+	assert.Contains(t, gaugeFleet, "150.5")
+	assert.NotContains(t, gaugeText, "PEAKS:")
+	assert.NotContains(t, gaugeText, "maxAvg")
+	assert.NotContains(t, gaugeText, "maxSumOfAvgs")
+
+	// Gauge multi-bucket PEAKS aligns display keys with fleetTotal and perServiceAvg.
+	gaugeMultiRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "process_resident_memory_bytes", "buckets": 2}), defaultMaxQueryBytes)
+	require.False(t, gaugeMultiRes.IsError)
+	gaugeMultiText := textFromCallResult(t, gaugeMultiRes)
+	assert.Contains(t, gaugeMultiText, "PEAKS:")
+	assert.Contains(t, gaugeMultiText, `"maxFleetTotal"`)
+	assert.Contains(t, gaugeMultiText, `"maxPerServiceAvg"`)
+	assert.NotContains(t, gaugeMultiText, `"maxAvg"`)
+	assert.NotContains(t, gaugeMultiText, `"maxSumOfAvgs"`)
+
+	// Histogram FLEET TOTAL renders bucketStart, groupCount, count, sum, min, max.
+	histRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "http_request_duration_seconds"}), defaultMaxQueryBytes)
+	require.False(t, histRes.IsError)
+	histText := textFromCallResult(t, histRes)
+	histFleet := fleetSection(t, histText)
+	histHeader := strings.SplitN(histFleet, "\n", 2)[0]
+	for _, wantCol := range []string{"bucketStart", "groupCount", "count", "sum", "min", "max"} {
+		assert.Contains(t, histHeader, wantCol)
+	}
+	assert.NotContains(t, histHeader, "sampleCount")
+	assert.NotContains(t, histHeader, "increase")
+	assert.NotContains(t, histHeader, "rate")
+	assert.NotContains(t, histHeader, "fleetTotal")
+	assert.Contains(t, histFleet, "30")
+	assert.Contains(t, histFleet, "18")
+	assert.NotContains(t, histText, "NULL")
+	assert.NotContains(t, histText, "PEAKS:")
+
+	// Histogram multi-bucket PEAKS formats nested maxQuantiles bucketStart as RFC3339.
+	histMultiRes := handleGetMetric(ctx, ds, mustJSON(t, map[string]any{"name": "http_request_duration_seconds", "buckets": 2}), defaultMaxQueryBytes)
+	require.False(t, histMultiRes.IsError)
+	histMultiText := textFromCallResult(t, histMultiRes)
+	assert.Contains(t, histMultiText, "PEAKS:")
+	assert.Contains(t, histMultiText, `"maxQuantiles":{"0.95":{"bucketStart":"2026-10-02T10:01:00Z","value":2.1}}`)
+	assert.NotContains(t, histMultiText, "1790935260000000000")
 }
 
 func TestGetMetricMultiServiceSeriesMode(t *testing.T) {
@@ -216,8 +470,53 @@ func TestParseMetricToolRequestMatrix(t *testing.T) {
 		check   func(*testing.T, metricToolRequest)
 	}{
 		{
-			name:    "missing name, metricRef, and seriesRef redirects to search_metrics",
-			args:    map[string]any{"allTime": true},
+			name: "missing name, metricRef, and seriesRef without detail options falls back to search_metrics",
+			args: map[string]any{"allTime": true},
+			check: func(t *testing.T, req metricToolRequest) {
+				f, ok := req.(metricSearchFallbackRequest)
+				require.True(t, ok)
+				assert.True(t, f.Window.AllTime)
+			},
+		},
+		{
+			name: "missing identifiers with metadata mode and serviceName falls back to search_metrics",
+			args: map[string]any{"serviceName": "checkout", "mode": "metadata", "limit": 500},
+			check: func(t *testing.T, req metricToolRequest) {
+				f, ok := req.(metricSearchFallbackRequest)
+				require.True(t, ok)
+				assert.Equal(t, "checkout", f.ServiceName)
+				require.NotNil(t, f.Limit)
+				assert.Equal(t, 500, *f.Limit)
+			},
+		},
+		{
+			name:    "missing identifiers with datapoints mode still requires identifier",
+			args:    map[string]any{"mode": "datapoints"},
+			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
+		},
+		{
+			name:    "missing identifiers with groupBy still requires identifier",
+			args:    map[string]any{"groupBy": []string{"service"}},
+			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
+		},
+		{
+			name:    "missing identifiers with quantiles still requires identifier",
+			args:    map[string]any{"quantiles": []float64{0.95}},
+			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
+		},
+		{
+			name:    "missing identifiers with step still requires identifier",
+			args:    map[string]any{"step": "5m"},
+			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
+		},
+		{
+			name:    "missing identifiers with buckets still requires identifier",
+			args:    map[string]any{"buckets": 10},
+			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
+		},
+		{
+			name:    "missing identifiers with where still requires identifier",
+			args:    map[string]any{"where": []string{"status=500"}},
 			wantErr: `provide name, metricRef, or seriesRef (use search_metrics to list available metrics)`,
 		},
 		{
@@ -528,6 +827,36 @@ func TestGetMetricIdentifiersAutoSelectAndDescriptorMatching(t *testing.T) {
 				{"name": "http_requests_total"},
 				{"name": "process_cpu_seconds"}
 			]`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+			}): json.RawMessage(`[
+				{"metricRef": "` + refSingle + `", "name": "http_requests_total", "unit": "1", "metricType": "Sum", "serviceName": "user-service", "seriesCount": 1, "dataPointCount": 10, "lastValue": 42, "lastSeen": "1790935200000000000"},
+				{"metricRef": "` + refMulti + `", "name": "process_cpu_seconds", "unit": "s", "metricType": "Sum", "serviceName": "order-service", "seriesCount": 2, "dataPointCount": 20, "lastValue": 99, "lastSeen": "1790935200000000000"}
+			]`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     201,
+			}): json.RawMessage(`[
+				{"metricRef": "` + refSingle + `", "name": "http_requests_total", "unit": "1", "metricType": "Sum", "serviceName": "user-service", "seriesCount": 1, "dataPointCount": 10, "lastValue": 42, "lastSeen": "1790935200000000000"}
+			]`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": "1792450800000000000",
+				"endTime":   "1792454400000000000",
+				"limit":     26,
+			}): json.RawMessage(`[
+				{"metricRef": "` + refSingle + `", "name": "http_requests_total", "unit": "1", "metricType": "Sum", "serviceName": "user-service", "seriesCount": 1, "dataPointCount": 10, "lastValue": 42, "lastSeen": "1792454400000000000"}
+			]`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     26,
+				"query":     buildServiceCondition("searchMetricSummaries", "user-service"),
+			}): json.RawMessage(`[
+				{"metricRef": "` + refSingle + `", "name": "http_requests_total", "unit": "1", "metricType": "Sum", "serviceName": "user-service", "seriesCount": 1, "dataPointCount": 10, "lastValue": 42, "lastSeen": "1790935200000000000"}
+			]`),
 			stubKey("query", map[string]any{
 				"sql":   "select distinct metric_id::varchar from metric_series where id = '" + series1 + "'::uuid order by metric_id asc",
 				"limit": uint64(2),
@@ -655,16 +984,129 @@ func TestGetMetricIdentifiersAutoSelectAndDescriptorMatching(t *testing.T) {
 		},
 	}
 
-	// Empty, omitted, or null rawArgs list available metric names in error message.
-	for _, emptyRaw := range []json.RawMessage{json.RawMessage(`{}`), nil, json.RawMessage(`   `), json.RawMessage(`null`)} {
-		missingRes := handleGetMetric(ctx, ds, emptyRaw, defaultMaxQueryBytes)
-		assert.True(t, missingRes.IsError)
+	// Bare get_metric calls without detail/aggregation options fall back to search_metrics with note.
+	for _, bareRaw := range []json.RawMessage{
+		nil,
+		json.RawMessage(`   `),
+		json.RawMessage(`null`),
+		json.RawMessage(`{}`),
+		mustJSON(t, map[string]any{"allTime": true}),
+		mustJSON(t, map[string]any{"allTime": false}),
+		mustJSON(t, map[string]any{"allTime": true, "limit": 500}),
+		mustJSON(t, map[string]any{"endTime": "2026-10-20T00:00:00Z", "since": "1h"}),
+		mustJSON(t, map[string]any{"serviceName": "user-service", "mode": "metadata"}),
+	} {
+		fallbackRes := handleGetMetric(ctx, ds, bareRaw, defaultMaxQueryBytes)
+		require.False(t, fallbackRes.IsError, "expected fallback for %s: %s", string(bareRaw), textFromCallResult(t, fallbackRes))
+		fallbackText := textFromCallResult(t, fallbackRes)
+		assert.Contains(t, fallbackText, "Note: no metric name or metricRef was provided, listing matching metrics (pass name or metricRef to inspect one metric).")
+		assert.Contains(t, fallbackText, "http_requests_total")
+		assert.Contains(t, fallbackText, refSingle)
+	}
+
+	// Invalid syntax on bare calls still returns IsError: true instead of falling back.
+	for _, badRaw := range []struct {
+		args    map[string]any
+		wantSub string
+	}{
+		{args: map[string]any{"limit": 501}, wantSub: "limit must be between 1 and 500"},
+		{args: map[string]any{"limit": 0}, wantSub: "limit must be between 1 and 500"},
+		{args: map[string]any{"mode": "bogus"}, wantSub: `invalid mode "bogus"`},
+		{args: map[string]any{"mode": "series"}, wantSub: `invalid mode "series"`},
+		{args: map[string]any{"startTime": "not-a-time"}, wantSub: "startTime:"},
+		{args: map[string]any{"step": "not-a-duration"}, wantSub: "step:"},
+		{args: map[string]any{"step": "0"}, wantSub: "step: duration must be positive"},
+		{args: map[string]any{"step": "0s"}, wantSub: "step:"},
+		{args: map[string]any{"name": "   "}, wantSub: "name cannot be whitespace-only"},
+		{args: map[string]any{"metricRef": "   "}, wantSub: "metricRef:"},
+		{args: map[string]any{"seriesRef": "   "}, wantSub: "seriesRef:"},
+		{args: map[string]any{"buckets": 0}, wantSub: "buckets must be between 1 and 1000"},
+		{args: map[string]any{"quantiles": []float64{1.5}}, wantSub: "invalid quantile"},
+		{args: map[string]any{"where": []string{"missing-equals"}}, wantSub: "="},
+		{args: map[string]any{"groupBy": []string{""}}, wantSub: "groupBy"},
+	} {
+		badRes := handleGetMetric(ctx, ds, mustJSON(t, badRaw.args), defaultMaxQueryBytes)
+		assert.True(t, badRes.IsError, "expected syntax error for %v", badRaw.args)
+		assert.Contains(t, textFromCallResult(t, badRes), badRaw.wantSub)
+	}
+
+	// Bare get_metric fallback respects 1h-at-latest default bounds vs allTime: true, and clamped limit: 500 uses max-200 footer.
+	const (
+		storedMinNs  = "1792425600000000000" // 2026-10-19T16:00:00Z
+		storedMaxNs  = "1792454400000000000" // 2026-10-20T00:00:00Z
+		latest1hFrom = "1792450800000000000" // 2026-10-19T23:00:00Z
+	)
+	manySummaries := make([]map[string]any, 201)
+	for i := range manySummaries {
+		manySummaries[i] = map[string]any{
+			"metricRef":      refSingle,
+			"name":           "http_requests_total",
+			"unit":           "1",
+			"metricType":     "Sum",
+			"serviceName":    "user-service",
+			"seriesCount":    1,
+			"dataPointCount": 10,
+		}
+	}
+	boundedDS := &stubDataSource{
+		rpc: map[string]json.RawMessage{
+			stubKey("query", map[string]any{
+				"sql":   discoverBoundsSQL,
+				"limit": uint64(1),
+			}): mustJSON(t, map[string]any{
+				"columns": []queryColumn{
+					{Name: "spans_min", Type: "VARCHAR"}, {Name: "spans_max", Type: "VARCHAR"},
+					{Name: "logs_min", Type: "VARCHAR"}, {Name: "logs_max", Type: "VARCHAR"},
+					{Name: "metrics_min", Type: "VARCHAR"}, {Name: "metrics_max", Type: "VARCHAR"},
+				},
+				"rows":      [][]any{{storedMinNs, storedMaxNs, storedMinNs, storedMaxNs, storedMinNs, storedMaxNs}},
+				"truncated": false,
+			}),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": latest1hFrom,
+				"endTime":   storedMaxNs,
+				"limit":     26,
+			}): json.RawMessage(`[
+				{"metricRef": "` + refSingle + `", "name": "http_requests_total", "unit": "1", "metricType": "Sum", "serviceName": "user-service", "seriesCount": 1, "dataPointCount": 10}
+			]`),
+			stubKey("searchMetricSummaries", map[string]any{
+				"startTime": nil,
+				"endTime":   nil,
+				"limit":     201,
+			}): mustJSON(t, manySummaries),
+		},
+	}
+	for _, raw1h := range []json.RawMessage{json.RawMessage(`{}`), mustJSON(t, map[string]any{"allTime": false})} {
+		res1h := handleGetMetric(ctx, boundedDS, raw1h, defaultMaxQueryBytes)
+		require.False(t, res1h.IsError, "expected 1h fallback for %s: %s", string(raw1h), textFromCallResult(t, res1h))
+		text1h := textFromCallResult(t, res1h)
+		assert.Contains(t, text1h, "Window: 2026-10-19T23:00:00Z..2026-10-20T00:00:00Z (1h at latest")
+	}
+	resClamped200 := handleGetMetric(ctx, boundedDS, mustJSON(t, map[string]any{"allTime": true, "limit": 500}), defaultMaxQueryBytes)
+	require.False(t, resClamped200.IsError)
+	textClamped200 := textFromCallResult(t, resClamped200)
+	assert.Contains(t, textClamped200, "Window: 2026-10-19T16:00:00Z..2026-10-20T00:00:00Z (all stored)")
+	assert.Contains(t, textClamped200, "[200 rows shown (max limit 200). Narrow filters to see specific matches.]")
+	assert.NotContains(t, textClamped200, "Pass a higher limit")
+	assert.NotContains(t, textClamped200, "WHERE")
+
+	// Detail/aggregation-only options without an identifier still error and list available metric names.
+	for _, aggArgs := range []map[string]any{
+		{"groupBy": []string{"service"}},
+		{"quantiles": []float64{0.95}},
+		{"step": "5m"},
+		{"buckets": 10},
+		{"where": []string{"k=v"}},
+		{"mode": "datapoints"},
+	} {
+		missingRes := handleGetMetric(ctx, ds, mustJSON(t, aggArgs), defaultMaxQueryBytes)
+		assert.True(t, missingRes.IsError, "expected missing identifier error for %v", aggArgs)
 		missingText := textFromCallResult(t, missingRes)
 		assert.Contains(t, missingText, "provide name, metricRef, or seriesRef (available metrics: http_requests_total, process_cpu_seconds - use search_metrics to filter)")
 	}
 
-	// Empty identifiers fail open cleanly when searchMetricSummaries is unavailable.
-	missingEmptyDS := handleGetMetric(ctx, &stubDataSource{}, json.RawMessage(`{}`), defaultMaxQueryBytes)
+	// Missing identifier with aggregation option fails open cleanly when searchMetricSummaries is unavailable.
+	missingEmptyDS := handleGetMetric(ctx, &stubDataSource{}, mustJSON(t, map[string]any{"mode": "datapoints"}), defaultMaxQueryBytes)
 	assert.True(t, missingEmptyDS.IsError)
 	assert.Contains(t, textFromCallResult(t, missingEmptyDS), "provide name, metricRef, or seriesRef (use search_metrics to list available metrics)")
 

@@ -282,7 +282,8 @@ func handleSearchEvalRuns(ctx context.Context, ds DataSource, win resolvedWindow
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	b.WriteString(formatQueryTableWithLimit(mapTableResult(fields, items, truncated), maxBytes))
+	tableText, _ := formatSearchTableWithLimit(mapTableResult(fields, items, truncated), limit, maxSearchLimit, maxBytes)
+	b.WriteString(tableText)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
@@ -467,7 +468,7 @@ func handleSearchEvalTags(ctx context.Context, ds DataSource, datasets []string,
 	if truncated {
 		header = fmt.Sprintf("LOCAL TAGS (showing %d of %d)\n", len(tagsList), total)
 	}
-	tableText, _ := formatSearchTableWithLimit(mapTableResult(fields, tagsList, truncated), maxBytes, maxSearchLimit)
+	tableText, _ := formatSearchTableWithLimit(mapTableResult(fields, tagsList, truncated), limit, maxSearchLimit, maxBytes)
 	out := header + tableText
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(out, maxBytes)}}}
 }
@@ -581,7 +582,7 @@ func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, 
 		} else {
 			params["limit"] = r.Limit
 		}
-		return handleGetEvalStep(ctx, ds, params, maxBytes)
+		return handleGetEvalStep(ctx, ds, params, r.Limit, maxBytes)
 	case evalGetCaseRequest:
 		return handleGetEvalCase(ctx, ds, r.RunIDs, r.CaseID, maxBytes)
 	case evalGetRunsRequest:
@@ -591,7 +592,7 @@ func handleGetEval(ctx context.Context, ds DataSource, rawArgs json.RawMessage, 
 	}
 }
 
-func handleGetEvalStep(ctx context.Context, ds DataSource, params map[string]any, maxBytes int) *mcp.CallToolResult {
+func handleGetEvalStep(ctx context.Context, ds DataSource, params map[string]any, limit, maxBytes int) *mcp.CallToolResult {
 	raw, err := ds.CallRPC(ctx, "getEvalStep", params)
 	if err != nil {
 		return toolError(fmt.Sprintf("get_eval step failed: %v", err))
@@ -616,8 +617,8 @@ func handleGetEvalStep(ctx context.Context, ds DataSource, params map[string]any
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Step %s was not found in run %s.", res.StepID, *res.RunID)}}}
 	case "ambiguous":
 		fields := []string{"runID", "runName", "model", "caseID", "resultID", "stepID", "ordinal", "kind", "name", "status", "duration"}
-		out := fmt.Sprintf("STEP SUMMARIES (%d matches)\n", res.MatchCount) +
-			formatQueryTableWithLimit(mapTableResult(fields, res.Summaries, res.Truncated), maxBytes)
+		tableText, _ := formatBoundedTable(mapTableResult(fields, res.Summaries, res.Truncated), limit, maxEvalErrorLimit, maxBytes, "Pass runIds to inspect a specific step.", "pass runIds to inspect a specific step.")
+		out := fmt.Sprintf("STEP SUMMARIES (%d matches)\n", res.MatchCount) + tableText
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: capMCPText(out, maxBytes)}}}
 	case "found":
 		identFields := []string{"id", "runID", "caseID", "resultID", "sourceStepID", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "errorMessage", "traceId", "spanId"}

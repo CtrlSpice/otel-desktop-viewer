@@ -193,7 +193,8 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		if len(cols) == 1 && len(rows) == 0 {
 			fmt.Fprintf(&b, "Total: %d", agg.Total)
 		} else {
-			b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: agg.Truncated}, maxBytes))
+			tableText, _ := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: agg.Truncated}, limit, maxSearchLimit, maxBytes)
+			b.WriteString(tableText)
 			fmt.Fprintf(&b, "\n\nTotal: %d", agg.Total)
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
@@ -243,7 +244,7 @@ func handleSearchLogs(ctx context.Context, ds DataSource, rawArgs json.RawMessag
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	tableText, byteCapped := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes, maxSearchLimit)
+	tableText, byteCapped := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, maxSearchLimit, maxBytes)
 	b.WriteString(tableText)
 	if !truncated && len(rows) > 0 {
 		noun := "logs"

@@ -474,7 +474,7 @@ var discoverTelemetryInputSchema = json.RawMessage(`{
     "endTime": { "type": "string" },
     "since": { "type": "string", "description": "e.g. 5m, 1h, 1d" },
     "anchor": { "type": "string", "description": "latest, now, latest-1h" },
-    "allTime": { "type": "boolean", "description": "All stored time" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
     "errorsOnly": { "type": "boolean" }
   }
@@ -503,7 +503,7 @@ var searchTracesInputSchema = json.RawMessage(`{
     "endTime": { "type": "string" },
     "since": { "type": "string" },
     "anchor": { "type": "string", "description": "latest, now, latest-1h" },
-    "allTime": { "type": "boolean", "description": "All stored time" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
   }
 }`)
@@ -535,7 +535,7 @@ var searchLogsInputSchema = json.RawMessage(`{
     "endTime": { "type": "string" },
     "since": { "type": "string" },
     "anchor": { "type": "string", "description": "latest, now, latest-1h" },
-    "allTime": { "type": "boolean", "description": "All stored time" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
   }
 }`)
@@ -560,7 +560,7 @@ var searchMetricsInputSchema = json.RawMessage(`{
     "endTime": { "type": "string" },
     "since": { "type": "string" },
     "anchor": { "type": "string", "description": "latest, now, latest-1h" },
-    "allTime": { "type": "boolean", "description": "All stored time" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
   }
 }`)
@@ -603,7 +603,7 @@ var searchEvalsInputSchema = json.RawMessage(`{
     "endTime": { "type": "string" },
     "since": { "type": "string" },
     "anchor": { "type": "string", "description": "latest, now, latest-1h" },
-    "allTime": { "type": "boolean", "description": "All stored time" },
+    "allTime": { "type": "boolean" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
   }
 }`)
