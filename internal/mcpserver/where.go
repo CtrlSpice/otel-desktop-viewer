@@ -10,8 +10,6 @@ import (
 
 type whereSpec = viewerquery.WhereSpec
 
-var knownAttributeScopes = viewerquery.KnownAttributeScopes
-
 func parseWhereSpecs(rawValues []string, signalLabel string, allowedScopes []string) ([]whereSpec, error) {
 	return viewerquery.ParseWhereSpecs(rawValues, signalLabel, allowedScopes, viewerquery.WhereParseOptions{
 		FlagLabel:  "where",
@@ -27,10 +25,6 @@ func buildServiceCondition(method, service string) map[string]any {
 
 func buildFieldCondition(id, fieldName, operator string, value any) map[string]any {
 	return viewerquery.BuildFieldCondition(id, fieldName, operator, value)
-}
-
-func buildAttributeCondition(id, scope, key, value string) map[string]any {
-	return viewerquery.BuildAttributeCondition(id, scope, key, value)
 }
 
 func buildWhereConditions(primaryScope string, specs []whereSpec) []map[string]any {

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -252,7 +253,7 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 				"startTime":            nil,
 				"endTime":              nil,
 				"targetBuckets":        heatmapBucketTarget,
-				"quantiles":            defaultHistogramQuantiles,
+				"quantiles":            viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":           int64(0),
 				"viewBuckets":          scalarViewBuckets,
 				"sparklineBuckets":     int64(0),
@@ -265,7 +266,7 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 				"endTime":            nil,
 				"targetBuckets":      heatmapBucketTarget,
 				"seriesRefs":         []string{series1},
-				"quantiles":          defaultHistogramQuantiles,
+				"quantiles":          viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":         int64(0),
 				"viewBuckets":        scalarViewBuckets,
 				"selectedSeriesRefs": []string{},
@@ -276,7 +277,7 @@ func TestResolveKitchenSinkAndFallbackText(t *testing.T) {
 				"endTime":       nil,
 				"targetBuckets": int64(1),
 				"seriesRefs":    []string{series1},
-				"quantiles":     defaultHistogramQuantiles,
+				"quantiles":     viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":    int64(0),
 				"viewBuckets":   int64(0),
 			}): []byte("fake-arrow-metric-summary"),
@@ -408,7 +409,7 @@ func TestResolveScalarMetricChartWithSpillAndBounds(t *testing.T) {
 				"endTime":            "1700000600000000000",
 				"targetBuckets":      heatmapBucketTarget,
 				"seriesRefs":         []string{series1, series2},
-				"quantiles":          defaultHistogramQuantiles,
+				"quantiles":          viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":         int64(0),
 				"viewBuckets":        scalarViewBuckets,
 				"selectedSeriesRefs": []string{},
@@ -834,7 +835,7 @@ func TestResolveSurfacesSecondaryFetchErrorsAsNotice(t *testing.T) {
 					"startTime":            nil,
 					"endTime":              nil,
 					"targetBuckets":        heatmapBucketTarget,
-					"quantiles":            defaultHistogramQuantiles,
+					"quantiles":            viewerquery.DefaultMetricQuantiles,
 					"tzOffsetNs":           int64(0),
 					"viewBuckets":          scalarViewBuckets,
 					"sparklineBuckets":     int64(0),
@@ -865,7 +866,7 @@ func TestResolveSurfacesSecondaryFetchErrorsAsNotice(t *testing.T) {
 				"endTime":            nil,
 				"targetBuckets":      heatmapBucketTarget,
 				"seriesRefs":         []string{series1},
-				"quantiles":          defaultHistogramQuantiles,
+				"quantiles":          viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":         int64(0),
 				"viewBuckets":        scalarViewBuckets,
 				"selectedSeriesRefs": []string{},
@@ -876,7 +877,7 @@ func TestResolveSurfacesSecondaryFetchErrorsAsNotice(t *testing.T) {
 				"endTime":       nil,
 				"targetBuckets": int64(1),
 				"seriesRefs":    []string{series1},
-				"quantiles":     defaultHistogramQuantiles,
+				"quantiles":     viewerquery.DefaultMetricQuantiles,
 				"tzOffsetNs":    int64(0),
 				"viewBuckets":   int64(0),
 			}): errors.New("summary boom"),

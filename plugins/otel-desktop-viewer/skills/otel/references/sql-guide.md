@@ -42,6 +42,8 @@ order by s.start_time desc, s.trace_id, s.span_id
 
 ### Cumulative counter increase (retained data, reset-aware)
 
+Prefer `get_metric` for standard counter rates, increases, and fleet rollups unless writing a custom cross-signal SQL join.
+
 ```sql
 with points as (
   select d.series_id,

@@ -128,19 +128,8 @@ func decodeQueryResult(raw json.RawMessage) (queryResult, error) {
 	return viewerquery.DecodeQueryResult(raw)
 }
 
-func isJSONNull(raw json.RawMessage) bool {
-	return viewerquery.IsJSONNull(raw)
-}
-
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	return viewerquery.TruncateUTF8Bytes(s, maxBytes)
-}
-
-func formatTimestampCell(raw string) string {
-	if ns, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil {
-		return formatNsRFC3339(ns)
-	}
-	return raw
 }
 
 func formatQueryTableWithLimit(result queryResult, maxBytes int) string {
@@ -173,7 +162,7 @@ func formatMetricTable(result queryResult, maxBytes int, truncatedFooter func(sh
 	})
 }
 
-func formatSearchTableWithLimit(result queryResult, maxBytes, maxLimit int) (string, bool) {
+func formatBoundedTable(result queryResult, limit, maxLimit, maxBytes int, atMaxAction, belowMaxAction string) (string, bool) {
 	text := viewerquery.FormatTable(result, viewerquery.TableOptions{
 		EmptyColumnsText: "(0 rows)",
 		EmptyRowsText:    "(0 rows)",
@@ -183,11 +172,18 @@ func formatSearchTableWithLimit(result queryResult, maxBytes, maxLimit int) (str
 			return fmt.Sprintf("[%d of %d rows shown (%d byte response cap). Narrow filters or lower limit.]\n", shown, total, capBytes)
 		},
 		TruncatedFooter: func(shown int) string {
-			return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or narrow filters to see more.]\n", shown, maxLimit)
+			if limit >= maxLimit {
+				return fmt.Sprintf("[%d rows shown (max limit %d). %s]\n", shown, maxLimit, atMaxAction)
+			}
+			return fmt.Sprintf("[%d rows shown. Pass a higher limit (up to %d) or %s]\n", shown, maxLimit, belowMaxAction)
 		},
 		TrimTrailingNewline: true,
 	})
 	return text, strings.Contains(text, "byte response cap")
+}
+
+func formatSearchTableWithLimit(result queryResult, limit, maxLimit, maxBytes int) (string, bool) {
+	return formatBoundedTable(result, limit, maxLimit, maxBytes, "Narrow filters to see specific matches.", "narrow filters to see more.")
 }
 
 var reEpochNsCall = regexp.MustCompile(`epoch_ns\s*\(`)

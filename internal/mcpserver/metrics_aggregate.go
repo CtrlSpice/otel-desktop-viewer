@@ -86,6 +86,7 @@ func runMCPCrossServiceMetric(
 	}
 
 	isHist := viewerquery.IsHistogramMetricType(resp.MetricType)
+	isGauge := resp.MetricType == "Gauge"
 	var cols []queryColumn
 	for _, g := range resp.GroupBy {
 		cols = append(cols, queryColumn{Name: g})
@@ -94,12 +95,15 @@ func runMCPCrossServiceMetric(
 	if buckets > 1 {
 		cols = append(cols, queryColumn{Name: "bucketStart"})
 	}
-	if isHist {
+	switch {
+	case isHist:
 		cols = append(cols, queryColumn{Name: "count"}, queryColumn{Name: "sum"}, queryColumn{Name: "min"}, queryColumn{Name: "max"})
 		for _, q := range quantiles {
 			cols = append(cols, queryColumn{Name: "q" + strconv.FormatFloat(q, 'g', -1, 64)})
 		}
-	} else {
+	case isGauge:
+		cols = append(cols, queryColumn{Name: "sampleCount"}, queryColumn{Name: "avg"}, queryColumn{Name: "min"}, queryColumn{Name: "max"})
+	default:
 		cols = append(cols, queryColumn{Name: "sampleCount"}, queryColumn{Name: "sum"}, queryColumn{Name: "avg"}, queryColumn{Name: "increase"}, queryColumn{Name: "rate"}, queryColumn{Name: "hasReset"})
 	}
 	rows := make([][]any, 0)
@@ -117,14 +121,17 @@ func runMCPCrossServiceMetric(
 			if buckets > 1 {
 				row = append(row, formatBucketTimestamp(entry["bucketStart"]))
 			}
-			if isHist {
-				row = append(row, entry["count"], entry["sum"], entry["min"], entry["max"])
+			switch {
+			case isHist:
+				row = append(row, intOrZero(entry["count"]), entry["sum"], entry["min"], entry["max"])
 				qMap, _ := entry["quantiles"].(map[string]any)
 				for _, q := range quantiles {
 					row = append(row, lookupMCPQuantile(qMap, q))
 				}
-			} else {
-				row = append(row, entry["sampleCount"], entry["sum"], entry["avg"], entry["increase"], entry["rate"], entry["hasReset"])
+			case isGauge:
+				row = append(row, intOrZero(entry["sampleCount"]), entry["avg"], entry["min"], entry["max"])
+			default:
+				row = append(row, intOrZero(entry["sampleCount"]), entry["sum"], entry["avg"], entry["increase"], entry["rate"], boolOrFalse(entry["hasReset"]))
 			}
 			rows = append(rows, row)
 		}
@@ -148,15 +155,63 @@ func runMCPCrossServiceMetric(
 	b.WriteString(formatCrossServiceGroupsTable(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, resp.Truncated, cappedByLimit, maxBytes))
 	if len(resp.Totals) > 0 {
 		b.WriteString("\n\nFLEET TOTAL\n")
-		tCols := []queryColumn{{Name: "bucketStart"}, {Name: "sum"}, {Name: "avgOfAvgs"}, {Name: "sumOfAvgs"}, {Name: "increase"}, {Name: "rate"}, {Name: "count"}}
+		type fleetColSpec struct {
+			col string
+			key string
+			fn  func(any) any
+		}
+		var spec []fleetColSpec
+		switch {
+		case isHist:
+			spec = []fleetColSpec{
+				{"bucketStart", "bucketStart", formatBucketTimestamp},
+				{"groupCount", "groupCount", intOrZero},
+				{"count", "count", intOrZero},
+				{"sum", "sum", nil},
+				{"min", "min", nil},
+				{"max", "max", nil},
+			}
+		case isGauge:
+			spec = []fleetColSpec{
+				{"bucketStart", "bucketStart", formatBucketTimestamp},
+				{"groupCount", "groupCount", intOrZero},
+				{"sampleCount", "sampleCount", intOrZero},
+				{"fleetTotal", "sumOfAvgs", nil},
+				{"perServiceAvg", "avgOfAvgs", nil},
+				{"min", "min", nil},
+				{"max", "max", nil},
+			}
+		default:
+			spec = []fleetColSpec{
+				{"bucketStart", "bucketStart", formatBucketTimestamp},
+				{"groupCount", "groupCount", intOrZero},
+				{"sampleCount", "sampleCount", intOrZero},
+				{"sum", "sum", nil},
+				{"increase", "increase", nil},
+				{"rate", "rate", nil},
+				{"hasReset", "hasReset", boolOrFalse},
+			}
+		}
+		tCols := make([]queryColumn, len(spec))
+		for i, s := range spec {
+			tCols[i] = queryColumn{Name: s.col}
+		}
 		tRows := make([][]any, 0, len(resp.Totals))
 		for _, t := range resp.Totals {
-			tRows = append(tRows, []any{formatBucketTimestamp(t["bucketStart"]), t["sum"], t["avgOfAvgs"], t["sumOfAvgs"], t["increase"], t["rate"], t["count"]})
+			row := make([]any, len(spec))
+			for i, s := range spec {
+				v := t[s.key]
+				if s.fn != nil {
+					v = s.fn(v)
+				}
+				row[i] = v
+			}
+			tRows = append(tRows, row)
 		}
 		b.WriteString(formatQueryTableWithLimit(queryResult{Columns: tCols, Rows: tRows}, maxBytes))
 	}
-	if len(resp.Peaks) > 0 {
-		encoded, _ := json.Marshal(resp.Peaks)
+	if len(resp.Totals) > 1 && len(resp.Peaks) > 0 {
+		encoded, _ := json.Marshal(formatCrossServicePeaks(resp.MetricType, resp.Peaks))
 		fmt.Fprintf(&b, "\n\nPEAKS: %s", string(encoded))
 	}
 	if absentKeys := findAbsentGroupByKeys(resp.GroupBy, resp.Groups); len(absentKeys) > 0 {
@@ -263,12 +318,7 @@ func runMCPMetricSummary(
 				return toolError(fmt.Sprintf("get_metric failed loading series: %v", err))
 			}
 		}
-		selected := make([]mcpMetricCatalogEntry, 0, len(catalog.Series))
-		for _, entry := range catalog.Series {
-			if matchMCPMetricWhere(entry, catalog.ResourceAttrs, catalog.ScopeAttrs, whereSpecs) {
-				selected = append(selected, entry)
-			}
-		}
+		selected := viewerquery.FilterMetricSeries(catalog.Series, catalog.ResourceAttrs, catalog.ScopeAttrs, whereSpecs)
 		if len(selected) == 0 {
 			return toolError(fmt.Sprintf("no series matched where filter for metric %s. Available keys: %s", catalog.Name, strings.Join(catalog.AvailableKeys, ", ")))
 		}
@@ -521,6 +571,20 @@ func runMCPGroupedMetricAggregate(
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
+func boolOrFalse(v any) any {
+	if v == nil {
+		return false
+	}
+	return v
+}
+
+func intOrZero(v any) any {
+	if v == nil {
+		return 0
+	}
+	return v
+}
+
 func formatBucketTimestamp(v any) any {
 	if v == nil {
 		return nil
@@ -530,6 +594,43 @@ func formatBucketTimestamp(v any) any {
 		return formatNsRFC3339(ns)
 	}
 	return s
+}
+
+func formatPeakValue(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	out := make(map[string]any, len(m))
+	for k, val := range m {
+		if k == "bucketStart" {
+			out[k] = formatBucketTimestamp(val)
+		} else {
+			out[k] = formatPeakValue(val)
+		}
+	}
+	return out
+}
+
+func formatCrossServicePeaks(metricType string, peaks map[string]any) map[string]any {
+	out := make(map[string]any, len(peaks))
+	for k, v := range peaks {
+		outKey := k
+		if metricType == "Gauge" {
+			switch k {
+			case "maxSumOfAvgs":
+				outKey = "maxFleetTotal"
+			case "minSumOfAvgs":
+				outKey = "minFleetTotal"
+			case "maxAvg":
+				outKey = "maxPerServiceAvg"
+			case "minAvg":
+				outKey = "minPerServiceAvg"
+			}
+		}
+		out[outKey] = formatPeakValue(v)
+	}
+	return out
 }
 
 func lookupMCPQuantile(qMap map[string]any, q float64) any {

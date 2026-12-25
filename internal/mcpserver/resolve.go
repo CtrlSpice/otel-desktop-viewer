@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 )
 
 const (
@@ -22,8 +23,6 @@ const (
 	defaultVisibleTimeseries       = 10
 	maxServiceMapConcurrency       = 6
 )
-
-var defaultHistogramQuantiles = []float64{0.5, 0.95, 0.99}
 
 type traceOverviewPayload struct {
 	Trace struct {
@@ -58,18 +57,8 @@ type Resolver struct {
 	cache          *arrowCache
 	maxInlineBytes int
 	tzMu           sync.RWMutex
-	tzName         string
-	tzOffsetNs     int64
 	useLocalTZ     bool
 	now            func() time.Time
-}
-
-func (r *Resolver) SetTimezone(tzName string, tzOffsetNs int64) {
-	r.tzMu.Lock()
-	defer r.tzMu.Unlock()
-	r.useLocalTZ = false
-	r.tzName = strings.TrimSpace(tzName)
-	r.tzOffsetNs = tzOffsetNs
 }
 
 func (r *Resolver) SetLocalTimezone(enabled bool) {
@@ -81,12 +70,10 @@ func (r *Resolver) SetLocalTimezone(enabled bool) {
 func (r *Resolver) currentTimezone() (string, int64) {
 	r.tzMu.RLock()
 	useLocal := r.useLocalTZ
-	tzName := r.tzName
-	tzOffsetNs := r.tzOffsetNs
 	nowFn := r.now
 	r.tzMu.RUnlock()
 	if !useLocal {
-		return tzName, tzOffsetNs
+		return "", 0
 	}
 	if nowFn == nil {
 		nowFn = time.Now
@@ -319,7 +306,7 @@ func (r *Resolver) resolveMetricChart(
 		return block
 	}
 
-	isHistogram := meta.MetricType == "Histogram" || meta.MetricType == "ExponentialHistogram"
+	isHistogram := viewerquery.IsHistogramMetricType(meta.MetricType)
 	seriesDatapoints := make(map[string]int64, len(meta.Series))
 	allSeriesRefs := make([]string, 0, len(meta.Series))
 	var totalDatapoints int64
@@ -383,7 +370,7 @@ func (r *Resolver) resolveMetricChart(
 	}
 	if isHistogram {
 		viewParams["targetBuckets"] = heatmapBucketTarget
-		viewParams["quantiles"] = defaultHistogramQuantiles
+		viewParams["quantiles"] = viewerquery.DefaultMetricQuantiles
 	}
 	if len(scopedSeriesRefs) > 0 {
 		viewParams["seriesRefs"] = scopedSeriesRefs
@@ -412,7 +399,7 @@ func (r *Resolver) resolveMetricChart(
 			"endTime":            endParam,
 			"targetBuckets":      heatmapBucketTarget,
 			"seriesRefs":         visibleSeriesRefs,
-			"quantiles":          defaultHistogramQuantiles,
+			"quantiles":          viewerquery.DefaultMetricQuantiles,
 			"tzOffsetNs":         tzOffsetNs,
 			"viewBuckets":        scalarViewBuckets,
 			"selectedSeriesRefs": []string{},
@@ -431,7 +418,7 @@ func (r *Resolver) resolveMetricChart(
 			"endTime":       endParam,
 			"targetBuckets": int64(1),
 			"seriesRefs":    visibleSeriesRefs,
-			"quantiles":     defaultHistogramQuantiles,
+			"quantiles":     viewerquery.DefaultMetricQuantiles,
 			"tzOffsetNs":    tzOffsetNs,
 			"viewBuckets":   int64(0),
 		}
@@ -450,7 +437,7 @@ func (r *Resolver) resolveMetricChart(
 			"endTime":            endParam,
 			"targetBuckets":      heatmapBucketTarget,
 			"seriesRefs":         visibleSeriesRefs,
-			"quantiles":          defaultHistogramQuantiles,
+			"quantiles":          viewerquery.DefaultMetricQuantiles,
 			"tzOffsetNs":         tzOffsetNs,
 			"viewBuckets":        scalarViewBuckets,
 			"selectedSeriesRefs": []string{},

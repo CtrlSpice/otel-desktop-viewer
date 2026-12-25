@@ -205,7 +205,8 @@ func handleSearchTraces(ctx context.Context, ds DataSource, rawArgs json.RawMess
 		b.WriteString(winLine)
 		b.WriteByte('\n')
 	}
-	b.WriteString(formatQueryTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, maxBytes))
+	tableText, _ := formatSearchTableWithLimit(queryResult{Columns: cols, Rows: rows, Truncated: truncated}, limit, maxSearchLimit, maxBytes)
+	b.WriteString(tableText)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 }
 
@@ -447,11 +448,12 @@ func fetchSpanDetail(ctx context.Context, ds DataSource, spanID, traceID string,
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "Span ID %s matched %d spans. Pass traceId to inspect one.\n\n", res.SpanID, res.MatchCount)
-		b.WriteString(formatQueryTableWithLimit(queryResult{
+		tableText, _ := formatBoundedTable(queryResult{
 			Columns:   []queryColumn{{Name: "traceId"}, {Name: "spanId"}, {Name: "parentSpanId"}, {Name: "service"}, {Name: "name"}, {Name: "startTime"}, {Name: "durationNs"}},
 			Rows:      rows,
 			Truncated: res.Truncated,
-		}, maxBytes))
+		}, limit, maxSpanLimit, maxBytes, "Pass traceId to inspect a specific span.", "pass traceId to inspect a specific span.")
+		b.WriteString(tableText)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}
 	case "found":
 		var sp struct {
