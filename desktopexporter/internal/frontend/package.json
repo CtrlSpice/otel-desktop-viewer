@@ -52,7 +52,6 @@
     "daisyui": "^5.8.3",
     "layerchart": "^2.17.0",
     "marked": "18.4.2",
-    "moment-timezone": "^0.6.6",
     "style-mod": "4.1.5",
     "svelte": "^5.61.1",
     "vanilla-colorful": "0.7.2"

@@ -57,7 +57,14 @@ describe('TimeRangeFilterBody', () => {
     fireEvent.click(
       screen.getByRole('button', { name: 'Coordinated Universal Time UTC' })
     )
+    await tick()
     expect(localStorage.getItem('time-tz')).toBe('UTC')
+    expect(
+      screen
+        .getByText('Timezone:')
+        .closest('summary')
+        ?.querySelector('.timezone-summary')
+    ).toHaveTextContent('Coordinated Universal Time')
   })
 
   it('orders the timezone header as label, current timezone, and globe', () => {
@@ -122,7 +129,7 @@ describe('TimeRangeFilterBody', () => {
 
     await fireEvent.input(filter, { target: { value: 'EST' } })
     expect(
-      await screen.findByRole('button', { name: /\(Local\)/ })
+      screen.getByRole('button', { name: /\(Local\)/ })
     ).toBeInTheDocument()
 
     await fireEvent.input(filter, { target: { value: 'UTC' } })
@@ -142,6 +149,10 @@ describe('TimeRangeFilterBody', () => {
     )
     expect(localStorage.getItem('time-tz')).toBe('UTC')
 
+    await fireEvent.input(filter, { target: { value: 'undefined' } })
+    expect(list.querySelectorAll('button')).toHaveLength(0)
+    expect(screen.getByText('No matching timezones')).toBeInTheDocument()
+
     await fireEvent.input(filter, { target: { value: 'no-such-timezone' } })
     expect(list.querySelectorAll('button')).toHaveLength(0)
     expect(screen.getByText('No matching timezones')).toBeInTheDocument()
@@ -154,8 +165,15 @@ describe('TimeRangeFilterBody', () => {
       name: /^America\/Los_Angeles/,
     })
     fireEvent.click(option)
+    await tick()
     expect(localStorage.getItem('time-tz')).toBe('America/Los_Angeles')
     expect(option).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen
+        .getByText('Timezone:')
+        .closest('summary')
+        ?.querySelector('.timezone-summary')
+    ).toHaveTextContent('America/Los_Angeles')
   })
 
   it('does not repeat the machine zone among the named choices', async () => {
@@ -164,6 +182,33 @@ describe('TimeRangeFilterBody', () => {
     expect(
       screen.queryByRole('button', { name: /^America\/New_York/ })
     ).not.toBeInTheDocument()
+  })
+
+  it('skips formatting the full timezone option list while closed', async () => {
+    const spy = vi.spyOn(Intl, 'DateTimeFormat')
+    try {
+      renderComponent()
+      const closedLosAngelesCalls = spy.mock.calls.filter(
+        call =>
+          call[1]?.timeZone === 'America/Los_Angeles' &&
+          call[1]?.timeZoneName === 'long'
+      ).length
+      expect(closedLosAngelesCalls).toBe(0)
+
+      await openTimezoneOptions()
+      const openLosAngelesCalls = spy.mock.calls.filter(
+        call =>
+          call[1]?.timeZone === 'America/Los_Angeles' &&
+          call[1]?.timeZoneName === 'long'
+      ).length
+      const openNameCalls = spy.mock.calls.filter(
+        call => call[1]?.timeZoneName === 'long'
+      ).length
+      expect(openLosAngelesCalls).toBeGreaterThanOrEqual(1)
+      expect(openNameCalls).toBeGreaterThan(100)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('keeps the timezone choices in one scrollable list', async () => {
@@ -202,7 +247,7 @@ describe('TimeRangeFilterBody', () => {
 
     await fireEvent.input(filter, { target: { value: 'PWT' } })
     expect(
-      await screen.findByRole('button', { name: /^America\/Los_Angeles/ })
+      screen.getByRole('button', { name: /^America\/Los_Angeles/ })
     ).toBeInTheDocument()
 
     await fireEvent.input(filter, { target: { value: 'PST' } })
@@ -221,7 +266,7 @@ describe('TimeRangeFilterBody', () => {
       { target: { value: 'CST' } }
     )
     expect(
-      await screen.findByRole('button', { name: /^America\/Chicago/ })
+      screen.getByRole('button', { name: /^America\/Chicago/ })
     ).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: /^Asia\/Shanghai/ })
