@@ -1321,7 +1321,12 @@ uint64_t duckdb_shim_appender_create(uint64_t conn_handle, const char *schema, c
         return 0;
     }
     *app = NULL;
-    duckdb_state st = duckdb_appender_create(*conn, sch, table, app);
+    duckdb_state st;
+    if (sch != NULL && strcmp(sch, "temp") == 0) {
+        st = duckdb_appender_create_ext(*conn, "temp", "main", table, app);
+    } else {
+        st = duckdb_appender_create(*conn, sch, table, app);
+    }
     if (st == DuckDBError) {
         if (*app != NULL) {
             set_appender_err(*app, "duckdb_appender_create failed");
@@ -1579,4 +1584,74 @@ int32_t duckdb_shim_appender_close(uint64_t app_handle) {
     }
     free(app);
     return rc;
+}
+
+// ============================================================================
+// Bind-only OTel scalar UDF stubs (required for verbatim DDL macro binding)
+// ============================================================================
+
+static void otel_udf_stub_error(duckdb_function_info info, duckdb_data_chunk input,
+                                duckdb_vector output) {
+    (void)input;
+    (void)output;
+    duckdb_scalar_function_set_error(info, "otel scalar UDF requires host registration");
+}
+
+static int32_t register_stub_udf(duckdb_connection conn, const char *name,
+                                 const duckdb_type *arg_types, size_t arg_count,
+                                 duckdb_type ret_type) {
+    duckdb_scalar_function fn = duckdb_create_scalar_function();
+    if (fn == NULL) {
+        set_err("out of memory allocating duckdb_scalar_function");
+        return -1;
+    }
+    duckdb_scalar_function_set_name(fn, name);
+    for (size_t i = 0; i < arg_count; i++) {
+        duckdb_logical_type lt = duckdb_create_logical_type(arg_types[i]);
+        duckdb_scalar_function_add_parameter(fn, lt);
+        duckdb_destroy_logical_type(&lt);
+    }
+    duckdb_logical_type rt = duckdb_create_logical_type(ret_type);
+    duckdb_scalar_function_set_return_type(fn, rt);
+    duckdb_destroy_logical_type(&rt);
+    duckdb_scalar_function_set_function(fn, otel_udf_stub_error);
+    duckdb_state st = duckdb_register_scalar_function(conn, fn);
+    duckdb_destroy_scalar_function(&fn);
+    if (st == DuckDBError) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "failed to register scalar UDF stub: %s", name);
+        set_err(buf);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t duckdb_shim_register_otel_udf_stubs(uint64_t conn_handle) {
+    clear_err();
+    if (conn_handle == 0) {
+        set_err("invalid connection handle");
+        return -1;
+    }
+    duckdb_connection *conn = (duckdb_connection *)(uintptr_t)conn_handle;
+    const duckdb_type blob2[2] = {DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB};
+    const duckdb_type blob2_text[3] = {DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB, DUCKDB_TYPE_VARCHAR};
+    if (register_stub_udf(*conn, "otel_wire_json", blob2, 2, DUCKDB_TYPE_VARCHAR) != 0) {
+        return -1;
+    }
+    if (register_stub_udf(*conn, "otel_otlp_json", blob2, 2, DUCKDB_TYPE_VARCHAR) != 0) {
+        return -1;
+    }
+    if (register_stub_udf(*conn, "otel_native_text", blob2, 2, DUCKDB_TYPE_VARCHAR) != 0) {
+        return -1;
+    }
+    if (register_stub_udf(*conn, "otel_native_object_field", blob2_text, 3, DUCKDB_TYPE_BLOB) != 0) {
+        return -1;
+    }
+    if (register_stub_udf(*conn, "otel_native_preview", blob2, 2, DUCKDB_TYPE_VARCHAR) != 0) {
+        return -1;
+    }
+    if (register_stub_udf(*conn, "otel_native_column_preview", blob2, 2, DUCKDB_TYPE_VARCHAR) != 0) {
+        return -1;
+    }
+    return 0;
 }

@@ -1,0 +1,714 @@
+namespace searchindex
+
+priv fn test_policy() -> redaction.Policy fails { redaction.PolicyError } {
+    redaction.Policy.default()?
+}
+
+priv fn redact_val(p: redaction.Policy, move raw: redaction.RawValue) -> redaction.RedactedValue {
+    p.redact_value(raw.into_unredacted())
+}
+
+priv fn redact_map(p: redaction.Policy, move mb: redaction.RawMapBuilder) -> redaction.RedactedMap {
+    p.redact_map(mb.build())
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs.items.get(i) == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_owner(plan: BatchPlan, ref_key: str) -> Option<view OwnerRow> {
+    for i in 0..plan.owners.len() {
+        let o: view OwnerRow = plan.owners.items.get(i)
+        if o.ref_key == ref_key {
+            return Option<view OwnerRow>.Some { value: o }
+        }
+    }
+    Option<view OwnerRow>.None
+}
+
+priv fn find_path(plan: BatchPlan, owner: str, path_json: str) -> Option<view PathRow> {
+    for i in 0..plan.paths.len() {
+        let p: view PathRow = plan.paths.items.get(i)
+        if p.owner == owner && p.path_json == path_json {
+            return Option<view PathRow>.Some { value: p }
+        }
+    }
+    Option<view PathRow>.None
+}
+
+priv fn find_token(plan: BatchPlan, tok: str) -> Option<view TokenRow> {
+    for i in 0..plan.tokens.len() {
+        let t: view TokenRow = plan.tokens.items.get(i)
+        if t.token == tok {
+            return Option<view TokenRow>.Some { value: t }
+        }
+    }
+    Option<view TokenRow>.None
+}
+
+priv fn has_root_token(plan: BatchPlan, signal: u8, root_id: ids.EntityUuid, tok: str) -> bool {
+    for i in 0..plan.root_tokens.len() {
+        let rt: view RootTokenRow = plan.root_tokens.items.get(i)
+        if rt.signal == signal && rt.root_id == root_id && rt.token == tok {
+            return true
+        }
+    }
+    false
+}
+
+// --- Part A Tests: Canonical JSON and Content Identities ---
+
+test "canonical_double canonicalizes NaN and preserves -0.0" {
+    let qnan_bits: u64 = 0x7ff8_0000_0000_0001
+    let snan_bits: u64 = 0xfff8_1234_5678_9abc
+    let neg_zero_bits: u64 = 0x8000_0000_0000_0000
+    assert std.f64.to_bits(canonical_double(std.f64.from_bits(qnan_bits))) == 0x7ff8_0000_0000_0000
+    assert std.f64.to_bits(canonical_double(std.f64.from_bits(snan_bits))) == 0x7ff8_0000_0000_0000
+    assert std.f64.to_bits(canonical_double(std.f64.from_bits(neg_zero_bits))) == neg_zero_bits
+    assert std.f64.to_bits(canonical_double(1.5)) == std.f64.to_bits(1.5)
+}
+
+test "encode_canonical_value_json scalars and Go escaping" {
+    let p: redaction.Policy = test_policy()?
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.empty()))
+        == "{\"kind\":\"empty\",\"value\":null}"
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.bool_val(true)))
+        == "{\"kind\":\"bool\",\"value\":true}"
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.bool_val(false)))
+        == "{\"kind\":\"bool\",\"value\":false}"
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.int_val(42)))
+        == "{\"kind\":\"int64\",\"value\":\"42\"}"
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.int_val(-9223372036854775808)))
+        == "{\"kind\":\"int64\",\"value\":\"-9223372036854775808\"}"
+
+    // Exact Go json.Marshal(string) escaping vector.
+    let s: str = "a\"b\\c\nd\re\tf\u{0000}\u{0008}\u{000c}<>&\u{2028}\u{2029}雪"
+    let got_s: str = encode_canonical_value_json(redact_val(p, redaction.RawValue.str_val(s)))
+    let want_s: str = "{\"kind\":\"string\",\"value\":\"a\\\"b\\\\c\\nd\\re\\tf\\u0000\\b\\f\\u003c\\u003e\\u0026\\u2028\\u2029雪\"}"
+    assert got_s == want_s
+
+    // Standard base64 with = padding.
+    let raw_bytes: Vec<u8> = [0x68, 0x69, 0x21, 0x00]
+    assert encode_canonical_value_json(redact_val(p, redaction.RawValue.bytes_val(move raw_bytes)))
+        == "{\"kind\":\"bytes\",\"value\":\"aGkhAA==\"}"
+}
+
+test "encode_canonical_value_json floats match Go json.Marshal" {
+    let p: redaction.Policy = test_policy()?
+    let cases: Vec<(u64, str)> = [
+        (0x0000_0000_0000_0000, "0"),
+        (0x8000_0000_0000_0000, "\"0x8000000000000000\""),
+        (0x3ff0_0000_0000_0000, "1"),
+        (0x3fe0_0000_0000_0000, "0.5"),
+        (0x3f1a_36e2_eb1c_432d, "0.0001"),
+        (0x3ee4_f8b5_88e3_68f1, "0.00001"),
+        (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+        (0x3e7a_d7f2_9abc_af48, "1e-7"),
+        (0x40f8_69f0_0000_0000, "99999"),
+        (0x40f8_6a00_0000_0000, "100000"),
+        (0x412e_847e_0000_0000, "999999"),
+        (0x412e_8480_0000_0000, "1000000"),
+        (0x4415_af1d_78b5_8c40, "100000000000000000000"),
+        (0x444b_1ae4_d6e2_ef50, "1e+21"),
+        (0x4454_542b_a12a_337c, "1.5e+21"),
+        (0xc05e_dd2f_1a9f_be77, "-123.456"),
+        (0x4009_21fb_5444_2d18, "3.141592653589793"),
+        (0x7ff0_0000_0000_0000, "\"0x7ff0000000000000\""),
+        (0xfff0_0000_0000_0000, "\"0xfff0000000000000\""),
+        (0x7ff8_0000_0000_0001, "\"0x7ff8000000000000\""),
+    ]
+    for i in 0..cases.len() {
+        let (bits, want_val): (u64, str) = cases.get(i)?
+        let got: str = encode_canonical_value_json(
+            redact_val(p, redaction.RawValue.double_val(std.f64.from_bits(bits))),
+        )
+        let want: str = "{\"kind\":\"double\",\"value\":$want_val}"
+        std.test.assert_eq_str("float json $want_val", got, want)
+    }
+}
+
+test "encode_canonical_value_json containers dedup and sort" {
+    let p: redaction.Policy = test_policy()?
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_str("z", "last")
+    mb.put_int("a", 1)
+    mb.put_str("a", "winner")
+    let arr: Vec<redaction.RawValue> = [
+        redaction.RawValue.int_val(1),
+        redaction.RawValue.bool_val(true),
+    ]
+    mb.put("arr", redaction.RawValue.array(move arr))
+    let got: str = encode_canonical_value_json(redact_val(p, redaction.RawValue.map(mb.into_raw())))
+    let want: str = "{\"kind\":\"map\",\"value\":[{\"key\":\"a\",\"value\":{\"kind\":\"string\",\"value\":\"winner\"}},{\"key\":\"arr\",\"value\":{\"kind\":\"array\",\"value\":[{\"kind\":\"int64\",\"value\":\"1\"},{\"kind\":\"bool\",\"value\":true}]}},{\"key\":\"z\",\"value\":{\"kind\":\"string\",\"value\":\"last\"}}]}"
+    std.test.assert_eq_str("map canonical json", got, want)
+}
+
+test "Go content identities match exact vectors" {
+    let p: redaction.Policy = test_policy()?
+    let svc_id: ids.EntityUuid = attribute_id("service.name", redact_val(p, redaction.RawValue.str_val("checkout")))
+    std.test.assert_eq_str("ATTR_SVC", svc_id.to_uuid(), "eba87748-c6f7-9983-efc8-ca9e25c6b29b")
+
+    let pid_id: ids.EntityUuid = attribute_id("process.pid", redact_val(p, redaction.RawValue.int_val(42)))
+    std.test.assert_eq_str("ATTR_PID", pid_id.to_uuid(), "6ddc07f6-14e0-2541-2ef8-abe11a505b86")
+
+    // Duplicate key keeps last value only.
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_int("k", 99)
+    mb.put_str("k", "v")
+    let rm: redaction.RedactedMap = redact_map(p, move mb)
+    let id_list: Vec<ids.EntityUuid> = attribute_identities(rm)
+    assert id_list.len() == 1
+    std.test.assert_eq_str("ATTR_KV", id_list.items.get(0).to_uuid(), "df5b52cc-a782-8e16-36f7-0f21faaa1ff0")
+    std.test.assert_eq_str("ATTR_KEY", attribute_key_str(rm), "df5b52cc-a782-8e16-36f7-0f21faaa1ff0")
+
+    let rp: ids.EntityUuid = resource_payload_id(rm, 2)
+    std.test.assert_eq_str("RES_PAYLOAD", rp.to_uuid(), "6cc30677-785f-667e-91b8-f8f849221b50")
+
+    let rid: ids.EntityUuid = resource_id(rp, "https://opentelemetry.io/schemas/1.21.0")
+    std.test.assert_eq_str("RES_ID", rid.to_uuid(), "0796eb75-cf5b-5f02-c11a-76fc5b948224")
+
+    let sid: ids.EntityUuid = scope_id("my.scope", "1.0.0", "https://schema", rm, 1)
+    std.test.assert_eq_str("SCOPE_ID", sid.to_uuid(), "e41c4f95-ee78-276b-08fa-022b7a8a1708")
+
+    let mid: ids.EntityUuid = metric_id(rp, sid, "http.server.duration", "ms", "Histogram", 2, false)
+    std.test.assert_eq_str("METRIC_ID", mid.to_uuid(), "88616b2a-93ef-1126-e831-9708f7ad3b2f")
+
+    let ser: ids.EntityUuid = series_id(mid, attribute_key_str(rm))
+    std.test.assert_eq_str("SERIES_ID", ser.to_uuid(), "1e07e564-67a0-e6c9-af52-ba01f14cb17c")
+}
+
+test "service_name uses last value as string" {
+    let p: redaction.Policy = test_policy()?
+    let empty_mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    assert service_name(redact_map(p, move empty_mb)) == ""
+
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_str("service.name", "old")
+    mb.put_int("service.name", 42)
+    assert service_name(redact_map(p, move mb)) == "42"
+
+    let mb2: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb2.put_double("service.name", 1e-5)
+    assert service_name(redact_map(p, move mb2)) == "0.00001"
+
+    let mb3: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb3.put_double("service.name", 1e6)
+    assert service_name(redact_map(p, move mb3)) == "1000000"
+}
+
+test "value_as_string matches Go pcommon.Value.AsString for floats and containers" {
+    let p: redaction.Policy = test_policy()?
+    std.test.assert_eq_str(
+        "1e-5",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(1e-5))),
+        "0.00001",
+    )
+    std.test.assert_eq_str(
+        "1e6",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(1e6))),
+        "1000000",
+    )
+    std.test.assert_eq_str(
+        "1e-7",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(1e-7))),
+        "1e-7",
+    )
+    std.test.assert_eq_str(
+        "1e21",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(1e21))),
+        "1e+21",
+    )
+    std.test.assert_eq_str(
+        "+Inf",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(std.f64.from_bits(0x7ff0_0000_0000_0000)))),
+        "Infinity",
+    )
+    std.test.assert_eq_str(
+        "-Inf",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(std.f64.from_bits(0xfff0_0000_0000_0000)))),
+        "-Infinity",
+    )
+    std.test.assert_eq_str(
+        "NaN",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(std.f64.from_bits(0x7ff8_0000_0000_0001)))),
+        "NaN",
+    )
+    std.test.assert_eq_str(
+        "-0.0",
+        value_as_string(redact_val(p, redaction.RawValue.double_val(std.f64.from_bits(0x8000_0000_0000_0000)))),
+        "-0",
+    )
+
+    // Map and Array leave <, >, & unescaped while still escaping JSON control chars, quotes, and backslashes.
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_str("a<b>&c", "x<y>&z\"\\\n\t\r\u{0008}\u{000c}\u{0001}")
+    let arr: Vec<redaction.RawValue> = [
+        redaction.RawValue.str_val("<tag>&\"ok\""),
+    ]
+    mb.put("arr", redaction.RawValue.array(move arr))
+    let got: str = value_as_string(redact_val(p, redaction.RawValue.map(mb.into_raw())))
+    let want: str = "{\"a<b>&c\":\"x<y>&z\\\"\\\\\\n\\t\\r\\b\\f\\u0001\",\"arr\":[\"<tag>&\\\"ok\\\"\"]}"
+    std.test.assert_eq_str("map no html escape", got, want)
+}
+
+// --- Part B Tests: #786 Tokenizer, Hash, and Trigram Signature ---
+
+test "extract_tokens emits compound then plain tokens with dedup" {
+    let toks: Vec<str> = extract_tokens("/api/v1/Payment-Service?user=Alice_99 雪 CAFÉ api")
+    // Compound tokens emitted in Pass 1 before plain sub-tokens in Pass 2; "api" is deduped.
+    assert toks.len() == 10
+    std.test.assert_eq_str("tok 0", toks.items.get(0), "/api/v1/payment-service?user=alice_99")
+    std.test.assert_eq_str("tok 1", toks.items.get(1), "雪")
+    std.test.assert_eq_str("tok 2", toks.items.get(2), "café")
+    std.test.assert_eq_str("tok 3", toks.items.get(3), "api")
+    std.test.assert_eq_str("tok 4", toks.items.get(4), "v1")
+    std.test.assert_eq_str("tok 5", toks.items.get(5), "payment")
+    std.test.assert_eq_str("tok 6", toks.items.get(6), "service")
+    std.test.assert_eq_str("tok 7", toks.items.get(7), "user")
+    std.test.assert_eq_str("tok 8", toks.items.get(8), "alice")
+    std.test.assert_eq_str("tok 9", toks.items.get(9), "99")
+}
+
+test "extract_tokens UTF-8 cap and separator-only tokens" {
+    // 100 copies of 3-byte CJK char = 300 bytes; must cut cleanly at 255 bytes.
+    let long_utf8: str = std.text.repeat("雪", 100)
+    let capped: Vec<str> = extract_tokens(long_utf8)
+    assert capped.len() == 1
+    assert capped.items.get(0).len() == 255
+
+    let long_ascii: str = std.text.repeat("a", 400)
+    let capped_ascii: Vec<str> = extract_tokens(long_ascii)
+    assert capped_ascii.len() == 1
+    assert capped_ascii.items.get(0).len() == MAX_TOKEN_BYTES
+
+    // Separator-only token is preserved without spawning plain sub-tokens.
+    let sep_only: Vec<str> = extract_tokens("... ___")
+    assert sep_only.len() == 2
+    assert vec_contains_str(sep_only, "...")
+    assert vec_contains_str(sep_only, "___")
+
+    // Empty and delimiter-only return empty.
+    assert extract_tokens("").is_empty()
+    assert extract_tokens("   ,;!()").is_empty()
+}
+
+test "token_hash and signature_mask match Go" {
+    assert token_hash("checkout") == 1690582660976900265
+    assert token_hash("café") == 509328852815435076
+
+    // Tokens shorter than 3 bytes produce an all-zero signature.
+    let z0: [u64; 4] = signature_mask("")
+    let z1: [u64; 4] = signature_mask("a")
+    let z2: [u64; 4] = signature_mask("db")
+    assert z0[0] == 0 && z0[1] == 0 && z0[2] == 0 && z0[3] == 0
+    assert z1[0] == 0 && z1[1] == 0 && z1[2] == 0 && z1[3] == 0
+    assert z2[0] == 0 && z2[1] == 0 && z2[2] == 0 && z2[3] == 0
+
+    // Exactly 3 bytes: "abc" (97, 98, 99) -> h1, h2 verified explicitly.
+    let h1: u32 = ((97 * 31 + 98) * 31 + 99) & 255
+    let h2: u32 = ((97 * 131 + 98) * 131 + 99) & 255
+    let sig: [u64; 4] = signature_mask("abc")
+    let want: [u64; 4] = [0; 4]
+    want[(h1 >> 6).to_u64()] = want[(h1 >> 6).to_u64()] | (1 << (h1 & 63).to_u64())
+    want[(h2 >> 6).to_u64()] = want[(h2 >> 6).to_u64()] | (1 << (h2 & 63).to_u64())
+    assert sig[0] == want[0] && sig[1] == want[1] && sig[2] == want[2] && sig[3] == want[3]
+
+    // Cross-checked against Go texttokens.SignatureMask directly.
+    let s_chk: [u64; 4] = signature_mask("checkout")
+    assert s_chk[0] == 288230376168489184
+    assert s_chk[1] == 16384
+    assert s_chk[2] == 288239185129775104
+    assert s_chk[3] == 0
+
+    let s_cafe: [u64; 4] = signature_mask("café")
+    assert s_cafe[0] == 4611703610613432576
+    assert s_cafe[1] == 1073741824
+    assert s_cafe[2] == 16
+    assert s_cafe[3] == 256
+
+    let s_url: [u64; 4] = signature_mask("/api/v1/payment-service?user=alice_99")
+    assert s_url[0] == 12425732110429786112
+    assert s_url[1] == 39071573411856
+    assert s_url[2] == 10106078801910844096
+    assert s_url[3] == 1139096265826306
+}
+
+// --- Part C Tests: PlanBuilder (spans, logs, metrics, services) ---
+
+test "PlanBuilder services handle missing fields and 300-char preview" {
+    let p: redaction.Policy = test_policy()?
+    let b: PlanBuilder = PlanBuilder.new(false)
+
+    // Resource 1: missing both service.name and service.namespace.
+    let r1_raw: redaction.RawResource = redaction.RawResource.empty()
+    let tb1: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb1.push_resource_spans(redaction.RawResourceSpansBuilder.new(move r1_raw).build())
+    let rt1: redaction.RedactedTraces = p.redact_traces(tb1.build())
+    let .Some(rs1) = rt1.resource_spans_at(0) else {
+        std.test.fail_msg("missing rs1")
+        return
+    }
+    let res1: view redaction.RedactedResource = rs1.resource()
+    let rid1: ids.EntityUuid = resource_id(resource_payload_id(res1.attributes(), 0), "")
+    b.add_resource(rid1, res1)
+    // Re-adding same resource must dedupe both owner and service rows.
+    b.add_resource(rid1, res1)
+
+    // Resource 2: 305-char service.name (truncated to 299 + '…'), int service.namespace.
+    let long_name: str = std.text.repeat("x", 305)
+    let r2_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    r2_attrs.put_str("service.name", long_name)
+    r2_attrs.put_int("service.namespace", 7)
+    let tb2: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb2.push_resource_spans(
+        redaction.RawResourceSpansBuilder.new(redaction.RawResource.new(r2_attrs.into_raw())).build(),
+    )
+    let rt2: redaction.RedactedTraces = p.redact_traces(tb2.build())
+    let .Some(rs2) = rt2.resource_spans_at(0) else {
+        std.test.fail_msg("missing rs2")
+        return
+    }
+    let res2: view redaction.RedactedResource = rs2.resource()
+    let rid2: ids.EntityUuid = resource_id(resource_payload_id(res2.attributes(), 0), "")
+    b.add_resource(rid2, res2)
+
+    let plan: BatchPlan = b.finish()
+    assert plan.owners.len() == 2
+    assert plan.services.len() == 2
+
+    let s1: view ServiceRow = plan.services.items.get(0)
+    std.test.assert_eq_str(
+        "service_ref empty",
+        s1.service_ref,
+        "8d658a20f8898f2f16576163c3135b70c72c1b30128b45f2498e6135802b468f",
+    )
+    assert s1.name == ""
+    assert s1.name_kind == "missing"
+    assert s1.name_preview == ""
+    assert s1.r#namespace == ""
+    assert s1.namespace_kind == "string"
+    assert s1.namespace_preview == ""
+
+    let s2: view ServiceRow = plan.services.items.get(1)
+    assert s2.name_kind == "string"
+    assert s2.name.len() == 305
+    let want_preview: str = std.text.repeat("x", 299)
+    want_preview.push("…")
+    std.test.assert_eq_str("300-char preview truncation", s2.name_preview, want_preview)
+    assert s2.r#namespace == "7"
+    assert s2.namespace_kind == "int64"
+    assert s2.namespace_preview == "7"
+}
+
+test "PlanBuilder service preview handles nested map with UTF-8 whitespace" {
+    let p: redaction.Policy = test_policy()?
+    let inner: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    inner.put_str("label", "café\t\n雪")
+    let r_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    r_attrs.put("service.name", redaction.RawValue.map(inner.into_raw()))
+    let tb: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(
+        redaction.RawResourceSpansBuilder.new(redaction.RawResource.new(r_attrs.into_raw())).build(),
+    )
+    let rt: redaction.RedactedTraces = p.redact_traces(tb.build())
+    let .Some(rs) = rt.resource_spans_at(0) else {
+        std.test.fail_msg("missing rs")
+        return
+    }
+    let res: view redaction.RedactedResource = rs.resource()
+    let rid: ids.EntityUuid = resource_id(resource_payload_id(res.attributes(), 0), "")
+    let b: PlanBuilder = PlanBuilder.new(false)
+    b.add_resource(rid, res)
+    let plan: BatchPlan = b.finish()
+    let s: view ServiceRow = plan.services.items.get(0)
+    assert s.name_kind == "map"
+    std.test.assert_eq_str("utf8 map preview", s.name_preview, "{label: \"café 雪\"}")
+}
+
+test "PlanBuilder span with event and link" {
+    let p: redaction.Policy = test_policy()?
+    let tid: ids.TraceId = ids.TraceId.from_hex("0123456789abcdeffedcba9876543210")?
+    let sid: ids.SpanId = ids.SpanId.from_hex("0011223344556677")?
+    let ev_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    ev_attrs.put_str("retry.reason", "timeout")
+    let ev_b: redaction.RawEventBuilder = redaction.RawEventBuilder.new("retry", ids.TimestampNs.from_u64(10))
+    ev_b.with_attributes(ev_attrs.into_raw())
+
+    let lk_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    lk_attrs.put_str("link.kind", "parent")
+    let lk_b: redaction.RawLinkBuilder = redaction.RawLinkBuilder.new(.Some(tid), .Some(sid))
+    lk_b.with_attributes(lk_attrs.into_raw())
+
+    let sp_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    sp_attrs.put_str("http.method", "POST")
+    let sp_b: redaction.RawSpanBuilder = redaction.RawSpanBuilder.new("POST /checkout")
+    sp_b.set_trace_id(.Some(tid))
+    sp_b.set_span_id(.Some(sid))
+    sp_b.set_kind(2)
+    sp_b.set_status(2, "boom")
+    sp_b.with_attributes(sp_attrs.into_raw())
+    sp_b.push_event(ev_b.build())
+    sp_b.push_link(lk_b.build())
+
+    let res_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    res_attrs.put_str("service.name", "api")
+    let ss_b: redaction.RawScopeSpansBuilder = redaction.RawScopeSpansBuilder.new(
+        redaction.RawScope.new("http", "1.0", redaction.RawMap.empty()),
+    )
+    ss_b.push_span(sp_b.build())
+    let rs_b: redaction.RawResourceSpansBuilder = redaction.RawResourceSpansBuilder.new(
+        redaction.RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+
+    let rt: redaction.RedactedTraces = p.redact_traces(tb.build())
+    let .Some(rs) = rt.resource_spans_at(0) else {
+        std.test.fail_msg("missing rs")
+        return
+    }
+    let .Some(ss) = rs.scope_spans_at(0) else {
+        std.test.fail_msg("missing ss")
+        return
+    }
+    let .Some(sp) = ss.span_at(0) else {
+        std.test.fail_msg("missing sp")
+        return
+    }
+
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rs.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("http", "1.0", "", ss.scope().attributes(), 0)
+    let ev_id: ids.EntityUuid = ids.EntityUuid.from_parts(1, 2)
+    let lk_id: ids.EntityUuid = ids.EntityUuid.from_parts(3, 4)
+
+    let b: PlanBuilder = PlanBuilder.new(false)
+    b.add_resource(res_id, rs.resource())
+    b.add_scope(sc_id, ss.scope())
+    b.add_span(res_id, sc_id, sp, [ev_id], [lk_id])
+    let plan: BatchPlan = b.finish()
+
+    // Owners: resource, scope, span, event, link.
+    assert plan.owners.len() == 5
+    let span_ref: str = "span:span:0123456789abcdeffedcba9876543210:0011223344556677"
+    assert find_owner(plan, span_ref) is .Some(_)
+    let .Some(ev_owner) = find_owner(plan, "span:event:${ev_id.to_uuid()}") else {
+        std.test.fail_msg("missing event")
+        return
+    }
+    assert ev_owner.parent_ref == span_ref
+    let .Some(lk_owner) = find_owner(plan, "span:link:${lk_id.to_uuid()}") else {
+        std.test.fail_msg("missing link")
+        return
+    }
+    assert lk_owner.parent_ref == span_ref
+
+    // Root token for span uses trace_id as root_id with SIGNAL_SPAN.
+    let trace_root: ids.EntityUuid = ids.EntityUuid.from_parts(tid.hi(), tid.lo())
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "checkout")
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "timeout")
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "parent")
+    assert find_token(plan, "checkout") is .Some(_)
+}
+
+test "PlanBuilder log scalar and nested body" {
+    let p: redaction.Policy = test_policy()?
+    let body_map: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    body_map.put_str("msg", "payment failed")
+    body_map.put_int("attempt", 3)
+    let l1_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l1_b.set_severity(17, "ERROR")
+    l1_b.set_body(redaction.RawValue.map(body_map.into_raw()))
+    l1_b.set_event_name("checkout.error")
+
+    let l2_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l2_b.set_severity(9, "INFO")
+    l2_b.set_body(redaction.RawValue.str_val("server started"))
+
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(l1_b.build())
+    sl_b.push_log_record(l2_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let rl_sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = rl_sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(l1) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing l1")
+        return
+    }
+    let .Some(l2) = sl.log_record_at(1) else {
+        std.test.fail_msg("missing l2")
+        return
+    }
+
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log1_id: ids.EntityUuid = ids.EntityUuid.from_parts(10, 1)
+    let log2_id: ids.EntityUuid = ids.EntityUuid.from_parts(10, 2)
+
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_resource(res_id, rl.resource())
+    b.add_scope(sc_id, sl.scope())
+    b.add_log(res_id, sc_id, log1_id, l1)
+    b.add_log(res_id, sc_id, log2_id, l2)
+    let plan: BatchPlan = b.finish()
+    assert plan.append_only_logs
+
+    // Nested map body produces attribute path ["body","msg"] with key ["body","msg"].
+    let .Some(msg_path) = find_path(plan, "log", "[\"body\",\"msg\"]") else {
+        std.test.fail_msg("missing body.msg path")
+        return
+    }
+    assert msg_path.key == "[\"body\",\"msg\"]"
+    assert msg_path.key_text == "msg"
+    assert msg_path.is_attribute
+    assert has_root_token(plan, SIGNAL_LOG, log1_id, "payment")
+    assert has_root_token(plan, SIGNAL_LOG, log1_id, "failed")
+
+    // Scalar body is NOT an attribute path, but IS tokenized into root_tokens.
+    assert find_path(plan, "log", "[\"body\"]") is .None
+    assert has_root_token(plan, SIGNAL_LOG, log2_id, "started")
+}
+
+test "PlanBuilder log empty body tokenizes null" {
+    let p: redaction.Policy = test_policy()?
+    let l_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l_b.set_body(redaction.RawValue.empty())
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(l_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(lr) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing lr")
+        return
+    }
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(30, 1)
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_resource(res_id, rl.resource())
+    b.add_scope(sc_id, sl.scope())
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+    assert find_path(plan, "log", "[\"body\"]") is .None
+    assert has_root_token(plan, SIGNAL_LOG, log_id, "null")
+}
+
+test "PlanBuilder metric record point and exemplar" {
+    let p: redaction.Policy = test_policy()?
+    let meta: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    meta.put_str("owner", "payments")
+    let dp_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    dp_attrs.put_str("region", "ca-central")
+    let ex_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    ex_attrs.put_str("trace.tag", "canary")
+
+    let ex_b: redaction.RawExemplarBuilder = redaction.RawExemplarBuilder.new(
+        ids.TimestampNs.from_u64(100),
+        redaction.NumberValue.Int(1),
+    )
+    ex_b.with_filtered_attributes(ex_attrs.into_raw())
+    let dp_b: redaction.RawNumberPointBuilder = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(100),
+        redaction.NumberValue.Int(5),
+    )
+    dp_b.with_attributes(dp_attrs.into_raw())
+    dp_b.push_exemplar(ex_b.build())
+
+    let m_b: redaction.RawMetricBuilder = redaction.RawMetricBuilder.new("orders.count", "Orders created", "1")
+    m_b.with_metadata(meta.into_raw())
+    let sm_b: redaction.RawScopeMetricsBuilder = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty())
+    sm_b.push_metric(m_b.build_sum([dp_b.build()], 2, true))
+    let rm_b: redaction.RawResourceMetricsBuilder = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.empty())
+    rm_b.push_scope_metrics(sm_b.build())
+    let mb: redaction.MetricBatchBuilder = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm_b.build())
+
+    let sealed: redaction.RedactedMetrics = p.redact_metrics(mb.build())
+    let .Some(rm) = sealed.resource_metrics_at(0) else {
+        std.test.fail_msg("missing rm")
+        return
+    }
+    let .Some(sm) = rm.scope_metrics_at(0) else {
+        std.test.fail_msg("missing sm")
+        return
+    }
+    let .Some(m) = sm.metric_at(0) else {
+        std.test.fail_msg("missing metric")
+        return
+    }
+    let .Some(dp) = m.number_point_at(0) else {
+        std.test.fail_msg("missing dp")
+        return
+    }
+    let .Some(ex) = dp.exemplar_at(0) else {
+        std.test.fail_msg("missing ex")
+        return
+    }
+
+    let rp: ids.EntityUuid = resource_payload_id(rm.resource().attributes(), 0)
+    let res_id: ids.EntityUuid = resource_id(rp, "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sm.scope().attributes(), 0)
+    let m_id: ids.EntityUuid = metric_id(rp, sc_id, m.name(), m.unit(), "Sum", 2, true)
+    let rec_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 1)
+    let pt_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 2)
+    let ex_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 3)
+
+    let b: PlanBuilder = PlanBuilder.new(false)
+    b.add_resource(res_id, rm.resource())
+    b.add_scope(sc_id, sm.scope())
+    b.add_metric_record(res_id, sc_id, m_id, rec_id, m)
+    b.add_metric_point(m_id, rec_id, pt_id, dp.attributes())
+    b.add_exemplar(m_id, pt_id, ex_id, ex.filtered_attributes())
+    let plan: BatchPlan = b.finish()
+
+    // Metric metadata uses attribute_scope = "metadata".
+    let .Some(meta_path) = find_path(plan, "metric", "[\"metadata\",\"owner\"]") else {
+        std.test.fail_msg("missing metadata path")
+        return
+    }
+    assert meta_path.attribute_scope == "metadata"
+    assert meta_path.key == "owner"
+
+    let .Some(dp_owner) = find_owner(plan, "metric:datapoint:${pt_id.to_uuid()}") else {
+        std.test.fail_msg("missing dp owner")
+        return
+    }
+    assert dp_owner.parent_ref == "metric:record:${rec_id.to_uuid()}"
+    assert dp_owner.resource_ref == "resource:${res_id.to_uuid()}"
+    let .Some(ex_owner) = find_owner(plan, "metric:exemplar:${ex_id.to_uuid()}") else {
+        std.test.fail_msg("missing ex owner")
+        return
+    }
+    assert ex_owner.parent_ref == "metric:datapoint:${pt_id.to_uuid()}"
+
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "payments")
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "central")
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "canary")
+}

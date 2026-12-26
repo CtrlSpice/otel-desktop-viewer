@@ -1,0 +1,142 @@
+namespace searchindex
+
+priv fn bench_policy() -> Option<redaction.Policy> {
+    match try redaction.Policy.default() {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+priv fn make_bench_traces(spans_count: u64) -> redaction.UnredactedTraces {
+    let res_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(2)
+    res_attrs.put_str("service.name", "checkout-service")
+    res_attrs.put_str("service.namespace", "payments")
+    let scope_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(1)
+    scope_attrs.put_str("otel.scope.name", "search-bench")
+    let ss_b: redaction.RawScopeSpansBuilder = redaction.RawScopeSpansBuilder.new(
+        redaction.RawScope.new("search-bench", "1.0.0", scope_attrs.into_raw()),
+    )
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000000000000)
+    for i in 0..spans_count {
+        let tid_opt: Option<ids.TraceId> = match try ids.TraceId.from_parts(0x0102_0304_0506_0708, i + 1) {
+            .Ok(t) => .Some(t)
+            .Err(_) => .None
+        }
+        let sid_opt: Option<ids.SpanId> = match try ids.SpanId.from_u64(i + 100) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        let sa: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(4)
+        sa.put_str("http.request.method", "POST")
+        sa.put_str("url.path", "/api/v1/checkout?mode=fast")
+        sa.put_int("span.index", i.to_i64())
+        sa.put_str("note", "payment_retry_service completed")
+        let sp: redaction.RawSpanBuilder = redaction.RawSpanBuilder.new("POST /api/v1/checkout")
+        sp.set_trace_id(tid_opt)
+        sp.set_span_id(sid_opt)
+        sp.set_times(ts, ts)
+        sp.with_attributes(sa.into_raw())
+        sp.set_kind(2)
+        sp.set_status(1, "ok")
+        ss_b.push_span(sp.build())
+    }
+    let rs_b: redaction.RawResourceSpansBuilder = redaction.RawResourceSpansBuilder.new(
+        redaction.RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+    tb.build()
+}
+
+pub fn bench_tokenize_ascii(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "/api/v1/payment-service?user=alice_99&mode=fast",
+        "http.response.status_code=503 retry_count=3",
+        "db.statement select * from orders_v2 where id=42",
+        "grpc://checkout.internal:8080/payments.Charge/Run",
+        "gen_ai.usage.input_tokens=512 model=claude-4",
+        "trace_id=0123456789abcdeffedcba9876543210",
+        "error=connection_refused host=redis-01.prod",
+        "service.name=desktop-exporter env=local#dev",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let toks: Vec<str> = extract_tokens(s)
+        acc = acc.wrapping_add(toks.len())
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_tokenize_unicode(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "/api/v1/café-service?user=雪_99&mode=fast",
+        "fehler.meldung=überlastung knoten=münchen-01",
+        "utilisateur=françoise opération=paiement_réussi",
+        "サービス名=決済サービス 状態=成功",
+        "ошибка=соединение_сброшено сервер=москва-2",
+        "σέρβις=πληρωμή κατάσταση=οκ",
+        "serviço=pagamentos região=são-paulo",
+        "CAFÉ İ ß 雪 naïve résumé",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let toks: Vec<str> = extract_tokens(s)
+        acc = acc.wrapping_add(toks.len())
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_signature_mask(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "checkout",
+        "payment_retry_service",
+        "/api/v1/payment-service?user=alice_99",
+        "http.response.status_code",
+        "gen_ai.usage.input_tokens",
+        "0123456789abcdeffedcba9876543210",
+        "connection_refused",
+        "café-münchen",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let sig: [u64; 4] = signature_mask(s)
+        acc = acc.wrapping_add(sig[0] ^ sig[1] ^ sig[2] ^ sig[3])
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_plan_span_batch(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let traces: redaction.RedactedTraces = p.redact_traces(make_bench_traces(8))
+    let .Some(rs) = traces.resource_spans_at(0) else { return 0 }
+    let .Some(ss) = rs.scope_spans_at(0) else { return 0 }
+    let res: view redaction.RedactedResource = rs.resource()
+    let sc: view redaction.RedactedScope = ss.scope()
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(res.attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id(sc.name(), sc.version(), "", sc.attributes(), 0)
+    let no_ids: [ids.EntityUuid; 0] = []
+    let acc: u64 = 0
+    while b.step() {
+        let pb: PlanBuilder = PlanBuilder.new(false)
+        pb.add_resource(res_id, res)
+        pb.add_scope(sc_id, sc)
+        for i in 0..ss.spans_len() {
+            if ss.span_at(i) is .Some(sp) {
+                pb.add_span(res_id, sc_id, sp, no_ids, no_ids)
+            }
+        }
+        let plan: BatchPlan = pb.finish()
+        acc = acc.wrapping_add(plan.owners.len() + plan.postings.len() + plan.root_tokens.len())
+    }
+    acc.black_box()
+}

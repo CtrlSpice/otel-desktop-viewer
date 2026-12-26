@@ -5,5 +5,7 @@ Workspace {
         "pkg/ids"
         "pkg/redaction"
         "pkg/variant"
+        "pkg/searchindex"
+        "pkg/store"
     ]
 }

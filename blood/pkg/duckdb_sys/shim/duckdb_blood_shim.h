@@ -88,6 +88,9 @@ int32_t duckdb_shim_append_f64_list(uint64_t app, const double *vals, size_t cou
 int32_t duckdb_shim_appender_flush(uint64_t app);
 int32_t duckdb_shim_appender_close(uint64_t app);
 
+// Register bind-only scalar UDF stubs so verbatim schema macros bind into the catalog.
+int32_t duckdb_shim_register_otel_udf_stubs(uint64_t conn);
+
 #ifdef __cplusplus
 }
 #endif
