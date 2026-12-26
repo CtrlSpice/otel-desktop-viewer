@@ -14,81 +14,6 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-// MethodParamNames names each method's positional parameters, in order.
-//
-// JSON-RPC 2.0 permits params as an array or an object, and this is what makes
-// the object form work: a named request is reordered into the positional array
-// the handlers already read, so nothing downstream changes shape.
-//
-// Names match the Go store signatures and wire fields.
-//
-// Adding a parameter means appending here as well, and a test walks every
-// method to catch a list that has fallen behind its handler's bounds.
-//
-// deleteSpansByTraceID and deleteLogsByRefs are deliberately
-// absent. They are variadic -- parseIDParams reads the whole params array as
-// the list of ids, so ["a","b"] is two ids rather than one parameter holding
-// two. There is no position to give a name to, and modelling them as a single
-// named slot would nest the array one level deeper and break the delete. A
-// named call to them is refused with a message saying so, which is the honest
-// answer.
-var MethodParamNames = map[string][]string{
-	"getServiceLabels":       {"serviceRef"},
-	"discoverTelemetry":      {"options"},
-	"getHomeOverview":        {"options"},
-	"getTracesOverview":      {"options"},
-	"getLogsOverview":        {"options"},
-	"getMetricsOverview":     {"options"},
-	"searchTraceSummaries":   {"startTime", "endTime", "query", "limit", "sort"},
-	"getTraceView":           {"traceId", "query", "spanIds", "columns"},
-	"getTraceColumnPreviews": {"traceId", "columns"},
-	"getTraceOverview":       {"traceId"},
-	"getSpan":                {"spanId", "traceId", "limit"},
-	"searchLogSummaries":     {"startTime", "endTime", "query", "limit", "sort"},
-	"searchLogPage":          {"startTime", "endTime", "query", "limit", "sort", "pageSize", "offset", "columns"},
-	"aggregateLogs":          {"startTime", "endTime", "query", "groupBy", "stepNs", "limit"},
-	"getLogErrorNavigation":  {"startTime", "endTime", "query", "limit", "sort", "selectedLogRef"},
-	"getTraceLogSummaries":   {"traceId"},
-	"getLog":                 {"logRef"},
-	"searchMetricSummaries":  {"startTime", "endTime", "query", "limit", "sort"},
-	"getMetric":              {"metricRef"},
-	"getMetricSeries":        {"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"},
-	"getMetricSeriesOrder":   {"metricRef", "startTime", "endTime", "seriesRefs", "key", "direction"},
-	"getMetricView": {
-		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
-		"quantiles", "tzOffsetNs", "viewBuckets",
-		"sparklineBuckets", "selectedSeriesRefs", "tzName",
-		"datapointSeriesRefs", "datapointSeriesLimit",
-	},
-	"getMetricAggregateView": {
-		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
-		"quantiles", "tzOffsetNs", "viewBuckets",
-		"selectedSeriesRefs", "tzName", "datapointRef",
-	},
-	"getCrossServiceMetricAggregate": {
-		"name", "startTime", "endTime", "service", "where",
-		"groupBy", "targetBuckets", "quantiles", "tzOffsetNs", "tzName",
-	},
-	"searchAttributeMatches":                {"term", "signal", "owner", "path", "type"},
-	"getFieldValueCompletions":              {"signal", "field", "term", "limit"},
-	"getTraceAttributeDefinitionsByTraceID": {"traceId"},
-	"getTraceSpanCount":                     {"traceId"},
-	"deleteMetric":                          {"metricRef"},
-	"query":                                 {"sql", "limit"},
-	"searchEvalRunSummaries":                {"startTime", "endTime", "query", "datasets", "limit", "sort"},
-	"getEvalRunView":                        {"runID", "query"},
-	"getEvalCase":                           {"runIDs", "caseID"},
-	"getEvalStep":                           {"stepID", "runID", "limit"},
-	"getEvalDatasetOverview":                {"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"},
-	"getEvalDatasetCaseOutcomes":            {"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"},
-	"getEvalStepErrorFacets":                {"runIDs", "datasets", "startTime", "endTime", "query", "limit"},
-	"addEvalTag":                            {"scopeKind", "evaluation", "scopeKey", "tag"},
-	"removeEvalTag":                         {"scopeKind", "evaluation", "scopeKey", "tag"},
-	"setEvalNote":                           {"scopeKind", "evaluation", "scopeKey", "note"},
-	"listEvalTags":                          {"evaluation"},
-	"deleteEvalRun":                         {"runID"},
-}
-
 // normalizeParams rewrites object-form params into the positional array form.
 //
 // Array params and absent params pass through untouched.
@@ -99,6 +24,18 @@ var MethodParamNames = map[string][]string{
 // shorter array would silently drop everything after the gap. And an unknown
 // name is an error rather than being ignored: a caller who misspells
 // `startTime` must not receive results for a different window.
+func lookupNamedParams(method string) ([]string, bool) {
+	idx, ok := defaultRegistry.byName[method]
+	if !ok {
+		return nil, false
+	}
+	op := defaultRegistry.ops[idx]
+	if !op.SupportsNamedParams() {
+		return nil, false
+	}
+	return op.Params, true
+}
+
 func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -112,7 +49,7 @@ func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error
 		return json.RawMessage("[]"), nil
 	}
 
-	names, ok := MethodParamNames[method]
+	names, ok := lookupNamedParams(method)
 	if !ok {
 		return nil, fmt.Errorf(
 			"%s does not accept named parameters: %w", method, jsonrpc2.ErrInvalidParams)
@@ -187,7 +124,7 @@ func normalizeDirectParams(method string, params any) (json.RawMessage, error) {
 		if len(v) == 0 {
 			return json.RawMessage("[]"), nil
 		}
-		names, ok := MethodParamNames[method]
+		names, ok := lookupNamedParams(method)
 		if !ok {
 			return nil, fmt.Errorf(
 				"%s does not accept named parameters: %w", method, jsonrpc2.ErrInvalidParams)

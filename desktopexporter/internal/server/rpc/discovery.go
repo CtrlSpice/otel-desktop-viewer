@@ -77,12 +77,13 @@ type discoveryPlan struct {
 	args      []any
 }
 
-func (h *Handler) getServiceLabels(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	ref, err := parseSingleIDParam(rawParams, jsonrpc2.ErrInvalidParams, discovery.NormalizeServiceRef)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (map[string]string, error) {
+type serviceRefReq struct {
+	ServiceRef ServiceRefWire `json:"serviceRef"`
+}
+
+func (h *Handler) getServiceLabels(ctx context.Context, req serviceRefReq) (map[string]string, error) {
+	ref := req.ServiceRef.String()
+	return readTyped(ctx, h, func(db *sql.DB) (map[string]string, error) {
 		var name, namespace string
 		err := db.QueryRowContext(ctx, `select name,namespace from search_services where ref=$1`, ref).Scan(&name, &namespace)
 		if err == sql.ErrNoRows {
@@ -92,11 +93,8 @@ func (h *Handler) getServiceLabels(ctx context.Context, rawParams json.RawMessag
 	})
 }
 
-func (h *Handler) getServiceCount(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	if err := validateNoParams(rawParams); err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (int64, error) {
+func (h *Handler) getServiceCount(ctx context.Context, _ struct{}) (int64, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (int64, error) {
 		var count int64
 		err := db.QueryRowContext(ctx, discovery.ServiceCount()).Scan(&count)
 		return count, err

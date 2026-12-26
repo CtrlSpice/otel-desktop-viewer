@@ -390,7 +390,8 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 				}
 			}
 			if method.ParamStructure == "either" {
-				assert.Equal(t, rpc.MethodParamNames[method.Name], documented)
+				paramNames, _ := rpc.DefaultRegistry().NamedParamNames(method.Name)
+				assert.Equal(t, paramNames, documented)
 			} else {
 				assert.Contains(t, []string{"deleteSpansByTraceID", "deleteLogsByRefs"}, method.Name)
 				assert.Contains(t, method.Description, "Variadic positional")
@@ -403,7 +404,7 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 			assert.NotEmpty(t, method.Result.Schema)
 		})
 	}
-	assert.ElementsMatch(t, rpc.RPCMethods(), names)
+	assert.ElementsMatch(t, rpc.Methods(), names)
 	assert.Len(t, names, len(mapMethodNames(methods)))
 	for _, method := range methods {
 		rawMethod, mErr := json.Marshal(method)
@@ -434,7 +435,8 @@ func TestOpenRPCExamplesExecuteExactly(t *testing.T) {
 				positional := []any{}
 				for _, param := range example["params"].([]map[string]any) {
 					name := param["name"].(string)
-					assert.Contains(t, rpc.MethodParamNames[method.Name], name)
+					paramNames, _ := rpc.DefaultRegistry().NamedParamNames(method.Name)
+					assert.Contains(t, paramNames, name)
 					named[name] = param["value"]
 					positional = append(positional, param["value"])
 				}

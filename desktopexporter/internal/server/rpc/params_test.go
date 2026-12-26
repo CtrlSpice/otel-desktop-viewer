@@ -150,28 +150,31 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"getEvalAttributeDefinitions":   true,
 		"clearEvals":                    true,
 	}
-	for m := range rpcDispatch {
-		if unnamed[m] {
-			continue
+	reg := DefaultRegistry()
+	for _, op := range reg.Operations() {
+		if op.HasRPC() {
+			if unnamed[op.Name] {
+				_, ok := reg.NamedParamNames(op.Name)
+				require.False(t, ok, "RPC method %q should not expose named params", op.Name)
+			} else {
+				_, ok := reg.NamedParamNames(op.Name)
+				require.True(t, ok, "RPC method %q has no named params in registry", op.Name)
+			}
 		}
-		_, ok := MethodParamNames[m]
-		require.True(t, ok, "RPC method %q has no entry in MethodParamNames", m)
+		if op.HasArrow() {
+			if unnamed[op.Name] {
+				_, ok := reg.NamedParamNames(op.Name)
+				require.False(t, ok, "Arrow method %q should not expose named params", op.Name)
+			} else {
+				_, ok := reg.NamedParamNames(op.Name)
+				require.True(t, ok, "Arrow method %q has no named params in registry", op.Name)
+			}
+		}
 	}
-	for m := range arrowDispatch {
-		paramMethod := m
-		if m == "getSpanLogs" {
-			paramMethod = "getSpan"
-		}
-		if unnamed[paramMethod] {
-			continue
-		}
-		_, ok := MethodParamNames[paramMethod]
-		require.True(t, ok, "Arrow method %q (params %q) has no entry in MethodParamNames", m, paramMethod)
-	}
-	_, hasEvalsRPC := rpcDispatch["searchEvalRunSummaries"]
-	_, hasEvalsArrow := arrowDispatch["searchEvalRunSummaries"]
-	assert.True(t, hasEvalsRPC)
-	assert.True(t, hasEvalsArrow)
+	evalsOp, ok := reg.Lookup("searchEvalRunSummaries")
+	require.True(t, ok)
+	assert.True(t, evalsOp.HasRPC())
+	assert.True(t, evalsOp.HasArrow())
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the

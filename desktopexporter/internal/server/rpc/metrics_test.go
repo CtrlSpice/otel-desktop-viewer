@@ -454,17 +454,23 @@ func TestMetricHandlersAcceptEveryParameter(t *testing.T) {
 }
 
 func TestMetricNamedParamContracts(t *testing.T) {
-	require.Equal(t, []string{"metricRef"}, MethodParamNames["getMetric"])
-	require.Equal(t, []string{"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"}, MethodParamNames["getMetricSeries"])
+	reg := DefaultRegistry()
+	getParams := func(method string) []string {
+		params, ok := reg.NamedParamNames(method)
+		require.True(t, ok, "method %q should support named params", method)
+		return params
+	}
+	require.Equal(t, []string{"metricRef"}, getParams("getMetric"))
+	require.Equal(t, []string{"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"}, getParams("getMetricSeries"))
 	require.Equal(t, []string{
 		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
 		"quantiles", "tzOffsetNs", "viewBuckets", "sparklineBuckets",
 		"selectedSeriesRefs", "tzName", "datapointSeriesRefs", "datapointSeriesLimit",
-	}, MethodParamNames["getMetricView"])
+	}, getParams("getMetricView"))
 	require.Equal(t, []string{
 		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
 		"quantiles", "tzOffsetNs", "viewBuckets", "selectedSeriesRefs", "tzName", "datapointRef",
-	}, MethodParamNames["getMetricAggregateView"])
+	}, getParams("getMetricAggregateView"))
 }
 
 // TestDeleteMetricTakesOneRef verifies that the method takes a bare reference,

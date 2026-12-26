@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -196,4 +198,103 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		s.server.Handler.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusNotFound, w.Code)
 	})
+}
+
+func TestRegistryDrivesOpenRPCAndArrow(t *testing.T) {
+	reg := rpc.DefaultRegistry()
+	ops := reg.Operations()
+	rpcOps := reg.RPCOperations()
+
+	// 1. Validate registry operation invariants and uniqueness.
+	seen := make(map[string]bool, len(ops))
+	var expectedArrow []string
+	var expectedRPCNames []string
+	for _, op := range ops {
+		require.NotEmpty(t, op.Name)
+		assert.False(t, seen[op.Name], "duplicate operation %q", op.Name)
+		seen[op.Name] = true
+		assert.True(t, op.HasRPC() || op.HasArrow(), "operation %q has neither RPC nor Arrow handler", op.Name)
+		assert.True(t, op.ParamStructure == rpc.ParamStructureEither || op.ParamStructure == rpc.ParamStructureByPosition, "invalid ParamStructure for %q", op.Name)
+		assert.GreaterOrEqual(t, op.RequiredParams, 0, op.Name)
+		assert.LessOrEqual(t, op.RequiredParams, len(op.Params), op.Name)
+		if op.ParamStructure == rpc.ParamStructureByPosition {
+			assert.False(t, op.SupportsNamedParams(), "%q must not support named params", op.Name)
+			_, ok := reg.NamedParamNames(op.Name)
+			assert.False(t, ok, "%q must not return named params", op.Name)
+		}
+		if op.HasArrow() {
+			expectedArrow = append(expectedArrow, op.Name)
+		}
+		if op.HasRPC() {
+			expectedRPCNames = append(expectedRPCNames, op.Name)
+		}
+	}
+
+	// 2. 1:1 bijective ordered match between RPCOperations and OpenRPCDocument methods.
+	openRPC := apidoc.OpenRPCDocument()
+	docMethods, ok := openRPC["methods"].([]apidoc.RPCMethodDescription)
+	require.True(t, ok)
+	require.Len(t, docMethods, len(rpcOps))
+	for i, op := range rpcOps {
+		method := docMethods[i]
+		assert.Equal(t, op.Name, method.Name)
+		assert.Equal(t, op.Summary, method.Summary, op.Name)
+		assert.Equal(t, op.Description, method.Description, op.Name)
+		assert.Equal(t, string(op.ParamStructure), method.ParamStructure, op.Name)
+		var paramNames []string
+		reqCount := 0
+		for _, p := range method.Params {
+			paramNames = append(paramNames, p.Name)
+			if p.Required {
+				reqCount++
+			}
+		}
+		assert.Equal(t, op.Params, paramNames, op.Name)
+		assert.Equal(t, op.RequiredParams, reqCount, op.Name)
+	}
+
+	// 3. rpc.Methods() matches RPCOperations() and excludes Arrow-only operations.
+	methods := rpc.Methods()
+	assert.Equal(t, expectedRPCNames, methods)
+	assert.NotContains(t, methods, "getTraceColumnPreviews")
+	assert.NotContains(t, methods, "getSpanLogs")
+
+	// 4. ArrowMethods() matches reg.ArrowMethods(), OpenAPI enum, and all HasArrow() ops.
+	regArrow := reg.ArrowMethods()
+	pkgArrow := rpc.ArrowMethods()
+	assert.Equal(t, regArrow, pkgArrow)
+	assert.ElementsMatch(t, expectedArrow, regArrow)
+	assert.Contains(t, regArrow, "getTraceColumnPreviews")
+	assert.Contains(t, regArrow, "getSpanLogs")
+
+	openAPI := apidoc.OpenAPIDocument()
+	arrowPath := openAPI["paths"].(map[string]any)["/api/data/{method}"].(map[string]any)["post"].(map[string]any)
+	enumValues := arrowPath["parameters"].([]any)[0].(map[string]any)["schema"].(map[string]any)["enum"].([]string)
+	assert.Equal(t, regArrow, enumValues)
+
+	// 5. Defensive immutability of returned slices.
+	if len(methods) > 0 {
+		orig := methods[0]
+		methods[0] = "MUTATED"
+		assert.Equal(t, orig, rpc.Methods()[0])
+	}
+	if len(pkgArrow) > 0 {
+		orig := pkgArrow[0]
+		pkgArrow[0] = "MUTATED"
+		assert.Equal(t, orig, rpc.ArrowMethods()[0])
+	}
+	if op, ok := reg.Lookup("getMetricView"); ok && len(op.Params) > 0 {
+		orig := op.Params[0]
+		op.Params[0] = "MUTATED"
+		opAgain, ok := reg.Lookup("getMetricView")
+		require.True(t, ok)
+		assert.Equal(t, orig, opAgain.Params[0])
+	}
+	if named, ok := reg.NamedParamNames("getMetricView"); ok && len(named) > 0 {
+		orig := named[0]
+		named[0] = "MUTATED"
+		namedAgain, ok := reg.NamedParamNames("getMetricView")
+		require.True(t, ok)
+		assert.Equal(t, orig, namedAgain[0])
+	}
 }

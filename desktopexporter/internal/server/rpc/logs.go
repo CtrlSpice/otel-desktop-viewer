@@ -177,28 +177,26 @@ func (h *Handler) getLogErrorNavigation(ctx context.Context, rawParams json.RawM
 	})
 }
 
-func (h *Handler) getTraceLogSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceLogSummaries(ctx context.Context, req traceIDReq) (json.RawMessage, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.GetTraceLogSummaries(ctx, db, traceID)
 	})
 }
 
-func (h *Handler) clearLogs(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	return h.clearSignal(ctx, rawParams, logs.Clear, "Logs cleared successfully")
+func (h *Handler) clearLogs(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, logs.Clear, "Logs cleared successfully")
+}
+
+type logRefReq struct {
+	LogRef LogRefWire `json:"logRef"`
 }
 
 // getLog returns the full LogData for a single log row identified by
 // its tool-minted UUID (the same id returned in Search summaries).
-func (h *Handler) getLog(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	logRef, err := parseSingleIDParam(rawParams, ErrInvalidLogRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getLog(ctx context.Context, req logRefReq) (json.RawMessage, error) {
+	logRef := req.LogRef.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.Get(ctx, db, logRef)
 	})
 }
@@ -222,12 +220,8 @@ func (h *Handler) deleteLogsByRefs(ctx context.Context, rawParams json.RawMessag
 	}, nil
 }
 
-func (h *Handler) getLogAttributeDefinitions(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	if err := validateNoParams(rawParams); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getLogAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.GetLogAttributeDefinitions(ctx, db)
 	})
 }

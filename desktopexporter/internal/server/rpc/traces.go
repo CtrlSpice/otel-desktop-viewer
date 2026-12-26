@@ -136,12 +136,13 @@ type compactTraceLog struct {
 	Body      string  `json:"body"`
 }
 
-func (h *Handler) getTraceOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerSnapshotRead(ctx, h, func(db *sql.Tx) (compactTraceResult, error) {
+type traceIDReq struct {
+	TraceID TraceIDWire `json:"traceId"`
+}
+
+func (h *Handler) getTraceOverview(ctx context.Context, req traceIDReq) (compactTraceResult, error) {
+	traceID := req.TraceID.String()
+	return snapshotReadTyped(ctx, h, func(db *sql.Tx) (compactTraceResult, error) {
 		traceRaw, err := spans.GetTraceOverview(ctx, db, traceID)
 		if err != nil {
 			return compactTraceResult{}, err
@@ -412,8 +413,8 @@ func parseSpanIDParam(value any) (string, uint64, error) {
 	return canonical.String(), parsed, nil
 }
 
-func (h *Handler) clearTraces(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	return h.clearSignal(ctx, rawParams, spans.Clear, "Traces cleared successfully")
+func (h *Handler) clearTraces(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, spans.Clear, "Traces cleared successfully")
 }
 
 // deleteSpansByTraceID deletes all spans for one or more traces.
@@ -435,33 +436,22 @@ func (h *Handler) deleteSpansByTraceID(ctx context.Context, rawParams json.RawMe
 	}, nil
 }
 
-func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	if err := validateNoParams(rawParams); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceAttributeDefinitions(ctx, db)
 	})
 }
 
-func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, req traceIDReq) (json.RawMessage, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceAttributeDefinitionsByTraceID(ctx, db, traceID)
 	})
 }
 
-func (h *Handler) getTraceSpanCount(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (int64, error) {
+func (h *Handler) getTraceSpanCount(ctx context.Context, req traceIDReq) (int64, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (int64, error) {
 		return stats.GetTraceSpanCount(ctx, db, traceID)
 	})
 }

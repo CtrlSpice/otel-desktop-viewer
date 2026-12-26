@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -92,44 +90,6 @@ func writeArrowError(w http.ResponseWriter, err error) {
 
 type arrowMethodHandler func(*Handler, context.Context, json.RawMessage) (*arrowread.Result, error)
 
-var arrowDispatch = map[string]arrowMethodHandler{
-	"searchAttributeMatches":                (*Handler).arrowSearchAttributeMatches,
-	"getTraceAttributeDefinitions":          arrowAttributeDefinitions("span"),
-	"getLogAttributeDefinitions":            arrowAttributeDefinitions("log"),
-	"getMetricAttributeDefinitions":         arrowAttributeDefinitions("metric"),
-	"getTraceAttributeDefinitionsByTraceID": (*Handler).arrowTraceAttributeDefinitionsByID,
-	"getFieldValueCompletions":              (*Handler).arrowFieldValueCompletions,
-	"discoverTelemetry":                     (*Handler).arrowDiscoverTelemetry,
-	"getMetricView":                         arrowMetricView(false),
-	"getMetricAggregateView":                arrowMetricView(true),
-	"getMetric":                             arrowBySingleID(ErrInvalidMetricRef, metrics.GetArrow),
-	"getMetricSeriesOrder":                  (*Handler).arrowMetricSeriesOrder,
-	"getMetricSeries":                       (*Handler).arrowMetricSeries,
-	"getTraceView":                          (*Handler).arrowTraceView,
-	"getSpan":                               arrowSpanLookup(spans.GetArrow),
-	"getTraceColumnPreviews":                (*Handler).arrowTraceColumnPreviews,
-	"searchLogPage":                         (*Handler).arrowSearchLogPage,
-	"getLog":                                arrowBySingleID(ErrInvalidLogRef, logs.GetArrow),
-	"getTraceLogSummaries":                  arrowBySingleID(ErrInvalidTraceID, logs.TraceSummariesArrow),
-	"getSpanLogs":                           arrowSpanLookup(logs.SpanLogsArrow),
-	"searchTraceSummaries":                  arrowSearchSummaries(spans.SearchArrow),
-	"searchMetricSummaries":                 arrowSearchSummaries(metrics.SearchArrow),
-	"searchLogSummaries":                    arrowSearchSummaries(logs.SearchArrow),
-	"getEvalAttributeDefinitions":           (*Handler).arrowEvalAttributeDefinitions,
-	"searchEvalRunSummaries":                (*Handler).arrowSearchEvalRunSummaries,
-	"getEvalRunView":                        (*Handler).arrowEvalRunView,
-	"getEvalCase":                           (*Handler).arrowEvalCase,
-	"getEvalStep":                           (*Handler).arrowEvalStep,
-	"getEvalDatasetOverview":                (*Handler).arrowEvalDatasetOverview,
-	"getEvalDatasetCaseOutcomes":            (*Handler).arrowEvalDatasetCaseOutcomes,
-	"getEvalStepErrorFacets":                (*Handler).arrowEvalStepErrorFacets,
-}
-
-// ArrowMethods returns the registered /api/data/{method} method names in sorted order.
-func ArrowMethods() []string {
-	return slices.Sorted(maps.Keys(arrowDispatch))
-}
-
 // ReadArrowBytes runs an Arrow dataset method and buffers the Arrow IPC stream
 // in memory for in-process callers such as the MCP server.
 func (h *Handler) ReadArrowBytes(ctx context.Context, method string, raw json.RawMessage) ([]byte, int64, error) {
@@ -143,19 +103,15 @@ func (h *Handler) ReadArrowBytes(ctx context.Context, method string, raw json.Ra
 // ReadArrowDirect runs an Arrow dataset method in-process and buffers the Arrow
 // IPC stream without requiring callers to pre-encode params to JSON.
 func (h *Handler) ReadArrowDirect(ctx context.Context, method string, params any) ([]byte, int64, error) {
-	dispatch, ok := arrowDispatch[method]
-	if !ok {
+	idx, ok := defaultRegistry.byName[method]
+	if !ok || !defaultRegistry.ops[idx].HasArrow() {
 		return nil, 0, jsonrpc2.ErrMethodNotFound
 	}
-	paramMethod := method
-	if method == "getSpanLogs" {
-		paramMethod = "getSpan"
-	}
-	normalized, err := normalizeDirectParams(paramMethod, params)
+	normalized, err := normalizeDirectParams(method, params)
 	if err != nil {
 		return nil, 0, err
 	}
-	result, err := dispatch(h, ctx, normalized)
+	result, err := defaultRegistry.ops[idx].arrow(h, ctx, normalized)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -172,19 +128,15 @@ func bufferArrowResult(ctx context.Context, result *arrowread.Result) ([]byte, i
 }
 
 func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMessage) (*arrowread.Result, error) {
-	dispatch, ok := arrowDispatch[method]
-	if !ok {
+	idx, ok := defaultRegistry.byName[method]
+	if !ok || !defaultRegistry.ops[idx].HasArrow() {
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
-	paramMethod := method
-	if method == "getSpanLogs" {
-		paramMethod = "getSpan"
-	}
-	params, err := normalizeParams(paramMethod, raw)
+	params, err := normalizeParams(method, raw)
 	if err != nil {
 		return nil, err
 	}
-	return dispatch(h, ctx, params)
+	return defaultRegistry.ops[idx].arrow(h, ctx, params)
 }
 
 func (h *Handler) arrowSearchAttributeMatches(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {

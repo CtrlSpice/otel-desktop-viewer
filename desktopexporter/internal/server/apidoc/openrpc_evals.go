@@ -1,6 +1,10 @@
 package apidoc
 
-import "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
+import (
+	"slices"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
+)
 
 func registerEvalRPCSchemas(schemas map[string]any) {
 	text := map[string]any{"type": "string"}
@@ -543,119 +547,12 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 	}
 }
 
-func evalStatsDescriptionSuffix() string {
-	return "\n- Evals: latest run start (or earliest result start, or observedTimestamp)."
-}
-
-func evalRPCSpecs() []rpcMethodSpec {
-	return []rpcMethodSpec{
-		{
-			name:        "getEvalAttributeDefinitions",
-			result:      "AttributeDefinitions",
-			summary:     "List attribute keys, types, and scopes indexed for Evals.",
-			description: "Includes attributes recorded across experiments, cases, results, grades, and steps.",
-			required:    0,
-		},
-		{
-			name:        "searchEvalRunSummaries",
-			result:      "EvalRunSummaries",
-			summary:     "Find evaluation runs matching time, dataset, and search criteria.",
-			description: "Returns summarized run metrics, pass rates, token and cost totals, and summary grades. Large case inputs, outputs, and step payloads are omitted.",
-			required:    0,
-		},
-		{
-			name:        "getEvalRunView",
-			result:      "EvalRunView",
-			summary:     "UI view: Read the lightweight case, result, and grade tree for one evaluation run.",
-			description: "Returns summary metadata, grader columns, comparable run IDs, and case/result rows with per-result stepCount without full case inputs, result outputs, grade explanations, or collapsed steps. Optional query sets matched per case while returning the full run tree. Use getEvalCase and getEvalStep for steps and full detail.",
-			required:    1,
-		},
-		{
-			name:        "getEvalCase",
-			result:      "EvalCaseDetail",
-			summary:     "Read full inputs, targets, results, grades, and step summaries for one test case across one or more runs.",
-			description: "caseID accepts either the stored case UUID or an unambiguous sourceCaseID or case name.",
-			required:    2,
-		},
-		{
-			name:        "getEvalStep",
-			result:      "EvalStepResult",
-			summary:     "Read full step inputs, outputs, metadata, and metrics by step ID and optional run ID.",
-			description: "Supply runID when known. Over JSON-RPC, an unambiguous stepID resolves to found or lists up to limit matching run summaries under ambiguous.",
-			required:    1,
-		},
-		{
-			name:        "getEvalDatasetOverview",
-			result:      "EvalDatasetOverview",
-			summary:     "Read dataset-level reliability rollups, repeat metrics, and hardest cases across matching runs.",
-			description: "Aggregates Pass@1, Pass^k, Pass@k, stored vs computed cost and duration sources, and cross-run task failure summaries grouped by canonicalCaseKey.",
-			required:    0,
-		},
-		{
-			name:        "getEvalDatasetCaseOutcomes",
-			result:      "EvalDatasetCaseOutcomes",
-			summary:     "Read per-run trial outcomes for one canonical test case across all matching runs.",
-			description: "Supports datasets with more than 64 runs by returning per-run verdict summaries without step trees or full payloads.",
-			required:    5,
-		},
-		{
-			name:        "getEvalStepErrorFacets",
-			result:      "EvalStepErrorFacets",
-			summary:     "Aggregate failing tools and normalized error patterns over scalar step metadata.",
-			description: "Reads only eval_step_rows without joining step payloads. Supports run, multi-run compare, and dataset or query scopes, returning ranked failing tools, normalized error pattern buckets, and step matches when runIDs are supplied.",
-			required:    0,
-		},
-		{
-			name:        "addEvalTag",
-			result:      "EvalAddTagResult",
-			summary:     "Attach a normalized local tag to an evaluation run or case.",
-			description: "Normalizes internal and surrounding whitespace, lowercases the tag, and stores it in eval_tags keyed by (scopeKind, evaluation, scopeKey).",
-			required:    4,
-		},
-		{
-			name:        "removeEvalTag",
-			result:      "EvalRemoveTagResult",
-			summary:     "Remove a local tag from an evaluation run or case.",
-			description: "Deletes the normalized tag from eval_tags for the specified target and returns the remaining sorted tags.",
-			required:    4,
-		},
-		{
-			name:        "setEvalNote",
-			result:      "EvalSetNoteResult",
-			summary:     "Set or clear a short local triage note on an evaluation run or case.",
-			description: "Trims surrounding whitespace and enforces a 2000-rune limit. Saving an empty string removes the stored row from eval_notes.",
-			required:    4,
-		},
-		{
-			name:        "listEvalTags",
-			result:      "EvalTagListResult",
-			summary:     "List local evaluation tags and their usage counts.",
-			description: "Returns distinct local tags across runs and cases with target counts and last-used timestamps, optionally filtered to one evaluation.",
-			required:    0,
-		},
-		{
-			name:        "deleteEvalRun",
-			result:      "EvalDeleteResult",
-			summary:     "Delete one stored evaluation run and its search catalogue entries.",
-			description: "Removes all recorded chunks for the specified run and prunes orphaned search catalogue entries.",
-			required:    1,
-		},
-		{
-			name:        "clearEvals",
-			result:      "String",
-			summary:     "Delete all retained evaluation runs.",
-			description: "Removes all evaluation records, evaluation rejections, and their search catalogue entries.",
-			required:    0,
-		},
-	}
-}
-
-func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, string, bool) {
+func evalRPCParamDescriptor(op rpc.Operation, name string) (map[string]any, string, bool) {
 	switch name {
 	case "runID":
 		return rpcSchemaRef("EntityID"), "Stored evaluation run UUID (32 hex or dashed UUID).", true
 	case "runIDs":
-		if spec.name == "getEvalStepErrorFacets" {
+		if op.Name == "getEvalStepErrorFacets" {
 			return map[string]any{"type": "array", "minItems": 0, "maxItems": 64, "items": rpcSchemaRef("EntityID")}, "Optional evaluation run UUIDs (0 to 64) in display order. Omit or pass empty to scope by datasets, time range, and query.", true
 		}
 		return map[string]any{"type": "array", "minItems": 1, "items": rpcSchemaRef("EntityID")}, "One or more evaluation run UUIDs in display order.", true
@@ -664,7 +561,7 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "stepID":
 		return rpcSchemaRef("EntityID"), "Stored step UUID (32 hex or dashed UUID).", true
 	case "datasets":
-		if spec.name == "getEvalDatasetCaseOutcomes" {
+		if op.Name == "getEvalDatasetCaseOutcomes" {
 			return map[string]any{"anyOf": []any{rpcArray(map[string]any{"type": "string"}), map[string]any{"type": "null"}}}, "Optional exact dataset filter. Matches any listed dataset.", true
 		}
 		return rpcArray(map[string]any{"type": "string"}), "Optional exact dataset filter. Matches any listed dataset.", true
@@ -677,10 +574,10 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "canonicalCaseKey":
 		return map[string]any{"type": "string", "minLength": 1}, "Canonical cross-run case key (trimmed sourceCaseID when present, otherwise stored case UUID).", true
 	case "limit":
-		if spec.name == "getEvalStep" {
+		if op.Name == "getEvalStep" {
 			return rpcSchemaRef("IntInput"), "JSON-RPC only: maximum summaries for an ambiguous step ID (1 through 9223372036854775806). Omit or pass null for 25.", true
 		}
-		if spec.name == "getEvalStepErrorFacets" {
+		if op.Name == "getEvalStepErrorFacets" {
 			return map[string]any{"anyOf": []any{
 				map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 				map[string]any{"type": "string", "pattern": "^(100|[1-9][0-9]?)$"},
@@ -688,13 +585,13 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 		}
 		return rpcSchemaRef("IntInput"), "Positive int64. Omit or pass null for no limit.", true
 	case "sort":
-		if spec.name == "searchEvalRunSummaries" {
+		if op.Name == "searchEvalRunSummaries" {
 			return rpcSchemaRef("Sort"), "Sort matching runs before applying limit.", true
 		}
 	case "scopeKind":
 		return map[string]any{"type": "string", "enum": []string{"experiment", "case"}}, "Annotation target scope kind ('experiment' or 'case').", true
 	case "evaluation":
-		if spec.name == "listEvalTags" {
+		if op.Name == "listEvalTags" {
 			return map[string]any{"type": "string"}, "Optional evaluation name filter. Omit or pass empty string for all evaluations.", true
 		}
 		return map[string]any{"type": []string{"string", "null"}}, "Evaluation name for 'case' scope (empty string or null for 'experiment' scope).", true
@@ -708,14 +605,9 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	return nil, "", false
 }
 
-func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors []map[string]any) []map[string]any {
+func appendEvalRPCErrors(op rpc.Operation, methodErrors []map[string]any) []map[string]any {
 	hasParam := func(target string) bool {
-		for _, p := range paramNames {
-			if p == target {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(op.Params, target)
 	}
 	if hasParam("runID") || hasParam("runIDs") {
 		methodErrors = append(methodErrors, map[string]any{"code": rpc.ErrCodeInvalidEvalRunID, "message": "Invalid evaluation run ID"})
@@ -726,7 +618,7 @@ func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors [
 	if hasParam("stepID") {
 		methodErrors = append(methodErrors, map[string]any{"code": rpc.ErrCodeInvalidEvalStepID, "message": "Invalid evaluation step ID"})
 	}
-	switch spec.name {
+	switch op.Name {
 	case "searchEvalRunSummaries":
 		methodErrors = append(methodErrors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
 	case "getEvalRunView":

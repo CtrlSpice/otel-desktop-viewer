@@ -21,12 +21,13 @@ func (h *Handler) searchMetricSummaries(ctx context.Context, rawParams json.RawM
 	})
 }
 
-func (h *Handler) getMetric(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	metricRef, err := parseSingleIDParam(rawParams, ErrInvalidMetricRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+type metricRefReq struct {
+	MetricRef MetricRefWire `json:"metricRef"`
+}
+
+func (h *Handler) getMetric(ctx context.Context, req metricRefReq) (json.RawMessage, error) {
+	metricRef := req.MetricRef.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return metrics.GetMetric(ctx, db, metricRef)
 	})
 }
@@ -63,23 +64,20 @@ func (h *Handler) getMetricView(ctx context.Context, rawParams json.RawMessage) 
 	})
 }
 
-func (h *Handler) clearMetrics(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	return h.clearSignal(ctx, rawParams, metrics.Clear, "Metrics cleared successfully")
+func (h *Handler) clearMetrics(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, metrics.Clear, "Metrics cleared successfully")
 }
 
 // deleteMetric deletes one Metric and its dependent rows.
 // It takes one Metric reference because the store cascade is keyed by one
 // metric_id.
-func (h *Handler) deleteMetric(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	metricRef, err := parseSingleIDParam(rawParams, ErrInvalidMetricRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
+func (h *Handler) deleteMetric(ctx context.Context, req metricRefReq) (string, error) {
+	metricRef := req.MetricRef.String()
 
 	if err := h.store.WithDBWrite(func(db *sql.DB) error {
 		return metrics.DeleteMetric(ctx, db, metricRef)
 	}); err != nil {
-		return nil, h.handleStoreError(ctx, err)
+		return "", h.handleStoreError(ctx, err)
 	}
 
 	return "Metric deleted successfully", nil
@@ -102,12 +100,8 @@ func (h *Handler) getMetricAggregateView(ctx context.Context, rawParams json.Raw
 	})
 }
 
-func (h *Handler) getMetricAttributeDefinitions(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	if err := validateNoParams(rawParams); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getMetricAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return metrics.GetMetricAttributeDefinitions(ctx, db)
 	})
 }

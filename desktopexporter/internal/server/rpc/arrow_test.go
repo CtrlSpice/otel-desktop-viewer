@@ -5,11 +5,9 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -372,7 +370,7 @@ func TestArrowDatasetReads(t *testing.T) {
 }
 
 func TestArrowMethodsMatchesDispatchMap(t *testing.T) {
-	want := slices.Sorted(maps.Keys(arrowDispatch))
+	want := DefaultRegistry().ArrowMethods()
 	got := ArrowMethods()
 	require.Equal(t, want, got)
 	require.NotContains(t, got, "getCrossServiceMetricAggregate")
