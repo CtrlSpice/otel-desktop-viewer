@@ -603,6 +603,35 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 		}}
 	}
 
+	eventAttr := func(attrKey, val string) map[string]any {
+		return map[string]any{
+			"id":   "c_ev_attr",
+			"type": "condition",
+			"query": map[string]any{
+				"field": map[string]any{
+					"name":           attrKey,
+					"searchScope":    "attribute",
+					"attributeScope": "event",
+					"type":           "string",
+				},
+				"fieldOperator": "=",
+				"value":         val,
+			},
+		}
+	}
+	windowedAllSignals := func(q any) []any {
+		return []any{map[string]any{
+			"startTime":     strconv.FormatUint(base, 10),
+			"endTime":       strconv.FormatUint(base+3*minute, 10),
+			"targetBuckets": 12,
+			"queries": map[string]any{
+				"traces":  q,
+				"logs":    q,
+				"metrics": q,
+			},
+		}}
+	}
+
 	cases := []struct {
 		name   string
 		params any
@@ -636,6 +665,14 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 		{"event_field_and_text", tracesOnly(group("AND", eventName("retry.timeout"), textNode("CONTAINS", "socket")))},
 		{"event_field_and_not_text", tracesOnly(group("AND", eventName("ev.alpha"), textNode("NOT CONTAINS", "timeout")))},
 		{"root_field_and_text", tracesOnly(group("AND", spanStatusCode("Error"), textNode("CONTAINS", "timeout")))},
+		{"and_child_or_group_split_events_must_not_match", tracesOnly(group("AND",
+			group("OR", eventName("payment.aborted"), eventAttr("code", "declined")),
+			textNode("CONTAINS", "socket"),
+		))},
+		{"and_child_or_group_same_event_matches", tracesOnly(group("AND",
+			group("OR", eventName("retry.timeout"), eventAttr("code", "declined")),
+			textNode("CONTAINS", "socket"),
+		))},
 		{"windowed_single_token", []any{map[string]any{
 			"startTime":     strconv.FormatUint(base+minute, 10),
 			"endTime":       strconv.FormatUint(base+2*minute+1_000_000, 10),
@@ -646,6 +683,12 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 				"metrics": textNode("CONTAINS", "timeout"),
 			},
 		}}},
+		{"windowed_const_false_spaces", windowedAllSignals(textNode("CONTAINS", "   "))},
+		{"windowed_const_false_delimiters", windowedAllSignals(textNode("CONTAINS", "!!!"))},
+		{"windowed_const_false_dashes", windowedAllSignals(textNode("CONTAINS", "---"))},
+		{"windowed_and_const_false_spaces_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "   "), textNode("CONTAINS", "timeout")))},
+		{"windowed_and_const_false_delimiters_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "!!!"), textNode("CONTAINS", "timeout")))},
+		{"windowed_and_dashes_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "---"), textNode("CONTAINS", "timeout")))},
 		{"no_match_token", allSignals(textNode("CONTAINS", "zzzz_never_present"))},
 	}
 
@@ -656,6 +699,82 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 			require.Equal(t, want, got)
 		})
 	}
+
+	// Regression test for Bug 3: prefilteredNegTerms must not leak across sibling OR
+	// branches in emitSpanSQL when a resource contains the negated token and a sibling
+	// span in the same trace satisfies another branch.
+	t.Run("or_sibling_negated_term_does_not_leak_across_branches", func(t *testing.T) {
+		hNeg := setupHandler(t)
+		tdNeg := ptrace.NewTraces()
+		rs := tdNeg.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-foo")
+		rs.Resource().Attributes().PutStr("service.namespace", "prod")
+		rs.Resource().Attributes().PutStr("env.tag", "foo bar")
+		ss := rs.ScopeSpans().AppendEmpty()
+
+		// Span A (Error): resource has "foo" and "bar"; span itself has neither "foo" nor "qux".
+		spanA := ss.Spans().AppendEmpty()
+		spanA.SetTraceID(pcommon.TraceID{15: 42})
+		spanA.SetSpanID(pcommon.SpanID{7: 1})
+		spanA.SetName("span-a")
+		spanA.SetStartTimestamp(pcommon.Timestamp(base))
+		spanA.SetEndTimestamp(pcommon.Timestamp(base + 1_000_000))
+		spanA.Status().SetCode(ptrace.StatusCodeError)
+
+		// Span B (Ok) in the same trace: carries "qux" so it matches the second branch, while Span A must not.
+		spanB := ss.Spans().AppendEmpty()
+		spanB.SetTraceID(pcommon.TraceID{15: 42})
+		spanB.SetSpanID(pcommon.SpanID{7: 2})
+		spanB.SetParentSpanID(pcommon.SpanID{7: 1})
+		spanB.SetName("span-b")
+		spanB.SetStartTimestamp(pcommon.Timestamp(base + minute))
+		spanB.SetEndTimestamp(pcommon.Timestamp(base + minute + 1_000_000))
+		spanB.Status().SetCode(ptrace.StatusCodeOk)
+		spanB.Attributes().PutStr("extra", "qux")
+
+		sealedNeg := redactiontest.SealTraces(t, tdNeg)
+		require.NoError(t, hNeg.store.WithConn(func(conn driver.Conn) error {
+			_, err := spans.IngestReport(ctx, conn, sealedNeg)
+			return err
+		}))
+
+		for _, tc := range []struct {
+			name  string
+			query any
+		}{
+			{
+				name: "or_not_foo_and_or_bar_baz_or_qux_not_foo",
+				query: group("OR",
+					textNode("NOT CONTAINS", "foo"),
+					group("AND",
+						group("OR", textNode("CONTAINS", "bar"), textNode("CONTAINS", "baz")),
+						group("OR", textNode("CONTAINS", "qux"), textNode("NOT CONTAINS", "foo")),
+					),
+				),
+			},
+			{
+				name: "or_not_foo_and_root_field_or_qux_not_foo",
+				query: group("OR",
+					textNode("NOT CONTAINS", "foo"),
+					group("AND",
+						spanStatusCode("Error"),
+						group("OR", textNode("CONTAINS", "qux"), textNode("NOT CONTAINS", "foo")),
+					),
+				),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				params := tracesOnly(tc.query)
+				got := callHomeOverview(t, hNeg, params)
+				want := callHomeOverviewUnprefiltered(t, hNeg, params)
+				require.Equal(t, want, got)
+				// Span A (Error) must never match: resource contains "foo" and Span A lacks "qux".
+				for _, b := range got.Buckets {
+					require.Zero(t, b.ErrorSpanCount, "Span A must not falsely match when resource contains negated token")
+				}
+			})
+		}
+	})
 
 	// Verify MatchingRowsSQLWithScope ("s.*") excludes internal mask columns cleanly.
 	t.Run("matching_rows_star_excludes_internal_cols", func(t *testing.T) {

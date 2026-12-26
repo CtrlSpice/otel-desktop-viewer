@@ -1049,7 +1049,7 @@ func BuildSpanMatchingSQL(
 		return " select " + columns + " from spans s where " + where, search.Arguments(timeParams), nil
 	}
 	if root.isConstFalse {
-		return " select " + columns + " from spans s where false", search.Arguments(timeParams), nil
+		return " select " + columns + " from spans s where false", nil, nil
 	}
 	if !root.hasVerify {
 		cte, where, args, err := BuildSearchSQLWithScope(node, mapper, timeCondition, timeParams, "span", scope, shared)
@@ -1058,8 +1058,6 @@ func BuildSpanMatchingSQL(
 		}
 		return cte + " select " + columns + " from spans s where " + where, args, nil
 	}
-
-	c.markPrefilteredNegTerms(root)
 
 	if !canPrefilterSpanCandidates(root) {
 		predicate, err := c.emitSpanSQL(root)
@@ -1083,6 +1081,8 @@ func BuildSpanMatchingSQL(
 		}
 		return cte + " select " + columns + " from spans s where " + predicate, search.Arguments(params), nil
 	}
+
+	c.markPrefilteredNegTerms(root)
 
 	// Stage 1: materialize candidate spans narrowed by conservative prefilterSQL + timeCondition,
 	// projecting each active chunk's resource|scope context bitmask once per candidate span.
@@ -1197,7 +1197,7 @@ func stripSatisfiedSpanRootAND(c *textPlanCompiler, root compiledBranch) compile
 	}
 	var rest []compiledBranch
 	for _, ch := range root.children {
-		if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify {
+		if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify && !ch.hasChildAmbig {
 			continue
 		}
 		rest = append(rest, ch)
@@ -1286,11 +1286,20 @@ func (c *textPlanCompiler) emitSpanSQL(root compiledBranch) (string, error) {
 		}
 		return root.prefilterSQL, nil
 	}
-	c.markPrefilteredNegTerms(root)
+	prevNeg := c.prefilteredNegTerms
+	if !c.opts.SkipAttributeCatalogue {
+		scoped := make(map[termBitRef]bool, len(prevNeg)+1)
+		for k, v := range prevNeg {
+			scoped[k] = v
+		}
+		c.prefilteredNegTerms = scoped
+		defer func() { c.prefilteredNegTerms = prevNeg }()
+		c.markPrefilteredNegTerms(root)
+	}
 	if root.op == "AND" {
 		var rootParts, rest []compiledBranch
 		for _, ch := range root.children {
-			if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify {
+			if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify && !ch.hasChildAmbig && (!c.opts.SkipAttributeCatalogue || ch.rootExactSQL != "") {
 				rootParts = append(rootParts, ch)
 			} else {
 				rest = append(rest, ch)
