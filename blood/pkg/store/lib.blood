@@ -180,10 +180,6 @@ priv fn rollback_and_disconnect(move conn: duckdb_sys.Connection) needs { duckdb
     duckdb_sys.Connection.disconnect(move conn)
 }
 
-priv fn drop_temp_table(conn: duckdb_sys.Connection, name: str) needs { duckdb_sys.DuckDb } {
-    let _dropped = cleanup_exec(conn, "drop table if exists ${name}")
-}
-
 // Buffered CSPRNG UUIDv4 generator backed by std.sys.Random.
 priv struct UuidGen {
     buf: Vec<u8>
@@ -389,11 +385,6 @@ priv fn flush_context_tables(
         }
         .Ok(_) => app_close(move sapp)?
     }
-}
-
-priv fn drop_context_tables(conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
-    drop_temp_table(conn, "stage_resources")
-    drop_temp_table(conn, "stage_scopes")
 }
 
 // --- Store lifecycle ---

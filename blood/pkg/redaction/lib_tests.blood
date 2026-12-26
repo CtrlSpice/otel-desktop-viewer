@@ -806,3 +806,145 @@ test "Show on sealed redacted types emits fixed sentinels" {
     let rmt: RedactedMetrics = p.redact_metrics(MetricBatchBuilder.new().build())
     assert "$rmt" == "[redacted-metrics]"
 }
+
+test "Built-in fast-path matches unconditional slow-path across all patterns, boundaries, and custom rules" {
+    let fast: Policy = Policy.default()?
+    let slow: Policy = policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+    assert fast.builtin_key_count == 3
+    assert fast.builtin_value_count == 20
+    assert slow.builtin_key_count == 0
+    assert slow.builtin_value_count == 0
+
+    let openai_proj: str = "sk-proj-"
+    openai_proj.push(repeat_str("xK9_", 6))
+    let openai_classic: str = "sk-"
+    openai_classic.push(repeat_str("a", 20))
+    openai_classic.push("T3BlbkFJ")
+    openai_classic.push(repeat_str("b", 20))
+    let ant_api: str = "sk-ant-api04-"
+    ant_api.push(repeat_str("kM9_", 5))
+    let gcp: str = "AIza"
+    gcp.push(repeat_str("B7-x_", 7))
+    let hf: str = "hf_"
+    hf.push(repeat_str("aB3", 11))
+    hf.push("z")
+    let openrouter: str = "sk-or-v1-"
+    openrouter.push(repeat_str("ab12cd34", 4))
+    let groq: str = "gsk_"
+    groq.push(repeat_str("Qp8w", 12))
+    let ghp: str = "ghp_"
+    ghp.push(repeat_str("A1b2C3", 6))
+    let gh_fg: str = "github_pat_"
+    gh_fg.push(repeat_str("aB", 41))
+    let xoxp: str = "xoxp-1234567890-1234567890-1234567890-"
+    xoxp.push(repeat_str("b", 28))
+
+    let value_cases: Vec<str> = [
+        "",
+        "a",
+        "ok",
+        "GET",
+        "POST",
+        "200",
+        "high",
+        "123456",
+        "token=",
+        "token=x",
+        "token:[",
+        "token:{",
+        "ws://:a@",
+        "ws://:a",
+        "ws://a@",
+        "Bearer ",
+        "Bearer x",
+        "Basic ABCDEFG",
+        "Basic ABCDEFGH",
+        "xapp-0-a-0-",
+        "xapp-0-a-0-a",
+        "authorization:bot x",
+        "-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----",
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.sig1234567890",
+        "eyaaaaaaaaaa.eybbbbbbbbbb.",
+        "eyaaaaaaaaa.eybbbbbbbbbb.",
+        move openai_proj,
+        move openai_classic,
+        move ant_api,
+        move gcp,
+        "AKIAIOSFODNN7EXAMPLE",
+        "AKIAIOSFODNN7EXAMPL",
+        move hf,
+        move openrouter,
+        move groq,
+        move ghp,
+        move gh_fg,
+        "xoxb-1234567890-1234567890",
+        move xoxp,
+        r#"{"signing_key":["k1"]}"#,
+        r#"{"openaiApiKey":"opaque_value","inputTokens":512}"#,
+        "http://127.0.0.1:4318/v1/traces",
+        "postgres://readonly@localhost:5432/analytics",
+        "endpoints=http://127.0.0.1:4318,ops@example.com",
+        "gen_ai.usage.input_tokens",
+        "non_ascii_\u{00a0}Bearer secret",
+        "run a basic check before retrying",
+    ]
+    for i in 0..value_cases.len() {
+        let s: view str = value_cases.items.get(i)
+        let got_fast: str = redact_str(fast, s)
+        let got_slow: str = redact_str(slow, s)
+        assert got_fast == got_slow
+    }
+
+    let key_cases: Vec<str> = [
+        "",
+        "x",
+        "tok",
+        "toke",
+        "token",
+        "TOKEN",
+        "api_key",
+        "API_KEY",
+        "openaiApiKey",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+        "access",
+        "refresh",
+        "ACCESS",
+        "REFRESH",
+        "acces\u{017f}",
+        "api_\u{212a}ey",
+        "token1",
+        "secret_",
+        "key!",
+        "gen_ai.system",
+        "service.version",
+        "http.request.method",
+        "url.path",
+        "server.address",
+        "server.port",
+        "http.response.status_code",
+        "gen_ai.usage.input_tokens",
+        "public_key",
+        "notapikey",
+    ]
+    for i in 0..key_cases.len() {
+        let k: view str = key_cases.items.get(i)
+        assert fast.is_blocked_key(k) == slow.is_blocked_key(k)
+    }
+
+    // Custom rules at index >= builtin_*_count must NEVER be skipped on short inputs.
+    let fast_custom: Policy = Policy.with_custom_rules(fast, ["^x$"], ["hi"])?
+    let slow_custom: Policy = Policy.with_custom_rules(slow, ["^x$"], ["hi"])?
+    assert fast_custom.builtin_key_count == 3
+    assert fast_custom.builtin_value_count == 20
+    assert fast_custom.is_blocked_key("x")
+    assert slow_custom.is_blocked_key("x")
+    assert redact_str(fast_custom, "hi") == MASK
+    assert redact_str(slow_custom, "hi") == MASK
+    assert redact_str(fast_custom, "ok") == "ok"
+    assert redact_str(fast_custom, "Bearer secret-val") == MASK
+    assert redact_str(slow_custom, "Bearer secret-val") == MASK
+}

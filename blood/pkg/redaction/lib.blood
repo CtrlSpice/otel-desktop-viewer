@@ -2510,6 +2510,8 @@ pub struct Policy {
     priv value_exprs: Vec<str>
     priv key_patterns: Vec<regex.Matcher>
     priv value_patterns: Vec<regex.Matcher>
+    priv builtin_key_count: u64
+    priv builtin_value_count: u64
 }
 
 priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
@@ -2521,11 +2523,18 @@ priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
         value_exprs: move raw_values,
         key_patterns: move key_patterns,
         value_patterns: move value_patterns,
+        builtin_key_count: 0,
+        builtin_value_count: 0,
     }
 }
 
 pub fn Policy.default() -> Policy fails { PolicyError } {
-    policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+    let p: Policy = policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+    if p.key_patterns.len() == 3 && p.value_patterns.len() == 20 {
+        p.builtin_key_count = 3
+        p.builtin_value_count = 20
+    }
+    p
 }
 
 pub fn Policy.with_yaml_overlay(yaml_text: str) -> Policy fails { PolicyError } {
@@ -2554,12 +2563,122 @@ pub fn Policy.with_custom_rules(
         value_exprs: move value_exprs,
         key_patterns: move key_patterns,
         value_patterns: move value_patterns,
+        builtin_key_count: base.builtin_key_count,
+        builtin_value_count: base.builtin_value_count,
+    }
+}
+
+// Necessary-condition bitmask for the 20 built-in blocked_values patterns
+// in DEFAULT_POLICY_YAML (verified against internal/redaction/policy.yaml).
+priv const MASK_COLON_OR_EQ: u32 = 1u32
+priv const MASK_SPACE: u32 = 2u32
+priv const MASK_DASH: u32 = 4u32
+priv const MASK_UNDERSCORE: u32 = 8u32
+priv const MASK_DOT: u32 = 16u32
+priv const MASK_UPPER_A: u32 = 32u32
+priv const MASK_OPEN_BRACKET: u32 = 64u32
+priv const MASK_AT: u32 = 128u32
+priv const MASK_SLASH: u32 = 256u32
+
+priv const MASK_ANY_BUILTIN_VALUE: u32 =
+    MASK_COLON_OR_EQ | MASK_SPACE | MASK_DASH | MASK_UNDERSCORE | MASK_DOT | MASK_UPPER_A
+
+priv fn is_builtin_key_last_byte(c: u8) -> bool {
+    if c >= 0x80u8 {
+        return true
+    }
+    let lo: u8 = c | 0x20u8
+    lo == 'd' || lo == 'e' || lo == 'h' || lo == 'n' || lo == 's' || lo == 't' || lo == 'y'
+}
+
+priv fn scan_value_mask(data: [u8]) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0..data.len {
+        let c: u8 = data[i]
+        if c == ':' || c == '=' {
+            mask = mask | MASK_COLON_OR_EQ
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8 || c >= 0x80u8 {
+            mask = mask | MASK_SPACE
+        } else if c == '-' {
+            mask = mask | MASK_DASH
+        } else if c == '_' {
+            mask = mask | MASK_UNDERSCORE
+        } else if c == '.' {
+            mask = mask | MASK_DOT
+        } else if c == 'A' {
+            mask = mask | MASK_UPPER_A
+        } else if c == '[' || c == '{' {
+            mask = mask | MASK_OPEN_BRACKET
+        } else if c == '@' {
+            mask = mask | MASK_AT
+        } else if c == '/' {
+            mask = mask | MASK_SLASH
+        }
+    }
+    mask
+}
+
+priv fn builtin_value_may_match(idx: u64, data_len: u64, mask: u32) -> bool {
+    match idx {
+        // 0: PEM/PGP private key block (shortest: 52 bytes, conservative >= 34)
+        0 => (mask & MASK_DASH) != 0u32 && data_len >= 34
+        // 1: Bearer token (shortest: "Bearer a" = 8 bytes)
+        1 => (mask & MASK_SPACE) != 0u32 && data_len >= 8
+        // 2: Basic auth (shortest: "Basic " + 8 = 14 bytes)
+        2 => (mask & MASK_SPACE) != 0u32 && data_len >= 14
+        // 3: Authorization header (shortest: "authorization:bot x" = 19, conservative >= 17)
+        3 => (mask & (MASK_COLON_OR_EQ | MASK_SPACE)) == (MASK_COLON_OR_EQ | MASK_SPACE) && data_len >= 17
+        // 4: Credentialed URL (shortest: "ws://:a@" = 8 bytes)
+        4 => (mask & (MASK_COLON_OR_EQ | MASK_SLASH | MASK_AT)) == (MASK_COLON_OR_EQ | MASK_SLASH | MASK_AT) && data_len >= 8
+        // 5: JWT (shortest: "ey" + 10 + ".ey" + 10 + "." = 26 bytes)
+        5 => (mask & MASK_DOT) != 0u32 && data_len >= 26
+        // 6: OpenAI API key (shortest: "sk-proj-" + 20 = 28 bytes)
+        6 => (mask & MASK_DASH) != 0u32 && data_len >= 28
+        // 7: Anthropic API key (shortest: "sk-ant-api00-" + 20 = 33, conservative >= 32)
+        7 => (mask & MASK_DASH) != 0u32 && data_len >= 32
+        // 8: GCP / Gemini API key (exact: "AIza" + 35 = 39 bytes)
+        8 => (mask & MASK_UPPER_A) != 0u32 && data_len >= 39
+        // 9: AWS access key ID (exact: 4 + 16 = 20 bytes)
+        9 => (mask & MASK_UPPER_A) != 0u32 && data_len >= 20
+        // 10: Hugging Face token (shortest: "hf_" + 34 = 37 bytes)
+        10 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 37
+        // 11: OpenRouter API key (shortest: "sk-or-v0-" + 32 = 41 bytes)
+        11 => (mask & MASK_DASH) != 0u32 && data_len >= 41
+        // 12: Groq API key (shortest: "gsk_" + 48 = 52 bytes)
+        12 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 52
+        // 13: GitHub classic token (exact: 4 + 36 = 40 bytes)
+        13 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 40
+        // 14: GitHub fine-grained token (exact: 11 + 82 = 93 bytes)
+        14 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 93
+        // 15: Slack bot token (shortest: "xoxb-" + 10 + "-" + 10 = 26 bytes)
+        15 => (mask & MASK_DASH) != 0u32 && data_len >= 26
+        // 16: Slack user/enterprise token (shortest: 4 + 33 + 1 + 28 = 66, conservative >= 65)
+        16 => (mask & MASK_DASH) != 0u32 && data_len >= 65
+        // 17: Slack app token (shortest: "xapp-0-a-0-a" = 12 bytes)
+        17 => (mask & MASK_DASH) != 0u32 && data_len >= 12
+        // 18: Container secret assignment (shortest: "token:[" = 7 bytes)
+        18 => (mask & (MASK_COLON_OR_EQ | MASK_OPEN_BRACKET)) == (MASK_COLON_OR_EQ | MASK_OPEN_BRACKET) && data_len >= 7
+        // 19: Scalar secret assignment (shortest: "token=x" = 7 bytes)
+        19 => (mask & MASK_COLON_OR_EQ) != 0u32 && data_len >= 7
+        _ => true
     }
 }
 
 pub fn Policy.is_blocked_key(p: Policy, key: str) -> bool {
     let key_bytes: [u8] = key
-    for i in 0..p.key_patterns.len() {
+    let start: u64 = 0
+    if p.builtin_key_count == 3 && p.key_patterns.len() >= 3 {
+        if key_bytes.len >= 5 && is_builtin_key_last_byte(key_bytes[key_bytes.len - 1]) {
+            for i in 0..3 {
+                let m: view regex.Matcher = p.key_patterns.items.get(i)
+                if m.is_match_bytes_at(key_bytes, 0) {
+                    return true
+                }
+            }
+        }
+        start = 3
+    }
+    for i in start..p.key_patterns.len() {
         let m: view regex.Matcher = p.key_patterns.items.get(i)
         if m.is_match_bytes_at(key_bytes, 0) {
             return true
@@ -2626,7 +2745,22 @@ priv fn collect_and_merge_spans(
     if data.len == 0 || p.value_patterns.is_empty() {
         return 0
     }
-    for i in 0..p.value_patterns.len() {
+    let start: u64 = 0
+    if p.builtin_value_count == 20 && p.value_patterns.len() >= 20 {
+        if data.len >= 7 {
+            let mask: u32 = scan_value_mask(data)
+            if (mask & MASK_ANY_BUILTIN_VALUE) != 0u32 {
+                for i in 0..20 {
+                    if builtin_value_may_match(i, data.len, mask) {
+                        let m: view regex.Matcher = p.value_patterns.items.get(i)
+                        m.find_all_bytes_into_scratch(data, mut sc.re_scratch, mut sc.spans)
+                    }
+                }
+            }
+        }
+        start = 20
+    }
+    for i in start..p.value_patterns.len() {
         let m: view regex.Matcher = p.value_patterns.items.get(i)
         m.find_all_bytes_into_scratch(data, mut sc.re_scratch, mut sc.spans)
     }

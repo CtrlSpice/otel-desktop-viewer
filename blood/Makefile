@@ -4,7 +4,7 @@ DUCKDB_LIB_SRC := $(GOMODCACHE)/go.duckdb.org/libduckdb/darwin-arm64@v0.20001.0
 DUCKDB_INC_SRC := $(GOMODCACHE)/github.com/duckdb/duckdb-go-bindings@v0.20001.0/include
 DUCKDB_VENDOR := pkg/duckdb_sys/vendor/duckdb
 
-.PHONY: vendor-duckdb check test lint bench build test-compile-fail clean
+.PHONY: vendor-duckdb check test lint bench build test-compile-fail test-oracle clean
 
 vendor-duckdb:
 	@mkdir -p $(DUCKDB_VENDOR)
@@ -32,6 +32,9 @@ build: vendor-duckdb
 
 test-compile-fail: vendor-duckdb
 	@./scripts/run_compile_fail_tests.sh
+
+test-oracle: build
+	cd .. && go test -v -count=1 -timeout=10m ./blood/oracle/...
 
 clean:
 	rm -rf .blood bin oracle/out $(DUCKDB_VENDOR)

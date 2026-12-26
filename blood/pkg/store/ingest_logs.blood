@@ -179,8 +179,6 @@ priv fn write_logs_inner(
                 "insert into logs select l.id::uuid, l.timestamp, l.observed_timestamp, l.trace_id::uuid, l.span_id, l.severity_text, l.severity_number, variant_bytes_to_variant(l.body), {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(l.attributes), l.dropped_attrs, l.flags, l.event_name, l.service_name from stage_logs l join stage_resources r on r.local_id = l.res_local_id join stage_scopes sc on sc.local_id = l.sc_local_id"
             )?
         }
-        drop_temp_table(conn, "stage_logs")
-        drop_context_tables(conn)
         match write_res {
             .Err(e) => fail e
             .Ok(_) => {}
