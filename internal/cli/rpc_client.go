@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -65,22 +65,14 @@ func requestViewerRPCWithParams(ctx context.Context, client *http.Client, endpoi
 	}
 
 	var rpcResponse queryRPCResponse
-	decoder := json.NewDecoder(response.Body)
-	if err := decoder.Decode(&rpcResponse); err != nil {
+	if err := viewerquery.DecodeExactJSONReader(response.Body, &rpcResponse); err != nil {
 		return nil, fmt.Errorf("decode viewer response: %w", err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return nil, errors.New("decode viewer response: additional JSON value")
-		}
-		return nil, fmt.Errorf("decode viewer response: trailing data: %w", err)
 	}
 	if rpcResponse.JSONRPC != rpcRequest.JSONRPC {
 		return nil, fmt.Errorf("decode viewer response: invalid jsonrpc version %q", rpcResponse.JSONRPC)
 	}
 	var responseID int
-	if len(rpcResponse.ID) == 0 || json.Unmarshal(rpcResponse.ID, &responseID) != nil || responseID != rpcRequest.ID {
+	if len(rpcResponse.ID) == 0 || decodeExactJSON(rpcResponse.ID, &responseID) != nil || responseID != rpcRequest.ID {
 		return nil, errors.New("decode viewer response: response id does not match request id")
 	}
 	if rpcResponse.Error != nil {

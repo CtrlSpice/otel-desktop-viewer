@@ -274,7 +274,7 @@ func decodeSettingsResponse(resp *http.Response) (settings.Snapshot, error) {
 		return settings.Snapshot{}, errors.New(msg)
 	}
 	var snap settings.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	if err := decodeExactJSON(raw, &snap); err != nil {
 		return settings.Snapshot{}, fmt.Errorf("decode settings snapshot: %w", err)
 	}
 	return snap, nil

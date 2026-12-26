@@ -21,7 +21,7 @@ func decodeConnectionPage(raw json.RawMessage) ([]json.RawMessage, [][]any, bool
 		Rows      [][]json.RawMessage
 		Truncated *bool
 	}
-	if err := json.Unmarshal(raw, &page); err != nil {
+	if err := decodeExactJSON(raw, &page); err != nil {
 		return nil, nil, false, err
 	}
 	if page.Rows == nil || page.Truncated == nil {
@@ -37,7 +37,7 @@ func decodeConnectionPage(raw json.RawMessage) ([]json.RawMessage, [][]any, bool
 		if len(row) != 1 {
 			return nil, nil, false, fmt.Errorf("row %d: expected one connection", i)
 		}
-		if err := json.Unmarshal(row[0], &edge); err != nil {
+		if err := decodeExactJSON(row[0], &edge); err != nil {
 			return nil, nil, false, fmt.Errorf("row %d: %w", i, err)
 		}
 		s, t := edge.Source, edge.Target

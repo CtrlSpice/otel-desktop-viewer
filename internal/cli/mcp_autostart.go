@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
@@ -363,7 +364,7 @@ func probeViewer(ctx context.Context, client *http.Client, baseURL, wantStorageI
 		Managed   *bool             `json:"managed"`
 		Databases []json.RawMessage `json:"databases"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
+	if err := viewerquery.DecodeExactJSONReader(io.LimitReader(resp.Body, 1<<20), &list); err != nil {
 		return false
 	}
 	if list.Managed == nil || list.Databases == nil {
@@ -394,7 +395,7 @@ func probeImportConfig(ctx context.Context, client *http.Client, baseURL string)
 	var cfg struct {
 		OTLPHTTPPort int `json:"otlpHttpPort"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&cfg); err != nil {
+	if err := viewerquery.DecodeExactJSONReader(io.LimitReader(resp.Body, 64<<10), &cfg); err != nil {
 		return false
 	}
 	return cfg.OTLPHTTPPort > 0
@@ -491,7 +492,7 @@ func readMCPAutostartRecord(path string) (mcpAutostartRecord, bool) {
 		return mcpAutostartRecord{}, false
 	}
 	var rec mcpAutostartRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := decodeExactJSON(raw, &rec); err != nil {
 		return mcpAutostartRecord{}, false
 	}
 	return rec, true

@@ -101,7 +101,7 @@ func normalizeTraceID(value string) (string, error) {
 
 func decodeTrace(raw json.RawMessage) (traceResult, error) {
 	var result traceResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if err := decodeExactJSON(raw, &result); err != nil {
 		return traceResult{}, err
 	}
 	if result.Spans == nil {

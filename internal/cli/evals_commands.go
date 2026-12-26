@@ -169,7 +169,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 			var summaries []json.RawMessage
-			if err := json.Unmarshal(raw, &summaries); err != nil {
+			if err := decodeExactJSON(raw, &summaries); err != nil {
 				return fmt.Errorf("decode viewer searchEvalRunSummaries result: %w", err)
 			}
 			truncated := int64(len(summaries)) > options.Limit
@@ -322,7 +322,7 @@ func runEvalsOverviewSummaryCommand(
 			RunCount int `json:"runCount"`
 		} `json:"summary"`
 	}
-	if err := json.Unmarshal(raw, &countProbe); err != nil {
+	if err := decodeExactJSON(raw, &countProbe); err != nil {
 		return fmt.Errorf("decode viewer getEvalDatasetOverview result: %w", err)
 	}
 
@@ -533,7 +533,7 @@ func runEvalsErrorsCommand(
 	var countProbe struct {
 		TotalFailingSteps int `json:"totalFailingSteps"`
 	}
-	if err := json.Unmarshal(raw, &countProbe); err != nil {
+	if err := decodeExactJSON(raw, &countProbe); err != nil {
 		return fmt.Errorf("decode viewer getEvalStepErrorFacets result: %w", err)
 	}
 

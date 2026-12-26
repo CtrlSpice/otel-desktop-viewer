@@ -2,6 +2,8 @@ package viewerquery
 
 import (
 	"encoding/json"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +21,36 @@ func TestDecodeQueryResultAndExactJSON(t *testing.T) {
 	var num map[string]any
 	require.NoError(t, DecodeExactJSON(json.RawMessage(`{"n":1790935200000000000}`), &num))
 	assert.Equal(t, json.Number("1790935200000000000"), num["n"])
+
+	var streamed map[string]any
+	require.NoError(t, DecodeExactJSONReader(strings.NewReader("{\"n\":9007199254740993} \n\t\r"), &streamed))
+	assert.Equal(t, json.Number("9007199254740993"), streamed["n"])
+
+	for _, tc := range []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{name: "empty", input: "", wantErr: io.EOF.Error()},
+		{name: "second object", input: `{"n":1} {"n":2}`, wantErr: "additional JSON value"},
+		{name: "second primitive", input: `{"n":1} 2`, wantErr: "additional JSON value"},
+		{name: "trailing null", input: `{"n":1} null`, wantErr: "additional JSON value"},
+		{name: "malformed trailing word", input: `{"n":1} trailing`, wantErr: "trailing data"},
+		{name: "trailing comma", input: `{"n":1},`, wantErr: "trailing data"},
+		{name: "trailing bracket", input: `{"n":1}]`, wantErr: "trailing data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out any
+			err := DecodeExactJSONReader(strings.NewReader(tc.input), &out)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+
+			var outBytes any
+			err = DecodeExactJSON(json.RawMessage(tc.input), &outBytes)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 func TestFormatTableAndTruncate(t *testing.T) {

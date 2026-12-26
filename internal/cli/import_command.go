@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
@@ -157,8 +159,7 @@ func fetchImportHTTPPort(ctx context.Context, client *http.Client, endpoint stri
 	var config struct {
 		Port int `json:"otlpHttpPort"`
 	}
-	decoder := json.NewDecoder(response.Body)
-	if err := decoder.Decode(&config); err != nil || config.Port < 1 || config.Port > 65535 {
+	if err := viewerquery.DecodeExactJSONReader(response.Body, &config); err != nil || config.Port < 1 || config.Port > 65535 {
 		return 0, errors.New("viewer returned an invalid OTLP HTTP port")
 	}
 	return config.Port, nil
@@ -171,11 +172,11 @@ func importResponseIssue(response *http.Response) (string, error) {
 		return "", err
 	}
 	var fields map[string]json.RawMessage
-	parseErr := json.Unmarshal(body, &fields)
+	parseErr := decodeExactJSON(body, &fields)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var message string
 		if parseErr == nil {
-			_ = json.Unmarshal(fields["message"], &message)
+			_ = decodeExactJSON(fields["message"], &message)
 		}
 		if strings.TrimSpace(message) != "" {
 			return strings.TrimSpace(message), nil
@@ -193,26 +194,36 @@ func importResponseIssue(response *http.Response) (string, error) {
 		return "", nil
 	}
 	var values map[string]json.RawMessage
-	if err := json.Unmarshal(partial, &values); err != nil || values == nil {
+	if err := decodeExactJSON(partial, &values); err != nil || values == nil {
 		return "", errors.New("invalid OTLP partial-success response")
 	}
+	const maxSafeInteger uint64 = 9007199254740991
 	count := "0"
 	for _, key := range []string{"rejectedSpans", "rejectedLogRecords", "rejectedDataPoints"} {
 		value, exists := values[key]
 		if !exists || isJSONNull(value) {
 			continue
 		}
-		if len(value) > 0 && value[0] == '"' {
-			if err := json.Unmarshal(value, &count); err != nil {
+		trimmed := bytes.TrimSpace(value)
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			if err := decodeExactJSON(trimmed, &count); err != nil {
 				return "", errors.New("invalid OTLP rejected-record count")
 			}
 		} else {
 			// Numeric response counts follow the browser's safe-integer validation.
-			var number float64
-			if err := json.Unmarshal(value, &number); err != nil || number < 0 || number > 9007199254740991 || number != float64(uint64(number)) {
+			var raw any
+			if err := decodeExactJSON(trimmed, &raw); err != nil {
 				return "", errors.New("invalid OTLP rejected-record count")
 			}
-			count = strconv.FormatUint(uint64(number), 10)
+			number, ok := raw.(json.Number)
+			if !ok {
+				return "", errors.New("invalid OTLP rejected-record count")
+			}
+			parsed, err := strconv.ParseUint(number.String(), 10, 64)
+			if err != nil || parsed > maxSafeInteger {
+				return "", errors.New("invalid OTLP rejected-record count")
+			}
+			count = strconv.FormatUint(parsed, 10)
 		}
 		break
 	}
@@ -226,7 +237,7 @@ func importResponseIssue(response *http.Response) (string, error) {
 	}
 	var message string
 	if raw, exists := values["errorMessage"]; exists {
-		if isJSONNull(raw) || json.Unmarshal(raw, &message) != nil {
+		if isJSONNull(raw) || decodeExactJSON(raw, &message) != nil {
 			return "", errors.New("invalid OTLP error message")
 		}
 	}

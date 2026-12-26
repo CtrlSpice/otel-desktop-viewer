@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"unicode"
@@ -40,7 +41,7 @@ type TableOptions struct {
 // DecodeQueryResult strictly decodes a JSON query RPC result, preserving numeric precision.
 func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := DecodeExactJSON(raw, &fields); err != nil {
 		return QueryResult{}, err
 	}
 	if fields == nil {
@@ -55,13 +56,13 @@ func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 		return QueryResult{}, errors.New("columns must be an array")
 	}
 	var columnValues []json.RawMessage
-	if err := json.Unmarshal(columnsRaw, &columnValues); err != nil {
+	if err := DecodeExactJSON(columnsRaw, &columnValues); err != nil {
 		return QueryResult{}, fmt.Errorf("decode columns: %w", err)
 	}
 	columns := make([]QueryColumn, len(columnValues))
 	for i, rawColumn := range columnValues {
 		var columnFields map[string]json.RawMessage
-		if err := json.Unmarshal(rawColumn, &columnFields); err != nil || columnFields == nil {
+		if err := DecodeExactJSON(rawColumn, &columnFields); err != nil || columnFields == nil {
 			return QueryResult{}, fmt.Errorf("decode columns[%d]: must be an object", i)
 		}
 		name, nameOK := columnFields["name"]
@@ -72,10 +73,10 @@ func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 		if IsJSONNull(name) || IsJSONNull(columnType) {
 			return QueryResult{}, fmt.Errorf("decode columns[%d]: name and type must be strings", i)
 		}
-		if err := json.Unmarshal(name, &columns[i].Name); err != nil {
+		if err := DecodeExactJSON(name, &columns[i].Name); err != nil {
 			return QueryResult{}, fmt.Errorf("decode columns[%d].name: %w", i, err)
 		}
-		if err := json.Unmarshal(columnType, &columns[i].Type); err != nil {
+		if err := DecodeExactJSON(columnType, &columns[i].Type); err != nil {
 			return QueryResult{}, fmt.Errorf("decode columns[%d].type: %w", i, err)
 		}
 	}
@@ -88,7 +89,7 @@ func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 		return QueryResult{}, errors.New("rows must be an array")
 	}
 	var rowValues []json.RawMessage
-	if err := json.Unmarshal(rowsRaw, &rowValues); err != nil {
+	if err := DecodeExactJSON(rowsRaw, &rowValues); err != nil {
 		return QueryResult{}, fmt.Errorf("decode rows: %w", err)
 	}
 	rows := make([][]any, len(rowValues))
@@ -96,9 +97,7 @@ func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 		if IsJSONNull(rawRow) {
 			return QueryResult{}, fmt.Errorf("decode rows[%d]: must be an array", i)
 		}
-		decoder := json.NewDecoder(bytes.NewReader(rawRow))
-		decoder.UseNumber()
-		if err := decoder.Decode(&rows[i]); err != nil {
+		if err := DecodeExactJSON(rawRow, &rows[i]); err != nil {
 			return QueryResult{}, fmt.Errorf("decode rows[%d]: %w", i, err)
 		}
 		if len(rows[i]) != len(columns) {
@@ -114,7 +113,7 @@ func DecodeQueryResult(raw json.RawMessage) (QueryResult, error) {
 		return QueryResult{}, errors.New("truncated must be a boolean")
 	}
 	var truncated bool
-	if err := json.Unmarshal(truncatedRaw, &truncated); err != nil {
+	if err := DecodeExactJSON(truncatedRaw, &truncated); err != nil {
 		return QueryResult{}, fmt.Errorf("decode truncated: %w", err)
 	}
 
@@ -126,11 +125,34 @@ func IsJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
-// DecodeExactJSON unmarshals JSON while keeping numbers as json.Number.
-func DecodeExactJSON(raw json.RawMessage, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
+// NewExactJSONDecoder returns a JSON decoder configured with UseNumber so
+// numbers retain their exact wire representation.
+func NewExactJSONDecoder(r io.Reader) *json.Decoder {
+	decoder := json.NewDecoder(r)
 	decoder.UseNumber()
-	return decoder.Decode(target)
+	return decoder
+}
+
+// DecodeExactJSONReader decodes a single JSON value from r while keeping
+// numbers as json.Number and rejecting trailing tokens or trailing data.
+func DecodeExactJSONReader(r io.Reader, target any) error {
+	decoder := NewExactJSONDecoder(r)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("additional JSON value")
+		}
+		return fmt.Errorf("trailing data: %w", err)
+	}
+	return nil
+}
+
+// DecodeExactJSON decodes a single JSON value while keeping numbers as
+// json.Number and rejecting trailing tokens or trailing data.
+func DecodeExactJSON(raw json.RawMessage, target any) error {
+	return DecodeExactJSONReader(bytes.NewReader(raw), target)
 }
 
 // FormatQueryValue converts a cell value into its display string.
