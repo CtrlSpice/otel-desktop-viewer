@@ -5,6 +5,15 @@ pub const VARIANT_VERSION: u8 = 1
 pub const MAX_SHORT_STRING: u64 = 63
 pub const METADATA_MAX_SIZE: u64 = 134_217_728
 
+// High-water retention caps matching Go `#784`: shed oversized scratch buffers after spikes
+// while keeping normal <= 64 KiB reuse at zero heap allocations.
+pub const MAX_RETAINED_SCRATCH_BYTES: u64 = 65_536u64
+pub const MAX_RETAINED_DICT_KEYS: u64 = 512u64
+pub const MAX_RETAINED_ENTRIES: u64 = 512u64
+pub const MAX_RETAINED_FIELDS: u64 = 512u64
+pub const MAX_RETAINED_OFFSETS: u64 = 1024u64
+pub const MAX_RETAINED_DICT_TABLE: u64 = 1024u64
+
 // Basic type tags in the low 2 bits of a VARIANT value header byte.
 priv const BASIC_PRIMITIVE: u8 = 0
 priv const BASIC_SHORT_STRING: u8 = 1
@@ -128,6 +137,18 @@ pub fn EncodedVariantBuf.value_len(b: EncodedVariantBuf) -> u64 {
     b.buf.len() - b.meta_len
 }
 
+pub fn EncodedVariantBuf.cap(b: EncodedVariantBuf) -> u64 {
+    b.buf.cap()
+}
+
+pub fn EncodedVariantBuf.reset(mut b: EncodedVariantBuf) {
+    if b.buf.cap() > MAX_RETAINED_SCRATCH_BYTES {
+        b.buf = std.bytes.Bytes.with_capacity(64)
+    }
+    write_empty_map(mut b.buf)
+    b.meta_len = 3
+}
+
 pub fn EncodedVariantBuf.to_encoded(b: EncodedVariantBuf) -> EncodedVariant {
     let bytes: Vec<u8> = Vec.with_capacity<u8>(b.buf.len())
     bytes.push_bytes(b.buf.view_of())
@@ -177,21 +198,69 @@ pub fn Encoder.new() -> Encoder {
     }
 }
 
+pub fn Encoder.val_cap(enc: Encoder) -> u64 {
+    enc.val_buf.cap()
+}
+
+pub fn Encoder.dict_cap(enc: Encoder) -> u64 {
+    enc.dict_bytes.cap()
+}
+
+pub fn Encoder.reset_scratch(mut enc: Encoder) {
+    enc.reset()
+}
+
 priv fn Encoder.reset(mut enc: Encoder) {
-    enc.val_buf.clear()
-    enc.dict_bytes.clear()
-    enc.dict_spans.clear()
-    let table_mut: [u32] = enc.dict_table.view_of_mut()
-    let used: [u32] = enc.dict_used_slots.view_of()
-    for i in 0..used.len {
-        table_mut[used[i].to_u64()] = 0
+    if enc.val_buf.cap() > MAX_RETAINED_SCRATCH_BYTES {
+        enc.val_buf = std.bytes.Bytes.with_capacity(512)
+    } else {
+        enc.val_buf.clear()
     }
-    enc.dict_used_slots.clear()
+    if enc.dict_bytes.cap() > MAX_RETAINED_SCRATCH_BYTES {
+        enc.dict_bytes = std.bytes.Bytes.with_capacity(256)
+    } else {
+        enc.dict_bytes.clear()
+    }
+    if enc.dict_spans.cap() > MAX_RETAINED_DICT_KEYS {
+        enc.dict_spans = Vec.with_capacity<KeySpan>(32)
+    } else {
+        enc.dict_spans.clear()
+    }
+    if enc.dict_table.cap() > MAX_RETAINED_DICT_TABLE || enc.dict_table.len() > MAX_RETAINED_DICT_TABLE {
+        enc.dict_table = Vec.filled<u32>(64, 0)
+    } else {
+        let table_mut: [u32] = enc.dict_table.view_of_mut()
+        let used: [u32] = enc.dict_used_slots.view_of()
+        for i in 0..used.len {
+            table_mut[used[i].to_u64()] = 0
+        }
+    }
+    if enc.dict_used_slots.cap() > MAX_RETAINED_DICT_KEYS {
+        enc.dict_used_slots = Vec.with_capacity<u32>(32)
+    } else {
+        enc.dict_used_slots.clear()
+    }
     enc.dict_sorted = true
-    enc.entry_indices.clear()
-    enc.sort_scratch.clear()
-    enc.fields.clear()
-    enc.offsets.clear()
+    if enc.entry_indices.cap() > MAX_RETAINED_ENTRIES {
+        enc.entry_indices = Vec.with_capacity<u64>(32)
+    } else {
+        enc.entry_indices.clear()
+    }
+    if enc.sort_scratch.cap() > MAX_RETAINED_ENTRIES {
+        enc.sort_scratch = Vec.with_capacity<u64>(32)
+    } else {
+        enc.sort_scratch.clear()
+    }
+    if enc.fields.cap() > MAX_RETAINED_FIELDS {
+        enc.fields = Vec.with_capacity<FieldEntry>(32)
+    } else {
+        enc.fields.clear()
+    }
+    if enc.offsets.cap() > MAX_RETAINED_OFFSETS {
+        enc.offsets = Vec.with_capacity<u64>(32)
+    } else {
+        enc.offsets.clear()
+    }
 }
 
 // --- Pure wire-format helpers ---
@@ -696,8 +765,13 @@ priv fn Encoder.write_encoded(enc: Encoder, offset_size: u8, mut dst: std.bytes.
 priv fn Encoder.finish_into(enc: Encoder, mut out: EncodedVariantBuf) fails { Error } {
     let (offset_size, metadata_size): (u8, u64) = enc.metadata_layout()?
     let total_len: u64 = metadata_size + enc.val_buf.len()
-    out.buf.clear()
-    out.buf.reserve(total_len)
+    if out.buf.cap() > MAX_RETAINED_SCRATCH_BYTES && total_len <= MAX_RETAINED_SCRATCH_BYTES {
+        let fresh_cap: u64 = if total_len < 64 { 64 } else { total_len }
+        out.buf = std.bytes.Bytes.with_capacity(fresh_cap)
+    } else {
+        out.buf.clear()
+        out.buf.reserve(total_len)
+    }
     enc.write_encoded(offset_size, mut out.buf)
     out.meta_len = metadata_size
 }
@@ -711,6 +785,16 @@ priv fn Encoder.finish_owned(enc: Encoder) -> EncodedVariant fails { Error } {
 
 // --- Public encoding entrypoints (redacted inputs only) ---
 
+priv fn finalize_encode_into(
+    res: Result<(), Error>,
+    mut out: EncodedVariantBuf,
+) fails { Error } {
+    if res is .Err(e) {
+        out.reset()
+        fail e
+    }
+}
+
 pub fn Encoder.encode_value_into(
     mut enc: Encoder,
     v: redaction.RedactedValue,
@@ -718,8 +802,11 @@ pub fn Encoder.encode_value_into(
 ) fails { Error } {
     enc.reset()
     defer enc.reset()
-    enc.append_value(v)?
-    enc.finish_into(mut out)?
+    let res = try {
+        enc.append_value(v)?
+        enc.finish_into(mut out)?
+    }
+    finalize_encode_into(res, mut out)?
 }
 
 pub fn Encoder.encode_map_into(
@@ -728,14 +815,17 @@ pub fn Encoder.encode_map_into(
     mut out: EncodedVariantBuf,
 ) fails { Error } {
     if m.is_empty() {
-        write_empty_map(mut out.buf)
-        out.meta_len = 3
+        enc.reset()
+        out.reset()
         return
     }
     enc.reset()
     defer enc.reset()
-    enc.append_map(m)?
-    enc.finish_into(mut out)?
+    let res = try {
+        enc.append_map(m)?
+        enc.finish_into(mut out)?
+    }
+    finalize_encode_into(res, mut out)?
 }
 
 pub fn Encoder.encode_value(
@@ -753,6 +843,7 @@ pub fn Encoder.encode_map(
     m: redaction.RedactedMap,
 ) -> EncodedVariant fails { Error } {
     if m.is_empty() {
+        enc.reset()
         let bytes: Vec<u8> = [VARIANT_VERSION, 0, 0, OBJECT_EMPTY_HEADER, 0, 0]
         return EncodedVariant { meta_len: 3, bytes: move bytes }
     }

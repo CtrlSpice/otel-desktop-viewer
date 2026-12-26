@@ -21,6 +21,8 @@ priv struct CliOptions {
     max_body_bytes: u64
     max_queued_items: u64
     max_batch_items: u64
+    max_queued_bytes: u64
+    max_batch_bytes: u64
     admit_timeout_ms: u64
     workers: u64
     profile: bool
@@ -32,7 +34,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]"
+    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -111,6 +113,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
     let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
     let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
+    let max_queued_bytes: u64 = coalescer.DEFAULT_MAX_QUEUED_BYTES
+    let max_batch_bytes: u64 = coalescer.DEFAULT_MAX_BATCH_BYTES
     let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
     let workers: u64 = DEFAULT_WORKERS
     let profile: bool = false
@@ -141,6 +145,12 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         } else if arg == "--max-batch-items" {
             let v = next_flag_value(args, mut i, "--max-batch-items")?
             max_batch_items = parse_u64_strict(v, "--max-batch-items")?
+        } else if arg == "--max-queued-bytes" {
+            let v = next_flag_value(args, mut i, "--max-queued-bytes")?
+            max_queued_bytes = parse_u64_strict(v, "--max-queued-bytes")?
+        } else if arg == "--max-batch-bytes" {
+            let v = next_flag_value(args, mut i, "--max-batch-bytes")?
+            max_batch_bytes = parse_u64_strict(v, "--max-batch-bytes")?
         } else if arg == "--admit-timeout-ms" {
             let v = next_flag_value(args, mut i, "--admit-timeout-ms")?
             admit_timeout_ms = parse_u64_strict(v, "--admit-timeout-ms")?
@@ -175,6 +185,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         max_body_bytes: max_body_bytes
         max_queued_items: max_queued_items
         max_batch_items: max_batch_items
+        max_queued_bytes: max_queued_bytes
+        max_batch_bytes: max_batch_bytes
         admit_timeout_ms: admit_timeout_ms
         workers: workers
         profile: profile
@@ -183,10 +195,19 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
 }
 
 priv fn validate_queue_config(opts: CliOptions) -> coalescer.QueueConfig fails { CliError } {
-    coalescer.QueueConfig.new(opts.max_queued_items, opts.max_batch_items, opts.admit_timeout_ms) catch {
+    coalescer.QueueConfig.new(
+        opts.max_queued_items
+        opts.max_batch_items
+        opts.max_queued_bytes
+        opts.max_batch_bytes
+        opts.admit_timeout_ms
+    ) catch {
         coalescer.ConfigError.ZeroMaxQueued => fail cli_err("--max-queued-items must be greater than zero")
         coalescer.ConfigError.ZeroMaxBatch => fail cli_err("--max-batch-items must be greater than zero")
         coalescer.ConfigError.MaxBatchExceedsQueue => fail cli_err("--max-batch-items cannot exceed --max-queued-items")
+        coalescer.ConfigError.ZeroMaxQueuedBytes => fail cli_err("--max-queued-bytes must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatchBytes => fail cli_err("--max-batch-bytes must be greater than zero")
+        coalescer.ConfigError.MaxBatchBytesExceedsQueue => fail cli_err("--max-batch-bytes cannot exceed --max-queued-bytes")
     }
 }
 

@@ -489,4 +489,109 @@ test "Warm encode_map_into performs zero heap allocations on flat and nested map
     assert got_flat_len == flat_len
     assert got_nested_len == nested_len
     assert allocs_after == allocs_before
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+
+    let reset_allocs_before: u64 = std.perf.heap_allocs()
+    out.reset()
+    enc.reset_scratch()
+    let reset_allocs_after: u64 = std.perf.heap_allocs()
+    assert reset_allocs_after == reset_allocs_before
+    assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
+}
+
+priv fn make_large_str(len: u64) -> str {
+    let chunk: str = repeat_str_t("x", 1024)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let remaining: u64 = len
+    while remaining >= 1024 {
+        buf.push_str(chunk)
+        remaining -= 1024
+    }
+    while remaining > 0 {
+        buf.push_byte('x')
+        remaining -= 1
+    }
+    buf.into_str_lossy()
+}
+
+test "256 KiB payload sheds oversized Encoder and EncodedVariantBuf scratch under 64 KiB" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let flat: redaction.RedactedMap = make_flat_otlp_map(p)
+    let empty: redaction.RedactedMap = p.redact_map(redaction.RawMapBuilder.new().build())
+    let want_flat: EncodedVariant = encode_map(flat)?
+
+    // Big value payload (> 256 KiB) to grow Encoder.val_buf and EncodedVariantBuf past 64 KiB.
+    let big_val_mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    big_val_mb.put("blob", redaction.RawValue.str_owned(make_large_str(262_144)))
+    let big_val_map: redaction.RedactedMap = p.redact_map(big_val_mb.build())
+
+    // Big dictionary payload (600 keys * ~128 bytes > 72 KiB) to grow dict_bytes, dict_spans, dict_table.
+    let key_pad: str = repeat_str_t("k", 120)
+    let big_dict_mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(600)
+    for i in 0..600 {
+        let k: str = format_padded_3("attr_", i)
+        k.push(key_pad)
+        big_dict_mb.put_int(k, i.to_i64())
+    }
+    let big_dict_map: redaction.RedactedMap = p.redact_map(big_dict_mb.build())
+
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+
+    enc.encode_map_into(big_val_map, mut out)?
+    assert out.len() > 262_144
+    assert out.cap() > MAX_RETAINED_SCRATCH_BYTES
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+
+    out.reset()
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
+
+    enc.encode_map_into(big_dict_map, mut out)?
+    assert out.len() > MAX_RETAINED_SCRATCH_BYTES
+    assert out.cap() > MAX_RETAINED_SCRATCH_BYTES
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+
+    // A subsequent small encode_map_into automatically sheds the oversized destination buffer.
+    enc.encode_map_into(flat, mut out)?
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert std.bytes.eq(out.as_blob(), want_flat.as_blob())
+
+    // An empty encode_map_into after a spike also sheds the oversized destination buffer.
+    enc.encode_map_into(big_val_map, mut out)?
+    assert out.cap() > MAX_RETAINED_SCRATCH_BYTES
+    enc.encode_map_into(empty, mut out)?
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
+
+    // Owned encode_map after a spike leaves Encoder scratch bounded.
+    let owned: EncodedVariant = enc.encode_map(big_dict_map)?
+    assert owned.len() > MAX_RETAINED_SCRATCH_BYTES
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+
+    // Error path after a > 64 KiB encode resets out (drops oversized cap and clears stale bytes)
+    // and propagates the original error.
+    // (`MetadataTooLarge` needs > 128 MiB and `ValueTooLarge` needs > 4 GiB to trigger end-to-end.)
+    enc.encode_map_into(big_val_map, mut out)?
+    assert out.cap() > MAX_RETAINED_SCRATCH_BYTES
+    let meta_err: Result<(), Error> = try {
+        finalize_encode_into(.Err(.MetadataTooLarge { size: 200_000_000 }), mut out)?
+    }
+    assert meta_err == .Err(.MetadataTooLarge { size: 200_000_000 })
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
+
+    enc.encode_map_into(big_val_map, mut out)?
+    assert out.cap() > MAX_RETAINED_SCRATCH_BYTES
+    let val_err: Result<(), Error> = try {
+        finalize_encode_into(.Err(.ValueTooLarge { size: 5_000_000_000 }), mut out)?
+    }
+    assert val_err == .Err(.ValueTooLarge { size: 5_000_000_000 })
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
 }

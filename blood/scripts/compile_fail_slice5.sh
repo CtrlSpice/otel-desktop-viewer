@@ -11,10 +11,10 @@ SLICE5_DEPS='        Dep { name: "duckdb_sys", allow_ffi: true }
 run_positive "slice5_control" "$SLICE5_DEPS" 'namespace probe
 
 pub fn valid_queue_and_permit() -> coalescer.QueueConfig fails { coalescer.ConfigError, store.Error } {
-    let cfg = coalescer.QueueConfig.new(100u64, 50u64, 1000u64)?
-    let pool = coalescer.PermitPool.new(100u64)
+    let cfg = coalescer.QueueConfig.new(100u64, 50u64, 1_048_576u64, 524_288u64, 1000u64)?
+    let pool = coalescer.PermitPool.new(100u64, 1_048_576u64)
     defer coalescer.PermitPool.close(move pool)
-    let permit = pool.acquire(5u64, 100u64)?
+    let permit = pool.acquire(5u64, 512u64, 100u64)?
     coalescer.ItemPermit.release(move permit)
     cfg
 }
@@ -23,13 +23,13 @@ pub fn valid_reply_and_channel(
     move batch: store.SignalBatch
     drop_job: |move coalescer.WriteJob| -> () from { drop_job }
 ) {
-    let pool = coalescer.PermitPool.new(100u64)
-    let permit_res = try { pool.acquire(1u64, 0u64)? }
+    let pool = coalescer.PermitPool.new(100u64, 1_048_576u64)
+    let permit_res = try { pool.acquire(1u64, 256u64, 0u64)? }
     let (reply, reply_ch) = coalescer.PendingReply.new_pair()
     match permit_res {
         .Ok(permit) => {
             let ch = std.sync.Channel.new<coalescer.WriteJob>(4u64)
-            let job = coalescer.WriteJob.new(move batch, 1u64, move permit, move reply)
+            let job = coalescer.WriteJob.new(move batch, 1u64, 256u64, move permit, move reply)
             match ch.try_send(move job) {
                 .Ok(_) => {}
                 .Err(.Full { item }) => drop_job(move item)
@@ -76,7 +76,13 @@ pub fn valid_sink_submit(move raw: redaction.UnredactedTraces) -> ingest.SubmitR
 run_negative "forge_queue_config" "privacy_violation|private|sealed" "$SLICE5_DEPS" 'namespace probe
 
 pub fn forge_cfg() -> coalescer.QueueConfig {
-    coalescer.QueueConfig { max_queued_items: 0, max_batch_items: 0, admit_timeout_ms: 0 }
+    coalescer.QueueConfig {
+        max_queued_items: 0,
+        max_batch_items: 0,
+        max_queued_bytes: 0,
+        max_batch_bytes: 0,
+        admit_timeout_ms: 0,
+    }
 }
 '
 
