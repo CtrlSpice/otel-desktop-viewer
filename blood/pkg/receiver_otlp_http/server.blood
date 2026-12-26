@@ -16,6 +16,7 @@ priv const ROUTE_LOGS: u32 = 3u32
 priv const ROUTE_METRICS: u32 = 4u32
 
 priv const DECOMPRESS_STEP_BYTES: u64 = 65_536u64
+priv const IDLE_CONN_SCRATCH_CAP: u64 = 65_536u64
 priv const ACCEPT_QUEUE_CAP: u64 = 64u64
 priv const MIN_WORKERS: u64 = 1u64
 priv const MAX_WORKERS: u64 = 32u64
@@ -262,67 +263,94 @@ priv fn build_ingest_response(
     }
 }
 
-priv fn process_traces(
-    payload: [u8],
-    fmt: WireFormat,
-) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
-    let t_dec = std.perf.now_ns()
-    let DecodedTraces { batch, rejected } = match fmt {
-        .Json => decode_traces_json(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
-        }
-        .Protobuf => decode_traces_proto(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
-        }
-    }
-    let decode_ns = std.perf.now_ns() - t_dec
-
-    let report = ingest.TelemetrySink.submit_traces(move batch) catch {
-        e => fail sink_error_response(e)
-    }
-    (rejected, decode_ns, report)
+priv linear enum DecodedPayload {
+    Traces(redaction.UnredactedTraces)
+    Logs(redaction.UnredactedLogs)
+    Metrics(redaction.UnredactedMetrics)
 }
 
-priv fn process_logs(
+priv fn decode_payload(
+    kind: SignalKind,
     payload: [u8],
     fmt: WireFormat,
-) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
+) -> (DecodedPayload, u64, u64) fails { http.Response } {
     let t_dec = std.perf.now_ns()
-    let DecodedLogs { batch, rejected } = match fmt {
-        .Json => decode_logs_json(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+    let (decoded, rejected): (DecodedPayload, u64) = match kind {
+        .Traces => {
+            let DecodedTraces { batch, rejected } = match fmt {
+                .Json => decode_traces_json(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+                .Protobuf => decode_traces_proto(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+            }
+            (.Traces(move batch), rejected)
         }
-        .Protobuf => decode_logs_proto(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        .Logs => {
+            let DecodedLogs { batch, rejected } = match fmt {
+                .Json => decode_logs_json(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+                .Protobuf => decode_logs_proto(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+            }
+            (.Logs(move batch), rejected)
+        }
+        .Metrics => {
+            let DecodedMetrics { batch, rejected } = match fmt {
+                .Json => decode_metrics_json(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+                .Protobuf => decode_metrics_proto(payload) catch {
+                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                }
+            }
+            (.Metrics(move batch), rejected)
         }
     }
     let decode_ns = std.perf.now_ns() - t_dec
-
-    let report = ingest.TelemetrySink.submit_logs(move batch) catch {
-        e => fail sink_error_response(e)
-    }
-    (rejected, decode_ns, report)
+    (move decoded, rejected, decode_ns)
 }
 
-priv fn process_metrics(
-    payload: [u8],
+priv fn decompress_and_decode(
+    kind: SignalKind,
+    raw_body: [u8],
+    encoding: ContentEncoding,
     fmt: WireFormat,
-) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
-    let t_dec = std.perf.now_ns()
-    let DecodedMetrics { batch, rejected } = match fmt {
-        .Json => decode_metrics_json(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+    max_decompressed_bytes: u64,
+) -> (DecodedPayload, u64, u64, u64) fails { http.Response } {
+    match encoding {
+        .Identity => {
+            let (decoded, rejected, decode_ns) = decode_payload(kind, raw_body, fmt)?
+            (move decoded, rejected, 0u64, decode_ns)
         }
-        .Protobuf => decode_metrics_proto(payload) catch {
-            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        .Gzip => {
+            let t_decomp = std.perf.now_ns()
+            let decompressed = decompress_gzip_bounded(raw_body, max_decompressed_bytes)?
+            let decompress_ns = std.perf.now_ns() - t_decomp
+            let (decoded, rejected, decode_ns) = decode_payload(kind, decompressed.view_of(), fmt)?
+            // `decompressed` drops on return here, before `submit_decoded` blocks in `TelemetrySink`.
+            (move decoded, rejected, decompress_ns, decode_ns)
         }
     }
-    let decode_ns = std.perf.now_ns() - t_dec
+}
 
-    let report = ingest.TelemetrySink.submit_metrics(move batch) catch {
-        e => fail sink_error_response(e)
+priv fn submit_decoded(
+    move decoded: DecodedPayload,
+) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { http.Response } {
+    match move decoded {
+        .Traces(batch) => ingest.TelemetrySink.submit_traces(move batch) catch {
+            e => fail sink_error_response(e)
+        }
+        .Logs(batch) => ingest.TelemetrySink.submit_logs(move batch) catch {
+            e => fail sink_error_response(e)
+        }
+        .Metrics(batch) => ingest.TelemetrySink.submit_metrics(move batch) catch {
+            e => fail sink_error_response(e)
+        }
     }
-    (rejected, decode_ns, report)
 }
 
 priv fn handle_healthz() -> http.Response needs { ingest.HealthProbe } {
@@ -339,34 +367,6 @@ priv fn handle_healthz() -> http.Response needs { ingest.HealthProbe } {
     }
     out.push_byte('}')
     json_response(200u16, out.into_str_lossy())
-}
-
-priv fn dispatch_payload(
-    kind: SignalKind,
-    payload: [u8],
-    fmt: WireFormat,
-    body_bytes: u64,
-    decompress_ns: u64,
-    t_start: u64,
-    profile: bool,
-) -> http.Response needs { ingest.TelemetrySink, std.sys.Stdio } {
-    let outcome = try {
-        let (decode_rejected, decode_ns, report) = match kind {
-            .Traces => process_traces(payload, fmt)?
-            .Logs => process_logs(payload, fmt)?
-            .Metrics => process_metrics(payload, fmt)?
-        }
-        let total_rejected = decode_rejected + report.rejected
-        if profile {
-            let total_ns = std.perf.now_ns() - t_start
-            emit_profile_line(kind, fmt, body_bytes, decompress_ns, decode_ns, report, total_rejected, total_ns)
-        }
-        build_ingest_response(kind, fmt, decode_rejected, report.rejected)
-    }
-    match outcome {
-        .Ok(resp) => resp
-        .Err(err_resp) => err_resp
-    }
 }
 
 priv fn handle_ingest(
@@ -388,25 +388,26 @@ priv fn handle_ingest(
         err_resp => return err_resp
     }
 
-    match encoding {
-        .Identity => dispatch_payload(kind, raw_body, fmt, body_bytes, 0u64, t_start, config.profile)
-        .Gzip => {
-            let t_decomp = std.perf.now_ns()
-            let decompressed = decompress_gzip_bounded(raw_body, config.max_decompressed_bytes) catch {
-                err_resp => return err_resp
-            }
-            let decompress_ns = std.perf.now_ns() - t_decomp
-            dispatch_payload(
-                kind,
-                decompressed.view_of(),
-                fmt,
-                body_bytes,
-                decompress_ns,
-                t_start,
-                config.profile,
-            )
-        }
+    let (decoded, decode_rejected, decompress_ns, decode_ns) = decompress_and_decode(
+        kind,
+        raw_body,
+        encoding,
+        fmt,
+        config.max_decompressed_bytes,
+    ) catch {
+        err_resp => return err_resp
     }
+
+    let report = submit_decoded(move decoded) catch {
+        err_resp => return err_resp
+    }
+
+    let total_rejected = decode_rejected + report.rejected
+    if config.profile {
+        let total_ns = std.perf.now_ns() - t_start
+        emit_profile_line(kind, fmt, body_bytes, decompress_ns, decode_ns, report, total_rejected, total_ns)
+    }
+    build_ingest_response(kind, fmt, decode_rejected, report.rejected)
 }
 
 /// Modular OTLP/HTTP v1 receiver application layer.
@@ -544,6 +545,28 @@ priv fn finish_conn_step(
     !(conn.phase() is http.Phase.Closed)
 }
 
+priv fn is_conn_idle_empty(conn: http.Conn) -> bool {
+    conn.phase() is http.Phase.Reading { .. }
+        && !conn.owed()
+        && conn.rx.len() == conn.at
+        && conn.tx.len() == conn.sent
+        && conn.scan == 0u64
+}
+
+priv fn reset_oversized_idle_conn(mut conn: http.Conn) {
+    if !is_conn_idle_empty(conn) {
+        return
+    }
+    if conn.rx.cap() > IDLE_CONN_SCRATCH_CAP {
+        conn.rx = std.bytes.Bytes.new()
+        conn.at = 0u64
+    }
+    if conn.tx.cap() > IDLE_CONN_SCRATCH_CAP {
+        conn.tx = std.bytes.Bytes.new()
+        conn.sent = 0u64
+    }
+}
+
 priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     std.sys.Net.shutdown_write(fd) catch {
         std.sys.IoError { .. } => return false
@@ -643,6 +666,7 @@ priv fn serve_one_conn(
         if want is http.Interest.Nothing {
             break
         }
+        reset_oversized_idle_conn(mut conn)
         let next_interest = poll_interest_for(want)
         if next_interest != cur_interest {
             let mod_res = try { std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, next_interest)? }

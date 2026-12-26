@@ -2,6 +2,8 @@ namespace coalescer
 
 pub const DEFAULT_MAX_QUEUED_ITEMS: u64 = 50_000
 pub const DEFAULT_MAX_BATCH_ITEMS: u64 = 20_000
+pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 134_217_728u64
+pub const DEFAULT_MAX_BATCH_BYTES: u64 = 67_108_864u64
 pub const DEFAULT_ADMIT_TIMEOUT_MS: u64 = 5_000
 
 @derive(Copy, Eq, Show)
@@ -9,6 +11,9 @@ pub enum ConfigError {
     ZeroMaxQueued
     ZeroMaxBatch
     MaxBatchExceedsQueue
+    ZeroMaxQueuedBytes
+    ZeroMaxBatchBytes
+    MaxBatchBytesExceedsQueue
 }
 
 // Sealed queue configuration with no Default derive and zero flush-timer knobs.
@@ -16,12 +21,16 @@ pub enum ConfigError {
 pub struct QueueConfig {
     priv max_queued_items: u64
     priv max_batch_items: u64
+    priv max_queued_bytes: u64
+    priv max_batch_bytes: u64
     priv admit_timeout_ms: u64
 }
 
 pub fn QueueConfig.new(
     max_queued_items: u64
     max_batch_items: u64
+    max_queued_bytes: u64
+    max_batch_bytes: u64
     admit_timeout_ms: u64
 ) -> QueueConfig fails { ConfigError } {
     if max_queued_items == 0 {
@@ -33,9 +42,20 @@ pub fn QueueConfig.new(
     if max_batch_items > max_queued_items {
         fail .MaxBatchExceedsQueue
     }
+    if max_queued_bytes == 0 {
+        fail .ZeroMaxQueuedBytes
+    }
+    if max_batch_bytes == 0 {
+        fail .ZeroMaxBatchBytes
+    }
+    if max_batch_bytes > max_queued_bytes {
+        fail .MaxBatchBytesExceedsQueue
+    }
     QueueConfig {
         max_queued_items: max_queued_items
         max_batch_items: max_batch_items
+        max_queued_bytes: max_queued_bytes
+        max_batch_bytes: max_batch_bytes
         admit_timeout_ms: admit_timeout_ms
     }
 }
@@ -44,12 +64,16 @@ pub fn QueueConfig.default() -> QueueConfig {
     QueueConfig {
         max_queued_items: DEFAULT_MAX_QUEUED_ITEMS
         max_batch_items: DEFAULT_MAX_BATCH_ITEMS
+        max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES
+        max_batch_bytes: DEFAULT_MAX_BATCH_BYTES
         admit_timeout_ms: DEFAULT_ADMIT_TIMEOUT_MS
     }
 }
 
 pub fn QueueConfig.max_queued_items(config: QueueConfig) -> u64 { config.max_queued_items }
 pub fn QueueConfig.max_batch_items(config: QueueConfig) -> u64 { config.max_batch_items }
+pub fn QueueConfig.max_queued_bytes(config: QueueConfig) -> u64 { config.max_queued_bytes }
+pub fn QueueConfig.max_batch_bytes(config: QueueConfig) -> u64 { config.max_batch_bytes }
 pub fn QueueConfig.admit_timeout_ms(config: QueueConfig) -> u64 { config.admit_timeout_ms }
 
 priv linear struct Waiter {
@@ -60,15 +84,19 @@ priv linear struct Waiter {
 priv linear struct PermitState {
     queued_items: u64
     max_queued_items: u64
+    queued_bytes: u64
+    max_queued_bytes: u64
     next_waiter_id: u64
     waiters: Vec<Waiter>
     closed: bool
 }
 
-priv fn new_permit_state(max_queued_items: u64) -> PermitState {
+priv fn new_permit_state(max_queued_items: u64, max_queued_bytes: u64) -> PermitState {
     PermitState {
         queued_items: 0
         max_queued_items: max_queued_items
+        queued_bytes: 0
+        max_queued_bytes: max_queued_bytes
         next_waiter_id: 1
         waiters: Vec.new_linear()
         closed: false
@@ -123,8 +151,24 @@ priv fn remove_waiter_by_id(mut waiters: Vec<Waiter>, target_id: u64) {
 }
 
 priv fn release_permit_state(move st: PermitState) {
-    let PermitState { queued_items: _, max_queued_items: _, next_waiter_id: _, waiters, closed: _ } = st
+    let PermitState {
+        queued_items: _,
+        max_queued_items: _,
+        queued_bytes: _,
+        max_queued_bytes: _,
+        next_waiter_id: _,
+        waiters,
+        closed: _,
+    } = st
     std.Vec.drain_with(move waiters) { move w => wake_and_release_waiter(move w) }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
 }
 
 priv fn saturating_timeout_ns(timeout_ms: u64) -> u64 {
@@ -158,29 +202,40 @@ priv fn overloaded_error() -> store.Error {
     store.Error { message: "ingest queue full", overloaded: true, shutting_down: false }
 }
 
-priv fn can_admit_items(st: PermitState, items: u64) -> bool {
+priv fn can_admit(st: PermitState, items: u64, bytes: u64) -> bool {
     // Allow a single oversize request once the queue has drained to prevent deadlock.
-    if st.queued_items == 0 && items > st.max_queued_items {
+    if st.queued_items == 0 && st.queued_bytes == 0 {
         return true
     }
-    items <= st.max_queued_items && st.queued_items <= st.max_queued_items - items
+    let items_ok = st.queued_items <= st.max_queued_items
+        && items <= st.max_queued_items - st.queued_items
+    let bytes_ok = st.queued_bytes <= st.max_queued_bytes
+        && bytes <= st.max_queued_bytes - st.queued_bytes
+    items_ok && bytes_ok
 }
 
-// Compile-time linear admission permit representing reserved item capacity in the queue.
+// Compile-time linear admission permit representing reserved item and byte capacity in the queue.
 pub linear struct ItemPermit {
     priv items: u64
+    priv bytes: u64
     priv state: std.sync.Shared<std.sync.Mutex<PermitState>>
 }
 
 pub fn ItemPermit.items(p: ItemPermit) -> u64 { p.items }
+pub fn ItemPermit.bytes(p: ItemPermit) -> u64 { p.bytes }
 
 pub fn ItemPermit.release(move p: ItemPermit) {
-    let ItemPermit { items, state } = p
+    let ItemPermit { items, bytes, state } = p
     let to_wake = std.sync.Shared.with_mutex(state) { mut st =>
         if st.queued_items >= items {
             st.queued_items -= items
         } else {
             st.queued_items = 0
+        }
+        if st.queued_bytes >= bytes {
+            st.queued_bytes -= bytes
+        } else {
+            st.queued_bytes = 0
         }
         take_all_waiters(mut st)
     }
@@ -191,15 +246,18 @@ pub fn ItemPermit.release(move p: ItemPermit) {
 priv fn acquire_permit_shared(
     state: std.sync.Shared<std.sync.Mutex<PermitState>>
     items: u64
+    bytes: u64
     timeout_ms: u64
 ) -> ItemPermit fails { store.Error } {
     let weight = if items == 0 { 1u64 } else { items }
+    let byte_weight = if bytes == 0 { 1u64 } else { bytes }
     let immediate = std.sync.Shared.with_mutex(state) { mut st =>
         if st.closed {
             return 2u8
         }
-        if can_admit_items(st, weight) {
-            st.queued_items += weight
+        if can_admit(st, weight, byte_weight) {
+            st.queued_items = saturating_add_u64(st.queued_items, weight)
+            st.queued_bytes = saturating_add_u64(st.queued_bytes, byte_weight)
             return 1u8
         }
         0u8
@@ -210,6 +268,7 @@ priv fn acquire_permit_shared(
     if immediate == 1u8 {
         return ItemPermit {
             items: weight
+            bytes: byte_weight
             state: std.sync.Shared.share(state)
         }
     }
@@ -228,8 +287,9 @@ priv fn acquire_permit_shared(
             if st.closed {
                 return AcquireStep.Closed
             }
-            if can_admit_items(st, weight) {
-                st.queued_items += weight
+            if can_admit(st, weight, byte_weight) {
+                st.queued_items = saturating_add_u64(st.queued_items, weight)
+                st.queued_bytes = saturating_add_u64(st.queued_bytes, byte_weight)
                 return AcquireStep.Acquired
             }
             let ch = std.sync.Channel.new<u8>(1)
@@ -243,6 +303,7 @@ priv fn acquire_permit_shared(
             .Closed => fail shutting_down_error()
             .Acquired => return ItemPermit {
                 items: weight
+                bytes: byte_weight
                 state: std.sync.Shared.share(state)
             }
             .Wait { id, ch } => (id, move ch)
@@ -265,8 +326,9 @@ priv fn acquire_permit_shared(
             if st.closed {
                 return 2u8
             }
-            if can_admit_items(st, weight) {
-                st.queued_items += weight
+            if can_admit(st, weight, byte_weight) {
+                st.queued_items = saturating_add_u64(st.queued_items, weight)
+                st.queued_bytes = saturating_add_u64(st.queued_bytes, byte_weight)
                 return 1u8
             }
             0u8
@@ -278,6 +340,7 @@ priv fn acquire_permit_shared(
         if after == 1u8 {
             return ItemPermit {
                 items: weight
+                bytes: byte_weight
                 state: std.sync.Shared.share(state)
             }
         }
@@ -295,27 +358,32 @@ priv fn close_permit_state(state: std.sync.Shared<std.sync.Mutex<PermitState>>) 
     std.Vec.drain_with(move to_wake) { move w => wake_and_release_waiter(move w) }
 }
 
-// Standalone item-weighted BlockOnOverflow permit pool.
+// Standalone item- and byte-weighted BlockOnOverflow permit pool.
 pub linear struct PermitPool {
     priv state: std.sync.Shared<std.sync.Mutex<PermitState>>
 }
 
-pub fn PermitPool.new(max_queued_items: u64) -> PermitPool {
+pub fn PermitPool.new(max_queued_items: u64, max_queued_bytes: u64) -> PermitPool {
     PermitPool {
-        state: std.sync.Shared.new_mutex(new_permit_state(max_queued_items))
+        state: std.sync.Shared.new_mutex(new_permit_state(max_queued_items, max_queued_bytes))
     }
 }
 
 pub fn PermitPool.acquire(
     pool: PermitPool
     items: u64
+    bytes: u64
     timeout_ms: u64
 ) -> ItemPermit fails { store.Error } {
-    acquire_permit_shared(pool.state, items, timeout_ms)?
+    acquire_permit_shared(pool.state, items, bytes, timeout_ms)?
 }
 
 pub fn PermitPool.queued_items(pool: PermitPool) -> u64 {
     std.sync.Shared.with_mutex(pool.state) { mut st => st.queued_items }
+}
+
+pub fn PermitPool.queued_bytes(pool: PermitPool) -> u64 {
+    std.sync.Shared.with_mutex(pool.state) { mut st => st.queued_bytes }
 }
 
 pub fn PermitPool.close(move pool: PermitPool) {
@@ -358,6 +426,7 @@ pub fn PendingReply.resolve(
 pub linear struct WriteJob {
     pub batch: store.SignalBatch
     pub item_count: u64
+    pub byte_count: u64
     pub permit: ItemPermit
     pub reply: PendingReply
 }
@@ -365,12 +434,14 @@ pub linear struct WriteJob {
 pub fn WriteJob.new(
     move batch: store.SignalBatch
     item_count: u64
+    byte_count: u64
     move permit: ItemPermit
     move reply: PendingReply
 ) -> WriteJob {
     WriteJob {
         batch: move batch
         item_count: item_count
+        byte_count: byte_count
         permit: move permit
         reply: move reply
     }
@@ -458,6 +529,19 @@ pub fn Client.queued_items(c: Client) -> u64 {
     std.sync.Shared.with_mutex(c.permit_state) { mut st => st.queued_items }
 }
 
+pub fn Client.queued_bytes(c: Client) -> u64 {
+    std.sync.Shared.with_mutex(c.permit_state) { mut st => st.queued_bytes }
+}
+
+priv fn batch_approx_bytes(batch: store.SignalBatch) -> u64 {
+    let n: u64 = match batch {
+        .Traces(traces) => traces.approx_bytes()
+        .Logs(logs) => logs.approx_bytes()
+        .Metrics(metrics) => metrics.approx_bytes()
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
 priv fn count_signal_items(batch: store.SignalBatch) -> u64 {
     let n: u64 = match batch {
         .Traces(traces) => {
@@ -514,9 +598,11 @@ priv fn submit_batch(
         fail shutting_down_error()
     }
     let item_count = count_signal_items(batch)
+    let byte_count = batch_approx_bytes(batch)
     let permit = acquire_permit_shared(
         c.permit_state
         item_count
+        byte_count
         c.admit_timeout_ms
     )?
     let is_closed = std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
@@ -526,7 +612,7 @@ priv fn submit_batch(
     }
 
     let (reply, reply_ch) = PendingReply.new_pair()
-    let job = WriteJob.new(move batch, item_count, move permit, move reply)
+    let job = WriteJob.new(move batch, item_count, byte_count, move permit, move reply)
     match c.sink.send(FlusherMsg.Submit { job: move job }) {
         .Ok(_) => {}
         .Err(.Full { item }) => {
@@ -676,11 +762,13 @@ priv fn push_job(
     mut pending_batches: Vec<store.SignalBatch>
     mut pending_meta: Vec<PendingMeta>
     mut pending_items: u64
+    mut pending_bytes: u64
 ) {
-    let WriteJob { batch, item_count, permit, reply } = job
+    let WriteJob { batch, item_count, byte_count, permit, reply } = job
     pending_batches.push(move batch)
     pending_meta.push_linear(PendingMeta { permit: move permit, reply: move reply })
-    pending_items += item_count
+    pending_items = saturating_add_u64(pending_items, item_count)
+    pending_bytes = saturating_add_u64(pending_bytes, byte_count)
 }
 
 priv fn flush_pending(
@@ -689,6 +777,7 @@ priv fn flush_pending(
     mut pending_batches: Vec<store.SignalBatch>
     mut pending_meta: Vec<PendingMeta>
     mut pending_items: u64
+    mut pending_bytes: u64
 ) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
     let n_reqs = pending_batches.len()
     if n_reqs == 0 {
@@ -697,6 +786,7 @@ priv fn flush_pending(
     let (next_sess, commit_res) = store.WriterSession.write_mixed_staged(move sess, pending_batches.view_of())
     pending_batches.clear()
     pending_items = 0
+    pending_bytes = 0
 
     match commit_res {
         .Ok(report) => {
@@ -747,10 +837,12 @@ priv fn drain_ready_msgs(
     s: store.Store
     rx: std.sync.Channel<FlusherMsg>
     max_batch_items: u64
+    max_batch_bytes: u64
     mut shutting_down: bool
     mut pending_batches: Vec<store.SignalBatch>
     mut pending_meta: Vec<PendingMeta>
     mut pending_items: u64
+    mut pending_bytes: u64
     mut overflow: Vec<WriteJob>
 ) needs { duckdb_sys.DuckDb } {
     loop {
@@ -759,11 +851,15 @@ priv fn drain_ready_msgs(
         }
         match rx.try_recv() {
             .Ok(.Submit { job }) => {
-                if !pending_batches.is_empty() && (job.item_count > max_batch_items || pending_items > max_batch_items - job.item_count) {
+                let exceeds_items = job.item_count > max_batch_items
+                    || pending_items > max_batch_items - job.item_count
+                let exceeds_bytes = job.byte_count > max_batch_bytes
+                    || pending_bytes > max_batch_bytes - job.byte_count
+                if !pending_batches.is_empty() && (exceeds_items || exceeds_bytes) {
                     overflow.push_linear(move job)
                     break
                 }
-                push_job(move job, mut pending_batches, mut pending_meta, mut pending_items)
+                push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
             }
             .Ok(.Read { op }) => {
                 execute_read(s, move op)
@@ -786,18 +882,20 @@ priv fn run_flusher(
     rx: std.sync.Channel<FlusherMsg>
     move stats: FlusherStats
     max_batch_items: u64
+    max_batch_bytes: u64
 ) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
     let cur_sess = move sess
     let shutting_down: bool = false
     let pending_batches: Vec<store.SignalBatch> = []
     let pending_meta: Vec<PendingMeta> = Vec.new_linear()
     let pending_items: u64 = 0
+    let pending_bytes: u64 = 0
     let overflow: Vec<WriteJob> = Vec.new_linear()
 
     loop {
         if pending_batches.is_empty() && overflow.len() > 0 {
             match try { overflow.pop_linear()? } {
-                .Ok(ov) => push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items)
+                .Ok(ov) => push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
                 .Err(_) => {}
             }
         }
@@ -814,7 +912,7 @@ priv fn run_flusher(
             }
             match msg {
                 .Submit { job } => {
-                    push_job(move job, mut pending_batches, mut pending_meta, mut pending_items)
+                    push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
                 }
                 .Read { op } => {
                     execute_read(s, move op)
@@ -833,10 +931,12 @@ priv fn run_flusher(
             s
             rx
             max_batch_items
+            max_batch_bytes
             mut shutting_down
             mut pending_batches
             mut pending_meta
             mut pending_items
+            mut pending_bytes
             mut overflow
         )
 
@@ -846,6 +946,7 @@ priv fn run_flusher(
             mut pending_batches
             mut pending_meta
             mut pending_items
+            mut pending_bytes
         )
     }
 
@@ -853,13 +954,14 @@ priv fn run_flusher(
     while overflow.len() > 0 {
         match try { overflow.pop_linear()? } {
             .Ok(ov) => {
-                push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items)
+                push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
                 cur_sess = flush_pending(
                     move cur_sess
                     stats
                     mut pending_batches
                     mut pending_meta
                     mut pending_items
+                    mut pending_bytes
                 )
             }
             .Err(_) => break
@@ -941,7 +1043,7 @@ pub fn with_coalescer<R>(
 
     let ch = std.sync.Channel.unbounded<FlusherMsg>()
     let sink = ch.sink()
-    let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items))
+    let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items, config.max_queued_bytes))
     let commit_count = std.sync.Shared.new_atomic<u64>(0)
     let coalesced_requests = std.sync.Shared.new_atomic<u64>(0)
     let closed = std.sync.Shared.new_atomic<bool>(false)
@@ -988,7 +1090,7 @@ pub fn with_coalescer<R>(
                         commit_count: std.sync.Shared.share(commit_count)
                         coalesced_requests: std.sync.Shared.share(coalesced_requests)
                     }
-                    let done_sess = run_flusher(db, move sess, ch, move stats, config.max_batch_items)
+                    let done_sess = run_flusher(db, move sess, ch, move stats, config.max_batch_items, config.max_batch_bytes)
                     store.WriterSession.close(move done_sess)
                     match s_out.try_send(move db) {
                         .Ok(_) => {}
