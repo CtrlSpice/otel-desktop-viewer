@@ -23,14 +23,91 @@ import (
 // ErrInvalidContainer reports a malformed Eval container or Experiment header.
 var ErrInvalidContainer = errors.New("invalid eval container")
 
+// storedString holds an optional text value safe to persist because it was
+// either freshly sealed by a Redactor or scanned back from already-redacted
+// DuckDB storage in loadStoredExperimentState.
+type storedString struct {
+	redacted redaction.RedactedString
+	fromDB   string
+	isFromDB bool
+}
+
+func storedFromRedacted(rs *redaction.RedactedString) *storedString {
+	if rs == nil {
+		return nil
+	}
+	return &storedString{redacted: *rs}
+}
+
+func scanStoredOptStr(v driver.Value) *storedString {
+	if s, ok := v.(string); ok {
+		return &storedString{fromDB: s, isFromDB: true}
+	}
+	return nil
+}
+
+func (s *storedString) value() (string, error) {
+	if s == nil {
+		return "", redaction.ErrUnsealedPayload
+	}
+	if s.isFromDB {
+		return s.fromDB, nil
+	}
+	return s.redacted.Value()
+}
+
+// stepLink holds a step parent or turn reference that is either a canonical
+// UUID, a freshly sealed RedactedString, or a string extracted directly from
+// an already-sealed RedactedValue.
+type stepLink struct {
+	uuidVal       duckdb.UUID
+	isUUID        bool
+	redacted      redaction.RedactedString
+	fromSealedVal string
+	isFromVal     bool
+}
+
+func stepLinkFromUUID(id duckdb.UUID) *stepLink {
+	return &stepLink{uuidVal: id, isUUID: true}
+}
+
+func stepLinkFromRedacted(rs *redaction.RedactedString) *stepLink {
+	if rs == nil {
+		return nil
+	}
+	return &stepLink{redacted: *rs}
+}
+
+func (l *stepLink) value() (string, error) {
+	if l == nil {
+		return "", redaction.ErrUnsealedPayload
+	}
+	if l.isUUID {
+		return ingest.FormatUUID(l.uuidVal), nil
+	}
+	if l.isFromVal {
+		return l.fromSealedVal, nil
+	}
+	return l.redacted.Value()
+}
+
+type redactedCaseInput struct {
+	sourceCaseID *redaction.RedactedString
+	ordinal      *uint64
+	name         *redaction.RedactedString
+	input        RedactedValue
+	target       RedactedValue
+	metadata     RedactedValue
+}
+
 type preparedGrade struct {
 	id                duckdb.UUID
-	sourceGradeID     *string
-	name              *string
-	grader            *string
+	sourceGradeID     *storedString
+	name              *storedString
+	grader            *storedString
 	passed            *bool
 	score             *float64
-	explanation       *string
+	explanation       *storedString
 	traceID           *duckdb.UUID
 	spanID            *uint64
 	observedTimestamp *uint64
@@ -40,18 +117,18 @@ type preparedGrade struct {
 
 type preparedStep struct {
 	id                duckdb.UUID
-	sourceStepID      *string
-	parentStepID      *string
-	turnStepID        *string
+	sourceStepID      *redaction.RedactedString
+	parentStepID      *stepLink
+	turnStepID        *stepLink
 	sourceKey         string
 	localKey          string
 	parentLocalKey    string
 	turnLocalKey      string
 	ordinal           *uint64
-	kind              *string
-	name              *string
-	status            *string
-	errorMessage      *string
+	kind              *redaction.RedactedString
+	name              *redaction.RedactedString
+	status            *redaction.RedactedString
+	errorMessage      *redaction.RedactedString
 	inputBytes        []byte
 	outputBytes       []byte
 	observedTimestamp *uint64
@@ -64,7 +141,7 @@ type preparedStep struct {
 	reasoningTokens   *uint64
 	totalTokens       *uint64
 	cost              *float64
-	costCurrency      *string
+	costCurrency      *redaction.RedactedString
 	traceID           *duckdb.UUID
 	spanID            *uint64
 	extrasBytes       []byte
@@ -73,9 +150,9 @@ type preparedStep struct {
 
 type preparedCase struct {
 	id            duckdb.UUID
-	sourceCaseID  *string
+	sourceCaseID  *storedString
 	ordinal       *uint64
-	name          *string
+	name          *storedString
 	inputBytes    []byte
 	targetBytes   []byte
 	metadataBytes []byte
@@ -86,11 +163,11 @@ type preparedResult struct {
 	id                duckdb.UUID
 	caseItem          preparedCase
 	caseID            duckdb.UUID
-	sourceResultID    *string
+	sourceResultID    *redaction.RedactedString
 	repeatIndex       *uint64
 	ordinal           *uint64
-	status            *string
-	errorMessage      *string
+	status            *redaction.RedactedString
+	errorMessage      *redaction.RedactedString
 	outputBytes       []byte
 	observedTimestamp *uint64
 	explicitObserved  bool
@@ -101,7 +178,7 @@ type preparedResult struct {
 	outputTokens      *uint64
 	totalTokens       *uint64
 	cost              *float64
-	costCurrency      *string
+	costCurrency      *redaction.RedactedString
 	traceID           *duckdb.UUID
 	spanID            *uint64
 	extrasBytes       []byte
@@ -112,14 +189,14 @@ type preparedResult struct {
 
 type preparedExperiment struct {
 	id                duckdb.UUID
-	evaluation        string
-	name              string
-	source            string
-	sourceEvalID      *string
-	sourcePath        *string
-	model             *string
-	agent             *string
-	promptVariant     *string
+	evaluation        redaction.RedactedString
+	name              redaction.RedactedString
+	source            redaction.RedactedString
+	sourceEvalID      *redaction.RedactedString
+	sourcePath        *storedString
+	model             *redaction.RedactedString
+	agent             *redaction.RedactedString
+	promptVariant     *redaction.RedactedString
 	configBytes       []byte
 	metadataBytes     []byte
 	observedTimestamp uint64
@@ -130,7 +207,7 @@ type preparedExperiment struct {
 	outputTokens      *uint64
 	totalTokens       *uint64
 	cost              *float64
-	costCurrency      *string
+	costCurrency      *storedString
 	traceID           *duckdb.UUID
 	spanID            *uint64
 	summaryGrades     []preparedGrade
@@ -236,16 +313,15 @@ func RecordContainerFailure(ctx context.Context, st *store.Store, count int) err
 // faulty Result rows via BisectingWrite, prunes superseded batches, and indexes search_owners atomically.
 func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatch, redactor *redaction.Redactor) (IngestOutcome, error) {
 	if redactor == nil {
-		var err error
-		redactor, err = redaction.Default()
-		if err != nil {
-			return IngestOutcome{}, fmt.Errorf("load default redactor: %w", err)
-		}
+		return IngestOutcome{}, redaction.ErrNilRedactor
 	}
 
 	defaultNow := uint64(time.Now().UnixNano())
 	exp, results, skip, err := prepareBatch(batch, redactor, defaultNow)
 	if err != nil {
+		if errors.Is(err, redaction.ErrNilRedactor) || errors.Is(err, redaction.ErrUnsealedPayload) {
+			return IngestOutcome{}, err
+		}
 		return IngestOutcome{}, errors.Join(err, RecordContainerFailure(ctx, st, 1))
 	}
 
@@ -347,6 +423,9 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						}
 						recordID := duckdb.UUID(uuid.New())
 						if err := insertEvalRecord(ctx, conn, exp, recordID, chunkCases, chunk); err != nil {
+							if errors.Is(err, redaction.ErrUnsealedPayload) {
+								return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							}
 							return err
 						}
 						intervalRecords++
@@ -375,6 +454,9 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						}
 					}
 					if err := insertEvalSteps(ctx, conn, exp.id, slice); err != nil {
+						if errors.Is(err, redaction.ErrUnsealedPayload) {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						}
 						return err
 					}
 					if _, err := exec.ExecContext(ctx, stripSupersededElementsSQL, expUUID); err != nil {
@@ -545,16 +627,28 @@ func uniqueCasesForResults(results []preparedResult) []preparedCase {
 }
 
 func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint64) (*preparedExperiment, []preparedResult, map[int]error, error) {
-	evaluation := strings.TrimSpace(r.String(batch.Evaluation))
-	source := strings.TrimSpace(r.String(batch.Source))
-	if evaluation == "" {
+	if r == nil {
+		return nil, nil, nil, redaction.ErrNilRedactor
+	}
+	evaluation, evalEmpty, err := sealTrimmedString(r, batch.Evaluation)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if evalEmpty {
 		return nil, nil, nil, fmt.Errorf("%w: evaluation name is required", ErrInvalidContainer)
 	}
-	if source == "" {
+	source, sourceEmpty, err := sealTrimmedString(r, batch.Source)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if sourceEmpty {
 		return nil, nil, nil, fmt.Errorf("%w: source is required", ErrInvalidContainer)
 	}
-	name := strings.TrimSpace(r.String(batch.Name))
-	if name == "" {
+	name, nameEmpty, err := sealTrimmedString(r, batch.Name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if nameEmpty {
 		name = evaluation
 	}
 
@@ -565,12 +659,30 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		rawName = rawEvaluation
 	}
 
-	sourceEvalID := redactOptStr(r, batch.SourceEvalID)
-	sourcePath := redactOptStr(r, batch.SourcePath)
-	model := redactOptStr(r, batch.Model)
-	agent := redactOptStr(r, batch.Agent)
-	promptVariant := redactOptStr(r, batch.PromptVariant)
-	costCurrency := redactOptStr(r, batch.CostCurrency)
+	sourceEvalID, err := r.SealOptString(batch.SourceEvalID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sourcePathSealed, err := r.SealOptString(batch.SourcePath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	model, err := r.SealOptString(batch.Model)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	agent, err := r.SealOptString(batch.Agent)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	promptVariant, err := r.SealOptString(batch.PromptVariant)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	costCurrencySealed, err := r.SealOptString(batch.CostCurrency)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	if err := validateOptFinite("experiment cost", batch.Cost); err != nil {
 		return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
@@ -584,14 +696,26 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
 
-	cfgVal := batch.Config.Redact(r)
+	cfgVal, err := batch.Config.Redact(r)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	cfgBytes, err := cfgVal.EncodeVariant()
 	if err != nil {
+		if errors.Is(err, redaction.ErrUnsealedPayload) {
+			return nil, nil, nil, err
+		}
 		return nil, nil, nil, fmt.Errorf("%w: experiment config: %w", ErrInvalidContainer, err)
 	}
-	metaVal := batch.Metadata.Redact(r)
+	metaVal, err := batch.Metadata.Redact(r)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	metaBytes, err := metaVal.EncodeVariant()
 	if err != nil {
+		if errors.Is(err, redaction.ErrUnsealedPayload) {
+			return nil, nil, nil, err
+		}
 		return nil, nil, nil, fmt.Errorf("%w: experiment metadata: %w", ErrInvalidContainer, err)
 	}
 
@@ -610,6 +734,9 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 			return SummaryGradeID(expID, src, gName, grader, uint64(i))
 		})
 		if gErr != nil {
+			if errors.Is(gErr, redaction.ErrNilRedactor) || errors.Is(gErr, redaction.ErrUnsealedPayload) {
+				return nil, nil, nil, gErr
+			}
 			return nil, nil, nil, fmt.Errorf("%w: summary_grades[%d]: %w", ErrInvalidContainer, i, gErr)
 		}
 		rawSummaryGrades = append(rawSummaryGrades, pg)
@@ -618,15 +745,18 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 
 	// Build one canonical Case definition per CaseID across batch.Cases and surviving
 	// valid Results so rejected or superseded Result rows never mutate shared Cases.
-	canonicalInputs := map[duckdb.UUID]CaseInput{}
+	canonicalInputs := map[duckdb.UUID]redactedCaseInput{}
 	plannedOrder := make([]duckdb.UUID, 0, len(batch.Cases))
 	seenPlanned := map[duckdb.UUID]bool{}
 	for i, c := range batch.Cases {
 		cid, redacted, cErr := redactAndIdentifyCase(r, c)
 		if cErr != nil {
+			if errors.Is(cErr, redaction.ErrNilRedactor) || errors.Is(cErr, redaction.ErrUnsealedPayload) {
+				return nil, nil, nil, cErr
+			}
 			return nil, nil, nil, fmt.Errorf("%w: cases[%d]: %w", ErrInvalidContainer, i, cErr)
 		}
-		canonicalInputs[cid] = mergeCaseInput(canonicalInputs[cid], redacted)
+		canonicalInputs[cid] = mergeRedactedCaseInput(canonicalInputs[cid], redacted)
 		if !seenPlanned[cid] {
 			seenPlanned[cid] = true
 			plannedOrder = append(plannedOrder, cid)
@@ -634,7 +764,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 	}
 
 	rawResults := make([]preparedResult, len(batch.Results))
-	rawCases := make([]CaseInput, len(batch.Results))
+	rawCases := make([]redactedCaseInput, len(batch.Results))
 	rawSkip := map[int]error{}
 	for i, item := range batch.Results {
 		if item.RowError != nil {
@@ -643,12 +773,18 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		}
 		cid, redactedCase, cErr := redactAndIdentifyCase(r, item.Case)
 		if cErr != nil {
+			if errors.Is(cErr, redaction.ErrNilRedactor) || errors.Is(cErr, redaction.ErrUnsealedPayload) {
+				return nil, nil, nil, cErr
+			}
 			rawSkip[i] = cErr
 			continue
 		}
 		caseRef := "experiment:case:" + rootKey + ":" + ingest.FormatUUID(cid)
 		pr, rErr := prepareResult(r, expID, observed, cid, caseRef, item)
 		if rErr != nil {
+			if errors.Is(rErr, redaction.ErrNilRedactor) || errors.Is(rErr, redaction.ErrUnsealedPayload) {
+				return nil, nil, nil, rErr
+			}
 			rawSkip[i] = rErr
 			continue
 		}
@@ -676,7 +812,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		if lastValidIndex[pr.id] != i {
 			continue
 		}
-		canonicalInputs[pr.caseID] = mergeCaseInput(canonicalInputs[pr.caseID], rawCases[i])
+		canonicalInputs[pr.caseID] = mergeRedactedCaseInput(canonicalInputs[pr.caseID], rawCases[i])
 		results = append(results, pr)
 	}
 
@@ -684,6 +820,9 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 	for cid, merged := range canonicalInputs {
 		pc, cErr := buildPreparedCase(expID, expRef, cid, merged)
 		if cErr != nil {
+			if errors.Is(cErr, redaction.ErrUnsealedPayload) {
+				return nil, nil, nil, cErr
+			}
 			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, cErr)
 		}
 		canonicalCases[cid] = pc
@@ -706,7 +845,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		name:              name,
 		source:            source,
 		sourceEvalID:      sourceEvalID,
-		sourcePath:        sourcePath,
+		sourcePath:        storedFromRedacted(sourcePathSealed),
 		model:             model,
 		agent:             agent,
 		promptVariant:     promptVariant,
@@ -720,7 +859,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 		outputTokens:      cloneOpt(batch.OutputTokens),
 		totalTokens:       cloneOpt(batch.TotalTokens),
 		cost:              cloneOpt(batch.Cost),
-		costCurrency:      costCurrency,
+		costCurrency:      storedFromRedacted(costCurrencySealed),
 		traceID:           traceID,
 		spanID:            spanID,
 		summaryGrades:     summaryGrades,
@@ -728,6 +867,9 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 	}
 	expObj, err := buildExperimentSearchObj(exp)
 	if err != nil {
+		if errors.Is(err, redaction.ErrUnsealedPayload) {
+			return nil, nil, nil, err
+		}
 		return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
 	exp.searchObj = expObj
@@ -743,14 +885,30 @@ func buildExperimentSearchObj(exp *preparedExperiment) (searchindex.Object, erro
 		RootKey:   rootKey,
 		RecordKey: rootKey,
 	}
-	addStrEntry(&expObj, "evaluation", exp.evaluation)
-	addStrEntry(&expObj, "name", exp.name)
-	addStrEntry(&expObj, "source", exp.source)
-	addOptStrEntry(&expObj, "source_eval_id", exp.sourceEvalID)
-	addOptStrEntry(&expObj, "source_path", exp.sourcePath)
-	addOptStrEntry(&expObj, "model", exp.model)
-	addOptStrEntry(&expObj, "agent", exp.agent)
-	addOptStrEntry(&expObj, "prompt_variant", exp.promptVariant)
+	if err := addStrEntry(&expObj, "evaluation", exp.evaluation); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addStrEntry(&expObj, "name", exp.name); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addStrEntry(&expObj, "source", exp.source); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStrEntry(&expObj, "source_eval_id", exp.sourceEvalID); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStoredStrEntry(&expObj, "source_path", exp.sourcePath); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStrEntry(&expObj, "model", exp.model); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStrEntry(&expObj, "agent", exp.agent); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStrEntry(&expObj, "prompt_variant", exp.promptVariant); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptU64Entry(&expObj, "observed_timestamp", &exp.observedTimestamp)
 	addOptU64Entry(&expObj, "start_time", exp.startTime)
 	addOptU64Entry(&expObj, "end_time", exp.endTime)
@@ -759,7 +917,9 @@ func buildExperimentSearchObj(exp *preparedExperiment) (searchindex.Object, erro
 	addOptU64Entry(&expObj, "output_tokens", exp.outputTokens)
 	addOptU64Entry(&expObj, "total_tokens", exp.totalTokens)
 	addOptF64Entry(&expObj, "cost", exp.cost)
-	addOptStrEntry(&expObj, "cost_currency", exp.costCurrency)
+	if err := addOptStoredStrEntry(&expObj, "cost_currency", exp.costCurrency); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptUUIDEntry(&expObj, "trace_id", exp.traceID)
 	addOptU64Entry(&expObj, "span_id", exp.spanID)
 	if exp.configBytes != nil {
@@ -775,60 +935,83 @@ func buildExperimentSearchObj(exp *preparedExperiment) (searchindex.Object, erro
 	return expObj, nil
 }
 
-func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, CaseInput, error) {
+func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, redactedCaseInput, error) {
+	if r == nil {
+		return duckdb.UUID{}, redactedCaseInput{}, redaction.ErrNilRedactor
+	}
 	if err := c.Metadata.Validate(); err != nil {
-		return duckdb.UUID{}, CaseInput{}, fmt.Errorf("case metadata: %w", err)
+		return duckdb.UUID{}, redactedCaseInput{}, fmt.Errorf("case metadata: %w", err)
 	}
 	id, err := CaseID(c.SourceCaseID, c.Input, c.Target)
 	if err != nil {
-		return duckdb.UUID{}, CaseInput{}, err
+		return duckdb.UUID{}, redactedCaseInput{}, err
 	}
-	redacted := CaseInput{
-		SourceCaseID: CleanOptionalID(redactOptStr(r, c.SourceCaseID)),
-		Ordinal:      cloneOpt(c.Ordinal),
-		Name:         redactOptStr(r, c.Name),
-		Input:        c.Input.Redact(r),
-		Target:       c.Target.Redact(r),
-		Metadata:     c.Metadata.Redact(r),
+	sourceCaseID, err := sealCleanOptionalID(r, c.SourceCaseID)
+	if err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	name, err := r.SealOptString(c.Name)
+	if err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	inVal, err := c.Input.Redact(r)
+	if err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	targetVal, err := c.Target.Redact(r)
+	if err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	metaVal, err := c.Metadata.Redact(r)
+	if err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	redacted := redactedCaseInput{
+		sourceCaseID: sourceCaseID,
+		ordinal:      cloneOpt(c.Ordinal),
+		name:         name,
+		input:        inVal,
+		target:       targetVal,
+		metadata:     metaVal,
 	}
 	return id, redacted, nil
 }
 
-func mergeCaseInput(base, incoming CaseInput) CaseInput {
+func mergeRedactedCaseInput(base, incoming redactedCaseInput) redactedCaseInput {
 	out := incoming
-	if out.SourceCaseID == nil {
-		out.SourceCaseID = base.SourceCaseID
+	if out.sourceCaseID == nil {
+		out.sourceCaseID = base.sourceCaseID
 	}
-	if out.Ordinal == nil {
-		out.Ordinal = base.Ordinal
+	if out.ordinal == nil {
+		out.ordinal = base.ordinal
 	}
-	if out.Name == nil {
-		out.Name = base.Name
+	if out.name == nil {
+		out.name = base.name
 	}
-	if !out.Metadata.IsRecorded() && base.Metadata.IsRecorded() {
-		out.Metadata = base.Metadata
+	if !out.metadata.IsRecorded() && base.metadata.IsRecorded() {
+		out.metadata = base.metadata
 	}
 	return out
 }
 
-func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c CaseInput) (preparedCase, error) {
-	inBytes, err := c.Input.EncodeVariant()
+func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c redactedCaseInput) (preparedCase, error) {
+	inBytes, err := c.input.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case input: %w", err)
 	}
-	targetBytes, err := c.Target.EncodeVariant()
+	targetBytes, err := c.target.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case target: %w", err)
 	}
-	metaBytes, err := c.Metadata.EncodeVariant()
+	metaBytes, err := c.metadata.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case metadata: %w", err)
 	}
 	pc := preparedCase{
 		id:            id,
-		sourceCaseID:  c.SourceCaseID,
-		ordinal:       c.Ordinal,
-		name:          c.Name,
+		sourceCaseID:  storedFromRedacted(c.sourceCaseID),
+		ordinal:       c.ordinal,
+		name:          storedFromRedacted(c.name),
 		inputBytes:    inBytes,
 		targetBytes:   targetBytes,
 		metadataBytes: metaBytes,
@@ -852,9 +1035,13 @@ func buildCaseSearchObj(expID duckdb.UUID, expRef string, c preparedCase) (searc
 		RecordKey: recKey,
 		ParentRef: expRef,
 	}
-	addOptStrEntry(&obj, "source_case_id", c.sourceCaseID)
+	if err := addOptStoredStrEntry(&obj, "source_case_id", c.sourceCaseID); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptU64Entry(&obj, "ordinal", c.ordinal)
-	addOptStrEntry(&obj, "name", c.name)
+	if err := addOptStoredStrEntry(&obj, "name", c.name); err != nil {
+		return searchindex.Object{}, err
+	}
 	if c.inputBytes != nil {
 		if err := obj.AddNativeDocument("input", c.inputBytes); err != nil {
 			return searchindex.Object{}, err
@@ -874,6 +1061,9 @@ func buildCaseSearchObj(expID duckdb.UUID, expRef string, c preparedCase) (searc
 }
 
 func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, caseID duckdb.UUID, caseRef string, item ResultInput) (preparedResult, error) {
+	if r == nil {
+		return preparedResult{}, redaction.ErrNilRedactor
+	}
 	if err := validateOptFinite("result cost", item.Cost); err != nil {
 		return preparedResult{}, err
 	}
@@ -887,16 +1077,34 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 	}
 
 	resID := ResultID(expID, item.SourceResultID, caseID, item.RepeatIndex)
-	sourceResultID := redactOptStr(r, item.SourceResultID)
-	status := redactOptStr(r, item.Status)
-	errMsg := redactOptStr(r, item.ErrorMessage)
-	costCurrency := redactOptStr(r, item.CostCurrency)
-	outVal := item.Output.Redact(r)
+	sourceResultID, err := r.SealOptString(item.SourceResultID)
+	if err != nil {
+		return preparedResult{}, err
+	}
+	status, err := r.SealOptString(item.Status)
+	if err != nil {
+		return preparedResult{}, err
+	}
+	errMsg, err := r.SealOptString(item.ErrorMessage)
+	if err != nil {
+		return preparedResult{}, err
+	}
+	costCurrency, err := r.SealOptString(item.CostCurrency)
+	if err != nil {
+		return preparedResult{}, err
+	}
+	outVal, err := item.Output.Redact(r)
+	if err != nil {
+		return preparedResult{}, err
+	}
 	outBytes, err := outVal.EncodeVariant()
 	if err != nil {
 		return preparedResult{}, fmt.Errorf("result output: %w", err)
 	}
-	extrasVal := item.Extras.Redact(r)
+	extrasVal, err := item.Extras.Redact(r)
+	if err != nil {
+		return preparedResult{}, err
+	}
 	extrasBytes, err := extrasVal.EncodeVariant()
 	if err != nil {
 		return preparedResult{}, fmt.Errorf("result extras: %w", err)
@@ -934,7 +1142,9 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		rawSteps = append(rawSteps, ps)
 	}
 	steps := dedupByID(rawSteps, func(s preparedStep) duckdb.UUID { return s.id })
-	resolveStepLinks(steps)
+	if err := resolveStepLinks(steps); err != nil {
+		return preparedResult{}, err
+	}
 
 	pr := preparedResult{
 		id:                resID,
@@ -979,12 +1189,18 @@ func buildResultSearchObj(rootKey, caseRef string, r preparedResult) (searchinde
 		RecordKey: resKey,
 		ParentRef: caseRef,
 	}
-	addStrEntry(&obj, "case_id", ingest.FormatUUID(r.caseID))
-	addOptStrEntry(&obj, "source_result_id", r.sourceResultID)
+	addUUIDEntry(&obj, "case_id", r.caseID)
+	if err := addOptStrEntry(&obj, "source_result_id", r.sourceResultID); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptU64Entry(&obj, "repeat_index", r.repeatIndex)
 	addOptU64Entry(&obj, "ordinal", r.ordinal)
-	addOptStrEntry(&obj, "status", r.status)
-	addOptStrEntry(&obj, "error_message", r.errorMessage)
+	if err := addOptStrEntry(&obj, "status", r.status); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStrEntry(&obj, "error_message", r.errorMessage); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptU64Entry(&obj, "observed_timestamp", r.observedTimestamp)
 	addOptU64Entry(&obj, "start_time", r.startTime)
 	addOptU64Entry(&obj, "end_time", r.endTime)
@@ -993,7 +1209,9 @@ func buildResultSearchObj(rootKey, caseRef string, r preparedResult) (searchinde
 	addOptU64Entry(&obj, "output_tokens", r.outputTokens)
 	addOptU64Entry(&obj, "total_tokens", r.totalTokens)
 	addOptF64Entry(&obj, "cost", r.cost)
-	addOptStrEntry(&obj, "cost_currency", r.costCurrency)
+	if err := addOptStrEntry(&obj, "cost_currency", r.costCurrency); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptUUIDEntry(&obj, "trace_id", r.traceID)
 	addOptU64Entry(&obj, "span_id", r.spanID)
 	if r.outputBytes != nil {
@@ -1201,6 +1419,9 @@ func prepareGrade(
 	g GradeInput,
 	idFn func(src, name, grader *string) duckdb.UUID,
 ) (preparedGrade, error) {
+	if r == nil {
+		return preparedGrade{}, redaction.ErrNilRedactor
+	}
 	if err := validateOptFinite("grade score", g.Score); err != nil {
 		return preparedGrade{}, err
 	}
@@ -1213,11 +1434,26 @@ func prepareGrade(
 		return preparedGrade{}, err
 	}
 	id := idFn(g.SourceGradeID, g.Name, g.Grader)
-	src := redactOptStr(r, g.SourceGradeID)
-	name := redactOptStr(r, g.Name)
-	grader := redactOptStr(r, g.Grader)
-	explanation := redactOptStr(r, g.Explanation)
-	extrasVal := g.Extras.Redact(r)
+	src, err := r.SealOptString(g.SourceGradeID)
+	if err != nil {
+		return preparedGrade{}, err
+	}
+	name, err := r.SealOptString(g.Name)
+	if err != nil {
+		return preparedGrade{}, err
+	}
+	grader, err := r.SealOptString(g.Grader)
+	if err != nil {
+		return preparedGrade{}, err
+	}
+	explanation, err := r.SealOptString(g.Explanation)
+	if err != nil {
+		return preparedGrade{}, err
+	}
+	extrasVal, err := g.Extras.Redact(r)
+	if err != nil {
+		return preparedGrade{}, err
+	}
 	extrasBytes, err := extrasVal.EncodeVariant()
 	if err != nil {
 		return preparedGrade{}, fmt.Errorf("grade extras: %w", err)
@@ -1225,12 +1461,12 @@ func prepareGrade(
 
 	pg := preparedGrade{
 		id:                id,
-		sourceGradeID:     src,
-		name:              name,
-		grader:            grader,
+		sourceGradeID:     storedFromRedacted(src),
+		name:              storedFromRedacted(name),
+		grader:            storedFromRedacted(grader),
 		passed:            cloneOpt(g.Passed),
 		score:             cloneOpt(g.Score),
-		explanation:       explanation,
+		explanation:       storedFromRedacted(explanation),
 		traceID:           traceID,
 		spanID:            spanID,
 		observedTimestamp: cloneOpt(g.ObservedTimestamp),
@@ -1254,12 +1490,20 @@ func buildGradeSearchObj(rootKey, parentRef string, g preparedGrade) (searchinde
 		RecordKey: recKey,
 		ParentRef: parentRef,
 	}
-	addOptStrEntry(&obj, "source_grade_id", g.sourceGradeID)
-	addOptStrEntry(&obj, "name", g.name)
-	addOptStrEntry(&obj, "grader", g.grader)
+	if err := addOptStoredStrEntry(&obj, "source_grade_id", g.sourceGradeID); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStoredStrEntry(&obj, "name", g.name); err != nil {
+		return searchindex.Object{}, err
+	}
+	if err := addOptStoredStrEntry(&obj, "grader", g.grader); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptBoolEntry(&obj, "passed", g.passed)
 	addOptF64Entry(&obj, "score", g.score)
-	addOptStrEntry(&obj, "explanation", g.explanation)
+	if err := addOptStoredStrEntry(&obj, "explanation", g.explanation); err != nil {
+		return searchindex.Object{}, err
+	}
 	addOptUUIDEntry(&obj, "trace_id", g.traceID)
 	addOptU64Entry(&obj, "span_id", g.spanID)
 	addOptU64Entry(&obj, "observed_timestamp", g.observedTimestamp)
@@ -1291,93 +1535,142 @@ func extractOptU64FromMap(entries map[string]Value, keys ...string) *uint64 {
 	return nil
 }
 
-func extractStringFieldFromMap(entries map[string]Value, keys ...string) *string {
+func extractStepLinkFromExtras(extras RedactedValue, keys ...string) (*stepLink, error) {
+	if !extras.sealed {
+		return nil, redaction.ErrUnsealedPayload
+	}
+	if extras.val.kind != KindMap || len(extras.val.obj) == 0 {
+		return nil, nil
+	}
 	for _, key := range keys {
-		if v, ok := entries[key]; ok && v.kind == KindString {
+		if v, ok := extras.val.obj[key]; ok && v.kind == KindString {
 			if cleaned := CleanOptionalID(&v.str); cleaned != nil {
-				return cleaned
+				return &stepLink{fromSealedVal: *cleaned, isFromVal: true}, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-func extractStepScalarExtras(extras Value) (*string, *string, *uint64, *uint64) {
-	if extras.kind != KindMap || len(extras.obj) == 0 {
-		return nil, nil, nil, nil
+func extractStepScalarExtras(extras RedactedValue) (*stepLink, *stepLink, *uint64, *uint64, error) {
+	if !extras.sealed {
+		return nil, nil, nil, nil, redaction.ErrUnsealedPayload
 	}
-	parentStepID := extractStringFieldFromMap(extras.obj, "parent_step_id", "parentStepID", "parent_id", "parentId")
-	turnStepID := extractStringFieldFromMap(extras.obj, "turn_step_id", "turnStepID", "model_step_id", "modelStepID")
-	cacheTokens := extractOptU64FromMap(extras.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
-	reasoningTokens := extractOptU64FromMap(extras.obj, "reasoning_tokens")
-	return parentStepID, turnStepID, cacheTokens, reasoningTokens
+	if extras.val.kind != KindMap || len(extras.val.obj) == 0 {
+		return nil, nil, nil, nil, nil
+	}
+	parentStepID, err := extractStepLinkFromExtras(extras, "parent_step_id", "parentStepID", "parent_id", "parentId")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	turnStepID, err := extractStepLinkFromExtras(extras, "turn_step_id", "turnStepID", "model_step_id", "modelStepID")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	cacheTokens := extractOptU64FromMap(extras.val.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
+	reasoningTokens := extractOptU64FromMap(extras.val.obj, "reasoning_tokens")
+	return parentStepID, turnStepID, cacheTokens, reasoningTokens, nil
 }
 
-func resolveStepLinks(steps []preparedStep) {
+func resolveStepLinks(steps []preparedStep) error {
 	if len(steps) == 0 {
-		return
+		return nil
 	}
-	byUUID := make(map[string]string, len(steps))
+	byUUID := make(map[string]duckdb.UUID, len(steps))
 	idxByUUID := make(map[string]int, len(steps))
-	bySource := make(map[string]string, len(steps))
-	byLocal := make(map[string]string, len(steps))
+	bySource := make(map[string]duckdb.UUID, len(steps))
+	byLocal := make(map[string]duckdb.UUID, len(steps))
 	for i, st := range steps {
 		canon := ingest.FormatUUID(st.id)
-		byUUID[canon] = canon
+		byUUID[canon] = st.id
 		idxByUUID[canon] = i
 		if st.sourceKey != "" {
 			if _, exists := bySource[st.sourceKey]; !exists {
-				bySource[st.sourceKey] = canon
+				bySource[st.sourceKey] = st.id
 			}
 		}
 		if st.localKey != "" {
 			if _, exists := byLocal[st.localKey]; !exists {
-				byLocal[st.localKey] = canon
+				byLocal[st.localKey] = st.id
 			}
 		}
 	}
-	resolveRef := func(explicit *string, localKey, selfID, sourceKey string) *string {
-		var resolved *string
+	resolveRef := func(explicit *stepLink, localKey, selfID, sourceKey string) (*stepLink, error) {
+		var resolved *stepLink
 		if explicit != nil {
-			raw := strings.TrimSpace(*explicit)
-			if raw != "" {
-				if parsed, err := uuid.Parse(raw); err == nil {
-					cand := ingest.FormatUUID(duckdb.UUID(parsed))
-					if target, ok := byUUID[cand]; ok {
-						t := target
-						resolved = &t
-					} else {
-						kept := cand
-						resolved = &kept
-					}
-				} else if target, ok := bySource[raw]; ok {
-					t := target
-					resolved = &t
-				} else if target, ok := byLocal[raw]; ok {
-					t := target
-					resolved = &t
+			if explicit.isUUID {
+				cand := ingest.FormatUUID(explicit.uuidVal)
+				if target, ok := byUUID[cand]; ok {
+					resolved = stepLinkFromUUID(target)
 				} else {
-					kept := raw
-					resolved = &kept
+					resolved = stepLinkFromUUID(explicit.uuidVal)
+				}
+			} else {
+				var raw string
+				var keptFallback *stepLink
+				if explicit.isFromVal {
+					raw = strings.TrimSpace(explicit.fromSealedVal)
+					keptFallback = &stepLink{fromSealedVal: raw, isFromVal: true}
+				} else {
+					trimmed, err := explicit.redacted.TrimSpace()
+					if err != nil {
+						return nil, err
+					}
+					var errVal error
+					raw, errVal = trimmed.Value()
+					if errVal != nil {
+						return nil, errVal
+					}
+					keptFallback = stepLinkFromRedacted(&trimmed)
+				}
+				if raw != "" {
+					if parsed, err := uuid.Parse(raw); err == nil {
+						candID := duckdb.UUID(parsed)
+						cand := ingest.FormatUUID(candID)
+						if target, ok := byUUID[cand]; ok {
+							resolved = stepLinkFromUUID(target)
+						} else {
+							resolved = stepLinkFromUUID(candID)
+						}
+					} else if target, ok := bySource[raw]; ok {
+						resolved = stepLinkFromUUID(target)
+					} else if target, ok := byLocal[raw]; ok {
+						resolved = stepLinkFromUUID(target)
+					} else {
+						resolved = keptFallback
+					}
 				}
 			}
 		} else if localKey != "" {
 			if target, ok := byLocal[localKey]; ok {
-				t := target
-				resolved = &t
+				resolved = stepLinkFromUUID(target)
 			}
 		}
-		if resolved != nil && (*resolved == selfID || (sourceKey != "" && *resolved == sourceKey)) {
-			resolved = nil
+		if resolved != nil {
+			val, err := resolved.value()
+			if err != nil {
+				return nil, err
+			}
+			if val == selfID || (sourceKey != "" && val == sourceKey) {
+				resolved = nil
+			}
 		}
-		return resolved
+		return resolved, nil
 	}
 
 	// Pass 1: resolve explicit or mapper-local parent and turn references to canonical UUIDs.
 	for i := range steps {
 		selfID := ingest.FormatUUID(steps[i].id)
-		steps[i].parentStepID = resolveRef(steps[i].parentStepID, steps[i].parentLocalKey, selfID, steps[i].sourceKey)
-		steps[i].turnStepID = resolveRef(steps[i].turnStepID, steps[i].turnLocalKey, selfID, steps[i].sourceKey)
+		parent, err := resolveRef(steps[i].parentStepID, steps[i].parentLocalKey, selfID, steps[i].sourceKey)
+		if err != nil {
+			return err
+		}
+		turn, err := resolveRef(steps[i].turnStepID, steps[i].turnLocalKey, selfID, steps[i].sourceKey)
+		if err != nil {
+			return err
+		}
+		steps[i].parentStepID = parent
+		steps[i].turnStepID = turn
 	}
 
 	// Pass 2: normalize external or legacy tool/observation steps whose parent_step_id points to a model step.
@@ -1385,22 +1678,39 @@ func resolveStepLinks(steps []preparedStep) {
 		if steps[i].turnStepID != nil || steps[i].parentStepID == nil {
 			continue
 		}
-		stepKind := strings.ToLower(derefTrim(steps[i].kind))
+		stepKind, err := derefTrimRedacted(steps[i].kind)
+		if err != nil {
+			return err
+		}
+		stepKind = strings.ToLower(stepKind)
 		if stepKind != "tool" && stepKind != "observation" {
 			continue
 		}
-		targetIdx, ok := idxByUUID[*steps[i].parentStepID]
+		parentVal, err := steps[i].parentStepID.value()
+		if err != nil {
+			return err
+		}
+		targetIdx, ok := idxByUUID[parentVal]
 		if !ok || targetIdx == i {
 			continue
 		}
-		if strings.ToLower(derefTrim(steps[targetIdx].kind)) != "model" {
+		targetKind, err := derefTrimRedacted(steps[targetIdx].kind)
+		if err != nil {
+			return err
+		}
+		if strings.ToLower(targetKind) != "model" {
 			continue
 		}
-		modelUUID := ingest.FormatUUID(steps[targetIdx].id)
-		steps[i].turnStepID = &modelUUID
+		steps[i].turnStepID = stepLinkFromUUID(steps[targetIdx].id)
 		lifted := cloneOpt(steps[targetIdx].parentStepID)
-		if lifted != nil && *lifted == ingest.FormatUUID(steps[i].id) {
-			lifted = nil
+		if lifted != nil {
+			liftedVal, err := lifted.value()
+			if err != nil {
+				return err
+			}
+			if liftedVal == ingest.FormatUUID(steps[i].id) {
+				lifted = nil
+			}
 		}
 		steps[i].parentStepID = lifted
 	}
@@ -1435,7 +1745,11 @@ func resolveStepLinks(steps []preparedStep) {
 			if steps[cursor].turnStepID == nil {
 				break
 			}
-			nextIdx, ok := idxByUUID[*steps[cursor].turnStepID]
+			turnVal, err := steps[cursor].turnStepID.value()
+			if err != nil {
+				return err
+			}
+			nextIdx, ok := idxByUUID[turnVal]
 			if !ok || nextIdx == cursor {
 				break
 			}
@@ -1445,6 +1759,7 @@ func resolveStepLinks(steps []preparedStep) {
 			visitState[idx] = 2
 		}
 	}
+	return nil
 }
 
 func prepareStep(
@@ -1454,6 +1769,9 @@ func prepareStep(
 	sliceIndex uint64,
 	s StepInput,
 ) (preparedStep, error) {
+	if r == nil {
+		return preparedStep{}, redaction.ErrNilRedactor
+	}
 	if err := validateOptFinite("step cost", s.Cost); err != nil {
 		return preparedStep{}, err
 	}
@@ -1467,37 +1785,77 @@ func prepareStep(
 	}
 
 	id := StepID(resID, s.SourceStepID, s.Ordinal, sliceIndex, s.Kind, s.Name)
-	src := redactOptStr(r, s.SourceStepID)
-	kind := redactOptStr(r, s.Kind)
-	name := redactOptStr(r, s.Name)
-	status := redactOptStr(r, s.Status)
-	errMsg := redactOptStr(r, s.ErrorMessage)
-	costCurrency := redactOptStr(r, s.CostCurrency)
-	inBytes, err := s.Input.Redact(r).EncodeVariant()
+	src, err := r.SealOptString(s.SourceStepID)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	kind, err := r.SealOptString(s.Kind)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	name, err := r.SealOptString(s.Name)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	status, err := r.SealOptString(s.Status)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	errMsg, err := r.SealOptString(s.ErrorMessage)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	costCurrency, err := r.SealOptString(s.CostCurrency)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	inVal, err := s.Input.Redact(r)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	inBytes, err := inVal.EncodeVariant()
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step input: %w", err)
 	}
-	outBytes, err := s.Output.Redact(r).EncodeVariant()
+	outVal, err := s.Output.Redact(r)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	outBytes, err := outVal.EncodeVariant()
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step output: %w", err)
 	}
-	extrasVal := s.Extras.Redact(r)
+	extrasVal, err := s.Extras.Redact(r)
+	if err != nil {
+		return preparedStep{}, err
+	}
 	extrasBytes, err := extrasVal.EncodeVariant()
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
 	}
-	extraParentStepID, extraTurnStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
-	parentStepID := CleanOptionalID(redactOptStr(r, s.ParentStepID))
-	if parentStepID == nil {
-		parentStepID = extraParentStepID
+	extraParentStepID, extraTurnStepID, cacheTokens, reasoningTokens, err := extractStepScalarExtras(extrasVal)
+	if err != nil {
+		return preparedStep{}, err
 	}
-	turnStepID := CleanOptionalID(redactOptStr(r, s.TurnStepID))
-	if turnStepID == nil {
-		turnStepID = extraTurnStepID
+	parentStepID, err := sealCleanOptionalID(r, s.ParentStepID)
+	if err != nil {
+		return preparedStep{}, err
 	}
-	var sourceKey string
-	if cleanedSrc := CleanOptionalID(src); cleanedSrc != nil {
-		sourceKey = *cleanedSrc
+	parentLink := stepLinkFromRedacted(parentStepID)
+	if parentLink == nil {
+		parentLink = extraParentStepID
+	}
+	turnStepID, err := sealCleanOptionalID(r, s.TurnStepID)
+	if err != nil {
+		return preparedStep{}, err
+	}
+	turnLink := stepLinkFromRedacted(turnStepID)
+	if turnLink == nil {
+		turnLink = extraTurnStepID
+	}
+	sourceKey, err := derefTrimRedacted(src)
+	if err != nil {
+		return preparedStep{}, err
 	}
 
 	recKey := ingest.FormatUUID(id)
@@ -1509,12 +1867,22 @@ func prepareStep(
 		RecordKey: recKey,
 		ParentRef: parentRef,
 	}
-	addOptStrEntry(&obj, "source_step_id", src)
+	if err := addOptStrEntry(&obj, "source_step_id", src); err != nil {
+		return preparedStep{}, err
+	}
 	addOptU64Entry(&obj, "ordinal", s.Ordinal)
-	addOptStrEntry(&obj, "kind", kind)
-	addOptStrEntry(&obj, "name", name)
-	addOptStrEntry(&obj, "status", status)
-	addOptStrEntry(&obj, "error_message", errMsg)
+	if err := addOptStrEntry(&obj, "kind", kind); err != nil {
+		return preparedStep{}, err
+	}
+	if err := addOptStrEntry(&obj, "name", name); err != nil {
+		return preparedStep{}, err
+	}
+	if err := addOptStrEntry(&obj, "status", status); err != nil {
+		return preparedStep{}, err
+	}
+	if err := addOptStrEntry(&obj, "error_message", errMsg); err != nil {
+		return preparedStep{}, err
+	}
 	addOptU64Entry(&obj, "observed_timestamp", s.ObservedTimestamp)
 	addOptU64Entry(&obj, "start_time", s.StartTime)
 	addOptU64Entry(&obj, "end_time", s.EndTime)
@@ -1523,7 +1891,9 @@ func prepareStep(
 	addOptU64Entry(&obj, "output_tokens", s.OutputTokens)
 	addOptU64Entry(&obj, "total_tokens", s.TotalTokens)
 	addOptF64Entry(&obj, "cost", s.Cost)
-	addOptStrEntry(&obj, "cost_currency", costCurrency)
+	if err := addOptStrEntry(&obj, "cost_currency", costCurrency); err != nil {
+		return preparedStep{}, err
+	}
 	addOptUUIDEntry(&obj, "trace_id", traceID)
 	addOptU64Entry(&obj, "span_id", spanID)
 	if inBytes != nil {
@@ -1545,8 +1915,8 @@ func prepareStep(
 	return preparedStep{
 		id:                id,
 		sourceStepID:      src,
-		parentStepID:      parentStepID,
-		turnStepID:        turnStepID,
+		parentStepID:      parentLink,
+		turnStepID:        turnLink,
 		sourceKey:         sourceKey,
 		localKey:          s.localKey,
 		parentLocalKey:    s.parentLocalKey,
@@ -1577,14 +1947,14 @@ func prepareStep(
 }
 
 type storedCaseState struct {
-	sourceCaseID  *string
+	sourceCaseID  *storedString
 	ordinal       *uint64
-	name          *string
+	name          *storedString
 	metadataBytes []byte
 }
 
 type storedExperimentState struct {
-	sourcePath        *string
+	sourcePath        *storedString
 	configBytes       []byte
 	metadataBytes     []byte
 	observedTimestamp uint64
@@ -1595,7 +1965,7 @@ type storedExperimentState struct {
 	outputTokens      *uint64
 	totalTokens       *uint64
 	cost              *float64
-	costCurrency      *string
+	costCurrency      *storedString
 	traceID           *duckdb.UUID
 	spanID            *uint64
 	summaryGrades     []preparedGrade
@@ -1660,7 +2030,7 @@ func loadStoredExperimentState(ctx context.Context, conn driver.Conn, expID duck
 	}
 
 	state := &storedExperimentState{
-		sourcePath:        scanOptStr(dest[0]),
+		sourcePath:        scanStoredOptStr(dest[0]),
 		configBytes:       scanOptBytes(dest[1]),
 		metadataBytes:     scanOptBytes(dest[2]),
 		observedTimestamp: obs,
@@ -1671,7 +2041,7 @@ func loadStoredExperimentState(ctx context.Context, conn driver.Conn, expID duck
 		outputTokens:      scanOptU64(dest[8]),
 		totalTokens:       scanOptU64(dest[9]),
 		cost:              scanOptF64(dest[10]),
-		costCurrency:      scanOptStr(dest[11]),
+		costCurrency:      scanStoredOptStr(dest[11]),
 		traceID:           traceID,
 		spanID:            scanOptU64(dest[13]),
 		cases:             map[duckdb.UUID]storedCaseState{},
@@ -1715,12 +2085,12 @@ func loadStoredExperimentState(ctx context.Context, conn driver.Conn, expID duck
 		}
 		pg := preparedGrade{
 			id:                gid,
-			sourceGradeID:     scanOptStr(gDest[1]),
-			name:              scanOptStr(gDest[2]),
-			grader:            scanOptStr(gDest[3]),
+			sourceGradeID:     scanStoredOptStr(gDest[1]),
+			name:              scanStoredOptStr(gDest[2]),
+			grader:            scanStoredOptStr(gDest[3]),
 			passed:            scanOptBool(gDest[4]),
 			score:             scanOptF64(gDest[5]),
-			explanation:       scanOptStr(gDest[6]),
+			explanation:       scanStoredOptStr(gDest[6]),
 			traceID:           gTrace,
 			spanID:            scanOptU64(gDest[8]),
 			observedTimestamp: scanOptU64(gDest[9]),
@@ -1764,9 +2134,9 @@ func loadStoredExperimentState(ctx context.Context, conn driver.Conn, expID duck
 			return nil, err
 		}
 		state.cases[cid] = storedCaseState{
-			sourceCaseID:  scanOptStr(cDest[1]),
+			sourceCaseID:  scanStoredOptStr(cDest[1]),
 			ordinal:       scanOptU64(cDest[2]),
-			name:          scanOptStr(cDest[3]),
+			name:          scanStoredOptStr(cDest[3]),
 			metadataBytes: scanOptBytes(cDest[4]),
 		}
 	}
@@ -1896,13 +2266,6 @@ func inheritStoredState(
 			}
 			results[i].searchObj = resObj
 		}
-	}
-	return nil
-}
-
-func scanOptStr(v driver.Value) *string {
-	if s, ok := v.(string); ok {
-		return &s
 	}
 	return nil
 }
@@ -2188,12 +2551,45 @@ func collectCatalogueObjects(
 	return objs, written
 }
 
-func redactOptStr(r *redaction.Redactor, s *string) *string {
-	if s == nil {
-		return nil
+func sealTrimmedString(r *redaction.Redactor, raw string) (redaction.RedactedString, bool, error) {
+	sealed, err := r.SealString(raw)
+	if err != nil {
+		return redaction.RedactedString{}, false, err
 	}
-	out := r.String(*s)
-	return &out
+	trimmed, err := sealed.TrimSpace()
+	if err != nil {
+		return redaction.RedactedString{}, false, err
+	}
+	val, err := trimmed.Value()
+	if err != nil {
+		return redaction.RedactedString{}, false, err
+	}
+	return trimmed, val == "", nil
+}
+
+func sealCleanOptionalID(r *redaction.Redactor, raw *string) (*redaction.RedactedString, error) {
+	if r == nil {
+		return nil, redaction.ErrNilRedactor
+	}
+	if raw == nil {
+		return nil, nil
+	}
+	trimmed, empty, err := sealTrimmedString(r, *raw)
+	if err != nil || empty {
+		return nil, err
+	}
+	return &trimmed, nil
+}
+
+func derefTrimRedacted(rs *redaction.RedactedString) (string, error) {
+	if rs == nil {
+		return "", nil
+	}
+	trimmed, err := rs.TrimSpace()
+	if err != nil {
+		return "", err
+	}
+	return trimmed.Value()
 }
 
 func cloneOpt[T any](v *T) *T {
@@ -2214,8 +2610,44 @@ func validateOptFinite(label string, v *float64) error {
 	return nil
 }
 
-func addStrEntry(o *searchindex.Object, key, val string) {
-	v := val
+func addStrEntry(o *searchindex.Object, key string, val redaction.RedactedString) error {
+	v, err := val.Value()
+	if err != nil {
+		return err
+	}
+	o.Entries = append(o.Entries, searchindex.Entry{
+		Path:       []any{key},
+		Kind:       "string",
+		NativeText: &v,
+	})
+	return nil
+}
+
+func addOptStrEntry(o *searchindex.Object, key string, val *redaction.RedactedString) error {
+	if val == nil {
+		return nil
+	}
+	return addStrEntry(o, key, *val)
+}
+
+func addOptStoredStrEntry(o *searchindex.Object, key string, val *storedString) error {
+	if val == nil {
+		return nil
+	}
+	v, err := val.value()
+	if err != nil {
+		return err
+	}
+	o.Entries = append(o.Entries, searchindex.Entry{
+		Path:       []any{key},
+		Kind:       "string",
+		NativeText: &v,
+	})
+	return nil
+}
+
+func addUUIDEntry(o *searchindex.Object, key string, val duckdb.UUID) {
+	v := ingest.FormatUUID(val)
 	o.Entries = append(o.Entries, searchindex.Entry{
 		Path:       []any{key},
 		Kind:       "string",
@@ -2223,18 +2655,11 @@ func addStrEntry(o *searchindex.Object, key, val string) {
 	})
 }
 
-func addOptStrEntry(o *searchindex.Object, key string, val *string) {
-	if val == nil {
-		return
-	}
-	addStrEntry(o, key, *val)
-}
-
 func addOptUUIDEntry(o *searchindex.Object, key string, val *duckdb.UUID) {
 	if val == nil {
 		return
 	}
-	addStrEntry(o, key, ingest.FormatUUID(*val))
+	addUUIDEntry(o, key, *val)
 }
 
 func addOptU64Entry(o *searchindex.Object, key string, val *uint64) {

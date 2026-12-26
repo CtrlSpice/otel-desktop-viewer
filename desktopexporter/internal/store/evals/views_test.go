@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -65,6 +66,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	negZero := math.Copysign(0, -1)
 
@@ -154,7 +156,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 			},
 		},
 	}
-	run1Out, err := evals.IngestExperiment(ctx, st, run1Batch, nil)
+	run1Out, err := evals.IngestExperiment(ctx, st, run1Batch, red)
 	require.NoError(t, err)
 	run1ID := ingest.FormatUUID(run1Out.ExperimentID)
 
@@ -187,7 +189,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 			},
 		},
 	}
-	run2Out, err := evals.IngestExperiment(ctx, st, run2Batch, nil)
+	run2Out, err := evals.IngestExperiment(ctx, st, run2Batch, red)
 	require.NoError(t, err)
 	run2ID := ingest.FormatUUID(run2Out.ExperimentID)
 
@@ -199,7 +201,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		Model:             ptr("o3-mini"),
 		ObservedTimestamp: 1_700_000_050_000_000_000,
 	}
-	emptyOut, err := evals.IngestExperiment(ctx, st, emptyBatch, nil)
+	emptyOut, err := evals.IngestExperiment(ctx, st, emptyBatch, red)
 	require.NoError(t, err)
 	emptyID := ingest.FormatUUID(emptyOut.ExperimentID)
 
@@ -470,6 +472,7 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	baseOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "orca-bench/orca-bench",
@@ -493,7 +496,7 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	baseRunID := ingest.FormatUUID(baseOut.ExperimentID)
 
@@ -519,7 +522,7 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	targetRunID := ingest.FormatUUID(targetOut.ExperimentID)
 
@@ -598,6 +601,7 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	runOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "match-bench",
@@ -653,7 +657,7 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(runOut.ExperimentID)
 
@@ -663,7 +667,7 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 		Source:            "harbor",
 		SourceEvalID:      ptr("empty-match-1"),
 		ObservedTimestamp: 1_700_000_200_000_000_000,
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	emptyID := ingest.FormatUUID(emptyOut.ExperimentID)
 
@@ -1017,6 +1021,7 @@ func TestGetRunViewGradePassedBoolean(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	runOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "grade-bool-view",
@@ -1041,7 +1046,7 @@ func TestGetRunViewGradePassedBoolean(t *testing.T) {
 				Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: nil}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(runOut.ExperimentID)
 
@@ -1099,6 +1104,7 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	// Exercise self-links, external orphans, descendants under orphans, cross-result isolation,
 	// legacy un-normalized source_step_id parent pointers, and cyclic parent_step_id salvage.
@@ -1135,7 +1141,7 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 		},
 	}
 
-	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	out, err := evals.IngestExperiment(ctx, st, batch, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
@@ -1263,6 +1269,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	// 1. Uniform k=3 run with stored cost=0.0 and duration=5000 overriding computed trial values.
 	uniformOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -1343,7 +1350,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	uniformID := ingest.FormatUUID(uniformOut.ExperimentID)
 
@@ -1409,7 +1416,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: nil, Score: ptr(0.5)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	partialID := ingest.FormatUUID(partialOut.ExperimentID)
 
@@ -1439,7 +1446,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	singleID := ingest.FormatUUID(singleOut.ExperimentID)
 
@@ -1451,7 +1458,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 		SourceEvalID:      ptr("sum-pass"),
 		ObservedTimestamp: 1_700_000_200_000_000_000,
 		SummaryGrades:     []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	summaryPassID := ingest.FormatUUID(summaryPassOut.ExperimentID)
 
@@ -1462,7 +1469,7 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 		SourceEvalID:      ptr("sum-score"),
 		ObservedTimestamp: 1_700_000_100_000_000_000,
 		SummaryGrades:     []evals.GradeInput{{Name: ptr("acc"), Passed: nil, Score: ptr(0.8)}},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	summaryScoreOnlyID := ingest.FormatUUID(summaryScoreOnlyOut.ExperimentID)
 
@@ -1596,6 +1603,7 @@ func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	jobOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "harbor-reasoning-bench",
@@ -1616,7 +1624,7 @@ func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
 				}),
 			),
 		}),
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	jobID := ingest.FormatUUID(jobOut.ExperimentID)
 
@@ -1635,7 +1643,7 @@ func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
 				}),
 			}),
 		}),
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	trialID := ingest.FormatUUID(trialOut.ExperimentID)
 
@@ -1648,7 +1656,7 @@ func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
 		Config: evals.MapValue(map[string]evals.Value{
 			"agents": evals.ArrayValue(),
 		}),
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	emptyID := ingest.FormatUUID(emptyAgentsOut.ExperimentID)
 
@@ -1694,6 +1702,7 @@ func TestTurnRollupsTurnCountAndTurnMaskParity(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	batch := evals.ExperimentBatch{
 		Evaluation:        "turn-rollup-bench",
@@ -1741,7 +1750,7 @@ func TestTurnRollupsTurnCountAndTurnMaskParity(t *testing.T) {
 		},
 	}
 
-	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	out, err := evals.IngestExperiment(ctx, st, batch, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
@@ -1834,6 +1843,7 @@ func TestGetCaseProjectsToolInputPreviewOnly(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	batch := evals.ExperimentBatch{
 		Evaluation:        "orca-preview",
@@ -1883,7 +1893,7 @@ func TestGetCaseProjectsToolInputPreviewOnly(t *testing.T) {
 			},
 		},
 	}
-	out, inErr := evals.IngestExperiment(ctx, st, batch, nil)
+	out, inErr := evals.IngestExperiment(ctx, st, batch, red)
 	require.NoError(t, inErr)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
@@ -1940,6 +1950,7 @@ func TestResolveCaseAcrossRunsWithMissingBaseAndTargetUUID(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	baseOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "sparse-compare",
@@ -1954,7 +1965,7 @@ func TestResolveCaseAcrossRunsWithMissingBaseAndTargetUUID(t *testing.T) {
 				Status:         ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	baseRunID := ingest.FormatUUID(baseOut.ExperimentID)
 
@@ -1976,7 +1987,7 @@ func TestResolveCaseAcrossRunsWithMissingBaseAndTargetUUID(t *testing.T) {
 				Status:         ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	t2RunID := ingest.FormatUUID(t2Out.ExperimentID)
 
@@ -2036,6 +2047,7 @@ func TestIngestAndViewsBreakTurnStepIDCyclesWithTails(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	// Part 1: IngestExperiment breaks 2-node and 3-node turnStepID cycles + tails at ingest time.
 	ingestOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -2062,7 +2074,7 @@ func TestIngestAndViewsBreakTurnStepIDCyclesWithTails(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	ingestRunID := ingest.FormatUUID(ingestOut.ExperimentID)
 
@@ -2130,7 +2142,7 @@ func TestIngestAndViewsBreakTurnStepIDCyclesWithTails(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	rawRunID := ingest.FormatUUID(rawOut.ExperimentID)
 

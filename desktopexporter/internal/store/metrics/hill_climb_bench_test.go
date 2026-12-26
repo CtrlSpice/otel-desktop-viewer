@@ -19,6 +19,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -524,7 +525,8 @@ func buildHillClimbFixture(tb testing.TB) hillClimbFixture {
 	}
 
 	require.NoError(tb, st.WithConn(func(conn driver.Conn) error {
-		return Ingest(ctx, conn, md)
+		_, err := IngestReport(ctx, conn, redactiontest.SealMetrics(tb, md))
+		return err
 	}))
 
 	// Normalize random datapoint & exemplar UUIDs to deterministic hashes of

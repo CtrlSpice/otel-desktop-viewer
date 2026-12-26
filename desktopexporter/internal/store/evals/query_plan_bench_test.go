@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -39,6 +40,7 @@ func buildEvalBenchFixture(tb testing.TB) evalPlanFixture {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = st.Close() })
+	red := redactiontest.Default(tb)
 
 	datasets := []string{"orca-bench-rca", "orca-bench-rca", "orca-bench-rca", "swe-bench-lite", "swe-bench-lite"}
 	models := []string{"gpt-5", "claude-sonnet-4", "gemini-2.5-pro", "gpt-5", "claude-sonnet-4"}
@@ -183,26 +185,26 @@ func buildEvalBenchFixture(tb testing.TB) evalPlanFixture {
 				},
 			},
 			Results: results,
-		}, nil)
+		}, red)
 		require.NoError(tb, iErr)
 		runIDs = append(runIDs, ingest.FormatUUID(out.ExperimentID))
 	}
 
 	require.NoError(tb, st.WithDBWrite(func(db *sql.DB) error {
 		for i, id := range runIDs {
-			if _, err := AddTag(ctx, db, AnnotationScopeExperiment, "", id, fmt.Sprintf("cohort-%d", i%2)); err != nil {
+			if _, err := AddTagWithRedactor(ctx, db, AnnotationScopeExperiment, "", id, fmt.Sprintf("cohort-%d", i%2), red); err != nil {
 				return err
 			}
-			if _, err := SetNote(ctx, db, AnnotationScopeExperiment, "", id, fmt.Sprintf("bench note for run %d", i)); err != nil {
+			if _, err := SetNoteWithRedactor(ctx, db, AnnotationScopeExperiment, "", id, fmt.Sprintf("bench note for run %d", i), red); err != nil {
 				return err
 			}
 		}
 		for c := 0; c < 10; c++ {
 			key := fmt.Sprintf("orca-bench-rca-case-%03d", c)
-			if _, err := AddTag(ctx, db, AnnotationScopeCase, "orca-bench-rca", key, "flaky"); err != nil {
+			if _, err := AddTagWithRedactor(ctx, db, AnnotationScopeCase, "orca-bench-rca", key, "flaky", red); err != nil {
 				return err
 			}
-			if _, err := SetNote(ctx, db, AnnotationScopeCase, "orca-bench-rca", key, fmt.Sprintf("case note %d", c)); err != nil {
+			if _, err := SetNoteWithRedactor(ctx, db, AnnotationScopeCase, "orca-bench-rca", key, fmt.Sprintf("case note %d", c), red); err != nil {
 				return err
 			}
 		}
@@ -440,6 +442,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// Run 1 (rev 1 -> rev 2): multi-revision experiment with uniform/partial repeats,
 	// planned unrun case, multi-grader results, summary grades, and steps.
@@ -522,7 +525,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 			},
 		},
 	}
-	r1Out1, err := IngestExperiment(ctx, st, run1Rev1, nil)
+	r1Out1, err := IngestExperiment(ctx, st, run1Rev1, red)
 	require.NoError(t, err)
 	run1ID := ingest.FormatUUID(r1Out1.ExperimentID)
 
@@ -595,7 +598,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 			},
 		},
 	}
-	_, err = IngestExperiment(ctx, st, run1Rev2, nil)
+	_, err = IngestExperiment(ctx, st, run1Rev2, red)
 	require.NoError(t, err)
 
 	// Also inject an unstripped older eval_records row for Run 1 (received_order = -10)
@@ -684,7 +687,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 				Grades:         []GradeInput{{Name: qpPtr("reward"), Score: qpPtr(1.0), Passed: qpPtr(true)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run2ID := ingest.FormatUUID(run2Out.ExperimentID)
 
@@ -700,7 +703,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 			{SourceGradeID: qpPtr("sg3-1"), Name: qpPtr("accuracy"), Score: qpPtr(0.88), Passed: qpPtr(true)},
 			{SourceGradeID: qpPtr("sg3-2"), Name: qpPtr("f1"), Score: qpPtr(0.84), Passed: qpPtr(true)},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run3ID := ingest.FormatUUID(run3Out.ExperimentID)
 
@@ -711,7 +714,7 @@ func TestEvalQueryPlanParity(t *testing.T) {
 		Source:            "csv",
 		SourceEvalID:      qpPtr("parity-run-4"),
 		ObservedTimestamp: 1_700_000_100_000_000_000,
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run4ID := ingest.FormatUUID(run4Out.ExperimentID)
 
@@ -741,23 +744,23 @@ func TestEvalQueryPlanParity(t *testing.T) {
 				Grades:         []GradeInput{{Name: qpPtr("rubric"), Score: qpPtr(0.9)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run5ID := ingest.FormatUUID(run5Out.ExperimentID)
 
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
 		for _, tag := range []string{"multi-rev", "priority"} {
-			if _, err := AddTag(ctx, db, AnnotationScopeExperiment, "", run1ID, tag); err != nil {
+			if _, err := AddTagWithRedactor(ctx, db, AnnotationScopeExperiment, "", run1ID, tag, red); err != nil {
 				return err
 			}
 		}
-		if _, err := SetNote(ctx, db, AnnotationScopeExperiment, "", run1ID, "updated run 1 note"); err != nil {
+		if _, err := SetNoteWithRedactor(ctx, db, AnnotationScopeExperiment, "", run1ID, "updated run 1 note", red); err != nil {
 			return err
 		}
-		if _, err := AddTag(ctx, db, AnnotationScopeCase, "orca-bench", "case-alpha", "flaky"); err != nil {
+		if _, err := AddTagWithRedactor(ctx, db, AnnotationScopeCase, "orca-bench", "case-alpha", "flaky", red); err != nil {
 			return err
 		}
-		if _, err := SetNote(ctx, db, AnnotationScopeCase, "orca-bench", "case-beta", "investigate timeout"); err != nil {
+		if _, err := SetNoteWithRedactor(ctx, db, AnnotationScopeCase, "orca-bench", "case-beta", "investigate timeout", red); err != nil {
 			return err
 		}
 		return nil

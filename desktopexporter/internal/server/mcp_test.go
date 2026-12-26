@@ -971,6 +971,7 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	f64Ptr := func(v float64) *float64 { return &v }
 	boolPtr := func(v bool) *bool { return &v }
 	sharedCase := "case-shared"
+	red := redactiontest.Default(t)
 	var run1ID, run2ID string
 	for i, spec := range []struct {
 		name   string
@@ -1011,7 +1012,7 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 				},
 			},
 		}
-		out, inErr := evals.IngestExperiment(ctx, str, batch, nil)
+		out, inErr := evals.IngestExperiment(ctx, str, batch, red)
 		require.NoError(t, inErr)
 		id := ingest.FormatUUID(out.ExperimentID)
 		if i == 0 {
