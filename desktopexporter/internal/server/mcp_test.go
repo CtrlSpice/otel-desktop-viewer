@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
@@ -29,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
+	"golang.org/x/exp/jsonrpc2"
 )
 
 func httpUIClientOptions() *mcp.ClientOptions {
@@ -1148,4 +1150,89 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	assert.Contains(t, qText, traceIDHex)
 	hqText := callOK(mcpserver.ToolQuery, map[string]any{"sql": "select histogram_quantile(0.95, [1.0, 2.0, 5.0, 10.0], [0, 0, 0, 0, 5]) as p95"})
 	assert.Contains(t, hqText, "10")
+}
+
+func TestIsRPCNotFoundAndServerDataSourceMapsEvalAnnotationTarget(t *testing.T) {
+	str, _ := storetest.New(t)
+	h := rpc.NewHandler(str, zap.NewNop())
+	ds := &serverDataSource{handler: h}
+
+	require.True(t, isRPCNotFound(rpc.ErrEvalAnnotationTargetNotFound))
+	require.Equal(t, -32023, rpc.ErrCodeEvalAnnotationTargetNotFound)
+
+	_, err := ds.CallRPC(context.Background(), "addEvalTag", map[string]any{
+		"scopeKind":  "experiment",
+		"evaluation": "missing-eval",
+		"scopeKey":   "00000000-0000-0000-0000-000000000099",
+		"tag":        "regression",
+	})
+	require.ErrorIs(t, err, mcpserver.ErrNotFound)
+}
+
+func TestRPCHandlerDirectDispatch(t *testing.T) {
+	str, _ := storetest.New(t)
+	h := rpc.NewHandler(str, zap.NewNop())
+	ctx := context.Background()
+
+	// CallDirect with nil params.
+	res, err := h.CallDirect(ctx, "getStats", nil)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	// CallDirect with []any params.
+	res, err = h.CallDirect(ctx, "query", []any{"select 1 as n"})
+	require.NoError(t, err)
+	raw, ok := res.(json.RawMessage)
+	require.True(t, ok)
+	assert.Contains(t, string(raw), "1")
+
+	// CallDirect with map[string]any params (including interior gap).
+	res, err = h.CallDirect(ctx, "searchTraceSummaries", map[string]any{
+		"endTime": "100",
+		"limit":   5,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	// CallDirect with unknown named parameter.
+	_, err = h.CallDirect(ctx, "searchTraceSummaries", map[string]any{
+		"bogus": 1,
+	})
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	assert.Contains(t, err.Error(), `"bogus"`)
+
+	// CallDirect with unknown method.
+	_, err = h.CallDirect(ctx, "noSuchMethod", nil)
+	require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+
+	// ReadArrowDirect with map[string]any, []any, nil, unknown key, unknown method, and getSpanLogs param mapping.
+	data, rows, err := h.ReadArrowDirect(ctx, "getTraceAttributeDefinitions", nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	data, rows, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", []any{nil, nil})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	data, rows, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", map[string]any{"limit": 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	// getSpanLogs reuses getSpan's named parameter schema.
+	data, rows, err = h.ReadArrowDirect(ctx, "getSpanLogs", map[string]any{
+		"spanId":  "0000000000000001",
+		"traceId": "00000000000000000000000000000001",
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	_, _, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", map[string]any{"bogus": 1})
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	_, _, err = h.ReadArrowDirect(ctx, "noSuchArrowMethod", nil)
+	require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
 }

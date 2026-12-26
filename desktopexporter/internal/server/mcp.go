@@ -13,7 +13,6 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/exp/jsonrpc2"
 )
 
 type serverDataSource struct {
@@ -21,11 +20,7 @@ type serverDataSource struct {
 }
 
 func (d *serverDataSource) ReadArrow(ctx context.Context, method string, params any) ([]byte, int64, error) {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return nil, 0, err
-	}
-	data, rows, err := d.handler.ReadArrowBytes(ctx, method, raw)
+	data, rows, err := d.handler.ReadArrowDirect(ctx, method, params)
 	if err != nil {
 		if isRPCNotFound(err) {
 			return nil, 0, mcpserver.ErrNotFound
@@ -36,16 +31,7 @@ func (d *serverDataSource) ReadArrow(ctx context.Context, method string, params 
 }
 
 func (d *serverDataSource) CallRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	rawParams, err := json.Marshal(params)
-	if err != nil {
-		return nil, err
-	}
-	req := &jsonrpc2.Request{
-		ID:     jsonrpc2.Int64ID(1),
-		Method: method,
-		Params: rawParams,
-	}
-	result, err := d.handler.Handle(ctx, req)
+	result, err := d.handler.CallDirect(ctx, method, params)
 	if err != nil {
 		if isRPCNotFound(err) {
 			return nil, mcpserver.ErrNotFound
@@ -68,28 +54,22 @@ func isRPCNotFound(err error) bool {
 		errors.Is(err, rpc.ErrMetricNotFound) ||
 		errors.Is(err, rpc.ErrEvalRunNotFound) ||
 		errors.Is(err, rpc.ErrEvalCaseNotFound) ||
-		errors.Is(err, rpc.ErrEvalStepNotFound)
+		errors.Is(err, rpc.ErrEvalStepNotFound) ||
+		errors.Is(err, rpc.ErrEvalAnnotationTargetNotFound)
 }
 
-func (s *Server) mcpHandler() http.Handler {
-	ds := &serverDataSource{handler: s.jsonrpcHandler}
+func newMCPHandler(rpcHandler *rpc.Handler) http.Handler {
+	ds := &serverDataSource{handler: rpcHandler}
 	srv := mcpserver.NewServer(ds, mcpserver.WithLocalTimezone())
-	streamable := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+	return mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return srv
 	}, &mcp.StreamableHTTPOptions{
 		SessionTimeout: 30 * time.Minute,
 	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedMCPHost(r.Host, s.server.Addr) {
-			http.Error(w, "Forbidden: disallowed Host header for MCP request", http.StatusForbidden)
-			return
-		}
-		if !isAllowedRPCOrigin(r) {
-			http.Error(w, "Forbidden: cross-origin MCP request", http.StatusForbidden)
-			return
-		}
-		streamable.ServeHTTP(w, r)
-	})
+}
+
+func (s *HTTPServer) serveMCP(w http.ResponseWriter, r *http.Request) {
+	s.mcpHandler.ServeHTTP(w, r)
 }
 
 // isAllowedMCPHost allows loopback Host headers and the explicit bind host

@@ -39,34 +39,34 @@ type DatabaseManager interface {
 	NewDatabase(ctx context.Context, name string) (DatabaseList, error)
 }
 
-func (s *Server) listDatabasesHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveListDatabases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err := r.Context().Err(); err != nil {
-		writeDatabaseError(r.Context(), w, s.logger, err)
+		writeDatabaseError(r.Context(), w, s.host.logger, err)
 		return
 	}
-	if s.databases == nil {
+	if s.host.databases == nil {
 		active := ""
-		if s.store != nil {
-			if p := s.store.DBPath(); p != "" {
+		if s.host.store != nil {
+			if p := s.host.store.DBPath(); p != "" {
 				active = filepath.Base(p)
 			}
 		}
 		writeJSON(w, http.StatusOK, DatabaseList{
 			Managed:   false,
 			Active:    active,
-			StorageID: s.storageID,
+			StorageID: s.host.storageID,
 			Databases: []DatabaseEntry{},
 		})
 		return
 	}
-	list, err := s.databases.ListDatabases(r.Context())
+	list, err := s.host.databases.ListDatabases(r.Context())
 	if err != nil {
-		writeDatabaseError(r.Context(), w, s.logger, err)
+		writeDatabaseError(r.Context(), w, s.host.logger, err)
 		return
 	}
-	if list.StorageID == "" && s.storageID != "" {
-		list.StorageID = s.storageID
+	if list.StorageID == "" && s.host.storageID != "" {
+		list.StorageID = s.host.storageID
 	}
 	if list.Databases == nil {
 		list.Databases = []DatabaseEntry{}
@@ -74,48 +74,44 @@ func (s *Server) listDatabasesHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) openDatabaseHandler(w http.ResponseWriter, r *http.Request) {
-	if s.databases == nil {
+func (s *HTTPServer) serveOpenDatabase(w http.ResponseWriter, r *http.Request) {
+	if s.host.databases == nil {
 		s.handleDatabaseAction(w, r, http.StatusOK, func(context.Context, string) (DatabaseList, error) {
 			return DatabaseList{}, store.ErrDatabaseSwitchUnsupported
 		})
 		return
 	}
-	s.handleDatabaseAction(w, r, http.StatusOK, s.databases.OpenDatabase)
+	s.handleDatabaseAction(w, r, http.StatusOK, s.host.databases.OpenDatabase)
 }
 
-func (s *Server) newDatabaseHandler(w http.ResponseWriter, r *http.Request) {
-	if s.databases == nil {
+func (s *HTTPServer) serveNewDatabase(w http.ResponseWriter, r *http.Request) {
+	if s.host.databases == nil {
 		s.handleDatabaseAction(w, r, http.StatusCreated, func(context.Context, string) (DatabaseList, error) {
 			return DatabaseList{}, store.ErrDatabaseSwitchUnsupported
 		})
 		return
 	}
-	s.handleDatabaseAction(w, r, http.StatusCreated, s.databases.NewDatabase)
+	s.handleDatabaseAction(w, r, http.StatusCreated, s.host.databases.NewDatabase)
 }
 
-func (s *Server) handleDatabaseAction(
+func (s *HTTPServer) handleDatabaseAction(
 	w http.ResponseWriter,
 	r *http.Request,
 	status int,
 	action func(context.Context, string) (DatabaseList, error),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !isAllowedRPCOrigin(r) {
-		http.Error(w, "Forbidden: cross-origin request", http.StatusForbidden)
-		return
-	}
 	name, ok := decodeDatabaseNameBody(w, r)
 	if !ok {
 		return
 	}
 	list, err := action(r.Context(), name)
 	if err != nil {
-		writeDatabaseError(r.Context(), w, s.logger, err)
+		writeDatabaseError(r.Context(), w, s.host.logger, err)
 		return
 	}
-	if list.StorageID == "" && s.storageID != "" {
-		list.StorageID = s.storageID
+	if list.StorageID == "" && s.host.storageID != "" {
+		list.StorageID = s.host.storageID
 	}
 	if list.Databases == nil {
 		list.Databases = []DatabaseEntry{}

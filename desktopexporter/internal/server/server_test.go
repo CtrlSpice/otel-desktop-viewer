@@ -461,7 +461,7 @@ func TestStaticCacheHeaders(t *testing.T) {
 		"assets/index-abc123.js":  &fstest.MapFile{Data: []byte("console.log(1)")},
 		"assets/style-def456.css": &fstest.MapFile{Data: []byte("body{}")},
 	}
-	handler := spaHandler(fsys, zap.NewNop())
+	handler := frontendHandler(fsys, zap.NewNop())
 
 	get := func(target string) *http.Response {
 		t.Helper()
@@ -581,7 +581,7 @@ func TestRPCTraceContextAndFailureStatus(t *testing.T) {
 			require.NoError(t, err)
 			request := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(tc.body))
 			request.Header.Set("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
-			server.rpcHandler(httptest.NewRecorder(), request)
+			server.serveRPC(httptest.NewRecorder(), request)
 			spans := recorder.Ended()
 			require.Len(t, spans, 2)
 			encode, rpc := spans[0], spans[1]
