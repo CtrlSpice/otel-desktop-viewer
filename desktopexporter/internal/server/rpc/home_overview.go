@@ -162,7 +162,11 @@ func homeOverviewSearchSources(options homeOverviewOptions) (string, []any, erro
 		if err != nil {
 			return "", nil, err
 		}
-		ctes = append(ctes, "home_spans as ("+search.RebaseParameters(statement, len(args))+")")
+		if search.HasUntargetedText(signals[0].tree) {
+			ctes = append(ctes, "home_spans as materialized ("+search.RebaseParameters(statement, len(args))+")")
+		} else {
+			ctes = append(ctes, "home_spans as ("+search.RebaseParameters(statement, len(args))+")")
+		}
 		args = append(args, params...)
 	}
 

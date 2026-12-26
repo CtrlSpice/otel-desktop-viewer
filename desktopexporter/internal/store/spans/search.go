@@ -451,8 +451,7 @@ func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.T
 // MatchingColumnsSQLWithScope projects explicit columns instead of s.* when callers need only summary fields.
 func MatchingColumnsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope, columns string) (string, []any, error) {
 	timeCondition, timeParams := search.TimePredicate("s.start_time", timeRange.Start, timeRange.End)
-	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope, shared)
-	return cte + " select " + columns + " " + spanSearchFrom + " where " + where, args, err
+	return searchindex.BuildSpanMatchingSQL(queryNode, traceFieldMapper(), timeCondition, timeParams, spanDocumentScope, shared, columns)
 }
 
 // Two idioms compare a trace id in this file, and they are not

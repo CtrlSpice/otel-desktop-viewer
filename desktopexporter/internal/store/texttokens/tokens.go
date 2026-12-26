@@ -4,10 +4,12 @@
 package texttokens
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 	"unicode"
@@ -657,4 +659,519 @@ func MatchTermsMask(tokens []string, terms [][]string) uint64 {
 		}
 	}
 	return mask
+}
+
+type compiledTerm struct {
+	wordBits uint64
+	wordIdxs []int
+	empty    bool
+}
+
+// CompiledTerms stores deduplicated lowercase query words and per-term bit
+// mappings for streaming, allocation-free evaluation against text and VARIANT
+// payloads.
+type CompiledTerms struct {
+	words       []string
+	wordBytes   [][]byte
+	allWordMask uint64
+	terms       []compiledTerm
+	wide        bool
+	empty       bool
+}
+
+// CompileTerms precompiles terms (up to 64 entries) for repeated streaming
+// evaluation by TermMatchState.
+func CompileTerms(terms [][]string) *CompiledTerms {
+	limit := min(len(terms), 64)
+	ct := &CompiledTerms{
+		terms: make([]compiledTerm, limit),
+	}
+	wordIdx := make(map[string]int, limit)
+	hasActiveTerm := false
+
+	for i := range limit {
+		raw := terms[i]
+		if len(raw) == 0 {
+			ct.terms[i].empty = true
+			continue
+		}
+		invalid := false
+		for _, w := range raw {
+			if w == "" {
+				invalid = true
+				break
+			}
+		}
+		if invalid {
+			ct.terms[i].empty = true
+			continue
+		}
+		hasActiveTerm = true
+		idxs := make([]int, 0, len(raw))
+		for _, w := range raw {
+			idx, ok := wordIdx[w]
+			if !ok {
+				idx = len(ct.words)
+				wordIdx[w] = idx
+				ct.words = append(ct.words, w)
+				ct.wordBytes = append(ct.wordBytes, []byte(w))
+			}
+			idxs = append(idxs, idx)
+		}
+		ct.terms[i].wordIdxs = idxs
+	}
+
+	if !hasActiveTerm || len(ct.words) == 0 {
+		ct.empty = true
+		return ct
+	}
+
+	if len(ct.words) <= 64 {
+		if len(ct.words) == 64 {
+			ct.allWordMask = ^uint64(0)
+		} else {
+			ct.allWordMask = (uint64(1) << uint(len(ct.words))) - 1
+		}
+		for i := range ct.terms {
+			if ct.terms[i].empty {
+				continue
+			}
+			var bitsMask uint64
+			for _, idx := range ct.terms[i].wordIdxs {
+				bitsMask |= uint64(1) << uint(idx)
+			}
+			ct.terms[i].wordBits = bitsMask
+		}
+	} else {
+		ct.wide = true
+	}
+
+	return ct
+}
+
+// Empty reports whether no term in ct can ever match.
+func (ct *CompiledTerms) Empty() bool {
+	return ct == nil || ct.empty
+}
+
+// TermMatchState holds reusable per-row matching state for streaming token
+// evaluation without allocating intermediate token slices or hash maps.
+type TermMatchState struct {
+	ct      *CompiledTerms
+	matched uint64
+	wide    []bool
+	rem     int
+	buf     [MaxTokenBytes]byte
+}
+
+// Reset prepares s to match a new row against ct.
+func (s *TermMatchState) Reset(ct *CompiledTerms) {
+	s.ct = ct
+	s.matched = 0
+	if ct == nil || ct.empty {
+		s.rem = 0
+		return
+	}
+	s.rem = len(ct.words)
+	if ct.wide {
+		if cap(s.wide) < len(ct.words) {
+			s.wide = make([]bool, len(ct.words))
+		} else {
+			s.wide = s.wide[:len(ct.words)]
+			clear(s.wide)
+		}
+	}
+}
+
+// Done reports whether every query word across all terms has matched.
+func (s *TermMatchState) Done() bool {
+	return s.rem == 0
+}
+
+// Mask returns the 64-bit term match bitmask identical to MatchTermsMask.
+func (s *TermMatchState) Mask() uint64 {
+	if s.ct == nil || s.ct.empty {
+		return 0
+	}
+	var out uint64
+	if !s.ct.wide {
+		m := s.matched
+		for i, term := range s.ct.terms {
+			if !term.empty && (m&term.wordBits) == term.wordBits {
+				out |= uint64(1) << uint(i)
+			}
+		}
+		return out
+	}
+	for i, term := range s.ct.terms {
+		if term.empty {
+			continue
+		}
+		ok := true
+		for _, idx := range term.wordIdxs {
+			if !s.wide[idx] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out |= uint64(1) << uint(i)
+		}
+	}
+	return out
+}
+
+func (s *TermMatchState) matchTokenBytes(tok []byte) {
+	if len(tok) == 0 || s.rem == 0 {
+		return
+	}
+	ct := s.ct
+	if !ct.wide {
+		remMask := ct.allWordMask &^ s.matched
+		for remMask != 0 {
+			idx := bits.TrailingZeros64(remMask)
+			remMask &^= uint64(1) << uint(idx)
+			w := ct.wordBytes[idx]
+			var hit bool
+			if len(w) < 3 {
+				hit = bytes.Equal(tok, w)
+			} else {
+				hit = bytes.Contains(tok, w)
+			}
+			if hit {
+				s.matched |= uint64(1) << uint(idx)
+				s.rem--
+			}
+		}
+		return
+	}
+	for idx, w := range ct.wordBytes {
+		if s.wide[idx] {
+			continue
+		}
+		var hit bool
+		if len(w) < 3 {
+			hit = bytes.Equal(tok, w)
+		} else {
+			hit = bytes.Contains(tok, w)
+		}
+		if hit {
+			s.wide[idx] = true
+			s.rem--
+			if s.rem == 0 {
+				return
+			}
+		}
+	}
+}
+
+func (s *TermMatchState) matchTokenString(tok string) {
+	if len(tok) == 0 || s.rem == 0 {
+		return
+	}
+	ct := s.ct
+	if !ct.wide {
+		remMask := ct.allWordMask &^ s.matched
+		for remMask != 0 {
+			idx := bits.TrailingZeros64(remMask)
+			remMask &^= uint64(1) << uint(idx)
+			w := ct.words[idx]
+			var hit bool
+			if len(w) < 3 {
+				hit = tok == w
+			} else {
+				hit = strings.Contains(tok, w)
+			}
+			if hit {
+				s.matched |= uint64(1) << uint(idx)
+				s.rem--
+			}
+		}
+		return
+	}
+	for idx, w := range ct.words {
+		if s.wide[idx] {
+			continue
+		}
+		var hit bool
+		if len(w) < 3 {
+			hit = tok == w
+		} else {
+			hit = strings.Contains(tok, w)
+		}
+		if hit {
+			s.wide[idx] = true
+			s.rem--
+			if s.rem == 0 {
+				return
+			}
+		}
+	}
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnicodePlainRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return asciiClass[r] == clsPlain
+	}
+	return isUnicodePlain(r)
+}
+
+func isUnicodeCompoundRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return asciiClass[r] != clsDelim
+	}
+	return isUnicodePlain(r)
+}
+
+func (s *TermMatchState) copyLowerASCII(text string, start, end int) []byte {
+	n := min(end-start, MaxTokenBytes)
+	dst := s.buf[:n]
+	for k := 0; k < n; k++ {
+		c := text[start+k]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[k] = c
+	}
+	return dst
+}
+
+func (s *TermMatchState) copyLowerASCIIBytes(data []byte, start, end int) []byte {
+	n := min(end-start, MaxTokenBytes)
+	dst := s.buf[:n]
+	for k := 0; k < n; k++ {
+		c := data[start+k]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[k] = c
+	}
+	return dst
+}
+
+// MatchText streams extracted compound and alphanumeric tokens from text into s,
+// matching the exact semantics of AppendExtractedTokens + MatchTermsMask.
+func (s *TermMatchState) MatchText(text string) {
+	if text == "" || s.rem == 0 {
+		return
+	}
+	if isASCIIString(text) {
+		i := 0
+		n := len(text)
+		for i < n {
+			for i < n && asciiClass[text[i]] == clsDelim {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			start := i
+			hasPunct := false
+			for i < n && asciiClass[text[i]] != clsDelim {
+				if asciiClass[text[i]] != clsPlain {
+					hasPunct = true
+				}
+				i++
+			}
+			s.matchTokenBytes(s.copyLowerASCII(text, start, i))
+			if s.rem == 0 {
+				return
+			}
+			if hasPunct {
+				j := start
+				for j < i {
+					for j < i && asciiClass[text[j]] != clsPlain {
+						j++
+					}
+					if j >= i {
+						break
+					}
+					pStart := j
+					for j < i && asciiClass[text[j]] == clsPlain {
+						j++
+					}
+					s.matchTokenBytes(s.copyLowerASCII(text, pStart, j))
+					if s.rem == 0 {
+						return
+					}
+				}
+			}
+		}
+		return
+	}
+
+	lower := strings.ToLower(text)
+	i := 0
+	n := len(lower)
+	for i < n {
+		r, sz := utf8.DecodeRuneInString(lower[i:])
+		if !isUnicodeCompoundRune(r) {
+			i += sz
+			continue
+		}
+		start := i
+		hasPunct := false
+		for i < n {
+			r, sz = utf8.DecodeRuneInString(lower[i:])
+			if !isUnicodeCompoundRune(r) {
+				break
+			}
+			if !isUnicodePlainRune(r) {
+				hasPunct = true
+			}
+			i += sz
+		}
+		tok := capTokenBytes(lower[start:i], MaxTokenBytes)
+		s.matchTokenString(tok)
+		if s.rem == 0 {
+			return
+		}
+		if hasPunct {
+			j := start
+			for j < i {
+				r, sz = utf8.DecodeRuneInString(lower[j:])
+				if !isUnicodePlainRune(r) {
+					j += sz
+					continue
+				}
+				pStart := j
+				for j < i {
+					r, sz = utf8.DecodeRuneInString(lower[j:])
+					if !isUnicodePlainRune(r) {
+						break
+					}
+					j += sz
+				}
+				ptok := capTokenBytes(lower[pStart:j], MaxTokenBytes)
+				s.matchTokenString(ptok)
+				if s.rem == 0 {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *TermMatchState) matchASCIIBytes(data []byte) {
+	if len(data) == 0 || s.rem == 0 {
+		return
+	}
+	i := 0
+	n := len(data)
+	for i < n {
+		for i < n && asciiClass[data[i]] == clsDelim {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		hasPunct := false
+		for i < n && asciiClass[data[i]] != clsDelim {
+			if asciiClass[data[i]] != clsPlain {
+				hasPunct = true
+			}
+			i++
+		}
+		s.matchTokenBytes(s.copyLowerASCIIBytes(data, start, i))
+		if s.rem == 0 {
+			return
+		}
+		if hasPunct {
+			j := start
+			for j < i {
+				for j < i && asciiClass[data[j]] != clsPlain {
+					j++
+				}
+				if j >= i {
+					break
+				}
+				pStart := j
+				for j < i && asciiClass[data[j]] == clsPlain {
+					j++
+				}
+				s.matchTokenBytes(s.copyLowerASCIIBytes(data, pStart, j))
+				if s.rem == 0 {
+					return
+				}
+			}
+		}
+	}
+}
+
+// MatchVariantValue streams tokens from a Parquet VARIANT value into s,
+// matching the exact semantics of AppendVariantValueTokens + MatchTermsMask
+// while stopping early once all query words have matched.
+func (s *TermMatchState) MatchVariantValue(v pv.Value, includeRoot bool) error {
+	if s.rem == 0 {
+		return nil
+	}
+	switch x := v.Value().(type) {
+	case nil:
+		if includeRoot {
+			s.matchTokenBytes([]byte("null"))
+		}
+	case string:
+		s.MatchText(x)
+	case bool:
+		if x {
+			s.matchTokenBytes([]byte("true"))
+		} else {
+			s.matchTokenBytes([]byte("false"))
+		}
+	case int8:
+		var numBuf [24]byte
+		s.matchASCIIBytes(strconv.AppendInt(numBuf[:0], int64(x), 10))
+	case int16:
+		var numBuf [24]byte
+		s.matchASCIIBytes(strconv.AppendInt(numBuf[:0], int64(x), 10))
+	case int32:
+		var numBuf [24]byte
+		s.matchASCIIBytes(strconv.AppendInt(numBuf[:0], int64(x), 10))
+	case int64:
+		var numBuf [24]byte
+		s.matchASCIIBytes(strconv.AppendInt(numBuf[:0], x, 10))
+	case float64:
+		var numBuf [32]byte
+		s.matchASCIIBytes(strconv.AppendFloat(numBuf[:0], x, 'g', -1, 64))
+	case []byte:
+		s.MatchText(base64.StdEncoding.EncodeToString(x))
+	case pv.ArrayValue:
+		for i := uint32(0); i < x.Len() && s.rem > 0; i++ {
+			child, err := x.Value(i)
+			if err != nil {
+				return err
+			}
+			if err := s.MatchVariantValue(child, true); err != nil {
+				return err
+			}
+		}
+	case pv.ObjectValue:
+		for key, field := range x.Values() {
+			if key != "" {
+				s.MatchText(key)
+				if s.rem == 0 {
+					return nil
+				}
+			}
+			if err := s.MatchVariantValue(field, true); err != nil {
+				return err
+			}
+			if s.rem == 0 {
+				return nil
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported catalogue native type %v", v.Type())
+	}
+	return nil
 }

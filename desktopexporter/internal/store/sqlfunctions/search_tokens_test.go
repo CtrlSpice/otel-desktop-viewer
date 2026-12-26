@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/texttokens"
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -76,11 +77,16 @@ func TestOTelGoFloatTextPrecisionAndNull(t *testing.T) {
 
 func TestTokenMaskCacheBoundedAndSkipsOversizedSpecs(t *testing.T) {
 	// Not parallel because it checks shared package-level tokenMaskTermCache bounds.
+	var state texttokens.TermMatchState
 	for i := range maxTokenMaskCacheEntries + 64 {
-		spec := `[["term` + strconv.Itoa(i) + `"]]`
-		terms, err := parseTokenMaskTerms(spec)
+		term := "term" + strconv.Itoa(i)
+		spec := `[["` + term + `"]]`
+		compiled, err := parseTokenMaskCompiled(spec)
 		require.NoError(t, err)
-		require.Len(t, terms, 1)
+		require.False(t, compiled.Empty())
+		state.Reset(compiled)
+		state.MatchText(term)
+		require.Equal(t, uint64(1), state.Mask())
 		require.LessOrEqual(t, tokenMaskTermCache.len(), maxTokenMaskCacheEntries)
 	}
 
@@ -91,9 +97,32 @@ func TestTokenMaskCacheBoundedAndSkipsOversizedSpecs(t *testing.T) {
 	}
 	hugeSpec := "[" + strings.Join(termsBefore, ",") + "]"
 	require.Greater(t, len(hugeSpec), maxTokenMaskSpecBytes)
-	parsed, err := parseTokenMaskTerms(hugeSpec)
+	parsed, err := parseTokenMaskCompiled(hugeSpec)
 	require.NoError(t, err)
-	require.Len(t, parsed, 1200)
-	_, cached := tokenMaskTermCache.get(hugeSpec)
+	require.False(t, parsed.Empty())
+	state.Reset(parsed)
+	state.MatchText("oversized0")
+	require.Equal(t, uint64(1), state.Mask())
+	_, cached := tokenMaskTermCache.getEntry(hugeSpec)
 	require.False(t, cached)
+}
+
+func TestOTelTokenMaskParallelDuckDBWorkersRaceFree(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	ctx := context.Background()
+	require.NoError(t, Register(ctx, db))
+	_, err = db.ExecContext(ctx, `set threads = 4`)
+	require.NoError(t, err)
+
+	var hits int
+	err = db.QueryRowContext(ctx, `
+		select count(*) from range(20000) t(i)
+		where (otel_token_mask($1, case when i % 200 = 0 then 'alpha timeout' else 'other payload' end) & 1::ubigint) <> 0::ubigint
+	`, `[["timeout"]]`).Scan(&hits)
+	require.NoError(t, err)
+	require.Equal(t, 100, hits)
 }
