@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -160,11 +161,14 @@ func setupOverviewBenchStore(tb testing.TB, spanCount, logCount int) (*store.Sto
 	tb.Cleanup(func() { s.Close() })
 
 	td, ld := buildOverviewBenchDataset(spanCount, logCount)
+	sealedTraces := redactiontest.SealTraces(tb, td)
+	sealedLogs := redactiontest.SealLogs(tb, ld)
 	if err := s.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(ctx, conn, td); err != nil {
+		if _, err := spans.IngestReport(ctx, conn, sealedTraces); err != nil {
 			return err
 		}
-		return logs.Ingest(ctx, conn, ld)
+		_, err := logs.IngestReport(ctx, conn, sealedLogs)
+		return err
 	}); err != nil {
 		tb.Fatal(err)
 	}

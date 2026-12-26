@@ -1,6 +1,7 @@
 package spans_test
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -66,10 +69,11 @@ func tracesWithDuplicateSpanID(n, dupes int) ptrace.Traces {
 
 func ingestReport(t *testing.T, s *store.Store, tr ptrace.Traces) (ingest.Rejected, error) {
 	t.Helper()
+	sealed := redactiontest.SealTraces(t, tr)
 	var rep ingest.Rejected
 	err := s.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rep, iErr = spans.IngestReport(t.Context(), conn, tr)
+		rep, iErr = spans.IngestReport(t.Context(), conn, sealed)
 		return iErr
 	})
 	return rep, err
@@ -279,8 +283,10 @@ func TestIngestRepeatsOwnedPayloadAcrossSpans(t *testing.T) {
 		sp.Attributes().PutInt("http.response.status_code", 200)
 	}
 
+	sealed := redactiontest.SealTraces(t, td)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -503,8 +509,10 @@ func TestSpanTimestampsRoundTripAcrossUint64Range(t *testing.T) {
 	skewed.SetStartTimestamp(pcommon.Timestamp(^uint64(0)))
 	skewed.SetEndTimestamp(0)
 
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -590,8 +598,10 @@ func TestSpanNumericEnumsRoundTripAndRemainSearchable(t *testing.T) {
 		span.SetStartTimestamp(pcommon.Timestamp(i + 1))
 		span.SetEndTimestamp(pcommon.Timestamp(i + 2))
 	}
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -728,4 +738,25 @@ func TestIngest_FailedSpanDoesNotSuppressValidDuplicateContender(t *testing.T) {
 		assert.Equal(t, "span_refused", rejections[0].kind)
 		assert.EqualValues(t, 2, rejections[0].occurrences)
 	})
+}
+
+func TestIngestReportRejectsUnsealedTraces(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCanceled, err := spans.IngestReport(canceledCtx, nil, redaction.RedactedTraces{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, repCanceled.Count())
+
+	var rep ingest.Rejected
+	err = s.WithConn(func(conn driver.Conn) error {
+		var iErr error
+		rep, iErr = spans.IngestReport(ctx, conn, redaction.RedactedTraces{})
+		return iErr
+	})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, rep.Count())
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from spans"))
 }

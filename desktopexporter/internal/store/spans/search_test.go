@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -23,7 +24,8 @@ func TestSpanMembershipExecutionAndExistentialSemantics(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, createTestTracePdata())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, createTestTracePdata()))
+		return ingestErr
 	}))
 	const traceID = "00000000000000000000000000000099"
 
@@ -116,7 +118,10 @@ func TestNativeRootKeepsSpanIDsTraceLocal(t *testing.T) {
 		span.SetSpanID(pcommon.SpanID{255, 255, 255, 255, 255, 255, 255, 255})
 		span.SetName(name)
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 	for i, name := range []string{"alpha", "beta"} {
 		sqlText, args, err := spans.MatchingRowsSQL(&search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: name}}, timerange.TimeRange{})
 		require.NoError(t, err)
@@ -173,7 +178,10 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 			lk0.Attributes().PutStr("extra", "second")
 		}
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 	text := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "needle"}}
 	child := func(key, value string) search.QueryNode {
 		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "event", Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
@@ -351,12 +359,13 @@ func TestGetSpanNames(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, namedSpans(map[string]int{
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, namedSpans(map[string]int{
 			"checkout/pay":    5,
 			"checkout/verify": 3,
 			"db/select 100%":  2,
 			"auth/login":      1,
-		}))
+		})))
+		return ingestErr
 	}))
 
 	// Most frequent first; ties broken by name.
@@ -442,7 +451,8 @@ func TestAttributeDefinitionsStayWithinRequestedTrace(t *testing.T) {
 	empty.SetTraceID(emptyTraceID)
 	empty.SetSpanID(pcommon.SpanID{1})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -643,7 +653,10 @@ func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
 		sp.SetEndTimestamp(pcommon.Timestamp(uint64(i)*1000 + 100))
 		sp.Events().AppendEmpty().SetName("ev-hit")
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 
 	query := &search.QueryNode{Type: "condition", Query: &search.Query{
 		Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field"},
@@ -726,7 +739,10 @@ func TestCombinedTraceSearchSemanticsWithFactoredPredicates(t *testing.T) {
 	// Trace 4: frontend ns=prod, span has same event carrying both tag=isolated and needle-event.
 	add(4, 1, "frontend", "prod", "other-op", "", "needle-event", "isolated")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	var prodRef string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -853,7 +869,10 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 		sp.Attributes().PutStr("http.method", "DELETE")
 	})
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	var frontendProdRef, frontendStagingRef string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -1020,7 +1039,10 @@ func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
 	spMissEvent.Attributes().PutStr("http.method", "GET")
 	spMissEvent.Events().AppendEmpty().SetName("ok")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	combined := search.QueryNode{
 		Type: "group",
@@ -1118,7 +1140,10 @@ func TestSpanAndMultiWordNotContainsExecution(t *testing.T) {
 	spAlphaOnly.SetEndTimestamp(2000)
 	spAlphaOnly.Attributes().PutStr("note", "only alpha present")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	q := search.QueryNode{
 		Type: "group",
@@ -1175,7 +1200,10 @@ func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testi
 	wildcard.Attributes().PutBool("flag", false)
 	wildcard.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(false)
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 
 	run := func(query *search.QueryNode) ([]string, error) {
 		var ids []string

@@ -11,6 +11,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -25,7 +26,8 @@ func TestNativeTypedSearchAgreesWithUntypedComparison(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, integrityTraces(1))
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, integrityTraces(1)))
+		return ingestErr
 	}))
 	count := func(typ, value string) int {
 		query := map[string]any{"type": "condition", "query": map[string]any{
@@ -60,7 +62,8 @@ func TestInlineSearchDistinguishesEmptyAndAbsent(t *testing.T) {
 	records.AppendEmpty().Attributes().PutStr("value", "null")
 	records.AppendEmpty()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 	for _, tc := range []struct {
 		kind, key, operator, value string
@@ -130,7 +133,10 @@ func TestIsNullMatchesAbsentScopedAttributesAcrossSignals(t *testing.T) {
 	l3 := logRecs.AppendEmpty()
 	l3.SetTimestamp(10)
 	l3.Attributes().PutStr("missing", "present")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	// Span 1: no attributes. Span 2: missing is string "present".
 	td := ptrace.NewTraces()
@@ -146,7 +152,10 @@ func TestIsNullMatchesAbsentScopedAttributesAcrossSignals(t *testing.T) {
 	s2.SetStartTimestamp(10)
 	s2.SetEndTimestamp(20)
 	s2.Attributes().PutStr("missing", "present")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, td) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
 	// Metric 1: datapoint with no attributes. Metric 2: datapoint with missing = "present".
 	md := pmetric.NewMetrics()
@@ -162,7 +171,10 @@ func TestIsNullMatchesAbsentScopedAttributesAcrossSignals(t *testing.T) {
 	dp2.SetTimestamp(10)
 	dp2.SetDoubleValue(2)
 	dp2.Attributes().PutStr("missing", "present")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, md))
+		return ingestErr
+	}))
 
 	queryFor := func(owner string, path []any, typ string) map[string]any {
 		return map[string]any{

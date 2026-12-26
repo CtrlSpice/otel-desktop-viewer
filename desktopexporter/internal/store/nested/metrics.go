@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/google/uuid"
@@ -54,7 +55,11 @@ func MetricIdentity(m pmetric.Metric, r, s map[string]any) (duckdb.UUID, int32, 
 	return id, temporality, monotonic
 }
 
-func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (ingest.Rejected, error) {
+func IngestMetrics(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (ingest.Rejected, error) {
+	m, err := sealed.Metrics()
+	if err != nil {
+		return ingest.Rejected{}, err
+	}
 	count := 0
 	skip := map[int]error{}
 	for _, r := range m.ResourceMetrics().All() {

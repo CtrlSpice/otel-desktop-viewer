@@ -14,69 +14,6 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-// MethodParamNames names each method's positional parameters, in order.
-//
-// JSON-RPC 2.0 permits params as an array or an object, and this is what makes
-// the object form work: a named request is reordered into the positional array
-// the handlers already read, so nothing downstream changes shape.
-//
-// Names match the Go store signatures and wire fields.
-//
-// Adding a parameter means appending here as well, and a test walks every
-// method to catch a list that has fallen behind its handler's bounds.
-//
-// deleteSpansByTraceID and deleteLogsByRefs are deliberately
-// absent. They are variadic -- parseIDParams reads the whole params array as
-// the list of ids, so ["a","b"] is two ids rather than one parameter holding
-// two. There is no position to give a name to, and modelling them as a single
-// named slot would nest the array one level deeper and break the delete. A
-// named call to them is refused with a message saying so, which is the honest
-// answer.
-var MethodParamNames = map[string][]string{
-	"getServiceLabels":       {"serviceRef"},
-	"discoverTelemetry":      {"options"},
-	"getHomeOverview":        {"options"},
-	"getTracesOverview":      {"options"},
-	"getLogsOverview":        {"options"},
-	"getMetricsOverview":     {"options"},
-	"searchTraceSummaries":   {"startTime", "endTime", "query", "limit", "sort"},
-	"getTraceView":           {"traceId", "query", "spanIds", "columns"},
-	"getTraceColumnPreviews": {"traceId", "columns"},
-	"getTraceOverview":       {"traceId"},
-	"getSpan":                {"spanId", "traceId", "limit"},
-	"searchLogSummaries":     {"startTime", "endTime", "query", "limit", "sort"},
-	"searchLogPage":          {"startTime", "endTime", "query", "limit", "sort", "pageSize", "offset", "columns"},
-	"aggregateLogs":          {"startTime", "endTime", "query", "groupBy", "stepNs", "limit"},
-	"getLogErrorNavigation":  {"startTime", "endTime", "query", "limit", "sort", "selectedLogRef"},
-	"getTraceLogSummaries":   {"traceId"},
-	"getLog":                 {"logRef"},
-	"searchMetricSummaries":  {"startTime", "endTime", "query", "limit", "sort"},
-	"getMetric":              {"metricRef"},
-	"getMetricSeries":        {"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"},
-	"getMetricSeriesOrder":   {"metricRef", "startTime", "endTime", "seriesRefs", "key", "direction"},
-	"getMetricView": {
-		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
-		"quantiles", "tzOffsetNs", "viewBuckets",
-		"sparklineBuckets", "selectedSeriesRefs", "tzName",
-		"datapointSeriesRefs", "datapointSeriesLimit",
-	},
-	"getMetricAggregateView": {
-		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
-		"quantiles", "tzOffsetNs", "viewBuckets",
-		"selectedSeriesRefs", "tzName", "datapointRef",
-	},
-	"getCrossServiceMetricAggregate": {
-		"name", "startTime", "endTime", "service", "where",
-		"groupBy", "targetBuckets", "quantiles", "tzOffsetNs", "tzName",
-	},
-	"searchAttributeMatches":                {"term", "signal", "owner", "path", "type"},
-	"getFieldValueCompletions":              {"signal", "field", "term", "limit"},
-	"getTraceAttributeDefinitionsByTraceID": {"traceId"},
-	"getTraceSpanCount":                     {"traceId"},
-	"deleteMetric":                          {"metricRef"},
-	"query":                                 {"sql", "limit"},
-}
-
 // normalizeParams rewrites object-form params into the positional array form.
 //
 // Array params and absent params pass through untouched.
@@ -87,6 +24,18 @@ var MethodParamNames = map[string][]string{
 // shorter array would silently drop everything after the gap. And an unknown
 // name is an error rather than being ignored: a caller who misspells
 // `startTime` must not receive results for a different window.
+func lookupNamedParams(method string) ([]string, bool) {
+	idx, ok := defaultRegistry.byName[method]
+	if !ok {
+		return nil, false
+	}
+	op := defaultRegistry.ops[idx]
+	if !op.SupportsNamedParams() {
+		return nil, false
+	}
+	return op.Params, true
+}
+
 func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -100,16 +49,14 @@ func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error
 		return json.RawMessage("[]"), nil
 	}
 
-	names, ok := MethodParamNames[method]
+	names, ok := lookupNamedParams(method)
 	if !ok {
 		return nil, fmt.Errorf(
 			"%s does not accept named parameters: %w", method, jsonrpc2.ErrInvalidParams)
 	}
 
 	var byName map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&byName); err != nil {
+	if err := DecodeWire(trimmed, &byName); err != nil {
 		return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
 	}
 
@@ -154,6 +101,72 @@ func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error
 		return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInternal, err)
 	}
 	return out, nil
+}
+
+// normalizeDirectParams converts in-process Go params into positional JSON
+// params matching normalizeParams semantics without unnecessary double-encoding.
+func normalizeDirectParams(method string, params any) (json.RawMessage, error) {
+	switch v := params.(type) {
+	case nil:
+		return json.RawMessage("[]"), nil
+	case json.RawMessage:
+		return normalizeParams(method, v)
+	case []any:
+		if len(v) == 0 {
+			return json.RawMessage("[]"), nil
+		}
+		out, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return out, nil
+	case map[string]any:
+		if len(v) == 0 {
+			return json.RawMessage("[]"), nil
+		}
+		names, ok := lookupNamedParams(method)
+		if !ok {
+			return nil, fmt.Errorf(
+				"%s does not accept named parameters: %w", method, jsonrpc2.ErrInvalidParams)
+		}
+		index := make(map[string]int, len(names))
+		for i, n := range names {
+			index[n] = i
+		}
+		highest := -1
+		positional := make([]any, len(names))
+		var unknown []string
+		for name, value := range v {
+			i, ok := index[name]
+			if !ok {
+				unknown = append(unknown, name)
+				continue
+			}
+			positional[i] = value
+			if i > highest {
+				highest = i
+			}
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return nil, fmt.Errorf(
+				"%s has no parameter %s; it takes %s: %w",
+				method, strings.Join(quoteAll(unknown), ", "),
+				strings.Join(quoteAll(names), ", "), jsonrpc2.ErrInvalidParams)
+		}
+		positional = positional[:highest+1]
+		out, err := json.Marshal(positional)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return out, nil
+	default:
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return normalizeParams(method, raw)
+	}
 }
 
 func quoteAll(in []string) []string {
@@ -206,7 +219,7 @@ func parseSearchLimit(params []any) (*int64, error) {
 	if len(params) < 4 || params[3] == nil {
 		return nil, nil
 	}
-	limit, err := parseTimestampParam(params[3], "limit")
+	limit, err := parseInt64Param(params[3], "limit")
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +257,7 @@ func parseOptionalInt(params []any, index int, name string) (int64, error) {
 	if len(params) <= index || params[index] == nil {
 		return 0, nil
 	}
-	return parseTimestampParam(params[index], name)
+	return parseInt64Param(params[index], name)
 }
 
 func parseOptionalNonNegativeInt(params []any, index int, name string) (int64, error) {
@@ -376,8 +389,8 @@ func normalizeUUID(s string) (string, error) {
 	return id.String(), nil
 }
 
-// parseTimestampParam reads a whole number sent either as a JSON string or as
-// a JSON number.
+// parseInt64Param reads a signed 64-bit whole number sent either as a JSON
+// string or as a JSON number.
 //
 // Nanosecond timestamps are around 1.8e18, and JSON numbers decoded into `any`
 // become float64, which is exact only to 2^53. Three of four realistic
@@ -391,23 +404,29 @@ func normalizeUUID(s string) (string, error) {
 // precision is already gone.
 //
 // Errors identify the parameter and invalid value.
-func parseTimestampParam(param any, paramName string) (int64, error) {
+func parseInt64Param(param any, paramName string) (int64, error) {
 	var text string
+	allowPlus := false
 	switch v := param.(type) {
 	case string:
 		text = v
+		allowPlus = true
 	case json.Number:
 		text = v.String()
 	case float64:
 		return 0, fmt.Errorf(
-			"%s decoded as float64, which cannot hold a nanosecond timestamp exactly: %w",
+			"%s decoded as float64, which cannot hold a 64-bit integer exactly: %w",
 			paramName, jsonrpc2.ErrInvalidParams)
 	default:
 		return 0, fmt.Errorf(
 			"%s must be a whole number, as a JSON number or a decimal string, got %T: %w",
 			paramName, param, jsonrpc2.ErrInvalidParams)
 	}
-
+	if !isBase10Integer(text, true, allowPlus) {
+		return 0, fmt.Errorf(
+			"%s must be a whole number, got %q: %w",
+			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
 	parsed, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf(
@@ -417,12 +436,9 @@ func parseTimestampParam(param any, paramName string) (int64, error) {
 	return parsed, nil
 }
 
-// parseOptionalTimestampParam is reserved for nullable time bounds. All other
-// numeric parameters keep parseTimestampParam's strict non-null contract.
-func parseOptionalTimestampParam(param any, paramName string) (*uint64, error) {
-	if param == nil {
-		return nil, nil
-	}
+// parseUint64Param reads an unsigned 64-bit whole number sent either as a JSON
+// string or as a JSON number without losing precision.
+func parseUint64Param(param any, paramName string) (uint64, error) {
 	var text string
 	switch v := param.(type) {
 	case string:
@@ -430,29 +446,47 @@ func parseOptionalTimestampParam(param any, paramName string) (*uint64, error) {
 	case json.Number:
 		text = v.String()
 	case float64:
-		return nil, fmt.Errorf(
-			"%s decoded as float64, which cannot hold a nanosecond timestamp exactly: %w",
+		return 0, fmt.Errorf(
+			"%s decoded as float64, which cannot hold a 64-bit integer exactly: %w",
 			paramName, jsonrpc2.ErrInvalidParams)
 	default:
-		return nil, fmt.Errorf(
+		return 0, fmt.Errorf(
 			"%s must be an unsigned whole number, as a JSON number or a decimal string, got %T: %w",
 			paramName, param, jsonrpc2.ErrInvalidParams)
 	}
-	parsed, err := strconv.ParseUint(text, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf(
+	if !isBase10Integer(text, false, false) {
+		return 0, fmt.Errorf(
 			"%s must be an unsigned whole number, got %q: %w",
 			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
+	parsed, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf(
+			"%s must be an unsigned whole number, got %q: %w",
+			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
+	return parsed, nil
+}
+
+// parseOptionalUint64Param is reserved for nullable unsigned bounds such as
+// time windows. All other numeric parameters keep non-null contracts.
+func parseOptionalUint64Param(param any, paramName string) (*uint64, error) {
+	if param == nil {
+		return nil, nil
+	}
+	parsed, err := parseUint64Param(param, paramName)
+	if err != nil {
+		return nil, err
 	}
 	return &parsed, nil
 }
 
 func parseTimeRange(startParam, endParam any) (store.TimeRange, error) {
-	startTime, err := parseOptionalTimestampParam(startParam, "startTime")
+	startTime, err := parseOptionalUint64Param(startParam, "startTime")
 	if err != nil {
 		return store.TimeRange{}, err
 	}
-	endTime, err := parseOptionalTimestampParam(endParam, "endTime")
+	endTime, err := parseOptionalUint64Param(endParam, "endTime")
 	if err != nil {
 		return store.TimeRange{}, err
 	}
@@ -464,16 +498,14 @@ func parseTimeRange(startParam, endParam any) (store.TimeRange, error) {
 //
 // Every params decode in this file goes through here. Using json.Unmarshal
 // directly would silently reintroduce the float64 rounding that
-// parseTimestampParam exists to avoid.
+// parseInt64Param exists to avoid.
 // DecodeParams unmarshals JSON-RPC parameters using json.Number for precision.
 func DecodeParams(raw json.RawMessage, dst any) error {
 	return decodeParams(raw, dst)
 }
 
 func decodeParams(raw json.RawMessage, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return dec.Decode(dst)
+	return DecodeWire(raw, dst)
 }
 
 func validateNoParams(raw json.RawMessage) error {

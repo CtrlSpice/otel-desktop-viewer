@@ -84,11 +84,20 @@ func validateRawEvalTag(raw string) error {
 	return nil
 }
 
-func resolveAnnotationRedactor(r *redaction.Redactor) (*redaction.Redactor, error) {
-	if r != nil {
-		return r, nil
+func normalizeSealedEvalTag(sealed redaction.RedactedString) (string, error) {
+	raw, err := sealed.Value()
+	if err != nil {
+		return "", err
 	}
-	return redaction.Default()
+	return NormalizeEvalTag(raw)
+}
+
+func normalizeSealedEvalNote(sealed redaction.RedactedString) (string, error) {
+	raw, err := sealed.Value()
+	if err != nil {
+		return "", err
+	}
+	return NormalizeEvalNote(raw)
 }
 
 // NormalizeEvalTag collapses internal whitespace, trims ends, lowercases, and enforces length and control-character checks.
@@ -219,21 +228,19 @@ func readTargetTagsTx(ctx context.Context, tx *sql.Tx, scopeKind, evaluation, sc
 	return tags, rows.Err()
 }
 
-// AddTag normalizes and attaches one local tag to an existing experiment or case target.
-func AddTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string) (EvalTagMutationResult, error) {
-	return AddTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, nil)
-}
-
 // AddTagWithRedactor redacts, normalizes, and attaches one local tag to an existing experiment or case target.
 func AddTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string, redactor *redaction.Redactor) (EvalTagMutationResult, error) {
+	if redactor == nil {
+		return EvalTagMutationResult{}, redaction.ErrNilRedactor
+	}
 	if err := validateRawEvalTag(tag); err != nil {
 		return EvalTagMutationResult{}, err
 	}
-	activeRedactor, err := resolveAnnotationRedactor(redactor)
+	sealedTag, err := redactor.SealString(tag)
 	if err != nil {
 		return EvalTagMutationResult{}, err
 	}
-	normTag, err := NormalizeEvalTag(activeRedactor.String(tag))
+	normTag, err := normalizeSealedEvalTag(sealedTag)
 	if err != nil {
 		return EvalTagMutationResult{}, err
 	}
@@ -279,22 +286,20 @@ func AddTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, 
 	}, nil
 }
 
-// RemoveTag detaches one local tag from an experiment or case target.
-func RemoveTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string) (EvalTagMutationResult, error) {
-	return RemoveTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, nil)
-}
-
 // RemoveTagWithRedactor detaches one local tag from an experiment or case target, matching a legacy raw tag before its redacted form.
 func RemoveTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string, redactor *redaction.Redactor) (EvalTagMutationResult, error) {
+	if redactor == nil {
+		return EvalTagMutationResult{}, redaction.ErrNilRedactor
+	}
 	if err := validateRawEvalTag(tag); err != nil {
 		return EvalTagMutationResult{}, err
 	}
-	activeRedactor, err := resolveAnnotationRedactor(redactor)
+	sealedTag, err := redactor.SealString(tag)
 	if err != nil {
 		return EvalTagMutationResult{}, err
 	}
 	normRaw, rawErr := NormalizeEvalTag(tag)
-	normRedacted, redErr := NormalizeEvalTag(activeRedactor.String(tag))
+	normRedacted, redErr := normalizeSealedEvalTag(sealedTag)
 	if rawErr != nil && redErr != nil {
 		return EvalTagMutationResult{}, ErrInvalidEvalTag
 	}
@@ -359,24 +364,22 @@ func RemoveTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluatio
 	}, nil
 }
 
-// SetNote saves a trimmed note or deletes the note row when empty.
-func SetNote(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, note string) (EvalNoteMutationResult, error) {
-	return SetNoteWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, note, nil)
-}
-
 // SetNoteWithRedactor redacts and saves a trimmed note or deletes the note row when empty.
 func SetNoteWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, note string, redactor *redaction.Redactor) (EvalNoteMutationResult, error) {
+	if redactor == nil {
+		return EvalNoteMutationResult{}, redaction.ErrNilRedactor
+	}
 	if strings.TrimSpace(scopeKey) == "" || (strings.TrimSpace(scopeKind) != AnnotationScopeExperiment && strings.TrimSpace(scopeKind) != AnnotationScopeCase) {
 		return EvalNoteMutationResult{}, ErrInvalidEvalAnnotationScope
 	}
 	if !utf8.ValidString(note) {
 		return EvalNoteMutationResult{}, ErrEvalNoteTooLong
 	}
-	activeRedactor, err := resolveAnnotationRedactor(redactor)
+	sealedNote, err := redactor.SealString(note)
 	if err != nil {
 		return EvalNoteMutationResult{}, err
 	}
-	normNote, err := NormalizeEvalNote(activeRedactor.String(note))
+	normNote, err := normalizeSealedEvalNote(sealedNote)
 	if err != nil {
 		return EvalNoteMutationResult{}, err
 	}

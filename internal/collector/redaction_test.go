@@ -1,51 +1,28 @@
 package collector
 
 import (
-	"context"
 	"math"
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/component/componenttest"
-	"go.opentelemetry.io/collector/consumer"
-	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	"go.opentelemetry.io/collector/processor"
 )
 
-// startRedaction builds traces, logs, and metrics processors from the production Collector config.
-func startRedaction(t *testing.T, traces consumer.Traces, logs consumer.Logs, metrics consumer.Metrics) (processor.Traces, processor.Logs, processor.Metrics) {
+func defaultRedactor(t *testing.T) *redaction.Redactor {
 	t.Helper()
-	cfg, err := resolveConfig(t, testOptions())
+	r, err := redaction.Default()
 	require.NoError(t, err)
-	require.NoError(t, cfg.Validate())
-	factories, err := Components()
-	require.NoError(t, err)
-	id := component.MustNewID("redaction")
-	factory := factories.Processors[id.Type()]
-	set := processor.Settings{ID: id, TelemetrySettings: componenttest.NewNopTelemetrySettings()}
-	tr, err := factory.CreateTraces(t.Context(), set, cfg.Processors[id], traces)
-	require.NoError(t, err)
-	lr, err := factory.CreateLogs(t.Context(), set, cfg.Processors[id], logs)
-	require.NoError(t, err)
-	mr, err := factory.CreateMetrics(t.Context(), set, cfg.Processors[id], metrics)
-	require.NoError(t, err)
-	for _, p := range []component.Component{tr, lr, mr} {
-		require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
-		t.Cleanup(func() { require.NoError(t, p.Shutdown(context.Background())) })
-	}
-	return tr, lr, mr
+	return r
 }
 
 func TestRedactionSecretValues(t *testing.T) {
-	sink := &consumertest.LogsSink{}
-	_, p, _ := startRedaction(t, consumertest.NewNop(), sink, consumertest.NewNop())
+	r := defaultRedactor(t)
 	for _, input := range []string{
 		`{"access":"synthetic-secret","refresh":"synthetic-secret","credentialID":"keep-id"}`,
 		`{"clientSecret":"synthetic-secret","password":"synthetic-secret"}`,
@@ -90,8 +67,11 @@ func TestRedactionSecretValues(t *testing.T) {
 			log := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 			log.Body().SetStr(input)
 			log.Attributes().PutStr("payload", input)
-			require.NoError(t, p.ConsumeLogs(t.Context(), logs))
-			got := sink.AllLogs()[len(sink.AllLogs())-1].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+			sealed, err := r.SealLogs(logs)
+			require.NoError(t, err)
+			unwrapped, err := sealed.Logs()
+			require.NoError(t, err)
+			got := unwrapped.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
 			for _, value := range []string{got.Body().Str(), got.Attributes().AsRaw()["payload"].(string)} {
 				assert.NotEqual(t, input, value)
 				assert.NotContains(t, value, "synthetic-secret")
@@ -152,20 +132,27 @@ func redactionFixture() (ptrace.Traces, plog.Logs, pmetric.Metrics) {
 }
 
 func TestRedactionAllSupportedOwners(t *testing.T) {
-	ts, ls, ms := &consumertest.TracesSink{}, &consumertest.LogsSink{}, &consumertest.MetricsSink{}
-	tp, lp, mp := startRedaction(t, ts, ls, ms)
+	r := defaultRedactor(t)
 	traces, logs, metrics := redactionFixture()
-	require.NoError(t, tp.ConsumeTraces(t.Context(), traces))
-	require.NoError(t, lp.ConsumeLogs(t.Context(), logs))
-	require.NoError(t, mp.ConsumeMetrics(t.Context(), metrics))
-	traces, logs, metrics = ts.AllTraces()[0], ls.AllLogs()[0], ms.AllMetrics()[0]
+	st, err := r.SealTraces(traces)
+	require.NoError(t, err)
+	sl, err := r.SealLogs(logs)
+	require.NoError(t, err)
+	sm, err := r.SealMetrics(metrics)
+	require.NoError(t, err)
+	traces, err = st.Traces()
+	require.NoError(t, err)
+	logs, err = sl.Logs()
+	require.NoError(t, err)
+	metrics, err = sm.Metrics()
+	require.NoError(t, err)
 	rs, rl, rm := traces.ResourceSpans().At(0), logs.ResourceLogs().At(0), metrics.ResourceMetrics().At(0)
-	ss, sl, sm := rs.ScopeSpans().At(0), rl.ScopeLogs().At(0), rm.ScopeMetrics().At(0)
-	span, log, metric := ss.Spans().At(0), sl.LogRecords().At(0), sm.Metrics().At(0)
+	ss, slScope, smScope := rs.ScopeSpans().At(0), rl.ScopeLogs().At(0), rm.ScopeMetrics().At(0)
+	span, log, metric := ss.Spans().At(0), slScope.LogRecords().At(0), smScope.Metrics().At(0)
 	for i, attrs := range []pcommon.Map{
 		rs.Resource().Attributes(), ss.Scope().Attributes(), span.Attributes(), span.Events().At(0).Attributes(),
-		rl.Resource().Attributes(), sl.Scope().Attributes(), log.Attributes(),
-		rm.Resource().Attributes(), sm.Scope().Attributes(), metric.Gauge().DataPoints().At(0).Attributes(),
+		rl.Resource().Attributes(), slScope.Scope().Attributes(), log.Attributes(),
+		rm.Resource().Attributes(), smScope.Scope().Attributes(), metric.Gauge().DataPoints().At(0).Attributes(),
 	} {
 		assert.Len(t, attrs.AsRaw(), 9, i)
 		for key, value := range attrs.All() {
@@ -195,8 +182,7 @@ func TestRedactionAllSupportedOwners(t *testing.T) {
 }
 
 func TestRedactionPreservesNonmatchingValues(t *testing.T) {
-	sink := &consumertest.LogsSink{}
-	_, p, _ := startRedaction(t, consumertest.NewNop(), sink, consumertest.NewNop())
+	r := defaultRedactor(t)
 	logs := plog.NewLogs()
 	records := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
 	log := records.AppendEmpty()
@@ -221,15 +207,17 @@ func TestRedactionPreservesNonmatchingValues(t *testing.T) {
 	// Protobuf comparison retains IEEE bits, integers, and all container types.
 	before, err := (&plog.ProtoMarshaler{}).MarshalLogs(logs)
 	require.NoError(t, err)
-	require.NoError(t, p.ConsumeLogs(t.Context(), logs))
-	after, err := (&plog.ProtoMarshaler{}).MarshalLogs(sink.AllLogs()[0])
+	sealed, err := r.SealLogs(logs)
+	require.NoError(t, err)
+	unwrapped, err := sealed.Logs()
+	require.NoError(t, err)
+	after, err := (&plog.ProtoMarshaler{}).MarshalLogs(unwrapped)
 	require.NoError(t, err)
 	assert.Equal(t, before, after)
 }
 
 func TestRedactionCoverageAndStructuralBoundaries(t *testing.T) {
-	ts, ms := &consumertest.TracesSink{}, &consumertest.MetricsSink{}
-	tp, _, mp := startRedaction(t, ts, consumertest.NewNop(), ms)
+	r := defaultRedactor(t)
 	traces, _, metrics := redactionFixture()
 	span := traces.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 	nestedIn, ok := span.Attributes().Get("nested")
@@ -243,9 +231,15 @@ func TestRedactionCoverageAndStructuralBoundaries(t *testing.T) {
 	metric := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 	metric.Metadata().PutStr("password", secret)
 	metric.Gauge().DataPoints().At(0).Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", secret)
-	require.NoError(t, tp.ConsumeTraces(t.Context(), traces))
-	require.NoError(t, mp.ConsumeMetrics(t.Context(), metrics))
-	span = ts.AllTraces()[0].ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	st, err := r.SealTraces(traces)
+	require.NoError(t, err)
+	sm, err := r.SealMetrics(metrics)
+	require.NoError(t, err)
+	unwrappedTraces, err := st.Traces()
+	require.NoError(t, err)
+	unwrappedMetrics, err := sm.Metrics()
+	require.NoError(t, err)
+	span = unwrappedTraces.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 	// Structural operation and event names stay untouched.
 	assert.Equal(t, secret, span.Name())
 	assert.Equal(t, secret, span.Events().At(0).Name())
@@ -253,7 +247,7 @@ func TestRedactionCoverageAndStructuralBoundaries(t *testing.T) {
 	assert.NotContains(t, span.Status().Message(), "synthetic-secret")
 	assert.Contains(t, span.Status().Message(), "****")
 	assert.Equal(t, "****", span.Links().At(0).Attributes().AsRaw()["password"])
-	metric = ms.AllMetrics()[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
+	metric = unwrappedMetrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 	assert.Equal(t, "****", metric.Metadata().AsRaw()["password"])
 	assert.Equal(t, "****", metric.Gauge().DataPoints().At(0).Exemplars().At(0).FilteredAttributes().AsRaw()["password"])
 	// Matching composite attributes preserve their container type and sibling precision.

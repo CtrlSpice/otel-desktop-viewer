@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"embed"
 	"encoding/hex"
 	"io/fs"
 	"net/http"
@@ -13,11 +14,15 @@ import (
 	"go.uber.org/zap"
 )
 
-// spaHandler serves the single-page app. A GET/HEAD for an existing file is served
-// as-is. Extension-less paths with no matching file fall back to index.html so the
-// client router owns the route (e.g. a deep-linked /traces/{id} or a refreshed
-// /metrics). Paths with a file extension that do not exist 404 normally. Non-GET
-// requests fall through to the file server.
+//go:embed static
+var embeddedFrontend embed.FS
+
+func (s *HTTPServer) serveFrontend(w http.ResponseWriter, r *http.Request) {
+	s.frontend.ServeHTTP(w, r)
+}
+
+func frontendFS() (fs.FS, error) { return fs.Sub(embeddedFrontend, "static") }
+
 // Cache policy for the embedded frontend. Two populations, two rules.
 //
 // Everything under assets/ is content-hashed by Vite, so its URL changes
@@ -30,7 +35,12 @@ const (
 	revalidateCacheControl = "no-cache"
 )
 
-func spaHandler(fsys fs.FS, logger *zap.Logger) http.Handler {
+// frontendHandler serves the single-page app. A GET/HEAD for an existing file is served
+// as-is. Extension-less paths with no matching file fall back to index.html so the
+// client router owns the route (e.g. a deep-linked /traces/{id} or a refreshed
+// /metrics). Paths with a file extension that do not exist 404 normally. Non-GET
+// requests fall through to the file server.
+func frontendHandler(fsys fs.FS, logger *zap.Logger) http.Handler {
 	fileServer := http.FileServerFS(fsys)
 
 	// Embedded bytes are immutable, so compute the validator once.

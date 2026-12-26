@@ -1,6 +1,7 @@
 package nested_test
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
@@ -9,7 +10,10 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -41,11 +45,14 @@ func TestNestedAttributesShredAndReopen(t *testing.T) {
 			points.At(0).CopyTo(points.AppendEmpty())
 		}
 	}
+	sealedTraces := redactiontest.SealTraces(t, traces)
+	sealedMetrics := redactiontest.SealMetrics(t, metric)
 	require.NoError(t, s.WithConn(func(c driver.Conn) error {
-		if err := spans.Ingest(t.Context(), c, traces); err != nil {
+		if _, err := spans.IngestReport(t.Context(), c, sealedTraces); err != nil {
 			return err
 		}
-		return metrics.Ingest(t.Context(), c, metric)
+		_, err := metrics.IngestReport(t.Context(), c, sealedMetrics)
+		return err
 	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		_, err := db.Exec("checkpoint")
@@ -66,6 +73,30 @@ func TestNestedAttributesShredAndReopen(t *testing.T) {
 				where column_name=? and segment_type='BIGINT' and stats like '%9007199254740993%'`, location[0], location[1]).Scan(&count))
 			require.Positive(t, count, "physical nested attribute segment: %v", location)
 		}
+		return nil
+	}))
+}
+
+func TestIngestMetricsRejectsUnsealedMetrics(t *testing.T) {
+	ctx := t.Context()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCanceled, err := nested.IngestMetrics(canceledCtx, nil, redaction.RedactedMetrics{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	require.Zero(t, repCanceled.Count())
+
+	s, err := store.NewStore(ctx, "", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		_, err := nested.IngestMetrics(ctx, conn, redaction.RedactedMetrics{})
+		return err
+	})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		require.Zero(t, scalar(t, db, `select count(*) from metrics`))
+		require.Zero(t, scalar(t, db, `select count(*) from metric_datapoints`))
 		return nil
 	}))
 }

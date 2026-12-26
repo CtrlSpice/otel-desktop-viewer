@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -22,10 +21,37 @@ import (
 // MaxTokenBytes caps each indexed token on a UTF-8 rune boundary.
 const MaxTokenBytes = 256
 
-var (
-	splitText    = regexp.MustCompile(`[^\p{L}\p{N}_.:/?=&%#@+~-]+`)
-	plainTokenRe = regexp.MustCompile(`[\p{L}\p{N}]+`)
+const (
+	clsDelim uint8 = iota
+	clsSep         // _ . : / ? = & % # @ + ~ -
+	clsPlain       // 0-9 a-z A-Z
 )
+
+var asciiClass = func() [256]uint8 {
+	var t [256]uint8
+	for c := '0'; c <= '9'; c++ {
+		t[c] = clsPlain
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = clsPlain
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = clsPlain
+	}
+	for _, c := range "_.:/?=&%#@+~-" {
+		t[c] = clsSep
+	}
+	return t
+}()
+
+type wordSpan struct {
+	start int
+	end   int
+}
+
+func isUnicodePlain(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r)
+}
 
 // TokenMeta holds scalar token metadata stored in search_tokens.
 type TokenMeta struct {
@@ -40,12 +66,48 @@ type TokenMeta struct {
 
 // SplitWords splits value on token delimiter boundaries into non-empty words.
 func SplitWords(value string) []string {
-	parts := splitText.Split(value, -1)
-	words := parts[:0]
-	for _, word := range parts {
-		if word != "" {
-			words = append(words, word)
+	var words []string
+	i := 0
+	n := len(value)
+	for i < n {
+		for i < n {
+			b := value[i]
+			if b < utf8.RuneSelf {
+				if asciiClass[b] != clsDelim {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(value[i:])
+			if isUnicodePlain(r) {
+				break
+			}
+			i += size
 		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n {
+			b := value[i]
+			if b < utf8.RuneSelf {
+				if asciiClass[b] == clsDelim {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(value[i:])
+			if !isUnicodePlain(r) {
+				break
+			}
+			i += size
+		}
+		words = append(words, value[start:i])
+	}
+	if words == nil {
+		return []string{}
 	}
 	return words
 }
@@ -54,18 +116,18 @@ func capTokenBytes(tok string, limit int) string {
 	if len(tok) <= limit {
 		return tok
 	}
-	cut := 0
-	for i := range tok {
-		if i > limit {
-			break
-		}
-		cut = i
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(tok[cut]) {
+		cut--
 	}
 	return tok[:cut]
 }
 
 // ExtractTokens returns distinct lowercase compound and alphanumeric tokens in text.
 func ExtractTokens(text string) []string {
+	if text == "" {
+		return nil
+	}
 	return AppendExtractedTokens(nil, map[string]struct{}{}, text)
 }
 
@@ -75,26 +137,354 @@ func AppendExtractedTokens(dst []string, seen map[string]struct{}, text string) 
 	if text == "" {
 		return dst
 	}
-	lower := strings.ToLower(text)
-	add := func(tok string) {
-		if tok == "" {
-			return
+	firstUpper := -1
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			return appendExtractedTokensUTF8(dst, seen, strings.ToLower(text))
 		}
-		tok = capTokenBytes(tok, MaxTokenBytes)
-		if tok == "" {
-			return
+		if c >= 'A' && c <= 'Z' && firstUpper < 0 {
+			firstUpper = i
 		}
-		if _, ok := seen[tok]; ok {
-			return
-		}
-		seen[tok] = struct{}{}
-		dst = append(dst, tok)
 	}
-	for _, tok := range SplitWords(lower) {
-		add(tok)
+	if firstUpper < 0 {
+		return appendExtractedTokensLowerASCII(dst, seen, text)
 	}
-	for _, tok := range plainTokenRe.FindAllString(lower, -1) {
-		add(tok)
+	if len(text) <= MaxTokenBytes {
+		var buf [MaxTokenBytes]byte
+		copy(buf[:firstUpper], text[:firstUpper])
+		for i := firstUpper; i < len(text); i++ {
+			c := text[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return appendExtractedTokensLowerASCIIBuf(dst, seen, text, buf[:len(text)])
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	b.WriteString(text[:firstUpper])
+	for i := firstUpper; i < len(text); i++ {
+		c := text[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return appendExtractedTokensLowerASCII(dst, seen, b.String())
+}
+
+func appendExtractedTokensLowerASCII(dst []string, seen map[string]struct{}, s string) []string {
+	var mixedBuf [16]wordSpan
+	mixedCount := 0
+	overflowStart := -1
+	lastMixedEnd := 0
+
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && asciiClass[s[i]] == clsDelim {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		hasSep := false
+		hasPlain := false
+		for i < n {
+			cls := asciiClass[s[i]]
+			if cls == clsDelim {
+				break
+			}
+			if cls == clsSep {
+				hasSep = true
+			} else {
+				hasPlain = true
+			}
+			i++
+		}
+		end := i
+		tokEnd := end
+		if tokEnd-start > MaxTokenBytes {
+			tokEnd = start + MaxTokenBytes
+		}
+		tok := s[start:tokEnd]
+		if _, ok := seen[tok]; !ok {
+			seen[tok] = struct{}{}
+			dst = append(dst, tok)
+		}
+		if hasSep && hasPlain {
+			if mixedCount < len(mixedBuf) {
+				mixedBuf[mixedCount] = wordSpan{start: start, end: end}
+				mixedCount++
+			} else if overflowStart < 0 {
+				overflowStart = start
+			}
+			lastMixedEnd = end
+		}
+	}
+
+	if mixedCount == 0 {
+		return dst
+	}
+
+	for m := 0; m < mixedCount; m++ {
+		dst = appendPlainTokensLowerASCII(dst, seen, s, mixedBuf[m].start, mixedBuf[m].end)
+	}
+	if overflowStart >= 0 {
+		dst = appendPlainTokensLowerASCII(dst, seen, s, overflowStart, lastMixedEnd)
+	}
+	return dst
+}
+
+func appendPlainTokensLowerASCII(dst []string, seen map[string]struct{}, s string, start, end int) []string {
+	i := start
+	for i < end {
+		for i < end && asciiClass[s[i]] != clsPlain {
+			i++
+		}
+		if i >= end {
+			break
+		}
+		pStart := i
+		for i < end && asciiClass[s[i]] == clsPlain {
+			i++
+		}
+		pEnd := i
+		if pEnd-pStart > MaxTokenBytes {
+			pEnd = pStart + MaxTokenBytes
+		}
+		tok := s[pStart:pEnd]
+		if _, ok := seen[tok]; !ok {
+			seen[tok] = struct{}{}
+			dst = append(dst, tok)
+		}
+	}
+	return dst
+}
+
+func appendExtractedTokensLowerASCIIBuf(dst []string, seen map[string]struct{}, orig string, buf []byte) []string {
+	var mixedBuf [16]wordSpan
+	mixedCount := 0
+	overflowStart := -1
+	lastMixedEnd := 0
+	var lowerStr string
+
+	n := len(buf)
+	i := 0
+	for i < n {
+		for i < n && asciiClass[buf[i]] == clsDelim {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		hasSep := false
+		hasPlain := false
+		for i < n {
+			cls := asciiClass[buf[i]]
+			if cls == clsDelim {
+				break
+			}
+			if cls == clsSep {
+				hasSep = true
+			} else {
+				hasPlain = true
+			}
+			i++
+		}
+		end := i
+		dst, lowerStr = appendASCIIBufToken(dst, seen, orig, buf, lowerStr, start, end)
+		if hasSep && hasPlain {
+			if mixedCount < len(mixedBuf) {
+				mixedBuf[mixedCount] = wordSpan{start: start, end: end}
+				mixedCount++
+			} else if overflowStart < 0 {
+				overflowStart = start
+			}
+			lastMixedEnd = end
+		}
+	}
+
+	if mixedCount == 0 {
+		return dst
+	}
+
+	for m := 0; m < mixedCount; m++ {
+		dst, lowerStr = appendPlainTokensLowerASCIIBuf(dst, seen, orig, buf, lowerStr, mixedBuf[m].start, mixedBuf[m].end)
+	}
+	if overflowStart >= 0 {
+		dst, _ = appendPlainTokensLowerASCIIBuf(dst, seen, orig, buf, lowerStr, overflowStart, lastMixedEnd)
+	}
+	return dst
+}
+
+func appendPlainTokensLowerASCIIBuf(dst []string, seen map[string]struct{}, orig string, buf []byte, lowerStr string, start, end int) ([]string, string) {
+	i := start
+	for i < end {
+		for i < end && asciiClass[buf[i]] != clsPlain {
+			i++
+		}
+		if i >= end {
+			break
+		}
+		pStart := i
+		for i < end && asciiClass[buf[i]] == clsPlain {
+			i++
+		}
+		dst, lowerStr = appendASCIIBufToken(dst, seen, orig, buf, lowerStr, pStart, i)
+	}
+	return dst, lowerStr
+}
+
+func appendASCIIBufToken(dst []string, seen map[string]struct{}, orig string, buf []byte, lowerStr string, start, end int) ([]string, string) {
+	if _, ok := seen[string(buf[start:end])]; ok {
+		return dst, lowerStr
+	}
+	var tok string
+	if string(buf[start:end]) == orig[start:end] {
+		tok = orig[start:end]
+	} else {
+		if lowerStr == "" {
+			lowerStr = string(buf)
+		}
+		tok = lowerStr[start:end]
+	}
+	seen[tok] = struct{}{}
+	return append(dst, tok), lowerStr
+}
+
+func appendExtractedTokensUTF8(dst []string, seen map[string]struct{}, lower string) []string {
+	var mixedBuf [16]wordSpan
+	mixedCount := 0
+	overflowStart := -1
+	lastMixedEnd := 0
+
+	n := len(lower)
+	i := 0
+	for i < n {
+		for i < n {
+			b := lower[i]
+			if b < utf8.RuneSelf {
+				if asciiClass[b] != clsDelim {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(lower[i:])
+			if isUnicodePlain(r) {
+				break
+			}
+			i += size
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		hasSep := false
+		hasPlain := false
+		for i < n {
+			b := lower[i]
+			if b < utf8.RuneSelf {
+				cls := asciiClass[b]
+				if cls == clsDelim {
+					break
+				}
+				if cls == clsSep {
+					hasSep = true
+				} else {
+					hasPlain = true
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(lower[i:])
+			if !isUnicodePlain(r) {
+				break
+			}
+			hasPlain = true
+			i += size
+		}
+		end := i
+		tok := capTokenBytes(lower[start:end], MaxTokenBytes)
+		if tok != "" {
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				dst = append(dst, tok)
+			}
+		}
+		if hasSep && hasPlain {
+			if mixedCount < len(mixedBuf) {
+				mixedBuf[mixedCount] = wordSpan{start: start, end: end}
+				mixedCount++
+			} else if overflowStart < 0 {
+				overflowStart = start
+			}
+			lastMixedEnd = end
+		}
+	}
+
+	if mixedCount == 0 {
+		return dst
+	}
+
+	for m := 0; m < mixedCount; m++ {
+		dst = appendPlainTokensUTF8(dst, seen, lower, mixedBuf[m].start, mixedBuf[m].end)
+	}
+	if overflowStart >= 0 {
+		dst = appendPlainTokensUTF8(dst, seen, lower, overflowStart, lastMixedEnd)
+	}
+	return dst
+}
+
+func appendPlainTokensUTF8(dst []string, seen map[string]struct{}, lower string, start, end int) []string {
+	i := start
+	for i < end {
+		for i < end {
+			b := lower[i]
+			if b < utf8.RuneSelf {
+				if asciiClass[b] == clsPlain {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(lower[i:end])
+			if isUnicodePlain(r) {
+				break
+			}
+			i += size
+		}
+		if i >= end {
+			break
+		}
+		pStart := i
+		for i < end {
+			b := lower[i]
+			if b < utf8.RuneSelf {
+				if asciiClass[b] != clsPlain {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(lower[i:end])
+			if !isUnicodePlain(r) {
+				break
+			}
+			i += size
+		}
+		tok := capTokenBytes(lower[pStart:i], MaxTokenBytes)
+		if tok != "" {
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				dst = append(dst, tok)
+			}
+		}
 	}
 	return dst
 }
@@ -105,21 +495,29 @@ func SignatureMask(lowerTerm string) [4]uint64 {
 	if len(lowerTerm) < 3 {
 		return sigs
 	}
-	for i := 0; i+2 < len(lowerTerm); i++ {
-		b0 := uint32(lowerTerm[i])
-		b1 := uint32(lowerTerm[i+1])
-		b2 := uint32(lowerTerm[i+2])
+	b0 := uint32(lowerTerm[0])
+	b1 := uint32(lowerTerm[1])
+	for i := 2; i < len(lowerTerm); i++ {
+		b2 := uint32(lowerTerm[i])
 		h1 := ((b0*31+b1)*31 + b2) & 255
 		h2 := ((b0*131+b1)*131 + b2) & 255
 		sigs[h1>>6] |= uint64(1) << (h1 & 63)
 		sigs[h2>>6] |= uint64(1) << (h2 & 63)
+		b0, b1 = b1, b2
 	}
 	return sigs
 }
 
 // TokenHash returns the 64-bit MD5 prefix hash stored in search_tokens.token_hash.
 func TokenHash(lowerToken string) uint64 {
-	sum := md5.Sum([]byte(lowerToken))
+	var sum [md5.Size]byte
+	if len(lowerToken) <= MaxTokenBytes {
+		var buf [MaxTokenBytes]byte
+		n := copy(buf[:], lowerToken)
+		sum = md5.Sum(buf[:n])
+	} else {
+		sum = md5.Sum([]byte(lowerToken))
+	}
 	return binary.BigEndian.Uint64(sum[:8])
 }
 
@@ -261,29 +659,6 @@ func MatchTermsMask(tokens []string, terms [][]string) uint64 {
 		}
 	}
 	return mask
-}
-
-var (
-	asciiPlainChar    [128]bool
-	asciiCompoundChar [128]bool
-)
-
-func init() {
-	for b := byte('a'); b <= 'z'; b++ {
-		asciiPlainChar[b] = true
-		asciiCompoundChar[b] = true
-	}
-	for b := byte('A'); b <= 'Z'; b++ {
-		asciiPlainChar[b] = true
-		asciiCompoundChar[b] = true
-	}
-	for b := byte('0'); b <= '9'; b++ {
-		asciiPlainChar[b] = true
-		asciiCompoundChar[b] = true
-	}
-	for _, b := range []byte("_.:/?=&%#@+~-") {
-		asciiCompoundChar[b] = true
-	}
 }
 
 type compiledTerm struct {
@@ -545,16 +920,16 @@ func isASCIIString(s string) bool {
 
 func isUnicodePlainRune(r rune) bool {
 	if r < utf8.RuneSelf {
-		return asciiPlainChar[r]
+		return asciiClass[r] == clsPlain
 	}
-	return unicode.IsLetter(r) || unicode.IsNumber(r)
+	return isUnicodePlain(r)
 }
 
 func isUnicodeCompoundRune(r rune) bool {
 	if r < utf8.RuneSelf {
-		return asciiCompoundChar[r]
+		return asciiClass[r] != clsDelim
 	}
-	return unicode.IsLetter(r) || unicode.IsNumber(r)
+	return isUnicodePlain(r)
 }
 
 func (s *TermMatchState) copyLowerASCII(text string, start, end int) []byte {
@@ -593,7 +968,7 @@ func (s *TermMatchState) MatchText(text string) {
 		i := 0
 		n := len(text)
 		for i < n {
-			for i < n && !asciiCompoundChar[text[i]] {
+			for i < n && asciiClass[text[i]] == clsDelim {
 				i++
 			}
 			if i >= n {
@@ -601,8 +976,8 @@ func (s *TermMatchState) MatchText(text string) {
 			}
 			start := i
 			hasPunct := false
-			for i < n && asciiCompoundChar[text[i]] {
-				if !asciiPlainChar[text[i]] {
+			for i < n && asciiClass[text[i]] != clsDelim {
+				if asciiClass[text[i]] != clsPlain {
 					hasPunct = true
 				}
 				i++
@@ -614,14 +989,14 @@ func (s *TermMatchState) MatchText(text string) {
 			if hasPunct {
 				j := start
 				for j < i {
-					for j < i && !asciiPlainChar[text[j]] {
+					for j < i && asciiClass[text[j]] != clsPlain {
 						j++
 					}
 					if j >= i {
 						break
 					}
 					pStart := j
-					for j < i && asciiPlainChar[text[j]] {
+					for j < i && asciiClass[text[j]] == clsPlain {
 						j++
 					}
 					s.matchTokenBytes(s.copyLowerASCII(text, pStart, j))
@@ -693,7 +1068,7 @@ func (s *TermMatchState) matchASCIIBytes(data []byte) {
 	i := 0
 	n := len(data)
 	for i < n {
-		for i < n && !asciiCompoundChar[data[i]] {
+		for i < n && asciiClass[data[i]] == clsDelim {
 			i++
 		}
 		if i >= n {
@@ -701,8 +1076,8 @@ func (s *TermMatchState) matchASCIIBytes(data []byte) {
 		}
 		start := i
 		hasPunct := false
-		for i < n && asciiCompoundChar[data[i]] {
-			if !asciiPlainChar[data[i]] {
+		for i < n && asciiClass[data[i]] != clsDelim {
+			if asciiClass[data[i]] != clsPlain {
 				hasPunct = true
 			}
 			i++
@@ -714,14 +1089,14 @@ func (s *TermMatchState) matchASCIIBytes(data []byte) {
 		if hasPunct {
 			j := start
 			for j < i {
-				for j < i && !asciiPlainChar[data[j]] {
+				for j < i && asciiClass[data[j]] != clsPlain {
 					j++
 				}
 				if j >= i {
 					break
 				}
 				pStart := j
-				for j < i && asciiPlainChar[data[j]] {
+				for j < i && asciiClass[data[j]] == clsPlain {
 					j++
 				}
 				s.matchTokenBytes(s.copyLowerASCIIBytes(data, pStart, j))

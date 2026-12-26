@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -45,7 +46,11 @@ func BenchmarkGaugeView(b *testing.B) {
 					p.Attributes().PutInt("series", int64(series))
 				}
 			}
-			require.NoError(b, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+			sealed := redactiontest.SealMetrics(b, data)
+			require.NoError(b, s.WithConn(func(conn driver.Conn) error {
+				_, err := metrics.IngestReport(ctx, conn, sealed)
+				return err
+			}))
 			id, err := storetest.Read(s, func(db *sql.DB) (string, error) {
 				var id string
 				err := db.QueryRowContext(ctx, "select id::varchar from metrics where name = 'benchmark.gauge'").Scan(&id)
@@ -81,8 +86,10 @@ func BenchmarkSearchMetricSummariesLimit(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
+	sealed := redactiontest.SealMetrics(b, createTestMetricsPdataN(2_000))
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdataN(2_000))
+		_, err := metrics.IngestReport(ctx, conn, sealed)
+		return err
 	}); err != nil {
 		b.Fatal(err)
 	}

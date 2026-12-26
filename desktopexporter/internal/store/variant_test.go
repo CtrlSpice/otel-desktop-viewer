@@ -11,6 +11,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
 )
@@ -61,7 +62,8 @@ func TestNativeVariantsRoundTripAndShred(t *testing.T) {
 		want[name] = string(encoded)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 	// The input can be reused immediately after ingestion.
 	records.At(0).Body().SetStr("mutated")

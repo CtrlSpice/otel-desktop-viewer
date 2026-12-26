@@ -23,6 +23,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/sqlfunctions"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -660,7 +661,8 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 	emptyM.SetEmptyGauge()
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, batch)
+		_, ingestErr := metrics.IngestReport(context.Background(), conn, redactiontest.SealMetrics(t, batch))
+		return ingestErr
 	}))
 
 	var metricIDs []string
@@ -775,7 +777,10 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	sp.SetSpanID(pcommon.SpanID{7: 9})
 	sp.SetName("checkout /api/v1/payment-retry?id=42 café 雪")
 	sp.Attributes().PutStr("http.route", "/api/v1/payment-retry")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, td) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), conn, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
 	longCJK := strings.Repeat("雪", 100)
 	longASCII := strings.Repeat("a", 300)
@@ -783,7 +788,10 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	lr.Body().SetStr("db ok " + longCJK + " " + longASCII)
 	lr.Attributes().PutStr("db.system", "postgres")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, ld) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	md := pmetric.NewMetrics()
 	mm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
@@ -793,7 +801,10 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	dp.SetTimestamp(1000)
 	dp.SetIntValue(1)
 	dp.Attributes().PutStr("endpoint", "/charge")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := metrics.IngestReport(t.Context(), conn, redactiontest.SealMetrics(t, md))
+		return ingestErr
+	}))
 	require.NoError(t, s.Close())
 
 	// Rewind to authentic v29 state: legacy nested eval_records.steps with a superseded
@@ -1003,7 +1014,10 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	}))
 	newLog := plog.NewLogs()
 	newLog.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("postmigrationword")
-	require.NoError(t, upgraded.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, newLog) }))
+	require.NoError(t, upgraded.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), conn, redactiontest.SealLogs(t, newLog))
+		return ingestErr
+	}))
 	require.NoError(t, upgraded.WithDBRead(func(db *sql.DB) error {
 		var newID int64
 		require.NoError(t, db.QueryRow(`select id from search_tokens where token = 'postmigrationword'`).Scan(&newID))
@@ -1048,7 +1062,10 @@ func TestMigration030IntermediateTargetDefersFinalDDLAndRecoversMidReclaim(t *te
 	sp.SetTraceID(pcommon.TraceID{15: 1})
 	sp.SetSpanID(pcommon.SpanID{7: 1})
 	sp.SetName("intermediate-span-hit")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, td) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), conn, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 	require.NoError(t, s.Close())
 
 	// 1. Rewind to v29 and apply a multi-hop chain (v29 -> v30 -> synthetic v31) whose final DDL

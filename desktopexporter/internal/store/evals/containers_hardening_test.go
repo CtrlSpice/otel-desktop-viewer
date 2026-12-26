@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -540,7 +541,7 @@ func TestParquetArrowDurationUnitsAndOverflowGuards(t *testing.T) {
 				source:     "parquet",
 			}, nil, 1_700_000_000_000_000_000)
 			require.Len(t, batches, 1)
-			_, err = IngestExperiment(ctx, st, batches[0], nil)
+			_, err = IngestExperiment(ctx, st, batches[0], redactiontest.Default(t))
 			require.NoError(t, err)
 
 			require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
@@ -602,7 +603,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 			"verifier_result": {"rewards": {"reward": 1.0}}
 		}`), 0o600))
 
-		sum, err := ImportPath(ctx, st, root, nil, ImportOptions{})
+		sum, err := ImportPath(ctx, st, root, redactiontest.Default(t), ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sum.Experiments, "must not create a phantom empty experiment row")
 		assert.Equal(t, 1, sum.WrittenResults)
@@ -620,6 +621,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 
 	t.Run("Harbor job with zero valid trials fails container while multi-group job plus corrupt trial keeps valid runs", func(t *testing.T) {
 		t.Parallel()
+		red := redactiontest.Default(t)
 
 		// Case 1: 0 valid trials still fails as ErrInvalidContainer with zero empty runs.
 		stZero, err := store.NewStore(ctx, "", zap.NewNop())
@@ -632,7 +634,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 			require.NoError(t, os.MkdirAll(td, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(td, "result.json"), []byte(`{bad`), 0o600))
 		}
-		_, err = ImportPath(ctx, stZero, zeroRoot, nil, ImportOptions{})
+		_, err = ImportPath(ctx, stZero, zeroRoot, red, ImportOptions{})
 		require.ErrorIs(t, err, ErrInvalidContainer)
 		require.NoError(t, stZero.WithDBRead(func(db *sql.DB) error {
 			var expCount, rejCount int
@@ -663,7 +665,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 				"agent_info": {"name": "%s", "model_info": {"name": "%s"}}
 			}`, pair.dir, pair.agent, pair.model)), 0o600))
 		}
-		sum, err := ImportPath(ctx, stMulti, multiRoot, nil, ImportOptions{})
+		sum, err := ImportPath(ctx, stMulti, multiRoot, red, ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sum.Experiments)
 		assert.Equal(t, 2, sum.WrittenResults)
@@ -682,6 +684,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 
 	t.Run("Inspect archive with >512 samples and late corrupt summary or budget error leaves zero committed chunks", func(t *testing.T) {
 		t.Parallel()
+		red := redactiontest.Default(t)
 
 		buildLargeArchive := func(t *testing.T, summariesPayload []byte, extraHugeSample bool) string {
 			t.Helper()
@@ -742,7 +745,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 		defer stSum.Close()
 
 		corruptSummaryArchive := buildLargeArchive(t, []byte(`[{corrupt-trailing-summary`), false)
-		_, err = ImportPath(ctx, stSum, corruptSummaryArchive, nil, ImportOptions{})
+		_, err = ImportPath(ctx, stSum, corruptSummaryArchive, red, ImportOptions{})
 		require.ErrorIs(t, err, ErrInvalidContainer)
 		require.NoError(t, stSum.WithDBRead(func(db *sql.DB) error {
 			var recCount, resCount int
@@ -759,7 +762,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 		defer stBudget.Close()
 
 		budgetArchive := buildLargeArchive(t, nil, true)
-		_, err = ImportPath(ctx, stBudget, budgetArchive, nil, ImportOptions{})
+		_, err = ImportPath(ctx, stBudget, budgetArchive, red, ImportOptions{})
 		require.ErrorIs(t, err, ErrInvalidContainer)
 		require.NoError(t, stBudget.WithDBRead(func(db *sql.DB) error {
 			var recCount int

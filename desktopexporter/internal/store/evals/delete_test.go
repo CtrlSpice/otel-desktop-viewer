@@ -8,6 +8,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -19,6 +20,7 @@ func TestDeleteRunDeleteExperimentsAndClearAnnotationLifecycle(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	ingestRun := func(evalID, name string) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -36,7 +38,7 @@ func TestDeleteRunDeleteExperimentsAndClearAnnotationLifecycle(t *testing.T) {
 					Status: ptr("failed"),
 				},
 			},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}
@@ -47,14 +49,14 @@ func TestDeleteRunDeleteExperimentsAndClearAnnotationLifecycle(t *testing.T) {
 
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
 		for _, r := range []string{run1, run2, run3} {
-			_, err := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", r, "exp-tag")
+			_, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", r, "exp-tag", red)
 			require.NoError(t, err)
-			_, err = evals.SetNote(ctx, db, evals.AnnotationScopeExperiment, "", r, "note for "+r)
+			_, err = evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", r, "note for "+r, red)
 			require.NoError(t, err)
 		}
-		_, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky")
+		_, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky", red)
 		require.NoError(t, err)
-		_, err = evals.SetNote(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "shared case note")
+		_, err = evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "shared case note", red)
 		require.NoError(t, err)
 		return nil
 	}))
@@ -99,11 +101,11 @@ func TestDeleteRunDeleteExperimentsAndClearAnnotationLifecycle(t *testing.T) {
 
 	// Preserved case annotations remain removable even when all runs are gone, and Clear wipes everything.
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
-		rem, err := evals.RemoveTag(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky")
+		rem, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky", red)
 		require.NoError(t, err)
 		assert.Empty(t, rem.Tags)
 
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "shared-task", "flaky", red)
 		// Note: re-adding to a case with 0 remaining runs fails target check; clear all via Clear below.
 		require.ErrorIs(t, err, evals.ErrAnnotationTargetNotFound)
 

@@ -6,6 +6,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,6 +25,7 @@ func u64PtrEvalStats(v uint64) *uint64 { return &v }
 func TestGetStats_EvalsCountsAndLastReceived(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
+	red := redactiontest.Default(t)
 
 	readEvalsStats := func() evalStatsJSON {
 		t.Helper()
@@ -68,7 +70,7 @@ func TestGetStats_EvalsCountsAndLastReceived(t *testing.T) {
 				StartTime:         u64PtrEvalStats(1_700_000_000_200_000_000),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	// Run 2: null run start_time falls back to min(result.start_time); 2 cases, 2 results (1 error via error_message).
@@ -95,7 +97,7 @@ func TestGetStats_EvalsCountsAndLastReceived(t *testing.T) {
 				StartTime:         u64PtrEvalStats(1_760_000_000_000_000_000),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	withMinStart := readEvalsStats()
@@ -116,7 +118,7 @@ func TestGetStats_EvalsCountsAndLastReceived(t *testing.T) {
 		SummaryGrades: []evals.GradeInput{
 			{Name: strPtrEvalStats("acc"), Passed: func() *bool { b := true; return &b }()},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	withObservedFallback := readEvalsStats()

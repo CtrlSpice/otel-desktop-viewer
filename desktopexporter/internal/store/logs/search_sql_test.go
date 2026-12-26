@@ -126,3 +126,33 @@ func TestLegacyLogSearchFieldsAreRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestLogSummaryOrderByBodyUsesNativePreview(t *testing.T) {
+	t.Parallel()
+	for _, dir := range []string{"asc", "desc"} {
+		orderBy, err := logSummaryOrderBy(&search.Sort{Field: "body", Direction: dir})
+		require.NoError(t, err)
+		require.Equal(t, "coalesce(native_body_preview(l.body), '') "+dir+", l.id asc", orderBy)
+	}
+
+	limit := int64(50)
+	selectedID := "00000000-0000-0000-0000-000000000001"
+	opts := search.ResultOptions{Limit: &limit, Sort: &search.Sort{Field: "body", Direction: "asc"}}
+	for _, tc := range []struct {
+		name       string
+		page       *PageOptions
+		selectedID *string
+	}{
+		{name: "summaries"},
+		{name: "page", page: &PageOptions{Size: 50, Offset: 0}},
+		{name: "error_navigation", selectedID: &selectedID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := logResultsSQL(timerange.TimeRange{}, nil, opts, tc.page, tc.selectedID, false)
+			require.NoError(t, err)
+			require.Contains(t, q.sql, "order by coalesce(native_body_preview(l.body), '') asc, l.id asc")
+			require.NotContains(t, q.sql, "otel_value_json")
+			require.NotContains(t, q.sql, "coalesce(body_preview(")
+		})
+	}
+}

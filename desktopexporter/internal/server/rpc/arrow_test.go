@@ -5,16 +5,15 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -75,7 +74,11 @@ func TestArrowAttributeDiscovery(t *testing.T) {
 	span.Links().AppendEmpty().Attributes().PutInt("native.sample", 9007199254740993)
 	data.ResourceSpans().At(0).Resource().Attributes().PutInt("native.sample", 9007199254740993)
 	data.ResourceSpans().At(0).ScopeSpans().At(0).Scope().Attributes().PutInt("native.sample", 9007199254740993)
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedData := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedData)
+		return err
+	}))
 	metricData := buildTestMetrics()
 	metric := metricData.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().AppendEmpty()
 	metric.SetName("native.sample")
@@ -85,7 +88,11 @@ func TestArrowAttributeDiscovery(t *testing.T) {
 	point.SetIntValue(1)
 	point.Attributes().PutInt("native.sample", 9007199254740993)
 	point.Exemplars().AppendEmpty().FilteredAttributes().PutInt("native.sample", 9007199254740993)
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, metricData) }))
+	sealedMetricData := redactiontest.SealMetrics(t, metricData)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(t.Context(), conn, sealedMetricData)
+		return err
+	}))
 	mux := serveArrowMux(h)
 	for _, method := range []string{"getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID"} {
 		params := map[string]any{}
@@ -225,7 +232,11 @@ func TestArrowDatasetReads(t *testing.T) {
 	edp.SetCount(3)
 	edp.SetSum(5)
 	edp.Positive().BucketCounts().FromRaw([]uint64{3})
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, data) }))
+	sealedMetrics := redactiontest.SealMetrics(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+		return err
+	}))
 	mux := serveArrowMux(h)
 	read := func(method, params string) arrow.RecordBatch {
 		t.Helper()
@@ -359,7 +370,7 @@ func TestArrowDatasetReads(t *testing.T) {
 }
 
 func TestArrowMethodsMatchesDispatchMap(t *testing.T) {
-	want := slices.Sorted(maps.Keys(arrowDispatch))
+	want := DefaultRegistry().ArrowMethods()
 	got := ArrowMethods()
 	require.Equal(t, want, got)
 	require.NotContains(t, got, "getCrossServiceMetricAggregate")

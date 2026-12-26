@@ -377,10 +377,10 @@ func (h *Handler) discoverHomeValues(ctx context.Context, options discoveryOptio
 			if err := rows.Scan(&identity, &kind, &count, &counts, &metadata, &value, &preview, &kindCount, &page.Total, &page.Denominator, &denominators, &kinds); err != nil {
 				return nil, err
 			}
-			if err := json.Unmarshal([]byte(denominators), &page.Denominators); err != nil {
+			if err := DecodeWire([]byte(denominators), &page.Denominators); err != nil {
 				return nil, err
 			}
-			if err := json.Unmarshal([]byte(kinds), &page.Kinds); err != nil {
+			if err := DecodeWire([]byte(kinds), &page.Kinds); err != nil {
 				return nil, err
 			}
 			if !identity.Valid {
@@ -400,7 +400,7 @@ func (h *Handler) discoverHomeValues(ctx context.Context, options discoveryOptio
 			if page.Denominator > 0 {
 				entry.RelativeFrequency = float64(entry.Count) / float64(page.Denominator)
 			}
-			if err := json.Unmarshal([]byte(counts.String), &entry.Counts); err != nil {
+			if err := DecodeWire([]byte(counts.String), &entry.Counts); err != nil {
 				return nil, err
 			}
 			for _, source := range []struct {

@@ -391,7 +391,7 @@ func TestServerRPCEvalAnnotationsRedactorHotSwap(t *testing.T) {
 				Status: ptr("passed"),
 			},
 		},
-	}, nil)
+	}, baseRedactor)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 

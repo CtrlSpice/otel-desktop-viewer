@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/google/uuid"
@@ -81,6 +82,7 @@ func TestStepErrorFacetsSingleCompareAndDatasetScope(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	traceA := "0123456789abcdef0123456789abcdef"
 	spanAVal := uint64(0x1122334455667788)
@@ -177,7 +179,7 @@ func TestStepErrorFacetsSingleCompareAndDatasetScope(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run1ID := ingest.FormatUUID(run1Out.ExperimentID)
 
@@ -212,7 +214,7 @@ func TestStepErrorFacetsSingleCompareAndDatasetScope(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run2ID := ingest.FormatUUID(run2Out.ExperimentID)
 
@@ -238,7 +240,7 @@ func TestStepErrorFacetsSingleCompareAndDatasetScope(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	_ = run3Out
 
@@ -466,6 +468,7 @@ func TestStepErrorNormalizationRules(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	longPrefix := strings.Repeat("x", 85)
 	longA := longPrefix + " alpha-tail"
@@ -518,7 +521,7 @@ func TestStepErrorNormalizationRules(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(runOut.ExperimentID)
 
@@ -590,6 +593,7 @@ func TestStepErrorFacetsAndScalarSearchUseZeroPayloads(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	traceID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	spanIDVal := uint64(0xbbbbbbbbbbbbbbbb)
@@ -642,7 +646,7 @@ func TestStepErrorFacetsAndScalarSearchUseZeroPayloads(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runFailID := ingest.FormatUUID(runFailOut.ExperimentID)
 
@@ -664,7 +668,7 @@ func TestStepErrorFacetsAndScalarSearchUseZeroPayloads(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	_ = runPassOut
 
@@ -770,6 +774,7 @@ func TestStepErrorFacetsReviewRegressions(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	prefix87 := strings.Repeat("p", 87)
 	msgAlpha := prefix87 + " tail-branch-alpha failed at 12:34:56.789"
@@ -825,7 +830,7 @@ func TestStepErrorFacetsReviewRegressions(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(runOut.ExperimentID)
 

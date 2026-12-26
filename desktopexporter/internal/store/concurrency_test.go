@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
@@ -67,14 +69,23 @@ func TestConcurrentIngestQueryAndRetention(t *testing.T) {
 		}
 	}
 
+	redactor, err := redaction.Default()
+	if err != nil {
+		t.Fatalf("redaction.Default: %v", err)
+	}
 	for i := 0; i < ingesters; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for time.Now().Before(deadline) {
-				traces := buildUniqueTraces(seq.Add(1))
-				err := s.WithConn(func(conn driver.Conn) error {
-					return spans.Ingest(ctx, conn, traces)
+				sealed, err := redactor.SealTraces(buildUniqueTraces(seq.Add(1)))
+				if err != nil {
+					fail(fmt.Errorf("seal: %w", err))
+					return
+				}
+				err = s.WithConn(func(conn driver.Conn) error {
+					_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+					return ingestErr
 				})
 				if err != nil {
 					fail(fmt.Errorf("ingest: %w", err))
@@ -198,18 +209,27 @@ func TestReadsRunDuringIngest(t *testing.T) {
 	s, ctx, teardown := setupStore(t)
 	defer teardown()
 
+	redactor, err := redaction.Default()
+	if err != nil {
+		t.Fatalf("redaction.Default: %v", err)
+	}
+
 	// Prime, so the reader has rows to scan and the appender is warm.
+	prime := redactiontest.SealTraces(t, buildWideTraces(0, 2000))
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, buildWideTraces(0, 2000))
+		_, ingestErr := spans.IngestReport(ctx, conn, prime)
+		return ingestErr
 	}); err != nil {
 		t.Fatalf("prime ingest: %v", err)
 	}
 
 	// Time one batch on its own, so the assertion below can be stated relative
 	// to it rather than to a wall-clock guess.
+	timed := redactiontest.SealTraces(t, buildWideTraces(1, 20000))
 	start := time.Now()
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, buildWideTraces(1, 20000))
+		_, ingestErr := spans.IngestReport(ctx, conn, timed)
+		return ingestErr
 	}); err != nil {
 		t.Fatalf("timed ingest: %v", err)
 	}
@@ -227,8 +247,14 @@ func TestReadsRunDuringIngest(t *testing.T) {
 				return
 			default:
 			}
+			sealed, err := redactor.SealTraces(buildWideTraces(seq, 20000))
+			if err != nil {
+				ingestErr.Store(err)
+				return
+			}
 			if err := s.WithConn(func(conn driver.Conn) error {
-				return spans.Ingest(ctx, conn, buildWideTraces(seq, 20000))
+				_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+				return ingestErr
 			}); err != nil {
 				ingestErr.Store(err)
 				return
@@ -276,6 +302,10 @@ func TestIngestIsSerializedAgainstItself(t *testing.T) {
 	s, ctx, teardown := setupStore(t)
 	defer teardown()
 
+	redactor, err := redaction.Default()
+	if err != nil {
+		t.Fatalf("redaction.Default: %v", err)
+	}
 	var inFlight, maxInFlight atomic.Int32
 	var wg sync.WaitGroup
 	var failures atomic.Value
@@ -283,7 +313,12 @@ func TestIngestIsSerializedAgainstItself(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := s.WithConn(func(conn driver.Conn) error {
+			sealed, err := redactor.SealTraces(buildWideTraces(seq+100, 500))
+			if err != nil {
+				failures.Store(err)
+				return
+			}
+			err = s.WithConn(func(conn driver.Conn) error {
 				n := inFlight.Add(1)
 				for {
 					m := maxInFlight.Load()
@@ -292,7 +327,8 @@ func TestIngestIsSerializedAgainstItself(t *testing.T) {
 					}
 				}
 				defer inFlight.Add(-1)
-				return spans.Ingest(ctx, conn, buildWideTraces(seq+100, 500))
+				_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+				return ingestErr
 			})
 			if err != nil {
 				failures.Store(err)
@@ -316,6 +352,10 @@ func TestPoolWriteExcludesIngest(t *testing.T) {
 	s, ctx, teardown := setupStore(t)
 	defer teardown()
 
+	redactor, err := redaction.Default()
+	if err != nil {
+		t.Fatalf("redaction.Default: %v", err)
+	}
 	var ingesting atomic.Bool
 	var overlapped atomic.Bool
 	var wg sync.WaitGroup
@@ -324,10 +364,16 @@ func TestPoolWriteExcludesIngest(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for seq := uint64(200); seq < 220; seq++ {
+			sealed, err := redactor.SealTraces(buildWideTraces(seq, 4000))
+			if err != nil {
+				t.Errorf("seal traces: %v", err)
+				return
+			}
 			_ = s.WithConn(func(conn driver.Conn) error {
 				ingesting.Store(true)
 				defer ingesting.Store(false)
-				return spans.Ingest(ctx, conn, buildWideTraces(seq, 4000))
+				_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+				return ingestErr
 			})
 		}
 	}()

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -113,8 +114,10 @@ func TestTracesOverviewRootsOrphansErrorsAndQuery(t *testing.T) {
 	sp4.SetStartTimestamp(pcommon.Timestamp(base + 200_000))
 	sp4.SetEndTimestamp(pcommon.Timestamp(base + 50_200_000))
 
+	sealed := redactiontest.SealTraces(t, td)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	overview := callTracesOverview(t, h, map[string]any{"options": map[string]any{"targetBuckets": 10}})

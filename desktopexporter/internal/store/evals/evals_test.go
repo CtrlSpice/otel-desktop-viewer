@@ -24,6 +24,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -325,6 +326,7 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// 1. Summary-only Experiment with empty results.
 	summaryRun := evals.ExperimentBatch{
@@ -337,13 +339,13 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 			{Name: ptr("pass_rate"), Score: ptr(0.85), Passed: ptr(true)},
 		},
 	}
-	sumOut, err := evals.IngestExperiment(ctx, st, summaryRun, nil)
+	sumOut, err := evals.IngestExperiment(ctx, st, summaryRun, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, sumOut.WrittenRecords)
 	assert.Zero(t, sumOut.WrittenResults)
 
 	// Re-ingesting identical summary-only run writes nothing.
-	sumDup, err := evals.IngestExperiment(ctx, st, summaryRun, nil)
+	sumDup, err := evals.IngestExperiment(ctx, st, summaryRun, red)
 	require.NoError(t, err)
 	assert.Zero(t, sumDup.WrittenRecords)
 
@@ -373,12 +375,12 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 			},
 		},
 	}
-	firstOut, err := evals.IngestExperiment(ctx, st, gradedBatch, nil)
+	firstOut, err := evals.IngestExperiment(ctx, st, gradedBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, firstOut.WrittenRecords)
 	assert.Equal(t, 2, firstOut.WrittenResults)
 
-	dupOut, err := evals.IngestExperiment(ctx, st, gradedBatch, nil)
+	dupOut, err := evals.IngestExperiment(ctx, st, gradedBatch, red)
 	require.NoError(t, err)
 	assert.Zero(t, dupOut.WrittenRecords)
 	assert.Equal(t, 2, dupOut.SkippedUnchanged)
@@ -388,7 +390,7 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 	gradedBatch.Results[1].Grades = []evals.GradeInput{
 		{SourceGradeID: ptr("g-b-final"), Name: ptr("llm_judge"), Score: ptr(0.0), Passed: ptr(false), Explanation: ptr("finalverdict")},
 	}
-	revOut, err := evals.IngestExperiment(ctx, st, gradedBatch, nil)
+	revOut, err := evals.IngestExperiment(ctx, st, gradedBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, revOut.WrittenRecords)
 	assert.Equal(t, 1, revOut.WrittenResults)
@@ -424,6 +426,7 @@ func TestIncrementalBatchInheritanceAndObservedTimestampUpdates(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	initial := evals.ExperimentBatch{
 		Evaluation:        "Incremental Suite",
@@ -470,14 +473,14 @@ func TestIncrementalBatchInheritanceAndObservedTimestampUpdates(t *testing.T) {
 		},
 	}
 
-	out1, err := evals.IngestExperiment(ctx, st, initial, nil)
+	out1, err := evals.IngestExperiment(ctx, st, initial, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, out1.WrittenRecords)
 
 	// Re-importing with ObservedTimestamp: 0 inherits stored observed_timestamp and writes 0 rows.
 	zeroObsDup := initial
 	zeroObsDup.ObservedTimestamp = 0
-	dupOut, err := evals.IngestExperiment(ctx, st, zeroObsDup, nil)
+	dupOut, err := evals.IngestExperiment(ctx, st, zeroObsDup, red)
 	require.NoError(t, err)
 	assert.Zero(t, dupOut.WrittenRecords)
 	assert.Equal(t, 1, dupOut.SkippedUnchanged)
@@ -519,7 +522,7 @@ func TestIncrementalBatchInheritanceAndObservedTimestampUpdates(t *testing.T) {
 			},
 		},
 	}
-	incOut, err := evals.IngestExperiment(ctx, st, incremental, nil)
+	incOut, err := evals.IngestExperiment(ctx, st, incremental, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, incOut.WrittenRecords)
 	assert.Equal(t, 2, incOut.WrittenResults)
@@ -532,7 +535,7 @@ func TestIncrementalBatchInheritanceAndObservedTimestampUpdates(t *testing.T) {
 		SourceEvalID:      ptr("inc-alpha"),
 		ObservedTimestamp: 9_999,
 	}
-	obsOut, err := evals.IngestExperiment(ctx, st, obsUpdate, nil)
+	obsOut, err := evals.IngestExperiment(ctx, st, obsUpdate, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, obsOut.WrittenRecords)
 
@@ -594,6 +597,7 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// 1. Broken Experiment header (NaN cost) fails upfront with zero writes and tallies eval_container_invalid.
 	nanVal := math.NaN()
@@ -604,7 +608,7 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 		Results: []evals.ResultInput{
 			{Case: evals.CaseInput{Input: evals.StringValue("never written")}, Output: evals.StringValue("ok")},
 		},
-	}, nil)
+	}, red)
 	require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 	// 2. Single bad Result row (+Inf grade score) is isolated while valid sibling Results commit.
@@ -627,7 +631,7 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 				Output: evals.StringValue("A3"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	assert.Equal(t, 2, out.WrittenResults)
 	assert.Equal(t, 1, out.RejectedResults)
@@ -647,7 +651,7 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 				Grades: []evals.GradeInput{{Name: ptr("broken"), Score: &infVal}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	assert.Zero(t, allBadOut.WrittenRecords)
 	assert.Zero(t, allBadOut.WrittenResults)
@@ -715,6 +719,7 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// Ingest one OTLP span and one Eval Experiment with two sibling Results.
 	td := ptrace.NewTraces()
@@ -726,7 +731,8 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 	sp.SetEndTimestamp(200)
 	sp.Attributes().PutStr("http.route", "/checkout")
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, td))
+		return ingestErr
 	}))
 
 	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -763,7 +769,7 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	evalMapper := search.Resolver("experiment", map[string]search.ValueOwner{
@@ -909,7 +915,7 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 			{Name: ptr("pass_gate"), Passed: ptr(true), Explanation: ptr("sumgradeone payment")},
 			{Name: ptr("latency_gate"), Passed: ptr(true), Explanation: ptr("sumgradetwo retry")},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
 		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
@@ -1153,6 +1159,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// 1. Intra-batch duplicate ResultID (last received wins), parallel Steps at same ordinal,
 	// and planned Case metadata merged with inline Result Case without ping-ponging on re-ingest.
@@ -1219,7 +1226,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 		},
 	}
 
-	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	out, err := evals.IngestExperiment(ctx, st, batch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, out.WrittenResults)
 	assert.Equal(t, 2, out.RejectedResults)
@@ -1227,19 +1234,19 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 	// Re-ingesting the same valid content with ObservedTimestamp: 0 must write 0 new records.
 	cleanBatch := batch
 	cleanBatch.Results = batch.Results[3:]
-	dup, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	dup, err := evals.IngestExperiment(ctx, st, cleanBatch, red)
 	require.NoError(t, err)
 	assert.Zero(t, dup.WrittenRecords)
 	assert.Equal(t, 1, dup.SkippedUnchanged)
 
 	// Updating Experiment Config from Unrecorded() to empty map {} and then to scalar must be detected.
 	cleanBatch.Config = evals.MapValue(nil)
-	cfgEmptyOut, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	cfgEmptyOut, err := evals.IngestExperiment(ctx, st, cleanBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, cfgEmptyOut.WrittenRecords)
 
 	cleanBatch.Config = evals.StringValue("profile-alpha")
-	cfgScalarOut, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	cfgScalarOut, err := evals.IngestExperiment(ctx, st, cleanBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, cfgScalarOut.WrittenRecords)
 
@@ -1302,7 +1309,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 		SourceEvalID: ptr("bulk-600"),
 		Results:      largeResults,
 	}
-	bulkOut, err := evals.IngestExperiment(ctx, st, largeBatch, nil)
+	bulkOut, err := evals.IngestExperiment(ctx, st, largeBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 2, bulkOut.WrittenRecords)
 	assert.Equal(t, totalRows, bulkOut.WrittenResults)
@@ -1312,7 +1319,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 		largeBatch.Results[i].Status = ptr("pass")
 		largeBatch.Results[i].Grades = []evals.GradeInput{{Name: ptr("auto"), Score: ptr(1.0), Passed: ptr(true)}}
 	}
-	regradeOut, err := evals.IngestExperiment(ctx, st, largeBatch, nil)
+	regradeOut, err := evals.IngestExperiment(ctx, st, largeBatch, red)
 	require.NoError(t, err)
 	assert.Equal(t, 2, regradeOut.WrittenRecords)
 	assert.Equal(t, totalRows, regradeOut.WrittenResults)
@@ -1342,6 +1349,7 @@ func TestSearchEvalGradeCorrelationFloatPrecisionAndDeleteIsolation(t *testing.T
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	runOne := func(evalID, uniqueToken string, score float64) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -1361,7 +1369,7 @@ func TestSearchEvalGradeCorrelationFloatPrecisionAndDeleteIsolation(t *testing.T
 					{Name: ptr("safety"), Passed: ptr(false), Score: ptr(0.0)},
 				},
 			}},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}
@@ -1544,6 +1552,7 @@ func TestExperimentBatchedAndSplitStepVerification(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	ingestStepRun := func(evalID, stepKind, stepName string, stepOutput evals.Value) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -1574,7 +1583,7 @@ func TestExperimentBatchedAndSplitStepVerification(t *testing.T) {
 					},
 				},
 			},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}
@@ -1747,6 +1756,7 @@ func TestSearchRunsUnscopedDocsAndOrphanOwnerDelete(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	ingestRun := func(evalID string, caseMeta, resOut, gradeExt, stepIn evals.Value) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -1776,7 +1786,7 @@ func TestSearchRunsUnscopedDocsAndOrphanOwnerDelete(t *testing.T) {
 					Input:        stepIn,
 				}},
 			}},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}
@@ -1983,6 +1993,7 @@ func TestGradePassedBooleanSearch(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	ingestRun := func(evalID string, passed *bool) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -1999,7 +2010,7 @@ func TestGradePassedBooleanSearch(t *testing.T) {
 					Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: passed}},
 				},
 			},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}

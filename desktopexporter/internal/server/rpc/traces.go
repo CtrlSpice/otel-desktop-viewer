@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,8 +17,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (h *Handler) searchTraceSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseSearchParams(req.Params)
+func (h *Handler) searchTraceSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseSearchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -28,8 +27,8 @@ func (h *Handler) searchTraceSummaries(ctx context.Context, req *jsonrpc2.Reques
 	})
 }
 
-func (h *Handler) getTraceView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseTraceViewParams(req.Params)
+func (h *Handler) getTraceView(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseTraceViewParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +79,7 @@ func parseTraceViewParams(raw json.RawMessage) (*traceViewParams, error) {
 		if err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
-		if err := json.Unmarshal(encoded, &columns); err != nil {
+		if err := DecodeWire(encoded, &columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
 		if len(columns) > maxRequestColumns {
@@ -137,18 +136,19 @@ type compactTraceLog struct {
 	Body      string  `json:"body"`
 }
 
-func (h *Handler) getTraceOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerSnapshotRead(ctx, h, func(db *sql.Tx) (compactTraceResult, error) {
+type traceIDReq struct {
+	TraceID TraceIDWire `json:"traceId"`
+}
+
+func (h *Handler) getTraceOverview(ctx context.Context, req traceIDReq) (compactTraceResult, error) {
+	traceID := req.TraceID.String()
+	return snapshotReadTyped(ctx, h, func(db *sql.Tx) (compactTraceResult, error) {
 		traceRaw, err := spans.GetTraceOverview(ctx, db, traceID)
 		if err != nil {
 			return compactTraceResult{}, err
 		}
 		var result compactTraceResult
-		if err := json.Unmarshal(traceRaw, &result); err != nil {
+		if err := DecodeWire(traceRaw, &result); err != nil {
 			return compactTraceResult{}, err
 		}
 		computeSpanSelfDurations(result.Spans)
@@ -167,9 +167,7 @@ func (h *Handler) getTraceOverview(ctx context.Context, req *jsonrpc2.Request) (
 
 func compactTraceLogs(raw json.RawMessage) ([]compactTraceLog, error) {
 	var summaries []traceLogSummary
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&summaries); err != nil {
+	if err := DecodeWire(raw, &summaries); err != nil {
 		return nil, err
 	}
 	result := make([]compactTraceLog, len(summaries))
@@ -320,8 +318,8 @@ type spanFoundResult struct {
 	Logs    json.RawMessage `json:"logs"`
 }
 
-func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := decodePositionalParams(req.Params, 1, 3)
+func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := decodePositionalParams(rawParams, 1, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +337,7 @@ func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, erro
 	}
 	limit := int64(25)
 	if len(params) == 3 && params[2] != nil {
-		parsed, err := parseTimestampParam(params[2], "limit")
+		parsed, err := parseInt64Param(params[2], "limit")
 		if err != nil || parsed < 1 || parsed == math.MaxInt64 {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
@@ -354,7 +352,7 @@ func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, erro
 				return nil, err
 			}
 			var rows []json.RawMessage
-			if err := json.Unmarshal(summaries, &rows); err != nil {
+			if err := DecodeWire(summaries, &rows); err != nil {
 				return nil, err
 			}
 			switch matchCount {
@@ -364,7 +362,7 @@ func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, erro
 				var summary struct {
 					TraceID string `json:"traceId"`
 				}
-				if len(rows) != 1 || json.Unmarshal(rows[0], &summary) != nil || summary.TraceID == "" {
+				if len(rows) != 1 || DecodeWire(rows[0], &summary) != nil || summary.TraceID == "" {
 					return nil, errors.New("invalid span summary result")
 				}
 				traceID = &summary.TraceID
@@ -405,23 +403,23 @@ func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, erro
 
 func parseSpanIDParam(value any) (string, uint64, error) {
 	text, ok := value.(string)
-	if !ok || len(text) != 16 {
+	if !ok {
 		return "", 0, jsonrpc2.ErrInvalidParams
 	}
-	parsed, err := strconv.ParseUint(text, 16, 64)
+	canonical, parsed, err := ParseSpanIDHex(text)
 	if err != nil {
-		return "", 0, jsonrpc2.ErrInvalidParams
+		return "", 0, err
 	}
-	return strings.ToLower(text), parsed, nil
+	return canonical.String(), parsed, nil
 }
 
-func (h *Handler) clearTraces(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	return h.clearSignal(ctx, req, spans.Clear, "Traces cleared successfully")
+func (h *Handler) clearTraces(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, spans.Clear, "Traces cleared successfully")
 }
 
 // deleteSpansByTraceID deletes all spans for one or more traces.
-func (h *Handler) deleteSpansByTraceID(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceIDs, err := parseIDParams(req.Params, ErrInvalidTraceID, normalizeUUID)
+func (h *Handler) deleteSpansByTraceID(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	traceIDs, err := parseIDParams(rawParams, ErrInvalidTraceID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -438,33 +436,22 @@ func (h *Handler) deleteSpansByTraceID(ctx context.Context, req *jsonrpc2.Reques
 	}, nil
 }
 
-func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceAttributeDefinitions(ctx, db)
 	})
 }
 
-func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, req traceIDReq) (json.RawMessage, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceAttributeDefinitionsByTraceID(ctx, db, traceID)
 	})
 }
 
-func (h *Handler) getTraceSpanCount(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (int64, error) {
+func (h *Handler) getTraceSpanCount(ctx context.Context, req traceIDReq) (int64, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (int64, error) {
 		return stats.GetTraceSpanCount(ctx, db, traceID)
 	})
 }

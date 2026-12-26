@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"strconv"
 	"strings"
 
@@ -41,7 +40,7 @@ var allowedHomeOverviewFields = discoveryKeySet(
 
 func decodeHomeOverviewOptions(raw json.RawMessage) (homeOverviewOptions, error) {
 	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil {
+	if err := DecodeWire(raw, &params); err != nil {
 		return homeOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	if len(params) == 0 {
@@ -57,7 +56,7 @@ func decodeHomeOverviewOptions(raw json.RawMessage) (homeOverviewOptions, error)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return homeOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
-	rawFields, err := scanExactObjectFields(trimmed)
+	rawFields, err := ScanExactObjectFields(trimmed)
 	if err != nil {
 		return homeOverviewOptions{}, err
 	}
@@ -67,7 +66,7 @@ func decodeHomeOverviewOptions(raw json.RawMessage) (homeOverviewOptions, error)
 		}
 	}
 	if rawQueries, ok := rawFields["queries"]; ok && !bytes.Equal(bytes.TrimSpace(rawQueries), []byte("null")) {
-		queryFields, err := scanExactObjectFields(bytes.TrimSpace(rawQueries))
+		queryFields, err := ScanExactObjectFields(bytes.TrimSpace(rawQueries))
 		if err != nil {
 			return homeOverviewOptions{}, err
 		}
@@ -78,12 +77,7 @@ func decodeHomeOverviewOptions(raw json.RawMessage) (homeOverviewOptions, error)
 		}
 	}
 	var options homeOverviewOptions
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&options); err != nil {
-		return homeOverviewOptions{}, jsonrpc2.ErrInvalidParams
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	if err := DecodeWireStrict(trimmed, &options); err != nil {
 		return homeOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	for _, bound := range []*string{options.StartTime, options.EndTime} {
@@ -143,7 +137,7 @@ func homeOverviewSearchSources(options homeOverviewOptions) (string, []any, erro
 			continue
 		}
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			if err := json.Unmarshal(trimmed, &signals[i].tree); err != nil {
+			if err := DecodeWire(trimmed, &signals[i].tree); err != nil {
 				return "", nil, err
 			}
 		}
@@ -217,8 +211,8 @@ func homeOverviewSearchSources(options homeOverviewOptions) (string, []any, erro
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getHomeOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeHomeOverviewOptions(req.Params)
+func (h *Handler) getHomeOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeHomeOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}
