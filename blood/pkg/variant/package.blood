@@ -4,4 +4,5 @@ Package {
     deps: [
         Dep { name: "redaction" }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

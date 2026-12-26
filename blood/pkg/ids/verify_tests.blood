@@ -1,0 +1,153 @@
+namespace ids
+
+priv fn format_u64_dec(n: u64) -> str {
+    "$n"
+}
+
+priv fn draw_biased_u64(mut t: std.Tape) -> u64 {
+    match t.pick(6u64) {
+        0u64 => 0u64
+        1u64 => std.u64.MAX
+        2u64 => (1u64 << 53) + 1u64
+        3u64 => t.uint_span(1u64, 1024u64)
+        4u64 => (1u64 << 53) + t.uint_span(1u64, 1_000_000_000u64)
+        _ => std.Draw.draw<u64>(mut t)
+    }
+}
+
+priv fn check_trace_id_roundtrip(hi: u64, lo: u64) -> bool {
+    if hi == 0u64 && lo == 0u64 {
+        return (try TraceId.from_parts(0u64, 0u64)) is .Err(InvalidTraceId.AllZero)
+    }
+    let .Ok(id) = try TraceId.from_parts(hi, lo) else { return false }
+    if id.hi() != hi || id.lo() != lo { return false }
+    let raw: [u8; 16] = id.to_bytes()
+    let hex: str = id.to_hex()
+    let uuid: str = id.to_uuid()
+    let .Ok(from_b) = try TraceId.from_bytes(raw) else { return false }
+    let .Ok(from_h) = try TraceId.from_hex(hex) else { return false }
+    let .Ok(from_u) = try TraceId.from_uuid(uuid) else { return false }
+    let .Ok(from_w) = try TraceId.from_wire_str(hex) else { return false }
+    from_b == id && from_h == id && from_u == id && from_w == id
+}
+
+priv fn check_span_id_roundtrip(bits: u64) -> bool {
+    if bits == 0u64 {
+        return (try SpanId.from_u64(0u64)) is .Err(InvalidSpanId.AllZero)
+    }
+    let .Ok(id) = try SpanId.from_u64(bits) else { return false }
+    if id.to_u64() != bits { return false }
+    let raw: [u8; 8] = id.to_bytes()
+    let hex: str = id.to_hex()
+    let .Ok(from_b) = try SpanId.from_bytes(raw) else { return false }
+    let .Ok(from_h) = try SpanId.from_hex(hex) else { return false }
+    let .Ok(from_w) = try SpanId.from_wire_str(hex) else { return false }
+    from_b == id && from_h == id && from_w == id
+}
+
+priv fn check_timestamp_roundtrip(ns: u64) -> bool {
+    let ts: TimestampNs = TimestampNs.from_u64(ns)
+    let dec: str = format_u64_dec(ns)
+    let .Ok(parsed) = try TimestampNs.parse_decimal(dec) else { return false }
+    parsed == ts && parsed.as_u64() == ns
+}
+
+priv fn check_ids_no_crash_and_nonzero(raw: [u8], s: str) -> bool {
+    match try TraceId.from_bytes(raw) {
+        .Ok(id) => if id.hi() == 0u64 && id.lo() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try TraceId.from_hex(s) {
+        .Ok(id) => if id.hi() == 0u64 && id.lo() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try TraceId.from_base64(s) {
+        .Ok(id) => if id.hi() == 0u64 && id.lo() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try TraceId.from_uuid(s) {
+        .Ok(id) => if id.hi() == 0u64 && id.lo() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try TraceId.from_wire_str(s) {
+        .Ok(id) => if id.hi() == 0u64 && id.lo() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try SpanId.from_bytes(raw) {
+        .Ok(id) => if id.to_u64() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try SpanId.from_hex(s) {
+        .Ok(id) => if id.to_u64() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try SpanId.from_base64(s) {
+        .Ok(id) => if id.to_u64() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    match try SpanId.from_wire_str(s) {
+        .Ok(id) => if id.to_u64() == 0u64 { return false }
+        .Err(_) => ()
+    }
+    let _ts = try TimestampNs.parse_decimal(s)
+    let _i = try parse_exact_i64(s)
+    let _u = try EntityUuid.from_uuid(s)
+    let _ub = try EntityUuid.from_bytes(raw)
+    let _b64 = try decode_base64_bytes(s)
+    true
+}
+
+// --- Property tests ---
+
+test "property: TraceId round-trips bytes, hex, uuid, and rejects (0, 0)" {
+    assert (try TraceId.from_parts(0u64, 0u64)) is .Err(InvalidTraceId.AllZero)
+    verify.property(.{ name: "ids_trace_roundtrip", seed: 101u64, trials: 256u64 }) { mut t =>
+        let hi: u64 = draw_biased_u64(mut t)
+        let lo: u64 = draw_biased_u64(mut t)
+        check_trace_id_roundtrip(hi, lo)
+    }
+}
+
+test "property: SpanId round-trips bytes, hex, and rejects 0" {
+    assert (try SpanId.from_u64(0u64)) is .Err(InvalidSpanId.AllZero)
+    verify.property(.{ name: "ids_span_roundtrip", seed: 102u64, trials: 256u64 }) { mut t =>
+        let bits: u64 = draw_biased_u64(mut t)
+        check_span_id_roundtrip(bits)
+    }
+}
+
+test "property: TimestampNs preserves exact u64 across decimal round-trip" {
+    assert check_timestamp_roundtrip(0u64)
+    assert check_timestamp_roundtrip((1u64 << 53) + 1u64)
+    assert check_timestamp_roundtrip(std.u64.MAX)
+    verify.property(.{ name: "ids_timestamp_roundtrip", seed: 103u64, trials: 256u64 }) { mut t =>
+        let ns: u64 = draw_biased_u64(mut t)
+        check_timestamp_roundtrip(ns)
+    }
+}
+
+test "property: arbitrary bytes and strings never crash parsers or yield zero IDs" {
+    verify.property(.{ name: "ids_parsers_crash_free", seed: 104u64, trials: 256u64 }) { mut t =>
+        let raw: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let s: str = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        check_ids_no_crash_and_nonzero(raw.view_of(), s)
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: TraceId and SpanId round-trip" (_seed: u64, mut t: std.Tape) {
+    let hi: u64 = draw_biased_u64(mut t)
+    let lo: u64 = draw_biased_u64(mut t)
+    assert check_trace_id_roundtrip(hi, lo)
+    let bits: u64 = draw_biased_u64(mut t)
+    assert check_span_id_roundtrip(bits)
+    let ns: u64 = draw_biased_u64(mut t)
+    assert check_timestamp_roundtrip(ns)
+}
+
+test "fuzz: ids parsers on arbitrary bytes and utf8/ascii" (_seed: u64, mut t: std.Tape) {
+    let raw: Vec<u8> = std.draw.bytes(mut t, 64u64)
+    let s: str = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    assert check_ids_no_crash_and_nonzero(raw.view_of(), s)
+}

@@ -224,20 +224,39 @@ pub linear struct ItemPermit {
 pub fn ItemPermit.items(p: ItemPermit) -> u64 { p.items }
 pub fn ItemPermit.bytes(p: ItemPermit) -> u64 { p.bytes }
 
+priv fn release_permit_state_counts(mut st: PermitState, items: u64, bytes: u64) -> Vec<Waiter> {
+    if st.queued_items >= items {
+        st.queued_items -= items
+    } else {
+        st.queued_items = 0
+    }
+    if st.queued_bytes >= bytes {
+        st.queued_bytes -= bytes
+    } else {
+        st.queued_bytes = 0
+    }
+    take_all_waiters(mut st)
+}
+
+priv fn exceeds_batch_cap(
+    pending_items: u64
+    pending_bytes: u64
+    job_items: u64
+    job_bytes: u64
+    max_batch_items: u64
+    max_batch_bytes: u64
+) -> bool {
+    let exceeds_items = job_items > max_batch_items
+        || pending_items > max_batch_items - job_items
+    let exceeds_bytes = job_bytes > max_batch_bytes
+        || pending_bytes > max_batch_bytes - job_bytes
+    exceeds_items || exceeds_bytes
+}
+
 pub fn ItemPermit.release(move p: ItemPermit) {
     let ItemPermit { items, bytes, state } = p
     let to_wake = std.sync.Shared.with_mutex(state) { mut st =>
-        if st.queued_items >= items {
-            st.queued_items -= items
-        } else {
-            st.queued_items = 0
-        }
-        if st.queued_bytes >= bytes {
-            st.queued_bytes -= bytes
-        } else {
-            st.queued_bytes = 0
-        }
-        take_all_waiters(mut st)
+        release_permit_state_counts(mut st, items, bytes)
     }
     std.Vec.drain_with(move to_wake) { move w => wake_and_release_waiter(move w) }
     std.sync.Shared.release_mutex_with(move state) { move st => release_permit_state(move st) }
@@ -851,11 +870,16 @@ priv fn drain_ready_msgs(
         }
         match rx.try_recv() {
             .Ok(.Submit { job }) => {
-                let exceeds_items = job.item_count > max_batch_items
-                    || pending_items > max_batch_items - job.item_count
-                let exceeds_bytes = job.byte_count > max_batch_bytes
-                    || pending_bytes > max_batch_bytes - job.byte_count
-                if !pending_batches.is_empty() && (exceeds_items || exceeds_bytes) {
+                if !pending_batches.is_empty()
+                    && exceeds_batch_cap(
+                        pending_items
+                        pending_bytes
+                        job.item_count
+                        job.byte_count
+                        max_batch_items
+                        max_batch_bytes
+                    )
+                {
                     overflow.push_linear(move job)
                     break
                 }
