@@ -3,6 +3,8 @@ namespace store
 @derive(Eq, Show)
 pub struct Error {
     pub message: str
+    pub overloaded: bool = false
+    pub shutting_down: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -29,6 +31,26 @@ pub struct IngestReport {
     pub accepted: u64
     pub rejected: u64
     pub timings: StageTimings
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallerOutcome {
+    pub accepted: u64
+    pub rejected: u64
+}
+
+@derive(Eq, Show)
+pub struct MixedBatchReport {
+    pub outcomes: Vec<CallerOutcome>
+    pub accepted: u64
+    pub rejected: u64
+    pub timings: StageTimings
+}
+
+pub enum SignalBatch {
+    Traces(redaction.RedactedTraces)
+    Logs(redaction.RedactedLogs)
+    Metrics(redaction.RedactedMetrics)
 }
 
 @derive(Eq, Show)
@@ -63,6 +85,7 @@ pub linear struct SignalWrittenTx {
     priv plan: searchindex.BatchPlan
     priv accepted: u64
     priv rejected: u64
+    priv caller_outcomes: Vec<CallerOutcome>
     priv timings: StageTimings
 }
 
@@ -70,6 +93,7 @@ pub linear struct IndexedTx {
     priv conn: duckdb_sys.Connection
     priv accepted: u64
     priv rejected: u64
+    priv caller_outcomes: Vec<CallerOutcome>
     priv timings: StageTimings
 }
 
@@ -132,6 +156,33 @@ priv fn map_variant_err(e: variant.Error) -> Error {
 
 priv fn conn_exec(conn: duckdb_sys.Connection, sql: str) needs { duckdb_sys.DuckDb } fails { Error } {
     conn.exec(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn clear_or_create_temp(
+    conn: duckdb_sys.Connection
+    precreated_temps: bool
+    table: str
+    create_sql: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if precreated_temps {
+        conn_exec(conn, "delete from ${table}")?
+    } else {
+        conn_exec(conn, create_sql)?
+    }
+}
+
+priv fn populate_derived_temp(
+    conn: duckdb_sys.Connection
+    precreated_temps: bool
+    table: str
+    select_sql: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if precreated_temps {
+        conn_exec(conn, "delete from ${table}")?
+        conn_exec(conn, "insert into ${table} ${select_sql}")?
+    } else {
+        conn_exec(conn, "create or replace temp table ${table} as ${select_sql}")?
+    }
 }
 
 priv fn conn_query(conn: duckdb_sys.Connection, sql: str) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
@@ -332,9 +383,12 @@ priv fn intern_scope(
 priv fn flush_context_tables(
     st: ContextStager
     conn: duckdb_sys.Connection
+    precreated_temps: bool
 ) needs { duckdb_sys.DuckDb } fails { Error } {
-    conn_exec(
+    clear_or_create_temp(
         conn
+        precreated_temps
+        "stage_resources"
         "create or replace temp table stage_resources (local_id uinteger, id varchar, payload_id varchar, schema_url varchar, attributes blob, dropped uinteger)"
     )?
     let rapp = conn_appender_create(conn, "temp", "stage_resources")?
@@ -359,8 +413,10 @@ priv fn flush_context_tables(
         .Ok(_) => app_close(move rapp)?
     }
 
-    conn_exec(
+    clear_or_create_temp(
         conn
+        precreated_temps
+        "stage_scopes"
         "create or replace temp table stage_scopes (local_id uinteger, id varchar, name varchar, version varchar, schema_url varchar, attributes blob, dropped uinteger)"
     )?
     let sapp = conn_appender_create(conn, "temp", "stage_scopes")?
@@ -585,9 +641,9 @@ pub fn IndexedTx.rollback(move tx: IndexedTx) needs { duckdb_sys.DuckDb } {
 pub fn SignalWrittenTx.write_search_index(
     move tx: SignalWrittenTx
 ) -> IndexedTx needs { duckdb_sys.DuckDb } fails { Error } {
-    let SignalWrittenTx { conn, plan, accepted, rejected, timings } = tx
+    let SignalWrittenTx { conn, plan, accepted, rejected, caller_outcomes, timings } = tx
     let t0 = std.perf.now_ns()
-    let res = try { write_search_plan(conn, plan)? }
+    let res = try { write_search_plan(conn, plan, false)? }
     let search_write_ns = std.perf.now_ns() - t0
     match res {
         .Err(e) => {
@@ -598,6 +654,7 @@ pub fn SignalWrittenTx.write_search_index(
             conn: move conn
             accepted: accepted
             rejected: rejected
+            caller_outcomes: move caller_outcomes
             timings: StageTimings {
                 variant_encode_ns: timings.variant_encode_ns
                 signal_write_ns: timings.signal_write_ns
@@ -612,7 +669,7 @@ pub fn SignalWrittenTx.write_search_index(
 pub fn IndexedTx.commit(
     move tx: IndexedTx
 ) -> IngestReport needs { duckdb_sys.DuckDb } fails { Error } {
-    let IndexedTx { conn, accepted, rejected, timings } = tx
+    let IndexedTx { conn, accepted, rejected, caller_outcomes: _, timings } = tx
     let t0 = std.perf.now_ns()
     let res = try { conn_exec(conn, "COMMIT")? }
     let commit_ns = std.perf.now_ns() - t0
@@ -624,6 +681,36 @@ pub fn IndexedTx.commit(
         .Ok(_) => {
             duckdb_sys.Connection.disconnect(move conn)
             IngestReport {
+                accepted: accepted
+                rejected: rejected
+                timings: StageTimings {
+                    variant_encode_ns: timings.variant_encode_ns
+                    signal_write_ns: timings.signal_write_ns
+                    search_plan_ns: timings.search_plan_ns
+                    search_write_ns: timings.search_write_ns
+                    commit_ns: commit_ns
+                }
+            }
+        }
+    }
+}
+
+pub fn IndexedTx.commit_batch(
+    move tx: IndexedTx
+) -> MixedBatchReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let IndexedTx { conn, accepted, rejected, caller_outcomes, timings } = tx
+    let t0 = std.perf.now_ns()
+    let res = try { conn_exec(conn, "COMMIT")? }
+    let commit_ns = std.perf.now_ns() - t0
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok(_) => {
+            duckdb_sys.Connection.disconnect(move conn)
+            MixedBatchReport {
+                outcomes: move caller_outcomes
                 accepted: accepted
                 rejected: rejected
                 timings: StageTimings {

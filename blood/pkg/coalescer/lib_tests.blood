@@ -1,0 +1,771 @@
+namespace coalescer
+
+priv fn test_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    if std.sys.Fs.exists("${p1}/tables/_order")? {
+        return p1
+    }
+    if std.sys.Fs.exists("${p2}/tables/_order")? {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn make_policy() -> redaction.Policy fails { store.Error } {
+    redaction.Policy.default() catch { e => fail store.Error { message: "default redaction policy failed: ${e}" } }
+}
+
+priv fn test_trace_id(hi: u64, lo: u64) -> ids.TraceId fails { store.Error } {
+    ids.TraceId.from_parts(hi, lo) catch { e => fail store.Error { message: "bad test trace id: ${e}" } }
+}
+
+priv fn test_span_id(bits: u64) -> ids.SpanId fails { store.Error } {
+    ids.SpanId.from_u64(bits) catch { e => fail store.Error { message: "bad test span id: ${e}" } }
+}
+
+priv fn sample_resource(service: str) -> redaction.RawResource {
+    let mb = redaction.RawMapBuilder.new()
+    mb.put_str("service.name", service)
+    redaction.RawResource.new(mb.into_raw(), 0)
+}
+
+priv fn sample_scope(name: str) -> redaction.RawScope {
+    redaction.RawScope.new(name, "1.0", redaction.RawMap.empty(), 0)
+}
+
+priv fn make_unredacted_traces(
+    service: str
+    tid: ids.TraceId
+    sids: [ids.SpanId]
+) -> redaction.UnredactedTraces {
+    let ss = redaction.RawScopeSpansBuilder.new(sample_scope("coalescer.tracer"))
+    for i in 0..sids.len {
+        let sp = redaction.RawSpanBuilder.new("op-${i}")
+        sp.set_trace_id(.Some(tid))
+        sp.set_span_id(.Some(sids[i]))
+        sp.set_times(
+            ids.TimestampNs.from_u64(1700000000000000000u64 + i)
+            ids.TimestampNs.from_u64(1700000000000001000u64 + i)
+        )
+        ss.push_span(sp.build())
+    }
+    let rs = redaction.RawResourceSpansBuilder.new(sample_resource(service))
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    tb.build()
+}
+
+priv fn make_traces(
+    policy: redaction.Policy
+    service: str
+    tid: ids.TraceId
+    sids: [ids.SpanId]
+) -> redaction.RedactedTraces {
+    policy.redact_traces(make_unredacted_traces(service, tid, sids))
+}
+
+priv fn make_unredacted_logs(
+    service: str
+    count: u64
+    msg: str
+) -> redaction.UnredactedLogs {
+    let sl = redaction.RawScopeLogsBuilder.new(sample_scope("coalescer.logger"))
+    for i in 0..count {
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64 + i))
+        lr.set_severity(9, "INFO")
+        lr.set_body(redaction.RawValue.str_val("${msg}-${i}"))
+        sl.push_log_record(lr.build())
+    }
+    let rl = redaction.RawResourceLogsBuilder.new(sample_resource(service))
+    rl.push_scope_logs(sl.build())
+    let lb = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl.build())
+    lb.build()
+}
+
+priv fn make_logs(
+    policy: redaction.Policy
+    service: str
+    count: u64
+    msg: str
+) -> redaction.RedactedLogs {
+    policy.redact_logs(make_unredacted_logs(service, count, msg))
+}
+
+priv fn make_unredacted_gauge(
+    service: str
+    name: str
+    val: f64
+) -> redaction.UnredactedMetrics {
+    let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000500u64), .Double(val))
+    let m = redaction.RawMetricBuilder.new(name, "test gauge", "1").build_gauge([dp.build()])
+    let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("coalescer.metrics"))
+    sm.push_metric(m)
+    let rm = redaction.RawResourceMetricsBuilder.new(sample_resource(service))
+    rm.push_scope_metrics(sm.build())
+    let mb = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm.build())
+    mb.build()
+}
+
+priv fn make_gauge_metric(
+    policy: redaction.Policy
+    service: str
+    name: str
+    val: f64
+) -> redaction.RedactedMetrics {
+    policy.redact_metrics(make_unredacted_gauge(service, name, val))
+}
+
+priv linear struct WorkerJob {
+    client: Client
+    batch: store.SignalBatch
+}
+
+priv fn make_worker_job(c: Client, move batch: store.SignalBatch) -> std.sync.Channel<WorkerJob> {
+    let ch = std.sync.Channel.new<WorkerJob>(1)
+    let cloned = Client.share(c)
+    match ch.try_send(WorkerJob { client: move cloned, batch: move batch }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            let WorkerJob { client, .. } = item
+            Client.release(move client)
+        }
+        .Err(.Closed { item }) => {
+            let WorkerJob { client, .. } = item
+            Client.release(move client)
+        }
+    }
+    move ch
+}
+
+priv fn close_worker_job(move ch: std.sync.Channel<WorkerJob>) {
+    std.sync.Channel.close_drain(move ch) { move job =>
+        let WorkerJob { client, .. } = job
+        Client.release(move client)
+    }
+}
+
+priv fn run_worker_job(ch: std.sync.Channel<WorkerJob>) -> Result<CommitOutcome, store.Error> {
+    try {
+        let job = ch.recv() catch { _ => fail store.Error { message: "missing worker job" } }
+        let WorkerJob { client, batch } = job
+        defer Client.release(move client)
+        match batch {
+            .Traces(traces) => client.submit_traces(move traces)?
+            .Logs(logs) => client.submit_logs(move logs)?
+            .Metrics(metrics) => client.submit_metrics(move metrics)?
+        }
+    }
+}
+
+test "QueueConfig validates bounds and defaults to 50k/20k/5s with zero timer" {
+    let def = QueueConfig.default()
+    assert def.max_queued_items() == 50_000
+    assert def.max_batch_items() == 20_000
+    assert def.admit_timeout_ms() == 5_000
+
+    let custom = QueueConfig.new(100, 25, 250)?
+    assert custom.max_queued_items() == 100
+    assert custom.max_batch_items() == 25
+    assert custom.admit_timeout_ms() == 250
+
+    let e1 = try { QueueConfig.new(0, 1, 10)? }
+    match e1 {
+        .Err(.ZeroMaxQueued) => {}
+        _ => assert false
+    }
+
+    let e2 = try { QueueConfig.new(10, 0, 10)? }
+    match e2 {
+        .Err(.ZeroMaxBatch) => {}
+        _ => assert false
+    }
+
+    let e3 = try { QueueConfig.new(10, 11, 10)? }
+    match e3 {
+        .Err(.MaxBatchExceedsQueue) => {}
+        _ => assert false
+    }
+}
+
+test "PendingReply pair delivers exactly once" {
+    let (reply, ch) = PendingReply.new_pair()
+    defer std.sync.Channel.release(move ch)
+    PendingReply.resolve(
+        move reply
+        .Ok(CommitOutcome {
+            accepted: 3
+            rejected: 1
+            timings: store.StageTimings.zero()
+            coalesced_requests: 2
+            commit_seq: 7
+        })
+    )
+    let got = ch.recv()?
+    match got {
+        .Ok(out) => {
+            assert out.accepted == 3
+            assert out.rejected == 1
+            assert out.coalesced_requests == 2
+            assert out.commit_seq == 7
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "zero-timer lone request commits immediately (<50ms)" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let t0_data = make_traces(policy, "lone-svc", test_trace_id(10, 1)?, [test_span_id(1)?])
+        let s = store.Store.open_memory(ddl)?
+
+        let ((lone_ms, commits), s2) = with_coalescer(move s, cfg) { client =>
+            let s0 = std.perf.now_ns()
+            let r0 = client.submit_traces(move t0_data)?
+            let d0 = (std.perf.now_ns() - s0) / 1_000_000u64
+            assert r0.accepted == 1
+            assert r0.rejected == 0
+            assert r0.commit_seq == 1
+            assert r0.coalesced_requests == 1
+            assert client.queued_items() == 0
+            (d0, client.commit_count())
+        }?
+        defer store.Store.close(move s2)
+        std.sys.Stdio.eprintln("zero_timer_lone_ms=${lone_ms} commit_count=${commits}")
+        assert lone_ms < 50
+        assert commits == 1
+        assert s2.table_counts()?.spans == 1
+    }
+}
+
+test "16 concurrent mixed-signal callers coalesce into fewer commits with duplicate isolation" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+
+        let shared_tid = test_trace_id(0xabc0u64, 0x1001u64)?
+        let c0_traces = make_traces(policy, "dup-svc", shared_tid, [test_span_id(100)?, test_span_id(101)?])
+        let c1_traces = make_traces(policy, "dup-svc", shared_tid, [test_span_id(100)?, test_span_id(102)?])
+
+        let t2 = make_traces(policy, "svc-2", test_trace_id(2, 1)?, [test_span_id(201)?])
+        let t3 = make_traces(policy, "svc-3", test_trace_id(3, 1)?, [test_span_id(301)?])
+        let t4 = make_traces(policy, "svc-4", test_trace_id(4, 1)?, [test_span_id(401)?])
+        let t5 = make_traces(policy, "svc-5", test_trace_id(5, 1)?, [test_span_id(501)?])
+        let t6 = make_traces(policy, "svc-6", test_trace_id(6, 1)?, [test_span_id(601)?])
+        let t7 = make_traces(policy, "svc-7", test_trace_id(7, 1)?, [test_span_id(701)?])
+
+        let l8 = make_logs(policy, "log-8", 2, "eight")
+        let l9 = make_logs(policy, "log-9", 2, "nine")
+        let l10 = make_logs(policy, "log-10", 2, "ten")
+        let l11 = make_logs(policy, "log-11", 2, "eleven")
+
+        let m12 = make_gauge_metric(policy, "met-12", "g.12", 12.0)
+        let m13 = make_gauge_metric(policy, "met-13", "g.13", 13.0)
+        let m14 = make_gauge_metric(policy, "met-14", "g.14", 14.0)
+        let m15 = make_gauge_metric(policy, "met-15", "g.15", 15.0)
+        let s = store.Store.open_memory(ddl)?
+
+        let ((commits, coalesced), s2) = with_coalescer(move s, cfg) { client =>
+            let ch0 = make_worker_job(client, .Traces(move c0_traces))
+            let ch1 = make_worker_job(client, .Traces(move c1_traces))
+            let ch2 = make_worker_job(client, .Traces(move t2))
+            let ch3 = make_worker_job(client, .Traces(move t3))
+            let ch4 = make_worker_job(client, .Traces(move t4))
+            let ch5 = make_worker_job(client, .Traces(move t5))
+            let ch6 = make_worker_job(client, .Traces(move t6))
+            let ch7 = make_worker_job(client, .Traces(move t7))
+            let ch8 = make_worker_job(client, .Logs(move l8))
+            let ch9 = make_worker_job(client, .Logs(move l9))
+            let ch10 = make_worker_job(client, .Logs(move l10))
+            let ch11 = make_worker_job(client, .Logs(move l11))
+            let ch12 = make_worker_job(client, .Metrics(move m12))
+            let ch13 = make_worker_job(client, .Metrics(move m13))
+            let ch14 = make_worker_job(client, .Metrics(move m14))
+            let ch15 = make_worker_job(client, .Metrics(move m15))
+            defer close_worker_job(move ch0)
+            defer close_worker_job(move ch1)
+            defer close_worker_job(move ch2)
+            defer close_worker_job(move ch3)
+            defer close_worker_job(move ch4)
+            defer close_worker_job(move ch5)
+            defer close_worker_job(move ch6)
+            defer close_worker_job(move ch7)
+            defer close_worker_job(move ch8)
+            defer close_worker_job(move ch9)
+            defer close_worker_job(move ch10)
+            defer close_worker_job(move ch11)
+            defer close_worker_job(move ch12)
+            defer close_worker_job(move ch13)
+            defer close_worker_job(move ch14)
+            defer close_worker_job(move ch15)
+
+            let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15) = scope {
+                let f0 = fork { run_worker_job(ch0) }
+                let f1 = fork { run_worker_job(ch1) }
+                let f2 = fork { run_worker_job(ch2) }
+                let f3 = fork { run_worker_job(ch3) }
+                let f4 = fork { run_worker_job(ch4) }
+                let f5 = fork { run_worker_job(ch5) }
+                let f6 = fork { run_worker_job(ch6) }
+                let f7 = fork { run_worker_job(ch7) }
+                let f8 = fork { run_worker_job(ch8) }
+                let f9 = fork { run_worker_job(ch9) }
+                let f10 = fork { run_worker_job(ch10) }
+                let f11 = fork { run_worker_job(ch11) }
+                let f12 = fork { run_worker_job(ch12) }
+                let f13 = fork { run_worker_job(ch13) }
+                let f14 = fork { run_worker_job(ch14) }
+                let f15 = fork { run_worker_job(ch15) }
+                let j0 = std.tasks.Task.join_ok(move f0)
+                let j1 = std.tasks.Task.join_ok(move f1)
+                let j2 = std.tasks.Task.join_ok(move f2)
+                let j3 = std.tasks.Task.join_ok(move f3)
+                let j4 = std.tasks.Task.join_ok(move f4)
+                let j5 = std.tasks.Task.join_ok(move f5)
+                let j6 = std.tasks.Task.join_ok(move f6)
+                let j7 = std.tasks.Task.join_ok(move f7)
+                let j8 = std.tasks.Task.join_ok(move f8)
+                let j9 = std.tasks.Task.join_ok(move f9)
+                let j10 = std.tasks.Task.join_ok(move f10)
+                let j11 = std.tasks.Task.join_ok(move f11)
+                let j12 = std.tasks.Task.join_ok(move f12)
+                let j13 = std.tasks.Task.join_ok(move f13)
+                let j14 = std.tasks.Task.join_ok(move f14)
+                let j15 = std.tasks.Task.join_ok(move f15)
+                (
+                    j0?, j1?, j2?, j3?, j4?, j5?, j6?, j7?,
+                    j8?, j9?, j10?, j11?, j12?, j13?, j14?, j15?,
+                )
+            }
+
+            let pair_ok = (r0.accepted == 2 && r0.rejected == 0 && r1.accepted == 1 && r1.rejected == 1)
+                || (r0.accepted == 1 && r0.rejected == 1 && r1.accepted == 2 && r1.rejected == 0)
+            assert pair_ok
+            assert r2.accepted == 1 && r2.rejected == 0
+            assert r3.accepted == 1 && r3.rejected == 0
+            assert r4.accepted == 1 && r4.rejected == 0
+            assert r5.accepted == 1 && r5.rejected == 0
+            assert r6.accepted == 1 && r6.rejected == 0
+            assert r7.accepted == 1 && r7.rejected == 0
+            assert r8.accepted == 2 && r8.rejected == 0
+            assert r9.accepted == 2 && r9.rejected == 0
+            assert r10.accepted == 2 && r10.rejected == 0
+            assert r11.accepted == 2 && r11.rejected == 0
+            assert r12.accepted == 1 && r12.rejected == 0
+            assert r13.accepted == 1 && r13.rejected == 0
+            assert r14.accepted == 1 && r14.rejected == 0
+            assert r15.accepted == 1 && r15.rejected == 0
+            assert client.queued_items() == 0
+
+            (client.commit_count(), client.coalesced_requests())
+        }?
+        defer store.Store.close(move s2)
+        std.sys.Stdio.eprintln("burst_16_zero_timer: commit_count=${commits} coalesced_requests=${coalesced}")
+        assert coalesced == 16
+        assert commits < 16
+
+        let counts = s2.table_counts()?
+        assert counts.spans == 9
+        assert counts.logs == 8
+        assert counts.metric_records == 4
+        assert counts.metric_points == 4
+    }
+}
+
+test "BlockOnOverflow item-weighted backpressure blocks until holder releases permit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = PermitPool.new(4)
+        let held = match try { pool.acquire(4, 50)? } {
+            .Ok(h) => h
+            .Err(e) => {
+                PermitPool.close(move pool)
+                fail e
+            }
+        }
+        assert held.items() == 4
+        assert pool.queued_items() == 4
+
+        let acquired_flag = std.sync.Shared.new_atomic<bool>(false)
+        let done_ch = std.sync.Channel.new<u64>(1)
+        let done_sink = done_ch.sink()
+        let pool_in = std.sync.Channel.new<PermitPool>(1)
+        let pool_out = std.sync.Channel.new<PermitPool>(1)
+        let q_ch = std.sync.Channel.new<u64>(1)
+        let q_sink = q_ch.sink()
+        defer std.sync.Shared.release_atomic(move acquired_flag)
+        defer std.sync.Sink.release(move done_sink)
+        defer std.sync.Channel.release(move done_ch)
+        defer std.sync.Sink.release(move q_sink)
+        defer std.sync.Channel.release(move q_ch)
+        defer std.sync.Channel.close_drain(move pool_in) { move p => PermitPool.close(move p) }
+        defer std.sync.Channel.close_drain(move pool_out) { move p => PermitPool.close(move p) }
+
+        match pool_in.try_send(move pool) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => PermitPool.close(move item)
+            .Err(.Closed { item }) => PermitPool.close(move item)
+        }
+
+        let wake_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move wake_flag)
+
+        scope {
+            let f = fork {
+                let p_local = pool_in.recv() catch { _ => fail store.Error { message: "missing pool" } }
+                let t0 = std.perf.now_ns()
+                let p2_res = try { p_local.acquire(2, 2_000)? }
+                let waited_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                match p2_res {
+                    .Ok(p2) => {
+                        std.sync.Shared.with(acquired_flag) { a => a.store(true, .Release) }
+                        let _ = done_sink.try_send(waited_ms)
+                        ItemPermit.release(move p2)
+                    }
+                    .Err(e) => {
+                        let _ = q_sink.try_send(p_local.queued_items())
+                        match pool_out.try_send(move p_local) {
+                            .Ok(_) => {}
+                            .Err(.Full { item }) => PermitPool.close(move item)
+                            .Err(.Closed { item }) => PermitPool.close(move item)
+                        }
+                        fail e
+                    }
+                }
+                let _ = q_sink.try_send(p_local.queued_items())
+                match pool_out.try_send(move p_local) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) => PermitPool.close(move item)
+                    .Err(.Closed { item }) => PermitPool.close(move item)
+                }
+            }
+            let _ = wake_flag.wait_timeout(60_000_000u64)
+            let still_blocked = !std.sync.Shared.with(acquired_flag) { a => a.load(.Acquire) }
+            assert still_blocked
+
+            ItemPermit.release(move held)
+            let jr = try { std.tasks.Task.join(move f)? }
+            jr?
+        }
+
+        let waited_ms = done_ch.recv()?
+        let final_q = q_ch.recv()?
+        std.sys.Stdio.eprintln("block_on_overflow_waited_ms=${waited_ms} final_queued=${final_q}")
+        assert waited_ms >= 40
+        assert final_q == 0
+    }
+}
+
+test "admission timeout returns overloaded=true with zero permit drift" {
+    let pool = PermitPool.new(4)
+    defer PermitPool.close(move pool)
+    let held = pool.acquire(4, 50)?
+    assert pool.queued_items() == 4
+
+    let t0 = std.perf.now_ns()
+    let res = try { pool.acquire(2, 50)? }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match res {
+        .Err(e) => {
+            assert e.overloaded
+            assert !e.shutting_down
+            assert e.message.contains("full")
+        }
+        .Ok(p) => {
+            ItemPermit.release(move p)
+            assert false
+        }
+    }
+    assert elapsed_ms >= 40
+    assert pool.queued_items() == 4
+
+    // Immediate timeout_ms == 0 also fails cleanly.
+    let res0 = try { pool.acquire(1, 0)? }
+    match res0 {
+        .Err(e) => assert e.overloaded
+        .Ok(p) => {
+            ItemPermit.release(move p)
+            assert false
+        }
+    }
+
+    ItemPermit.release(move held)
+    assert pool.queued_items() == 0
+}
+
+test "oversize single request above max_queued_items commits cleanly once drained" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.new(3, 2, 500)?
+        let sids: Vec<ids.SpanId> = [
+            test_span_id(1)?,
+            test_span_id(2)?,
+            test_span_id(3)?,
+            test_span_id(4)?,
+            test_span_id(5)?,
+        ]
+        let traces = make_traces(policy, "oversize-svc", test_trace_id(60, 1)?, sids.view_of())
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let out = client.submit_traces(move traces)?
+            assert out.accepted == 5
+            assert out.rejected == 0
+            assert client.queued_items() == 0
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 5
+    }
+}
+
+test "ReadStoreCoalesced and IngestStoreCoalesced layers work end-to-end" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let traces = make_traces(policy, "layer-svc", test_trace_id(80, 1)?, [test_span_id(1)?])
+        let logs = make_logs(policy, "layer-svc", 2, "via-layer")
+        let metrics = make_gauge_metric(policy, "layer-svc", "layer.gauge", 1.5)
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            provide { IngestStoreCoalesced(client), ReadStoreCoalesced(client) } {
+                let rt = store.IngestStore.ingest_traces(traces)?
+                let rl = store.IngestStore.ingest_logs(logs)?
+                let rm = store.IngestStore.ingest_metrics(metrics)?
+                assert rt.accepted == 1
+                assert rl.accepted == 2
+                assert rm.accepted == 1
+
+                assert store.ReadStore.schema_version()? == 30
+                let counts = store.ReadStore.table_counts()?
+                assert counts.spans == 1
+                assert counts.logs == 2
+                assert counts.metric_points == 1
+                assert store.ReadStore.trace_count()? == 1
+                let svcs = store.ReadStore.service_names()?
+                assert svcs.len() == 1
+                assert svcs.items.get(0) == "layer-svc"
+            }
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 1
+    }
+}
+
+test "TelemetrySinkLive and HealthProbeLive work across forked PoolTasks workers" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let tid91 = test_trace_id(91, 1)?
+        let sid1 = test_span_id(1)?
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let t1 = make_unredacted_traces("sink-svc", tid91, [sid1])
+            let l1 = make_unredacted_logs("sink-svc", 2, "via-sink")
+            let m1 = make_unredacted_gauge("sink-svc", "sink.gauge", 9.0)
+            let t_ch = std.sync.Channel.new<redaction.UnredactedTraces>(1)
+            let l_ch = std.sync.Channel.new<redaction.UnredactedLogs>(1)
+            let m_ch = std.sync.Channel.new<redaction.UnredactedMetrics>(1)
+            defer std.sync.Channel.close_drain(move t_ch) { move x => { let _ = policy.redact_traces(move x) } }
+            defer std.sync.Channel.close_drain(move l_ch) { move x => { let _ = policy.redact_logs(move x) } }
+            defer std.sync.Channel.close_drain(move m_ch) { move x => { let _ = policy.redact_metrics(move x) } }
+            match t_ch.try_send(move t1) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => { let _ = policy.redact_traces(move item) }
+                .Err(.Closed { item }) => { let _ = policy.redact_traces(move item) }
+            }
+            match l_ch.try_send(move l1) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => { let _ = policy.redact_logs(move item) }
+                .Err(.Closed { item }) => { let _ = policy.redact_logs(move item) }
+            }
+            match m_ch.try_send(move m1) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => { let _ = policy.redact_metrics(move item) }
+                .Err(.Closed { item }) => { let _ = policy.redact_metrics(move item) }
+            }
+
+            let shared_client = std.sync.Shared.new_mutex(Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => Client.release(move c) }
+            provide { TelemetrySinkLive(policy, sink_ref), HealthProbeLive(probe_ref) } {
+                let (ver, rt, rl, rm) = scope {
+                    let fh = fork { ingest.HealthProbe.schema_version()? }
+                    let ft = fork {
+                        let tb = t_ch.recv() catch { _ => fail ingest.SinkError.ShuttingDown }
+                        ingest.TelemetrySink.submit_traces(move tb)?
+                    }
+                    let fl = fork {
+                        let lb = l_ch.recv() catch { _ => fail ingest.SinkError.ShuttingDown }
+                        ingest.TelemetrySink.submit_logs(move lb)?
+                    }
+                    let fm = fork {
+                        let mb = m_ch.recv() catch { _ => fail ingest.SinkError.ShuttingDown }
+                        ingest.TelemetrySink.submit_metrics(move mb)?
+                    }
+                    let fh_r = try { std.tasks.Task.join(move fh)? }
+                    let ft_r = try { std.tasks.Task.join(move ft)? }
+                    let fl_r = try { std.tasks.Task.join(move fl)? }
+                    let fm_r = try { std.tasks.Task.join(move fm)? }
+                    (fh_r?, ft_r?, fl_r?, fm_r?)
+                }
+                assert ver == 30
+                assert rt.accepted == 1
+                assert rl.accepted == 2
+                assert rm.accepted == 1
+                assert client.queued_items() == 0
+            }
+        }?
+        defer store.Store.close(move s2)
+        let counts = s2.table_counts()?
+        assert counts.spans == 1
+        assert counts.logs == 2
+        assert counts.metric_points == 1
+    }
+}
+
+priv fn share_permit_pool(p: PermitPool) -> PermitPool {
+    PermitPool { state: std.sync.Shared.share(p.state) }
+}
+
+priv fn release_permit_pool_ref(move p: PermitPool) {
+    let PermitPool { state } = p
+    std.sync.Shared.release_mutex_with(move state) { move st => release_permit_state(move st) }
+}
+
+test "saturating deadline math handles extreme timeout_ms without overflow or underflow" {
+    assert saturating_timeout_ns(0) == 0
+    assert saturating_timeout_ns(5) == 5_000_000u64
+    assert saturating_timeout_ns(std.u64.MAX) == std.u64.MAX
+    assert saturating_timeout_ns(std.u64.MAX / 1_000_000u64 + 1) == std.u64.MAX
+    assert saturating_deadline_ns(std.u64.MAX - 10, 50) == std.u64.MAX
+    assert saturating_deadline_ns(100, 250) == 350
+}
+
+test "heterogeneous waiters wake independently with zero stolen-wakeup starvation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = PermitPool.new(100)
+        let pool_a = share_permit_pool(pool)
+        let pool_b = share_permit_pool(pool)
+        defer PermitPool.close(move pool)
+
+        let p80 = match try { pool.acquire(80, 50)? } {
+            .Ok(h) => h
+            .Err(e) => {
+                PermitPool.close(move pool_a)
+                PermitPool.close(move pool_b)
+                fail e
+            }
+        }
+        let p20 = match try { pool.acquire(20, 50)? } {
+            .Ok(h) => h
+            .Err(e) => {
+                ItemPermit.release(move p80)
+                PermitPool.close(move pool_a)
+                PermitPool.close(move pool_b)
+                fail e
+            }
+        }
+        assert pool.queued_items() == 100
+
+        let a_in = std.sync.Channel.new<PermitPool>(1)
+        let b_in = std.sync.Channel.new<PermitPool>(1)
+        defer std.sync.Channel.close_drain(move a_in) { move p => release_permit_pool_ref(move p) }
+        defer std.sync.Channel.close_drain(move b_in) { move p => release_permit_pool_ref(move p) }
+        match a_in.try_send(move pool_a) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => release_permit_pool_ref(move item)
+            .Err(.Closed { item }) => release_permit_pool_ref(move item)
+        }
+        match b_in.try_send(move pool_b) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => release_permit_pool_ref(move item)
+            .Err(.Closed { item }) => release_permit_pool_ref(move item)
+        }
+
+        let a_acquired = std.sync.Shared.new_atomic<bool>(false)
+        let b_acquired = std.sync.Shared.new_atomic<bool>(false)
+        let b_done_ch = std.sync.Channel.new<u64>(1)
+        let b_done_sink = b_done_ch.sink()
+        let a_done_ch = std.sync.Channel.new<u64>(1)
+        let a_done_sink = a_done_ch.sink()
+        defer std.sync.Shared.release_atomic(move a_acquired)
+        defer std.sync.Shared.release_atomic(move b_acquired)
+        defer std.sync.Sink.release(move b_done_sink)
+        defer std.sync.Channel.release(move b_done_ch)
+        defer std.sync.Sink.release(move a_done_sink)
+        defer std.sync.Channel.release(move a_done_ch)
+
+        let wait_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move wait_flag)
+
+        scope {
+            let fa = fork {
+                let pa = a_in.recv() catch { _ => fail store.Error { message: "missing pool_a" } }
+                defer release_permit_pool_ref(move pa)
+                let t0 = std.perf.now_ns()
+                let got = pa.acquire(90, 2_000)?
+                let waited_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                std.sync.Shared.with(a_acquired) { a => a.store(true, .Release) }
+                let _ = a_done_sink.try_send(waited_ms)
+                ItemPermit.release(move got)
+            }
+            let fb = fork {
+                let pb = b_in.recv() catch { _ => fail store.Error { message: "missing pool_b" } }
+                defer release_permit_pool_ref(move pb)
+                let t0 = std.perf.now_ns()
+                let got = pb.acquire(10, 2_000)?
+                let waited_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                std.sync.Shared.with(b_acquired) { a => a.store(true, .Release) }
+                let _ = b_done_sink.try_send(waited_ms)
+                ItemPermit.release(move got)
+            }
+
+            // Let both heterogeneous waiters register concurrently.
+            let _ = wait_flag.wait_timeout(60_000_000u64)
+            assert !std.sync.Shared.with(a_acquired) { a => a.load(.Acquire) }
+            assert !std.sync.Shared.with(b_acquired) { a => a.load(.Acquire) }
+
+            // Releasing 20 items must immediately wake Waiter B (needs 10) even while Waiter A (needs 90) stays blocked.
+            ItemPermit.release(move p20)
+            let b_ms = match b_done_ch.recv_timeout(1_000_000_000u64) {
+                .Ok(ms) => ms
+                .Err(_) => {
+                    ItemPermit.release(move p80)
+                    let _ = try { std.tasks.Task.join(move fa)? }
+                    let _ = try { std.tasks.Task.join(move fb)? }
+                    fail store.Error { message: "waiter B starved waiting for 10 items" }
+                }
+            }
+            assert std.sync.Shared.with(b_acquired) { a => a.load(.Acquire) }
+            assert !std.sync.Shared.with(a_acquired) { a => a.load(.Acquire) }
+
+            // Releasing the remaining 80 items now unblocks Waiter A (needs 90).
+            ItemPermit.release(move p80)
+            let fa_res = try { std.tasks.Task.join(move fa)? }
+            let fb_res = try { std.tasks.Task.join(move fb)? }
+            fa_res?
+            fb_res?
+
+            let a_ms = a_done_ch.recv()?
+            std.sys.Stdio.eprintln("heterogeneous_waiters: b_ms=${b_ms} a_ms=${a_ms}")
+        }
+
+        assert std.sync.Shared.with(a_acquired) { a => a.load(.Acquire) }
+        assert std.sync.Shared.with(b_acquired) { a => a.load(.Acquire) }
+        assert pool.queued_items() == 0
+    }
+}

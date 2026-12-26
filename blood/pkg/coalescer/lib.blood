@@ -1,0 +1,1136 @@
+namespace coalescer
+
+pub const DEFAULT_MAX_QUEUED_ITEMS: u64 = 50_000
+pub const DEFAULT_MAX_BATCH_ITEMS: u64 = 20_000
+pub const DEFAULT_ADMIT_TIMEOUT_MS: u64 = 5_000
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    ZeroMaxQueued
+    ZeroMaxBatch
+    MaxBatchExceedsQueue
+}
+
+// Sealed queue configuration with no Default derive and zero flush-timer knobs.
+@derive(Copy, Eq, Show)
+pub struct QueueConfig {
+    priv max_queued_items: u64
+    priv max_batch_items: u64
+    priv admit_timeout_ms: u64
+}
+
+pub fn QueueConfig.new(
+    max_queued_items: u64
+    max_batch_items: u64
+    admit_timeout_ms: u64
+) -> QueueConfig fails { ConfigError } {
+    if max_queued_items == 0 {
+        fail .ZeroMaxQueued
+    }
+    if max_batch_items == 0 {
+        fail .ZeroMaxBatch
+    }
+    if max_batch_items > max_queued_items {
+        fail .MaxBatchExceedsQueue
+    }
+    QueueConfig {
+        max_queued_items: max_queued_items
+        max_batch_items: max_batch_items
+        admit_timeout_ms: admit_timeout_ms
+    }
+}
+
+pub fn QueueConfig.default() -> QueueConfig {
+    QueueConfig {
+        max_queued_items: DEFAULT_MAX_QUEUED_ITEMS
+        max_batch_items: DEFAULT_MAX_BATCH_ITEMS
+        admit_timeout_ms: DEFAULT_ADMIT_TIMEOUT_MS
+    }
+}
+
+pub fn QueueConfig.max_queued_items(config: QueueConfig) -> u64 { config.max_queued_items }
+pub fn QueueConfig.max_batch_items(config: QueueConfig) -> u64 { config.max_batch_items }
+pub fn QueueConfig.admit_timeout_ms(config: QueueConfig) -> u64 { config.admit_timeout_ms }
+
+priv linear struct Waiter {
+    id: u64
+    sink: std.sync.Sink<u8>
+}
+
+priv linear struct PermitState {
+    queued_items: u64
+    max_queued_items: u64
+    next_waiter_id: u64
+    waiters: Vec<Waiter>
+    closed: bool
+}
+
+priv fn new_permit_state(max_queued_items: u64) -> PermitState {
+    PermitState {
+        queued_items: 0
+        max_queued_items: max_queued_items
+        next_waiter_id: 1
+        waiters: Vec.new_linear()
+        closed: false
+    }
+}
+
+priv fn release_waiter(move w: Waiter) {
+    let Waiter { id: _, sink } = w
+    std.sync.Sink.release(move sink)
+}
+
+priv fn wake_and_release_waiter(move w: Waiter) {
+    let Waiter { id: _, sink } = w
+    let _ = sink.try_send(1u8)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn take_all_waiters(mut st: PermitState) -> Vec<Waiter> {
+    let out: Vec<Waiter> = Vec.new_linear()
+    while st.waiters.len() > 0 {
+        match try { st.waiters.pop_linear()? } {
+            .Ok(w) => out.push_linear(move w)
+            .Err(_) => break
+        }
+    }
+    move out
+}
+
+priv fn remove_waiter_by_id(mut waiters: Vec<Waiter>, target_id: u64) {
+    let keep: Vec<Waiter> = Vec.new_linear()
+    while waiters.len() > 0 {
+        match try { waiters.pop_linear()? } {
+            .Ok(w) => {
+                if w.id == target_id {
+                    release_waiter(move w)
+                    break
+                } else {
+                    keep.push_linear(move w)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    while keep.len() > 0 {
+        match try { keep.pop_linear()? } {
+            .Ok(w) => waiters.push_linear(move w)
+            .Err(_) => break
+        }
+    }
+    std.Vec.drain_with(move keep) { move w => release_waiter(move w) }
+}
+
+priv fn release_permit_state(move st: PermitState) {
+    let PermitState { queued_items: _, max_queued_items: _, next_waiter_id: _, waiters, closed: _ } = st
+    std.Vec.drain_with(move waiters) { move w => wake_and_release_waiter(move w) }
+}
+
+priv fn saturating_timeout_ns(timeout_ms: u64) -> u64 {
+    let max_ms = std.u64.MAX / 1_000_000u64
+    if timeout_ms > max_ms {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+}
+
+priv fn saturating_deadline_ns(now_ns: u64, timeout_ns: u64) -> u64 {
+    if now_ns > std.u64.MAX - timeout_ns {
+        std.u64.MAX
+    } else {
+        now_ns + timeout_ns
+    }
+}
+
+priv linear enum AcquireStep {
+    Closed
+    Acquired
+    Wait { id: u64, ch: std.sync.Channel<u8> }
+}
+
+priv fn shutting_down_error() -> store.Error {
+    store.Error { message: "coalescer shutting down", overloaded: false, shutting_down: true }
+}
+
+priv fn overloaded_error() -> store.Error {
+    store.Error { message: "ingest queue full", overloaded: true, shutting_down: false }
+}
+
+priv fn can_admit_items(st: PermitState, items: u64) -> bool {
+    // Allow a single oversize request once the queue has drained to prevent deadlock.
+    if st.queued_items == 0 && items > st.max_queued_items {
+        return true
+    }
+    items <= st.max_queued_items && st.queued_items <= st.max_queued_items - items
+}
+
+// Compile-time linear admission permit representing reserved item capacity in the queue.
+pub linear struct ItemPermit {
+    priv items: u64
+    priv state: std.sync.Shared<std.sync.Mutex<PermitState>>
+}
+
+pub fn ItemPermit.items(p: ItemPermit) -> u64 { p.items }
+
+pub fn ItemPermit.release(move p: ItemPermit) {
+    let ItemPermit { items, state } = p
+    let to_wake = std.sync.Shared.with_mutex(state) { mut st =>
+        if st.queued_items >= items {
+            st.queued_items -= items
+        } else {
+            st.queued_items = 0
+        }
+        take_all_waiters(mut st)
+    }
+    std.Vec.drain_with(move to_wake) { move w => wake_and_release_waiter(move w) }
+    std.sync.Shared.release_mutex_with(move state) { move st => release_permit_state(move st) }
+}
+
+priv fn acquire_permit_shared(
+    state: std.sync.Shared<std.sync.Mutex<PermitState>>
+    items: u64
+    timeout_ms: u64
+) -> ItemPermit fails { store.Error } {
+    let weight = if items == 0 { 1u64 } else { items }
+    let immediate = std.sync.Shared.with_mutex(state) { mut st =>
+        if st.closed {
+            return 2u8
+        }
+        if can_admit_items(st, weight) {
+            st.queued_items += weight
+            return 1u8
+        }
+        0u8
+    }
+    if immediate == 2u8 {
+        fail shutting_down_error()
+    }
+    if immediate == 1u8 {
+        return ItemPermit {
+            items: weight
+            state: std.sync.Shared.share(state)
+        }
+    }
+    if timeout_ms == 0 {
+        fail overloaded_error()
+    }
+
+    let timeout_ns = saturating_timeout_ns(timeout_ms)
+    let deadline_ns = saturating_deadline_ns(std.perf.now_ns(), timeout_ns)
+    loop {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            fail overloaded_error()
+        }
+        let step = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.closed {
+                return AcquireStep.Closed
+            }
+            if can_admit_items(st, weight) {
+                st.queued_items += weight
+                return AcquireStep.Acquired
+            }
+            let ch = std.sync.Channel.new<u8>(1)
+            let sink = ch.sink()
+            let id = st.next_waiter_id
+            st.next_waiter_id += 1
+            st.waiters.push_linear(Waiter { id: id, sink: move sink })
+            AcquireStep.Wait { id: id, ch: move ch }
+        }
+        let (wait_id, w_ch) = match step {
+            .Closed => fail shutting_down_error()
+            .Acquired => return ItemPermit {
+                items: weight
+                state: std.sync.Shared.share(state)
+            }
+            .Wait { id, ch } => (id, move ch)
+        }
+
+        let cur_ns = std.perf.now_ns()
+        let wait_ns = if cur_ns >= deadline_ns { 0u64 } else { deadline_ns - cur_ns }
+        let woken = if wait_ns == 0 {
+            false
+        } else {
+            match w_ch.recv_timeout(wait_ns) {
+                .Ok(_) => true
+                .Err(.Timeout) => false
+                .Err(.Closed) => false
+            }
+        }
+
+        let after = std.sync.Shared.with_mutex(state) { mut st =>
+            remove_waiter_by_id(mut st.waiters, wait_id)
+            if st.closed {
+                return 2u8
+            }
+            if can_admit_items(st, weight) {
+                st.queued_items += weight
+                return 1u8
+            }
+            0u8
+        }
+        std.sync.Channel.release(move w_ch)
+        if after == 2u8 {
+            fail shutting_down_error()
+        }
+        if after == 1u8 {
+            return ItemPermit {
+                items: weight
+                state: std.sync.Shared.share(state)
+            }
+        }
+        if !woken {
+            fail overloaded_error()
+        }
+    }
+}
+
+priv fn close_permit_state(state: std.sync.Shared<std.sync.Mutex<PermitState>>) {
+    let to_wake = std.sync.Shared.with_mutex(state) { mut st =>
+        st.closed = true
+        take_all_waiters(mut st)
+    }
+    std.Vec.drain_with(move to_wake) { move w => wake_and_release_waiter(move w) }
+}
+
+// Standalone item-weighted BlockOnOverflow permit pool.
+pub linear struct PermitPool {
+    priv state: std.sync.Shared<std.sync.Mutex<PermitState>>
+}
+
+pub fn PermitPool.new(max_queued_items: u64) -> PermitPool {
+    PermitPool {
+        state: std.sync.Shared.new_mutex(new_permit_state(max_queued_items))
+    }
+}
+
+pub fn PermitPool.acquire(
+    pool: PermitPool
+    items: u64
+    timeout_ms: u64
+) -> ItemPermit fails { store.Error } {
+    acquire_permit_shared(pool.state, items, timeout_ms)?
+}
+
+pub fn PermitPool.queued_items(pool: PermitPool) -> u64 {
+    std.sync.Shared.with_mutex(pool.state) { mut st => st.queued_items }
+}
+
+pub fn PermitPool.close(move pool: PermitPool) {
+    let PermitPool { state } = pool
+    close_permit_state(state)
+    std.sync.Shared.release_mutex_with(move state) { move st => release_permit_state(move st) }
+}
+
+@derive(Eq, Show)
+pub struct CommitOutcome {
+    pub accepted: u64
+    pub rejected: u64
+    pub timings: store.StageTimings
+    pub coalesced_requests: u64
+    pub commit_seq: u64
+}
+
+// Compile-time linear reply capability so no request path can drop a waiter.
+pub linear struct PendingReply {
+    priv sink: std.sync.Sink<Result<CommitOutcome, store.Error>>
+}
+
+pub fn PendingReply.new_pair() -> (PendingReply, std.sync.Channel<Result<CommitOutcome, store.Error>>) {
+    let ch = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    (PendingReply { sink: move sink }, move ch)
+}
+
+pub fn PendingReply.resolve(
+    move r: PendingReply
+    move outcome: Result<CommitOutcome, store.Error>
+) {
+    let PendingReply { sink } = r
+    let _ = sink.try_send(move outcome)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+// Linear queued write job carrying reserved ItemPermit and one-shot PendingReply.
+pub linear struct WriteJob {
+    pub batch: store.SignalBatch
+    pub item_count: u64
+    pub permit: ItemPermit
+    pub reply: PendingReply
+}
+
+pub fn WriteJob.new(
+    move batch: store.SignalBatch
+    item_count: u64
+    move permit: ItemPermit
+    move reply: PendingReply
+) -> WriteJob {
+    WriteJob {
+        batch: move batch
+        item_count: item_count
+        permit: move permit
+        reply: move reply
+    }
+}
+
+priv fn resolve_typed_reply<T: std.Portable>(
+    move sink: std.sync.Sink<Result<T, store.Error>>
+    move val: Result<T, store.Error>
+) {
+    let _ = sink.try_send(move val)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv linear enum ReadOp {
+    SchemaVersion { reply: std.sync.Sink<Result<i64, store.Error>> }
+    TableCounts { reply: std.sync.Sink<Result<store.TableCounts, store.Error>> }
+    TraceCount { reply: std.sync.Sink<Result<u64, store.Error>> }
+    ServiceNames { reply: std.sync.Sink<Result<Vec<str>, store.Error>> }
+}
+
+priv linear enum FlusherMsg {
+    Submit { job: WriteJob }
+    Read { op: ReadOp }
+    Shutdown
+}
+
+priv linear struct FlusherStats {
+    commit_count: std.sync.Shared<std.sync.Atomic<u64>>
+    coalesced_requests: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn release_flusher_stats(move st: FlusherStats) {
+    let FlusherStats { commit_count, coalesced_requests } = st
+    std.sync.Shared.release_atomic(move commit_count)
+    std.sync.Shared.release_atomic(move coalesced_requests)
+}
+
+// Shareable linear handle to the zero-timer coalescer flusher task.
+pub linear struct Client {
+    priv sink: std.sync.Sink<FlusherMsg>
+    priv permit_state: std.sync.Shared<std.sync.Mutex<PermitState>>
+    priv admit_timeout_ms: u64
+    priv commit_count: std.sync.Shared<std.sync.Atomic<u64>>
+    priv coalesced_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    priv closed: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn Client.share(c: Client) -> Client {
+    Client {
+        sink: std.sync.Sink.share(c.sink)
+        permit_state: std.sync.Shared.share(c.permit_state)
+        admit_timeout_ms: c.admit_timeout_ms
+        commit_count: std.sync.Shared.share(c.commit_count)
+        coalesced_requests: std.sync.Shared.share(c.coalesced_requests)
+        closed: std.sync.Shared.share(c.closed)
+    }
+}
+
+pub fn Client.release(move c: Client) {
+    let Client {
+        sink,
+        permit_state,
+        admit_timeout_ms: _,
+        commit_count,
+        coalesced_requests,
+        closed,
+    } = c
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
+    std.sync.Shared.release_atomic(move commit_count)
+    std.sync.Shared.release_atomic(move coalesced_requests)
+    std.sync.Shared.release_atomic(move closed)
+}
+
+pub fn Client.commit_count(c: Client) -> u64 {
+    std.sync.Shared.with(c.commit_count) { a => a.load(.Acquire) }
+}
+
+pub fn Client.coalesced_requests(c: Client) -> u64 {
+    std.sync.Shared.with(c.coalesced_requests) { a => a.load(.Acquire) }
+}
+
+pub fn Client.queued_items(c: Client) -> u64 {
+    std.sync.Shared.with_mutex(c.permit_state) { mut st => st.queued_items }
+}
+
+priv fn count_signal_items(batch: store.SignalBatch) -> u64 {
+    let n: u64 = match batch {
+        .Traces(traces) => {
+            let total: u64 = 0
+            for ri in 0..traces.resource_spans_len() {
+                let .Some(rs) = traces.resource_spans_at(ri) else { continue }
+                for si in 0..rs.scope_spans_len() {
+                    let .Some(ss) = rs.scope_spans_at(si) else { continue }
+                    total += ss.spans_len()
+                }
+            }
+            total
+        }
+        .Logs(logs) => {
+            let total: u64 = 0
+            for ri in 0..logs.resource_logs_len() {
+                let .Some(rl) = logs.resource_logs_at(ri) else { continue }
+                for si in 0..rl.scope_logs_len() {
+                    let .Some(sl) = rl.scope_logs_at(si) else { continue }
+                    total += sl.log_records_len()
+                }
+            }
+            total
+        }
+        .Metrics(metrics) => {
+            let total: u64 = 0
+            for ri in 0..metrics.resource_metrics_len() {
+                let .Some(rm) = metrics.resource_metrics_at(ri) else { continue }
+                for si in 0..rm.scope_metrics_len() {
+                    let .Some(sm) = rm.scope_metrics_at(si) else { continue }
+                    for mi in 0..sm.metrics_len() {
+                        let .Some(m) = sm.metric_at(mi) else { continue }
+                        match m.kind() {
+                            .Gauge | .Sum => total += m.number_points_len()
+                            .Histogram => total += m.histogram_points_len()
+                            .ExponentialHistogram => total += m.exp_histogram_points_len()
+                            .Summary => total += m.summary_points_len()
+                        }
+                    }
+                }
+            }
+            total
+        }
+    }
+    if n == 0 { 1 } else { n }
+}
+
+priv fn submit_batch(
+    c: Client
+    move batch: store.SignalBatch
+) -> CommitOutcome fails { store.Error } {
+    let is_closed = std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
+    if is_closed {
+        fail shutting_down_error()
+    }
+    let item_count = count_signal_items(batch)
+    let permit = acquire_permit_shared(
+        c.permit_state
+        item_count
+        c.admit_timeout_ms
+    )?
+    let is_closed = std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
+    if is_closed {
+        ItemPermit.release(move permit)
+        fail shutting_down_error()
+    }
+
+    let (reply, reply_ch) = PendingReply.new_pair()
+    let job = WriteJob.new(move batch, item_count, move permit, move reply)
+    match c.sink.send(FlusherMsg.Submit { job: move job }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            consume_straggler(move item, overloaded_error())
+            std.sync.Channel.release(move reply_ch)
+            fail overloaded_error()
+        }
+        .Err(.Closed { item }) => {
+            consume_straggler(move item, shutting_down_error())
+            std.sync.Channel.release(move reply_ch)
+            fail shutting_down_error()
+        }
+    }
+
+    let wait_res = try { reply_ch.recv()? }
+    std.sync.Channel.release(move reply_ch)
+    match wait_res {
+        .Err(_) => fail shutting_down_error()
+        .Ok(outcome_res) => match outcome_res {
+            .Ok(out) => out
+            .Err(err) => fail err
+        }
+    }
+}
+
+pub fn Client.submit_traces(
+    c: Client
+    move traces: redaction.RedactedTraces
+) -> CommitOutcome fails { store.Error } {
+    submit_batch(c, store.SignalBatch.Traces(move traces))?
+}
+
+pub fn Client.submit_logs(
+    c: Client
+    move logs: redaction.RedactedLogs
+) -> CommitOutcome fails { store.Error } {
+    submit_batch(c, store.SignalBatch.Logs(move logs))?
+}
+
+pub fn Client.submit_metrics(
+    c: Client
+    move metrics: redaction.RedactedMetrics
+) -> CommitOutcome fails { store.Error } {
+    submit_batch(c, store.SignalBatch.Metrics(move metrics))?
+}
+
+priv fn submit_read<T: std.Portable>(
+    c: Client
+    make_op: (move std.sync.Sink<Result<T, store.Error>>) -> ReadOp from { make_op }
+) -> T fails { store.Error } {
+    let is_closed = std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
+    if is_closed {
+        fail shutting_down_error()
+    }
+    let ch = std.sync.Channel.new<Result<T, store.Error>>(1)
+    let sink = ch.sink()
+    let op = make_op(move sink)
+    match c.sink.send(FlusherMsg.Read { op: move op }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            consume_straggler(move item, overloaded_error())
+            std.sync.Channel.release(move ch)
+            fail overloaded_error()
+        }
+        .Err(.Closed { item }) => {
+            consume_straggler(move item, shutting_down_error())
+            std.sync.Channel.release(move ch)
+            fail shutting_down_error()
+        }
+    }
+    let wait_res = try { ch.recv()? }
+    std.sync.Channel.release(move ch)
+    match wait_res {
+        .Err(_) => fail shutting_down_error()
+        .Ok(val_res) => match val_res {
+            .Ok(v) => v
+            .Err(err) => fail err
+        }
+    }
+}
+
+pub fn Client.schema_version(c: Client) -> i64 fails { store.Error } {
+    submit_read(c) { move sink => ReadOp.SchemaVersion { reply: move sink } }?
+}
+
+pub fn Client.table_counts(c: Client) -> store.TableCounts fails { store.Error } {
+    submit_read(c) { move sink => ReadOp.TableCounts { reply: move sink } }?
+}
+
+pub fn Client.trace_count(c: Client) -> u64 fails { store.Error } {
+    submit_read(c) { move sink => ReadOp.TraceCount { reply: move sink } }?
+}
+
+pub fn Client.service_names(c: Client) -> Vec<str> fails { store.Error } {
+    submit_read(c) { move sink => ReadOp.ServiceNames { reply: move sink } }?
+}
+
+priv fn consume_read_err(move op: ReadOp, move err: store.Error) {
+    match op {
+        .SchemaVersion { reply } => resolve_typed_reply(move reply, .Err(move err))
+        .TableCounts { reply } => resolve_typed_reply(move reply, .Err(move err))
+        .TraceCount { reply } => resolve_typed_reply(move reply, .Err(move err))
+        .ServiceNames { reply } => resolve_typed_reply(move reply, .Err(move err))
+    }
+}
+
+priv fn consume_straggler(move msg: FlusherMsg, err: store.Error) {
+    match msg {
+        .Submit { job } => {
+            let WriteJob { permit, reply, .. } = job
+            ItemPermit.release(move permit)
+            PendingReply.resolve(move reply, .Err(store.Error { message: err.message.clone(), overloaded: err.overloaded, shutting_down: err.shutting_down }))
+        }
+        .Read { op } => consume_read_err(move op, store.Error { message: err.message.clone(), overloaded: err.overloaded, shutting_down: err.shutting_down })
+        .Shutdown => {}
+    }
+}
+
+priv fn execute_read(s: store.Store, move op: ReadOp) needs { duckdb_sys.DuckDb } {
+    match op {
+        .SchemaVersion { reply } => {
+            let r = try { s.schema_version()? }
+            resolve_typed_reply(move reply, move r)
+        }
+        .TableCounts { reply } => {
+            let r = try { s.table_counts()? }
+            resolve_typed_reply(move reply, move r)
+        }
+        .TraceCount { reply } => {
+            let r = try { s.trace_count()? }
+            resolve_typed_reply(move reply, move r)
+        }
+        .ServiceNames { reply } => {
+            let r = try { s.service_names()? }
+            resolve_typed_reply(move reply, move r)
+        }
+    }
+}
+
+priv linear struct PendingMeta {
+    permit: ItemPermit
+    reply: PendingReply
+}
+
+priv fn push_job(
+    move job: WriteJob
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+) {
+    let WriteJob { batch, item_count, permit, reply } = job
+    pending_batches.push(move batch)
+    pending_meta.push_linear(PendingMeta { permit: move permit, reply: move reply })
+    pending_items += item_count
+}
+
+priv fn flush_pending(
+    move sess: store.WriterSession
+    stats: FlusherStats
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let n_reqs = pending_batches.len()
+    if n_reqs == 0 {
+        return move sess
+    }
+    let (next_sess, commit_res) = store.WriterSession.write_mixed_staged(move sess, pending_batches.view_of())
+    pending_batches.clear()
+    pending_items = 0
+
+    match commit_res {
+        .Ok(report) => {
+            let seq = std.sync.Shared.with(stats.commit_count) { a => a.fetch_add(1, .AcqRel) } + 1
+            let _ = std.sync.Shared.with(stats.coalesced_requests) { a => a.fetch_add(n_reqs, .AcqRel) }
+            while pending_meta.len() > 0 {
+                let idx = pending_meta.len() - 1
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                let co = report.outcomes.items.get(idx)
+                PendingReply.resolve(
+                    move reply
+                    .Ok(CommitOutcome {
+                        accepted: co.accepted
+                        rejected: co.rejected
+                        timings: report.timings
+                        coalesced_requests: n_reqs
+                        commit_seq: seq
+                    })
+                )
+            }
+        }
+        .Err(err) => {
+            while pending_meta.len() > 0 {
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                PendingReply.resolve(
+                    move reply
+                    .Err(store.Error { message: err.message.clone(), overloaded: err.overloaded, shutting_down: err.shutting_down })
+                )
+            }
+        }
+    }
+    move next_sess
+}
+
+priv fn drain_ready_msgs(
+    s: store.Store
+    rx: std.sync.Channel<FlusherMsg>
+    max_batch_items: u64
+    mut shutting_down: bool
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut overflow: Vec<WriteJob>
+) needs { duckdb_sys.DuckDb } {
+    loop {
+        if overflow.len() > 0 {
+            break
+        }
+        match rx.try_recv() {
+            .Ok(.Submit { job }) => {
+                if !pending_batches.is_empty() && (job.item_count > max_batch_items || pending_items > max_batch_items - job.item_count) {
+                    overflow.push_linear(move job)
+                    break
+                }
+                push_job(move job, mut pending_batches, mut pending_meta, mut pending_items)
+            }
+            .Ok(.Read { op }) => {
+                execute_read(s, move op)
+            }
+            .Ok(.Shutdown) => {
+                shutting_down = true
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                shutting_down = true
+                break
+            }
+        }
+    }
+}
+
+priv fn run_flusher(
+    s: store.Store
+    move sess: store.WriterSession
+    rx: std.sync.Channel<FlusherMsg>
+    move stats: FlusherStats
+    max_batch_items: u64
+) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let cur_sess = move sess
+    let shutting_down: bool = false
+    let pending_batches: Vec<store.SignalBatch> = []
+    let pending_meta: Vec<PendingMeta> = Vec.new_linear()
+    let pending_items: u64 = 0
+    let overflow: Vec<WriteJob> = Vec.new_linear()
+
+    loop {
+        if pending_batches.is_empty() && overflow.len() > 0 {
+            match try { overflow.pop_linear()? } {
+                .Ok(ov) => push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items)
+                .Err(_) => {}
+            }
+        }
+
+        while pending_batches.is_empty() {
+            if shutting_down {
+                break
+            }
+            let msg = rx.recv() catch {
+                std.sync.ChannelClosed { .. } => {
+                    shutting_down = true
+                    break
+                }
+            }
+            match msg {
+                .Submit { job } => {
+                    push_job(move job, mut pending_batches, mut pending_meta, mut pending_items)
+                }
+                .Read { op } => {
+                    execute_read(s, move op)
+                }
+                .Shutdown => {
+                    shutting_down = true
+                }
+            }
+        }
+
+        if pending_batches.is_empty() && shutting_down {
+            break
+        }
+
+        drain_ready_msgs(
+            s
+            rx
+            max_batch_items
+            mut shutting_down
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut overflow
+        )
+
+        cur_sess = flush_pending(
+            move cur_sess
+            stats
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+        )
+    }
+
+    // Flush any remaining overflow jobs before returning.
+    while overflow.len() > 0 {
+        match try { overflow.pop_linear()? } {
+            .Ok(ov) => {
+                push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items)
+                cur_sess = flush_pending(
+                    move cur_sess
+                    stats
+                    mut pending_batches
+                    mut pending_meta
+                    mut pending_items
+                )
+            }
+            .Err(_) => break
+        }
+    }
+
+    std.Vec.drain_with(move overflow) { move job =>
+        let WriteJob { permit, reply, .. } = job
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    std.Vec.drain_with(move pending_meta) { move meta =>
+        let PendingMeta { permit, reply } = meta
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    release_flusher_stats(move stats)
+    move cur_sess
+}
+
+priv linear struct FlusherInit {
+    db: store.Store
+    sess: store.WriterSession
+}
+
+priv fn close_init_channel(move ch: std.sync.Channel<FlusherInit>) needs { duckdb_sys.DuckDb } {
+    std.sync.Channel.close_drain(move ch) { move init =>
+        let FlusherInit { db, sess } = init
+        store.WriterSession.close(move sess)
+        store.Store.close(move db)
+    }
+}
+
+priv fn close_store_channel(move ch: std.sync.Channel<store.Store>) needs { duckdb_sys.DuckDb } {
+    std.sync.Channel.close_drain(move ch) { move db =>
+        store.Store.close(move db)
+    }
+}
+
+priv fn close_msg_channel(move ch: std.sync.Channel<FlusherMsg>) {
+    std.sync.Channel.close_drain(move ch) { move msg =>
+        consume_straggler(move msg, shutting_down_error())
+    }
+}
+
+priv fn send_shutdown_quiet(sink: std.sync.Sink<FlusherMsg>) {
+    match sink.try_send(FlusherMsg.Shutdown) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => consume_straggler(move item, overloaded_error())
+        .Err(.Closed { item }) => consume_straggler(move item, shutting_down_error())
+    }
+}
+
+priv fn shutdown_and_join(
+    move client: Client
+    move flusher: std.tasks.Task<(), std.tasks.NoError>
+) needs { std.tasks.Tasks } {
+    std.sync.Shared.with(client.closed) { a => a.store(true, .Release) }
+    close_permit_state(client.permit_state)
+    send_shutdown_quiet(client.sink)
+    Client.release(move client)
+    std.tasks.Task.join_ok(move flusher)
+}
+
+@inline
+pub fn with_coalescer<R>(
+    move s: store.Store
+    config: QueueConfig
+    body: |Client| -> R from { body } fails E
+) -> (R, store.Store) needs { duckdb_sys.DuckDb, std.sys.Random, std.tasks.Tasks } fails { E, store.Error } {
+    // Open the writer session synchronously before spawning so open errors cannot deadlock callers.
+    let sess = match try { store.Store.open_writer(s)? } {
+        .Ok(opened) => opened
+        .Err(err) => {
+            store.Store.close(move s)
+            fail err
+        }
+    }
+
+    let ch = std.sync.Channel.unbounded<FlusherMsg>()
+    let sink = ch.sink()
+    let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items))
+    let commit_count = std.sync.Shared.new_atomic<u64>(0)
+    let coalesced_requests = std.sync.Shared.new_atomic<u64>(0)
+    let closed = std.sync.Shared.new_atomic<bool>(false)
+
+    let client = Client {
+        sink: move sink
+        permit_state: std.sync.Shared.share(permit_state)
+        admit_timeout_ms: config.admit_timeout_ms
+        commit_count: std.sync.Shared.share(commit_count)
+        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+        closed: move closed
+    }
+
+    let init_in = std.sync.Channel.new<FlusherInit>(1)
+    let s_out = std.sync.Channel.new<store.Store>(1)
+    match init_in.try_send(FlusherInit { db: move s, sess: move sess }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            let FlusherInit { db, sess } = item
+            store.WriterSession.close(move sess)
+            store.Store.close(move db)
+        }
+        .Err(.Closed { item }) => {
+            let FlusherInit { db, sess } = item
+            store.WriterSession.close(move sess)
+            store.Store.close(move db)
+        }
+    }
+
+    defer std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
+    defer std.sync.Shared.release_atomic(move commit_count)
+    defer std.sync.Shared.release_atomic(move coalesced_requests)
+    defer close_msg_channel(move ch)
+    defer close_init_channel(move init_in)
+    defer close_store_channel(move s_out)
+
+    let res = scope {
+        let flusher = fork {
+            let init_res = try { init_in.recv()? }
+            match init_res {
+                .Ok(init) => {
+                    let FlusherInit { db, sess } = init
+                    let stats = FlusherStats {
+                        commit_count: std.sync.Shared.share(commit_count)
+                        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+                    }
+                    let done_sess = run_flusher(db, move sess, ch, move stats, config.max_batch_items)
+                    store.WriterSession.close(move done_sess)
+                    match s_out.try_send(move db) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) => store.Store.close(move item)
+                        .Err(.Closed { item }) => store.Store.close(move item)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        defer shutdown_and_join(move client, move flusher)
+        body(client)?
+    }
+
+    let returned_store = match s_out.try_recv() {
+        .Ok(db) => db
+        .Err(_) => fail store.Error { message: "coalescer failed to return store" }
+    }
+    (move res, move returned_store)
+}
+
+pub layer IngestStoreCoalesced(client: Client): store.IngestStore {
+    fn ingest_traces(traces: redaction.RedactedTraces) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_traces(traces.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+
+    fn ingest_logs(logs: redaction.RedactedLogs) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_logs(logs.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+
+    fn ingest_metrics(metrics: redaction.RedactedMetrics) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_metrics(metrics.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+}
+
+pub layer ReadStoreCoalesced(client: Client): store.ReadStore {
+    fn schema_version() -> i64 fails { store.Error } {
+        client.schema_version()?
+    }
+
+    fn table_counts() -> store.TableCounts fails { store.Error } {
+        client.table_counts()?
+    }
+
+    fn trace_count() -> u64 fails { store.Error } {
+        client.trace_count()?
+    }
+
+    fn service_names() -> Vec<str> fails { store.Error } {
+        client.service_names()?
+    }
+}
+
+priv fn map_sink_error(e: store.Error) -> ingest.SinkError {
+    if e.overloaded {
+        return .Overloaded { retry_after_secs: 1u32 }
+    }
+    if e.shutting_down {
+        return .ShuttingDown
+    }
+    .Storage { message: e.message.clone() }
+}
+
+priv fn to_submit_report(out: CommitOutcome, redact_ns: u64) -> ingest.SubmitReport {
+    ingest.SubmitReport {
+        accepted: out.accepted
+        rejected: out.rejected
+        redact_ns: redact_ns
+        variant_encode_ns: out.timings.variant_encode_ns
+        signal_write_ns: out.timings.signal_write_ns
+        search_plan_ns: out.timings.search_plan_ns
+        search_write_ns: out.timings.search_write_ns
+        commit_ns: out.timings.commit_ns
+        coalesced_requests: out.coalesced_requests
+        commit_seq: out.commit_seq
+    }
+}
+
+pub layer TelemetrySinkLive(policy: redaction.Policy, client: std.sync.Shared<std.sync.Mutex<Client>>): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_traces(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_traces(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_logs(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_logs(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_metrics(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_metrics(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+}
+
+pub layer HealthProbeLive(client: std.sync.Shared<std.sync.Mutex<Client>>): ingest.HealthProbe {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.schema_version()? }
+        Client.release(move c)
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+}

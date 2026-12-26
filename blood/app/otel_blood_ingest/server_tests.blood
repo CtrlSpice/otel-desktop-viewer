@@ -12,532 +12,171 @@ priv fn server_test_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoErro
     "desktopexporter/internal/store/queries/ddl"
 }
 
-priv fn read_small_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let p1 = "../testdata/otlp/small/${name}"
-    if std.sys.Fs.exists(p1)? {
-        let raw = std.sys.Fs.read_regular_bounded(p1, 16_777_216u64)?
-        return raw.into_vec()
+priv fn http_post_raw(
+    port: u16,
+    path: str,
+    content_type: str,
+    body: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: ")
+    req.push_str(content_type)
+    req.push_str("\r\nConnection: close\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(body)
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
     }
-    let p2 = "../../../testdata/otlp/small/${name}"
-    let raw = std.sys.Fs.read_regular_bounded(p2, 16_777_216u64)?
-    raw.into_vec()
+    resp.into_str_lossy()
 }
 
-priv fn make_proto_traces_batch(include_invalid: bool) -> Vec<u8> {
-    let tid: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]
-    let sid: [u8; 8] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
-    let zero_tid: [u8; 16] = [0; 16]
-    let zero_sid: [u8; 8] = [0; 8]
+priv fn http_get_raw(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
-    let w = proto.Writer.new()
-    let rs = w.begin_message(1)
-    let res = w.begin_message(1)
-    write_kv_str(mut w, 1, "service.name", "proto-svc")
-    w.end_message(1, res)
-    let ss = w.begin_message(2)
-    let sp = w.begin_message(2)
-    w.bytes(1, tid)
-    w.bytes(2, sid)
-    w.string(5, "GET /proto")
-    w.fixed64(7, 1_791_359_760_000_000_000u64)
-    w.fixed64(8, 1_791_359_760_010_000_000u64)
-    w.end_message(2, sp)
-    if include_invalid {
-        let bad1 = w.begin_message(2)
-        w.bytes(1, zero_tid)
-        w.bytes(2, sid)
-        w.string(5, "bad-trace")
-        w.end_message(2, bad1)
-        let bad2 = w.begin_message(2)
-        w.bytes(1, tid)
-        w.bytes(2, zero_sid)
-        w.string(5, "bad-span")
-        w.end_message(2, bad2)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
     }
-    w.end_message(2, ss)
-    w.end_message(1, rs)
-    w.finish()
+    resp.into_str_lossy()
 }
 
-priv fn make_proto_logs_batch() -> Vec<u8> {
-    let w = proto.Writer.new()
-    let rl = w.begin_message(1)
-    let res = w.begin_message(1)
-    write_kv_str(mut w, 1, "service.name", "proto-svc")
-    w.end_message(1, res)
-    let sl = w.begin_message(2)
-    let lr = w.begin_message(2)
-    w.fixed64(1, 1_791_359_760_000_000_000u64)
-    w.enum_i32(2, 9)
-    w.string(3, "INFO")
-    let body = w.begin_message(5)
-    w.string(1, "proto log ok")
-    w.end_message(5, body)
-    w.end_message(2, lr)
-    w.end_message(2, sl)
-    w.end_message(1, rl)
-    w.finish()
-}
-
-priv fn make_proto_metrics_batch() -> Vec<u8> {
-    let w = proto.Writer.new()
-    let rm = w.begin_message(1)
-    let res = w.begin_message(1)
-    write_kv_str(mut w, 1, "service.name", "proto-svc")
-    w.end_message(1, res)
-    let sm = w.begin_message(2)
-    let m = w.begin_message(2)
-    w.string(1, "proto.requests")
-    let g = w.begin_message(5)
-    let dp = w.begin_message(1)
-    w.fixed64(3, 1_791_359_760_000_000_000u64)
-    w.present_double(4, 42.0)
-    w.end_message(1, dp)
-    w.end_message(5, g)
-    w.end_message(2, m)
-    w.end_message(2, sm)
-    w.end_message(1, rm)
-    w.finish()
-}
-
-priv fn decode_rejected_from_proto_resp(bytes: [u8]) -> i64 fails { proto.Error } {
-    let r = proto.Reader.new(bytes, proto.Options.standard())?
-    let rejected: i64 = 0
-    while r.next(bytes)? is .Some(f) {
-        if f.number() == 1 {
-            let ps = r.child(bytes, f)?
-            while ps.next(bytes)? is .Some(pf) {
-                if pf.number() == 1 {
-                    rejected = ps.int64(bytes, pf)?
-                }
+priv fn wait_for_healthz(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..100u64 {
+        let res = try { http_get_raw(port, "/healthz")? }
+        if res is .Ok(resp) {
+            if resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("\"schemaVersion\":30") {
+                return true
             }
         }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
     }
-    rejected
+    false
 }
 
-test "healthz returns 200 OK with schemaVersion 30" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-        let db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db)
-        let cfg = ServerConfig {}
-        provide {
-            store.IngestStore.Live(db)
-            store.ReadStore.Live(db)
-            OtlpApp(policy, cfg)
-        } {
-            let res = http.call_req(http.TestReq.get("/healthz"))
-            assert res.status == 200u16
-            assert res.content_type() == .Some("application/json")
-            let text = res.body_text()?
-            assert text == "{\"status\":\"ok\",\"schemaVersion\":30}"
-        }
+priv fn make_trace_payload(trace_hex: str, span_hex: str, name: str, with_secret: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sup-svc\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"")
+    out.push_str(trace_hex)
+    out.push_str("\",\"spanId\":\"")
+    out.push_str(span_hex)
+    out.push_str("\",\"name\":\"")
+    out.push_str(name)
+    out.push_str("\",\"startTimeUnixNano\":\"1791359760000000000\",\"endTimeUnixNano\":\"1791359760010000000\"")
+    if with_secret {
+        out.push_str(",\"attributes\":[{\"key\":\"authorization\",\"value\":{\"stringValue\":\"Bearer supersecret123\"}},{\"key\":\"note\",\"value\":{\"stringValue\":\"key=sk-proj-abcdefghijklmnopqrstuvwxyz1234\"}}]")
     }
+    out.push_str("}]}]}]}")
+    out.into_str_lossy()
 }
 
-test "POST small JSON fixtures plain and gzip populate exact DuckDB counts" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-        let traces_raw = read_small_fixture("traces.json")?
-        let logs_raw = read_small_fixture("logs.json")?
-        let metrics_raw = read_small_fixture("metrics.json")?
-        let http_cfg = http.Config { max_body: 33_554_432u64 }
-
-        // Plain JSON
-        let db1 = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db1)
-        provide {
-            store.IngestStore.Live(db1)
-            store.ReadStore.Live(db1)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let r1 = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json; charset=utf-8")
-                    .body_bytes(traces_raw.view_of()),
-                http_cfg,
-            )
-            assert r1.status == 200u16
-            assert r1.content_type() == .Some("application/json")
-            assert r1.body_text()? == "{}"
-
-            let r2 = http.call_req(
-                http.TestReq.post("/v1/logs")
-                    .header("Content-Type", "application/json")
-                    .body_bytes(logs_raw.view_of()),
-                http_cfg,
-            )
-            assert r2.status == 200u16
-            assert r2.body_text()? == "{}"
-
-            let r3 = http.call_req(
-                http.TestReq.post("/v1/metrics")
-                    .header("Content-Type", "application/json")
-                    .body_bytes(metrics_raw.view_of()),
-                http_cfg,
-            )
-            assert r3.status == 200u16
-            assert r3.body_text()? == "{}"
+priv fn make_multi_span_trace_payload(client_idx: u64, span_count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"ovl-svc\"}}]},\"scopeSpans\":[{\"spans\":[")
+    for s in 0u64..span_count {
+        if s > 0u64 {
+            out.push_byte(',')
         }
-        let c1 = db1.table_counts()?
-        assert c1.spans == 48u64
-        assert c1.logs == 40u64
-        assert c1.metric_points == 96u64
-        assert c1.search_tokens > 0u64
-        assert c1.search_token_postings > 0u64
+        out.push_str("{\"traceId\":\"")
+        push_hex_u64_padded(mut out, 0xaa00u64 + client_idx)
+        push_hex_u64_padded(mut out, s + 1u64)
+        out.push_str("\",\"spanId\":\"")
+        push_hex_u64_padded(mut out, ((client_idx + 1u64) * 1000u64) + s + 1u64)
+        out.push_str("\",\"name\":\"ovl-")
+        out.push_u64(client_idx)
+        out.push_byte('-')
+        out.push_u64(s)
+        out.push_str("\",\"startTimeUnixNano\":\"1791359760000000000\",\"endTimeUnixNano\":\"1791359760001000000\"}")
+    }
+    out.push_str("]}]}]}")
+    out.into_str_lossy()
+}
 
-        // Gzipped JSON
-        let traces_gz = std.compress.gzip.compress(traces_raw.view_of())
-        let logs_gz = std.compress.gzip.compress(logs_raw.view_of())
-        let metrics_gz = std.compress.gzip.compress(metrics_raw.view_of())
-
-        let db2 = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db2)
-        provide {
-            store.IngestStore.Live(db2)
-            store.ReadStore.Live(db2)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let r1 = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", " GZIP ")
-                    .body_bytes(traces_gz.view_of()),
-                http_cfg,
-            )
-            assert r1.status == 200u16
-            let r2 = http.call_req(
-                http.TestReq.post("/v1/logs")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", "gzip")
-                    .body_bytes(logs_gz.view_of()),
-                http_cfg,
-            )
-            assert r2.status == 200u16
-            let r3 = http.call_req(
-                http.TestReq.post("/v1/metrics")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", "gzip")
-                    .body_bytes(metrics_gz.view_of()),
-                http_cfg,
-            )
-            assert r3.status == 200u16
+priv fn push_hex_u64_padded(mut out: std.bytes.Bytes, v: u64) {
+    let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nibble = (v >> shift) & 0xfu64
+        out.push_byte(digits[nibble])
+        if shift >= 4u64 {
+            shift -= 4u64
         }
-        let c2 = db2.table_counts()?
-        assert c2.spans == 48u64
-        assert c2.logs == 40u64
-        assert c2.metric_points == 96u64
-        assert c2.search_tokens > 0u64
-        assert c2.search_token_postings > 0u64
     }
 }
 
-test "POST protobuf and gzipped protobuf return application/x-protobuf and store rows" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-        let tr = make_proto_traces_batch(false)
-        let lg = make_proto_logs_batch()
-        let mt = make_proto_metrics_batch()
-        let tr_gz = std.compress.gzip.compress(tr.view_of())
-
-        let db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db)
-        provide {
-            store.IngestStore.Live(db)
-            store.ReadStore.Live(db)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let r1 = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/x-protobuf")
-                    .header("Content-Encoding", "gzip")
-                    .body_bytes(tr_gz.view_of()),
-            )
-            assert r1.status == 200u16
-            assert r1.content_type() == .Some("application/x-protobuf")
-            assert r1.body.len() == 0u64
-
-            let r2 = http.call_req(
-                http.TestReq.post("/v1/logs")
-                    .header("Content-Type", "application/x-protobuf")
-                    .body_bytes(lg.view_of()),
-            )
-            assert r2.status == 200u16
-            assert r2.content_type() == .Some("application/x-protobuf")
-
-            let r3 = http.call_req(
-                http.TestReq.post("/v1/metrics")
-                    .header("Content-Type", "application/x-protobuf")
-                    .body_bytes(mt.view_of()),
-            )
-            assert r3.status == 200u16
-            assert r3.content_type() == .Some("application/x-protobuf")
-        }
-        let c = db.table_counts()?
-        assert c.spans == 1u64
-        assert c.logs == 1u64
-        assert c.metric_points == 1u64
-    }
+priv fn make_log_payload(idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sup-svc\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1791359760000000000\",\"body\":{\"stringValue\":\"log-")
+    out.push_u64(idx)
+    out.push_str(" Bearer supersecret123\"},\"attributes\":[{\"key\":\"authorization\",\"value\":{\"stringValue\":\"Bearer supersecret123\"}}]}]}]}]}")
+    out.into_str_lossy()
 }
 
-test "partial success reports rejectedSpans in both JSON and Protobuf" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-
-        let json_db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move json_db)
-        let bad_json: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"ok\"},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"1112131415161719\",\"name\":\"zero-tid\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000000\",\"name\":\"zero-sid\"}]}]}]}"
-        provide {
-            store.IngestStore.Live(json_db)
-            store.ReadStore.Live(json_db)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let res = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_text(bad_json),
-            )
-            assert res.status == 200u16
-            let text = res.body_text()?
-            assert text.contains("\"rejectedSpans\":\"2\"")
-        }
-        assert json_db.table_counts()?.spans == 1u64
-
-        let pb_db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move pb_db)
-        let bad_pb = make_proto_traces_batch(true)
-        provide {
-            store.IngestStore.Live(pb_db)
-            store.ReadStore.Live(pb_db)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let res = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/x-protobuf")
-                    .body_bytes(bad_pb.view_of()),
-            )
-            assert res.status == 200u16
-            assert res.content_type() == .Some("application/x-protobuf")
-            assert decode_rejected_from_proto_resp(res.body.view_of())? == 2i64
-        }
-        assert pb_db.table_counts()?.spans == 1u64
-    }
+priv fn make_metric_payload(idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sup-svc\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"sup.metric.")
+    out.push_u64(idx)
+    out.push_str("\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791359760000000000\",\"asDouble\":42.0}]}}]}]}]}")
+    out.into_str_lossy()
 }
 
-test "end-to-end redaction masks secrets before writing to DuckDB" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-        let db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db)
-
-        let secret_bearer = "Bearer supersecret123"
-        let secret_openai = "sk-proj-abcdefghijklmnopqrstuvwxyz1234"
-        let trace_json: str = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"auth-svc\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"login\",\"attributes\":[{\"key\":\"authorization\",\"value\":{\"stringValue\":\"${secret_bearer}\"}},{\"key\":\"note\",\"value\":{\"stringValue\":\"key=${secret_openai}\"}}]}]}]}]}"
-        let log_json: str = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"auth-svc\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1791359760000000000\",\"body\":{\"stringValue\":\"hdr ${secret_bearer} ${secret_openai}\"},\"attributes\":[{\"key\":\"authorization\",\"value\":{\"stringValue\":\"${secret_bearer}\"}}]}]}]}]}"
-
-        provide {
-            store.IngestStore.Live(db)
-            store.ReadStore.Live(db)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            let r1 = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_text(trace_json),
-            )
-            assert r1.status == 200u16
-            let r2 = http.call_req(
-                http.TestReq.post("/v1/logs")
-                    .header("Content-Type", "application/json")
-                    .body_text(log_json),
-            )
-            assert r2.status == 200u16
-            let svcs = store.ReadStore.service_names()?
-            assert svcs.len() == 1u64
-            assert svcs[0] == "auth-svc"
-        }
-
-        let counts = db.table_counts()?
-        assert counts.spans == 1u64
-        assert counts.logs == 1u64
-
-        // Confirm neither raw secret appears in any DuckDB table text representation via raw file check isn't needed;
-        // verify directly against DuckDB through a separate file DB read using duckdb_sys.
-        let tmp = std.test.TempDir.with_prefix("blood-s3-redact")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let db_path = "${tmp.path()}/redact.duckdb"
-        let fdb = store.Store.open(db_path, ddl)?
-        provide {
-            store.IngestStore.Live(fdb)
-            store.ReadStore.Live(fdb)
-            OtlpApp(policy, ServerConfig {})
-        } {
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_text(trace_json),
-            ).status == 200u16
-            assert http.call_req(
-                http.TestReq.post("/v1/logs")
-                    .header("Content-Type", "application/json")
-                    .body_text(log_json),
-            ).status == 200u16
-        }
-        let ckpt = try { fdb.checkpoint()? }
-        store.Store.close(move fdb)
-        ckpt?
-
-        let raw_db = duckdb_sys.Database.open(db_path)?
-        defer duckdb_sys.Database.close(move raw_db)
-        let conn = duckdb_sys.Connection.connect(raw_db)?
-        defer duckdb_sys.Connection.disconnect(move conn)
-        assert conn.query_str("select attributes['authorization']::varchar from spans")? == .Some("****")
-        assert conn.query_str("select attributes['authorization']::varchar from logs")? == .Some("****")
-        let note = conn.query_str("select attributes['note']::varchar from spans")?
-        if note is .Some(s) {
-            assert !s.contains("supersecret123")
-            assert !s.contains("sk-proj-abcdefghijklmnopqrstuvwxyz1234")
-            assert s.contains("****")
+priv fn has_retry_after_one(resp: str) -> bool {
+    let raw: [u8] = resp
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
         } else {
-            assert false
-        }
-        let body = conn.query_str("select body::varchar from logs")?
-        if body is .Some(s) {
-            assert !s.contains("supersecret123")
-            assert !s.contains("sk-proj-abcdefghijklmnopqrstuvwxyz1234")
-            assert s.contains("****")
-        } else {
-            assert false
-        }
-        assert conn.query_u64("select count(*) from search_values where value like '%supersecret123%' or value like '%sk-proj-abcdefghijklmnopqrstuvwxyz1234%'")? == .Some(0u64)
-        assert conn.query_u64("select count(*) from search_tokens where token like '%supersecret%' or token like '%sk-proj%'")? == .Some(0u64)
-    }
-}
-
-test "error responses cover 415, 413, 400, 404, and 405" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = server_test_ddl_dir()?
-        let policy = redaction.Policy.default()?
-        let db = store.Store.open_memory(ddl)?
-        defer store.Store.close(move db)
-        let cfg = ServerConfig {
-            max_body_bytes: 256u64
-            max_decompressed_bytes: 512u64
-            profile: false
-        }
-        let http_cfg = http.Config { max_body: 65_536u64 }
-
-        // Build a 4096-byte zero payload that compresses tiny (<256 bytes) but exceeds max_decompressed_bytes (512).
-        let big_plain: Vec<u8> = []
-        for _ in 0..4096 {
-            big_plain.push('a')
-        }
-        let bomb_gz = std.compress.gzip.compress(big_plain.view_of())
-        assert bomb_gz.len() <= 256u64
-
-        let over_raw: Vec<u8> = []
-        for _ in 0..300 {
-            over_raw.push('x')
-        }
-        let bad_gz: [u8; 4] = [0x1f, 0x8b, 0x08, 0x00]
-
-        provide {
-            store.IngestStore.Live(db)
-            store.ReadStore.Live(db)
-            OtlpApp(policy, cfg)
-        } {
-            // 415 unsupported content-type
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "text/plain")
-                    .body_text("{}"),
-                http_cfg,
-            ).status == 415u16
-
-            // 415 unsupported content-encoding
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", "br")
-                    .body_text("{}"),
-                http_cfg,
-            ).status == 415u16
-
-            // 413 oversized raw body
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_bytes(over_raw.view_of()),
-                http_cfg,
-            ).status == 413u16
-
-            // 413 gzip decompression bomb
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", "gzip")
-                    .body_bytes(bomb_gz.view_of()),
-                http_cfg,
-            ).status == 413u16
-
-            // 400 malformed JSON
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_text("{bad"),
-                http_cfg,
-            ).status == 400u16
-
-            // 400 unknown enum does not echo raw input
-            let secret_enum_resp = http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .body_text("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"kind\":\"sk-proj-secret12345678901234567890\"}]}]}]}"),
-                http_cfg,
-            )
-            assert secret_enum_resp.status == 400u16
-            let secret_enum_body: str = std.bytes.to_str(secret_enum_resp.body.view_of())?
-            assert !secret_enum_body.contains("sk-proj-")
-
-            // 400 malformed protobuf
-            let bad_pb: [u8; 2] = [0x0a, 0xff]
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/x-protobuf")
-                    .body_bytes(bad_pb),
-                http_cfg,
-            ).status == 400u16
-
-            // 400 corrupt gzip
-            assert http.call_req(
-                http.TestReq.post("/v1/traces")
-                    .header("Content-Type", "application/json")
-                    .header("Content-Encoding", "gzip")
-                    .body_bytes(bad_gz),
-                http_cfg,
-            ).status == 400u16
-
-            // 404 unknown path
-            assert http.call_req(http.TestReq.get("/nope"), http_cfg).status == 404u16
-
-            // 405 wrong method
-            assert http.call_req(http.TestReq.get("/v1/traces"), http_cfg).status == 405u16
+            buf.push_byte(b)
         }
     }
+    buf.into_str_lossy().contains("\r\nretry-after: 1\r\n")
 }
 
-test "parse_args and parse_listen_addr handle CLI edge cases" {
-    let ok_opts = parse_args(["--db", "/tmp/a.duckdb", "--listen", "localhost:0", "--profile"])?
+test "parse_args, validate_queue_config, and parse_listen_addr cover Wave 5C flags" {
+    let ok_opts = parse_args([
+        "--db", "/tmp/a.duckdb",
+        "--listen", "localhost:0",
+        "--max-queued-items", "1234",
+        "--max-batch-items", "567",
+        "--admit-timeout-ms", "250",
+        "--workers", "8",
+        "--profile",
+    ])?
     assert ok_opts.db_path == "/tmp/a.duckdb"
     assert ok_opts.listen == "localhost:0"
+    assert ok_opts.max_queued_items == 1234u64
+    assert ok_opts.max_batch_items == 567u64
+    assert ok_opts.admit_timeout_ms == 250u64
+    assert ok_opts.workers == 8u64
     assert ok_opts.profile
     assert !ok_opts.help
+    let qcfg = validate_queue_config(ok_opts)?
+    assert coalescer.QueueConfig.max_queued_items(qcfg) == 1234u64
+    assert coalescer.QueueConfig.max_batch_items(qcfg) == 567u64
+    assert coalescer.QueueConfig.admit_timeout_ms(qcfg) == 250u64
 
     let (h1, _a1) = parse_listen_addr(":4318")?
     assert h1 == "0.0.0.0"
@@ -546,10 +185,325 @@ test "parse_args and parse_listen_addr handle CLI edge cases" {
     let (h3, _a3) = parse_listen_addr("127.0.0.1:4318")?
     assert h3 == "127.0.0.1"
 
-    let mem_res = try { parse_args(["--db", ":memory:"])? }
-    assert mem_res is .Err(_)
-    let missing_res = try { parse_args([])? }
-    assert missing_res is .Err(_)
+    assert (try { parse_args(["--db", ":memory:"])? }) is .Err(_)
+    assert (try { parse_args([])? }) is .Err(_)
+    assert (try { parse_args(["--db", "/tmp/a.duckdb", "--workers", "0"])? }) is .Err(_)
+    assert (try { parse_args(["--db", "/tmp/a.duckdb", "--max-queued-items", "notanumber"])? }) is .Err(_)
+
+    let zero_q = parse_args(["--db", "/tmp/a.duckdb", "--max-queued-items", "0"])?
+    assert (try { validate_queue_config(zero_q)? }) is .Err(_)
+
+    let zero_b = parse_args(["--db", "/tmp/a.duckdb", "--max-batch-items", "0"])?
+    assert (try { validate_queue_config(zero_b)? }) is .Err(_)
+
+    let big_b = parse_args(["--db", "/tmp/a.duckdb", "--max-queued-items", "10", "--max-batch-items", "11"])?
+    assert (try { validate_queue_config(big_b)? }) is .Err(_)
+
     let help_opts = parse_args(["--help"])?
     assert help_opts.help
+}
+
+test "live supervisor coalesces 16 concurrent TCP clients, enforces duplicate rejection, and redacts secrets" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ddl = server_test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let tmp = std.test.TempDir.with_prefix("blood-s5-sup")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/sup.duckdb"
+
+        let queue_cfg = coalescer.QueueConfig.new(50_000u64, 20_000u64, 5_000u64)?
+        let server_cfg = receiver_otlp_http.ServerConfig {
+            max_body_bytes: 1_048_576u64
+            max_decompressed_bytes: 2_097_152u64
+            worker_count: 16u64
+            idle_ms: 5_000u64
+            profile: false
+        }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let db = store.Store.open(db_path, ddl)?
+
+        let (summary, db_back) = coalescer.with_coalescer(move db, queue_cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+
+            let stop_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop_src)
+            let stop_tok = stop_src.token()
+
+            let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move ok_count)
+            let c1_dup_rejected = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move c1_dup_rejected)
+            let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+            let c0_body = make_trace_payload("0102030405060708090a0b0c0d0e0f10", "1112131415161718", "caller-0", true)
+            let c1_body = make_trace_payload("0102030405060708090a0b0c0d0e0f10", "1112131415161718", "caller-1-dup", false)
+
+            let c0_ok: bool = false
+            provide {
+                coalescer.TelemetrySinkLive(policy, sink_ref)
+                coalescer.HealthProbeLive(probe_ref)
+            } {
+                scope {
+                    let srv_task = fork {
+                        receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                            std.sys.IoError { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(1u64, .Release) }
+                            }
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(2u64, .Release) }
+                            }
+                        }
+                    }
+
+                    assert wait_for_healthz(port)
+
+                    // Send Caller 0 first so Caller 0 deterministically claims (traceId, spanId) with {}
+                    // while Caller 1..15 race concurrently through the coalescer.
+                    let c0_res = try { http_post_raw(port, "/v1/traces", "application/json", c0_body)? }
+                    if c0_res is .Ok(c0_resp) {
+                        if c0_resp.starts_with("HTTP/1.1 200 OK\r\n") && c0_resp.ends_with("\r\n\r\n{}") {
+                            c0_ok = true
+                            std.sync.Shared.with(ok_count) { a =>
+                                let _ = a.fetch_add(1u64, .AcqRel)
+                            }
+                        }
+                    }
+
+                    let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for idx in 1u64..16u64 {
+                        let t = fork {
+                            let res = if idx == 1u64 {
+                                try { http_post_raw(port, "/v1/traces", "application/json", c1_body)? }
+                            } else if idx % 3u64 == 0u64 {
+                                let tid = std.bytes.Bytes.new()
+                                push_hex_u64_padded(mut tid, 0x2000u64 + idx)
+                                push_hex_u64_padded(mut tid, 0x3000u64 + idx)
+                                let sid = std.bytes.Bytes.new()
+                                push_hex_u64_padded(mut sid, 0x4000u64 + idx)
+                                let body = make_trace_payload(tid.into_str_lossy(), sid.into_str_lossy(), "caller-tr", true)
+                                try { http_post_raw(port, "/v1/traces", "application/json", body)? }
+                            } else if idx % 3u64 == 1u64 {
+                                let body = make_log_payload(idx)
+                                try { http_post_raw(port, "/v1/logs", "application/json", body)? }
+                            } else {
+                                let body = make_metric_payload(idx)
+                                try { http_post_raw(port, "/v1/metrics", "application/json", body)? }
+                            }
+                            if res is .Ok(resp) {
+                                if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                                    std.sync.Shared.with(ok_count) { a =>
+                                        let _ = a.fetch_add(1u64, .AcqRel)
+                                    }
+                                    if idx == 1u64 && resp.contains("\"rejectedSpans\":\"1\"") {
+                                        std.sync.Shared.with(c1_dup_rejected) { a => a.store(1u64, .Release) }
+                                    }
+                                }
+                            }
+                        }
+                        clients.push_linear(move t)
+                    }
+
+                    for t in move clients {
+                        std.tasks.Task.join_ok(move t)
+                    }
+
+                    stop_src.cancel()
+                    std.tasks.Task.join_ok(move srv_task)
+                }
+            }
+
+            let oks = std.sync.Shared.with(ok_count) { a => a.load(.Acquire) }
+            let dup_rej = std.sync.Shared.with(c1_dup_rejected) { a => a.load(.Acquire) }
+            let serr = std.sync.Shared.with(srv_err) { a => a.load(.Acquire) }
+            let commits = client.commit_count()
+            let queued = client.queued_items()
+            (c0_ok, oks, dup_rej, serr, commits, queued)
+        }?
+
+        let (c0_ok, oks, dup_rej, serr, commits, queued) = summary
+        let counts_res = try { db_back.table_counts()? }
+        let ckpt = try { db_back.checkpoint()? }
+        store.Store.close(move db_back)
+        let counts = counts_res?
+        ckpt?
+
+        assert serr == 0u64
+        assert c0_ok
+        assert oks == 16u64
+        assert dup_rej == 1u64
+        assert commits > 0u64
+        assert commits < 16u64
+        assert queued == 0u64
+
+        // Caller 0 (1 span) + idx in {3,6,9,12,15} (5 spans) = 6 spans (Caller 1 dup rejected)
+        // idx in {4,7,10,13} = 4 logs
+        // idx in {2,5,8,11,14} = 5 metric points
+        assert counts.spans == 6u64
+        assert counts.logs == 4u64
+        assert counts.metric_points == 5u64
+
+        // Confirm zero raw secrets persisted in DuckDB tables.
+        let raw_db = duckdb_sys.Database.open(db_path)?
+        defer duckdb_sys.Database.close(move raw_db)
+        let conn = duckdb_sys.Connection.connect(raw_db)?
+        defer duckdb_sys.Connection.disconnect(move conn)
+        assert conn.query_u64("select count(*) from spans where attributes['authorization']::varchar like '%supersecret123%' or attributes['note']::varchar like '%sk-proj-abcdefghijklmnopqrstuvwxyz1234%'")? == .Some(0u64)
+        assert conn.query_u64("select count(*) from logs where attributes['authorization']::varchar like '%supersecret123%' or body::varchar like '%supersecret123%'")? == .Some(0u64)
+        assert conn.query_u64("select count(*) from search_values where value like '%supersecret123%' or value like '%sk-proj-abcdefghijklmnopqrstuvwxyz1234%'")? == .Some(0u64)
+        assert conn.query_u64("select count(*) from search_tokens where token like '%supersecret%' or token like '%sk-proj%'")? == .Some(0u64)
+    }
+}
+
+test "live supervisor returns HTTP 503 Retry-After: 1 under PermitPool overload and drains queued_items to zero" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ddl = server_test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let tmp = std.test.TempDir.with_prefix("blood-s5-ovl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/ovl.duckdb"
+
+        // Tiny queue (1 item) with zero admit timeout so concurrent oversize batches fail fast with 503.
+        let queue_cfg = coalescer.QueueConfig.new(1u64, 1u64, 0u64)?
+        let server_cfg = receiver_otlp_http.ServerConfig {
+            max_body_bytes: 1_048_576u64
+            max_decompressed_bytes: 2_097_152u64
+            worker_count: 16u64
+            idle_ms: 5_000u64
+            profile: false
+        }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let db = store.Store.open(db_path, ddl)?
+
+        let (stats, db_back) = coalescer.with_coalescer(move db, queue_cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+
+            let stop_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop_src)
+            let stop_tok = stop_src.token()
+
+            let ok_200 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move ok_200)
+            let err_503 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503)
+            let err_503_retry = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503_retry)
+            let other = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move other)
+            let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+            provide {
+                coalescer.TelemetrySinkLive(policy, sink_ref)
+                coalescer.HealthProbeLive(probe_ref)
+            } {
+                scope {
+                    let srv_task = fork {
+                        receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                            std.sys.IoError { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(1u64, .Release) }
+                            }
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(2u64, .Release) }
+                            }
+                        }
+                    }
+
+                    assert wait_for_healthz(port)
+
+                    let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for idx in 0u64..24u64 {
+                        let t = fork {
+                            let body = make_multi_span_trace_payload(idx, 20u64)
+                            let res = try { http_post_raw(port, "/v1/traces", "application/json", body)? }
+                            match res {
+                                .Ok(resp) => {
+                                    if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                                        std.sync.Shared.with(ok_200) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    } else if resp.starts_with("HTTP/1.1 503 ") {
+                                        std.sync.Shared.with(err_503) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                        if has_retry_after_one(resp) {
+                                            std.sync.Shared.with(err_503_retry) { a =>
+                                                let _ = a.fetch_add(1u64, .AcqRel)
+                                            }
+                                        }
+                                    } else {
+                                        std.sync.Shared.with(other) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    std.sync.Shared.with(other) { a =>
+                                        let _ = a.fetch_add(1u64, .AcqRel)
+                                    }
+                                }
+                            }
+                        }
+                        clients.push_linear(move t)
+                    }
+
+                    for t in move clients {
+                        std.tasks.Task.join_ok(move t)
+                    }
+
+                    stop_src.cancel()
+                    std.tasks.Task.join_ok(move srv_task)
+                }
+            }
+
+            let c200 = std.sync.Shared.with(ok_200) { a => a.load(.Acquire) }
+            let c503 = std.sync.Shared.with(err_503) { a => a.load(.Acquire) }
+            let c503r = std.sync.Shared.with(err_503_retry) { a => a.load(.Acquire) }
+            let coth = std.sync.Shared.with(other) { a => a.load(.Acquire) }
+            let serr = std.sync.Shared.with(srv_err) { a => a.load(.Acquire) }
+            let queued = client.queued_items()
+            (c200, c503, c503r, coth, serr, queued)
+        }?
+
+        store.Store.close(move db_back)
+
+        let (c200, c503, c503r, coth, serr, queued) = stats
+        assert serr == 0u64
+        assert coth == 0u64
+        assert c200 >= 1u64
+        assert c503 >= 1u64
+        assert c503r == c503
+        assert c200 + c503 == 24u64
+        assert queued == 0u64
+    }
 }

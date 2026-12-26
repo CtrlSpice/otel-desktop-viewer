@@ -1,4 +1,4 @@
-namespace otel_blood_ingest
+namespace receiver_otlp_http
 
 priv fn proto_options_for(body_len: u64) -> proto.Options {
     let base: proto.Options = proto.Options.standard()

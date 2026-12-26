@@ -170,27 +170,156 @@ func TestOracleDifferential(t *testing.T) {
 
 	var report strings.Builder
 	report.WriteString("\n=== DIFFERENTIAL ORACLE SUMMARY (Go main vs Blood otel-blood-ingest) ===\n")
-	report.WriteString(fmt.Sprintf("%-24s | %-7s | %-10s | %-10s | %-10s | %-10s | %-9s | %-9s | %-9s | %-9s\n",
-		"Dataset", "Checks", "Go HTTP ms", "Go E2E ms", "Bl HTTP ms", "Bl E2E ms", "Go RSS MB", "Bl RSS MB", "Go DB KB", "Bl DB KB"))
-	report.WriteString(strings.Repeat("-", 132) + "\n")
+	report.WriteString(fmt.Sprintf("%-24s | %-7s | %-10s | %-10s | %-10s | %-10s | %-7s | %-9s | %-9s | %-9s | %-9s\n",
+		"Dataset", "Checks", "Go HTTP ms", "Go E2E ms", "Bl HTTP ms", "Bl E2E ms", "Commits", "Go RSS MB", "Bl RSS MB", "Go DB KB", "Bl DB KB"))
+	report.WriteString(strings.Repeat("-", 142) + "\n")
 	for _, s := range summaries {
-		report.WriteString(fmt.Sprintf("%-24s | %2d/%-4d | %10.2f | %10.2f | %10.2f | %10.2f | %9s | %9s | %9s | %9s\n",
+		report.WriteString(fmt.Sprintf("%-24s | %2d/%-4d | %10.2f | %10.2f | %10.2f | %10.2f | %7d | %9s | %9s | %9s | %9s\n",
 			s.Name, s.Passed, s.Passed+s.Failed,
 			float64(s.Go.WallTime.Microseconds())/1000.0,
 			float64(s.Go.E2ETime.Microseconds())/1000.0,
 			float64(s.Blood.WallTime.Microseconds())/1000.0,
 			float64(s.Blood.E2ETime.Microseconds())/1000.0,
+			s.Blood.Stages.distinctCommits(),
 			mib(s.Go.MaxRSSBytes), mib(s.Blood.MaxRSSBytes),
 			kib(s.Go.DBSizeBytes), kib(s.Blood.DBSizeBytes)))
 	}
 	report.WriteString("\n=== BLOOD PER-STAGE BREAKDOWN (ms) ===\n")
-	report.WriteString(fmt.Sprintf("%-24s | %4s | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
-		"Dataset", "Reqs", "decomp", "decode", "redact", "variant", "sig_wr", "srch_pl", "srch_wr", "commit"))
-	report.WriteString(strings.Repeat("-", 112) + "\n")
+	report.WriteString(fmt.Sprintf("%-24s | %4s | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
+		"Dataset", "Reqs", "commits", "decomp", "decode", "redact", "variant", "sig_wr", "srch_pl", "srch_wr", "commit"))
+	report.WriteString(strings.Repeat("-", 122) + "\n")
 	for _, s := range summaries {
 		st := s.Blood.Stages
-		report.WriteString(fmt.Sprintf("%-24s | %4d | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
-			s.Name, st.Requests,
+		report.WriteString(fmt.Sprintf("%-24s | %4d | %7d | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
+			s.Name, st.Requests, st.distinctCommits(),
+			ms(st.DecompressNS), ms(st.DecodeNS), ms(st.RedactNS),
+			ms(st.VariantEncodeNS), ms(st.SignalWriteNS),
+			ms(st.SearchPlanNS), ms(st.SearchWriteNS), ms(st.CommitNS)))
+	}
+	t.Log(report.String())
+}
+
+func TestOracleConcurrentDemo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("find repo root: %v", err)
+	}
+	goBin, bloodBin, err := resolveBinaries(repoRoot)
+	if err != nil {
+		t.Fatalf("resolve binaries: %v", err)
+	}
+	ddlDir := filepath.Join(repoRoot, "desktopexporter", "internal", "store", "queries", "ddl")
+	reqs, _, err := loadDatasetRequests(repoRoot, "demo")
+	if err != nil {
+		t.Fatalf("load demo dataset: %v", err)
+	}
+
+	outDir := filepath.Join(repoRoot, "blood", "oracle", "out", "demo-concurrent")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", outDir, err)
+	}
+
+	// Sequential baseline for side-by-side comparison.
+	goSeqDB := filepath.Join(outDir, "oracle_go_seq.duckdb")
+	blSeqDB := filepath.Join(outDir, "actual_blood_seq.duckdb")
+	goSeq, err := runGoIngestWithWorkers(ctx, goBin, goSeqDB, reqs, 1)
+	if err != nil {
+		t.Fatalf("go sequential demo failed: %v", err)
+	}
+	blSeq, err := runBloodIngestWithWorkers(ctx, bloodBin, blSeqDB, ddlDir, reqs, 1)
+	if err != nil {
+		t.Fatalf("blood sequential demo failed: %v", err)
+	}
+
+	// 8-way concurrent HTTP demo against both frozen Go main and live Blood supervisor.
+	const concWorkers = 8
+	goConcDB := filepath.Join(outDir, "oracle_go_concurrent.duckdb")
+	blConcDB := filepath.Join(outDir, "actual_blood_concurrent.duckdb")
+	goConc, err := runGoIngestWithWorkers(ctx, goBin, goConcDB, reqs, concWorkers)
+	if err != nil {
+		t.Fatalf("go concurrent demo failed: %v", err)
+	}
+	blConc, err := runBloodIngestWithWorkers(ctx, bloodBin, blConcDB, ddlDir, reqs, concWorkers)
+	if err != nil {
+		t.Fatalf("blood concurrent demo failed: %v", err)
+	}
+
+	goSrv, err := startViewerServer(ctx, goBin, goConcDB)
+	if err != nil {
+		t.Fatalf("open go concurrent db with viewer: %v", err)
+	}
+	defer goSrv.stop()
+
+	bloodSrv, err := startViewerServer(ctx, goBin, blConcDB)
+	if err != nil {
+		t.Fatalf("open blood concurrent db with viewer: %v", err)
+	}
+	defer bloodSrv.stop()
+
+	dbChecks, err := compareDatabases(ctx, goSrv, bloodSrv)
+	if err != nil {
+		t.Fatalf("compareDatabases failed: %v", err)
+	}
+	cliChecks, err := compareCLICommands(ctx, goSrv, bloodSrv)
+	if err != nil {
+		t.Fatalf("compareCLICommands failed: %v", err)
+	}
+
+	allChecks := append(dbChecks, cliChecks...)
+	passed, failed := 0, 0
+	for _, chk := range allChecks {
+		if chk.Pass {
+			passed++
+			t.Logf("[PASS] %s (go=%d, blood=%d)", chk.Name, chk.GoRows, chk.BlRows)
+		} else {
+			failed++
+			t.Errorf("[FAIL] %s: %s", chk.Name, chk.Detail)
+		}
+	}
+
+	seqCommits := blSeq.Stages.distinctCommits()
+	concCommits := blConc.Stages.distinctCommits()
+
+	var report strings.Builder
+	report.WriteString("\n=== DEMO SEQUENTIAL vs 8-WAY CONCURRENT HTTP ===\n")
+	report.WriteString(fmt.Sprintf("%-18s | %-7s | %-10s | %-10s | %-10s | %-10s | %-22s | %-9s | %-9s | %-9s | %-9s\n",
+		"Mode", "Checks", "Go HTTP ms", "Go E2E ms", "Bl HTTP ms", "Bl E2E ms", "Blood Commits", "Go RSS MB", "Bl RSS MB", "Go DB KB", "Bl DB KB"))
+	report.WriteString(strings.Repeat("-", 154) + "\n")
+	report.WriteString(fmt.Sprintf("%-18s | %7s | %10.2f | %10.2f | %10.2f | %10.2f | %-22s | %9s | %9s | %9s | %9s\n",
+		"Sequential (1w)", "-",
+		float64(goSeq.WallTime.Microseconds())/1000.0,
+		float64(goSeq.E2ETime.Microseconds())/1000.0,
+		float64(blSeq.WallTime.Microseconds())/1000.0,
+		float64(blSeq.E2ETime.Microseconds())/1000.0,
+		fmt.Sprintf("%d reqs -> %d commits", blSeq.Stages.Requests, seqCommits),
+		mib(goSeq.MaxRSSBytes), mib(blSeq.MaxRSSBytes),
+		kib(goSeq.DBSizeBytes), kib(blSeq.DBSizeBytes)))
+	report.WriteString(fmt.Sprintf("%-18s | %2d/%-4d | %10.2f | %10.2f | %10.2f | %10.2f | %-22s | %9s | %9s | %9s | %9s\n",
+		"Concurrent (8w)", passed, passed+failed,
+		float64(goConc.WallTime.Microseconds())/1000.0,
+		float64(goConc.E2ETime.Microseconds())/1000.0,
+		float64(blConc.WallTime.Microseconds())/1000.0,
+		float64(blConc.E2ETime.Microseconds())/1000.0,
+		fmt.Sprintf("%d reqs -> %d commits", blConc.Stages.Requests, concCommits),
+		mib(goConc.MaxRSSBytes), mib(blConc.MaxRSSBytes),
+		kib(goConc.DBSizeBytes), kib(blConc.DBSizeBytes)))
+	report.WriteString("\n=== DEMO BLOOD PER-STAGE BREAKDOWN (ms) ===\n")
+	report.WriteString(fmt.Sprintf("%-18s | %4s | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
+		"Mode", "Reqs", "commits", "decomp", "decode", "redact", "variant", "sig_wr", "srch_pl", "srch_wr", "commit"))
+	report.WriteString(strings.Repeat("-", 116) + "\n")
+	for _, row := range []struct {
+		mode string
+		st   profileSums
+	}{
+		{"Sequential (1w)", blSeq.Stages},
+		{"Concurrent (8w)", blConc.Stages},
+	} {
+		st := row.st
+		report.WriteString(fmt.Sprintf("%-18s | %4d | %7d | %7s | %7s | %7s | %7s | %7s | %7s | %7s | %7s\n",
+			row.mode, st.Requests, st.distinctCommits(),
 			ms(st.DecompressNS), ms(st.DecodeNS), ms(st.RedactNS),
 			ms(st.VariantEncodeNS), ms(st.SignalWriteNS),
 			ms(st.SearchPlanNS), ms(st.SearchWriteNS), ms(st.CommitNS)))

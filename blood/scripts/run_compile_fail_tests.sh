@@ -43,8 +43,17 @@ fi
 if [ -d "$ROOT/pkg/searchindex" ]; then
   copy_pkg "pkg/searchindex"
 fi
+if [ -d "$ROOT/pkg/ingest" ]; then
+  copy_pkg "pkg/ingest"
+fi
 if [ -d "$ROOT/pkg/store" ]; then
   copy_pkg "pkg/store"
+fi
+if [ -d "$ROOT/pkg/coalescer" ]; then
+  copy_pkg "pkg/coalescer"
+fi
+if [ -d "$ROOT/pkg/receiver_otlp_http" ]; then
+  copy_pkg "pkg/receiver_otlp_http"
 fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
@@ -281,6 +290,12 @@ pub fn close_raw() needs { duckdb_sys.DuckDb } {
 if [ -f "$ROOT/scripts/compile_fail_slice2.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice2.sh"
+fi
+
+# Slice 5 compile-fail proofs are appended here once pkg/coalescer and pkg/ingest exist.
+if [ -f "$ROOT/scripts/compile_fail_slice5.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice5.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

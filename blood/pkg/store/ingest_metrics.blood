@@ -123,22 +123,19 @@ priv fn stage_exemplars(
     }
 }
 
-priv fn write_metrics_inner(
-    conn: duckdb_sys.Connection
+priv fn stage_metrics_into(
     metrics: redaction.RedactedMetrics
-) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
-    let variant_encode_ns: u64 = 0
-    let search_plan_ns: u64 = 0
-
-    let ctx_stager = make_context_stager()
-    let enc = variant.Encoder.new()
-    let vbuf = variant.EncodedVariantBuf.new()
-    let ugen = make_uuid_gen()
-    let plan_builder = searchindex.PlanBuilder.new(false)
-
-    let rec_buf: Vec<StagedMetricRecord> = []
-    let pts_buf: Vec<StagedMetricPoint> = []
-    let ex_buf: Vec<StagedExemplar> = []
+    mut ctx_stager: ContextStager
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut rec_buf: Vec<StagedMetricRecord>
+    mut pts_buf: Vec<StagedMetricPoint>
+    mut ex_buf: Vec<StagedExemplar>
+    mut variant_encode_ns: u64
+    mut search_plan_ns: u64
+) -> (u64, u64) needs { std.sys.Random } fails { Error } {
     let accepted: u64 = 0
     let rejected: u64 = 0
 
@@ -489,197 +486,244 @@ priv fn write_metrics_inner(
             }
         }
     }
+    (accepted, rejected)
+}
+
+priv fn flush_staged_metrics(
+    conn: duckdb_sys.Connection
+    rec_buf: Vec<StagedMetricRecord>
+    pts_buf: Vec<StagedMetricPoint>
+    ex_buf: Vec<StagedExemplar>
+    precreated_temps: bool
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    clear_or_create_temp(
+        conn
+        precreated_temps
+        "stage_metric_records"
+        "create or replace temp table stage_metric_records (id varchar, res_local_id uinteger, sc_local_id uinteger, name varchar, description varchar, unit varchar, metadata blob, metric_type varchar, aggregation_temporality integer, is_monotonic boolean, service_name varchar, record_id varchar)"
+    )?
+    let mapp = conn_appender_create(conn, "temp", "stage_metric_records")?
+    let mfill = try {
+        for i in 0..rec_buf.len() {
+            let mr: view StagedMetricRecord = rec_buf.items.get(i)
+            mapp.begin_row() catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.id_str) catch { e => fail map_db_err(e) }
+            mapp.append_u32(mr.res_local_id) catch { e => fail map_db_err(e) }
+            mapp.append_u32(mr.sc_local_id) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.name) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.description) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.unit) catch { e => fail map_db_err(e) }
+            mapp.append_blob(mr.metadata_blob.view_of()) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.metric_type) catch { e => fail map_db_err(e) }
+            mapp.append_i32(mr.aggregation_temporality) catch { e => fail map_db_err(e) }
+            mapp.append_bool(mr.is_monotonic) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.service_name) catch { e => fail map_db_err(e) }
+            mapp.append_str(mr.record_id_str) catch { e => fail map_db_err(e) }
+            mapp.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match mfill {
+        .Err(e) => {
+            app_close_quiet(move mapp)
+            fail e
+        }
+        .Ok(_) => app_close(move mapp)?
+    }
+
+    conn_exec(
+        conn
+        "insert into metric_records (id, resource_id, resource_payload_id, scope_id, name, description, unit, metadata, metric_type, aggregation_temporality, is_monotonic, service_name, resource, scope, record_id) select m.id::uuid, r.id::uuid, r.payload_id::uuid, sc.id::uuid, m.name, m.description, m.unit, variant_bytes_to_variant(m.metadata), m.metric_type, m.aggregation_temporality, m.is_monotonic, m.service_name, {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, m.record_id::uuid from stage_metric_records m join stage_resources r on r.local_id = m.res_local_id join stage_scopes sc on sc.local_id = m.sc_local_id"
+    )?
+
+    if pts_buf.len() > 0 {
+        clear_or_create_temp(
+            conn
+            precreated_temps
+            "stage_metric_points"
+            "create or replace temp table stage_metric_points (id varchar, record_id varchar, point_ordinal uinteger, metric_id varchar, resource_id varchar, timestamp ubigint, start_time ubigint, flags uinteger, double_value double, int_value bigint, value_type varchar, count ubigint, sum double, min double, max double, bucket_counts ubigint[], explicit_bounds double[], scale integer, zero_count ubigint, zero_threshold double, positive_bucket_offset integer, positive_bucket_counts ubigint[], negative_bucket_offset integer, negative_bucket_counts ubigint[], attributes blob, attribute_key varchar, exemplar_count uinteger)"
+        )?
+        let papp = conn_appender_create(conn, "temp", "stage_metric_points")?
+        let pfill = try {
+            for i in 0..pts_buf.len() {
+                let pt: view StagedMetricPoint = pts_buf.items.get(i)
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(pt.id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(pt.record_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u32(pt.point_ordinal) catch { e => fail map_db_err(e) }
+                papp.append_str(pt.metric_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(pt.resource_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u64(pt.timestamp) catch { e => fail map_db_err(e) }
+                papp.append_u64(pt.start_time) catch { e => fail map_db_err(e) }
+                papp.append_u32(pt.flags) catch { e => fail map_db_err(e) }
+                match pt.double_value {
+                    .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.int_value {
+                    .Some(v) => papp.append_i64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.value_type {
+                    .Some(v) => papp.append_str(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.count {
+                    .Some(v) => papp.append_u64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.sum {
+                    .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.min {
+                    .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.max {
+                    .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.bucket_counts {
+                    .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.explicit_bounds {
+                    .Some(v) => papp.append_f64_list(v.view_of()) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.scale {
+                    .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.zero_count {
+                    .Some(v) => papp.append_u64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.zero_threshold {
+                    .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.positive_bucket_offset {
+                    .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.positive_bucket_counts {
+                    .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.negative_bucket_offset {
+                    .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match pt.negative_bucket_counts {
+                    .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
+                    .None => papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                papp.append_blob(pt.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+                papp.append_str(pt.attribute_key) catch { e => fail map_db_err(e) }
+                papp.append_u32(pt.exemplar_count) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match pfill {
+            .Err(e) => {
+                app_close_quiet(move papp)
+                fail e
+            }
+            .Ok(_) => app_close(move papp)?
+        }
+        conn_exec(
+            conn
+            "insert into metric_points (id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, attributes, attribute_key, exemplar_count) select id::uuid, record_id::uuid, point_ordinal, metric_id::uuid, resource_id::uuid, md5(metric_id::uuid::varchar || ':' || attribute_key)::uuid, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, variant_bytes_to_variant(attributes), attribute_key, exemplar_count from stage_metric_points"
+        )?
+    }
+
+    if ex_buf.len() > 0 {
+        clear_or_create_temp(
+            conn
+            precreated_temps
+            "stage_exemplars"
+            "create or replace temp table stage_exemplars (id varchar, metric_datapoint_id varchar, metric_id varchar, exemplar_ordinal uinteger, timestamp ubigint, double_value double, int_value bigint, trace_id varchar, span_id ubigint, attributes blob)"
+        )?
+        let eapp = conn_appender_create(conn, "temp", "stage_exemplars")?
+        let efill = try {
+            for i in 0..ex_buf.len() {
+                let ex: view StagedExemplar = ex_buf.items.get(i)
+                eapp.begin_row() catch { e => fail map_db_err(e) }
+                eapp.append_str(ex.id_str) catch { e => fail map_db_err(e) }
+                eapp.append_str(ex.metric_datapoint_id_str) catch { e => fail map_db_err(e) }
+                eapp.append_str(ex.metric_id_str) catch { e => fail map_db_err(e) }
+                eapp.append_u32(ex.exemplar_ordinal) catch { e => fail map_db_err(e) }
+                eapp.append_u64(ex.timestamp) catch { e => fail map_db_err(e) }
+                match ex.double_value {
+                    .Some(v) => eapp.append_f64(v) catch { e => fail map_db_err(e) }
+                    .None => eapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match ex.int_value {
+                    .Some(v) => eapp.append_i64(v) catch { e => fail map_db_err(e) }
+                    .None => eapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match ex.trace_uuid {
+                    .Some(tid) => eapp.append_str(tid) catch { e => fail map_db_err(e) }
+                    .None => eapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match ex.span_id {
+                    .Some(sid) => eapp.append_u64(sid) catch { e => fail map_db_err(e) }
+                    .None => eapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                eapp.append_blob(ex.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+                eapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match efill {
+            .Err(e) => {
+                app_close_quiet(move eapp)
+                fail e
+            }
+            .Ok(_) => app_close(move eapp)?
+        }
+        conn_exec(
+            conn
+            "insert into exemplars select id::uuid, metric_datapoint_id::uuid, metric_id::uuid, exemplar_ordinal, timestamp, double_value, int_value, trace_id::uuid, span_id, variant_bytes_to_variant(attributes) from stage_exemplars"
+        )?
+    }
+}
+
+priv fn write_metrics_inner(
+    conn: duckdb_sys.Connection
+    metrics: redaction.RedactedMetrics
+) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let variant_encode_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+
+    let ctx_stager = make_context_stager()
+    let enc = variant.Encoder.new()
+    let vbuf = variant.EncodedVariantBuf.new()
+    let ugen = make_uuid_gen()
+    let plan_builder = searchindex.PlanBuilder.new(false)
+
+    let rec_buf: Vec<StagedMetricRecord> = []
+    let pts_buf: Vec<StagedMetricPoint> = []
+    let ex_buf: Vec<StagedExemplar> = []
+    let (accepted, rejected) = stage_metrics_into(
+        metrics
+        mut ctx_stager
+        mut enc
+        mut vbuf
+        mut ugen
+        mut plan_builder
+        mut rec_buf
+        mut pts_buf
+        mut ex_buf
+        mut variant_encode_ns
+        mut search_plan_ns
+    )?
 
     let t_write_start = std.perf.now_ns()
     if rec_buf.len() > 0 {
         let write_res = try {
-            flush_context_tables(ctx_stager, conn)?
-
-            conn_exec(
-                conn
-                "create or replace temp table stage_metric_records (id varchar, res_local_id uinteger, sc_local_id uinteger, name varchar, description varchar, unit varchar, metadata blob, metric_type varchar, aggregation_temporality integer, is_monotonic boolean, service_name varchar, record_id varchar)"
-            )?
-            let mapp = conn_appender_create(conn, "temp", "stage_metric_records")?
-            let mfill = try {
-                for i in 0..rec_buf.len() {
-                    let mr: view StagedMetricRecord = rec_buf.items.get(i)
-                    mapp.begin_row() catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.id_str) catch { e => fail map_db_err(e) }
-                    mapp.append_u32(mr.res_local_id) catch { e => fail map_db_err(e) }
-                    mapp.append_u32(mr.sc_local_id) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.name) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.description) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.unit) catch { e => fail map_db_err(e) }
-                    mapp.append_blob(mr.metadata_blob.view_of()) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.metric_type) catch { e => fail map_db_err(e) }
-                    mapp.append_i32(mr.aggregation_temporality) catch { e => fail map_db_err(e) }
-                    mapp.append_bool(mr.is_monotonic) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.service_name) catch { e => fail map_db_err(e) }
-                    mapp.append_str(mr.record_id_str) catch { e => fail map_db_err(e) }
-                    mapp.end_row() catch { e => fail map_db_err(e) }
-                }
-            }
-            match mfill {
-                .Err(e) => {
-                    app_close_quiet(move mapp)
-                    fail e
-                }
-                .Ok(_) => app_close(move mapp)?
-            }
-
-            conn_exec(
-                conn
-                "insert into metric_records (id, resource_id, resource_payload_id, scope_id, name, description, unit, metadata, metric_type, aggregation_temporality, is_monotonic, service_name, resource, scope, record_id) select m.id::uuid, r.id::uuid, r.payload_id::uuid, sc.id::uuid, m.name, m.description, m.unit, variant_bytes_to_variant(m.metadata), m.metric_type, m.aggregation_temporality, m.is_monotonic, m.service_name, {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, m.record_id::uuid from stage_metric_records m join stage_resources r on r.local_id = m.res_local_id join stage_scopes sc on sc.local_id = m.sc_local_id"
-            )?
-
-            if pts_buf.len() > 0 {
-                conn_exec(
-                    conn
-                    "create or replace temp table stage_metric_points (id varchar, record_id varchar, point_ordinal uinteger, metric_id varchar, resource_id varchar, timestamp ubigint, start_time ubigint, flags uinteger, double_value double, int_value bigint, value_type varchar, count ubigint, sum double, min double, max double, bucket_counts ubigint[], explicit_bounds double[], scale integer, zero_count ubigint, zero_threshold double, positive_bucket_offset integer, positive_bucket_counts ubigint[], negative_bucket_offset integer, negative_bucket_counts ubigint[], attributes blob, attribute_key varchar, exemplar_count uinteger)"
-                )?
-                let papp = conn_appender_create(conn, "temp", "stage_metric_points")?
-                let pfill = try {
-                    for i in 0..pts_buf.len() {
-                        let pt: view StagedMetricPoint = pts_buf.items.get(i)
-                        papp.begin_row() catch { e => fail map_db_err(e) }
-                        papp.append_str(pt.id_str) catch { e => fail map_db_err(e) }
-                        papp.append_str(pt.record_id_str) catch { e => fail map_db_err(e) }
-                        papp.append_u32(pt.point_ordinal) catch { e => fail map_db_err(e) }
-                        papp.append_str(pt.metric_id_str) catch { e => fail map_db_err(e) }
-                        papp.append_str(pt.resource_id_str) catch { e => fail map_db_err(e) }
-                        papp.append_u64(pt.timestamp) catch { e => fail map_db_err(e) }
-                        papp.append_u64(pt.start_time) catch { e => fail map_db_err(e) }
-                        papp.append_u32(pt.flags) catch { e => fail map_db_err(e) }
-                        match pt.double_value {
-                            .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.int_value {
-                            .Some(v) => papp.append_i64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.value_type {
-                            .Some(v) => papp.append_str(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.count {
-                            .Some(v) => papp.append_u64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.sum {
-                            .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.min {
-                            .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.max {
-                            .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.bucket_counts {
-                            .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.explicit_bounds {
-                            .Some(v) => papp.append_f64_list(v.view_of()) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.scale {
-                            .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.zero_count {
-                            .Some(v) => papp.append_u64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.zero_threshold {
-                            .Some(v) => papp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.positive_bucket_offset {
-                            .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.positive_bucket_counts {
-                            .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.negative_bucket_offset {
-                            .Some(v) => papp.append_i32(v) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match pt.negative_bucket_counts {
-                            .Some(v) => papp.append_u64_list(v.view_of()) catch { e => fail map_db_err(e) }
-                            .None => papp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        papp.append_blob(pt.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-                        papp.append_str(pt.attribute_key) catch { e => fail map_db_err(e) }
-                        papp.append_u32(pt.exemplar_count) catch { e => fail map_db_err(e) }
-                        papp.end_row() catch { e => fail map_db_err(e) }
-                    }
-                }
-                match pfill {
-                    .Err(e) => {
-                        app_close_quiet(move papp)
-                        fail e
-                    }
-                    .Ok(_) => app_close(move papp)?
-                }
-                conn_exec(
-                    conn
-                    "insert into metric_points (id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, attributes, attribute_key, exemplar_count) select id::uuid, record_id::uuid, point_ordinal, metric_id::uuid, resource_id::uuid, md5(metric_id::uuid::varchar || ':' || attribute_key)::uuid, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, variant_bytes_to_variant(attributes), attribute_key, exemplar_count from stage_metric_points"
-                )?
-            }
-
-            if ex_buf.len() > 0 {
-                conn_exec(
-                    conn
-                    "create or replace temp table stage_exemplars (id varchar, metric_datapoint_id varchar, metric_id varchar, exemplar_ordinal uinteger, timestamp ubigint, double_value double, int_value bigint, trace_id varchar, span_id ubigint, attributes blob)"
-                )?
-                let eapp = conn_appender_create(conn, "temp", "stage_exemplars")?
-                let efill = try {
-                    for i in 0..ex_buf.len() {
-                        let ex: view StagedExemplar = ex_buf.items.get(i)
-                        eapp.begin_row() catch { e => fail map_db_err(e) }
-                        eapp.append_str(ex.id_str) catch { e => fail map_db_err(e) }
-                        eapp.append_str(ex.metric_datapoint_id_str) catch { e => fail map_db_err(e) }
-                        eapp.append_str(ex.metric_id_str) catch { e => fail map_db_err(e) }
-                        eapp.append_u32(ex.exemplar_ordinal) catch { e => fail map_db_err(e) }
-                        eapp.append_u64(ex.timestamp) catch { e => fail map_db_err(e) }
-                        match ex.double_value {
-                            .Some(v) => eapp.append_f64(v) catch { e => fail map_db_err(e) }
-                            .None => eapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match ex.int_value {
-                            .Some(v) => eapp.append_i64(v) catch { e => fail map_db_err(e) }
-                            .None => eapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match ex.trace_uuid {
-                            .Some(tid) => eapp.append_str(tid) catch { e => fail map_db_err(e) }
-                            .None => eapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match ex.span_id {
-                            .Some(sid) => eapp.append_u64(sid) catch { e => fail map_db_err(e) }
-                            .None => eapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        eapp.append_blob(ex.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-                        eapp.end_row() catch { e => fail map_db_err(e) }
-                    }
-                }
-                match efill {
-                    .Err(e) => {
-                        app_close_quiet(move eapp)
-                        fail e
-                    }
-                    .Ok(_) => app_close(move eapp)?
-                }
-                conn_exec(
-                    conn
-                    "insert into exemplars select id::uuid, metric_datapoint_id::uuid, metric_id::uuid, exemplar_ordinal, timestamp, double_value, int_value, trace_id::uuid, span_id, variant_bytes_to_variant(attributes) from stage_exemplars"
-                )?
-            }
+            flush_context_tables(ctx_stager, conn, false)?
+            flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, false)?
         }
         match write_res {
             .Err(e) => fail e
@@ -722,6 +766,7 @@ pub fn OpenTx.write_metrics(
             plan: move plan
             accepted: accepted
             rejected: rejected
+            caller_outcomes: [CallerOutcome { accepted: accepted, rejected: rejected }]
             timings: timings
         }
     }

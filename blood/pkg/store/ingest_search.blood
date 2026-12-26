@@ -3,14 +3,17 @@ namespace store
 priv fn write_search_plan(
     conn: duckdb_sys.Connection
     plan: searchindex.BatchPlan
+    precreated_temps: bool
 ) needs { duckdb_sys.DuckDb } fails { Error } {
     if plan.owners.is_empty() && plan.services.is_empty() {
         return
     }
     let res = try {
         if !plan.owners.is_empty() {
-            conn_exec(
+            clear_or_create_temp(
                 conn
+                precreated_temps
+                "stream_owners"
                 "create or replace temp table stream_owners (ref varchar, signal varchar, owner varchar, root_key varchar, record_key varchar, parent_ref varchar, resource_ref varchar, scope_ref varchar, fingerprint varchar, local_id uinteger)"
             )?
             let oapp = conn_appender_create(conn, "temp", "stream_owners")?
@@ -39,22 +42,28 @@ priv fn write_search_plan(
                 .Ok(_) => app_close(move oapp)?
             }
 
-            conn_exec(
+            populate_derived_temp(
                 conn
-                "create or replace temp table stream_new_refs as select i.ref, i.local_id from stream_owners i where not exists (select 1 from search_owners o where o.ref = i.ref)"
+                precreated_temps
+                "stream_new_refs"
+                "select i.ref, i.local_id from stream_owners i where not exists (select 1 from search_owners o where o.ref = i.ref)"
             )?
             conn_exec(
                 conn
                 "insert into search_owners (ref, signal, owner, root_key, record_key, parent_ref, resource_ref, scope_ref, fingerprint) select i.ref, i.signal, i.owner, i.root_key, i.record_key, nullif(i.parent_ref, ''), nullif(i.resource_ref, ''), nullif(i.scope_ref, ''), i.fingerprint from stream_owners i join stream_new_refs nr using(ref) on conflict(ref) do nothing"
             )?
-            conn_exec(
+            populate_derived_temp(
                 conn
-                "create or replace temp table stream_added_owners as select o.id, o.signal, o.owner, o.record_key, nr.local_id from search_owners o join stream_new_refs nr using(ref)"
+                precreated_temps
+                "stream_added_owners"
+                "select o.id, o.signal, o.owner, o.record_key, nr.local_id from search_owners o join stream_new_refs nr using(ref)"
             )?
 
             if !plan.postings.is_empty() {
-                conn_exec(
+                clear_or_create_temp(
                     conn
+                    precreated_temps
+                    "stream_paths"
                     "create or replace temp table stream_paths (identity varchar, owner varchar, path varchar, kind varchar, key varchar, key_text varchar, attribute_scope varchar, is_attribute boolean, local_id uinteger)"
                 )?
                 let papp = conn_appender_create(conn, "temp", "stream_paths")?
@@ -82,8 +91,10 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move papp)?
                 }
 
-                conn_exec(
+                clear_or_create_temp(
                     conn
+                    precreated_temps
+                    "stream_values"
                     "create or replace temp table stream_values (identity varchar, kind varchar, value varchar, local_id uinteger)"
                 )?
                 let vapp = conn_appender_create(conn, "temp", "stream_values")?
@@ -109,8 +120,10 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move vapp)?
                 }
 
-                conn_exec(
+                clear_or_create_temp(
                     conn
+                    precreated_temps
+                    "stream_links"
                     "create or replace temp table stream_links (owner_id uinteger, path_id uinteger, value_id uinteger)"
                 )?
                 let lapp = conn_appender_create(conn, "temp", "stream_links")?
@@ -139,8 +152,10 @@ priv fn write_search_plan(
             }
 
             if !plan.root_tokens.is_empty() {
-                conn_exec(
+                clear_or_create_temp(
                     conn
+                    precreated_temps
+                    "stream_tokens"
                     "create or replace temp table stream_tokens (token_hash ubigint not null, token_len uinteger not null, sig0 ubigint not null, sig1 ubigint not null, sig2 ubigint not null, sig3 ubigint not null, token varchar not null)"
                 )?
                 let tapp = conn_appender_create(conn, "temp", "stream_tokens")?
@@ -166,8 +181,10 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move tapp)?
                 }
 
-                conn_exec(
+                clear_or_create_temp(
                     conn
+                    precreated_temps
+                    "stream_root_tokens_raw"
                     "create or replace temp table stream_root_tokens_raw (signal utinyint not null, root_id varchar not null, token_hash ubigint not null, token varchar not null)"
                 )?
                 let rtapp = conn_appender_create(conn, "temp", "stream_root_tokens_raw")?
@@ -194,9 +211,11 @@ priv fn write_search_plan(
                     conn
                     "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select i.token_hash, i.token_len, i.sig0, i.sig1, i.sig2, i.sig3, i.token from stream_tokens i where not exists (select 1 from search_tokens t where t.token_hash = i.token_hash and t.token = i.token)"
                 )?
-                conn_exec(
+                populate_derived_temp(
                     conn
-                    "create or replace temp table stream_root_tokens as select distinct r.signal, r.root_id::uuid as root_id, t.id as token_id from stream_root_tokens_raw r join search_tokens t on t.token_hash = r.token_hash and t.token = r.token where r.signal not in (0::utinyint, 1::utinyint) or exists (select 1 from stream_added_owners o where o.signal = '' and ((o.owner = 'resource' and r.signal = 0::utinyint) or (o.owner = 'scope' and r.signal = 1::utinyint)) and try_cast(o.record_key as uuid) = r.root_id::uuid)"
+                    precreated_temps
+                    "stream_root_tokens"
+                    "select distinct r.signal, r.root_id::uuid as root_id, t.id as token_id from stream_root_tokens_raw r join search_tokens t on t.token_hash = r.token_hash and t.token = r.token where r.signal not in (0::utinyint, 1::utinyint) or exists (select 1 from stream_added_owners o where o.signal = '' and ((o.owner = 'resource' and r.signal = 0::utinyint) or (o.owner = 'scope' and r.signal = 1::utinyint)) and try_cast(o.record_key as uuid) = r.root_id::uuid)"
                 )?
                 if plan.append_only_logs {
                     // For append-only log batches, stream_root_tokens only contains newly inserted
@@ -207,9 +226,11 @@ priv fn write_search_plan(
                         "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s"
                     )?
                 } else {
-                    conn_exec(
+                    populate_derived_temp(
                         conn
-                        "create or replace temp table stream_existing_root_tokens as select distinct p.signal, p.root_id, p.token_id from search_token_postings p join (select distinct signal, root_id from stream_root_tokens) r on r.signal = p.signal and r.root_id = p.root_id"
+                        precreated_temps
+                        "stream_existing_root_tokens"
+                        "select distinct p.signal, p.root_id, p.token_id from search_token_postings p join (select distinct signal, root_id from stream_root_tokens) r on r.signal = p.signal and r.root_id = p.root_id"
                     )?
                     conn_exec(
                         conn
@@ -220,8 +241,10 @@ priv fn write_search_plan(
         }
 
         if !plan.services.is_empty() {
-            conn_exec(
+            clear_or_create_temp(
                 conn
+                precreated_temps
+                "stream_services"
                 "create or replace temp table stream_services (resource_id varchar, service_ref varchar, name varchar, namespace varchar, name_kind varchar, namespace_kind varchar, name_preview varchar, namespace_preview varchar)"
             )?
             let svapp = conn_appender_create(conn, "temp", "stream_services")?

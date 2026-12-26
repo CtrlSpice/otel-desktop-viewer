@@ -1,0 +1,166 @@
+namespace store
+
+priv fn write_mixed_batch_inner(
+    conn: duckdb_sys.Connection
+    batches: [SignalBatch]
+    precreated_temps: bool
+) -> (searchindex.BatchPlan, u64, u64, Vec<CallerOutcome>, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let variant_encode_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+
+    let only_logs: bool = true
+    let candidate_keys: Vec<SpanKey> = []
+    for bi in 0..batches.len {
+        let batch: view SignalBatch = batches[bi]
+        match batch {
+            .Traces(traces) => {
+                only_logs = false
+                collect_span_candidates(traces, mut candidate_keys)
+            }
+            .Logs(_) => {}
+            .Metrics(_) => {
+                only_logs = false
+            }
+        }
+    }
+
+    let existing_keys = load_existing_span_keys(conn, candidate_keys, precreated_temps)?
+    let seen_keys = Set.new<SpanKey>()
+    let ctx_stager = make_context_stager()
+    let enc = variant.Encoder.new()
+    let vbuf = variant.EncodedVariantBuf.new()
+    let ugen = make_uuid_gen()
+    let plan_builder = searchindex.PlanBuilder.new(only_logs)
+
+    let spans_buf: Vec<StagedSpan> = []
+    let events_buf: Vec<StagedEvent> = []
+    let links_buf: Vec<StagedLink> = []
+    let logs_buf: Vec<StagedLog> = []
+    let rec_buf: Vec<StagedMetricRecord> = []
+    let pts_buf: Vec<StagedMetricPoint> = []
+    let ex_buf: Vec<StagedExemplar> = []
+
+    let outcomes: Vec<CallerOutcome> = Vec.with_capacity(batches.len)
+    let total_accepted: u64 = 0
+    let total_rejected: u64 = 0
+
+    for bi in 0..batches.len {
+        let batch: view SignalBatch = batches[bi]
+        match batch {
+            .Traces(traces) => {
+                let (acc, rej) = stage_traces_into(
+                    traces
+                    existing_keys
+                    mut seen_keys
+                    mut ctx_stager
+                    mut enc
+                    mut vbuf
+                    mut ugen
+                    mut plan_builder
+                    mut spans_buf
+                    mut events_buf
+                    mut links_buf
+                    mut variant_encode_ns
+                    mut search_plan_ns
+                )?
+                outcomes.push(CallerOutcome { accepted: acc, rejected: rej })
+                total_accepted += acc
+                total_rejected += rej
+            }
+            .Logs(logs) => {
+                let acc = stage_logs_into(
+                    logs
+                    mut ctx_stager
+                    mut enc
+                    mut vbuf
+                    mut ugen
+                    mut plan_builder
+                    mut logs_buf
+                    mut variant_encode_ns
+                    mut search_plan_ns
+                )?
+                outcomes.push(CallerOutcome { accepted: acc, rejected: 0 })
+                total_accepted += acc
+            }
+            .Metrics(metrics) => {
+                let (acc, rej) = stage_metrics_into(
+                    metrics
+                    mut ctx_stager
+                    mut enc
+                    mut vbuf
+                    mut ugen
+                    mut plan_builder
+                    mut rec_buf
+                    mut pts_buf
+                    mut ex_buf
+                    mut variant_encode_ns
+                    mut search_plan_ns
+                )?
+                outcomes.push(CallerOutcome { accepted: acc, rejected: rej })
+                total_accepted += acc
+                total_rejected += rej
+            }
+        }
+    }
+
+    let t_write_start = std.perf.now_ns()
+    if spans_buf.len() > 0 || logs_buf.len() > 0 || rec_buf.len() > 0 {
+        let write_res = try {
+            flush_context_tables(ctx_stager, conn, precreated_temps)?
+            if spans_buf.len() > 0 {
+                flush_staged_spans(conn, spans_buf, events_buf, links_buf, precreated_temps)?
+            }
+            if logs_buf.len() > 0 {
+                flush_staged_logs(conn, logs_buf, precreated_temps)?
+            }
+            if rec_buf.len() > 0 {
+                flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, precreated_temps)?
+            }
+        }
+        match write_res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    let signal_write_ns = std.perf.now_ns() - t_write_start
+
+    let t_plan_finish = std.perf.now_ns()
+    let plan = plan_builder.finish()
+    search_plan_ns += std.perf.now_ns() - t_plan_finish
+
+    (
+        move plan,
+        total_accepted,
+        total_rejected,
+        move outcomes,
+        StageTimings {
+            variant_encode_ns: variant_encode_ns
+            signal_write_ns: signal_write_ns
+            search_plan_ns: search_plan_ns
+            search_write_ns: 0
+            commit_ns: 0
+        }
+    )
+}
+
+pub fn OpenTx.write_mixed_batch(
+    move tx: OpenTx
+    batches: [SignalBatch]
+) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let OpenTx { conn } = tx
+    let res = try { write_mixed_batch_inner(conn, batches, false)? }
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok((plan, accepted, rejected, outcomes, timings)) => SignalWrittenTx {
+            conn: move conn
+            plan: move plan
+            accepted: accepted
+            rejected: rejected
+            caller_outcomes: move outcomes
+            timings: timings
+        }
+    }
+}

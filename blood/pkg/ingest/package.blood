@@ -1,0 +1,7 @@
+Package {
+    name: "ingest"
+    caps: []
+    deps: [
+        Dep { name: "redaction" }
+    ]
+}

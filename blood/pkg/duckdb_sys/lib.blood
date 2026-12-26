@@ -1,6 +1,6 @@
 namespace duckdb_sys
 
-priv extern service RawDuckDb {
+priv shareable extern service RawDuckDb {
     fn last_error(mut out: [u8]) -> u64 = "duckdb_shim_last_error"
 
     fn open(path: std.ffi.CStr) -> u64 = "duckdb_shim_open"
