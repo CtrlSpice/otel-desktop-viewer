@@ -21,6 +21,8 @@ priv const MIN_WORKERS: u64 = 1u64
 priv const MAX_WORKERS: u64 = 32u64
 priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64
 priv const RECV_STEP_BYTES: u64 = 65_536u64
+priv const DEFAULT_LINGER_MS: u64 = 2_000u64
+priv const DEFAULT_LINGER_MAX_BYTES: u64 = 65_536u64
 priv const ACCEPT_TOKEN: u64 = 1u64
 priv const CONN_TOKEN: u64 = 1u64
 
@@ -449,17 +451,13 @@ priv fn drive_service(mut conn: http.Conn, router: http.Router, http_cfg: http.C
     }
 }
 
-priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> bool needs { http.App, std.sys.Net } {
+priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, http_cfg: http.Config, now: http.Now) -> bool needs { std.sys.Net } {
     loop {
         if !(http.interest(conn) is http.Interest.Write) {
             return true
         }
         if conn.tx.len() <= conn.sent {
             http.wrote(mut conn, 0u64, http_cfg, now.ms)
-            if http.interest(conn) is http.Interest.Read && conn.owed() {
-                drive_service(mut conn, router, http_cfg, now, closing)
-                continue
-            }
             return true
         }
         let send_res = try {
@@ -470,10 +468,6 @@ priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, h
                 http.wrote(mut conn, sent_n, http_cfg, now.ms)
                 if sent_n == 0u64 {
                     return true
-                }
-                if http.interest(conn) is http.Interest.Read && conn.owed() {
-                    drive_service(mut conn, router, http_cfg, now, closing)
-                    continue
                 }
             }
             .Err(e) => {
@@ -487,37 +481,67 @@ priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, h
     }
 }
 
-priv fn read_conn_rx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> bool needs { http.App, std.sys.Net } {
+@derive(Copy, Eq)
+priv enum ReadStep {
+    Alive
+    WouldBlock
+    Closed
+}
+
+priv fn read_conn_rx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> ReadStep needs { http.App, std.sys.Net } {
+    if !(http.interest(conn) is http.Interest.Read) {
+        return .Alive
+    }
     loop {
-        if !(http.interest(conn) is http.Interest.Read) {
-            return true
-        }
         let recv_res = try {
             std.sys.Net.recv_upto(fd, mut conn.rx, RECV_STEP_BYTES)?
         }
         match recv_res {
             .Ok(0u64) => {
                 conn.hung_up()
-                return false
+                return .Closed
             }
             .Ok(_n) => {
                 drive_service(mut conn, router, http_cfg, now, closing)
-                if !flush_conn_tx(fd, mut conn, router, http_cfg, now, closing) {
-                    return false
+                if flush_conn_tx(fd, mut conn, http_cfg, now) {
+                    return .Alive
                 }
+                return .Closed
             }
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
-                    return true
+                    return .WouldBlock
                 }
                 if e.is_interrupted() {
                     continue
                 }
                 conn.hung_up()
-                return false
+                return .Closed
             }
         }
     }
+}
+
+priv fn finish_conn_step(
+    fd: std.os.Fd,
+    mut conn: http.Conn,
+    http_cfg: http.Config,
+    now: http.Now,
+    stopping: bool,
+    mut half_closed: bool,
+) -> bool needs { std.sys.Net } {
+    if conn.phase() is http.Phase.Closing { .. } && !half_closed {
+        if !try_shutdown_write(fd) {
+            conn.hung_up()
+            return false
+        }
+        half_closed = true
+        if stopping {
+            return false
+        }
+    }
+    http.tick(mut conn, http_cfg, now)
+    !(conn.phase() is http.Phase.Closed)
 }
 
 priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
@@ -552,10 +576,13 @@ priv fn serve_one_conn(
     }
 
     let half_closed = false
+    let read_pending = false
+    let owed_need_read = false
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     loop {
         let stopping = stop.is_cancelled()
+        let now = date_cache.now()
 
         match conn.phase() {
             http.Phase.Closed => break
@@ -577,6 +604,39 @@ priv fn serve_one_conn(
                 }
             }
             _ => {}
+        }
+
+        if !owed_need_read && http.interest(conn) is http.Interest.Read && conn.owed() {
+            let rx_before = conn.rx.len()
+            let at_before = conn.at
+            let tx_before = conn.tx.len()
+            drive_service(mut conn, router, http_cfg, now, stopping)
+            let progressed = conn.rx.len() != rx_before || conn.at != at_before || conn.tx.len() != tx_before
+            if !flush_conn_tx(fd, mut conn, http_cfg, now) {
+                break
+            }
+            if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
+                break
+            }
+            if progressed {
+                continue
+            }
+            owed_need_read = true
+        }
+
+        if read_pending && http.interest(conn) is http.Interest.Read {
+            match read_conn_rx(fd, mut conn, router, http_cfg, now, stopping) {
+                .Alive => {
+                    read_pending = true
+                    owed_need_read = false
+                }
+                .WouldBlock => read_pending = false
+                .Closed => break
+            }
+            if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
+                break
+            }
+            continue
         }
 
         let want = http.interest(conn)
@@ -611,8 +671,21 @@ priv fn serve_one_conn(
                 break
             }
             let alive = match http.interest(conn) {
-                http.Interest.Read => read_conn_rx(fd, mut conn, router, http_cfg, now, stopping)
-                http.Interest.Write => flush_conn_tx(fd, mut conn, router, http_cfg, now, stopping)
+                http.Interest.Read => {
+                    match read_conn_rx(fd, mut conn, router, http_cfg, now, stopping) {
+                        .Alive => {
+                            read_pending = true
+                            owed_need_read = false
+                            true
+                        }
+                        .WouldBlock => {
+                            read_pending = false
+                            true
+                        }
+                        .Closed => false
+                    }
+                }
+                http.Interest.Write => flush_conn_tx(fd, mut conn, http_cfg, now)
                 http.Interest.Nothing => false
             }
             if !alive {
@@ -624,19 +697,7 @@ priv fn serve_one_conn(
             }
         }
 
-        if conn.phase() is http.Phase.Closing { .. } && !half_closed {
-            if !try_shutdown_write(fd) {
-                conn.hung_up()
-                break
-            }
-            half_closed = true
-            if stopping {
-                break
-            }
-        }
-
-        http.tick(mut conn, http_cfg, now)
-        if conn.phase() is http.Phase.Closed {
+        if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
             break
         }
     }
@@ -809,6 +870,8 @@ pub fn serve(
     let http_cfg = http.Config {
         max_body: config.max_body_bytes
         idle_ms: config.idle_ms
+        linger_ms: DEFAULT_LINGER_MS
+        linger_max_bytes: DEFAULT_LINGER_MAX_BYTES
     }
     let workers = clamp_worker_count(config.worker_count)
     let ch = std.sync.Channel.new<std.os.Fd>(ACCEPT_QUEUE_CAP)

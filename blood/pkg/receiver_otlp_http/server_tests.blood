@@ -9,6 +9,7 @@ priv struct FakeSinkState {
     priv traces_calls: std.sync.Atomic<u64>
     priv logs_calls: std.sync.Atomic<u64>
     priv metrics_calls: std.sync.Atomic<u64>
+    priv health_calls: std.sync.Atomic<u64>
     priv spans_seen: std.sync.Atomic<u64>
     priv logs_seen: std.sync.Atomic<u64>
     priv points_seen: std.sync.Atomic<u64>
@@ -27,6 +28,7 @@ priv fn fake_sink_state_new(pause_ns: u64) -> FakeSinkState fails { redaction.Po
         traces_calls: std.sync.Atomic.new(0u64)
         logs_calls: std.sync.Atomic.new(0u64)
         metrics_calls: std.sync.Atomic.new(0u64)
+        health_calls: std.sync.Atomic.new(0u64)
         spans_seen: std.sync.Atomic.new(0u64)
         logs_seen: std.sync.Atomic.new(0u64)
         points_seen: std.sync.Atomic.new(0u64)
@@ -97,6 +99,12 @@ priv fn FakeSinkHandle.logs_calls(h: FakeSinkHandle) -> u64 {
 priv fn FakeSinkHandle.metrics_calls(h: FakeSinkHandle) -> u64 {
     std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
         st.metrics_calls.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.health_calls(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.health_calls.load(std.sync.Ordering.Acquire)
     })
 }
 
@@ -240,6 +248,7 @@ priv layer FakeSink(h: FakeSinkHandle): ingest.TelemetrySink {
 priv layer FakeHealth(h: FakeSinkHandle, version: i64): ingest.HealthProbe {
     fn schema_version() -> i64 fails { ingest.SinkError } {
         let mode_res = std.sync.Shared.with<FakeSinkState, Result<(), ingest.SinkError>>(h.inner, |st: FakeSinkState| -> Result<(), ingest.SinkError> {
+            let _ = st.health_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
             try { check_fake_mode(st)? }
         })
         mode_res?
@@ -835,4 +844,317 @@ test "classify_accept_error separates Done, RetryNow, Backoff, and Fatal errors"
     assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ENOMEM }, "accept")) == AcceptAction.Backoff
     assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EBADF }, "accept")) == AcceptAction.Fatal
     assert classify_accept_error(std.sys.io(std.sys.IoKind.Invalid, "accept")) == AcceptAction.Fatal
+}
+
+priv fn is_peer_closed_error(e: std.sys.IoError) -> bool {
+    match e.kind {
+        std.sys.IoKind.BrokenPipe | std.sys.IoKind.UnexpectedEof => true
+        std.sys.IoKind.Other { code } => code == std.os.EPIPE || code == std.os.ECONNRESET
+        _ => false
+    }
+}
+
+priv fn send_get_healthz_tcp(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
+    }
+    resp.into_str_lossy()
+}
+
+priv fn has_connection_close_header(s: str) -> bool {
+    s.contains("Connection: close") || s.contains("connection: close")
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len == 0 || n.len > h.len {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit = h.len - n.len
+    while i <= limit {
+        let matched = true
+        for j in 0u64..n.len {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            count += 1u64
+            i += n.len
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn run_server_for_test(
+    listener: std.os.Fd,
+    stop_tok: std.tasks.CancelToken,
+    cfg: ServerConfig,
+    srv_err: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { ingest.TelemetrySink, ingest.HealthProbe, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    serve(listener, stop_tok, cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                a.store(1u64, std.sync.Ordering.Release)
+            })
+        }
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                a.store(2u64, std.sync.Ordering.Release)
+            })
+        }
+    }
+}
+
+priv fn run_post_413_client(port: u16, chunk: [u8]) -> (bool, str, bool, u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let header: str = "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 200000\r\n\r\n"
+    let dc = http.DateCache.new()
+
+    let fd1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd1)
+
+    std.sys.Net.send(fd1, header)?
+    std.sys.Net.send(fd1, chunk)?
+
+    let resp1 = std.bytes.Bytes.new()
+    let saw_eof = false
+    loop {
+        let got = try { std.sys.Net.recv_upto(fd1, mut resp1, 4096u64)? }
+        match got {
+            .Ok(0u64) => {
+                saw_eof = true
+                break
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                if is_peer_closed_error(e) {
+                    saw_eof = true
+                    break
+                }
+                fail std.sys.io(e.kind, "recv_upto")
+            }
+        }
+    }
+
+    // Stream 131_072 bytes (> DEFAULT_LINGER_MAX_BYTES = 65_536) without closing write half.
+    let t0 = dc.now().ms
+    for _ in 0u64..16u64 {
+        let sres = try { std.sys.Net.send(fd1, chunk)? }
+        if sres is .Err(e) {
+            if is_peer_closed_error(e) {
+                break
+            }
+            fail std.sys.io(e.kind, "send")
+        }
+    }
+
+    // While client 1's socket is still open, client 2 must be served by the same single worker.
+    let resp2 = send_get_healthz_tcp(port)?
+    let elapsed_ms = dc.now().ms - t0
+    (saw_eof, resp1.into_str_lossy(), resp2.starts_with("HTTP/1.1 200 OK\r\n"), elapsed_ms)
+}
+
+test "post-413 streaming does not pin single worker or hang shutdown" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let cfg = ServerConfig {
+        max_body_bytes: 256u64
+        max_decompressed_bytes: 512u64
+        worker_count: 1u64
+        idle_ms: 5_000u64
+        profile: false
+    }
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let chunk = std.bytes.Bytes.new()
+        chunk.resize(8_192u64, 120u8)
+
+        let client_res = scope {
+            let srv_task = fork {
+                run_server_for_test(listener, stop_tok, cfg, srv_err)
+            }
+
+            let res = try { run_post_413_client(port, chunk.view_of())? }
+
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            res
+        }
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        let (saw_eof, resp1_text, health_ok, elapsed_ms) = client_res?
+        assert saw_eof
+        assert resp1_text.starts_with("HTTP/1.1 413 ")
+        assert health_ok
+        assert elapsed_ms < 1_500u64
+    }
+}
+
+test "keep-alive streaming client observes stop cancel and serve exits promptly" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 2u64
+        idle_ms: 5_000u64
+        profile: false
+    }
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let saw_close = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move saw_close)
+
+        let batch = std.bytes.Bytes.new()
+        for _ in 0u64..32u64 {
+            batch.push_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        }
+        let dc = http.DateCache.new()
+        let shutdown_ms: u64 = 0u64
+
+        scope {
+            let srv_task = fork {
+                run_server_for_test(listener, stop_tok, cfg, srv_err)
+            }
+
+            let client_task = fork {
+                let conn_res = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? }
+                match conn_res {
+                    .Ok(fd) => {
+                        defer std.sys.Net.close_quiet(move fd)
+
+                        let closed = false
+                        for _ in 0u64..500u64 {
+                            let sres = try { std.sys.Net.send(fd, batch.view_of())? }
+                            if sres is .Err(_) {
+                                closed = true
+                                break
+                            }
+                            let resp = std.bytes.Bytes.new()
+                            loop {
+                                let rres = try { std.sys.Net.recv_upto(fd, mut resp, 8_192u64)? }
+                                match rres {
+                                    .Ok(0u64) => {
+                                        closed = true
+                                        break
+                                    }
+                                    .Ok(_) => {
+                                        let as_str = std.bytes.Bytes.new()
+                                        as_str.push_bytes(resp.view_of())
+                                        let s = as_str.into_str_lossy()
+                                        if has_connection_close_header(s) {
+                                            closed = true
+                                            break
+                                        }
+                                        if count_substr(s, "HTTP/1.1 200 OK") >= 32u64 {
+                                            break
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        closed = true
+                                        break
+                                    }
+                                }
+                            }
+                            if closed {
+                                break
+                            }
+                        }
+                        if closed {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(saw_close, |a: std.sync.Atomic<u64>| {
+                                a.store(1u64, std.sync.Ordering.Release)
+                            })
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            let wait_flag = std.sync.WaitFlag.new()
+            let waited: u64 = 0u64
+            while sink.health_calls() < 3u64 && waited < 5_000u64 {
+                let _ = wait_flag.wait_timeout(1_000_000u64)
+                waited += 1u64
+            }
+            std.sync.WaitFlag.close(move wait_flag)
+            assert sink.health_calls() >= 3u64
+
+            let t_cancel = dc.now().ms
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            shutdown_ms = dc.now().ms - t_cancel
+
+            std.tasks.Task.join_ok<()>(move client_task)
+        }
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        let got_close = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(saw_close, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        assert got_close == 1u64
+        assert shutdown_ms < 1_000u64
+    }
 }
