@@ -1,8 +1,13 @@
 package ingest
 
 import (
+	"cmp"
+	"encoding/binary"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
+	"sync"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -10,85 +15,391 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
+const (
+	variantVersion         uint8 = 1
+	variantMaxShortString        = 0x3F
+	variantMetadataMaxSize       = 128 * 1024 * 1024
+
+	// Cap pooled scratch capacities so an unusually large or wide payload does
+	// not keep oversized backing arrays or hash tables pinned in sync.Pool.
+	maxPooledBufCap   = 64 << 10
+	maxPooledDictKeys = 512
+	maxPooledEntries  = 512
+	maxPooledFields   = 512
+	maxPooledOffsets  = 1024
+)
+
+type variantMapEntry struct {
+	key   string
+	value pcommon.Value
+}
+
+type variantFieldEntry struct {
+	id     uint32
+	offset int
+}
+
+// variantEncoder encodes OpenTelemetry pdata into Parquet Variant v1 metadata
+// concatenated with value bytes using reusable buffers and stack-indexed
+// container scratch frames. We pool our own encoder instead of calling
+// pv.Builder.Reset because arrow-go v18.9.0's Reset does not zero totalDictSize
+// (which pads and eventually rejects subsequent metadata) and reallocates the
+// dictionary map on every call.
+type variantEncoder struct {
+	buf           []byte
+	dict          map[string]uint32
+	dictKeys      []string
+	totalDictSize int
+	entries       []variantMapEntry
+	fields        []variantFieldEntry
+	offsets       []int
+}
+
+var variantEncoderPool = sync.Pool{
+	New: func() any {
+		return &variantEncoder{
+			buf: make([]byte, 0, 256),
+		}
+	},
+}
+
+func getVariantEncoder() *variantEncoder {
+	return variantEncoderPool.Get().(*variantEncoder)
+}
+
+func putVariantEncoder(enc *variantEncoder) {
+	if cap(enc.buf) > maxPooledBufCap ||
+		cap(enc.dictKeys) > maxPooledDictKeys ||
+		cap(enc.entries) > maxPooledEntries ||
+		cap(enc.fields) > maxPooledFields ||
+		cap(enc.offsets) > maxPooledOffsets {
+		return
+	}
+	enc.reset()
+	variantEncoderPool.Put(enc)
+}
+
+func (e *variantEncoder) reset() {
+	e.buf = e.buf[:0]
+	clear(e.dict)
+	clear(e.dictKeys)
+	e.dictKeys = e.dictKeys[:0]
+	e.totalDictSize = 0
+	clear(e.entries)
+	e.entries = e.entries[:0]
+	e.fields = e.fields[:0]
+	e.offsets = e.offsets[:0]
+}
+
 // ValueBytes encodes pdata directly as Parquet Variant metadata followed by its
 // value bytes. The returned BLOB owns its storage and contains no pdata references.
 // SQL decodes it into one self-contained native VARIANT, without reconstructing
 // nodes or inferring scalar types from JSON.
 func ValueBytes(value pcommon.Value) ([]byte, error) {
-	var b pv.Builder
-	if err := appendValue(&b, value); err != nil {
+	enc := getVariantEncoder()
+	defer putVariantEncoder(enc)
+	if err := enc.appendValue(value); err != nil {
 		return nil, err
 	}
-	return finishValue(&b)
+	return enc.finish()
 }
 
 // AttributeBytes encodes an owner's complete map without copying it into another
 // pdata value. Duplicate keys use the last received value, as identity hashing does.
 func AttributeBytes(attributes pcommon.Map) ([]byte, error) {
-	var b pv.Builder
-	if err := appendMap(&b, attributes); err != nil {
+	if attributes.Len() == 0 {
+		return []byte{
+			variantVersion, 0, 0,
+			variantObjectHeader(false, 1, 1), 0, 0,
+		}, nil
+	}
+	enc := getVariantEncoder()
+	defer putVariantEncoder(enc)
+	if err := enc.appendMap(attributes); err != nil {
 		return nil, err
 	}
-	return finishValue(&b)
+	return enc.finish()
 }
 
-func finishValue(b *pv.Builder) ([]byte, error) {
-	v, err := b.Build()
-	if err != nil {
-		return nil, err
+func (e *variantEncoder) addKey(key string) uint32 {
+	if e.dict == nil {
+		e.dict = make(map[string]uint32, 16)
 	}
-	// Build's slices belong to the builder. Copy both before any reset or reuse.
-	out := make([]byte, 0, len(v.Metadata().Bytes())+len(v.Bytes()))
-	out = append(out, v.Metadata().Bytes()...)
-	return append(out, v.Bytes()...), nil
+	if id, ok := e.dict[key]; ok {
+		return id
+	}
+	id := uint32(len(e.dictKeys))
+	e.dict[key] = id
+	e.dictKeys = append(e.dictKeys, key)
+	e.totalDictSize += len(key)
+	return id
 }
 
-func appendMap(b *pv.Builder, attributes pcommon.Map) error {
-	start := b.Offset()
-	latest := util.LastValues(attributes)
-	keys := make([]string, 0, len(latest))
-	for key := range latest {
-		keys = append(keys, key)
+func (e *variantEncoder) finish() ([]byte, error) {
+	nkeys := len(e.dictKeys)
+	maxSize := max(e.totalDictSize, nkeys)
+	if maxSize > variantMetadataMaxSize {
+		return nil, fmt.Errorf("metadata size too large: %d", maxSize)
 	}
-	sort.Strings(keys)
-	fields := make([]pv.FieldEntry, 0, len(keys))
-	for _, key := range keys {
-		fields = append(fields, b.NextField(start, key))
-		if err := appendValue(b, latest[key]); err != nil {
+	offsetSize := variantIntSize(maxSize)
+	offsetStart := 1 + int(offsetSize)
+	stringStart := offsetStart + (nkeys+1)*int(offsetSize)
+	metadataSize := stringStart + e.totalDictSize
+	if metadataSize > variantMetadataMaxSize {
+		return nil, fmt.Errorf("metadata size too large: %d", metadataSize)
+	}
+
+	// Copy metadata and value bytes into one freshly owned slice before pooling.
+	out := make([]byte, metadataSize+len(e.buf))
+	out[0] = variantVersion | ((offsetSize - 1) << 6)
+	if nkeys > 0 && slices.IsSorted(e.dictKeys) {
+		out[0] |= 1 << 4
+	}
+	writeVariantOffset(out[1:], nkeys, offsetSize)
+	curOffset := 0
+	for i, key := range e.dictKeys {
+		writeVariantOffset(out[offsetStart+i*int(offsetSize):], curOffset, offsetSize)
+		curOffset += copy(out[stringStart+curOffset:], key)
+	}
+	writeVariantOffset(out[offsetStart+nkeys*int(offsetSize):], curOffset, offsetSize)
+	copy(out[metadataSize:], e.buf)
+	return out, nil
+}
+
+func (e *variantEncoder) appendMap(attributes pcommon.Map) error {
+	start := len(e.buf)
+	entryBase := len(e.entries)
+	e.entries = slices.Grow(e.entries, attributes.Len())
+	for key, value := range attributes.All() {
+		e.entries = append(e.entries, variantMapEntry{key: key, value: value})
+	}
+	entries := e.entries[entryBase:]
+	if len(entries) > 1 {
+		strictlySorted := true
+		for i := 1; i < len(entries); i++ {
+			if entries[i-1].key >= entries[i].key {
+				strictlySorted = false
+				break
+			}
+		}
+		if !strictlySorted {
+			slices.SortStableFunc(entries, func(a, b variantMapEntry) int {
+				return cmp.Compare(a.key, b.key)
+			})
+			write := 0
+			for read := 0; read < len(entries); {
+				end := read + 1
+				for end < len(entries) && entries[end].key == entries[read].key {
+					end++
+				}
+				if write != end-1 {
+					entries[write] = entries[end-1]
+				}
+				write++
+				read = end
+			}
+			clear(entries[write:])
+			e.entries = e.entries[:entryBase+write]
+		}
+	}
+
+	entryEnd := len(e.entries)
+	fieldBase := len(e.fields)
+	e.fields = slices.Grow(e.fields, entryEnd-entryBase)
+	var maxID uint32
+	for i := entryBase; i < entryEnd; i++ {
+		entry := e.entries[i]
+		id := e.addKey(entry.key)
+		if id > maxID {
+			maxID = id
+		}
+		e.fields = append(e.fields, variantFieldEntry{id: id, offset: len(e.buf) - start})
+		if err := e.appendValue(entry.value); err != nil {
 			return err
 		}
 	}
-	return b.FinishObject(start, fields)
+	clear(e.entries[entryBase:entryEnd])
+	e.entries = e.entries[:entryBase]
+
+	fields := e.fields[fieldBase:]
+	sz := len(fields)
+	dataSize := len(e.buf) - start
+	isLarge := sz > math.MaxUint8
+	sizeBytes := 1
+	if isLarge {
+		sizeBytes = 4
+	}
+	idSize := variantIntSize(int(maxID))
+	offsetSize := variantIntSize(dataSize)
+	headerSize := 1 + sizeBytes + sz*int(idSize) + (sz+1)*int(offsetSize)
+
+	e.buf = slices.Grow(e.buf, headerSize)
+	e.buf = e.buf[:len(e.buf)+headerSize]
+	copy(e.buf[start+headerSize:], e.buf[start:start+dataSize])
+
+	e.buf[start] = variantObjectHeader(isLarge, idSize, offsetSize)
+	writeVariantOffset(e.buf[start+1:], sz, uint8(sizeBytes))
+	idStart := start + 1 + sizeBytes
+	offsetStart := idStart + sz*int(idSize)
+	for i, field := range fields {
+		writeVariantOffset(e.buf[idStart+i*int(idSize):], int(field.id), idSize)
+		writeVariantOffset(e.buf[offsetStart+i*int(offsetSize):], field.offset, offsetSize)
+	}
+	writeVariantOffset(e.buf[offsetStart+sz*int(offsetSize):], dataSize, offsetSize)
+
+	e.fields = e.fields[:fieldBase]
+	return nil
 }
 
-func appendValue(b *pv.Builder, v pcommon.Value) error {
+func (e *variantEncoder) appendSlice(slice pcommon.Slice) error {
+	start := len(e.buf)
+	offBase := len(e.offsets)
+	e.offsets = slices.Grow(e.offsets, slice.Len())
+	for _, child := range slice.All() {
+		e.offsets = append(e.offsets, len(e.buf)-start)
+		if err := e.appendValue(child); err != nil {
+			return err
+		}
+	}
+
+	offsets := e.offsets[offBase:]
+	sz := len(offsets)
+	dataSize := len(e.buf) - start
+	isLarge := sz > math.MaxUint8
+	sizeBytes := 1
+	if isLarge {
+		sizeBytes = 4
+	}
+	offsetSize := variantIntSize(dataSize)
+	headerSize := 1 + sizeBytes + (sz+1)*int(offsetSize)
+
+	e.buf = slices.Grow(e.buf, headerSize)
+	e.buf = e.buf[:len(e.buf)+headerSize]
+	copy(e.buf[start+headerSize:], e.buf[start:start+dataSize])
+
+	e.buf[start] = variantArrayHeader(isLarge, offsetSize)
+	writeVariantOffset(e.buf[start+1:], sz, uint8(sizeBytes))
+	offsetsStart := start + 1 + sizeBytes
+	for i, off := range offsets {
+		writeVariantOffset(e.buf[offsetsStart+i*int(offsetSize):], off, offsetSize)
+	}
+	writeVariantOffset(e.buf[offsetsStart+sz*int(offsetSize):], dataSize, offsetSize)
+
+	e.offsets = e.offsets[:offBase]
+	return nil
+}
+
+func (e *variantEncoder) appendValue(v pcommon.Value) error {
 	switch v.Type() {
 	case pcommon.ValueTypeEmpty:
-		return b.AppendNull()
+		e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveNull))
+		return nil
 	case pcommon.ValueTypeStr:
-		return b.AppendString(v.Str())
-	case pcommon.ValueTypeInt:
-		return b.AppendInt(v.Int())
-	case pcommon.ValueTypeDouble:
-		return b.AppendFloat64(v.Double())
-	case pcommon.ValueTypeBool:
-		return b.AppendBool(v.Bool())
-	case pcommon.ValueTypeBytes:
-		return b.AppendBinary(v.Bytes().AsRaw())
-	case pcommon.ValueTypeMap:
-		return appendMap(b, v.Map())
-	case pcommon.ValueTypeSlice:
-		start := b.Offset()
-		offsets := make([]int, 0, v.Slice().Len())
-		for _, child := range v.Slice().All() {
-			offsets = append(offsets, b.NextElement(start))
-			if err := appendValue(b, child); err != nil {
-				return err
-			}
+		s := v.Str()
+		if len(s) <= variantMaxShortString {
+			e.buf = append(e.buf, variantShortStringHeader(len(s)))
+			e.buf = append(e.buf, s...)
+			return nil
 		}
-		return b.FinishArray(start, offsets)
+		e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveString))
+		e.buf = binary.LittleEndian.AppendUint32(e.buf, uint32(len(s)))
+		e.buf = append(e.buf, s...)
+		return nil
+	case pcommon.ValueTypeInt:
+		n := v.Int()
+		switch {
+		case n >= math.MinInt8 && n <= math.MaxInt8:
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveInt8), byte(int8(n)))
+		case n >= math.MinInt16 && n <= math.MaxInt16:
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveInt16))
+			e.buf = binary.LittleEndian.AppendUint16(e.buf, uint16(int16(n)))
+		case n >= math.MinInt32 && n <= math.MaxInt32:
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveInt32))
+			e.buf = binary.LittleEndian.AppendUint32(e.buf, uint32(int32(n)))
+		default:
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveInt64))
+			e.buf = binary.LittleEndian.AppendUint64(e.buf, uint64(n))
+		}
+		return nil
+	case pcommon.ValueTypeDouble:
+		e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveDouble))
+		e.buf = binary.LittleEndian.AppendUint64(e.buf, math.Float64bits(v.Double()))
+		return nil
+	case pcommon.ValueTypeBool:
+		if v.Bool() {
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveBoolTrue))
+		} else {
+			e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveBoolFalse))
+		}
+		return nil
+	case pcommon.ValueTypeBytes:
+		raw := v.Bytes().AsRaw()
+		e.buf = append(e.buf, variantPrimitiveHeader(pv.PrimitiveBinary))
+		e.buf = binary.LittleEndian.AppendUint32(e.buf, uint32(len(raw)))
+		e.buf = append(e.buf, raw...)
+		return nil
+	case pcommon.ValueTypeMap:
+		return e.appendMap(v.Map())
+	case pcommon.ValueTypeSlice:
+		return e.appendSlice(v.Slice())
 	default:
 		return fmt.Errorf("unsupported OpenTelemetry value kind %d", v.Type())
+	}
+}
+
+func variantPrimitiveHeader(t pv.PrimitiveType) byte {
+	return byte(t)<<2 | byte(pv.BasicPrimitive)
+}
+
+func variantShortStringHeader(size int) byte {
+	return byte(size<<2) | byte(pv.BasicShortString)
+}
+
+func variantArrayHeader(large bool, offsetSize uint8) byte {
+	var largeBit byte
+	if large {
+		largeBit = 1
+	}
+	return (largeBit << 4) | ((offsetSize - 1) << 2) | byte(pv.BasicArray)
+}
+
+func variantObjectHeader(large bool, idSize, offsetSize uint8) byte {
+	var largeBit byte
+	if large {
+		largeBit = 1
+	}
+	return (largeBit << 6) | ((idSize - 1) << 4) | ((offsetSize - 1) << 2) | byte(pv.BasicObject)
+}
+
+func variantIntSize(v int) uint8 {
+	switch {
+	case v <= math.MaxUint8:
+		return 1
+	case v <= math.MaxUint16:
+		return 2
+	case v <= 0xFFFFFF:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func writeVariantOffset(dst []byte, v int, nbytes uint8) {
+	switch nbytes {
+	case 1:
+		dst[0] = byte(v)
+	case 2:
+		dst[0] = byte(v)
+		dst[1] = byte(v >> 8)
+	case 3:
+		dst[0] = byte(v)
+		dst[1] = byte(v >> 8)
+		dst[2] = byte(v >> 16)
+	case 4:
+		dst[0] = byte(v)
+		dst[1] = byte(v >> 8)
+		dst[2] = byte(v >> 16)
+		dst[3] = byte(v >> 24)
 	}
 }
 
