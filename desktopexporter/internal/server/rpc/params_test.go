@@ -270,7 +270,7 @@ func TestTimestampParamsAcceptNumbersWithoutLosingPrecision(t *testing.T) {
 			require.NoError(t, decodeParams(
 				json.RawMessage(fmt.Sprintf(`[%d, %d]`, want, want)), &params))
 
-			got, err := parseTimestampParam(params[0], "startTime")
+			got, err := parseInt64Param(params[0], "startTime")
 			require.NoError(t, err)
 			require.Equal(t, want, got, "decoded through a JSON number, exactly")
 		})
@@ -280,7 +280,7 @@ func TestTimestampParamsAcceptNumbersWithoutLosingPrecision(t *testing.T) {
 			require.NoError(t, decodeParams(
 				json.RawMessage(fmt.Sprintf(`["%d"]`, want)), &params))
 
-			got, err := parseTimestampParam(params[0], "startTime")
+			got, err := parseInt64Param(params[0], "startTime")
 			require.NoError(t, err)
 			require.Equal(t, want, got, "the original string form still works")
 		})
@@ -293,7 +293,7 @@ func TestTimestampParamErrorsSayWhatIsWrong(t *testing.T) {
 	t.Run("float64 is refused rather than rounded", func(t *testing.T) {
 		// Reaching the parser with a float64 means the decoder was bypassed and
 		// the precision is already gone. Rounding it would hide that.
-		_, err := parseTimestampParam(float64(1787348704416123456), "startTime")
+		_, err := parseInt64Param(float64(1787348704416123456), "startTime")
 		require.Error(t, err)
 		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 		require.Contains(t, err.Error(), "startTime")
@@ -301,7 +301,7 @@ func TestTimestampParamErrorsSayWhatIsWrong(t *testing.T) {
 	})
 
 	t.Run("wrong type names the parameter and the type", func(t *testing.T) {
-		_, err := parseTimestampParam(true, "endTime")
+		_, err := parseInt64Param(true, "endTime")
 		require.Error(t, err)
 		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 		require.Contains(t, err.Error(), "endTime")
@@ -311,39 +311,52 @@ func TestTimestampParamErrorsSayWhatIsWrong(t *testing.T) {
 	t.Run("unparseable text is quoted back", func(t *testing.T) {
 		var params []any
 		require.NoError(t, decodeParams(json.RawMessage(`["not-a-number"]`), &params))
-		_, err := parseTimestampParam(params[0], "startTime")
+		_, err := parseInt64Param(params[0], "startTime")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `"not-a-number"`)
 	})
+
+	t.Run("signed string matches OpenRPC IntInput while unquoted plus is rejected", func(t *testing.T) {
+		got, err := parseInt64Param("+42", "limit")
+		require.NoError(t, err)
+		require.Equal(t, int64(42), got)
+
+		_, err = parseInt64Param(json.Number("+42"), "limit")
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+		require.Contains(t, err.Error(), `"+42"`)
+	})
 }
 
-func TestOptionalTimestampParam(t *testing.T) {
-	got, err := parseOptionalTimestampParam(nil, "startTime")
+func TestOptionalUint64Param(t *testing.T) {
+	got, err := parseOptionalUint64Param(nil, "startTime")
 	require.NoError(t, err)
 	require.Nil(t, got)
 
-	got, err = parseOptionalTimestampParam(json.Number("1787348704416123457"), "endTime")
+	got, err = parseOptionalUint64Param(json.Number("1787348704416123457"), "endTime")
 	require.NoError(t, err)
 	require.Equal(t, uint64(1787348704416123457), *got)
 
-	got, err = parseOptionalTimestampParam("42", "startTime")
+	got, err = parseOptionalUint64Param("42", "startTime")
 	require.NoError(t, err)
 	require.Equal(t, uint64(42), *got)
 
-	got, err = parseOptionalTimestampParam(json.Number("18446744073709551615"), "endTime")
+	got, err = parseOptionalUint64Param(json.Number("18446744073709551615"), "endTime")
 	require.NoError(t, err)
 	require.Equal(t, ^uint64(0), *got)
 
-	_, err = parseOptionalTimestampParam("-1", "startTime")
+	_, err = parseOptionalUint64Param("-1", "startTime")
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 
-	_, err = parseOptionalTimestampParam("18446744073709551616", "endTime")
+	_, err = parseOptionalUint64Param("+1", "startTime")
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 
-	_, err = parseOptionalTimestampParam(true, "endTime")
+	_, err = parseOptionalUint64Param("18446744073709551616", "endTime")
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 
-	_, err = parseTimestampParam(nil, "targetBuckets")
+	_, err = parseOptionalUint64Param(true, "endTime")
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	_, err = parseInt64Param(nil, "targetBuckets")
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams,
 		"non-bound numeric fields must remain non-null")
 

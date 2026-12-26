@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -80,7 +79,7 @@ func parseTraceViewParams(raw json.RawMessage) (*traceViewParams, error) {
 		if err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
-		if err := json.Unmarshal(encoded, &columns); err != nil {
+		if err := DecodeWire(encoded, &columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
 		if len(columns) > maxRequestColumns {
@@ -148,7 +147,7 @@ func (h *Handler) getTraceOverview(ctx context.Context, rawParams json.RawMessag
 			return compactTraceResult{}, err
 		}
 		var result compactTraceResult
-		if err := json.Unmarshal(traceRaw, &result); err != nil {
+		if err := DecodeWire(traceRaw, &result); err != nil {
 			return compactTraceResult{}, err
 		}
 		computeSpanSelfDurations(result.Spans)
@@ -167,9 +166,7 @@ func (h *Handler) getTraceOverview(ctx context.Context, rawParams json.RawMessag
 
 func compactTraceLogs(raw json.RawMessage) ([]compactTraceLog, error) {
 	var summaries []traceLogSummary
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&summaries); err != nil {
+	if err := DecodeWire(raw, &summaries); err != nil {
 		return nil, err
 	}
 	result := make([]compactTraceLog, len(summaries))
@@ -339,7 +336,7 @@ func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, 
 	}
 	limit := int64(25)
 	if len(params) == 3 && params[2] != nil {
-		parsed, err := parseTimestampParam(params[2], "limit")
+		parsed, err := parseInt64Param(params[2], "limit")
 		if err != nil || parsed < 1 || parsed == math.MaxInt64 {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
@@ -354,7 +351,7 @@ func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, 
 				return nil, err
 			}
 			var rows []json.RawMessage
-			if err := json.Unmarshal(summaries, &rows); err != nil {
+			if err := DecodeWire(summaries, &rows); err != nil {
 				return nil, err
 			}
 			switch matchCount {
@@ -364,7 +361,7 @@ func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, 
 				var summary struct {
 					TraceID string `json:"traceId"`
 				}
-				if len(rows) != 1 || json.Unmarshal(rows[0], &summary) != nil || summary.TraceID == "" {
+				if len(rows) != 1 || DecodeWire(rows[0], &summary) != nil || summary.TraceID == "" {
 					return nil, errors.New("invalid span summary result")
 				}
 				traceID = &summary.TraceID
@@ -405,14 +402,14 @@ func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, 
 
 func parseSpanIDParam(value any) (string, uint64, error) {
 	text, ok := value.(string)
-	if !ok || len(text) != 16 {
+	if !ok {
 		return "", 0, jsonrpc2.ErrInvalidParams
 	}
-	parsed, err := strconv.ParseUint(text, 16, 64)
+	canonical, parsed, err := ParseSpanIDHex(text)
 	if err != nil {
-		return "", 0, jsonrpc2.ErrInvalidParams
+		return "", 0, err
 	}
-	return strings.ToLower(text), parsed, nil
+	return canonical.String(), parsed, nil
 }
 
 func (h *Handler) clearTraces(ctx context.Context, rawParams json.RawMessage) (any, error) {

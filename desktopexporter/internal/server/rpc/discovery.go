@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
@@ -124,67 +123,21 @@ var allowedDiscoveryFields = map[string]map[string]struct{}{
 
 var allowedDiscoveryQueries = discoveryKeySet("traces", "logs", "metrics")
 
-// scanExactObjectFields decodes a single JSON object and rejects duplicate keys
-// or trailing tokens so case-folded or repeated keys cannot overwrite silently.
-func scanExactObjectFields(trimmed []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, jsonrpc2.ErrInvalidParams
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, jsonrpc2.ErrInvalidParams
-		}
-		if _, exists := fields[key]; exists {
-			return nil, jsonrpc2.ErrInvalidParams
-		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, jsonrpc2.ErrInvalidParams
-		}
-		fields[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-	return fields, nil
-}
-
 func decodeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, error) {
 	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil || len(params) != 1 {
+	if err := DecodeWire(raw, &params); err != nil || len(params) != 1 {
 		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	trimmed := bytes.TrimSpace(params[0])
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
 	}
-	rawFields, err := scanExactObjectFields(trimmed)
+	rawFields, err := ScanExactObjectFields(trimmed)
 	if err != nil {
 		return discoveryOptions{}, err
 	}
 	var options discoveryOptions
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&options); err != nil {
+	if err := DecodeWireStrict(trimmed, &options); err != nil {
 		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	allowed, knownKind := allowedDiscoveryFields[options.Kind]
@@ -199,7 +152,7 @@ func decodeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, error) {
 	if rawQueries, ok := rawFields["queries"]; ok {
 		trimmedQueries := bytes.TrimSpace(rawQueries)
 		if len(trimmedQueries) > 0 && !bytes.Equal(trimmedQueries, []byte("null")) {
-			queryFields, err := scanExactObjectFields(trimmedQueries)
+			queryFields, err := ScanExactObjectFields(trimmedQueries)
 			if err != nil {
 				return discoveryOptions{}, err
 			}
@@ -509,7 +462,7 @@ func discoverySearchSources(options discoveryOptions) (string, []any, error) {
 			continue
 		}
 		if len(signals[i].query) > 0 && !bytes.Equal(bytes.TrimSpace(signals[i].query), []byte("null")) {
-			if err := json.Unmarshal(signals[i].query, &signals[i].tree); err != nil {
+			if err := DecodeWire(signals[i].query, &signals[i].tree); err != nil {
 				return "", nil, err
 			}
 		}

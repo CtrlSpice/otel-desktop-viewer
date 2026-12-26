@@ -147,7 +147,7 @@ func parseFieldValuesParams(raw json.RawMessage) (fieldValuesParams, error) {
 		values[index] = value
 	}
 	// Same decoder targetBuckets uses: accepts a JSON number or a string.
-	limit, err := parseTimestampParam(params[3], "limit")
+	limit, err := parseInt64Param(params[3], "limit")
 	if err != nil {
 		return fieldValuesParams{}, err
 	}

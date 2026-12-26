@@ -83,9 +83,9 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 	}
 	// encoding/json matches struct fields case-insensitively and overwrites
 	// duplicate keys. Scan top-level tokens first to reject both.
-	rawFields, duplicates, scanErr := scanJSONObject(trimmed)
+	rawFields, duplicates, scanErr := rpc.ScanJSONObject(trimmed)
 	if scanErr != nil {
-		if errors.Is(scanErr, errJSONTrailing) {
+		if errors.Is(scanErr, rpc.ErrWireTrailing) {
 			http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
 		} else {
 			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
@@ -96,9 +96,7 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return false
 	}
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	if err := rpc.DecodeWireStrict(trimmed, target); err != nil {
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return false
 	}

@@ -68,7 +68,7 @@ func parseAggregateLogsParams(raw json.RawMessage) (*aggregateLogsParams, error)
 	}
 	var stepNs *int64
 	if len(values) > 4 && values[4] != nil {
-		step, err := parseTimestampParam(values[4], "stepNs")
+		step, err := parseInt64Param(values[4], "stepNs")
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +79,7 @@ func parseAggregateLogsParams(raw json.RawMessage) (*aggregateLogsParams, error)
 	}
 	var limit int64
 	if len(values) > 5 && values[5] != nil {
-		limit, err = parseTimestampParam(values[5], "limit")
+		limit, err = parseInt64Param(values[5], "limit")
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +114,7 @@ func parseLogPageParams(raw json.RawMessage) (*logPageParams, error) {
 	}
 	size := int64(100)
 	if len(values) > 5 && values[5] != nil {
-		size, err = parseTimestampParam(values[5], "pageSize")
+		size, err = parseInt64Param(values[5], "pageSize")
 		if err != nil {
 			return nil, err
 		}

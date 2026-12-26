@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,6 +18,62 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+func TestNoRawJSONUnmarshalInServer(t *testing.T) {
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || filepath.Ext(path) != ".go" || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if filepath.ToSlash(filepath.Clean(path)) == "rpc/wire.go" {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		jsonAliases := make(map[string]bool)
+		for _, imp := range file.Imports {
+			importPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || importPath != "encoding/json" {
+				continue
+			}
+			if imp.Name == nil {
+				jsonAliases["json"] = true
+				continue
+			}
+			switch imp.Name.Name {
+			case ".":
+				t.Errorf("forbidden dot-import of encoding/json in %s", path)
+			case "_":
+			default:
+				jsonAliases[imp.Name.Name] = true
+			}
+		}
+		if len(jsonAliases) == 0 {
+			return nil
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if !ok || !jsonAliases[ident.Name] {
+				return true
+			}
+			if sel.Sel.Name == "Unmarshal" || sel.Sel.Name == "NewDecoder" {
+				t.Errorf("forbidden encoding/json.%s in %s (use rpc/wire.go helpers)", sel.Sel.Name, path)
+			}
+			return true
+		})
+		return nil
+	})
+	require.NoError(t, err)
+}
 
 func TestNoInitFunctionsInServer(t *testing.T) {
 	fset := token.NewFileSet()

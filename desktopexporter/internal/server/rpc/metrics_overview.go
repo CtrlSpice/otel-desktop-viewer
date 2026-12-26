@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"strconv"
 	"strings"
 
@@ -33,7 +32,7 @@ var allowedMetricsOverviewFields = discoveryKeySet(
 
 func decodeMetricsOverviewOptions(raw json.RawMessage) (metricsOverviewOptions, error) {
 	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil {
+	if err := DecodeWire(raw, &params); err != nil {
 		return metricsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	if len(params) == 0 {
@@ -49,7 +48,7 @@ func decodeMetricsOverviewOptions(raw json.RawMessage) (metricsOverviewOptions, 
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return metricsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
-	rawFields, err := scanExactObjectFields(trimmed)
+	rawFields, err := ScanExactObjectFields(trimmed)
 	if err != nil {
 		return metricsOverviewOptions{}, err
 	}
@@ -59,12 +58,7 @@ func decodeMetricsOverviewOptions(raw json.RawMessage) (metricsOverviewOptions, 
 		}
 	}
 	var options metricsOverviewOptions
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&options); err != nil {
-		return metricsOverviewOptions{}, jsonrpc2.ErrInvalidParams
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	if err := DecodeWireStrict(trimmed, &options); err != nil {
 		return metricsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	for _, bound := range []*string{options.StartTime, options.EndTime} {
@@ -86,7 +80,7 @@ func metricsOverviewSearchSource(options metricsOverviewOptions) (string, []any,
 		return "", nil, nil
 	}
 	var tree search.QueryNode
-	if err := json.Unmarshal(trimmed, &tree); err != nil {
+	if err := DecodeWire(trimmed, &tree); err != nil {
 		return "", nil, err
 	}
 	if err := search.ValidateQueryTree(&tree); err != nil {

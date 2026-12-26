@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -124,9 +123,7 @@ type crossServiceAggregateViewRaw struct {
 
 func decodeCrossServiceAggregateView(raw json.RawMessage) (crossServiceAggregateViewRaw, []crossServiceHistogramBucket, error) {
 	var parsed crossServiceAggregateViewRaw
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&parsed); err != nil {
+	if err := DecodeWire(raw, &parsed); err != nil {
 		return crossServiceAggregateViewRaw{}, nil, err
 	}
 	histBuckets := make([]crossServiceHistogramBucket, 0, len(parsed.Aggregate))
@@ -428,7 +425,7 @@ func computeCrossServiceMetricAggregate(
 		return nil, err
 	}
 	var allSummaries []crossServiceMetricSummary
-	if err := json.Unmarshal(summariesRaw, &allSummaries); err != nil {
+	if err := DecodeWire(summariesRaw, &allSummaries); err != nil {
 		return nil, err
 	}
 
@@ -488,7 +485,7 @@ func computeCrossServiceMetricAggregate(
 			return nil, err
 		}
 		var detail crossServiceMetricDetail
-		if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		if err := DecodeWire(detailRaw, &detail); err != nil {
 			return nil, err
 		}
 

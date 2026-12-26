@@ -207,7 +207,7 @@ func parseOptionalPositiveInt64Param(params []any, index int, name string) (*int
 	if len(params) <= index || params[index] == nil {
 		return nil, nil
 	}
-	parsed, err := parseTimestampParam(params[index], name)
+	parsed, err := parseInt64Param(params[index], name)
 	if err != nil {
 		return nil, err
 	}
@@ -534,7 +534,7 @@ func parseGetEvalStepParams(raw json.RawMessage) (getEvalStepParams, error) {
 	}
 	limit := int64(25)
 	if len(params) == 3 && params[2] != nil {
-		parsed, limitErr := parseTimestampParam(params[2], "limit")
+		parsed, limitErr := parseInt64Param(params[2], "limit")
 		if limitErr != nil || parsed < 1 || parsed == math.MaxInt64 {
 			return getEvalStepParams{}, jsonrpc2.ErrInvalidParams
 		}
@@ -576,7 +576,7 @@ func (h *Handler) getEvalStep(ctx context.Context, rawParams json.RawMessage) (a
 				return nil, sumErr
 			}
 			var rows []json.RawMessage
-			if uErr := json.Unmarshal(summaries, &rows); uErr != nil {
+			if uErr := DecodeWire(summaries, &rows); uErr != nil {
 				return nil, uErr
 			}
 			if matchCount == 0 {
@@ -586,7 +586,7 @@ func (h *Handler) getEvalStep(ctx context.Context, rawParams json.RawMessage) (a
 				var summary struct {
 					RunID string `json:"runID"`
 				}
-				if len(rows) != 1 || json.Unmarshal(rows[0], &summary) != nil || summary.RunID == "" {
+				if len(rows) != 1 || DecodeWire(rows[0], &summary) != nil || summary.RunID == "" {
 					return nil, errors.New("invalid eval step summary result")
 				}
 				targetRunID = &summary.RunID

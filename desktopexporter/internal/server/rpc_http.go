@@ -68,79 +68,19 @@ func (s *HTTPServer) serveRPC(writer http.ResponseWriter, request *http.Request)
 	responseBytes = s.sendJSONRPCResponse(ctx, writer, rawID, result, nil)
 }
 
-var (
-	errJSONSyntax   = errors.New("invalid JSON syntax")
-	errJSONTrailing = errors.New("unexpected trailing JSON value")
-)
-
-// scanJSONObject decodes a single top-level JSON object in one token pass,
-// recording exact-case keys and any duplicate keys without silent overwrites.
-func scanJSONObject(trimmed []byte) (map[string]json.RawMessage, map[string]bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, nil, errJSONSyntax
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, nil, errJSONSyntax
-	}
-	fields := make(map[string]json.RawMessage)
-	var duplicates map[string]bool
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, nil, errJSONSyntax
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, nil, errJSONSyntax
-		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, nil, errJSONSyntax
-		}
-		if _, exists := fields[key]; exists {
-			if duplicates == nil {
-				duplicates = make(map[string]bool)
-			}
-			duplicates[key] = true
-		}
-		fields[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, nil, errJSONSyntax
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return nil, nil, errJSONSyntax
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, nil, errJSONTrailing
-	}
-	return fields, duplicates, nil
-}
-
 func decodeJSONRPCRequest(body []byte) (*jsonrpc2.Request, json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, nil, jsonrpc2.ErrParse
 	}
 	if trimmed[0] != '{' {
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		var value any
-		if err := dec.Decode(&value); err != nil {
-			return nil, nil, jsonrpc2.ErrParse
-		}
-		var trailing any
-		if err := dec.Decode(&trailing); err != io.EOF {
+		if err := rpc.ValidateWireSingleValue(trimmed); err != nil {
 			return nil, nil, jsonrpc2.ErrParse
 		}
 		return nil, nil, jsonrpc2.ErrInvalidRequest
 	}
 
-	fields, duplicates, err := scanJSONObject(trimmed)
+	fields, duplicates, err := rpc.ScanJSONObject(trimmed)
 	if err != nil {
 		return nil, nil, jsonrpc2.ErrParse
 	}
@@ -171,11 +111,11 @@ func decodeJSONRPCRequest(body []byte) (*jsonrpc2.Request, json.RawMessage, erro
 	}
 
 	var version string
-	if rawVersion, ok := fields["jsonrpc"]; !ok || json.Unmarshal(rawVersion, &version) != nil || version != "2.0" {
+	if rawVersion, ok := fields["jsonrpc"]; !ok || rpc.DecodeWire(rawVersion, &version) != nil || version != "2.0" {
 		return nil, rawID, jsonrpc2.ErrInvalidRequest
 	}
 	var method string
-	if rawMethod, ok := fields["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || method == "" {
+	if rawMethod, ok := fields["method"]; !ok || rpc.DecodeWire(rawMethod, &method) != nil || method == "" {
 		return nil, rawID, jsonrpc2.ErrInvalidRequest
 	}
 
@@ -199,7 +139,7 @@ func parseJSONRPCID(raw json.RawMessage) (jsonrpc2.ID, json.RawMessage, bool) {
 	switch {
 	case idTrimmed[0] == '"':
 		var strID string
-		if err := json.Unmarshal(idTrimmed, &strID); err != nil {
+		if err := rpc.DecodeWire(idTrimmed, &strID); err != nil {
 			return jsonrpc2.ID{}, nil, false
 		}
 		reqID = jsonrpc2.StringID(strID)
@@ -244,7 +184,7 @@ func isJSONIntegerID(raw []byte) bool {
 
 func attachResponseID(encoded []byte, rawID json.RawMessage) ([]byte, error) {
 	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(encoded, &envelope); err != nil {
+	if err := rpc.DecodeWire(encoded, &envelope); err != nil {
 		return nil, err
 	}
 	envelope["id"] = rawID

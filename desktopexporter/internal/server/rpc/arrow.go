@@ -361,7 +361,7 @@ func (h *Handler) arrowTraceColumnPreviews(ctx context.Context, params json.RawM
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	var columns []spans.WaterfallColumn
-	if err := json.Unmarshal(encoded, &columns); err != nil {
+	if err := DecodeWire(encoded, &columns); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	if len(columns) > maxRequestColumns {

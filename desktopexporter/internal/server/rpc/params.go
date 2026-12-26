@@ -119,9 +119,7 @@ func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error
 	}
 
 	var byName map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&byName); err != nil {
+	if err := DecodeWire(trimmed, &byName); err != nil {
 		return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
 	}
 
@@ -284,7 +282,7 @@ func parseSearchLimit(params []any) (*int64, error) {
 	if len(params) < 4 || params[3] == nil {
 		return nil, nil
 	}
-	limit, err := parseTimestampParam(params[3], "limit")
+	limit, err := parseInt64Param(params[3], "limit")
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +320,7 @@ func parseOptionalInt(params []any, index int, name string) (int64, error) {
 	if len(params) <= index || params[index] == nil {
 		return 0, nil
 	}
-	return parseTimestampParam(params[index], name)
+	return parseInt64Param(params[index], name)
 }
 
 func parseOptionalNonNegativeInt(params []any, index int, name string) (int64, error) {
@@ -454,8 +452,8 @@ func normalizeUUID(s string) (string, error) {
 	return id.String(), nil
 }
 
-// parseTimestampParam reads a whole number sent either as a JSON string or as
-// a JSON number.
+// parseInt64Param reads a signed 64-bit whole number sent either as a JSON
+// string or as a JSON number.
 //
 // Nanosecond timestamps are around 1.8e18, and JSON numbers decoded into `any`
 // become float64, which is exact only to 2^53. Three of four realistic
@@ -469,23 +467,29 @@ func normalizeUUID(s string) (string, error) {
 // precision is already gone.
 //
 // Errors identify the parameter and invalid value.
-func parseTimestampParam(param any, paramName string) (int64, error) {
+func parseInt64Param(param any, paramName string) (int64, error) {
 	var text string
+	allowPlus := false
 	switch v := param.(type) {
 	case string:
 		text = v
+		allowPlus = true
 	case json.Number:
 		text = v.String()
 	case float64:
 		return 0, fmt.Errorf(
-			"%s decoded as float64, which cannot hold a nanosecond timestamp exactly: %w",
+			"%s decoded as float64, which cannot hold a 64-bit integer exactly: %w",
 			paramName, jsonrpc2.ErrInvalidParams)
 	default:
 		return 0, fmt.Errorf(
 			"%s must be a whole number, as a JSON number or a decimal string, got %T: %w",
 			paramName, param, jsonrpc2.ErrInvalidParams)
 	}
-
+	if !isBase10Integer(text, true, allowPlus) {
+		return 0, fmt.Errorf(
+			"%s must be a whole number, got %q: %w",
+			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
 	parsed, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf(
@@ -495,12 +499,9 @@ func parseTimestampParam(param any, paramName string) (int64, error) {
 	return parsed, nil
 }
 
-// parseOptionalTimestampParam is reserved for nullable time bounds. All other
-// numeric parameters keep parseTimestampParam's strict non-null contract.
-func parseOptionalTimestampParam(param any, paramName string) (*uint64, error) {
-	if param == nil {
-		return nil, nil
-	}
+// parseUint64Param reads an unsigned 64-bit whole number sent either as a JSON
+// string or as a JSON number without losing precision.
+func parseUint64Param(param any, paramName string) (uint64, error) {
 	var text string
 	switch v := param.(type) {
 	case string:
@@ -508,29 +509,47 @@ func parseOptionalTimestampParam(param any, paramName string) (*uint64, error) {
 	case json.Number:
 		text = v.String()
 	case float64:
-		return nil, fmt.Errorf(
-			"%s decoded as float64, which cannot hold a nanosecond timestamp exactly: %w",
+		return 0, fmt.Errorf(
+			"%s decoded as float64, which cannot hold a 64-bit integer exactly: %w",
 			paramName, jsonrpc2.ErrInvalidParams)
 	default:
-		return nil, fmt.Errorf(
+		return 0, fmt.Errorf(
 			"%s must be an unsigned whole number, as a JSON number or a decimal string, got %T: %w",
 			paramName, param, jsonrpc2.ErrInvalidParams)
 	}
-	parsed, err := strconv.ParseUint(text, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf(
+	if !isBase10Integer(text, false, false) {
+		return 0, fmt.Errorf(
 			"%s must be an unsigned whole number, got %q: %w",
 			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
+	parsed, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf(
+			"%s must be an unsigned whole number, got %q: %w",
+			paramName, text, jsonrpc2.ErrInvalidParams)
+	}
+	return parsed, nil
+}
+
+// parseOptionalUint64Param is reserved for nullable unsigned bounds such as
+// time windows. All other numeric parameters keep non-null contracts.
+func parseOptionalUint64Param(param any, paramName string) (*uint64, error) {
+	if param == nil {
+		return nil, nil
+	}
+	parsed, err := parseUint64Param(param, paramName)
+	if err != nil {
+		return nil, err
 	}
 	return &parsed, nil
 }
 
 func parseTimeRange(startParam, endParam any) (store.TimeRange, error) {
-	startTime, err := parseOptionalTimestampParam(startParam, "startTime")
+	startTime, err := parseOptionalUint64Param(startParam, "startTime")
 	if err != nil {
 		return store.TimeRange{}, err
 	}
-	endTime, err := parseOptionalTimestampParam(endParam, "endTime")
+	endTime, err := parseOptionalUint64Param(endParam, "endTime")
 	if err != nil {
 		return store.TimeRange{}, err
 	}
@@ -542,16 +561,14 @@ func parseTimeRange(startParam, endParam any) (store.TimeRange, error) {
 //
 // Every params decode in this file goes through here. Using json.Unmarshal
 // directly would silently reintroduce the float64 rounding that
-// parseTimestampParam exists to avoid.
+// parseInt64Param exists to avoid.
 // DecodeParams unmarshals JSON-RPC parameters using json.Number for precision.
 func DecodeParams(raw json.RawMessage, dst any) error {
 	return decodeParams(raw, dst)
 }
 
 func decodeParams(raw json.RawMessage, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return dec.Decode(dst)
+	return DecodeWire(raw, dst)
 }
 
 func validateNoParams(raw json.RawMessage) error {
