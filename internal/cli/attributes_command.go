@@ -170,7 +170,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 					Kind  string          `json:"kind"`
 					Value json.RawMessage `json:"value"`
 				}
-				if err := json.Unmarshal(value.Value, &tagged); err != nil {
+				if err := decodeExactJSON(value.Value, &tagged); err != nil {
 					return fmt.Errorf("decode attribute value: %w", err)
 				}
 				rows = append(rows, []any{tagged.Value, tagged.Kind, value.Count, strconv.FormatFloat(value.RelativeFrequency*100, 'f', 2, 64) + "%", value.FoundOn})
@@ -271,7 +271,7 @@ func decodeAttributeEntry(row []any, entry any) error {
 	if err != nil {
 		return fmt.Errorf("decode attribute result: %w", err)
 	}
-	if err := json.Unmarshal(raw, entry); err != nil {
+	if err := decodeExactJSON(raw, entry); err != nil {
 		return fmt.Errorf("decode attribute result: %w", err)
 	}
 	return nil

@@ -420,7 +420,7 @@ func maybeWriteEmptyWhereHint(
 			Key string `json:"key"`
 		}
 		raw, err := json.Marshal(row[0])
-		if err != nil || json.Unmarshal(raw, &entry) != nil || entry.Key == "" {
+		if err != nil || decodeExactJSON(raw, &entry) != nil || entry.Key == "" {
 			continue
 		}
 		if !storedKeys[entry.Key] {
@@ -754,7 +754,7 @@ func requestTelemetrySearch(
 	}
 
 	var summaries []json.RawMessage
-	if err := json.Unmarshal(raw, &summaries); err != nil {
+	if err := decodeExactJSON(raw, &summaries); err != nil {
 		return telemetrySearchResult{}, fmt.Errorf("decode viewer %s result: %w", method, err)
 	}
 	truncated := int64(len(summaries)) > query.Limit
@@ -775,9 +775,7 @@ func decodeTelemetryRows(summaries []json.RawMessage, fields []string) ([][]any,
 	rows := make([][]any, len(summaries))
 	for rowIndex, raw := range summaries {
 		var summary map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&summary); err != nil {
+		if err := decodeExactJSON(raw, &summary); err != nil {
 			return nil, err
 		}
 		row := make([]any, len(fields))
@@ -808,7 +806,7 @@ func projectSummaryFields(summaries []json.RawMessage, fields []string) ([]json.
 	projected := make([]json.RawMessage, len(summaries))
 	for index, summary := range summaries {
 		values := make(map[string]json.RawMessage, len(fields))
-		if err := json.Unmarshal(summary, &values); err != nil {
+		if err := decodeExactJSON(summary, &values); err != nil {
 			return nil, fmt.Errorf("decode summary %d: %w", index, err)
 		}
 		var output bytes.Buffer

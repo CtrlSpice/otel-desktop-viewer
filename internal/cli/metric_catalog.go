@@ -251,7 +251,7 @@ func runMetricGroupedAggregate(
 				Aggregate       json.RawMessage `json:"aggregate"`
 				ScalarAggregate json.RawMessage `json:"scalarAggregate"`
 			}
-			if err := json.Unmarshal(rawResults[i], &envelope); err != nil {
+			if err := decodeExactJSON(rawResults[i], &envelope); err != nil {
 				return fmt.Errorf("decode viewer getMetricAggregateView result: %w", err)
 			}
 			if len(envelope.Aggregate) == 0 || len(envelope.ScalarAggregate) == 0 {

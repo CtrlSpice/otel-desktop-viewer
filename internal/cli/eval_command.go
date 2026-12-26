@@ -110,7 +110,7 @@ func runEvalDeleteCommand(cmd *cobra.Command, client *http.Client, endpoint stri
 			return err
 		}
 		var message string
-		if json.Unmarshal(raw, &message) == nil && message != "" {
+		if decodeExactJSON(raw, &message) == nil && message != "" {
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), message)
 			return err
 		}
@@ -138,7 +138,7 @@ func runEvalDeleteCommand(cmd *cobra.Command, client *http.Client, endpoint stri
 		var reply struct {
 			Deleted bool `json:"deleted"`
 		}
-		if err := json.Unmarshal(raw, &reply); err != nil {
+		if err := decodeExactJSON(raw, &reply); err != nil {
 			return fmt.Errorf("decode viewer deleteEvalRun result: %w", err)
 		}
 		outcomes = append(outcomes, deleteOutcome{RunID: runID, Deleted: reply.Deleted})
@@ -193,7 +193,7 @@ func runEvalStepCommand(cmd *cobra.Command, client *http.Client, endpoint, stepR
 			Summaries []json.RawMessage `json:"summaries"`
 			Truncated bool              `json:"truncated"`
 		}
-		if json.Unmarshal(raw, &probe) == nil && probe.Status == "ambiguous" && probe.Truncated {
+		if decodeExactJSON(raw, &probe) == nil && probe.Status == "ambiguous" && probe.Truncated {
 			maybeWriteTruncationNote(cmd, len(probe.Summaries), true)
 		}
 		return nil
@@ -220,7 +220,7 @@ func runEvalStepCommand(cmd *cobra.Command, client *http.Client, endpoint, stepR
 		return err
 	case "ambiguous":
 		var summaries []json.RawMessage
-		if uErr := json.Unmarshal(res.Summaries, &summaries); uErr != nil {
+		if uErr := decodeExactJSON(res.Summaries, &summaries); uErr != nil {
 			return fmt.Errorf("decode step summaries: %w", uErr)
 		}
 		summaryFields := []string{"runID", "runName", "model", "caseID", "resultID", "stepID", "ordinal", "kind", "name", "status", "duration"}

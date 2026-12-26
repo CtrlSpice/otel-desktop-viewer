@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 )
 
 const (
@@ -191,8 +193,7 @@ func isEvalsJSONStreamBounded(ctx context.Context, r io.Reader, maxScanBytes int
 	if n == 3 && bytes.Equal(prefix, []byte{0xef, 0xbb, 0xbf}) {
 		prefix = nil
 	}
-	dec := json.NewDecoder(io.MultiReader(bytes.NewReader(prefix), r))
-	dec.UseNumber()
+	dec := viewerquery.NewExactJSONDecoder(io.MultiReader(bytes.NewReader(prefix), r))
 
 	tok, err := dec.Token()
 	if err != nil {
@@ -548,7 +549,7 @@ func parseEvalImportHTTPResponse(resp *http.Response) (int, []string, error) {
 		var errPayload struct {
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(body, &errPayload) == nil && strings.TrimSpace(errPayload.Message) != "" {
+		if decodeExactJSON(body, &errPayload) == nil && strings.TrimSpace(errPayload.Message) != "" {
 			return 0, []string{strings.TrimSpace(errPayload.Message)}, nil
 		}
 		if txt := strings.TrimSpace(string(body)); txt != "" {
@@ -566,7 +567,7 @@ func parseEvalImportHTTPResponse(resp *http.Response) (int, []string, error) {
 		RejectedResults  *int     `json:"rejectedResults"`
 		Issues           []string `json:"issues"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	if err := decodeExactJSON(body, &parsed); err != nil {
 		return 0, nil, errors.New("invalid Evals import response from viewer")
 	}
 	if parsed.Format == nil || strings.TrimSpace(*parsed.Format) == "" ||
