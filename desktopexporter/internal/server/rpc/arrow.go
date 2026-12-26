@@ -115,6 +115,14 @@ var arrowDispatch = map[string]arrowMethodHandler{
 	"searchTraceSummaries":                  arrowSearchSummaries(spans.SearchArrow),
 	"searchMetricSummaries":                 arrowSearchSummaries(metrics.SearchArrow),
 	"searchLogSummaries":                    arrowSearchSummaries(logs.SearchArrow),
+	"getEvalAttributeDefinitions":           (*Handler).arrowEvalAttributeDefinitions,
+	"searchEvalRunSummaries":                (*Handler).arrowSearchEvalRunSummaries,
+	"getEvalRunView":                        (*Handler).arrowEvalRunView,
+	"getEvalCase":                           (*Handler).arrowEvalCase,
+	"getEvalStep":                           (*Handler).arrowEvalStep,
+	"getEvalDatasetOverview":                (*Handler).arrowEvalDatasetOverview,
+	"getEvalDatasetCaseOutcomes":            (*Handler).arrowEvalDatasetCaseOutcomes,
+	"getEvalStepErrorFacets":                (*Handler).arrowEvalStepErrorFacets,
 }
 
 // ArrowMethods returns the registered /api/data/{method} method names in sorted order.
@@ -129,6 +137,32 @@ func (h *Handler) ReadArrowBytes(ctx context.Context, method string, raw json.Ra
 	if err != nil {
 		return nil, 0, err
 	}
+	return bufferArrowResult(ctx, result)
+}
+
+// ReadArrowDirect runs an Arrow dataset method in-process and buffers the Arrow
+// IPC stream without requiring callers to pre-encode params to JSON.
+func (h *Handler) ReadArrowDirect(ctx context.Context, method string, params any) ([]byte, int64, error) {
+	dispatch, ok := arrowDispatch[method]
+	if !ok {
+		return nil, 0, jsonrpc2.ErrMethodNotFound
+	}
+	paramMethod := method
+	if method == "getSpanLogs" {
+		paramMethod = "getSpan"
+	}
+	normalized, err := normalizeDirectParams(paramMethod, params)
+	if err != nil {
+		return nil, 0, err
+	}
+	result, err := dispatch(h, ctx, normalized)
+	if err != nil {
+		return nil, 0, err
+	}
+	return bufferArrowResult(ctx, result)
+}
+
+func bufferArrowResult(ctx context.Context, result *arrowread.Result) ([]byte, int64, error) {
 	defer result.Close()
 	var buf bytes.Buffer
 	if err := result.Write(ctx, &buf); err != nil {

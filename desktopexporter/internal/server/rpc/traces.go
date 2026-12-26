@@ -18,8 +18,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (h *Handler) searchTraceSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseSearchParams(req.Params)
+func (h *Handler) searchTraceSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseSearchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -28,8 +28,8 @@ func (h *Handler) searchTraceSummaries(ctx context.Context, req *jsonrpc2.Reques
 	})
 }
 
-func (h *Handler) getTraceView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseTraceViewParams(req.Params)
+func (h *Handler) getTraceView(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseTraceViewParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -137,8 +137,8 @@ type compactTraceLog struct {
 	Body      string  `json:"body"`
 }
 
-func (h *Handler) getTraceOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
+func (h *Handler) getTraceOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -320,8 +320,8 @@ type spanFoundResult struct {
 	Logs    json.RawMessage `json:"logs"`
 }
 
-func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := decodePositionalParams(req.Params, 1, 3)
+func (h *Handler) getSpan(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := decodePositionalParams(rawParams, 1, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -415,13 +415,13 @@ func parseSpanIDParam(value any) (string, uint64, error) {
 	return strings.ToLower(text), parsed, nil
 }
 
-func (h *Handler) clearTraces(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	return h.clearSignal(ctx, req, spans.Clear, "Traces cleared successfully")
+func (h *Handler) clearTraces(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	return h.clearSignal(ctx, rawParams, spans.Clear, "Traces cleared successfully")
 }
 
 // deleteSpansByTraceID deletes all spans for one or more traces.
-func (h *Handler) deleteSpansByTraceID(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceIDs, err := parseIDParams(req.Params, ErrInvalidTraceID, normalizeUUID)
+func (h *Handler) deleteSpansByTraceID(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	traceIDs, err := parseIDParams(rawParams, ErrInvalidTraceID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -438,8 +438,8 @@ func (h *Handler) deleteSpansByTraceID(ctx context.Context, req *jsonrpc2.Reques
 	}, nil
 }
 
-func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 
@@ -448,8 +448,8 @@ func (h *Handler) getTraceAttributeDefinitions(ctx context.Context, req *jsonrpc
 	})
 }
 
-func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
+func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -459,8 +459,8 @@ func (h *Handler) getTraceAttributeDefinitionsByTraceID(ctx context.Context, req
 	})
 }
 
-func (h *Handler) getTraceSpanCount(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
+func (h *Handler) getTraceSpanCount(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	traceID, err := parseSingleIDParam(rawParams, ErrInvalidTraceID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}

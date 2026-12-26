@@ -250,8 +250,8 @@ type crossServiceMetricAggregateResponse struct {
 	Truncated              bool                      `json:"truncated"`
 }
 
-func (h *Handler) getCrossServiceMetricAggregate(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseCrossServiceMetricAggregateParams(req.Params)
+func (h *Handler) getCrossServiceMetricAggregate(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseCrossServiceMetricAggregateParams(rawParams)
 	if err != nil {
 		return nil, err
 	}

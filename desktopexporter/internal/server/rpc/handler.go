@@ -108,7 +108,7 @@ func handlerSnapshotRead[T any](ctx context.Context, h *Handler, fn func(tx *sql
 	return result, nil
 }
 
-type rpcMethodHandler func(*Handler, context.Context, *jsonrpc2.Request) (any, error)
+type rpcMethodHandler func(*Handler, context.Context, json.RawMessage) (any, error)
 
 var rpcDispatch = map[string]rpcMethodHandler{
 	"getServiceCount":                       (*Handler).getServiceCount,
@@ -151,6 +151,20 @@ var rpcDispatch = map[string]rpcMethodHandler{
 	"getMetricsOverview":                    (*Handler).getMetricsOverview,
 	"getTraceSpanCount":                     (*Handler).getTraceSpanCount,
 	"query":                                 (*Handler).query,
+	"getEvalAttributeDefinitions":           (*Handler).getEvalAttributeDefinitions,
+	"searchEvalRunSummaries":                (*Handler).searchEvalRunSummaries,
+	"getEvalRunView":                        (*Handler).getEvalRunView,
+	"getEvalCase":                           (*Handler).getEvalCase,
+	"getEvalStep":                           (*Handler).getEvalStep,
+	"getEvalDatasetOverview":                (*Handler).getEvalDatasetOverview,
+	"getEvalDatasetCaseOutcomes":            (*Handler).getEvalDatasetCaseOutcomes,
+	"getEvalStepErrorFacets":                (*Handler).getEvalStepErrorFacets,
+	"addEvalTag":                            (*Handler).addEvalTag,
+	"removeEvalTag":                         (*Handler).removeEvalTag,
+	"setEvalNote":                           (*Handler).setEvalNote,
+	"listEvalTags":                          (*Handler).listEvalTags,
+	"deleteEvalRun":                         (*Handler).deleteEvalRun,
+	"clearEvals":                            (*Handler).clearEvals,
 }
 
 // RPCMethods returns the registered JSON-RPC method names.
@@ -174,12 +188,25 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
-	req.Params = normalized
-	return dispatch(h, ctx, req)
+	return dispatch(h, ctx, normalized)
 }
 
-func (h *Handler) rpcDiscover(_ context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+// CallDirect invokes a registered JSON-RPC method in-process without constructing
+// a jsonrpc2.Request envelope.
+func (h *Handler) CallDirect(ctx context.Context, method string, params any) (any, error) {
+	dispatch, ok := rpcDispatch[method]
+	if !ok {
+		return nil, jsonrpc2.ErrMethodNotFound
+	}
+	normalized, err := normalizeDirectParams(method, params)
+	if err != nil {
+		return nil, err
+	}
+	return dispatch(h, ctx, normalized)
+}
+
+func (h *Handler) rpcDiscover(_ context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, err
 	}
 	if h.discover == nil {
@@ -190,11 +217,11 @@ func (h *Handler) rpcDiscover(_ context.Context, req *jsonrpc2.Request) (any, er
 
 func (h *Handler) clearSignal(
 	ctx context.Context,
-	req *jsonrpc2.Request,
+	rawParams json.RawMessage,
 	clear func(context.Context, *sql.DB) error,
 	successMessage string,
 ) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, err
 	}
 	// Clear removes owning rows and their search catalogue atomically.
@@ -207,8 +234,8 @@ func (h *Handler) clearSignal(
 	return successMessage, nil
 }
 
-func (h *Handler) getStats(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+func (h *Handler) getStats(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, err
 	}
 	retentionCap := h.store.RetentionCap()

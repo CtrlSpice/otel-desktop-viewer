@@ -48,45 +48,6 @@ var (
 	ErrEvalAnnotationTargetNotFound = jsonrpc2.NewError(ErrCodeEvalAnnotationTargetNotFound, "Evaluation annotation target not found")
 )
 
-func init() {
-	MethodParamNames["searchEvalRunSummaries"] = []string{"startTime", "endTime", "query", "datasets", "limit", "sort"}
-	MethodParamNames["getEvalRunView"] = []string{"runID", "query"}
-	MethodParamNames["getEvalCase"] = []string{"runIDs", "caseID"}
-	MethodParamNames["getEvalStep"] = []string{"stepID", "runID", "limit"}
-	MethodParamNames["getEvalDatasetOverview"] = []string{"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"}
-	MethodParamNames["getEvalDatasetCaseOutcomes"] = []string{"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"}
-	MethodParamNames["getEvalStepErrorFacets"] = []string{"runIDs", "datasets", "startTime", "endTime", "query", "limit"}
-	MethodParamNames["addEvalTag"] = []string{"scopeKind", "evaluation", "scopeKey", "tag"}
-	MethodParamNames["removeEvalTag"] = []string{"scopeKind", "evaluation", "scopeKey", "tag"}
-	MethodParamNames["setEvalNote"] = []string{"scopeKind", "evaluation", "scopeKey", "note"}
-	MethodParamNames["listEvalTags"] = []string{"evaluation"}
-	MethodParamNames["deleteEvalRun"] = []string{"runID"}
-
-	rpcDispatch["getEvalAttributeDefinitions"] = (*Handler).getEvalAttributeDefinitions
-	rpcDispatch["searchEvalRunSummaries"] = (*Handler).searchEvalRunSummaries
-	rpcDispatch["getEvalRunView"] = (*Handler).getEvalRunView
-	rpcDispatch["getEvalCase"] = (*Handler).getEvalCase
-	rpcDispatch["getEvalStep"] = (*Handler).getEvalStep
-	rpcDispatch["getEvalDatasetOverview"] = (*Handler).getEvalDatasetOverview
-	rpcDispatch["getEvalDatasetCaseOutcomes"] = (*Handler).getEvalDatasetCaseOutcomes
-	rpcDispatch["getEvalStepErrorFacets"] = (*Handler).getEvalStepErrorFacets
-	rpcDispatch["addEvalTag"] = (*Handler).addEvalTag
-	rpcDispatch["removeEvalTag"] = (*Handler).removeEvalTag
-	rpcDispatch["setEvalNote"] = (*Handler).setEvalNote
-	rpcDispatch["listEvalTags"] = (*Handler).listEvalTags
-	rpcDispatch["deleteEvalRun"] = (*Handler).deleteEvalRun
-	rpcDispatch["clearEvals"] = (*Handler).clearEvals
-
-	arrowDispatch["getEvalAttributeDefinitions"] = (*Handler).arrowEvalAttributeDefinitions
-	arrowDispatch["searchEvalRunSummaries"] = (*Handler).arrowSearchEvalRunSummaries
-	arrowDispatch["getEvalRunView"] = (*Handler).arrowEvalRunView
-	arrowDispatch["getEvalCase"] = (*Handler).arrowEvalCase
-	arrowDispatch["getEvalStep"] = (*Handler).arrowEvalStep
-	arrowDispatch["getEvalDatasetOverview"] = (*Handler).arrowEvalDatasetOverview
-	arrowDispatch["getEvalDatasetCaseOutcomes"] = (*Handler).arrowEvalDatasetCaseOutcomes
-	arrowDispatch["getEvalStepErrorFacets"] = (*Handler).arrowEvalStepErrorFacets
-}
-
 func appendEvalArrowErrors(badRequest, notFound []error) ([]error, []error) {
 	badRequest = append(badRequest,
 		ErrInvalidEvalRunID,
@@ -233,8 +194,8 @@ func (h *Handler) arrowEvalStepErrorFacets(ctx context.Context, params json.RawM
 	})
 }
 
-func (h *Handler) getEvalAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+func (h *Handler) getEvalAttributeDefinitions(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
@@ -391,8 +352,8 @@ func parseGetEvalDatasetCaseOutcomesParams(raw json.RawMessage) (evals.DatasetCa
 	}, nil
 }
 
-func (h *Handler) getEvalDatasetOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	opts, err := parseGetEvalDatasetOverviewParams(req.Params)
+func (h *Handler) getEvalDatasetOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	opts, err := parseGetEvalDatasetOverviewParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -401,8 +362,8 @@ func (h *Handler) getEvalDatasetOverview(ctx context.Context, req *jsonrpc2.Requ
 	})
 }
 
-func (h *Handler) getEvalDatasetCaseOutcomes(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	opts, err := parseGetEvalDatasetCaseOutcomesParams(req.Params)
+func (h *Handler) getEvalDatasetCaseOutcomes(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	opts, err := parseGetEvalDatasetCaseOutcomesParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -467,8 +428,8 @@ func parseGetEvalStepErrorFacetsParams(raw json.RawMessage) (evals.StepErrorFace
 	}, nil
 }
 
-func (h *Handler) getEvalStepErrorFacets(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	opts, err := parseGetEvalStepErrorFacetsParams(req.Params)
+func (h *Handler) getEvalStepErrorFacets(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	opts, err := parseGetEvalStepErrorFacetsParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -477,8 +438,8 @@ func (h *Handler) getEvalStepErrorFacets(ctx context.Context, req *jsonrpc2.Requ
 	})
 }
 
-func (h *Handler) searchEvalRunSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	opts, err := parseSearchEvalRunSummariesParams(req.Params)
+func (h *Handler) searchEvalRunSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	opts, err := parseSearchEvalRunSummariesParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -503,8 +464,8 @@ func parseGetEvalRunViewParams(raw json.RawMessage) (string, any, error) {
 	return runID, query, nil
 }
 
-func (h *Handler) getEvalRunView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	runID, query, err := parseGetEvalRunViewParams(req.Params)
+func (h *Handler) getEvalRunView(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	runID, query, err := parseGetEvalRunViewParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -538,8 +499,8 @@ func parseGetEvalCaseParams(raw json.RawMessage) ([]string, string, error) {
 	return runIDs, rawCaseID, nil
 }
 
-func (h *Handler) getEvalCase(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	runIDs, caseID, err := parseGetEvalCaseParams(req.Params)
+func (h *Handler) getEvalCase(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	runIDs, caseID, err := parseGetEvalCaseParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -602,8 +563,8 @@ type evalStepFoundResult struct {
 	Step   json.RawMessage `json:"step"`
 }
 
-func (h *Handler) getEvalStep(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseGetEvalStepParams(req.Params)
+func (h *Handler) getEvalStep(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseGetEvalStepParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -685,8 +646,8 @@ func parseEvalAnnotationWriteParams(raw json.RawMessage) (scopeKind, evaluation,
 	return scopeKind, evaluation, scopeKey, value, nil
 }
 
-func (h *Handler) addEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(req.Params)
+func (h *Handler) addEvalTag(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -706,8 +667,8 @@ func (h *Handler) addEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, e
 	return out, nil
 }
 
-func (h *Handler) removeEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(req.Params)
+func (h *Handler) removeEvalTag(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -727,8 +688,8 @@ func (h *Handler) removeEvalTag(ctx context.Context, req *jsonrpc2.Request) (any
 	return out, nil
 }
 
-func (h *Handler) setEvalNote(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	scopeKind, evaluation, scopeKey, note, err := parseEvalAnnotationWriteParams(req.Params)
+func (h *Handler) setEvalNote(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	scopeKind, evaluation, scopeKey, note, err := parseEvalAnnotationWriteParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -748,8 +709,8 @@ func (h *Handler) setEvalNote(ctx context.Context, req *jsonrpc2.Request) (any, 
 	return out, nil
 }
 
-func (h *Handler) listEvalTags(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := decodePositionalParams(req.Params, 0, 1)
+func (h *Handler) listEvalTags(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := decodePositionalParams(rawParams, 0, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -766,8 +727,8 @@ func (h *Handler) listEvalTags(ctx context.Context, req *jsonrpc2.Request) (any,
 	})
 }
 
-func (h *Handler) deleteEvalRun(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	runID, err := parseSingleIDParam(req.Params, ErrInvalidEvalRunID, normalizeUUID)
+func (h *Handler) deleteEvalRun(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	runID, err := parseSingleIDParam(rawParams, ErrInvalidEvalRunID, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -778,9 +739,9 @@ func (h *Handler) deleteEvalRun(ctx context.Context, req *jsonrpc2.Request) (any
 	return map[string]bool{"deleted": deleted}, nil
 }
 
-func (h *Handler) clearEvals(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+func (h *Handler) clearEvals(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
-	return h.clearSignal(ctx, req, evals.Clear, "Evals cleared successfully")
+	return h.clearSignal(ctx, rawParams, evals.Clear, "Evals cleared successfully")
 }

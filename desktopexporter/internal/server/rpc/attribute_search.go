@@ -16,8 +16,8 @@ import (
 )
 
 // searchAttributeMatches finds keys/owners first and values only after selection.
-func (h *Handler) searchAttributeMatches(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := parseAttributeMatchParams(req.Params)
+func (h *Handler) searchAttributeMatches(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := parseAttributeMatchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -99,8 +99,8 @@ func parseAttributeMatchParams(raw json.RawMessage) (*searchindex.DiscoveryOptio
 	return options, nil
 }
 
-func (h *Handler) getFieldValueCompletions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseFieldValuesParams(req.Params)
+func (h *Handler) getFieldValueCompletions(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseFieldValuesParams(rawParams)
 	if err != nil {
 		return nil, err
 	}

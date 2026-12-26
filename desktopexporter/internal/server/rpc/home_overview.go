@@ -213,8 +213,8 @@ func homeOverviewSearchSources(options homeOverviewOptions) (string, []any, erro
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getHomeOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeHomeOverviewOptions(req.Params)
+func (h *Handler) getHomeOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeHomeOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}

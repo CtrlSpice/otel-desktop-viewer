@@ -239,6 +239,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": apiResponse("Stored record ID, or null if no match exists.", "application/json", map[string]any{"type": []string{"object", "null"}, "required": []string{"id"}, "properties": map[string]any{"id": text, "spanId": text}}),
 			"400": apiResponse("Invalid target or unsupported signal.", "text/plain", text),
+			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
 			"413": apiResponse("Target exceeds 20 MiB.", "text/plain", text),
 			"500": apiResponse("Lookup failed.", "text/plain", text),
 		},

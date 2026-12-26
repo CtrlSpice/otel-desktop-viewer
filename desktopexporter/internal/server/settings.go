@@ -23,15 +23,15 @@ type SettingsManager interface {
 	Update(ctx context.Context, next settings.FileValues) (settings.Snapshot, error)
 }
 
-func (s *Server) getSettingsHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveGetSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.settings == nil {
+	if s.host.settings == nil {
 		http.Error(w, "Settings management is not available", http.StatusServiceUnavailable)
 		return
 	}
-	snapshot, err := s.settings.Get(r.Context())
+	snapshot, err := s.host.settings.Get(r.Context())
 	if err != nil {
-		writeSettingsReadError(r.Context(), w, s.logger, err)
+		writeSettingsReadError(r.Context(), w, s.host.logger, err)
 		return
 	}
 	if snapshot.RestartRequiredFields == nil {
@@ -40,13 +40,9 @@ func (s *Server) getSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snapshot)
 }
 
-func (s *Server) putSettingsHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) servePutSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !isAllowedRPCOrigin(r) {
-		http.Error(w, "Forbidden: cross-origin request", http.StatusForbidden)
-		return
-	}
-	if s.settings == nil {
+	if s.host.settings == nil {
 		http.Error(w, "Settings management is not available", http.StatusServiceUnavailable)
 		return
 	}
@@ -54,9 +50,9 @@ func (s *Server) putSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSONObject(w, r, &payload) {
 		return
 	}
-	snapshot, err := s.settings.Update(r.Context(), payload)
+	snapshot, err := s.host.settings.Update(r.Context(), payload)
 	if err != nil {
-		writeSettingsWriteError(r.Context(), w, s.logger, err)
+		writeSettingsWriteError(r.Context(), w, s.host.logger, err)
 		return
 	}
 	if snapshot.RestartRequiredFields == nil {

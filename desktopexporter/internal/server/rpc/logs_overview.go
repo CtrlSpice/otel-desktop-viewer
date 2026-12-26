@@ -129,8 +129,8 @@ func logsOverviewSearchSource(options logsOverviewOptions) (string, []any, error
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getLogsOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeLogsOverviewOptions(req.Params)
+func (h *Handler) getLogsOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeLogsOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}

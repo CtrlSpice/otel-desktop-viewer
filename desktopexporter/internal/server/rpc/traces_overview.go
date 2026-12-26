@@ -126,8 +126,8 @@ func tracesOverviewSearchSources(options tracesOverviewOptions) (string, []any, 
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getTracesOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeTracesOverviewOptions(req.Params)
+func (h *Handler) getTracesOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeTracesOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}

@@ -75,6 +75,18 @@ var MethodParamNames = map[string][]string{
 	"getTraceSpanCount":                     {"traceId"},
 	"deleteMetric":                          {"metricRef"},
 	"query":                                 {"sql", "limit"},
+	"searchEvalRunSummaries":                {"startTime", "endTime", "query", "datasets", "limit", "sort"},
+	"getEvalRunView":                        {"runID", "query"},
+	"getEvalCase":                           {"runIDs", "caseID"},
+	"getEvalStep":                           {"stepID", "runID", "limit"},
+	"getEvalDatasetOverview":                {"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"},
+	"getEvalDatasetCaseOutcomes":            {"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"},
+	"getEvalStepErrorFacets":                {"runIDs", "datasets", "startTime", "endTime", "query", "limit"},
+	"addEvalTag":                            {"scopeKind", "evaluation", "scopeKey", "tag"},
+	"removeEvalTag":                         {"scopeKind", "evaluation", "scopeKey", "tag"},
+	"setEvalNote":                           {"scopeKind", "evaluation", "scopeKey", "note"},
+	"listEvalTags":                          {"evaluation"},
+	"deleteEvalRun":                         {"runID"},
 }
 
 // normalizeParams rewrites object-form params into the positional array form.
@@ -154,6 +166,72 @@ func normalizeParams(method string, raw json.RawMessage) (json.RawMessage, error
 		return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInternal, err)
 	}
 	return out, nil
+}
+
+// normalizeDirectParams converts in-process Go params into positional JSON
+// params matching normalizeParams semantics without unnecessary double-encoding.
+func normalizeDirectParams(method string, params any) (json.RawMessage, error) {
+	switch v := params.(type) {
+	case nil:
+		return json.RawMessage("[]"), nil
+	case json.RawMessage:
+		return normalizeParams(method, v)
+	case []any:
+		if len(v) == 0 {
+			return json.RawMessage("[]"), nil
+		}
+		out, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return out, nil
+	case map[string]any:
+		if len(v) == 0 {
+			return json.RawMessage("[]"), nil
+		}
+		names, ok := MethodParamNames[method]
+		if !ok {
+			return nil, fmt.Errorf(
+				"%s does not accept named parameters: %w", method, jsonrpc2.ErrInvalidParams)
+		}
+		index := make(map[string]int, len(names))
+		for i, n := range names {
+			index[n] = i
+		}
+		highest := -1
+		positional := make([]any, len(names))
+		var unknown []string
+		for name, value := range v {
+			i, ok := index[name]
+			if !ok {
+				unknown = append(unknown, name)
+				continue
+			}
+			positional[i] = value
+			if i > highest {
+				highest = i
+			}
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return nil, fmt.Errorf(
+				"%s has no parameter %s; it takes %s: %w",
+				method, strings.Join(quoteAll(unknown), ", "),
+				strings.Join(quoteAll(names), ", "), jsonrpc2.ErrInvalidParams)
+		}
+		positional = positional[:highest+1]
+		out, err := json.Marshal(positional)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return out, nil
+	default:
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, fmt.Errorf("params: %w: %w", jsonrpc2.ErrInvalidParams, err)
+		}
+		return normalizeParams(method, raw)
+	}
 }
 
 func quoteAll(in []string) []string {

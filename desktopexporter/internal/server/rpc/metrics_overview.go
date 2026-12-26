@@ -134,8 +134,8 @@ func metricsOverviewSearchSource(options metricsOverviewOptions) (string, []any,
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getMetricsOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeMetricsOverviewOptions(req.Params)
+func (h *Handler) getMetricsOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeMetricsOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}

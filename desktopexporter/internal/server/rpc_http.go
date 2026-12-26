@@ -17,13 +17,9 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (s *Server) rpcHandler(writer http.ResponseWriter, request *http.Request) {
-	if !isAllowedRPCOrigin(request) {
-		http.Error(writer, "Forbidden: cross-origin RPC request", http.StatusForbidden)
-		return
-	}
+func (s *HTTPServer) serveRPC(writer http.ResponseWriter, request *http.Request) {
 	requestCtx := (propagation.TraceContext{}).Extract(request.Context(), propagation.HeaderCarrier(request.Header))
-	ctx, endRPC := s.tel.RPCRequest(requestCtx)
+	ctx, endRPC := s.host.tel.RPCRequest(requestCtx)
 	var method string
 	var responseBytes int
 	var rpcError error
@@ -62,7 +58,7 @@ func (s *Server) rpcHandler(writer http.ResponseWriter, request *http.Request) {
 	// separately measured encoding step.
 	method = rpcRequest.Method
 
-	result, err := s.jsonrpcHandler.Handle(ctx, rpcRequest)
+	result, err := s.host.rpcHandler.Handle(ctx, rpcRequest)
 	if err != nil {
 		rpcError = err
 		responseBytes = s.sendJSONRPCResponse(ctx, writer, rawID, nil, err)
@@ -259,17 +255,17 @@ func attachResponseID(encoded []byte, rawID json.RawMessage) ([]byte, error) {
 // bytes, which the caller records on the RPC span. Returns 0 when the response
 // could not be produced. ctx carries the RPC span, so the encode child span
 // hangs off the call it belongs to.
-func (s *Server) sendJSONRPCResponse(ctx context.Context, writer http.ResponseWriter, rawID json.RawMessage, result any, rpcError error) int {
+func (s *HTTPServer) sendJSONRPCResponse(ctx context.Context, writer http.ResponseWriter, rawID json.RawMessage, result any, rpcError error) int {
 	response, err := jsonrpc2.NewResponse(jsonrpc2.ID{}, result, rpcError)
 	if err != nil {
-		s.logger.Error("creating JSON-RPC response", zap.Error(err))
+		s.host.logger.Error("creating JSON-RPC response", zap.Error(err))
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 		return 0
 	}
 
 	// DuckDB query time includes JSON construction, so only EncodeMessage is
 	// measured separately.
-	endEncode := s.tel.RPCEncode(ctx)
+	endEncode := s.host.tel.RPCEncode(ctx)
 	bytes, err := jsonrpc2.EncodeMessage(response)
 	if err == nil {
 		id := rawID
@@ -282,7 +278,7 @@ func (s *Server) sendJSONRPCResponse(ctx context.Context, writer http.ResponseWr
 	}
 	endEncode(err)
 	if err != nil {
-		s.logger.Error("encoding JSON-RPC response", zap.Error(err))
+		s.host.logger.Error("encoding JSON-RPC response", zap.Error(err))
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 		return 0
 	}

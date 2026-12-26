@@ -168,7 +168,7 @@ The frontend and CLI query the store through the HTTP server.
 [`server.go`](../desktopexporter/internal/server/server.go) handles construction,
 lifecycle and route registration.
 [`rpc_http.go`](../desktopexporter/internal/server/rpc_http.go) handles JSON-RPC
-over HTTP, [`static.go`](../desktopexporter/internal/server/static.go) serves
+over HTTP, [`frontend.go`](../desktopexporter/internal/server/frontend.go) serves
 frontend files and the client-side route fallback, and
 [`export.go`](../desktopexporter/internal/server/export.go) serves OTLP JSON
 downloads.

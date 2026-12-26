@@ -50,8 +50,8 @@ type discoveryQueries struct {
 	Metrics json.RawMessage `json:"metrics"`
 }
 
-func (h *Handler) discoverTelemetry(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeDiscoveryOptions(req.Params)
+func (h *Handler) discoverTelemetry(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeDiscoveryOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -78,8 +78,8 @@ type discoveryPlan struct {
 	args      []any
 }
 
-func (h *Handler) getServiceLabels(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	ref, err := parseSingleIDParam(req.Params, jsonrpc2.ErrInvalidParams, discovery.NormalizeServiceRef)
+func (h *Handler) getServiceLabels(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	ref, err := parseSingleIDParam(rawParams, jsonrpc2.ErrInvalidParams, discovery.NormalizeServiceRef)
 	if err != nil {
 		return nil, err
 	}
@@ -93,8 +93,8 @@ func (h *Handler) getServiceLabels(ctx context.Context, req *jsonrpc2.Request) (
 	})
 }
 
-func (h *Handler) getServiceCount(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+func (h *Handler) getServiceCount(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, err
 	}
 	return handlerRead(ctx, h, func(db *sql.DB) (int64, error) {
