@@ -1,0 +1,95 @@
+namespace redaction
+
+priv fn bench_policy() -> Option<Policy> {
+    match try Policy.default() {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+priv fn make_clean_flat_map() -> UnredactedMap {
+    let mb: RawMapBuilder = RawMapBuilder.with_capacity(8)
+    mb.put_str("http.request.method", "POST")
+    mb.put_str("url.path", "/v1/traces")
+    mb.put_str("server.address", "127.0.0.1")
+    mb.put_int("server.port", 4318)
+    mb.put_int("http.response.status_code", 200)
+    mb.put_str("gen_ai.system", "openai")
+    mb.put_int("gen_ai.usage.input_tokens", 512)
+    mb.put_str("service.version", "1.4.0")
+    mb.build()
+}
+
+priv fn make_secret_flat_map() -> UnredactedMap {
+    let mb: RawMapBuilder = RawMapBuilder.with_capacity(8)
+    mb.put_str("http.request.method", "POST")
+    mb.put_str("authorization", "Bearer secret-header-token-value")
+    mb.put_str("openaiApiKey", "sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+    mb.put_str("db.url", "postgres://admin:super-secret@db.internal:5432/app")
+    mb.put_str("note", "jwt=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.sig1234567890")
+    mb.put_int("gen_ai.usage.input_tokens", 512)
+    mb.put_str("aws_key", "AKIAIOSFODNN7EXAMPLE")
+    mb.put_str("service.version", "1.4.0")
+    mb.build()
+}
+
+priv fn make_span_batch(spans_count: u64) -> UnredactedTraces {
+    let res_attrs: RawMapBuilder = RawMapBuilder.with_capacity(2)
+    res_attrs.put_str("service.name", "desktop-exporter")
+    res_attrs.put_str("deployment.environment", "local")
+    let scope_attrs: RawMapBuilder = RawMapBuilder.with_capacity(1)
+    scope_attrs.put_str("otel.scope.name", "otel-bench")
+    let ss_b: RawScopeSpansBuilder = RawScopeSpansBuilder.new(
+        RawScope.new("otel-bench", "1.0.0", scope_attrs.into_raw()),
+    )
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000000000000)
+    for i in 0..spans_count {
+        let sa: RawMapBuilder = RawMapBuilder.with_capacity(4)
+        sa.put_str("http.request.method", "GET")
+        sa.put_str("url.path", "/api/spans")
+        sa.put_int("span.index", i.to_i64())
+        sa.put_str("note", "clean request completed")
+        let sp: RawSpanBuilder = RawSpanBuilder.new("HTTP GET")
+        sp.set_times(ts, ts)
+        sp.with_attributes(sa.into_raw())
+        sp.set_status(1, "ok")
+        ss_b.push_span(sp.build())
+    }
+    let rs_b: RawResourceSpansBuilder = RawResourceSpansBuilder.new(
+        RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+    tb.build()
+}
+
+pub fn bench_redact_clean_flat_map(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let rm: RedactedMap = p.redact_map(make_clean_flat_map())
+        acc = acc.wrapping_add(rm.len())
+    }
+    acc
+}
+
+pub fn bench_redact_secret_flat_map(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let rm: RedactedMap = p.redact_map(make_secret_flat_map())
+        acc = acc.wrapping_add(rm.len())
+    }
+    acc
+}
+
+pub fn bench_redact_span_batch(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let rt: RedactedTraces = p.redact_traces(make_span_batch(16))
+        acc = acc.wrapping_add(rt.resource_spans_len())
+    }
+    acc
+}

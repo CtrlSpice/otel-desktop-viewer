@@ -1,0 +1,772 @@
+namespace duckdb_sys
+
+priv extern service RawDuckDb {
+    fn last_error(mut out: [u8]) -> u64 = "duckdb_shim_last_error"
+
+    fn open(path: std.ffi.CStr) -> u64 = "duckdb_shim_open"
+    fn close(db: u64) = "duckdb_shim_close"
+    fn connect(db: u64) -> u64 = "duckdb_shim_connect"
+    fn disconnect(conn: u64) = "duckdb_shim_disconnect"
+
+    fn exec(conn: u64, sql: std.ffi.CStr) -> i32 = "duckdb_shim_exec"
+    fn query(conn: u64, sql: std.ffi.CStr) -> u64 = "duckdb_shim_query"
+
+    fn res_destroy(res: u64) = "duckdb_shim_res_destroy"
+    fn res_row_count(res: u64) -> u64 = "duckdb_shim_res_row_count"
+    fn res_col_count(res: u64) -> u64 = "duckdb_shim_res_col_count"
+    fn res_is_null(res: u64, col: u64, row: u64) -> i32 = "duckdb_shim_res_is_null"
+    fn res_get_varchar(res: u64, col: u64, row: u64, mut out: [u8]) -> u64 = "duckdb_shim_res_get_varchar"
+    fn res_get_i64(res: u64, col: u64, row: u64) -> i64 = "duckdb_shim_res_get_i64"
+    fn res_get_u64(res: u64, col: u64, row: u64) -> u64 = "duckdb_shim_res_get_u64"
+    fn res_get_f64(res: u64, col: u64, row: u64) -> f64 = "duckdb_shim_res_get_f64"
+    fn res_get_bool(res: u64, col: u64, row: u64) -> i32 = "duckdb_shim_res_get_bool"
+
+    fn prepare(conn: u64, sql: std.ffi.CStr) -> u64 = "duckdb_shim_prepare"
+    fn stmt_destroy(stmt: u64) = "duckdb_shim_stmt_destroy"
+    fn stmt_clear_bindings(stmt: u64) -> i32 = "duckdb_shim_stmt_clear_bindings"
+    fn bind_null(stmt: u64, idx: u64) -> i32 = "duckdb_shim_bind_null"
+    fn bind_bool(stmt: u64, idx: u64, val: i32) -> i32 = "duckdb_shim_bind_bool"
+    fn bind_u8(stmt: u64, idx: u64, val: u8) -> i32 = "duckdb_shim_bind_u8"
+    fn bind_i32(stmt: u64, idx: u64, val: i32) -> i32 = "duckdb_shim_bind_i32"
+    fn bind_u32(stmt: u64, idx: u64, val: u32) -> i32 = "duckdb_shim_bind_u32"
+    fn bind_i64(stmt: u64, idx: u64, val: i64) -> i32 = "duckdb_shim_bind_i64"
+    fn bind_u64(stmt: u64, idx: u64, val: u64) -> i32 = "duckdb_shim_bind_u64"
+    fn bind_f64(stmt: u64, idx: u64, val: f64) -> i32 = "duckdb_shim_bind_f64"
+    fn bind_varchar(stmt: u64, idx: u64, data: [u8]) -> i32 = "duckdb_shim_bind_varchar"
+    fn bind_blob(stmt: u64, idx: u64, data: [u8]) -> i32 = "duckdb_shim_bind_blob"
+    fn stmt_exec(stmt: u64) -> i32 = "duckdb_shim_stmt_exec"
+    fn stmt_query(stmt: u64) -> u64 = "duckdb_shim_stmt_query"
+
+    fn appender_create_query(
+        conn: u64
+        sql: std.ffi.CStr
+        col_types: [u8]
+        table_name: std.ffi.CStr
+        col_names_csv: std.ffi.CStr
+    ) -> u64 = "duckdb_shim_appender_create_query"
+    fn appender_create(
+        conn: u64
+        schema: std.ffi.CStr
+        table: std.ffi.CStr
+    ) -> u64 = "duckdb_shim_appender_create"
+    fn append_begin_row(app: u64) -> i32 = "duckdb_shim_append_begin_row"
+    fn append_end_row(app: u64) -> i32 = "duckdb_shim_append_end_row"
+    fn append_null(app: u64) -> i32 = "duckdb_shim_append_null"
+    fn append_bool(app: u64, val: i32) -> i32 = "duckdb_shim_append_bool"
+    fn append_u8(app: u64, val: u8) -> i32 = "duckdb_shim_append_u8"
+    fn append_i32(app: u64, val: i32) -> i32 = "duckdb_shim_append_i32"
+    fn append_u32(app: u64, val: u32) -> i32 = "duckdb_shim_append_u32"
+    fn append_i64(app: u64, val: i64) -> i32 = "duckdb_shim_append_i64"
+    fn append_u64(app: u64, val: u64) -> i32 = "duckdb_shim_append_u64"
+    fn append_f64(app: u64, val: f64) -> i32 = "duckdb_shim_append_f64"
+    fn append_varchar(app: u64, data: [u8]) -> i32 = "duckdb_shim_append_varchar"
+    fn append_blob(app: u64, data: [u8]) -> i32 = "duckdb_shim_append_blob"
+    fn append_u64_list(app: u64, vals: [u64]) -> i32 = "duckdb_shim_append_u64_list"
+    fn append_f64_list(app: u64, vals: [f64]) -> i32 = "duckdb_shim_append_f64_list"
+    fn appender_flush(app: u64) -> i32 = "duckdb_shim_appender_flush"
+    fn appender_close(app: u64) -> i32 = "duckdb_shim_appender_close"
+}
+
+@derive(Eq, Show)
+pub struct DbError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColType {
+    Bool
+    UTinyInt
+    Int32
+    UInt32
+    Int64
+    UInt64
+    Double
+    Varchar
+    Blob
+    ListUBigInt
+    ListDouble
+}
+
+priv fn col_type_code(t: ColType) -> u8 {
+    match t {
+        .Bool => 1
+        .UTinyInt => 2
+        .Int32 => 3
+        .UInt32 => 4
+        .Int64 => 5
+        .UInt64 => 6
+        .Double => 7
+        .Varchar => 8
+        .Blob => 9
+        .ListUBigInt => 10
+        .ListDouble => 11
+    }
+}
+
+priv fn validate_col_names(col_names: [str], col_types_len: u64) fails { DbError } {
+    if col_names.len() == 0 {
+        return
+    }
+    if col_names.len() != col_types_len {
+        fail DbError { message: "col_names length must be 0 or match col_types length" }
+    }
+    for name in col_names {
+        let bytes = std.bytes.of_str(name)
+        for b in bytes.view_of() {
+            if b == 44u8 {
+                fail DbError { message: "appender column name must not contain ','" }
+            }
+            if b == 0u8 {
+                fail DbError { message: "appender column name must not contain NUL byte" }
+            }
+        }
+    }
+}
+
+priv fn last_error() -> DbError needs { RawDuckDb } {
+    let buf = Vec.filled(512u64, 0u8)
+    let needed = RawDuckDb.last_error(mut buf.items.slice_mut(0, 512))
+    if needed == 0 {
+        return DbError { message: "unknown DuckDB error" }
+    }
+    if needed <= 512 {
+        let msg = std.text.from_utf8_slice(buf.view_of()[0..needed]) catch {
+            std.Malformed { .. } => "DuckDB error (invalid UTF-8)"
+        }
+        return DbError { message: msg }
+    }
+    let full = Vec.filled(needed, 0u8)
+    let got = RawDuckDb.last_error(mut full.items.slice_mut(0, needed))
+    let take = std.num.min(got, needed)
+    let msg = std.text.from_utf8_slice(full.view_of()[0..take]) catch {
+        std.Malformed { .. } => "DuckDB error (invalid UTF-8)"
+    }
+    DbError { message: msg }
+}
+
+priv fn check_rc(rc: i32) needs { RawDuckDb } fails { DbError } {
+    if rc != 0 {
+        fail last_error()
+    }
+}
+
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { DbError } {
+    std.ffi.CStr.from_str(s) catch {
+        std.Malformed { .. } => fail DbError { message: "string contains interior NUL byte" }
+    }
+}
+
+pub linear struct Database {
+    priv raw: u64
+}
+
+pub linear struct ResultSet {
+    priv raw: u64
+}
+
+pub linear struct Statement {
+    priv raw: u64
+}
+
+pub linear struct Appender {
+    priv raw: u64
+}
+
+pub linear struct Connection {
+    priv raw: u64
+}
+
+pub service DuckDb {
+    fn open(path: str) -> Database fails { DbError }
+    fn close(move db: Database)
+    fn connect(db: Database) -> Connection fails { DbError }
+    fn disconnect(move conn: Connection)
+
+    fn exec(conn: Connection, sql: str) fails { DbError }
+    fn query(conn: Connection, sql: str) -> ResultSet fails { DbError }
+
+    fn res_destroy(move res: ResultSet)
+    fn res_row_count(res: ResultSet) -> u64
+    fn res_col_count(res: ResultSet) -> u64
+    fn res_is_null(res: ResultSet, col: u64, row: u64) -> bool
+    fn res_get_str(res: ResultSet, col: u64, row: u64) -> str fails { DbError }
+    fn res_get_i64(res: ResultSet, col: u64, row: u64) -> i64
+    fn res_get_u64(res: ResultSet, col: u64, row: u64) -> u64
+    fn res_get_f64(res: ResultSet, col: u64, row: u64) -> f64
+    fn res_get_bool(res: ResultSet, col: u64, row: u64) -> bool
+
+    fn prepare(conn: Connection, sql: str) -> Statement fails { DbError }
+    fn stmt_destroy(move stmt: Statement)
+    fn stmt_clear_bindings(stmt: Statement) fails { DbError }
+    fn bind_null(stmt: Statement, idx: u64) fails { DbError }
+    fn bind_bool(stmt: Statement, idx: u64, val: bool) fails { DbError }
+    fn bind_u8(stmt: Statement, idx: u64, val: u8) fails { DbError }
+    fn bind_i32(stmt: Statement, idx: u64, val: i32) fails { DbError }
+    fn bind_u32(stmt: Statement, idx: u64, val: u32) fails { DbError }
+    fn bind_i64(stmt: Statement, idx: u64, val: i64) fails { DbError }
+    fn bind_u64(stmt: Statement, idx: u64, val: u64) fails { DbError }
+    fn bind_f64(stmt: Statement, idx: u64, val: f64) fails { DbError }
+    fn bind_str(stmt: Statement, idx: u64, val: str) fails { DbError }
+    fn bind_blob(stmt: Statement, idx: u64, data: [u8]) fails { DbError }
+    fn stmt_exec(stmt: Statement) fails { DbError }
+    fn stmt_query(stmt: Statement) -> ResultSet fails { DbError }
+
+    fn appender_create_query(
+        conn: Connection
+        sql: str
+        col_types: [ColType]
+        table_name: str
+        col_names: [str]
+    ) -> Appender fails { DbError }
+    fn appender_create(
+        conn: Connection
+        schema: str
+        table: str
+    ) -> Appender fails { DbError }
+    fn append_begin_row(app: Appender) fails { DbError }
+    fn append_end_row(app: Appender) fails { DbError }
+    fn append_null(app: Appender) fails { DbError }
+    fn append_bool(app: Appender, val: bool) fails { DbError }
+    fn append_u8(app: Appender, val: u8) fails { DbError }
+    fn append_i32(app: Appender, val: i32) fails { DbError }
+    fn append_u32(app: Appender, val: u32) fails { DbError }
+    fn append_i64(app: Appender, val: i64) fails { DbError }
+    fn append_u64(app: Appender, val: u64) fails { DbError }
+    fn append_f64(app: Appender, val: f64) fails { DbError }
+    fn append_str(app: Appender, val: str) fails { DbError }
+    fn append_blob(app: Appender, data: [u8]) fails { DbError }
+    fn append_u64_list(app: Appender, vals: [u64]) fails { DbError }
+    fn append_f64_list(app: Appender, vals: [f64]) fails { DbError }
+    fn appender_flush(app: Appender) fails { DbError }
+    fn appender_close(move app: Appender) fails { DbError }
+    fn appender_close_quiet(move app: Appender)
+}
+
+pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
+    fn open(path: str) -> Database fails { DbError } {
+        let h = if path == ":memory:" {
+            RawDuckDb.open(c":memory:")
+        } else {
+            provide { std.mem.Arena } {
+                let c_path = to_cstr(path)?
+                RawDuckDb.open(c_path)
+            }
+        }
+        if h == 0 {
+            fail last_error()
+        }
+        Database { raw: h }
+    }
+
+    fn close(move db: Database) {
+        let Database { raw } = db
+        RawDuckDb.close(raw)
+    }
+
+    fn connect(db: Database) -> Connection fails { DbError } {
+        let h = RawDuckDb.connect(db.raw)
+        if h == 0 {
+            fail last_error()
+        }
+        Connection { raw: h }
+    }
+
+    fn disconnect(move conn: Connection) {
+        let Connection { raw } = conn
+        RawDuckDb.disconnect(raw)
+    }
+
+    fn exec(conn: Connection, sql: str) fails { DbError } {
+        let rc = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.exec(conn.raw, c_sql)
+        }
+        check_rc(rc)?
+    }
+
+    fn query(conn: Connection, sql: str) -> ResultSet fails { DbError } {
+        let h = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.query(conn.raw, c_sql)
+        }
+        if h == 0 {
+            fail last_error()
+        }
+        ResultSet { raw: h }
+    }
+
+    fn res_destroy(move res: ResultSet) {
+        let ResultSet { raw } = res
+        RawDuckDb.res_destroy(raw)
+    }
+
+    fn res_row_count(res: ResultSet) -> u64 {
+        RawDuckDb.res_row_count(res.raw)
+    }
+
+    fn res_col_count(res: ResultSet) -> u64 {
+        RawDuckDb.res_col_count(res.raw)
+    }
+
+    fn res_is_null(res: ResultSet, col: u64, row: u64) -> bool {
+        RawDuckDb.res_is_null(res.raw, col, row) != 0
+    }
+
+    fn res_get_str(res: ResultSet, col: u64, row: u64) -> str fails { DbError } {
+        let buf = Vec.filled(256u64, 0u8)
+        let needed = RawDuckDb.res_get_varchar(res.raw, col, row, mut buf.items.slice_mut(0, 256))
+        if needed == 0 {
+            return ""
+        }
+        if needed <= 256 {
+            return std.text.from_utf8_slice(buf.view_of()[0..needed]) catch {
+                std.Malformed { .. } => fail DbError { message: "result string is not valid UTF-8" }
+            }
+        }
+        let full = Vec.filled(needed, 0u8)
+        let got = RawDuckDb.res_get_varchar(res.raw, col, row, mut full.items.slice_mut(0, needed))
+        let take = std.num.min(got, needed)
+        std.text.from_utf8_slice(full.view_of()[0..take]) catch {
+            std.Malformed { .. } => fail DbError { message: "result string is not valid UTF-8" }
+        }
+    }
+
+    fn res_get_i64(res: ResultSet, col: u64, row: u64) -> i64 {
+        RawDuckDb.res_get_i64(res.raw, col, row)
+    }
+
+    fn res_get_u64(res: ResultSet, col: u64, row: u64) -> u64 {
+        RawDuckDb.res_get_u64(res.raw, col, row)
+    }
+
+    fn res_get_f64(res: ResultSet, col: u64, row: u64) -> f64 {
+        RawDuckDb.res_get_f64(res.raw, col, row)
+    }
+
+    fn res_get_bool(res: ResultSet, col: u64, row: u64) -> bool {
+        RawDuckDb.res_get_bool(res.raw, col, row) != 0
+    }
+
+    fn prepare(conn: Connection, sql: str) -> Statement fails { DbError } {
+        let h = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.prepare(conn.raw, c_sql)
+        }
+        if h == 0 {
+            fail last_error()
+        }
+        Statement { raw: h }
+    }
+
+    fn stmt_destroy(move stmt: Statement) {
+        let Statement { raw } = stmt
+        RawDuckDb.stmt_destroy(raw)
+    }
+
+    fn stmt_clear_bindings(stmt: Statement) fails { DbError } {
+        check_rc(RawDuckDb.stmt_clear_bindings(stmt.raw))?
+    }
+
+    fn bind_null(stmt: Statement, idx: u64) fails { DbError } {
+        check_rc(RawDuckDb.bind_null(stmt.raw, idx))?
+    }
+
+    fn bind_bool(stmt: Statement, idx: u64, val: bool) fails { DbError } {
+        let v: i32 = if val { 1 } else { 0 }
+        check_rc(RawDuckDb.bind_bool(stmt.raw, idx, v))?
+    }
+
+    fn bind_u8(stmt: Statement, idx: u64, val: u8) fails { DbError } {
+        check_rc(RawDuckDb.bind_u8(stmt.raw, idx, val))?
+    }
+
+    fn bind_i32(stmt: Statement, idx: u64, val: i32) fails { DbError } {
+        check_rc(RawDuckDb.bind_i32(stmt.raw, idx, val))?
+    }
+
+    fn bind_u32(stmt: Statement, idx: u64, val: u32) fails { DbError } {
+        check_rc(RawDuckDb.bind_u32(stmt.raw, idx, val))?
+    }
+
+    fn bind_i64(stmt: Statement, idx: u64, val: i64) fails { DbError } {
+        check_rc(RawDuckDb.bind_i64(stmt.raw, idx, val))?
+    }
+
+    fn bind_u64(stmt: Statement, idx: u64, val: u64) fails { DbError } {
+        check_rc(RawDuckDb.bind_u64(stmt.raw, idx, val))?
+    }
+
+    fn bind_f64(stmt: Statement, idx: u64, val: f64) fails { DbError } {
+        check_rc(RawDuckDb.bind_f64(stmt.raw, idx, val))?
+    }
+
+    fn bind_str(stmt: Statement, idx: u64, val: str) fails { DbError } {
+        let bytes = std.bytes.of_str(val)
+        check_rc(RawDuckDb.bind_varchar(stmt.raw, idx, bytes.view_of()))?
+    }
+
+    fn bind_blob(stmt: Statement, idx: u64, data: [u8]) fails { DbError } {
+        check_rc(RawDuckDb.bind_blob(stmt.raw, idx, data))?
+    }
+
+    fn stmt_exec(stmt: Statement) fails { DbError } {
+        check_rc(RawDuckDb.stmt_exec(stmt.raw))?
+    }
+
+    fn stmt_query(stmt: Statement) -> ResultSet fails { DbError } {
+        let h = RawDuckDb.stmt_query(stmt.raw)
+        if h == 0 {
+            fail last_error()
+        }
+        ResultSet { raw: h }
+    }
+
+    fn appender_create_query(
+        conn: Connection
+        sql: str
+        col_types: [ColType]
+        table_name: str
+        col_names: [str]
+    ) -> Appender fails { DbError } {
+        validate_col_names(col_names, col_types.len())?
+        let codes = [col_type_code(t) for t in col_types]
+        let csv = std.text.join([name.clone() for name in col_names], ",")
+        let h = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            let c_tbl = to_cstr(table_name)?
+            let c_csv = to_cstr(csv)?
+            RawDuckDb.appender_create_query(conn.raw, c_sql, codes.view_of(), c_tbl, c_csv)
+        }
+        if h == 0 {
+            fail last_error()
+        }
+        Appender { raw: h }
+    }
+
+    fn appender_create(
+        conn: Connection
+        schema: str
+        table: str
+    ) -> Appender fails { DbError } {
+        let h = provide { std.mem.Arena } {
+            let c_schema = to_cstr(schema)?
+            let c_table = to_cstr(table)?
+            RawDuckDb.appender_create(conn.raw, c_schema, c_table)
+        }
+        if h == 0 {
+            fail last_error()
+        }
+        Appender { raw: h }
+    }
+
+    fn append_begin_row(app: Appender) fails { DbError } {
+        check_rc(RawDuckDb.append_begin_row(app.raw))?
+    }
+
+    fn append_end_row(app: Appender) fails { DbError } {
+        check_rc(RawDuckDb.append_end_row(app.raw))?
+    }
+
+    fn append_null(app: Appender) fails { DbError } {
+        check_rc(RawDuckDb.append_null(app.raw))?
+    }
+
+    fn append_bool(app: Appender, val: bool) fails { DbError } {
+        let v: i32 = if val { 1 } else { 0 }
+        check_rc(RawDuckDb.append_bool(app.raw, v))?
+    }
+
+    fn append_u8(app: Appender, val: u8) fails { DbError } {
+        check_rc(RawDuckDb.append_u8(app.raw, val))?
+    }
+
+    fn append_i32(app: Appender, val: i32) fails { DbError } {
+        check_rc(RawDuckDb.append_i32(app.raw, val))?
+    }
+
+    fn append_u32(app: Appender, val: u32) fails { DbError } {
+        check_rc(RawDuckDb.append_u32(app.raw, val))?
+    }
+
+    fn append_i64(app: Appender, val: i64) fails { DbError } {
+        check_rc(RawDuckDb.append_i64(app.raw, val))?
+    }
+
+    fn append_u64(app: Appender, val: u64) fails { DbError } {
+        check_rc(RawDuckDb.append_u64(app.raw, val))?
+    }
+
+    fn append_f64(app: Appender, val: f64) fails { DbError } {
+        check_rc(RawDuckDb.append_f64(app.raw, val))?
+    }
+
+    fn append_str(app: Appender, val: str) fails { DbError } {
+        let bytes = std.bytes.of_str(val)
+        check_rc(RawDuckDb.append_varchar(app.raw, bytes.view_of()))?
+    }
+
+    fn append_blob(app: Appender, data: [u8]) fails { DbError } {
+        check_rc(RawDuckDb.append_blob(app.raw, data))?
+    }
+
+    fn append_u64_list(app: Appender, vals: [u64]) fails { DbError } {
+        check_rc(RawDuckDb.append_u64_list(app.raw, vals))?
+    }
+
+    fn append_f64_list(app: Appender, vals: [f64]) fails { DbError } {
+        check_rc(RawDuckDb.append_f64_list(app.raw, vals))?
+    }
+
+    fn appender_flush(app: Appender) fails { DbError } {
+        check_rc(RawDuckDb.appender_flush(app.raw))?
+    }
+
+    fn appender_close(move app: Appender) fails { DbError } {
+        let Appender { raw } = app
+        check_rc(RawDuckDb.appender_close(raw))?
+    }
+
+    fn appender_close_quiet(move app: Appender) {
+        let Appender { raw } = app
+        let _ = RawDuckDb.appender_close(raw)
+    }
+}
+
+pub bundle DuckDbLive = { RawDuckDb, DuckDb.Live }
+
+pub fn Database.open(path: str) -> Database needs { DuckDb } fails { DbError } {
+    DuckDb.open(path)?
+}
+
+pub fn Database.open_memory() -> Database needs { DuckDb } fails { DbError } {
+    DuckDb.open(":memory:")?
+}
+
+pub fn Database.close(move db: Database) needs { DuckDb } {
+    DuckDb.close(move db)
+}
+
+pub fn ResultSet.row_count(res: ResultSet) -> u64 needs { DuckDb } {
+    DuckDb.res_row_count(res)
+}
+
+pub fn ResultSet.col_count(res: ResultSet) -> u64 needs { DuckDb } {
+    DuckDb.res_col_count(res)
+}
+
+pub fn ResultSet.is_null(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
+    DuckDb.res_is_null(res, col, row)
+}
+
+pub fn ResultSet.get_str(res: ResultSet, col: u64, row: u64) -> str needs { DuckDb } fails { DbError } {
+    DuckDb.res_get_str(res, col, row)?
+}
+
+pub fn ResultSet.get_i64(res: ResultSet, col: u64, row: u64) -> i64 needs { DuckDb } {
+    DuckDb.res_get_i64(res, col, row)
+}
+
+pub fn ResultSet.get_u64(res: ResultSet, col: u64, row: u64) -> u64 needs { DuckDb } {
+    DuckDb.res_get_u64(res, col, row)
+}
+
+pub fn ResultSet.get_f64(res: ResultSet, col: u64, row: u64) -> f64 needs { DuckDb } {
+    DuckDb.res_get_f64(res, col, row)
+}
+
+pub fn ResultSet.get_bool(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
+    DuckDb.res_get_bool(res, col, row)
+}
+
+pub fn ResultSet.destroy(move res: ResultSet) needs { DuckDb } {
+    DuckDb.res_destroy(move res)
+}
+
+pub fn Statement.clear_bindings(stmt: Statement) needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_clear_bindings(stmt)?
+}
+
+pub fn Statement.bind_null(stmt: Statement, idx: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_null(stmt, idx)?
+}
+
+pub fn Statement.bind_bool(stmt: Statement, idx: u64, val: bool) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_bool(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u8(stmt: Statement, idx: u64, val: u8) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u8(stmt, idx, val)?
+}
+
+pub fn Statement.bind_i32(stmt: Statement, idx: u64, val: i32) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_i32(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u32(stmt: Statement, idx: u64, val: u32) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u32(stmt, idx, val)?
+}
+
+pub fn Statement.bind_i64(stmt: Statement, idx: u64, val: i64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_i64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u64(stmt: Statement, idx: u64, val: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_f64(stmt: Statement, idx: u64, val: f64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_f64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_str(stmt: Statement, idx: u64, val: str) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_str(stmt, idx, val)?
+}
+
+pub fn Statement.bind_blob(stmt: Statement, idx: u64, data: [u8]) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_blob(stmt, idx, data)?
+}
+
+pub fn Statement.exec(stmt: Statement) needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_exec(stmt)?
+}
+
+pub fn Statement.query(stmt: Statement) -> ResultSet needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_query(stmt)?
+}
+
+pub fn Statement.destroy(move stmt: Statement) needs { DuckDb } {
+    DuckDb.stmt_destroy(move stmt)
+}
+
+pub fn Appender.begin_row(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_begin_row(app)?
+}
+
+pub fn Appender.end_row(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_end_row(app)?
+}
+
+pub fn Appender.append_null(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_null(app)?
+}
+
+pub fn Appender.append_bool(app: Appender, val: bool) needs { DuckDb } fails { DbError } {
+    DuckDb.append_bool(app, val)?
+}
+
+pub fn Appender.append_u8(app: Appender, val: u8) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u8(app, val)?
+}
+
+pub fn Appender.append_i32(app: Appender, val: i32) needs { DuckDb } fails { DbError } {
+    DuckDb.append_i32(app, val)?
+}
+
+pub fn Appender.append_u32(app: Appender, val: u32) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u32(app, val)?
+}
+
+pub fn Appender.append_i64(app: Appender, val: i64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_i64(app, val)?
+}
+
+pub fn Appender.append_u64(app: Appender, val: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u64(app, val)?
+}
+
+pub fn Appender.append_f64(app: Appender, val: f64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_f64(app, val)?
+}
+
+pub fn Appender.append_str(app: Appender, val: str) needs { DuckDb } fails { DbError } {
+    DuckDb.append_str(app, val)?
+}
+
+pub fn Appender.append_blob(app: Appender, data: [u8]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_blob(app, data)?
+}
+
+pub fn Appender.append_u64_list(app: Appender, vals: [u64]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u64_list(app, vals)?
+}
+
+pub fn Appender.append_f64_list(app: Appender, vals: [f64]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_f64_list(app, vals)?
+}
+
+pub fn Appender.flush(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.appender_flush(app)?
+}
+
+pub fn Appender.close(move app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.appender_close(move app)?
+}
+
+pub fn Appender.close_quiet(move app: Appender) needs { DuckDb } {
+    DuckDb.appender_close_quiet(move app)
+}
+
+pub fn Connection.connect(db: Database) -> Connection needs { DuckDb } fails { DbError } {
+    DuckDb.connect(db)?
+}
+
+pub fn Connection.disconnect(move conn: Connection) needs { DuckDb } {
+    DuckDb.disconnect(move conn)
+}
+
+pub fn Connection.exec(conn: Connection, sql: str) needs { DuckDb } fails { DbError } {
+    DuckDb.exec(conn, sql)?
+}
+
+pub fn Connection.query(conn: Connection, sql: str) -> ResultSet needs { DuckDb } fails { DbError } {
+    DuckDb.query(conn, sql)?
+}
+
+pub fn Connection.query_i64(conn: Connection, sql: str) -> Option<i64> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_i64(0, 0))
+}
+
+pub fn Connection.query_u64(conn: Connection, sql: str) -> Option<u64> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_u64(0, 0))
+}
+
+pub fn Connection.query_str(conn: Connection, sql: str) -> Option<str> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_str(0, 0)?)
+}
+
+pub fn Connection.prepare(conn: Connection, sql: str) -> Statement needs { DuckDb } fails { DbError } {
+    DuckDb.prepare(conn, sql)?
+}
+
+pub fn Connection.appender_create_query(
+    conn: Connection
+    sql: str
+    col_types: [ColType]
+    table_name: str
+    col_names: [str]
+) -> Appender needs { DuckDb } fails { DbError } {
+    DuckDb.appender_create_query(conn, sql, col_types, table_name, col_names)?
+}
+
+pub fn Connection.appender_create(
+    conn: Connection
+    schema: str
+    table: str
+) -> Appender needs { DuckDb } fails { DbError } {
+    DuckDb.appender_create(conn, schema, table)?
+}

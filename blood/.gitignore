@@ -1,0 +1,12 @@
+**/vendor/
+**/.blood/
+.blood/
+bin/
+oracle/out/
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.o
+*.a
+*.profdata
+*.profraw

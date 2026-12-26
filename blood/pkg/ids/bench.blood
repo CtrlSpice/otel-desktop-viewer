@@ -1,0 +1,95 @@
+namespace ids
+
+pub fn bench_trace_id_from_hex(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "0123456789abcdeffedcba9876543210",
+        "112233445566778899aabbccddeeff00",
+        "abcdef01234567890123456789abcdef",
+        "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "deadbeefcafebabe0102030405060708",
+        "8070605040302010f0e0d0c0b0a09080",
+        "13579bdf2468ace00eca8642fdb97531",
+        "f1e2d3c4b5a697887766554433221100",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let r = try TraceId.from_hex(s)
+        if r is .Ok(id) {
+            acc = acc.wrapping_add(id.lo())
+        }
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_span_id_from_hex(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "0011223344556677",
+        "8899aabbccddeeff",
+        "0123456789abcdef",
+        "fedcba9876543210",
+        "deadbeefcafebabe",
+        "13579bdf2468ace0",
+        "0f1e2d3c4b5a6978",
+        "a1b2c3d4e5f60718",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let r = try SpanId.from_hex(s)
+        if r is .Ok(id) {
+            acc = acc.wrapping_add(id.to_u64())
+        }
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_timestamp_parse_decimal(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "1735200000123456789",
+        "1735200001234567890",
+        "1735200002345678901",
+        "1735200003456789012",
+        "1735200004567890123",
+        "1735200005678901234",
+        "1735200006789012345",
+        "1735200007890123456",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let r = try TimestampNs.parse_decimal(s)
+        if r is .Ok(ts) {
+            acc = acc.wrapping_add(ts.as_u64())
+        }
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}
+
+pub fn bench_md5_token_hash(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "http.response.status_code",
+        "http.request.method.orig",
+        "gen_ai.usage.input_token",
+        "gen_ai.usage.output_toks",
+        "db.connection.pool_names",
+        "service.instance.id_name",
+        "telemetry.sdk.version_id",
+        "network.peer.address_str",
+    ]
+    let acc: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7))
+        let bs: [u8] = s
+        acc = acc.wrapping_add(md5_prefix_u64_be(bs))
+        iter = iter.wrapping_add(1)
+    }
+    acc.black_box()
+}

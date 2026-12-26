@@ -1,0 +1,492 @@
+namespace variant
+
+priv fn repeat_str_t(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn redact_val(p: redaction.Policy, move raw: redaction.RawValue) -> redaction.RedactedValue {
+    p.redact_value(redaction.RawValue.into_unredacted(move raw))
+}
+
+priv fn make_empty_val_bytes(p: redaction.Policy, move raw: redaction.RawValue) -> Vec<u8> fails { Error } {
+    let rv: redaction.RedactedValue = redact_val(p, move raw)
+    encode_value(rv)?.into_blob()
+}
+
+priv fn push_u32_le_vec(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_u64_le_vec(mut v: Vec<u8>, x: u64) {
+    for i in 0..8 {
+        v.push(((x >> (i * 8)) & 0xFF).to_u8())
+    }
+}
+
+priv fn format_padded_3(prefix: str, n: u64) -> str {
+    let d2: u64 = (n / 100) % 10
+    let d1: u64 = (n / 10) % 10
+    let d0: u64 = n % 10
+    "$prefix$d2$d1$d0"
+}
+
+priv fn make_flat_otlp_map(p: redaction.Policy) -> redaction.RedactedMap {
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(15)
+    mb.put_str("http.request.method", "POST")
+    mb.put_str("url.scheme", "https")
+    mb.put_str("url.path", "/api/v2/checkout/orders/confirm")
+    mb.put_str(
+        "url.full",
+        "https://checkout.internal.example.com/api/v2/checkout/orders/confirm?currency=CAD&region=ca-central-1",
+    )
+    mb.put_int("http.response.status_code", 200)
+    mb.put_int("http.request.body.size", 4096)
+    mb.put_int("http.response.body.size", 18432)
+    mb.put_str("network.protocol.version", "1.1")
+    mb.put_str("server.address", "checkout.internal.example.com")
+    mb.put_int("server.port", 443)
+    mb.put_str("user_agent.original", "otel-desktop-viewer-bench/1.0 (Macintosh; arm64)")
+    mb.put_double("checkout.latency_ratio", 0.425)
+    mb.put_bool("checkout.retry", false)
+    mb.put_str("rpc.system", "http")
+    let fp: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
+    mb.put_bytes("trace.fingerprint", move fp)
+    p.redact_map(mb.build())
+}
+
+priv fn make_nested_otlp_map(p: redaction.Policy) -> redaction.RedactedMap {
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(8)
+    mb.put_str("gen_ai.system", "anthropic")
+    mb.put_str("gen_ai.request.model", "claude-sonnet-4-6")
+    mb.put_int("gen_ai.usage.input_tokens", 12840)
+    mb.put_int("gen_ai.usage.output_tokens", 1620)
+    mb.put_double("gen_ai.request.temperature", 0.2)
+    mb.put_bool("gen_ai.response.cached", true)
+
+    let suffix: str = repeat_str_t("telemetry context ", 6)
+    let msgs: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(4)
+    for i in 0..4 {
+        let msg: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(2)
+        if i % 2 == 0 {
+            msg.put_str("role", "user")
+        } else {
+            msg.put_str("role", "assistant")
+        }
+        let parts: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(2)
+        let text_part: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(2)
+        text_part.put_str("type", "text")
+        let content: str = "Message $i: "
+        content.push(suffix)
+        text_part.put("content", redaction.RawValue.str_owned(move content))
+        parts.push(redaction.RawValue.map(text_part.into_raw()))
+        if i == 1 {
+            let tool_part: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(4)
+            tool_part.put_str("type", "tool_call")
+            tool_part.put_str("id", "call_01")
+            tool_part.put_str("name", "search_spans")
+            let args: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(3)
+            args.put_str("service", "checkout")
+            args.put_int("limit", 50)
+            let tags: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(2)
+            tags.push(redaction.RawValue.str_val("http"))
+            tags.push(redaction.RawValue.str_val("error"))
+            args.put("tags", redaction.RawValue.array(move tags))
+            tool_part.put("arguments", redaction.RawValue.map(args.into_raw()))
+            parts.push(redaction.RawValue.map(tool_part.into_raw()))
+        }
+        msg.put("parts", redaction.RawValue.array(move parts))
+        msgs.push(redaction.RawValue.map(msg.into_raw()))
+    }
+    mb.put("gen_ai.input.messages", redaction.RawValue.array(move msgs))
+
+    let meta: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(3)
+    meta.put_str("stop_reason", "end_turn")
+    meta.put_int("latency_ms", 842)
+    meta.put_empty("optional_note")
+    mb.put("gen_ai.response.metadata", redaction.RawValue.map(meta.into_raw()))
+
+    p.redact_map(mb.build())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_map_zero_alloc(
+    mut enc: Encoder,
+    m: redaction.RedactedMap,
+    mut out: EncodedVariantBuf,
+) -> u64 fails { Error } {
+    enc.encode_map_into(m, mut out)?
+    out.len()
+}
+
+test "Empty map, empty array, and fresh EncodedVariantBuf match Parquet v1 bytes" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let want_empty_map: [u8; 6] = [0x01, 0x00, 0x00, 0x02, 0x00, 0x00]
+    let want_empty_arr: [u8; 6] = [0x01, 0x00, 0x00, 0x03, 0x00, 0x00]
+
+    let fresh: EncodedVariantBuf = EncodedVariantBuf.new()
+    assert std.bytes.eq(fresh.as_blob(), want_empty_map)
+    assert fresh.metadata_len() == 3
+    assert fresh.value_len() == 3
+    assert std.bytes.eq(fresh.metadata(), [0x01, 0x00, 0x00])
+    assert std.bytes.eq(fresh.value(), [0x02, 0x00, 0x00])
+
+    let empty_m: redaction.RedactedMap = p.redact_map(redaction.RawMapBuilder.new().build())
+    let ev_m: EncodedVariant = encode_map(empty_m)?
+    assert std.bytes.eq(ev_m.as_blob(), want_empty_map)
+    assert ev_m.metadata_len() == 3
+    assert ev_m.value_len() == 3
+    assert ev_m == fresh.to_encoded()
+
+    let ev_m_val: EncodedVariant = encode_value(redact_val(p, redaction.RawValue.map(redaction.RawMap.empty())))?
+    assert std.bytes.eq(ev_m_val.as_blob(), want_empty_map)
+
+    let empty_a: Vec<u8> = make_empty_val_bytes(p, redaction.RawValue.array([]))?
+    assert std.bytes.eq(empty_a, want_empty_arr)
+
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+    enc.encode_map_into(empty_m, mut out)?
+    assert std.bytes.eq(out.as_blob(), want_empty_map)
+}
+
+test "Null and boolean primitives match exact bytes" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.empty())?, [0x01, 0x00, 0x00, 0x00])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.bool_val(true))?, [0x01, 0x00, 0x00, 0x04])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.bool_val(false))?, [0x01, 0x00, 0x00, 0x08])
+}
+
+test "Narrowest signed integer encoding across all width boundaries" {
+    let p: redaction.Policy = redaction.Policy.default()?
+
+    // Int8 boundaries: -128, 0, 127
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(-128))?, [0x01, 0x00, 0x00, 0x0C, 0x80])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(0))?, [0x01, 0x00, 0x00, 0x0C, 0x00])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(127))?, [0x01, 0x00, 0x00, 0x0C, 0x7F])
+
+    // Int16 boundaries: -129, 128, -32768, 32767
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(-129))?, [0x01, 0x00, 0x00, 0x10, 0x7F, 0xFF])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(128))?, [0x01, 0x00, 0x00, 0x10, 0x80, 0x00])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(-32768))?, [0x01, 0x00, 0x00, 0x10, 0x00, 0x80])
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(32767))?, [0x01, 0x00, 0x00, 0x10, 0xFF, 0x7F])
+
+    // Int32 boundaries: -32769, 32768, -2147483648, 2147483647
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(-32769))?,
+        [0x01, 0x00, 0x00, 0x14, 0xFF, 0x7F, 0xFF, 0xFF],
+    )
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(32768))?,
+        [0x01, 0x00, 0x00, 0x14, 0x00, 0x80, 0x00, 0x00],
+    )
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(-2147483648))?,
+        [0x01, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x80],
+    )
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(2147483647))?,
+        [0x01, 0x00, 0x00, 0x14, 0xFF, 0xFF, 0xFF, 0x7F],
+    )
+
+    // Int64 boundaries: -2147483649, 2147483648, 9007199254740993, i64::MIN, i64::MAX
+    let w_9007: Vec<u8> = [0x01, 0x00, 0x00, 0x18]
+    push_u64_le_vec(mut w_9007, 9007199254740993)
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(9007199254740993))?, w_9007)
+
+    let w_min: Vec<u8> = [0x01, 0x00, 0x00, 0x18]
+    push_u64_le_vec(mut w_min, std.i64.MIN.to_u64())
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(std.i64.MIN))?, w_min)
+
+    let w_max: Vec<u8> = [0x01, 0x00, 0x00, 0x18]
+    push_u64_le_vec(mut w_max, std.i64.MAX.to_u64())
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.int_val(std.i64.MAX))?, w_max)
+
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(-2147483649))?,
+        [0x01, 0x00, 0x00, 0x18, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF],
+    )
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.int_val(2147483648))?,
+        [0x01, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00],
+    )
+}
+
+test "Double preserves exact IEEE 754 LE bit patterns including -0.0, Inf, and NaN" {
+    let p: redaction.Policy = redaction.Policy.default()?
+
+    // +0.0
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(0.0))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    )
+    // -0.0
+    let neg_zero: f64 = std.f64.from_bits(0x8000_0000_0000_0000)
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(neg_zero))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    )
+    // 3.141592653589793
+    let pi: f64 = 3.141592653589793
+    let want_pi: Vec<u8> = [0x01, 0x00, 0x00, 0x1C]
+    push_u64_le_vec(mut want_pi, std.f64.to_bits(pi))
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.double_val(pi))?, want_pi)
+    // +Inf
+    let pos_inf: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000)
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(pos_inf))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F],
+    )
+    // -Inf
+    let neg_inf: f64 = std.f64.from_bits(0xFFF0_0000_0000_0000)
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(neg_inf))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xFF],
+    )
+    // Canonical NaN and payload NaN
+    let canon_nan: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000)
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(canon_nan))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F],
+    )
+    let payload_nan: f64 = std.f64.from_bits(0x7FF8_0000_0000_0042)
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.double_val(payload_nan))?,
+        [0x01, 0x00, 0x00, 0x1C, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F],
+    )
+}
+
+test "Short strings, long strings, UTF-8, and raw binary bytes" {
+    let p: redaction.Policy = redaction.Policy.default()?
+
+    // Short string len 0 -> header 0x01
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_val(""))?, [0x01, 0x00, 0x00, 0x01])
+    // Short string len 1 -> header (1 << 2) | 1 = 0x05
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_val("a"))?, [0x01, 0x00, 0x00, 0x05, 'a'])
+    // Short string len 63 -> header (63 << 2) | 1 = 0xFD
+    let s63: str = repeat_str_t("a", 63)
+    let w63: Vec<u8> = [0x01, 0x00, 0x00, 0xFD]
+    w63.push_bytes(s63)
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_owned(move s63))?, w63)
+
+    // Long string len 64 -> header 0x40 + u32 LE 64
+    let s64: str = repeat_str_t("b", 64)
+    let w64: Vec<u8> = [0x01, 0x00, 0x00, 0x40]
+    push_u32_le_vec(mut w64, 64)
+    w64.push_bytes(s64)
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_owned(move s64))?, w64)
+
+    // Long string len 300
+    let s300: str = repeat_str_t("z", 300)
+    let w300: Vec<u8> = [0x01, 0x00, 0x00, 0x40]
+    push_u32_le_vec(mut w300, 300)
+    w300.push_bytes(s300)
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_owned(move s300))?, w300)
+
+    // Multi-byte UTF-8 short string: "quote\"/雪/🚀" (6 + 1 + 3 + 1 + 4 = 15 bytes -> (15 << 2) | 1 = 0x3D)
+    let utf8: str = "quote\"/雪/🚀"
+    let utf8_bytes: [u8] = utf8
+    assert utf8_bytes.len == 15
+    let w_utf8: Vec<u8> = [0x01, 0x00, 0x00, 0x3D]
+    w_utf8.push_bytes(utf8_bytes)
+    assert std.bytes.eq(make_empty_val_bytes(p, redaction.RawValue.str_val(utf8))?, w_utf8)
+
+    // Empty binary -> 0x3C + u32 LE 0
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.bytes_val([]))?,
+        [0x01, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x00],
+    )
+    // Raw non-UTF-8 binary
+    assert std.bytes.eq(
+        make_empty_val_bytes(p, redaction.RawValue.bytes_val([0x00, 0x7F, 0x80, 0xFF]))?,
+        [0x01, 0x00, 0x00, 0x3C, 0x04, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x80, 0xFF],
+    )
+}
+
+test "Sorted vs unsorted dictionary header bit and nested maps" {
+    let p: redaction.Policy = redaction.Policy.default()?
+
+    // Flat unsorted input {"c": true, "a": "x", "b": 2} is sorted in object -> dict ["a","b","c"], sorted=1 (0x11)
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_bool("c", true)
+    mb.put_str("a", "x")
+    mb.put_int("b", 2)
+    let rm: redaction.RedactedMap = p.redact_map(mb.build())
+    let ev: EncodedVariant = encode_map(rm)?
+    let want: [u8; 23] = [
+        // Metadata: version=1 | sorted(1<<4) = 0x11, dict_size=3, offsets=[0,1,2,3], "abc"
+        0x11, 0x03, 0x00, 0x01, 0x02, 0x03, 'a', 'b', 'c',
+        // Value: object header=0x02 (small, id=1, off=1), count=3, ids=[0,1,2], offs=[0,2,4,5], "x", i8(2), true
+        0x02, 0x03, 0x00, 0x01, 0x02, 0x00, 0x02, 0x04, 0x05, 0x05, 'x', 0x0C, 0x02, 0x04,
+    ]
+    assert ev.metadata_len() == 9
+    assert std.bytes.eq(ev.as_blob(), want)
+
+    // Nested map introduces key "a" AFTER parent key "z" -> dict ["z", "a"], sorted=0 (0x01)
+    let outer: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let inner: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    inner.put_int("a", 7)
+    outer.put("z", redaction.RawValue.map(inner.into_raw()))
+    let ev_unsorted: EncodedVariant = encode_map(p.redact_map(outer.build()))?
+    let meta: [u8] = ev_unsorted.metadata()
+    assert meta[0] == 0x01
+    assert meta[1] == 0x02
+    assert meta[5] == 'z'
+    assert meta[6] == 'a'
+}
+
+test "Duplicate keys deduplicate with last-value-wins semantics" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    mb.put_str("x", "first")
+    mb.put_bool("X", false)
+    mb.put_int("x", 1)
+    mb.put_str("", "first-empty")
+    mb.put_int("x", 42)
+    mb.put_str("", "last-empty")
+    mb.put_bool("X", true)
+    let ev: EncodedVariant = encode_map(p.redact_map(mb.build()))?
+    // Sorted unique keys: "" (len 0), "X" (len 1), "x" (len 1) -> total dict bytes 2, sorted=1
+    let want: Vec<u8> = [
+        // Meta: 0x11, 3, offsets=[0,0,1,2], "Xx"
+        0x11, 0x03, 0x00, 0x00, 0x01, 0x02, 'X', 'x',
+        // Value: obj(0x02), count=3, ids=[0,1,2],
+        // "" -> "last-empty" (1 + 10 = 11 bytes), off 0
+        // "X" -> true (1 byte), off 11
+        // "x" -> i8(42) (2 bytes), off 12, end 14
+        0x02, 0x03, 0x00, 0x01, 0x02, 0x00, 11, 12, 14,
+        variant_short_string_header(10),
+    ]
+    want.push_bytes("last-empty")
+    want.push(0x04)
+    want.push(0x0C)
+    want.push(42)
+    assert std.bytes.eq(ev.as_blob(), want)
+}
+
+test "Nested array encoding matches exact offsets" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let items: Vec<redaction.RawValue> = [
+        redaction.RawValue.int_val(1),
+        redaction.RawValue.str_val("hi"),
+        redaction.RawValue.empty(),
+    ]
+    let ev: EncodedVariant = encode_value(redact_val(p, redaction.RawValue.array(move items)))?
+    // Element bytes: [0x0C, 0x01] (2B), [0x09, 'h', 'i'] (3B), [0x00] (1B) => total 6B
+    let want: [u8; 15] = [
+        0x01, 0x00, 0x00,
+        0x03, 0x03, 0x00, 0x02, 0x05, 0x06,
+        0x0C, 0x01, 0x09, 'h', 'i', 0x00,
+    ]
+    assert std.bytes.eq(ev.as_blob(), want)
+}
+
+test "Large object (>255 keys) uses 4-byte count and 2-byte field IDs" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(300)
+    for i in 0..300 {
+        let rev: u64 = 299 - i
+        mb.put_int(format_padded_3("k_", rev), i.to_i64())
+    }
+    let ev: EncodedVariant = encode_map(p.redact_map(mb.build()))?
+    let meta: [u8] = ev.metadata()
+    // 300 keys * 5 bytes = 1500 bytes -> offset_size = 2 (0x40), sorted=1 (0x10) => 0x51
+    assert meta[0] == 0x51
+    assert meta[1] == 0x2C
+    assert meta[2] == 0x01
+
+    let val: [u8] = ev.value()
+    // is_large=1 (1<<6=0x40), id_size=2 (1<<4=0x10), offset_size=2 (1<<2=0x04), basic=2 => 0x56
+    assert val[0] == 0x56
+    // 4-byte LE count = 300 (0x0000012C)
+    assert val[1] == 0x2C
+    assert val[2] == 0x01
+    assert val[3] == 0x00
+    assert val[4] == 0x00
+    // First field ID is 0 (u16 LE), last field ID (at index 299) is 299 (0x012B LE)
+    assert val[5] == 0x00
+    assert val[6] == 0x00
+    assert val[5 + 299 * 2] == 0x2B
+    assert val[5 + 299 * 2 + 1] == 0x01
+}
+
+test "Large array (>255 elements and >255 bytes) uses 4-byte count and 2-byte offsets" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let items: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(300)
+    for i in 0..300 {
+        items.push(redaction.RawValue.int_val(i.to_i64()))
+    }
+    let ev: EncodedVariant = encode_value(redact_val(p, redaction.RawValue.array(move items)))?
+    let val: [u8] = ev.value()
+    // is_large=1 (1<<4=0x10), offset_size=2 (1<<2=0x04), basic=3 => 0x17
+    assert val[0] == 0x17
+    // 4-byte LE count = 300
+    assert val[1] == 0x2C
+    assert val[2] == 0x01
+    assert val[3] == 0x00
+    assert val[4] == 0x00
+    // Data size: 128 Int8 (256B) + 172 Int16 (516B) = 772 bytes (0x0304 LE)
+    let end_off_pos: u64 = 5 + 300 * 2
+    assert val[end_off_pos] == 0x04
+    assert val[end_off_pos + 1] == 0x03
+}
+
+test "Encoder reuse matches stateless output across flat, nested, and empty maps" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let flat: redaction.RedactedMap = make_flat_otlp_map(p)
+    let nested: redaction.RedactedMap = make_nested_otlp_map(p)
+    let empty: redaction.RedactedMap = p.redact_map(redaction.RawMapBuilder.new().build())
+
+    let want_flat: EncodedVariant = encode_map(flat)?
+    let want_nested: EncodedVariant = encode_map(nested)?
+    let want_empty: EncodedVariant = encode_map(empty)?
+
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.with_capacity(64)
+
+    enc.encode_map_into(nested, mut out)?
+    assert std.bytes.eq(out.as_blob(), want_nested.as_blob())
+    assert out.metadata()[0] & 0x10 == 0
+
+    enc.encode_map_into(flat, mut out)?
+    assert std.bytes.eq(out.as_blob(), want_flat.as_blob())
+    assert out.metadata()[0] & 0x10 == 0x10
+
+    enc.encode_map_into(empty, mut out)?
+    assert std.bytes.eq(out.as_blob(), want_empty.as_blob())
+
+    // Owned encode from reused encoder must not alias subsequent writes.
+    let first: EncodedVariant = enc.encode_map(flat)?
+    let second: EncodedVariant = enc.encode_map(nested)?
+    assert first == want_flat
+    assert second == want_nested
+}
+
+test "Warm encode_map_into performs zero heap allocations on flat and nested maps" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let flat: redaction.RedactedMap = make_flat_otlp_map(p)
+    let nested: redaction.RedactedMap = make_nested_otlp_map(p)
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.with_capacity(2048)
+
+    // Warm up encoder and destination buffer capacities once.
+    enc.encode_map_into(flat, mut out)?
+    let flat_len: u64 = out.len()
+    enc.encode_map_into(nested, mut out)?
+    let nested_len: u64 = out.len()
+
+    let allocs_before: u64 = std.perf.heap_allocs()
+    let got_flat_len: u64 = encode_map_zero_alloc(mut enc, flat, mut out)?
+    let got_nested_len: u64 = encode_map_zero_alloc(mut enc, nested, mut out)?
+    let allocs_after: u64 = std.perf.heap_allocs()
+
+    assert got_flat_len == flat_len
+    assert got_nested_len == nested_len
+    assert allocs_after == allocs_before
+}

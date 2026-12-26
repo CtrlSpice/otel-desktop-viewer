@@ -1,0 +1,3266 @@
+namespace redaction
+
+// Replacement mask for redacted secret substrings and blocked key values.
+pub const MASK: str = "****"
+
+// Maximum number of custom patterns permitted per list.
+pub const MAX_CUSTOM_PATTERNS: u64 = 64
+
+// Maximum UTF-8 byte length permitted for a single trimmed custom pattern.
+pub const MAX_CUSTOM_PATTERN_LENGTH: u64 = 256
+
+// Built-in redaction policy verbatim from internal/redaction/policy.yaml.
+pub const DEFAULT_POLICY_YAML: str = r#"# Built-in secret redaction rules embedded by internal/redaction.
+processors:
+  redaction:
+    blocked_key_patterns:
+      # Anchored key segments avoid matching gen_ai.usage.input_tokens and IDs.
+      - '(?i)(^|[._-])(authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)$'
+      - '[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)$'
+      - '(?i)^(access|refresh)$'
+    blocked_values:
+      # PEM and PGP private keys, including multiline values.
+      - '(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'
+      # Authorization credentials and credentialed connection URLs (viewer policy).
+      - '(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+'
+      - '\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}'
+      - '(?i)\b(?:proxy[_-]?)?authorization\s*[:=]\s*(?:token|api[_-]?key|oauth|digest|bot|hawk|dpop|mac|signature|aws4-hmac-sha256|scram-sha-(?:1|256)|negotiate|hoba|mutual|vapid)\s+[^\s,;&}\]"''\\]+'
+      - '(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|clickhouse|sqlserver|mssql|nats|wss?|https?)://[^\s/?#@''"`,()\[\]<>\\&;|{}]*:[^\s/?#''"`,()\[\]<>\\&;|{}]+@'
+      # Token shapes adapted from Gitleaks v8.30.1 (MIT) and viewer rules.
+      # See third_party/gitleaks/README.md for the pinned source and rule IDs.
+      # jwt
+      - '\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9/\\_-]{10,}\.(?:[A-Za-z0-9/\\_-]{10,}={0,2})?'
+      # openai-api-key (T3BlbkFJ keys plus sk-proj-, sk-svcacct-, sk-admin-, and sk-None-)
+      - '\b(?:sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}\b)'
+      # anthropic-api-key, anthropic-admin-api-key
+      - '\bsk-ant-(?:api|admin|oat|ort)[0-9]{2}-[A-Za-z0-9_-]{20,}'
+      # gcp-api-key (covers Google Cloud and Gemini API keys)
+      - '\bAIza[0-9A-Za-z_-]{35}'
+      # aws-access-token
+      - '\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b'
+      # huggingface-access-token, huggingface-organization-api-token
+      - '\b(?:hf|api_org)_[A-Za-z0-9]{34}\b'
+      # openrouter-api-key (viewer policy)
+      - '\bsk-or-v[0-9]+-[A-Za-z0-9_-]{32,}'
+      # groq-api-key (viewer policy)
+      - '\bgsk_[A-Za-z0-9]{48,56}\b'
+      # github-pat, github-oauth, github-app-token, github-refresh-token
+      - 'gh[pousr]_[0-9a-zA-Z]{36}'
+      # github-fine-grained-pat
+      - 'github_pat_\w{82}'
+      # slack-bot-token, slack-user-token, slack-app-token
+      - 'xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*'
+      - 'xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}'
+      - '(?i)xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+'
+      # Secret key assigned an array or object in a raw string: mask the whole
+      # string because a regular expression cannot balance nested brackets.
+      - >-
+        (?s)^.*(?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*[\[{].*$
+      # Scalar secret assignment in JSON text, query strings, or shell output.
+      - >-
+        (?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\"(?:\\\\\\\\|\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"|[^\s,;&}\]]+)
+"#
+
+// Failure reported when loading or validating a redaction policy.
+@derive(Eq, Show)
+pub enum PolicyError {
+    YamlParse { msg: str }
+    InvalidSchema { msg: str }
+    UnknownField { path: str, field: str }
+    InvalidPattern { field: str, index: u64, msg: str }
+    TooManyPatterns { field: str, max: u64 }
+}
+
+// Discriminant for sealed RedactedValue accessors.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Empty
+    Bool
+    Int
+    Double
+    Str
+    Bytes
+    Array
+    Map
+}
+
+// Discriminant for sealed RedactedMetric data.
+@derive(Copy, Eq, Show)
+pub enum RedactedMetricKind {
+    Gauge
+    Sum
+    Histogram
+    ExponentialHistogram
+    Summary
+}
+
+// Numeric value carried by metric number datapoints and exemplars.
+@derive(Copy, Eq)
+pub enum NumberValue {
+    Empty
+    Int(i64)
+    Double(f64)
+}
+
+// Quantile pair carried by summary datapoints.
+@derive(Copy)
+pub struct QuantileValue {
+    priv quantile: f64
+    priv value: f64
+}
+
+pub fn QuantileValue.new(quantile: f64, value: f64) -> QuantileValue {
+    QuantileValue { quantile, value }
+}
+
+pub fn QuantileValue.quantile(q: QuantileValue) -> f64 { q.quantile }
+pub fn QuantileValue.value(q: QuantileValue) -> f64 { q.value }
+
+// --- Write-only raw input types (priv fields, no Show, no read getters) ---
+
+priv enum RawValueRepr {
+    Empty
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    Array(Vec<RawValue>)
+    Map(Vec<RawEntry>)
+}
+
+priv struct RawEntry {
+    key: str
+    value: RawValue
+}
+
+pub struct RawValue {
+    priv repr: RawValueRepr
+}
+
+pub struct RawMap {
+    priv entries: Vec<RawEntry>
+}
+
+pub struct RawMapBuilder {
+    priv entries: Vec<RawEntry>
+}
+
+pub struct RawResource {
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawScope {
+    priv name: str
+    priv version: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawEvent {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawLink {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub struct RawSpan {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv events: Vec<RawEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RawLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub struct RawScopeSpans {
+    priv scope: RawScope
+    priv spans: Vec<RawSpan>
+    priv schema_url: str
+}
+
+pub struct RawResourceSpans {
+    priv resource: RawResource
+    priv scope_spans: Vec<RawScopeSpans>
+    priv schema_url: str
+}
+
+pub struct RawLogRecord {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RawValue
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub struct RawScopeLogs {
+    priv scope: RawScope
+    priv log_records: Vec<RawLogRecord>
+    priv schema_url: str
+}
+
+pub struct RawResourceLogs {
+    priv resource: RawResource
+    priv scope_logs: Vec<RawScopeLogs>
+    priv schema_url: str
+}
+
+pub struct RawExemplar {
+    priv filtered_attributes: Vec<RawEntry>
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub struct RawNumberPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawHistogramPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawExpHistogramPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawSummaryPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+priv enum RawMetricData {
+    Gauge { data_points: Vec<RawNumberPoint> }
+    Sum { data_points: Vec<RawNumberPoint>, aggregation_temporality: i32, is_monotonic: bool }
+    Histogram { data_points: Vec<RawHistogramPoint>, aggregation_temporality: i32 }
+    ExponentialHistogram { data_points: Vec<RawExpHistogramPoint>, aggregation_temporality: i32 }
+    Summary { data_points: Vec<RawSummaryPoint> }
+}
+
+pub struct RawMetric {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: Vec<RawEntry>
+    priv data: RawMetricData
+}
+
+pub struct RawScopeMetrics {
+    priv scope: RawScope
+    priv metrics: Vec<RawMetric>
+    priv schema_url: str
+}
+
+pub struct RawResourceMetrics {
+    priv resource: RawResource
+    priv scope_metrics: Vec<RawScopeMetrics>
+    priv schema_url: str
+}
+
+// --- Linear unredacted wrappers (no Show, no Clone, no Copy, no read getters) ---
+
+pub linear struct UnredactedText {
+    priv raw: str
+}
+
+pub linear struct UnredactedValue {
+    priv raw: RawValue
+}
+
+pub linear struct UnredactedMap {
+    priv raw: Vec<RawEntry>
+}
+
+pub linear struct UnredactedTraces {
+    priv resource_spans: Vec<RawResourceSpans>
+}
+
+pub linear struct UnredactedLogs {
+    priv resource_logs: Vec<RawResourceLogs>
+}
+
+pub linear struct UnredactedMetrics {
+    priv resource_metrics: Vec<RawResourceMetrics>
+}
+
+// --- Write-only constructors and builders ---
+
+pub fn UnredactedText.from_str(s: str) -> UnredactedText {
+    UnredactedText { raw: s.clone() }
+}
+
+pub fn UnredactedText.from_owned(move s: str) -> UnredactedText {
+    UnredactedText { raw: move s }
+}
+
+pub fn RawValue.empty() -> RawValue {
+    RawValue { repr: RawValueRepr.Empty }
+}
+
+pub fn RawValue.bool_val(b: bool) -> RawValue {
+    RawValue { repr: RawValueRepr.Bool(b) }
+}
+
+pub fn RawValue.int_val(i: i64) -> RawValue {
+    RawValue { repr: RawValueRepr.Int(i) }
+}
+
+pub fn RawValue.double_val(f: f64) -> RawValue {
+    RawValue { repr: RawValueRepr.Double(f) }
+}
+
+pub fn RawValue.str_val(s: str) -> RawValue {
+    RawValue { repr: RawValueRepr.Str(s.clone()) }
+}
+
+pub fn RawValue.str_owned(move s: str) -> RawValue {
+    RawValue { repr: RawValueRepr.Str(move s) }
+}
+
+pub fn RawValue.bytes_val(move b: Vec<u8>) -> RawValue {
+    RawValue { repr: RawValueRepr.Bytes(move b) }
+}
+
+pub fn RawValue.array(move items: Vec<RawValue>) -> RawValue {
+    RawValue { repr: RawValueRepr.Array(move items) }
+}
+
+pub fn RawValue.map(move m: RawMap) -> RawValue {
+    RawValue { repr: RawValueRepr.Map(move m.entries) }
+}
+
+pub fn RawValue.into_unredacted(move v: RawValue) -> UnredactedValue {
+    UnredactedValue { raw: move v }
+}
+
+pub fn RawMap.empty() -> RawMap {
+    RawMap { entries: [] }
+}
+
+pub fn RawMapBuilder.new() -> RawMapBuilder {
+    RawMapBuilder { entries: [] }
+}
+
+pub fn RawMapBuilder.with_capacity(cap: u64) -> RawMapBuilder {
+    RawMapBuilder { entries: Vec.with_capacity<RawEntry>(cap) }
+}
+
+pub fn RawMapBuilder.put(mut b: RawMapBuilder, key: str, move value: RawValue) {
+    b.entries.push(RawEntry { key: key.clone(), value: move value })
+}
+
+pub fn RawMapBuilder.put_empty(mut b: RawMapBuilder, key: str) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.empty() })
+}
+
+pub fn RawMapBuilder.put_bool(mut b: RawMapBuilder, key: str, v: bool) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.bool_val(v) })
+}
+
+pub fn RawMapBuilder.put_int(mut b: RawMapBuilder, key: str, v: i64) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.int_val(v) })
+}
+
+pub fn RawMapBuilder.put_double(mut b: RawMapBuilder, key: str, v: f64) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.double_val(v) })
+}
+
+pub fn RawMapBuilder.put_str(mut b: RawMapBuilder, key: str, v: str) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.str_val(v) })
+}
+
+pub fn RawMapBuilder.put_bytes(mut b: RawMapBuilder, key: str, move v: Vec<u8>) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.bytes_val(move v) })
+}
+
+pub fn RawMapBuilder.into_raw(move b: RawMapBuilder) -> RawMap {
+    RawMap { entries: move b.entries }
+}
+
+pub fn RawMapBuilder.build(move b: RawMapBuilder) -> UnredactedMap {
+    UnredactedMap { raw: move b.entries }
+}
+
+pub fn RawResource.empty() -> RawResource {
+    RawResource { attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawResource.new(move attributes: RawMap, dropped_attributes_count: u32 = 0) -> RawResource {
+    RawResource { attributes: move attributes.entries, dropped_attributes_count }
+}
+
+pub fn RawScope.empty() -> RawScope {
+    RawScope { name: "", version: "", attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawScope.new(name: str, version: str, move attributes: RawMap, dropped_attributes_count: u32 = 0) -> RawScope {
+    RawScope {
+        name: name.clone(),
+        version: version.clone(),
+        attributes: move attributes.entries,
+        dropped_attributes_count,
+    }
+}
+
+pub struct RawEventBuilder {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub fn RawEventBuilder.new(name: str, time_unix_nano: ids.TimestampNs) -> RawEventBuilder {
+    RawEventBuilder { name: name.clone(), time_unix_nano, attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawEventBuilder.with_attributes(mut b: RawEventBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawEventBuilder.set_dropped_attributes_count(mut b: RawEventBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawEventBuilder.build(move b: RawEventBuilder) -> RawEvent {
+    RawEvent {
+        name: move b.name,
+        time_unix_nano: b.time_unix_nano,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+    }
+}
+
+pub struct RawLinkBuilder {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub fn RawLinkBuilder.new(trace_id: Option<ids.TraceId>, span_id: Option<ids.SpanId>) -> RawLinkBuilder {
+    RawLinkBuilder {
+        trace_id,
+        span_id,
+        trace_state: "",
+        attributes: [],
+        dropped_attributes_count: 0,
+        flags: 0,
+    }
+}
+
+pub fn RawLinkBuilder.set_trace_state(mut b: RawLinkBuilder, trace_state: str) {
+    b.trace_state = trace_state.clone()
+}
+
+pub fn RawLinkBuilder.with_attributes(mut b: RawLinkBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawLinkBuilder.set_dropped_attributes_count(mut b: RawLinkBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawLinkBuilder.set_flags(mut b: RawLinkBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawLinkBuilder.build(move b: RawLinkBuilder) -> RawLink {
+    RawLink {
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        trace_state: move b.trace_state,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        flags: b.flags,
+    }
+}
+
+pub struct RawSpanBuilder {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv events: Vec<RawEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RawLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub fn RawSpanBuilder.new(name: str) -> RawSpanBuilder {
+    RawSpanBuilder {
+        trace_id: .None,
+        span_id: .None,
+        parent_span_id: .None,
+        trace_state: "",
+        name: name.clone(),
+        kind: 0,
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        end_time_unix_nano: ids.TimestampNs.zero(),
+        attributes: [],
+        dropped_attributes_count: 0,
+        events: [],
+        dropped_events_count: 0,
+        links: [],
+        dropped_links_count: 0,
+        status_code: 0,
+        status_message: "",
+        flags: 0,
+    }
+}
+
+pub fn RawSpanBuilder.set_trace_id(mut b: RawSpanBuilder, trace_id: Option<ids.TraceId>) {
+    b.trace_id = trace_id
+}
+
+pub fn RawSpanBuilder.set_span_id(mut b: RawSpanBuilder, span_id: Option<ids.SpanId>) {
+    b.span_id = span_id
+}
+
+pub fn RawSpanBuilder.set_parent_span_id(mut b: RawSpanBuilder, parent_span_id: Option<ids.SpanId>) {
+    b.parent_span_id = parent_span_id
+}
+
+pub fn RawSpanBuilder.set_trace_state(mut b: RawSpanBuilder, trace_state: str) {
+    b.trace_state = trace_state.clone()
+}
+
+pub fn RawSpanBuilder.set_kind(mut b: RawSpanBuilder, kind: i32) {
+    b.kind = kind
+}
+
+pub fn RawSpanBuilder.set_times(mut b: RawSpanBuilder, start: ids.TimestampNs, end: ids.TimestampNs) {
+    b.start_time_unix_nano = start
+    b.end_time_unix_nano = end
+}
+
+pub fn RawSpanBuilder.with_attributes(mut b: RawSpanBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawSpanBuilder.set_dropped_attributes_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawSpanBuilder.push_event(mut b: RawSpanBuilder, move event: RawEvent) {
+    b.events.push(move event)
+}
+
+pub fn RawSpanBuilder.set_dropped_events_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_events_count = count
+}
+
+pub fn RawSpanBuilder.push_link(mut b: RawSpanBuilder, move link: RawLink) {
+    b.links.push(move link)
+}
+
+pub fn RawSpanBuilder.set_dropped_links_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_links_count = count
+}
+
+pub fn RawSpanBuilder.set_status(mut b: RawSpanBuilder, code: i32, message: str) {
+    b.status_code = code
+    b.status_message = message.clone()
+}
+
+pub fn RawSpanBuilder.set_flags(mut b: RawSpanBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawSpanBuilder.build(move b: RawSpanBuilder) -> RawSpan {
+    RawSpan {
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        parent_span_id: b.parent_span_id,
+        trace_state: move b.trace_state,
+        name: move b.name,
+        kind: b.kind,
+        start_time_unix_nano: b.start_time_unix_nano,
+        end_time_unix_nano: b.end_time_unix_nano,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        events: move b.events,
+        dropped_events_count: b.dropped_events_count,
+        links: move b.links,
+        dropped_links_count: b.dropped_links_count,
+        status_code: b.status_code,
+        status_message: move b.status_message,
+        flags: b.flags,
+    }
+}
+
+pub struct RawScopeSpansBuilder {
+    priv scope: RawScope
+    priv spans: Vec<RawSpan>
+    priv schema_url: str
+}
+
+pub fn RawScopeSpansBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeSpansBuilder {
+    RawScopeSpansBuilder { scope: move scope, spans: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeSpansBuilder.push_span(mut b: RawScopeSpansBuilder, move span: RawSpan) {
+    b.spans.push(move span)
+}
+
+pub fn RawScopeSpansBuilder.build(move b: RawScopeSpansBuilder) -> RawScopeSpans {
+    RawScopeSpans { scope: move b.scope, spans: move b.spans, schema_url: move b.schema_url }
+}
+
+pub struct RawResourceSpansBuilder {
+    priv resource: RawResource
+    priv scope_spans: Vec<RawScopeSpans>
+    priv schema_url: str
+}
+
+pub fn RawResourceSpansBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceSpansBuilder {
+    RawResourceSpansBuilder {
+        resource: move resource,
+        scope_spans: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceSpansBuilder.push_scope_spans(mut b: RawResourceSpansBuilder, move ss: RawScopeSpans) {
+    b.scope_spans.push(move ss)
+}
+
+pub fn RawResourceSpansBuilder.build(move b: RawResourceSpansBuilder) -> RawResourceSpans {
+    RawResourceSpans {
+        resource: move b.resource,
+        scope_spans: move b.scope_spans,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct TraceBatchBuilder {
+    priv resource_spans: Vec<RawResourceSpans>
+}
+
+pub fn TraceBatchBuilder.new() -> TraceBatchBuilder {
+    TraceBatchBuilder { resource_spans: [] }
+}
+
+pub fn TraceBatchBuilder.push_resource_spans(mut b: TraceBatchBuilder, move rs: RawResourceSpans) {
+    b.resource_spans.push(move rs)
+}
+
+pub fn TraceBatchBuilder.build(move b: TraceBatchBuilder) -> UnredactedTraces {
+    UnredactedTraces { resource_spans: move b.resource_spans }
+}
+
+// --- Log builders ---
+
+pub struct RawLogRecordBuilder {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RawValue
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub fn RawLogRecordBuilder.new() -> RawLogRecordBuilder {
+    RawLogRecordBuilder {
+        time_unix_nano: ids.TimestampNs.zero(),
+        observed_time_unix_nano: ids.TimestampNs.zero(),
+        severity_number: 0,
+        severity_text: "",
+        body: RawValue.empty(),
+        attributes: [],
+        dropped_attributes_count: 0,
+        flags: 0,
+        trace_id: .None,
+        span_id: .None,
+        event_name: "",
+    }
+}
+
+pub fn RawLogRecordBuilder.set_time(mut b: RawLogRecordBuilder, ts: ids.TimestampNs) {
+    b.time_unix_nano = ts
+}
+
+pub fn RawLogRecordBuilder.set_observed_time(mut b: RawLogRecordBuilder, ts: ids.TimestampNs) {
+    b.observed_time_unix_nano = ts
+}
+
+pub fn RawLogRecordBuilder.set_severity(mut b: RawLogRecordBuilder, number: i32, text: str) {
+    b.severity_number = number
+    b.severity_text = text.clone()
+}
+
+pub fn RawLogRecordBuilder.set_body(mut b: RawLogRecordBuilder, move body: RawValue) {
+    b.body = move body
+}
+
+pub fn RawLogRecordBuilder.with_attributes(mut b: RawLogRecordBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawLogRecordBuilder.set_dropped_attributes_count(mut b: RawLogRecordBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawLogRecordBuilder.set_flags(mut b: RawLogRecordBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawLogRecordBuilder.set_trace_context(
+    mut b: RawLogRecordBuilder,
+    trace_id: Option<ids.TraceId>,
+    span_id: Option<ids.SpanId>,
+) {
+    b.trace_id = trace_id
+    b.span_id = span_id
+}
+
+pub fn RawLogRecordBuilder.set_event_name(mut b: RawLogRecordBuilder, name: str) {
+    b.event_name = name.clone()
+}
+
+pub fn RawLogRecordBuilder.build(move b: RawLogRecordBuilder) -> RawLogRecord {
+    RawLogRecord {
+        time_unix_nano: b.time_unix_nano,
+        observed_time_unix_nano: b.observed_time_unix_nano,
+        severity_number: b.severity_number,
+        severity_text: move b.severity_text,
+        body: move b.body,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        flags: b.flags,
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        event_name: move b.event_name,
+    }
+}
+
+pub struct RawScopeLogsBuilder {
+    priv scope: RawScope
+    priv log_records: Vec<RawLogRecord>
+    priv schema_url: str
+}
+
+pub fn RawScopeLogsBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeLogsBuilder {
+    RawScopeLogsBuilder { scope: move scope, log_records: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeLogsBuilder.push_log_record(mut b: RawScopeLogsBuilder, move lr: RawLogRecord) {
+    b.log_records.push(move lr)
+}
+
+pub fn RawScopeLogsBuilder.build(move b: RawScopeLogsBuilder) -> RawScopeLogs {
+    RawScopeLogs {
+        scope: move b.scope,
+        log_records: move b.log_records,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct RawResourceLogsBuilder {
+    priv resource: RawResource
+    priv scope_logs: Vec<RawScopeLogs>
+    priv schema_url: str
+}
+
+pub fn RawResourceLogsBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceLogsBuilder {
+    RawResourceLogsBuilder {
+        resource: move resource,
+        scope_logs: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceLogsBuilder.push_scope_logs(mut b: RawResourceLogsBuilder, move sl: RawScopeLogs) {
+    b.scope_logs.push(move sl)
+}
+
+pub fn RawResourceLogsBuilder.build(move b: RawResourceLogsBuilder) -> RawResourceLogs {
+    RawResourceLogs {
+        resource: move b.resource,
+        scope_logs: move b.scope_logs,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct LogBatchBuilder {
+    priv resource_logs: Vec<RawResourceLogs>
+}
+
+pub fn LogBatchBuilder.new() -> LogBatchBuilder {
+    LogBatchBuilder { resource_logs: [] }
+}
+
+pub fn LogBatchBuilder.push_resource_logs(mut b: LogBatchBuilder, move rl: RawResourceLogs) {
+    b.resource_logs.push(move rl)
+}
+
+pub fn LogBatchBuilder.build(move b: LogBatchBuilder) -> UnredactedLogs {
+    UnredactedLogs { resource_logs: move b.resource_logs }
+}
+
+// --- Metric builders ---
+
+pub struct RawExemplarBuilder {
+    priv filtered_attributes: Vec<RawEntry>
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub fn RawExemplarBuilder.new(time_unix_nano: ids.TimestampNs, value: NumberValue) -> RawExemplarBuilder {
+    RawExemplarBuilder {
+        filtered_attributes: [],
+        time_unix_nano,
+        value,
+        trace_id: .None,
+        span_id: .None,
+    }
+}
+
+pub fn RawExemplarBuilder.with_filtered_attributes(mut b: RawExemplarBuilder, move attributes: RawMap) {
+    b.filtered_attributes = move attributes.entries
+}
+
+pub fn RawExemplarBuilder.set_trace_context(
+    mut b: RawExemplarBuilder,
+    trace_id: Option<ids.TraceId>,
+    span_id: Option<ids.SpanId>,
+) {
+    b.trace_id = trace_id
+    b.span_id = span_id
+}
+
+pub fn RawExemplarBuilder.build(move b: RawExemplarBuilder) -> RawExemplar {
+    RawExemplar {
+        filtered_attributes: move b.filtered_attributes,
+        time_unix_nano: b.time_unix_nano,
+        value: b.value,
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+    }
+}
+
+pub struct RawNumberPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawNumberPointBuilder.new(time_unix_nano: ids.TimestampNs, value: NumberValue) -> RawNumberPointBuilder {
+    RawNumberPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        value,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawNumberPointBuilder.set_start_time(mut b: RawNumberPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawNumberPointBuilder.with_attributes(mut b: RawNumberPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawNumberPointBuilder.push_exemplar(mut b: RawNumberPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawNumberPointBuilder.set_flags(mut b: RawNumberPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawNumberPointBuilder.build(move b: RawNumberPointBuilder) -> RawNumberPoint {
+    RawNumberPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        value: b.value,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+
+pub struct RawHistogramPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawHistogramPointBuilder.new(time_unix_nano: ids.TimestampNs, count: u64) -> RawHistogramPointBuilder {
+    RawHistogramPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum: .None,
+        bucket_counts: [],
+        explicit_bounds: [],
+        min: .None,
+        max: .None,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawHistogramPointBuilder.set_start_time(mut b: RawHistogramPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawHistogramPointBuilder.set_sum(mut b: RawHistogramPointBuilder, sum: Option<f64>) {
+    b.sum = sum
+}
+
+pub fn RawHistogramPointBuilder.set_buckets(
+    mut b: RawHistogramPointBuilder,
+    move bucket_counts: Vec<u64>,
+    move explicit_bounds: Vec<f64>,
+) {
+    b.bucket_counts = move bucket_counts
+    b.explicit_bounds = move explicit_bounds
+}
+
+pub fn RawHistogramPointBuilder.set_min_max(mut b: RawHistogramPointBuilder, min: Option<f64>, max: Option<f64>) {
+    b.min = min
+    b.max = max
+}
+
+pub fn RawHistogramPointBuilder.with_attributes(mut b: RawHistogramPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawHistogramPointBuilder.push_exemplar(mut b: RawHistogramPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawHistogramPointBuilder.set_flags(mut b: RawHistogramPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawHistogramPointBuilder.build(move b: RawHistogramPointBuilder) -> RawHistogramPoint {
+    RawHistogramPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        bucket_counts: move b.bucket_counts,
+        explicit_bounds: move b.explicit_bounds,
+        min: b.min,
+        max: b.max,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+
+pub struct RawExpHistogramPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawExpHistogramPointBuilder.new(
+    time_unix_nano: ids.TimestampNs,
+    count: u64,
+    scale: i32,
+) -> RawExpHistogramPointBuilder {
+    RawExpHistogramPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum: .None,
+        scale,
+        zero_count: 0,
+        positive_offset: 0,
+        positive_buckets: [],
+        negative_offset: 0,
+        negative_buckets: [],
+        min: .None,
+        max: .None,
+        zero_threshold: 0.0,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawExpHistogramPointBuilder.set_start_time(mut b: RawExpHistogramPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawExpHistogramPointBuilder.set_sum(mut b: RawExpHistogramPointBuilder, sum: Option<f64>) {
+    b.sum = sum
+}
+
+pub fn RawExpHistogramPointBuilder.set_zero(mut b: RawExpHistogramPointBuilder, zero_count: u64, zero_threshold: f64) {
+    b.zero_count = zero_count
+    b.zero_threshold = zero_threshold
+}
+
+pub fn RawExpHistogramPointBuilder.set_positive(
+    mut b: RawExpHistogramPointBuilder,
+    offset: i32,
+    move buckets: Vec<u64>,
+) {
+    b.positive_offset = offset
+    b.positive_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.set_negative(
+    mut b: RawExpHistogramPointBuilder,
+    offset: i32,
+    move buckets: Vec<u64>,
+) {
+    b.negative_offset = offset
+    b.negative_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.set_min_max(
+    mut b: RawExpHistogramPointBuilder,
+    min: Option<f64>,
+    max: Option<f64>,
+) {
+    b.min = min
+    b.max = max
+}
+
+pub fn RawExpHistogramPointBuilder.with_attributes(mut b: RawExpHistogramPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawExpHistogramPointBuilder.push_exemplar(mut b: RawExpHistogramPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawExpHistogramPointBuilder.set_flags(mut b: RawExpHistogramPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawExpHistogramPointBuilder.build(move b: RawExpHistogramPointBuilder) -> RawExpHistogramPoint {
+    RawExpHistogramPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        scale: b.scale,
+        zero_count: b.zero_count,
+        positive_offset: b.positive_offset,
+        positive_buckets: move b.positive_buckets,
+        negative_offset: b.negative_offset,
+        negative_buckets: move b.negative_buckets,
+        min: b.min,
+        max: b.max,
+        zero_threshold: b.zero_threshold,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+
+pub struct RawSummaryPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+pub fn RawSummaryPointBuilder.new(time_unix_nano: ids.TimestampNs, count: u64, sum: f64) -> RawSummaryPointBuilder {
+    RawSummaryPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum,
+        quantile_values: [],
+        flags: 0,
+    }
+}
+
+pub fn RawSummaryPointBuilder.set_start_time(mut b: RawSummaryPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawSummaryPointBuilder.with_attributes(mut b: RawSummaryPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawSummaryPointBuilder.push_quantile(mut b: RawSummaryPointBuilder, q: QuantileValue) {
+    b.quantile_values.push(q)
+}
+
+pub fn RawSummaryPointBuilder.set_flags(mut b: RawSummaryPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawSummaryPointBuilder.build(move b: RawSummaryPointBuilder) -> RawSummaryPoint {
+    RawSummaryPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        quantile_values: move b.quantile_values,
+        flags: b.flags,
+    }
+}
+
+pub struct RawMetricBuilder {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: Vec<RawEntry>
+}
+
+pub fn RawMetricBuilder.new(name: str, description: str = "", unit: str = "") -> RawMetricBuilder {
+    RawMetricBuilder {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        metadata: [],
+    }
+}
+
+pub fn RawMetricBuilder.with_metadata(mut b: RawMetricBuilder, move metadata: RawMap) {
+    b.metadata = move metadata.entries
+}
+
+pub fn RawMetricBuilder.build_gauge(move b: RawMetricBuilder, move data_points: Vec<RawNumberPoint>) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Gauge { data_points: move data_points },
+    }
+}
+
+pub fn RawMetricBuilder.build_sum(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawNumberPoint>,
+    aggregation_temporality: i32,
+    is_monotonic: bool,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Sum {
+            data_points: move data_points,
+            aggregation_temporality,
+            is_monotonic,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_histogram(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawHistogramPoint>,
+    aggregation_temporality: i32,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Histogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_exponential_histogram(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawExpHistogramPoint>,
+    aggregation_temporality: i32,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.ExponentialHistogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_summary(move b: RawMetricBuilder, move data_points: Vec<RawSummaryPoint>) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Summary { data_points: move data_points },
+    }
+}
+
+pub struct RawScopeMetricsBuilder {
+    priv scope: RawScope
+    priv metrics: Vec<RawMetric>
+    priv schema_url: str
+}
+
+pub fn RawScopeMetricsBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeMetricsBuilder {
+    RawScopeMetricsBuilder { scope: move scope, metrics: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeMetricsBuilder.push_metric(mut b: RawScopeMetricsBuilder, move metric: RawMetric) {
+    b.metrics.push(move metric)
+}
+
+pub fn RawScopeMetricsBuilder.build(move b: RawScopeMetricsBuilder) -> RawScopeMetrics {
+    RawScopeMetrics {
+        scope: move b.scope,
+        metrics: move b.metrics,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct RawResourceMetricsBuilder {
+    priv resource: RawResource
+    priv scope_metrics: Vec<RawScopeMetrics>
+    priv schema_url: str
+}
+
+pub fn RawResourceMetricsBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceMetricsBuilder {
+    RawResourceMetricsBuilder {
+        resource: move resource,
+        scope_metrics: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceMetricsBuilder.push_scope_metrics(mut b: RawResourceMetricsBuilder, move sm: RawScopeMetrics) {
+    b.scope_metrics.push(move sm)
+}
+
+pub fn RawResourceMetricsBuilder.build(move b: RawResourceMetricsBuilder) -> RawResourceMetrics {
+    RawResourceMetrics {
+        resource: move b.resource,
+        scope_metrics: move b.scope_metrics,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct MetricBatchBuilder {
+    priv resource_metrics: Vec<RawResourceMetrics>
+}
+
+pub fn MetricBatchBuilder.new() -> MetricBatchBuilder {
+    MetricBatchBuilder { resource_metrics: [] }
+}
+
+pub fn MetricBatchBuilder.push_resource_metrics(mut b: MetricBatchBuilder, move rm: RawResourceMetrics) {
+    b.resource_metrics.push(move rm)
+}
+
+pub fn MetricBatchBuilder.build(move b: MetricBatchBuilder) -> UnredactedMetrics {
+    UnredactedMetrics { resource_metrics: move b.resource_metrics }
+}
+
+// --- Unforgeable sealed redacted types (priv fields only, zero public constructors) ---
+
+pub struct RedactedText {
+    priv text: str
+}
+
+pub fn RedactedText.as_str(t: RedactedText) -> view str { t.text }
+pub fn RedactedText.to_str(t: RedactedText) -> str { t.text.clone() }
+
+impl std.Show for RedactedText {
+    fn show(_t: RedactedText, mut s: str) {
+        s.push("[redacted-text]")
+    }
+}
+
+priv enum ValueRepr {
+    Empty
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    Array(Vec<RedactedValue>)
+    Map(RedactedMap)
+}
+
+pub struct RedactedValue {
+    priv inner: ValueRepr
+}
+
+impl std.Show for RedactedValue {
+    fn show(_v: RedactedValue, mut s: str) {
+        s.push("[redacted-value]")
+    }
+}
+
+priv struct RedactedEntry {
+    key: str
+    value: RedactedValue
+}
+
+pub struct RedactedMap {
+    priv entries: Vec<RedactedEntry>
+}
+
+impl std.Show for RedactedMap {
+    fn show(_m: RedactedMap, mut s: str) {
+        s.push("[redacted-map]")
+    }
+}
+
+pub fn RedactedValue.kind(v: RedactedValue) -> ValueKind {
+    match v.inner {
+        ValueRepr.Empty => ValueKind.Empty
+        ValueRepr.Bool(_) => ValueKind.Bool
+        ValueRepr.Int(_) => ValueKind.Int
+        ValueRepr.Double(_) => ValueKind.Double
+        ValueRepr.Str(_) => ValueKind.Str
+        ValueRepr.Bytes(_) => ValueKind.Bytes
+        ValueRepr.Array(_) => ValueKind.Array
+        ValueRepr.Map(_) => ValueKind.Map
+    }
+}
+
+pub fn RedactedValue.as_bool(v: RedactedValue) -> Option<bool> {
+    if v.inner is ValueRepr.Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn RedactedValue.as_int(v: RedactedValue) -> Option<i64> {
+    if v.inner is ValueRepr.Int(i) { .Some(i) } else { .None }
+}
+
+pub fn RedactedValue.as_double(v: RedactedValue) -> Option<f64> {
+    if v.inner is ValueRepr.Double(f) { .Some(f) } else { .None }
+}
+
+pub fn RedactedValue.as_str(v: RedactedValue) -> Option<view str> {
+    if v.inner is ValueRepr.Str(s) {
+        Option<view str>.Some { value: s }
+    } else {
+        Option<view str>.None
+    }
+}
+
+pub fn RedactedValue.as_bytes(v: RedactedValue) -> Option<[u8]> {
+    if v.inner is ValueRepr.Bytes(b) {
+        .Some(b.view_of())
+    } else {
+        .None
+    }
+}
+
+pub fn RedactedValue.array_len(v: RedactedValue) -> u64 {
+    if v.inner is ValueRepr.Array(items) { items.len() } else { 0 }
+}
+
+pub fn RedactedValue.array_at(v: RedactedValue, i: u64) -> Option<view RedactedValue> {
+    if v.inner is ValueRepr.Array(items) {
+        items.get_view(i)
+    } else {
+        Option<view RedactedValue>.None
+    }
+}
+
+pub fn RedactedValue.as_map(v: RedactedValue) -> Option<view RedactedMap> {
+    if v.inner is ValueRepr.Map(m) {
+        Option<view RedactedMap>.Some { value: m }
+    } else {
+        Option<view RedactedMap>.None
+    }
+}
+
+pub fn RedactedMap.len(m: RedactedMap) -> u64 { m.entries.len() }
+pub fn RedactedMap.is_empty(m: RedactedMap) -> bool { m.entries.is_empty() }
+
+pub fn RedactedMap.key_at(m: RedactedMap, i: u64) -> view str {
+    let e: view RedactedEntry = m.entries.items.get(i)
+    e.key
+}
+
+pub fn RedactedMap.value_at(m: RedactedMap, i: u64) -> view RedactedValue {
+    let e: view RedactedEntry = m.entries.items.get(i)
+    e.value
+}
+
+// Returns the last string value matching key, mirroring Go's util.LastValue.
+pub fn RedactedMap.last_str(m: RedactedMap, key: str) -> Option<view str> {
+    let i: u64 = m.entries.len()
+    while i > 0 {
+        i -= 1
+        let e: view RedactedEntry = m.entries.items.get(i)
+        if e.key == key {
+            if e.value.inner is ValueRepr.Str(s) {
+                return Option<view str>.Some { value: s }
+            }
+            return Option<view str>.None
+        }
+    }
+    Option<view str>.None
+}
+
+// --- Sealed Traces ---
+
+pub struct RedactedResource {
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedResource.attributes(r: RedactedResource) -> view RedactedMap { r.attributes }
+pub fn RedactedResource.dropped_attributes_count(r: RedactedResource) -> u32 { r.dropped_attributes_count }
+
+pub struct RedactedScope {
+    priv name: str
+    priv version: str
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedScope.name(s: RedactedScope) -> view str { s.name }
+pub fn RedactedScope.version(s: RedactedScope) -> view str { s.version }
+pub fn RedactedScope.attributes(s: RedactedScope) -> view RedactedMap { s.attributes }
+pub fn RedactedScope.dropped_attributes_count(s: RedactedScope) -> u32 { s.dropped_attributes_count }
+
+pub struct RedactedEvent {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedEvent.name(e: RedactedEvent) -> view str { e.name }
+pub fn RedactedEvent.time_unix_nano(e: RedactedEvent) -> ids.TimestampNs { e.time_unix_nano }
+pub fn RedactedEvent.attributes(e: RedactedEvent) -> view RedactedMap { e.attributes }
+pub fn RedactedEvent.dropped_attributes_count(e: RedactedEvent) -> u32 { e.dropped_attributes_count }
+
+pub struct RedactedLink {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub fn RedactedLink.trace_id(l: RedactedLink) -> Option<ids.TraceId> { l.trace_id }
+pub fn RedactedLink.span_id(l: RedactedLink) -> Option<ids.SpanId> { l.span_id }
+pub fn RedactedLink.trace_state(l: RedactedLink) -> view str { l.trace_state }
+pub fn RedactedLink.attributes(l: RedactedLink) -> view RedactedMap { l.attributes }
+pub fn RedactedLink.dropped_attributes_count(l: RedactedLink) -> u32 { l.dropped_attributes_count }
+pub fn RedactedLink.flags(l: RedactedLink) -> u32 { l.flags }
+
+pub struct RedactedSpan {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv events: Vec<RedactedEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RedactedLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub fn RedactedSpan.trace_id(s: RedactedSpan) -> Option<ids.TraceId> { s.trace_id }
+pub fn RedactedSpan.span_id(s: RedactedSpan) -> Option<ids.SpanId> { s.span_id }
+pub fn RedactedSpan.parent_span_id(s: RedactedSpan) -> Option<ids.SpanId> { s.parent_span_id }
+pub fn RedactedSpan.trace_state(s: RedactedSpan) -> view str { s.trace_state }
+pub fn RedactedSpan.name(s: RedactedSpan) -> view str { s.name }
+pub fn RedactedSpan.kind(s: RedactedSpan) -> i32 { s.kind }
+pub fn RedactedSpan.start_time_unix_nano(s: RedactedSpan) -> ids.TimestampNs { s.start_time_unix_nano }
+pub fn RedactedSpan.end_time_unix_nano(s: RedactedSpan) -> ids.TimestampNs { s.end_time_unix_nano }
+pub fn RedactedSpan.attributes(s: RedactedSpan) -> view RedactedMap { s.attributes }
+pub fn RedactedSpan.dropped_attributes_count(s: RedactedSpan) -> u32 { s.dropped_attributes_count }
+pub fn RedactedSpan.events_len(s: RedactedSpan) -> u64 { s.events.len() }
+pub fn RedactedSpan.event_at(s: RedactedSpan, i: u64) -> Option<view RedactedEvent> { s.events.get_view(i) }
+pub fn RedactedSpan.dropped_events_count(s: RedactedSpan) -> u32 { s.dropped_events_count }
+pub fn RedactedSpan.links_len(s: RedactedSpan) -> u64 { s.links.len() }
+pub fn RedactedSpan.link_at(s: RedactedSpan, i: u64) -> Option<view RedactedLink> { s.links.get_view(i) }
+pub fn RedactedSpan.dropped_links_count(s: RedactedSpan) -> u32 { s.dropped_links_count }
+pub fn RedactedSpan.status_code(s: RedactedSpan) -> i32 { s.status_code }
+pub fn RedactedSpan.status_message(s: RedactedSpan) -> view str { s.status_message }
+pub fn RedactedSpan.flags(s: RedactedSpan) -> u32 { s.flags }
+
+pub struct RedactedScopeSpans {
+    priv scope: RedactedScope
+    priv spans: Vec<RedactedSpan>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeSpans.scope(ss: RedactedScopeSpans) -> view RedactedScope { ss.scope }
+pub fn RedactedScopeSpans.spans_len(ss: RedactedScopeSpans) -> u64 { ss.spans.len() }
+pub fn RedactedScopeSpans.span_at(ss: RedactedScopeSpans, i: u64) -> Option<view RedactedSpan> { ss.spans.get_view(i) }
+pub fn RedactedScopeSpans.schema_url(ss: RedactedScopeSpans) -> view str { ss.schema_url }
+
+pub struct RedactedResourceSpans {
+    priv resource: RedactedResource
+    priv scope_spans: Vec<RedactedScopeSpans>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceSpans.resource(rs: RedactedResourceSpans) -> view RedactedResource { rs.resource }
+pub fn RedactedResourceSpans.scope_spans_len(rs: RedactedResourceSpans) -> u64 { rs.scope_spans.len() }
+pub fn RedactedResourceSpans.scope_spans_at(
+    rs: RedactedResourceSpans,
+    i: u64,
+) -> Option<view RedactedScopeSpans> { rs.scope_spans.get_view(i) }
+pub fn RedactedResourceSpans.schema_url(rs: RedactedResourceSpans) -> view str { rs.schema_url }
+
+pub struct RedactedTraces {
+    priv resource_spans: Vec<RedactedResourceSpans>
+}
+
+pub fn RedactedTraces.resource_spans_len(t: RedactedTraces) -> u64 { t.resource_spans.len() }
+pub fn RedactedTraces.resource_spans_at(
+    t: RedactedTraces,
+    i: u64,
+) -> Option<view RedactedResourceSpans> { t.resource_spans.get_view(i) }
+
+impl std.Show for RedactedTraces {
+    fn show(_t: RedactedTraces, mut s: str) {
+        s.push("[redacted-traces]")
+    }
+}
+
+// --- Sealed Logs ---
+
+pub struct RedactedLogRecord {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RedactedValue
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub fn RedactedLogRecord.time_unix_nano(r: RedactedLogRecord) -> ids.TimestampNs { r.time_unix_nano }
+pub fn RedactedLogRecord.observed_time_unix_nano(r: RedactedLogRecord) -> ids.TimestampNs { r.observed_time_unix_nano }
+pub fn RedactedLogRecord.severity_number(r: RedactedLogRecord) -> i32 { r.severity_number }
+pub fn RedactedLogRecord.severity_text(r: RedactedLogRecord) -> view str { r.severity_text }
+pub fn RedactedLogRecord.body(r: RedactedLogRecord) -> view RedactedValue { r.body }
+pub fn RedactedLogRecord.attributes(r: RedactedLogRecord) -> view RedactedMap { r.attributes }
+pub fn RedactedLogRecord.dropped_attributes_count(r: RedactedLogRecord) -> u32 { r.dropped_attributes_count }
+pub fn RedactedLogRecord.flags(r: RedactedLogRecord) -> u32 { r.flags }
+pub fn RedactedLogRecord.trace_id(r: RedactedLogRecord) -> Option<ids.TraceId> { r.trace_id }
+pub fn RedactedLogRecord.span_id(r: RedactedLogRecord) -> Option<ids.SpanId> { r.span_id }
+pub fn RedactedLogRecord.event_name(r: RedactedLogRecord) -> view str { r.event_name }
+
+pub struct RedactedScopeLogs {
+    priv scope: RedactedScope
+    priv log_records: Vec<RedactedLogRecord>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeLogs.scope(sl: RedactedScopeLogs) -> view RedactedScope { sl.scope }
+pub fn RedactedScopeLogs.log_records_len(sl: RedactedScopeLogs) -> u64 { sl.log_records.len() }
+pub fn RedactedScopeLogs.log_record_at(sl: RedactedScopeLogs, i: u64) -> Option<view RedactedLogRecord> {
+    sl.log_records.get_view(i)
+}
+pub fn RedactedScopeLogs.schema_url(sl: RedactedScopeLogs) -> view str { sl.schema_url }
+
+pub struct RedactedResourceLogs {
+    priv resource: RedactedResource
+    priv scope_logs: Vec<RedactedScopeLogs>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceLogs.resource(rl: RedactedResourceLogs) -> view RedactedResource { rl.resource }
+pub fn RedactedResourceLogs.scope_logs_len(rl: RedactedResourceLogs) -> u64 { rl.scope_logs.len() }
+pub fn RedactedResourceLogs.scope_logs_at(rl: RedactedResourceLogs, i: u64) -> Option<view RedactedScopeLogs> {
+    rl.scope_logs.get_view(i)
+}
+pub fn RedactedResourceLogs.schema_url(rl: RedactedResourceLogs) -> view str { rl.schema_url }
+
+pub struct RedactedLogs {
+    priv resource_logs: Vec<RedactedResourceLogs>
+}
+
+pub fn RedactedLogs.resource_logs_len(l: RedactedLogs) -> u64 { l.resource_logs.len() }
+pub fn RedactedLogs.resource_logs_at(l: RedactedLogs, i: u64) -> Option<view RedactedResourceLogs> {
+    l.resource_logs.get_view(i)
+}
+
+impl std.Show for RedactedLogs {
+    fn show(_l: RedactedLogs, mut s: str) {
+        s.push("[redacted-logs]")
+    }
+}
+
+// --- Sealed Metrics ---
+
+pub struct RedactedExemplar {
+    priv filtered_attributes: RedactedMap
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub fn RedactedExemplar.filtered_attributes(e: RedactedExemplar) -> view RedactedMap { e.filtered_attributes }
+pub fn RedactedExemplar.time_unix_nano(e: RedactedExemplar) -> ids.TimestampNs { e.time_unix_nano }
+pub fn RedactedExemplar.value(e: RedactedExemplar) -> NumberValue { e.value }
+pub fn RedactedExemplar.trace_id(e: RedactedExemplar) -> Option<ids.TraceId> { e.trace_id }
+pub fn RedactedExemplar.span_id(e: RedactedExemplar) -> Option<ids.SpanId> { e.span_id }
+
+pub struct RedactedNumberPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedNumberPoint.attributes(p: RedactedNumberPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedNumberPoint.start_time_unix_nano(p: RedactedNumberPoint) -> ids.TimestampNs { p.start_time_unix_nano }
+pub fn RedactedNumberPoint.time_unix_nano(p: RedactedNumberPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedNumberPoint.value(p: RedactedNumberPoint) -> NumberValue { p.value }
+pub fn RedactedNumberPoint.exemplars_len(p: RedactedNumberPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedNumberPoint.exemplar_at(p: RedactedNumberPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedNumberPoint.flags(p: RedactedNumberPoint) -> u32 { p.flags }
+
+pub struct RedactedHistogramPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedHistogramPoint.attributes(p: RedactedHistogramPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedHistogramPoint.start_time_unix_nano(p: RedactedHistogramPoint) -> ids.TimestampNs {
+    p.start_time_unix_nano
+}
+pub fn RedactedHistogramPoint.time_unix_nano(p: RedactedHistogramPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedHistogramPoint.count(p: RedactedHistogramPoint) -> u64 { p.count }
+pub fn RedactedHistogramPoint.sum(p: RedactedHistogramPoint) -> Option<f64> { p.sum }
+pub fn RedactedHistogramPoint.bucket_counts(p: RedactedHistogramPoint) -> [u64] { p.bucket_counts.view_of() }
+pub fn RedactedHistogramPoint.explicit_bounds(p: RedactedHistogramPoint) -> [f64] { p.explicit_bounds.view_of() }
+pub fn RedactedHistogramPoint.min(p: RedactedHistogramPoint) -> Option<f64> { p.min }
+pub fn RedactedHistogramPoint.max(p: RedactedHistogramPoint) -> Option<f64> { p.max }
+pub fn RedactedHistogramPoint.exemplars_len(p: RedactedHistogramPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedHistogramPoint.exemplar_at(p: RedactedHistogramPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedHistogramPoint.flags(p: RedactedHistogramPoint) -> u32 { p.flags }
+
+pub struct RedactedExpHistogramPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedExpHistogramPoint.attributes(p: RedactedExpHistogramPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedExpHistogramPoint.start_time_unix_nano(p: RedactedExpHistogramPoint) -> ids.TimestampNs {
+    p.start_time_unix_nano
+}
+pub fn RedactedExpHistogramPoint.time_unix_nano(p: RedactedExpHistogramPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedExpHistogramPoint.count(p: RedactedExpHistogramPoint) -> u64 { p.count }
+pub fn RedactedExpHistogramPoint.sum(p: RedactedExpHistogramPoint) -> Option<f64> { p.sum }
+pub fn RedactedExpHistogramPoint.scale(p: RedactedExpHistogramPoint) -> i32 { p.scale }
+pub fn RedactedExpHistogramPoint.zero_count(p: RedactedExpHistogramPoint) -> u64 { p.zero_count }
+pub fn RedactedExpHistogramPoint.positive_offset(p: RedactedExpHistogramPoint) -> i32 { p.positive_offset }
+pub fn RedactedExpHistogramPoint.positive_buckets(p: RedactedExpHistogramPoint) -> [u64] {
+    p.positive_buckets.view_of()
+}
+pub fn RedactedExpHistogramPoint.negative_offset(p: RedactedExpHistogramPoint) -> i32 { p.negative_offset }
+pub fn RedactedExpHistogramPoint.negative_buckets(p: RedactedExpHistogramPoint) -> [u64] {
+    p.negative_buckets.view_of()
+}
+pub fn RedactedExpHistogramPoint.min(p: RedactedExpHistogramPoint) -> Option<f64> { p.min }
+pub fn RedactedExpHistogramPoint.max(p: RedactedExpHistogramPoint) -> Option<f64> { p.max }
+pub fn RedactedExpHistogramPoint.zero_threshold(p: RedactedExpHistogramPoint) -> f64 { p.zero_threshold }
+pub fn RedactedExpHistogramPoint.exemplars_len(p: RedactedExpHistogramPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedExpHistogramPoint.exemplar_at(p: RedactedExpHistogramPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedExpHistogramPoint.flags(p: RedactedExpHistogramPoint) -> u32 { p.flags }
+
+pub struct RedactedSummaryPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+pub fn RedactedSummaryPoint.attributes(p: RedactedSummaryPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedSummaryPoint.start_time_unix_nano(p: RedactedSummaryPoint) -> ids.TimestampNs { p.start_time_unix_nano }
+pub fn RedactedSummaryPoint.time_unix_nano(p: RedactedSummaryPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedSummaryPoint.count(p: RedactedSummaryPoint) -> u64 { p.count }
+pub fn RedactedSummaryPoint.sum(p: RedactedSummaryPoint) -> f64 { p.sum }
+pub fn RedactedSummaryPoint.quantile_values(p: RedactedSummaryPoint) -> [QuantileValue] {
+    p.quantile_values.view_of()
+}
+pub fn RedactedSummaryPoint.flags(p: RedactedSummaryPoint) -> u32 { p.flags }
+
+priv enum MetricData {
+    Gauge { data_points: Vec<RedactedNumberPoint> }
+    Sum { data_points: Vec<RedactedNumberPoint>, aggregation_temporality: i32, is_monotonic: bool }
+    Histogram { data_points: Vec<RedactedHistogramPoint>, aggregation_temporality: i32 }
+    ExponentialHistogram { data_points: Vec<RedactedExpHistogramPoint>, aggregation_temporality: i32 }
+    Summary { data_points: Vec<RedactedSummaryPoint> }
+}
+
+pub struct RedactedMetric {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: RedactedMap
+    priv data: MetricData
+}
+
+pub fn RedactedMetric.name(m: RedactedMetric) -> view str { m.name }
+pub fn RedactedMetric.description(m: RedactedMetric) -> view str { m.description }
+pub fn RedactedMetric.unit(m: RedactedMetric) -> view str { m.unit }
+pub fn RedactedMetric.metadata(m: RedactedMetric) -> view RedactedMap { m.metadata }
+
+pub fn RedactedMetric.kind(m: RedactedMetric) -> RedactedMetricKind {
+    match m.data {
+        MetricData.Gauge { .. } => RedactedMetricKind.Gauge
+        MetricData.Sum { .. } => RedactedMetricKind.Sum
+        MetricData.Histogram { .. } => RedactedMetricKind.Histogram
+        MetricData.ExponentialHistogram { .. } => RedactedMetricKind.ExponentialHistogram
+        MetricData.Summary { .. } => RedactedMetricKind.Summary
+    }
+}
+
+pub fn RedactedMetric.aggregation_temporality(m: RedactedMetric) -> i32 {
+    match m.data {
+        MetricData.Sum { aggregation_temporality, .. } => aggregation_temporality
+        MetricData.Histogram { aggregation_temporality, .. } => aggregation_temporality
+        MetricData.ExponentialHistogram { aggregation_temporality, .. } => aggregation_temporality
+        _ => 0
+    }
+}
+
+pub fn RedactedMetric.is_monotonic(m: RedactedMetric) -> bool {
+    if m.data is MetricData.Sum { is_monotonic, .. } { is_monotonic } else { false }
+}
+
+pub fn RedactedMetric.number_points_len(m: RedactedMetric) -> u64 {
+    match m.data {
+        MetricData.Gauge { data_points } => data_points.len()
+        MetricData.Sum { data_points, .. } => data_points.len()
+        _ => 0
+    }
+}
+
+pub fn RedactedMetric.number_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedNumberPoint> {
+    match m.data {
+        MetricData.Gauge { data_points } => data_points.get_view(i)
+        MetricData.Sum { data_points, .. } => data_points.get_view(i)
+        _ => Option<view RedactedNumberPoint>.None
+    }
+}
+
+pub fn RedactedMetric.histogram_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.Histogram { data_points, .. } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.histogram_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedHistogramPoint> {
+    if m.data is MetricData.Histogram { data_points, .. } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedHistogramPoint>.None
+    }
+}
+
+pub fn RedactedMetric.exp_histogram_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.ExponentialHistogram { data_points, .. } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.exp_histogram_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedExpHistogramPoint> {
+    if m.data is MetricData.ExponentialHistogram { data_points, .. } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedExpHistogramPoint>.None
+    }
+}
+
+pub fn RedactedMetric.summary_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.Summary { data_points } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.summary_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedSummaryPoint> {
+    if m.data is MetricData.Summary { data_points } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedSummaryPoint>.None
+    }
+}
+
+pub struct RedactedScopeMetrics {
+    priv scope: RedactedScope
+    priv metrics: Vec<RedactedMetric>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeMetrics.scope(sm: RedactedScopeMetrics) -> view RedactedScope { sm.scope }
+pub fn RedactedScopeMetrics.metrics_len(sm: RedactedScopeMetrics) -> u64 { sm.metrics.len() }
+pub fn RedactedScopeMetrics.metric_at(sm: RedactedScopeMetrics, i: u64) -> Option<view RedactedMetric> {
+    sm.metrics.get_view(i)
+}
+pub fn RedactedScopeMetrics.schema_url(sm: RedactedScopeMetrics) -> view str { sm.schema_url }
+
+pub struct RedactedResourceMetrics {
+    priv resource: RedactedResource
+    priv scope_metrics: Vec<RedactedScopeMetrics>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceMetrics.resource(rm: RedactedResourceMetrics) -> view RedactedResource { rm.resource }
+pub fn RedactedResourceMetrics.scope_metrics_len(rm: RedactedResourceMetrics) -> u64 { rm.scope_metrics.len() }
+pub fn RedactedResourceMetrics.scope_metrics_at(
+    rm: RedactedResourceMetrics,
+    i: u64,
+) -> Option<view RedactedScopeMetrics> { rm.scope_metrics.get_view(i) }
+pub fn RedactedResourceMetrics.schema_url(rm: RedactedResourceMetrics) -> view str { rm.schema_url }
+
+pub struct RedactedMetrics {
+    priv resource_metrics: Vec<RedactedResourceMetrics>
+}
+
+pub fn RedactedMetrics.resource_metrics_len(m: RedactedMetrics) -> u64 { m.resource_metrics.len() }
+pub fn RedactedMetrics.resource_metrics_at(
+    m: RedactedMetrics,
+    i: u64,
+) -> Option<view RedactedResourceMetrics> { m.resource_metrics.get_view(i) }
+
+impl std.Show for RedactedMetrics {
+    fn show(_m: RedactedMetrics, mut s: str) {
+        s.push("[redacted-metrics]")
+    }
+}
+
+// --- Zero-length regex matcher (exact parity with Go syntax.Regexp check) ---
+
+@derive(Copy)
+priv struct ZeroLenParser {
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn parse_repeat_bounds(b: [u8], start: u64) -> Option<(bool, u64)> {
+    // start points just after '{'. Returns (is_min_zero, index_after_closing_brace).
+    let i: u64 = start
+    if i >= b.len || !is_ascii_digit(b[i]) {
+        return .None
+    }
+    let min_val: u64 = 0
+    while i < b.len && is_ascii_digit(b[i]) {
+        if min_val < 1000 {
+            min_val = min_val * 10 + (b[i] - '0').to_u64()
+        }
+        i += 1
+    }
+    if i < b.len && b[i] == '}' {
+        return .Some((min_val == 0, i + 1))
+    }
+    if i >= b.len || b[i] != ',' {
+        return .None
+    }
+    i += 1
+    while i < b.len && is_ascii_digit(b[i]) {
+        i += 1
+    }
+    if i < b.len && b[i] == '}' {
+        return .Some((min_val == 0, i + 1))
+    }
+    .None
+}
+
+priv fn skip_char_class(b: [u8], start: u64) -> u64 {
+    // start points just after '['.
+    let i: u64 = start
+    if i < b.len && b[i] == '^' {
+        i += 1
+    }
+    if i < b.len && b[i] == ']' {
+        i += 1
+    }
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == '\\' {
+            i += 1
+            if i < b.len {
+                i += 1
+            }
+            continue
+        }
+        if c == '[' && i + 1 < b.len && b[i + 1] == ':' {
+            i += 2
+            while i + 1 < b.len && !(b[i] == ':' && b[i + 1] == ']') {
+                i += 1
+            }
+            if i + 1 < b.len {
+                i += 2
+            }
+            continue
+        }
+        if c == ']' {
+            return i + 1
+        }
+        i += 1
+    }
+    b.len
+}
+
+priv fn skip_escape_atom(b: [u8], start: u64) -> (bool, u64) {
+    // start points just after '\\'. Returns (can_match_zero_length, next_pos).
+    if start >= b.len {
+        return (false, b.len)
+    }
+    let c: u8 = b[start]
+    if c == 'A' || c == 'z' || c == 'b' || c == 'B' {
+        return (true, start + 1)
+    }
+    if c == 'Q' {
+        let i: u64 = start + 1
+        let has_lit: bool = false
+        while i < b.len {
+            if b[i] == '\\' && i + 1 < b.len && b[i + 1] == 'E' {
+                return (!has_lit, i + 2)
+            }
+            has_lit = true
+            i += 1
+        }
+        return (!has_lit, b.len)
+    }
+    if c == 'x' {
+        let i: u64 = start + 1
+        if i < b.len && b[i] == '{' {
+            i += 1
+            while i < b.len && b[i] != '}' {
+                i += 1
+            }
+            if i < b.len {
+                i += 1
+            }
+            return (false, i)
+        }
+        if i + 2 <= b.len {
+            return (false, i + 2)
+        }
+        return (false, b.len)
+    }
+    if (c == 'p' || c == 'P') && start + 1 < b.len {
+        if b[start + 1] == '{' {
+            let i: u64 = start + 2
+            while i < b.len && b[i] != '}' {
+                i += 1
+            }
+            if i < b.len {
+                i += 1
+            }
+            return (false, i)
+        }
+        return (false, start + 2)
+    }
+    (false, start + 1)
+}
+
+priv fn parse_zero_len_alt(mut p: ZeroLenParser) -> bool {
+    let any_zero: bool = parse_zero_len_concat(mut p)
+    while p.pos < p.bytes.len && p.bytes[p.pos] == '|' {
+        p.pos += 1
+        let branch_zero: bool = parse_zero_len_concat(mut p)
+        if branch_zero {
+            any_zero = true
+        }
+    }
+    any_zero
+}
+
+priv fn parse_zero_len_concat(mut p: ZeroLenParser) -> bool {
+    let all_zero: bool = true
+    while p.pos < p.bytes.len {
+        let c: u8 = p.bytes[p.pos]
+        if c == '|' || c == ')' {
+            break
+        }
+        let atom_zero: bool = false
+        if c == '^' || c == '$' {
+            atom_zero = true
+            p.pos += 1
+        } else if c == '.' {
+            atom_zero = false
+            p.pos += 1
+        } else if c == '[' {
+            atom_zero = false
+            p.pos = skip_char_class(p.bytes, p.pos + 1)
+        } else if c == '\\' {
+            let (ez, next_pos): (bool, u64) = skip_escape_atom(p.bytes, p.pos + 1)
+            atom_zero = ez
+            p.pos = next_pos
+        } else if c == '(' {
+            p.pos += 1
+            if p.pos < p.bytes.len && p.bytes[p.pos] == '?' {
+                p.pos += 1
+                if p.pos < p.bytes.len && p.bytes[p.pos] == ':' {
+                    p.pos += 1
+                    atom_zero = parse_zero_len_alt(mut p)
+                    if p.pos < p.bytes.len && p.bytes[p.pos] == ')' {
+                        p.pos += 1
+                    }
+                } else if p.pos < p.bytes.len && (p.bytes[p.pos] == 'P' || p.bytes[p.pos] == '<') {
+                    if p.bytes[p.pos] == 'P' {
+                        p.pos += 1
+                    }
+                    if p.pos < p.bytes.len && p.bytes[p.pos] == '<' {
+                        p.pos += 1
+                        while p.pos < p.bytes.len && p.bytes[p.pos] != '>' {
+                            p.pos += 1
+                        }
+                        if p.pos < p.bytes.len {
+                            p.pos += 1
+                        }
+                    }
+                    atom_zero = parse_zero_len_alt(mut p)
+                    if p.pos < p.bytes.len && p.bytes[p.pos] == ')' {
+                        p.pos += 1
+                    }
+                } else {
+                    // Inline flags: (?imsU-imsU) or (?imsU-imsU:...)
+                    while p.pos < p.bytes.len && p.bytes[p.pos] != ')' && p.bytes[p.pos] != ':' {
+                        p.pos += 1
+                    }
+                    if p.pos < p.bytes.len && p.bytes[p.pos] == ':' {
+                        p.pos += 1
+                        atom_zero = parse_zero_len_alt(mut p)
+                        if p.pos < p.bytes.len && p.bytes[p.pos] == ')' {
+                            p.pos += 1
+                        }
+                    } else {
+                        atom_zero = true
+                        if p.pos < p.bytes.len && p.bytes[p.pos] == ')' {
+                            p.pos += 1
+                        }
+                    }
+                }
+            } else {
+                atom_zero = parse_zero_len_alt(mut p)
+                if p.pos < p.bytes.len && p.bytes[p.pos] == ')' {
+                    p.pos += 1
+                }
+            }
+        } else {
+            atom_zero = false
+            p.pos += 1
+        }
+        // Optional quantifiers immediately following the atom.
+        while p.pos < p.bytes.len {
+            let q: u8 = p.bytes[p.pos]
+            if q == '*' || q == '?' {
+                atom_zero = true
+                p.pos += 1
+                if p.pos < p.bytes.len && p.bytes[p.pos] == '?' {
+                    p.pos += 1
+                }
+            } else if q == '+' {
+                p.pos += 1
+                if p.pos < p.bytes.len && p.bytes[p.pos] == '?' {
+                    p.pos += 1
+                }
+            } else if q == '{' {
+                if parse_repeat_bounds(p.bytes, p.pos + 1) is .Some((min_zero, next_pos)) {
+                    if min_zero {
+                        atom_zero = true
+                    }
+                    p.pos = next_pos
+                    if p.pos < p.bytes.len && p.bytes[p.pos] == '?' {
+                        p.pos += 1
+                    }
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if !atom_zero {
+            all_zero = false
+        }
+    }
+    all_zero
+}
+
+priv fn can_match_zero_length(pattern: str) -> bool {
+    let p: ZeroLenParser = ZeroLenParser { bytes: pattern, pos: 0 }
+    parse_zero_len_alt(mut p)
+}
+
+priv fn compile_options() -> regex.CompileOptions {
+    regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: false,
+        budget: regex.BudgetMode.Runtime,
+        longest: false,
+        dialect: regex.Dialect.Default,
+    }
+}
+
+priv fn compile_pattern_list(field: str, patterns: Vec<str>) -> Vec<regex.Matcher> fails { PolicyError } {
+    let opts: regex.CompileOptions = compile_options()
+    let out: Vec<regex.Matcher> = Vec.with_capacity<regex.Matcher>(patterns.len())
+    for i in 0..patterns.len() {
+        let expr: view str = patterns.items.get(i)
+        let m: regex.Matcher = regex.Matcher.compile(expr, opts) catch {
+            regex.Refused { why, .. } => fail PolicyError.InvalidPattern {
+                field: field.clone(),
+                index: i,
+                msg: why.clone(),
+            }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+priv fn validate_custom_pattern(field: str, index: u64, expr: str) -> str fails { PolicyError } {
+    let bytes: [u8] = expr
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail PolicyError.InvalidPattern {
+            field: field.clone(),
+            index,
+            msg: "pattern must be valid UTF-8",
+        }
+    }
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c < 0x20 || c == 0x7f {
+            fail PolicyError.InvalidPattern {
+                field: field.clone(),
+                index,
+                msg: "pattern cannot contain newlines or control characters",
+            }
+        }
+    }
+    let trimmed: str = expr.trim()
+    if trimmed.is_empty() {
+        fail PolicyError.InvalidPattern {
+            field: field.clone(),
+            index,
+            msg: "pattern cannot be empty",
+        }
+    }
+    if trimmed.len() > MAX_CUSTOM_PATTERN_LENGTH {
+        fail PolicyError.InvalidPattern {
+            field: field.clone(),
+            index,
+            msg: "pattern exceeds $MAX_CUSTOM_PATTERN_LENGTH bytes",
+        }
+    }
+    let opts: regex.CompileOptions = compile_options()
+    let _parsed: regex.Parsed = regex.parse_runtime(trimmed) catch {
+        regex.Refused { why, .. } => {
+            if trimmed.contains("\\") && why.contains("escape") {
+                fail PolicyError.InvalidPattern {
+                    field: field.clone(),
+                    index,
+                    msg: "invalid regular expression: $why (double backslashes as \\\\ for literal paths)",
+                }
+            }
+            fail PolicyError.InvalidPattern {
+                field: field.clone(),
+                index,
+                msg: "invalid regular expression: $why",
+            }
+        }
+    }
+    if can_match_zero_length(trimmed) {
+        fail PolicyError.InvalidPattern {
+            field: field.clone(),
+            index,
+            msg: "pattern matches empty text and would mask every value",
+        }
+    }
+    // Verify full compilation succeeds as well.
+    let _m: regex.Matcher = regex.Matcher.compile(trimmed, opts) catch {
+        regex.Refused { why, .. } => fail PolicyError.InvalidPattern {
+            field: field.clone(),
+            index,
+            msg: "invalid regular expression: $why",
+        }
+    }
+    trimmed
+}
+
+priv fn validate_custom_patterns(field: str, patterns: Vec<str>) -> Vec<str> fails { PolicyError } {
+    if patterns.len() > MAX_CUSTOM_PATTERNS {
+        fail PolicyError.TooManyPatterns { field: field.clone(), max: MAX_CUSTOM_PATTERNS }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(patterns.len())
+    for i in 0..patterns.len() {
+        let expr: view str = patterns.items.get(i)
+        out.push(validate_custom_pattern(field, i, expr)?)
+    }
+    out
+}
+
+// --- Strict YAML policy parsing ---
+
+priv fn resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId fails { PolicyError } {
+    match doc.resolve(id) {
+        .Some(r) => r
+        .None => fail PolicyError.InvalidSchema { msg: "unresolvable YAML alias" }
+    }
+}
+
+priv fn read_str_seq(doc: yaml.Doc, id: yaml.NodeId, path: str) -> Vec<str> fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    let kind: yaml.NodeKind = doc.kind(resolved)
+    if kind != yaml.NodeKind.Seq {
+        if doc.is_null(resolved) {
+            return []
+        }
+        fail PolicyError.InvalidSchema { msg: "$path must be a sequence of strings" }
+    }
+    let out: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(elem_id) {
+        let elem: yaml.NodeId = resolve_node(doc, elem_id)?
+        let .Some(text) = doc.as_str(elem) else {
+            fail PolicyError.InvalidSchema { msg: "$path entries must be string scalars" }
+        }
+        out.push(move text)
+        cur_opt = doc.next_child(resolved, elem_id)
+    }
+    out
+}
+
+priv fn parse_redaction_section(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    if doc.kind(resolved) != yaml.NodeKind.Map {
+        if doc.is_null(resolved) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "processors.redaction must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(resolved, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "processors.redaction mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "processors.redaction keys must be strings" }
+        }
+        if field == "blocked_key_patterns" {
+            keys = read_str_seq(doc, val_id, "processors.redaction.blocked_key_patterns")?
+        } else if field == "blocked_values" {
+            values = read_str_seq(doc, val_id, "processors.redaction.blocked_values")?
+        } else {
+            fail PolicyError.UnknownField { path: "processors.redaction", field: move field }
+        }
+        cur_opt = doc.next_child(resolved, val_id)
+    }
+    (move keys, move values)
+}
+
+priv fn parse_processors_section(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    if doc.kind(resolved) != yaml.NodeKind.Map {
+        if doc.is_null(resolved) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "processors must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(resolved, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "processors mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "processors keys must be strings" }
+        }
+        if field == "redaction" {
+            let (rk, rv): (Vec<str>, Vec<str>) = parse_redaction_section(doc, val_id)?
+            keys = move rk
+            values = move rv
+        } else {
+            fail PolicyError.UnknownField { path: "processors", field: move field }
+        }
+        cur_opt = doc.next_child(resolved, val_id)
+    }
+    (move keys, move values)
+}
+
+priv fn parse_policy_yaml(yaml_text: str) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let opts: yaml.Options = yaml.Options {
+        max_depth: 64,
+        max_nodes: 100_000,
+        max_alias_expansions: 1_000,
+        max_decoded_bytes: 1_048_576,
+        max_input_bytes: 1_048_576,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        hash_seed: 0,
+    }
+    let doc: yaml.Doc = yaml.parse_with(yaml_text, opts) catch {
+        yaml.Error { msg, .. } => fail PolicyError.YamlParse { msg: move msg }
+    }
+    if doc.doc_count() == 0 {
+        return ([], [])
+    }
+    if doc.doc_count() > 1 {
+        fail PolicyError.InvalidSchema { msg: "expected a single YAML document" }
+    }
+    let .Some(root_id) = doc.root_id() else {
+        return ([], [])
+    }
+    let root: yaml.NodeId = resolve_node(doc, root_id)?
+    if doc.kind(root) != yaml.NodeKind.Map {
+        if doc.is_null(root) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "policy document root must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(root)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(root, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "root mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "root keys must be strings" }
+        }
+        if field == "processors" {
+            let (pk, pv): (Vec<str>, Vec<str>) = parse_processors_section(doc, val_id)?
+            keys = move pk
+            values = move pv
+        } else {
+            fail PolicyError.UnknownField { path: "", field: move field }
+        }
+        cur_opt = doc.next_child(root, val_id)
+    }
+    (move keys, move values)
+}
+
+// --- Compiled Policy (non-nil by construction) ---
+
+pub struct Policy {
+    priv key_exprs: Vec<str>
+    priv value_exprs: Vec<str>
+    priv key_patterns: Vec<regex.Matcher>
+    priv value_patterns: Vec<regex.Matcher>
+}
+
+priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
+    let (raw_keys, raw_values): (Vec<str>, Vec<str>) = parse_policy_yaml(yaml_text)?
+    let key_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_key_patterns", raw_keys)?
+    let value_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_values", raw_values)?
+    Policy {
+        key_exprs: move raw_keys,
+        value_exprs: move raw_values,
+        key_patterns: move key_patterns,
+        value_patterns: move value_patterns,
+    }
+}
+
+pub fn Policy.default() -> Policy fails { PolicyError } {
+    policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+}
+
+pub fn Policy.with_yaml_overlay(yaml_text: str) -> Policy fails { PolicyError } {
+    let (raw_keys, raw_values): (Vec<str>, Vec<str>) = parse_policy_yaml(yaml_text)?
+    let base: Policy = Policy.default()?
+    Policy.with_custom_rules(base, raw_keys, raw_values)?
+}
+
+pub fn Policy.with_custom_rules(
+    base: Policy,
+    blocked_key_patterns: Vec<str>,
+    blocked_values: Vec<str>,
+) -> Policy fails { PolicyError } {
+    let extra_key_strs: Vec<str> = validate_custom_patterns("blockedKeyPatterns", blocked_key_patterns)?
+    let extra_val_strs: Vec<str> = validate_custom_patterns("blockedValues", blocked_values)?
+    let key_exprs: Vec<str> = Vec.with_capacity<str>(base.key_exprs.len() + extra_key_strs.len())
+    key_exprs.append_cloned(base.key_exprs)
+    key_exprs.append_move(move extra_key_strs)
+    let value_exprs: Vec<str> = Vec.with_capacity<str>(base.value_exprs.len() + extra_val_strs.len())
+    value_exprs.append_cloned(base.value_exprs)
+    value_exprs.append_move(move extra_val_strs)
+    let key_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_key_patterns", key_exprs)?
+    let value_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_values", value_exprs)?
+    Policy {
+        key_exprs: move key_exprs,
+        value_exprs: move value_exprs,
+        key_patterns: move key_patterns,
+        value_patterns: move value_patterns,
+    }
+}
+
+pub fn Policy.is_blocked_key(p: Policy, key: str) -> bool {
+    let key_bytes: [u8] = key
+    for i in 0..p.key_patterns.len() {
+        let m: view regex.Matcher = p.key_patterns.items.get(i)
+        if m.is_match_bytes_at(key_bytes, 0) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Pure byte/string comparison and interval-merging engine ---
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..min_len {
+        if ab[i] < bb[i] {
+            return std.Ordering.Less
+        }
+        if ab[i] > bb[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if ab.len < bb.len {
+        std.Ordering.Less
+    } else if ab.len > bb.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_span(a: regex.Span, b: regex.Span) -> std.Ordering {
+    if a.lo < b.lo {
+        std.Ordering.Less
+    } else if a.lo > b.lo {
+        std.Ordering.Greater
+    } else if a.hi > b.hi {
+        std.Ordering.Less
+    } else if a.hi < b.hi {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv struct RedactScratch {
+    re_scratch: regex.Scratch
+    spans: buf<regex.Span>
+}
+
+priv fn RedactScratch.new() -> RedactScratch {
+    RedactScratch {
+        re_scratch: regex.Scratch.new(),
+        spans: std.buf.new<regex.Span>(),
+    }
+}
+
+priv fn collect_and_merge_spans(
+    p: Policy,
+    data: [u8],
+    mut sc: RedactScratch,
+) -> u64 {
+    std.buf.clear<regex.Span>(mut sc.spans)
+    if data.len == 0 || p.value_patterns.is_empty() {
+        return 0
+    }
+    for i in 0..p.value_patterns.len() {
+        let m: view regex.Matcher = p.value_patterns.items.get(i)
+        m.find_all_bytes_into_scratch(data, mut sc.re_scratch, mut sc.spans)
+    }
+    let n: u64 = std.buf.len<regex.Span>(sc.spans)
+    if n <= 1 {
+        return n
+    }
+    let slice: [regex.Span] = std.buf.slice_mut<regex.Span>(mut sc.spans, 0, n)
+    slice.sort_by(cmp_span)
+    let write_idx: u64 = 0
+    let cur: regex.Span = std.buf.get<regex.Span>(sc.spans, 0)
+    for i in 1..n {
+        let next: regex.Span = std.buf.get<regex.Span>(sc.spans, i)
+        if next.lo < cur.hi || (next.lo == cur.hi && next.lo == next.hi) {
+            if next.hi > cur.hi {
+                cur = regex.Span { lo: cur.lo, hi: next.hi }
+            }
+        } else {
+            std.buf.set<regex.Span>(mut sc.spans, write_idx, cur)
+            write_idx += 1
+            cur = next
+        }
+    }
+    std.buf.set<regex.Span>(mut sc.spans, write_idx, cur)
+    write_idx + 1
+}
+
+priv fn apply_mask_to_bytes(data: [u8], spans: buf<regex.Span>, merged_len: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    let pos: u64 = 0
+    for i in 0..merged_len {
+        let iv: regex.Span = std.buf.get<regex.Span>(spans, i)
+        if iv.lo > pos {
+            out.push_bytes(data[pos..iv.lo])
+        }
+        out.push_str(MASK)
+        pos = iv.hi
+    }
+    if pos < data.len {
+        out.push_bytes(data[pos..data.len])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn redact_str_raw(p: Policy, s: str, mut sc: RedactScratch) -> Option<str> {
+    let bytes: [u8] = s
+    let merged: u64 = collect_and_merge_spans(p, bytes, mut sc)
+    if merged == 0 {
+        return .None
+    }
+    let out_vec: Vec<u8> = apply_mask_to_bytes(bytes, sc.spans, merged)
+    try {
+        .Some(out_vec.into_str()?)
+    } catch {
+        std.Malformed { .. } => .Some(MASK)
+    }
+}
+
+priv fn redact_bytes_raw(p: Policy, b: [u8], mut sc: RedactScratch) -> Option<Vec<u8>> {
+    let merged: u64 = collect_and_merge_spans(p, b, mut sc)
+    if merged == 0 {
+        return .None
+    }
+    .Some(apply_mask_to_bytes(b, sc.spans, merged))
+}
+
+// --- Map key collision disambiguation (exact parity with Go RedactMapKeys) ---
+
+priv struct KeyRenameEntry {
+    orig_key: str
+    new_key: str
+    value: RedactedValue
+}
+
+priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: RedactScratch) -> RedactedMap {
+    let n: u64 = raw_entries.len()
+    if n == 0 {
+        return RedactedMap { entries: [] }
+    }
+    // 1. Redact values and prepare sorted key indices.
+    let entries: Vec<RedactedEntry> = Vec.with_capacity<RedactedEntry>(n)
+    let sorted_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    raw_entries.drain_with(|move entry: RawEntry| {
+        let RawEntry { key, value } = move entry
+        let val: RedactedValue = if p.is_blocked_key(key) {
+            RedactedValue { inner: ValueRepr.Str(MASK) }
+        } else {
+            redact_raw_value(p, move value, mut sc)
+        }
+        entries.push(RedactedEntry { key: move key, value: move val })
+        sorted_idx.push(i)
+        i += 1
+    })
+    // 2. Sort indices lexicographically by original raw key (Go sort.Strings order).
+    let keys_view: Vec<str> = Vec.with_capacity<str>(n)
+    for idx in 0..n {
+        let e: view RedactedEntry = entries.items.get(idx)
+        keys_view.push(e.key.clone())
+    }
+    sorted_idx.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let ka: view str = keys_view.items.get(a)
+        let kb: view str = keys_view.items.get(b)
+        cmp_str_bytes(ka, kb)
+    })
+
+    // 3. Mask keys and detect changes.
+    let masked_keys: Vec<str> = Vec.with_capacity<str>(n)
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let used: Set<str> = Set.new<str>()
+    let has_change: bool = false
+    for s in 0..n {
+        let idx: u64 = sorted_idx.items.get(s)
+        let k: str = keys_view.items.get(idx).clone()
+        match redact_str_raw(p, k, mut sc) {
+            .Some(rk) => {
+                if rk == k {
+                    used.insert(k.clone())
+                    masked_keys.push(move k)
+                } else {
+                    let prev: u64 = counts.lookup(rk) ?? 0
+                    counts.insert(rk.clone(), prev + 1)
+                    masked_keys.push(move rk)
+                    has_change = true
+                }
+            }
+            .None => {
+                used.insert(k.clone())
+                masked_keys.push(move k)
+            }
+        }
+    }
+    if !has_change {
+        return RedactedMap { entries: move entries }
+    }
+
+    // 4. Resolve unique deterministic masked names in sorted key order.
+    let seq: Map<str, u64> = Map.new<str, u64>()
+    let new_names: Vec<str> = Vec.filled<str>(n, "")
+    let is_renamed: Vec<bool> = Vec.filled<bool>(n, false)
+    for s in 0..n {
+        let idx: u64 = sorted_idx.items.get(s)
+        let orig_k: str = keys_view.items.get(idx).clone()
+        let rk: str = masked_keys.items.get(s).clone()
+        if rk == orig_k {
+            new_names.items.set(idx, move orig_k)
+            continue
+        }
+        is_renamed.items.set(idx, true)
+        let c: u64 = counts.lookup(rk) ?? 0
+        if c == 1 && !used.contains(rk) {
+            used.insert(rk.clone())
+            new_names.items.set(idx, move rk)
+            continue
+        }
+        let num: u64 = (seq.lookup(rk) ?? 0) + 1
+        loop {
+            let cand: str = "$rk ($num)"
+            if !used.contains(cand) {
+                seq.insert(rk.clone(), num)
+                used.insert(cand.clone())
+                new_names.items.set(idx, move cand)
+                break
+            }
+            num += 1
+        }
+    }
+
+    // 5. Preserve unrenamed entries in original order, then append renamed entries
+    //    ordered lexicographically by original key (exact Go redactMap layout).
+    let out: Vec<RedactedEntry> = Vec.with_capacity<RedactedEntry>(n)
+    let staged_renamed: Vec<KeyRenameEntry> = []
+    let idx: u64 = 0
+    entries.drain_with(|move entry: RedactedEntry| {
+        if is_renamed.items.get(idx) {
+            let RedactedEntry { key: orig_k, value: val } = move entry
+            staged_renamed.push(KeyRenameEntry {
+                orig_key: move orig_k,
+                new_key: new_names.items.get(idx).clone(),
+                value: move val,
+            })
+        } else {
+            out.push(move entry)
+        }
+        idx += 1
+    })
+    staged_renamed.sort_by(|a: KeyRenameEntry, b: KeyRenameEntry| -> std.Ordering {
+        cmp_str_bytes(a.orig_key, b.orig_key)
+    })
+    staged_renamed.drain_with(|move item: KeyRenameEntry| {
+        let KeyRenameEntry { new_key, value, .. } = move item
+        out.push(RedactedEntry { key: move new_key, value: move value })
+    })
+    RedactedMap { entries: move out }
+}
+
+priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch) -> RedactedValue {
+    let repr: ValueRepr = match raw.repr {
+        RawValueRepr.Empty => ValueRepr.Empty
+        RawValueRepr.Bool(b) => ValueRepr.Bool(b)
+        RawValueRepr.Int(i) => ValueRepr.Int(i)
+        RawValueRepr.Double(f) => ValueRepr.Double(f)
+        RawValueRepr.Str(s) => {
+            match redact_str_raw(p, s, mut sc) {
+                .Some(masked) => ValueRepr.Str(move masked)
+                .None => ValueRepr.Str(move s)
+            }
+        }
+        RawValueRepr.Bytes(b) => {
+            match redact_bytes_raw(p, b.view_of(), mut sc) {
+                .Some(masked) => ValueRepr.Bytes(move masked)
+                .None => ValueRepr.Bytes(move b)
+            }
+        }
+        RawValueRepr.Array(items) => {
+            let out: Vec<RedactedValue> = Vec.with_capacity<RedactedValue>(items.len())
+            items.drain_with(|move item: RawValue| {
+                out.push(redact_raw_value(p, move item, mut sc))
+            })
+            ValueRepr.Array(move out)
+        }
+        RawValueRepr.Map(entries) => {
+            ValueRepr.Map(redact_entries(p, move entries, mut sc))
+        }
+    }
+    RedactedValue { inner: move repr }
+}
+
+priv fn redact_resource(p: Policy, move raw: RawResource, mut sc: RedactScratch) -> RedactedResource {
+    RedactedResource {
+        attributes: redact_entries(p, move raw.attributes, mut sc),
+        dropped_attributes_count: raw.dropped_attributes_count,
+    }
+}
+
+priv fn redact_scope(p: Policy, move raw: RawScope, mut sc: RedactScratch) -> RedactedScope {
+    RedactedScope {
+        name: move raw.name,
+        version: move raw.version,
+        attributes: redact_entries(p, move raw.attributes, mut sc),
+        dropped_attributes_count: raw.dropped_attributes_count,
+    }
+}
+
+priv fn redact_exemplars(
+    p: Policy,
+    move raw_list: Vec<RawExemplar>,
+    mut sc: RedactScratch,
+) -> Vec<RedactedExemplar> {
+    let out: Vec<RedactedExemplar> = Vec.with_capacity<RedactedExemplar>(raw_list.len())
+    raw_list.drain_with(|move ex: RawExemplar| {
+        let RawExemplar { filtered_attributes, time_unix_nano, value, trace_id, span_id } = move ex
+        out.push(RedactedExemplar {
+            filtered_attributes: redact_entries(p, move filtered_attributes, mut sc),
+            time_unix_nano,
+            value,
+            trace_id,
+            span_id,
+        })
+    })
+    out
+}
+
+priv fn redact_number_points(
+    p: Policy,
+    move raw_list: Vec<RawNumberPoint>,
+    mut sc: RedactScratch,
+) -> Vec<RedactedNumberPoint> {
+    let out: Vec<RedactedNumberPoint> = Vec.with_capacity<RedactedNumberPoint>(raw_list.len())
+    raw_list.drain_with(|move dp: RawNumberPoint| {
+        let RawNumberPoint { attributes, start_time_unix_nano, time_unix_nano, value, exemplars, flags } = move dp
+        out.push(RedactedNumberPoint {
+            attributes: redact_entries(p, move attributes, mut sc),
+            start_time_unix_nano,
+            time_unix_nano,
+            value,
+            exemplars: redact_exemplars(p, move exemplars, mut sc),
+            flags,
+        })
+    })
+    out
+}
+
+// --- Public consuming redaction entrypoints (ONLY way to mint Redacted* values) ---
+
+pub fn Policy.redact_text(p: Policy, move raw: UnredactedText) -> RedactedText {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedText { raw: s } = move raw
+    let text: str = match redact_str_raw(p, s, mut sc) {
+        .Some(masked) => move masked
+        .None => move s
+    }
+    RedactedText { text: move text }
+}
+
+pub fn Policy.redact_value(p: Policy, move raw: UnredactedValue) -> RedactedValue {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedValue { raw: rv } = move raw
+    redact_raw_value(p, move rv, mut sc)
+}
+
+pub fn Policy.redact_map(p: Policy, move raw: UnredactedMap) -> RedactedMap {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedMap { raw: entries } = move raw
+    redact_entries(p, move entries, mut sc)
+}
+
+pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTraces {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedTraces { resource_spans } = move raw
+    let out_rs: Vec<RedactedResourceSpans> = Vec.with_capacity<RedactedResourceSpans>(resource_spans.len())
+    resource_spans.drain_with(|move rs: RawResourceSpans| {
+        let RawResourceSpans { resource: raw_res, scope_spans, schema_url: rs_schema } = move rs
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_ss: Vec<RedactedScopeSpans> = Vec.with_capacity<RedactedScopeSpans>(scope_spans.len())
+        scope_spans.drain_with(|move ss: RawScopeSpans| {
+            let RawScopeSpans { scope: raw_scope, spans, schema_url: ss_schema } = move ss
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_spans: Vec<RedactedSpan> = Vec.with_capacity<RedactedSpan>(spans.len())
+            spans.drain_with(|move span: RawSpan| {
+                let RawSpan {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    trace_state,
+                    name,
+                    kind,
+                    start_time_unix_nano,
+                    end_time_unix_nano,
+                    attributes,
+                    dropped_attributes_count,
+                    events,
+                    dropped_events_count,
+                    links,
+                    dropped_links_count,
+                    status_code,
+                    status_message: raw_status_msg,
+                    flags,
+                } = move span
+                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc)
+                let status_message: str = if raw_status_msg.is_empty() {
+                    move raw_status_msg
+                } else {
+                    match redact_str_raw(p, raw_status_msg, mut sc) {
+                        .Some(masked) => move masked
+                        .None => move raw_status_msg
+                    }
+                }
+                let out_events: Vec<RedactedEvent> = Vec.with_capacity<RedactedEvent>(events.len())
+                events.drain_with(|move ev: RawEvent| {
+                    let RawEvent {
+                        name: ev_name,
+                        time_unix_nano: ev_ts,
+                        attributes: ev_attrs,
+                        dropped_attributes_count: ev_dropped,
+                    } = move ev
+                    out_events.push(RedactedEvent {
+                        name: move ev_name,
+                        time_unix_nano: ev_ts,
+                        attributes: redact_entries(p, move ev_attrs, mut sc),
+                        dropped_attributes_count: ev_dropped,
+                    })
+                })
+                let out_links: Vec<RedactedLink> = Vec.with_capacity<RedactedLink>(links.len())
+                links.drain_with(|move lk: RawLink| {
+                    let RawLink {
+                        trace_id: lk_tid,
+                        span_id: lk_sid,
+                        trace_state: lk_ts,
+                        attributes: lk_attrs,
+                        dropped_attributes_count: lk_dropped,
+                        flags: lk_flags,
+                    } = move lk
+                    out_links.push(RedactedLink {
+                        trace_id: lk_tid,
+                        span_id: lk_sid,
+                        trace_state: move lk_ts,
+                        attributes: redact_entries(p, move lk_attrs, mut sc),
+                        dropped_attributes_count: lk_dropped,
+                        flags: lk_flags,
+                    })
+                })
+                out_spans.push(RedactedSpan {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    trace_state: move trace_state,
+                    name: move name,
+                    kind,
+                    start_time_unix_nano,
+                    end_time_unix_nano,
+                    attributes: move attrs,
+                    dropped_attributes_count,
+                    events: move out_events,
+                    dropped_events_count,
+                    links: move out_links,
+                    dropped_links_count,
+                    status_code,
+                    status_message: move status_message,
+                    flags,
+                })
+            })
+            out_ss.push(RedactedScopeSpans {
+                scope: move scope,
+                spans: move out_spans,
+                schema_url: move ss_schema,
+            })
+        })
+        out_rs.push(RedactedResourceSpans {
+            resource: move resource,
+            scope_spans: move out_ss,
+            schema_url: move rs_schema,
+        })
+    })
+    RedactedTraces { resource_spans: move out_rs }
+}
+
+pub fn Policy.redact_logs(p: Policy, move raw: UnredactedLogs) -> RedactedLogs {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedLogs { resource_logs } = move raw
+    let out_rl: Vec<RedactedResourceLogs> = Vec.with_capacity<RedactedResourceLogs>(resource_logs.len())
+    resource_logs.drain_with(|move rl: RawResourceLogs| {
+        let RawResourceLogs { resource: raw_res, scope_logs, schema_url: rl_schema } = move rl
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_sl: Vec<RedactedScopeLogs> = Vec.with_capacity<RedactedScopeLogs>(scope_logs.len())
+        scope_logs.drain_with(|move sl: RawScopeLogs| {
+            let RawScopeLogs { scope: raw_scope, log_records, schema_url: sl_schema } = move sl
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_lrs: Vec<RedactedLogRecord> = Vec.with_capacity<RedactedLogRecord>(log_records.len())
+            log_records.drain_with(|move lr: RawLogRecord| {
+                let RawLogRecord {
+                    time_unix_nano,
+                    observed_time_unix_nano,
+                    severity_number,
+                    severity_text,
+                    body: raw_body,
+                    attributes,
+                    dropped_attributes_count,
+                    flags,
+                    trace_id,
+                    span_id,
+                    event_name,
+                } = move lr
+                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc)
+                let body: RedactedValue = redact_raw_value(p, move raw_body, mut sc)
+                out_lrs.push(RedactedLogRecord {
+                    time_unix_nano,
+                    observed_time_unix_nano,
+                    severity_number,
+                    severity_text: move severity_text,
+                    body: move body,
+                    attributes: move attrs,
+                    dropped_attributes_count,
+                    flags,
+                    trace_id,
+                    span_id,
+                    event_name: move event_name,
+                })
+            })
+            out_sl.push(RedactedScopeLogs {
+                scope: move scope,
+                log_records: move out_lrs,
+                schema_url: move sl_schema,
+            })
+        })
+        out_rl.push(RedactedResourceLogs {
+            resource: move resource,
+            scope_logs: move out_sl,
+            schema_url: move rl_schema,
+        })
+    })
+    RedactedLogs { resource_logs: move out_rl }
+}
+
+pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> RedactedMetrics {
+    let sc: RedactScratch = RedactScratch.new()
+    let UnredactedMetrics { resource_metrics } = move raw
+    let out_rm: Vec<RedactedResourceMetrics> = Vec.with_capacity<RedactedResourceMetrics>(
+        resource_metrics.len(),
+    )
+    resource_metrics.drain_with(|move rm: RawResourceMetrics| {
+        let RawResourceMetrics { resource: raw_res, scope_metrics, schema_url: rm_schema } = move rm
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_sm: Vec<RedactedScopeMetrics> = Vec.with_capacity<RedactedScopeMetrics>(scope_metrics.len())
+        scope_metrics.drain_with(|move sm: RawScopeMetrics| {
+            let RawScopeMetrics { scope: raw_scope, metrics, schema_url: sm_schema } = move sm
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_metrics: Vec<RedactedMetric> = Vec.with_capacity<RedactedMetric>(metrics.len())
+            metrics.drain_with(|move metric: RawMetric| {
+                let RawMetric { name, description, unit, metadata: raw_meta, data: raw_data } = move metric
+                let metadata: RedactedMap = redact_entries(p, move raw_meta, mut sc)
+                let data: MetricData = match raw_data {
+                    RawMetricData.Gauge { data_points } => {
+                        MetricData.Gauge {
+                            data_points: redact_number_points(p, move data_points, mut sc),
+                        }
+                    }
+                    RawMetricData.Sum { data_points, aggregation_temporality, is_monotonic } => {
+                        MetricData.Sum {
+                            data_points: redact_number_points(p, move data_points, mut sc),
+                            aggregation_temporality,
+                            is_monotonic,
+                        }
+                    }
+                    RawMetricData.Histogram { data_points, aggregation_temporality } => {
+                        let out_pts: Vec<RedactedHistogramPoint> = Vec.with_capacity<RedactedHistogramPoint>(
+                            data_points.len(),
+                        )
+                        data_points.drain_with(|move dp: RawHistogramPoint| {
+                            let RawHistogramPoint {
+                                attributes,
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                bucket_counts,
+                                explicit_bounds,
+                                min,
+                                max,
+                                exemplars,
+                                flags,
+                            } = move dp
+                            out_pts.push(RedactedHistogramPoint {
+                                attributes: redact_entries(p, move attributes, mut sc),
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                bucket_counts: move bucket_counts,
+                                explicit_bounds: move explicit_bounds,
+                                min,
+                                max,
+                                exemplars: redact_exemplars(p, move exemplars, mut sc),
+                                flags,
+                            })
+                        })
+                        MetricData.Histogram {
+                            data_points: move out_pts,
+                            aggregation_temporality,
+                        }
+                    }
+                    RawMetricData.ExponentialHistogram { data_points, aggregation_temporality } => {
+                        let out_pts: Vec<RedactedExpHistogramPoint> = Vec.with_capacity<RedactedExpHistogramPoint>(
+                            data_points.len(),
+                        )
+                        data_points.drain_with(|move dp: RawExpHistogramPoint| {
+                            let RawExpHistogramPoint {
+                                attributes,
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                scale,
+                                zero_count,
+                                positive_offset,
+                                positive_buckets,
+                                negative_offset,
+                                negative_buckets,
+                                min,
+                                max,
+                                zero_threshold,
+                                exemplars,
+                                flags,
+                            } = move dp
+                            out_pts.push(RedactedExpHistogramPoint {
+                                attributes: redact_entries(p, move attributes, mut sc),
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                scale,
+                                zero_count,
+                                positive_offset,
+                                positive_buckets: move positive_buckets,
+                                negative_offset,
+                                negative_buckets: move negative_buckets,
+                                min,
+                                max,
+                                zero_threshold,
+                                exemplars: redact_exemplars(p, move exemplars, mut sc),
+                                flags,
+                            })
+                        })
+                        MetricData.ExponentialHistogram {
+                            data_points: move out_pts,
+                            aggregation_temporality,
+                        }
+                    }
+                    RawMetricData.Summary { data_points } => {
+                        let out_pts: Vec<RedactedSummaryPoint> = Vec.with_capacity<RedactedSummaryPoint>(
+                            data_points.len(),
+                        )
+                        data_points.drain_with(|move dp: RawSummaryPoint| {
+                            let RawSummaryPoint {
+                                attributes,
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                quantile_values,
+                                flags,
+                            } = move dp
+                            out_pts.push(RedactedSummaryPoint {
+                                attributes: redact_entries(p, move attributes, mut sc),
+                                start_time_unix_nano,
+                                time_unix_nano,
+                                count,
+                                sum,
+                                quantile_values: move quantile_values,
+                                flags,
+                            })
+                        })
+                        MetricData.Summary { data_points: move out_pts }
+                    }
+                }
+                out_metrics.push(RedactedMetric {
+                    name: move name,
+                    description: move description,
+                    unit: move unit,
+                    metadata: move metadata,
+                    data: move data,
+                })
+            })
+            out_sm.push(RedactedScopeMetrics {
+                scope: move scope,
+                metrics: move out_metrics,
+                schema_url: move sm_schema,
+            })
+        })
+        out_rm.push(RedactedResourceMetrics {
+            resource: move resource,
+            scope_metrics: move out_sm,
+            schema_url: move rm_schema,
+        })
+    })
+    RedactedMetrics { resource_metrics: move out_rm }
+}

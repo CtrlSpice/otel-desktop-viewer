@@ -1,0 +1,7 @@
+Package {
+    name: "variant"
+    caps: []
+    deps: [
+        Dep { name: "redaction" }
+    ]
+}
