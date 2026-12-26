@@ -34,7 +34,10 @@ type Object struct {
 	Entries                                                                  []Entry
 }
 
-const digestStackLimit = 512
+const (
+	digestStackLimit           = 512
+	maxEncodedStringSliceBytes = 64 << 20
+)
 
 var (
 	emptyDigest       = digestRaw("empty")
@@ -118,11 +121,18 @@ func (s *digestScratch) sumHex() string {
 }
 
 func digestRaw(parts ...string) string {
-	total := len(parts) * 8
-	for _, part := range parts {
-		total += len(part)
+	fitsStack := len(parts) <= digestStackLimit/8
+	if fitsStack {
+		total := len(parts) * 8
+		for _, part := range parts {
+			if len(part) > digestStackLimit-total {
+				fitsStack = false
+				break
+			}
+			total += len(part)
+		}
 	}
-	if total <= digestStackLimit {
+	if fitsStack {
 		var buf [digestStackLimit]byte
 		off := 0
 		for _, part := range parts {
@@ -173,7 +183,7 @@ func isJSONSafeASCII(s string) bool {
 }
 
 func jsonText1(s0 string) string {
-	if isJSONSafeASCII(s0) {
+	if isJSONSafeASCII(s0) && len(s0) <= maxEncodedStringSliceBytes-4 {
 		total := len(s0) + 4
 		if total <= 128 {
 			var buf [128]byte
@@ -184,20 +194,24 @@ func jsonText1(s0 string) string {
 			buf[n+1] = ']'
 			return string(buf[:n+2])
 		}
-		buf := make([]byte, total)
-		buf[0] = '['
-		buf[1] = '"'
-		n := 2 + copy(buf[2:], s0)
-		buf[n] = '"'
-		buf[n+1] = ']'
-		return string(buf)
+		if total >= 0 && total <= maxEncodedStringSliceBytes {
+			buf := make([]byte, total)
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf)
+		}
 	}
 	b, _ := json.Marshal([]any{s0})
 	return string(b)
 }
 
 func jsonText2(s0, s1 string) string {
-	if isJSONSafeASCII(s0) && isJSONSafeASCII(s1) {
+	if isJSONSafeASCII(s0) && isJSONSafeASCII(s1) &&
+		len(s0) <= maxEncodedStringSliceBytes-7 &&
+		len(s1) <= maxEncodedStringSliceBytes-7-len(s0) {
 		total := len(s0) + len(s1) + 7
 		if total <= 256 {
 			var buf [256]byte
@@ -213,18 +227,20 @@ func jsonText2(s0, s1 string) string {
 			buf[n+1] = ']'
 			return string(buf[:n+2])
 		}
-		buf := make([]byte, total)
-		buf[0] = '['
-		buf[1] = '"'
-		n := 2 + copy(buf[2:], s0)
-		buf[n] = '"'
-		buf[n+1] = ','
-		buf[n+2] = '"'
-		n += 3
-		n += copy(buf[n:], s1)
-		buf[n] = '"'
-		buf[n+1] = ']'
-		return string(buf)
+		if total >= 0 && total <= maxEncodedStringSliceBytes {
+			buf := make([]byte, total)
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ','
+			buf[n+2] = '"'
+			n += 3
+			n += copy(buf[n:], s1)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf)
+		}
 	}
 	b, _ := json.Marshal([]any{s0, s1})
 	return string(b)
@@ -250,6 +266,43 @@ func fillJSONStringSlice(dst []byte, slice []any) int {
 	return off
 }
 
+func encodeStringSlice(slice []any) (string, bool) {
+	return encodeStringSliceWithCap(slice, maxEncodedStringSliceBytes)
+}
+
+func encodeStringSliceWithCap(slice []any, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || maxBytes > maxEncodedStringSliceBytes {
+		maxBytes = maxEncodedStringSliceBytes
+	}
+	// Every element requires at least 3 bytes (quotes plus comma or closing
+	// bracket), plus the opening bracket, so len(slice) > maxBytes/3 can never fit.
+	if len(slice) == 0 || len(slice) > maxBytes/3 {
+		return "", false
+	}
+	total := len(slice) + 1 // '[' + ']' + (len(slice)-1) commas
+	for _, elem := range slice {
+		s, ok := elem.(string)
+		if !ok || !isJSONSafeASCII(s) {
+			return "", false
+		}
+		if len(s) > maxBytes-2 || total > maxBytes-len(s)-2 {
+			return "", false
+		}
+		total += len(s) + 2
+	}
+	if total < 0 || total > maxEncodedStringSliceBytes {
+		return "", false
+	}
+	if total <= 256 {
+		var buf [256]byte
+		n := fillJSONStringSlice(buf[:], slice)
+		return string(buf[:n]), true
+	}
+	buf := make([]byte, total)
+	n := fillJSONStringSlice(buf, slice)
+	return string(buf[:n]), true
+}
+
 func jsonText(v any) string {
 	if slice, ok := v.([]any); ok {
 		if slice == nil {
@@ -269,25 +322,8 @@ func jsonText(v any) string {
 				}
 			}
 		default:
-			total := 2 + (len(slice) - 1)
-			allSafe := true
-			for _, elem := range slice {
-				s, ok := elem.(string)
-				if !ok || !isJSONSafeASCII(s) {
-					allSafe = false
-					break
-				}
-				total += len(s) + 2
-			}
-			if allSafe {
-				if total <= 256 {
-					var buf [256]byte
-					n := fillJSONStringSlice(buf[:], slice)
-					return string(buf[:n])
-				}
-				buf := make([]byte, total)
-				n := fillJSONStringSlice(buf, slice)
-				return string(buf[:n])
+			if encoded, ok := encodeStringSlice(slice); ok {
+				return encoded
 			}
 		}
 	}
@@ -362,20 +398,32 @@ func ownerFingerprintPairs(o Object, identities [][2]string) string {
 		}
 		return strings.Compare(a[1], b[1])
 	})
-	joinedLen := 0
+	var joinedLen uint64
 	for _, pair := range identities {
-		joinedLen += len(pair[0]) + len(pair[1])
+		joinedLen += uint64(len(pair[0])) + uint64(len(pair[1]))
 	}
-	total := 8*8 + len(o.Signal) + len(o.Owner) + len(o.RootKey) + len(o.RecordKey) + len(o.ParentRef) + len(o.ResourceRef) + len(o.ScopeRef) + joinedLen
-	if total <= digestStackLimit {
+	headerParts := [7]string{o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef}
+	total := uint64(8 * 8)
+	fitsStack := joinedLen <= digestStackLimit-total
+	if fitsStack {
+		total += joinedLen
+		for _, part := range headerParts {
+			if uint64(len(part)) > digestStackLimit-total {
+				fitsStack = false
+				break
+			}
+			total += uint64(len(part))
+		}
+	}
+	if fitsStack {
 		var buf [digestStackLimit]byte
 		off := 0
-		for _, part := range [7]string{o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef} {
+		for _, part := range headerParts {
 			binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len(part)))
 			off += 8
 			off += copy(buf[off:], part)
 		}
-		binary.LittleEndian.PutUint64(buf[off:off+8], uint64(joinedLen))
+		binary.LittleEndian.PutUint64(buf[off:off+8], joinedLen)
 		off += 8
 		for _, pair := range identities {
 			off += copy(buf[off:], pair[0])
@@ -388,14 +436,10 @@ func ownerFingerprintPairs(o Object, identities [][2]string) string {
 	}
 	s := digestPool.Get().(*digestScratch)
 	s.reset()
-	s.writeLenPrefixed(o.Signal)
-	s.writeLenPrefixed(o.Owner)
-	s.writeLenPrefixed(o.RootKey)
-	s.writeLenPrefixed(o.RecordKey)
-	s.writeLenPrefixed(o.ParentRef)
-	s.writeLenPrefixed(o.ResourceRef)
-	s.writeLenPrefixed(o.ScopeRef)
-	s.writeUint64(uint64(joinedLen))
+	for _, part := range headerParts {
+		s.writeLenPrefixed(part)
+	}
+	s.writeUint64(joinedLen)
 	for _, pair := range identities {
 		s.writeString(pair[0])
 		s.writeString(pair[1])

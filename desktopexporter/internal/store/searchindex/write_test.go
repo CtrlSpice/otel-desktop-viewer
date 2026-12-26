@@ -174,3 +174,75 @@ func TestOwnerFingerprintParity(t *testing.T) {
 		require.Equal(t, referenceOwnerFingerprint(obj), obj.Fingerprint(), "Fingerprint mismatch for %s", obj.Ref)
 	}
 }
+
+func TestEncodeStringSliceEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// Empty and nil slices return ok=false (handled by jsonText before calling encodeStringSlice).
+	for _, slice := range [][]any{nil, {}} {
+		got, ok := encodeStringSlice(slice)
+		require.False(t, ok)
+		require.Empty(t, got)
+	}
+
+	// Non-string and unsafe ASCII elements fall back cleanly.
+	for _, slice := range [][]any{
+		{"attributes", uint32(0), "leaf"},
+		{"attributes", "a<b", "leaf"},
+		{"attributes", "quote\"", "leaf"},
+		{"attributes", "sep\u2028", "leaf"},
+		{"attributes", "café", "leaf"},
+	} {
+		got, ok := encodeStringSlice(slice)
+		require.False(t, ok)
+		require.Empty(t, got)
+		wantBytes, err := json.Marshal(slice)
+		require.NoError(t, err)
+		require.Equal(t, string(wantBytes), jsonText(slice))
+	}
+
+	// Exact boundary around the 256-byte stack buffer (255, 256, 257 bytes).
+	for _, targetLen := range []int{255, 256, 257} {
+		// ["a","b","<fill>"] has overhead 12 bytes: ["a","b",""] = 12.
+		fill := strings.Repeat("x", targetLen-12)
+		slice := []any{"a", "b", fill}
+		got, ok := encodeStringSlice(slice)
+		require.True(t, ok)
+		require.Len(t, got, targetLen)
+		wantBytes, err := json.Marshal(slice)
+		require.NoError(t, err)
+		require.Equal(t, string(wantBytes), got)
+	}
+
+	// Cap boundary tests: exact fit succeeds, one byte over falls back cleanly.
+	slice3 := []any{"aa", "bb", "cc"} // `["aa","bb","cc"]` = 16 bytes
+	got, ok := encodeStringSliceWithCap(slice3, 16)
+	require.True(t, ok)
+	require.Equal(t, `["aa","bb","cc"]`, got)
+
+	got, ok = encodeStringSliceWithCap(slice3, 15)
+	require.False(t, ok)
+	require.Empty(t, got)
+
+	// Element count exceeding maxBytes/3 rejects immediately before accumulating.
+	got, ok = encodeStringSliceWithCap([]any{"", "", ""}, 8) // 3 > 8/3 (2)
+	require.False(t, ok)
+	require.Empty(t, got)
+
+	// Tightest valid empty-string slice fits exactly at 3*len + 1 = 10 bytes.
+	got, ok = encodeStringSliceWithCap([]any{"", "", ""}, 10)
+	require.True(t, ok)
+	require.Equal(t, `["","",""]`, got)
+
+	// Single element exceeding maxBytes-2 rejects cleanly.
+	got, ok = encodeStringSliceWithCap([]any{strings.Repeat("z", 10)}, 11)
+	require.False(t, ok)
+	require.Empty(t, got)
+
+	// Non-positive or over-cap maxBytes clamps safely to maxEncodedStringSliceBytes.
+	for _, capArg := range []int{0, -1, maxEncodedStringSliceBytes + 1} {
+		got, ok = encodeStringSliceWithCap(slice3, capArg)
+		require.True(t, ok)
+		require.Equal(t, `["aa","bb","cc"]`, got)
+	}
+}
