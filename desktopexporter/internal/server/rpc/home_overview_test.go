@@ -550,16 +550,19 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 			},
 		}
 	}
-	spanStatusCode := func(val string) map[string]any {
+	spanStatusCodeOp := func(op, val string) map[string]any {
 		return map[string]any{
 			"id":   "c_code",
 			"type": "condition",
 			"query": map[string]any{
 				"field":         map[string]any{"name": "statusCode", "searchScope": "field"},
-				"fieldOperator": "=",
+				"fieldOperator": op,
 				"value":         val,
 			},
 		}
+	}
+	spanStatusCode := func(val string) map[string]any {
+		return spanStatusCodeOp("=", val)
 	}
 	eventName := func(val string) map[string]any {
 		return map[string]any{
@@ -567,6 +570,17 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 			"type": "condition",
 			"query": map[string]any{
 				"field":         map[string]any{"name": "event.name", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         val,
+			},
+		}
+	}
+	linkTraceState := func(val string) map[string]any {
+		return map[string]any{
+			"id":   "c_lk",
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "link.traceState", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         val,
 			},
@@ -631,6 +645,18 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 			},
 		}}
 	}
+	windowedSpanWithDownstream := func(traceQ any) []any {
+		return []any{map[string]any{
+			"startTime":     strconv.FormatUint(base, 10),
+			"endTime":       strconv.FormatUint(base+3*minute, 10),
+			"targetBuckets": 12,
+			"queries": map[string]any{
+				"traces":  traceQ,
+				"logs":    textNode("CONTAINS", "timeout"),
+				"metrics": textNode("CONTAINS", "timeout"),
+			},
+		}}
+	}
 
 	cases := []struct {
 		name   string
@@ -689,6 +715,11 @@ func TestHomeOverviewTokenSearchParityAgainstUnprefiltered(t *testing.T) {
 		{"windowed_and_const_false_spaces_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "   "), textNode("CONTAINS", "timeout")))},
 		{"windowed_and_const_false_delimiters_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "!!!"), textNode("CONTAINS", "timeout")))},
 		{"windowed_and_dashes_and_timeout", windowedAllSignals(group("AND", textNode("CONTAINS", "---"), textNode("CONTAINS", "timeout")))},
+		{"windowed_pruned_and_not_text_event_link", windowedSpanWithDownstream(group("AND", textNode("NOT CONTAINS", "timeout"), eventName("a"), linkTraceState("b")))},
+		{"windowed_pruned_or_event_link_not_text_or_status_eq", windowedSpanWithDownstream(group("OR", group("AND", eventName("a"), linkTraceState("b"), textNode("NOT CONTAINS", "timeout")), spanStatusCode("Error")))},
+		{"windowed_pruned_or_event_link_pos_text_or_status_neq", windowedSpanWithDownstream(group("OR", group("AND", eventName("a"), linkTraceState("b"), textNode("CONTAINS", "timeout")), spanStatusCodeOp("!=", "Error")))},
+		{"windowed_folded_or_and_status_const_false_or_timeout", windowedSpanWithDownstream(group("OR", group("AND", spanStatusCode("Error"), textNode("CONTAINS", "   ")), textNode("CONTAINS", "timeout")))},
+		{"windowed_folded_and_or_status_const_true_and_timeout", windowedSpanWithDownstream(group("AND", group("OR", spanStatusCode("Error"), textNode("NOT CONTAINS", "   ")), textNode("CONTAINS", "timeout")))},
 		{"no_match_token", allSignals(textNode("CONTAINS", "zzzz_never_present"))},
 	}
 

@@ -328,7 +328,7 @@ func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 			if signal == "log" {
 				require.Equal(t, []any{"checkout", "failed"}, args)
 			} else {
-				require.Equal(t, []any{"checkout", `[["checkout"],["failed"]]`, "failed"}, args)
+				require.Equal(t, []any{"checkout", "failed", `[["checkout"],["failed"]]`}, args)
 			}
 		}
 	})
@@ -343,7 +343,7 @@ func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 		require.NotContains(t, cte, "search_owners")
 		require.Contains(t, cte, "tp.signal in (5::utinyint)")
 		require.Contains(t, where, "otel_token_mask(")
-		require.Equal(t, []any{"alpha", `[["alpha"],["beta"]]`, "beta"}, args)
+		require.Equal(t, []any{"alpha", "beta", `[["alpha"],["beta"]]`}, args)
 	})
 }
 
@@ -431,13 +431,13 @@ func TestFreeTextUsesTokenTrigramPrefilterAndSignalPostings(t *testing.T) {
 	mCTE, mWhere, mArgs, err := BuildSearchSQL(multi, testMapper("metric"), "time_ok", nil, "metric", stdMetricScope)
 	require.NoError(t, err)
 	require.Contains(t, mCTE, "contains(token, $1)")
-	require.Contains(t, mCTE, "contains(token, $3)")
+	require.Contains(t, mCTE, "contains(token, $2)")
 	require.NotContains(t, mCTE, "lower(")
 	require.Contains(t, mCTE, "tp.signal in (0::utinyint,1::utinyint,4::utinyint)")
 	require.NotContains(t, mCTE, "search_owners")
-	require.Contains(t, mWhere, "otel_token_mask($2")
+	require.Contains(t, mWhere, "otel_token_mask($3")
 	require.Contains(t, mWhere, "and time_ok")
-	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "get"}, mArgs)
+	require.Equal(t, []any{"checkout", "get", `[["checkout"],["get"]]`}, mArgs)
 }
 
 func TestQuotedMultiWordFreeTextUsesSameOwnerSinglePass(t *testing.T) {
@@ -456,8 +456,8 @@ func TestQuotedMultiWordFreeTextUsesSameOwnerSinglePass(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, uCTE, "search_owners")
 	require.NotContains(t, uCTE, "search_scope_refs")
-	require.Contains(t, uWhere, "otel_token_mask($2")
-	require.Equal(t, []any{"payment", `[["payment"],["retry"]]`, "retry"}, uArgs)
+	require.Contains(t, uWhere, "otel_token_mask($3")
+	require.Equal(t, []any{"payment", "retry", `[["payment"],["retry"]]`}, uArgs)
 }
 
 func TestShortFreeTextUsesExactTokenMatchSQL(t *testing.T) {
@@ -551,7 +551,7 @@ func TestOrWithBlankTextDoesNotDropIndexedBranch(t *testing.T) {
 	require.NotContains(t, cte, "select 0::bigint as id where false")
 	require.Contains(t, cte, "search_tok_raw_0")
 	require.Contains(t, cte, "search_tok_raw_1")
-	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "get"}, args)
+	require.Equal(t, []any{"checkout", "get", `[["checkout"],["get"]]`}, args)
 }
 
 func TestMixedRootAndTextQueriesFactorRootPredicatesOutOfSearchOwners(t *testing.T) {
@@ -889,4 +889,151 @@ func TestDistributeExperimentGradeANDRespectsComboBoundAndIsolatesBranches(t *te
 		},
 	}
 	require.Same(t, over, distributeExperimentGradeAND(over))
+}
+
+func TestCompactSQLParams(t *testing.T) {
+	t.Parallel()
+
+	t.Run("drops holes and leaves quoted strings comments and dollar quotes untouched", func(t *testing.T) {
+		sql := `select '$1 it''s $2', "col$2", $$ $2 $$, $tag$ $2 $tag$, /* outer /* $2 */ $2 */ -- $2` + "\n" + `where a = $1 and b = $3 and c = $5`
+		out, args := compactSQLParamString(sql, []any{"v1", "drop2", "v3", "drop4", "v5", "drop6"}, 0)
+		wantSQL := `select '$1 it''s $2', "col$2", $$ $2 $$, $tag$ $2 $tag$, /* outer /* $2 */ $2 */ -- $2` + "\n" + `where a = $1 and b = $2 and c = $3`
+		require.Equal(t, wantSQL, out)
+		require.Equal(t, []any{"v1", "v3", "v5"}, args)
+	})
+
+	t.Run("preserves caller reserved prefix slots while compacting later holes", func(t *testing.T) {
+		parts, args := compactSQLParams(
+			[]string{"with cte as (select $4)", "where col = $6"},
+			[]any{"t0", "t1", "drop3", "v4", "drop5", "v6"},
+			2,
+		)
+		require.Equal(t, []string{"with cte as (select $3)", "where col = $4"}, parts)
+		require.Equal(t, []any{"t0", "t1", "v4", "v6"}, args)
+	})
+
+	t.Run("returns nil args when nothing is referenced", func(t *testing.T) {
+		out, args := compactSQLParamString("select 1 where false", []any{"unused1", "unused2"}, 0)
+		require.Equal(t, "select 1 where false", out)
+		require.Nil(t, args)
+	})
+
+	t.Run("dense queries remain untouched", func(t *testing.T) {
+		inParts := []string{"with c as (select $1)", "where x = $2"}
+		inArgs := []any{"a", "b"}
+		parts, args := compactSQLParams(inParts, inArgs, 0)
+		require.Equal(t, inParts, parts)
+		require.Equal(t, inArgs, args)
+	})
+}
+
+func TestPositionalParamsDenseOnPrunedAndFoldedQueries(t *testing.T) {
+	t.Parallel()
+	assertDense := func(t *testing.T, parts []string, args []any) {
+		t.Helper()
+		seen := make(map[int]bool, len(args))
+		for _, stmt := range parts {
+			for i := 0; i < len(stmt); {
+				next, pos, ok := nextSQLParamToken(stmt, i)
+				if ok {
+					require.GreaterOrEqual(t, pos, 1, "invalid $0 placeholder in %s", stmt)
+					require.LessOrEqual(t, pos, len(args), "out-of-range placeholder $%d for %d args in %s", pos, len(args), stmt)
+					seen[pos] = true
+				}
+				i = next
+			}
+		}
+		for k := 1; k <= len(args); k++ {
+			require.True(t, seen[k], "unreferenced parameter $%d (value=%v) in parts=%v", k, args[k-1], parts)
+		}
+	}
+
+	cond := func(name, op, val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: name, SearchScope: "field"},
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	text := func(op, val string) search.QueryNode {
+		return search.QueryNode{Type: "text", Query: &search.Query{
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	grp := func(op string, children ...search.QueryNode) search.QueryNode {
+		return search.QueryNode{Type: "group", Group: &search.QueryGroup{
+			LogicalOperator: op,
+			Children:        children,
+		}}
+	}
+
+	reproducers := []struct {
+		name string
+		node *search.QueryNode
+	}{
+		{
+			name: "and_not_text_event_and_link_pruned",
+			node: func() *search.QueryNode {
+				n := grp("AND", text("NOT CONTAINS", "timeout"), cond("event.name", "=", "a"), cond("link.traceState", "=", "b"))
+				return &n
+			}(),
+		},
+		{
+			name: "or_pruned_event_link_not_text_and_status_eq",
+			node: func() *search.QueryNode {
+				n := grp("OR", grp("AND", cond("event.name", "=", "a"), cond("link.traceState", "=", "b"), text("NOT CONTAINS", "timeout")), cond("statusCode", "=", "Error"))
+				return &n
+			}(),
+		},
+		{
+			name: "or_pruned_event_link_pos_text_and_status_neq",
+			node: func() *search.QueryNode {
+				n := grp("OR", grp("AND", cond("event.name", "=", "a"), cond("link.traceState", "=", "b"), text("CONTAINS", "timeout")), cond("statusCode", "!=", "Error"))
+				return &n
+			}(),
+		},
+		{
+			name: "or_folded_false_and_group_and_text",
+			node: func() *search.QueryNode {
+				n := grp("OR", grp("AND", cond("statusCode", "=", "Error"), text("CONTAINS", "   ")), text("CONTAINS", "timeout"))
+				return &n
+			}(),
+		},
+		{
+			name: "and_folded_true_or_group_and_text",
+			node: func() *search.QueryNode {
+				n := grp("AND", grp("OR", cond("statusCode", "=", "Error"), text("NOT CONTAINS", "   ")), text("CONTAINS", "timeout"))
+				return &n
+			}(),
+		},
+	}
+
+	timeCond := "s.start_time >= $1 and s.start_time <= $2"
+	timeParams := []search.NamedParam{{Name: "t0", Value: uint64(100)}, {Name: "t1", Value: uint64(200)}}
+
+	for _, tc := range reproducers {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, windowed := range []bool{false, true} {
+				tcCond := ""
+				var tcParams []search.NamedParam
+				if windowed {
+					tcCond = timeCond
+					tcParams = timeParams
+				}
+
+				cte, where, args, err := BuildSearchSQL(tc.node, testMapper("span"), tcCond, tcParams, "span", stdSpanScope)
+				require.NoError(t, err)
+				assertDense(t, []string{cte, where}, args)
+
+				oCTE, oWhere, oArgs, err := BuildSearchSQLWithOptions(tc.node, testMapper("span"), tcCond, tcParams, "span", stdSpanScope, nil, SearchOptions{SkipAttributeCatalogue: true})
+				require.NoError(t, err)
+				assertDense(t, []string{oCTE, oWhere}, oArgs)
+
+				stmt, mArgs, err := BuildSpanMatchingSQL(tc.node, testMapper("span"), tcCond, tcParams, stdSpanScope, nil, "s.span_id")
+				require.NoError(t, err)
+				assertDense(t, []string{stmt}, mArgs)
+			}
+		})
+	}
 }

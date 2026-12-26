@@ -106,3 +106,23 @@ func TestTokenMaskCacheBoundedAndSkipsOversizedSpecs(t *testing.T) {
 	_, cached := tokenMaskTermCache.getEntry(hugeSpec)
 	require.False(t, cached)
 }
+
+func TestOTelTokenMaskParallelDuckDBWorkersRaceFree(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	ctx := context.Background()
+	require.NoError(t, Register(ctx, db))
+	_, err = db.ExecContext(ctx, `set threads = 4`)
+	require.NoError(t, err)
+
+	var hits int
+	err = db.QueryRowContext(ctx, `
+		select count(*) from range(20000) t(i)
+		where (otel_token_mask($1, case when i % 200 = 0 then 'alpha timeout' else 'other payload' end) & 1::ubigint) <> 0::ubigint
+	`, `[["timeout"]]`).Scan(&hits)
+	require.NoError(t, err)
+	require.Equal(t, 100, hits)
+}

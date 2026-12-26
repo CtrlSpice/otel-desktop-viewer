@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -149,6 +150,18 @@ func BuildEvalCaseMatchSQL(node *search.QueryNode, mapper search.FieldMapper, op
 		return nil, "", nil, err
 	}
 
+	if root.isConstTrue || root.isConstFalse {
+		params = append([]search.NamedParam(nil), opts.Params...)
+		c.ctes = nil
+		c.tokenHits = nil
+		c.specParamIdxs = nil
+		c.expMaskChunks = map[int]bool{}
+		c.caseMaskChunks = map[int]bool{}
+		c.resMaskChunks = map[int]bool{}
+		c.expGradeMaskChunks = map[int]bool{}
+		c.resGradeMaskChunks = map[int]bool{}
+	}
+
 	predicate := "true"
 	if root.isConstTrue {
 		predicate = "true"
@@ -161,11 +174,19 @@ func BuildEvalCaseMatchSQL(node *search.QueryNode, mapper search.FieldMapper, op
 		}
 	}
 
+	c.emitExperimentGradeCTEs()
 	if err := c.finalizeSpecs(); err != nil {
 		return nil, "", nil, err
 	}
-	c.emitExperimentGradeCTEs()
-	return c.ctes, predicate, search.Arguments(params), nil
+	parts := make([]string, len(c.ctes)+1)
+	copy(parts, c.ctes)
+	parts[len(c.ctes)] = predicate
+	compactedParts, compactedArgs := compactSQLParams(parts, search.Arguments(params), len(opts.Params))
+	var outCTEs []string
+	if len(c.ctes) > 0 {
+		outCTEs = compactedParts[:len(c.ctes)]
+	}
+	return outCTEs, compactedParts[len(c.ctes)], compactedArgs, nil
 }
 
 func compileTextAndVerifySearch(
@@ -240,11 +261,11 @@ func compileTextAndVerifySearch(
 		}
 	}
 
+	c.emitTokenCTEs()
+	c.emitExperimentGradeCTEs()
 	if err := c.finalizeSpecs(); err != nil {
 		return "", "", nil, err
 	}
-	c.emitTokenCTEs()
-	c.emitExperimentGradeCTEs()
 
 	cte := ""
 	if len(c.ctes) > 0 {
@@ -257,7 +278,8 @@ func compileTextAndVerifySearch(
 			predicate = "(" + predicate + ") and " + timeCondition
 		}
 	}
-	return cte, predicate, search.Arguments(params), nil
+	compactedParts, compactedArgs := compactSQLParams([]string{cte, predicate}, search.Arguments(params), len(timeParams))
+	return compactedParts[0], compactedParts[1], compactedArgs, nil
 }
 
 func (c *textPlanCompiler) registerTokenHit(words []string, isPhrase bool) string {
@@ -329,11 +351,7 @@ func (c *textPlanCompiler) registerTerm(words []string) termBitRef {
 	chunk := idx / 64
 	offset := uint(idx % 64)
 	for len(c.specParamIdxs) <= chunk {
-		*c.params = append(*c.params, search.NamedParam{
-			Name:  fmt.Sprintf("token_spec_%d", len(c.specParamIdxs)),
-			Value: "",
-		})
-		c.specParamIdxs = append(c.specParamIdxs, len(*c.params)-1)
+		c.specParamIdxs = append(c.specParamIdxs, -1)
 	}
 	c.terms = append(c.terms, lower)
 	ref := termBitRef{chunk: chunk, bit: uint64(1) << offset}
@@ -342,11 +360,21 @@ func (c *textPlanCompiler) registerTerm(words []string) termBitRef {
 }
 
 func (c *textPlanCompiler) specParam(chunk int) string {
+	if c.specParamIdxs[chunk] < 0 {
+		*c.params = append(*c.params, search.NamedParam{
+			Name:  fmt.Sprintf("token_spec_%d", chunk),
+			Value: "",
+		})
+		c.specParamIdxs[chunk] = len(*c.params) - 1
+	}
 	return fmt.Sprintf("$%d", c.specParamIdxs[chunk]+1)
 }
 
 func (c *textPlanCompiler) finalizeSpecs() error {
 	for chunk, paramIdx := range c.specParamIdxs {
+		if paramIdx < 0 {
+			continue
+		}
 		start := chunk * 64
 		end := min(start+64, len(c.terms))
 		raw, err := json.Marshal(c.terms[start:end])
@@ -356,6 +384,144 @@ func (c *textPlanCompiler) finalizeSpecs() error {
 		(*c.params)[paramIdx].Value = string(raw)
 	}
 	return nil
+}
+
+// nextSQLParamToken advances past one SQL lexical unit (single/double quoted
+// string, line/nested block comment, dollar-quoted string, or single byte)
+// starting at i. When statement[i:] begins a positional parameter $N (N >= 1),
+// it returns the end index, parsed position, and ok = true.
+func nextSQLParamToken(statement string, i int) (next int, pos int, ok bool) {
+	switch {
+	case statement[i] == '\'' || statement[i] == '"':
+		quote := statement[i]
+		i++
+		for i < len(statement) {
+			if statement[i] == quote {
+				i++
+				if i < len(statement) && statement[i] == quote {
+					i++
+					continue
+				}
+				break
+			}
+			i++
+		}
+		return i, 0, false
+	case strings.HasPrefix(statement[i:], "--"):
+		for i < len(statement) && statement[i] != '\n' {
+			i++
+		}
+		return i, 0, false
+	case strings.HasPrefix(statement[i:], "/*"):
+		i += 2
+		depth := 1
+		for i < len(statement) && depth > 0 {
+			switch {
+			case strings.HasPrefix(statement[i:], "/*"):
+				depth++
+				i += 2
+			case strings.HasPrefix(statement[i:], "*/"):
+				depth--
+				i += 2
+			default:
+				i++
+			}
+		}
+		return i, 0, false
+	case statement[i] == '$':
+		start := i
+		i++
+		if i < len(statement) && statement[i] >= '1' && statement[i] <= '9' {
+			for i < len(statement) && statement[i] >= '0' && statement[i] <= '9' {
+				i++
+			}
+			position, err := strconv.Atoi(statement[start+1 : i])
+			if err == nil {
+				return i, position, true
+			}
+			return i, 0, false
+		}
+		end := i
+		for end < len(statement) && (statement[end] == '_' ||
+			statement[end] >= 'a' && statement[end] <= 'z' ||
+			statement[end] >= 'A' && statement[end] <= 'Z' ||
+			statement[end] >= '0' && statement[end] <= '9') {
+			end++
+		}
+		if end < len(statement) && statement[end] == '$' {
+			delimiter := statement[start : end+1]
+			if closeIdx := strings.Index(statement[end+1:], delimiter); closeIdx >= 0 {
+				return end + 1 + closeIdx + len(delimiter), 0, false
+			}
+		}
+		return i, 0, false
+	default:
+		return i + 1, 0, false
+	}
+}
+
+// compactSQLParams removes unreferenced positional arguments beyond the first
+// preservePrefix slots and densely renumbers remaining $N placeholders in
+// ascending original order so DuckDB never sees a parameter count mismatch.
+func compactSQLParams(parts []string, args []any, preservePrefix int) ([]string, []any) {
+	if len(args) == 0 {
+		return parts, args
+	}
+	referenced := make([]bool, len(args)+1)
+	for k := 1; k <= preservePrefix && k <= len(args); k++ {
+		referenced[k] = true
+	}
+	for _, stmt := range parts {
+		for i := 0; i < len(stmt); {
+			next, pos, ok := nextSQLParamToken(stmt, i)
+			if ok && pos >= 1 && pos <= len(args) {
+				referenced[pos] = true
+			}
+			i = next
+		}
+	}
+	count := 0
+	for k := 1; k <= len(args); k++ {
+		if referenced[k] {
+			count++
+		}
+	}
+	if count == len(args) {
+		return parts, args
+	}
+	if count == 0 {
+		return parts, nil
+	}
+	remap := make([]int, len(args)+1)
+	compacted := make([]any, 0, count)
+	for k := 1; k <= len(args); k++ {
+		if referenced[k] {
+			compacted = append(compacted, args[k-1])
+			remap[k] = len(compacted)
+		}
+	}
+	rewritten := make([]string, len(parts))
+	for idx, stmt := range parts {
+		var out strings.Builder
+		out.Grow(len(stmt))
+		for i := 0; i < len(stmt); {
+			next, pos, ok := nextSQLParamToken(stmt, i)
+			if ok && pos >= 1 && pos < len(remap) && remap[pos] > 0 {
+				out.WriteByte('$')
+				out.WriteString(strconv.Itoa(remap[pos]))
+			} else {
+				out.WriteString(stmt[i:next])
+			}
+			i = next
+		}
+		rewritten[idx] = out.String()
+	}
+	return rewritten, compacted
+}
+
+func compactSQLParamString(stmt string, args []any, preservePrefix int) (string, []any) {
+	parts, compacted := compactSQLParams([]string{stmt}, args, preservePrefix)
+	return parts[0], compacted
 }
 
 func (c *textPlanCompiler) emitTokenCTEs() {
@@ -1018,7 +1184,8 @@ func BuildSpanMatchingSQL(
 		if err != nil {
 			return "", nil, err
 		}
-		return cte + " select " + columns + " from spans s where " + where, args, nil
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+where, args, 0)
+		return stmt, compactedArgs, nil
 	}
 
 	params := append([]search.NamedParam(nil), timeParams...)
@@ -1046,7 +1213,8 @@ func BuildSpanMatchingSQL(
 		if timeCondition != "" {
 			where = timeCondition
 		}
-		return " select " + columns + " from spans s where " + where, search.Arguments(timeParams), nil
+		stmt, compactedArgs := compactSQLParamString(" select "+columns+" from spans s where "+where, search.Arguments(timeParams), 0)
+		return stmt, compactedArgs, nil
 	}
 	if root.isConstFalse {
 		return " select " + columns + " from spans s where false", nil, nil
@@ -1056,7 +1224,8 @@ func BuildSpanMatchingSQL(
 		if err != nil {
 			return "", nil, err
 		}
-		return cte + " select " + columns + " from spans s where " + where, args, nil
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+where, args, 0)
+		return stmt, compactedArgs, nil
 	}
 
 	if !canPrefilterSpanCandidates(root) {
@@ -1079,7 +1248,8 @@ func BuildSpanMatchingSQL(
 				predicate = "(" + predicate + ") and " + timeCondition
 			}
 		}
-		return cte + " select " + columns + " from spans s where " + predicate, search.Arguments(params), nil
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+predicate, search.Arguments(params), 0)
+		return stmt, compactedArgs, nil
 	}
 
 	c.markPrefilteredNegTerms(root)
@@ -1138,6 +1308,9 @@ func BuildSpanMatchingSQL(
 	if err != nil {
 		return "", nil, err
 	}
+	if verifySQL == "false" {
+		return " select " + columns + " from spans s where false", nil, nil
+	}
 	if err := c.finalizeSpecs(); err != nil {
 		return "", nil, err
 	}
@@ -1153,7 +1326,12 @@ func BuildSpanMatchingSQL(
 		fromExpr = "(select s.*, " + strings.Join(baseExprs, ", ") + " from search_span_candidates s) s"
 	}
 
-	return "with " + strings.Join(c.ctes, ", ") + " select " + outCols + " from " + fromExpr + " where " + verifySQL, search.Arguments(params), nil
+	stmt, compactedArgs := compactSQLParamString(
+		"with "+strings.Join(c.ctes, ", ")+" select "+outCols+" from "+fromExpr+" where "+verifySQL,
+		search.Arguments(params),
+		0,
+	)
+	return stmt, compactedArgs, nil
 }
 
 func canPrefilterSpanCandidates(b compiledBranch) bool {

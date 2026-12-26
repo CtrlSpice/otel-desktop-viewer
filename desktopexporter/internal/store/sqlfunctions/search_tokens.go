@@ -1,12 +1,12 @@
 package sqlfunctions
 
 import (
-	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/texttokens"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -27,16 +27,18 @@ type goFloatTextUDF struct {
 }
 
 type boundedTokenMaskCache struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	order   []string
 	entries map[string]*texttokens.CompiledTerms
+	snap    atomic.Pointer[map[string]*texttokens.CompiledTerms]
 }
 
 func (c *boundedTokenMaskCache) getEntry(spec string) (*texttokens.CompiledTerms, bool) {
-	c.mu.RLock()
-	compiled, ok := c.entries[spec]
-	c.mu.RUnlock()
-	return compiled, ok
+	if m := c.snap.Load(); m != nil {
+		compiled, ok := (*m)[spec]
+		return compiled, ok
+	}
+	return nil, false
 }
 
 func (c *boundedTokenMaskCache) put(spec string, compiled *texttokens.CompiledTerms) {
@@ -53,12 +55,18 @@ func (c *boundedTokenMaskCache) put(spec string, compiled *texttokens.CompiledTe
 	}
 	c.entries[spec] = compiled
 	c.order = append(c.order, spec)
+
+	next := make(map[string]*texttokens.CompiledTerms, len(c.entries))
+	for k, v := range c.entries {
+		next[k] = v
+	}
+	c.snap.Store(&next)
 }
 
 func (c *boundedTokenMaskCache) len() int {
-	c.mu.RLock()
+	c.mu.Lock()
 	n := len(c.entries)
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	return n
 }
 
@@ -113,79 +121,57 @@ func variantPartsType(blob duckdb.TypeInfo) (duckdb.TypeInfo, error) {
 func (f *tokenMaskUDF) Config() duckdb.ScalarFuncConfig { return f.config }
 
 func (f *tokenMaskUDF) Executor() duckdb.ScalarFuncExecutor {
+	// Use RowExecutor rather than ChunkContextExecutor: duckdb-go/v2's
+	// ChunkContextExecutor mutates shared bindData.ctx unsynchronized across
+	// DuckDB worker threads when no ScalarBinder is set, whereas RowExecutor
+	// skips bindData.ctx entirely.
 	return duckdb.ScalarFuncExecutor{
-		ChunkContextExecutor: func(_ context.Context, chunk *duckdb.ChunkIteratorState) error {
-			var (
-				lastSpec     string
-				hasLastSpec  bool
-				lastCompiled *texttokens.CompiledTerms
-				state        texttokens.TermMatchState
-			)
-			for row, err := range chunk.Rows() {
-				if err != nil {
-					return err
-				}
-				colCount := row.ColumnCount()
-				if colCount < 2 {
-					if err := row.SetResult(uint64(0)); err != nil {
-						return err
-					}
-					continue
-				}
-				spec, ok := (*row.GetValuePtr(0)).(string)
-				if !ok || spec == "" {
-					if err := row.SetResult(uint64(0)); err != nil {
-						return err
-					}
-					continue
-				}
-				if !hasLastSpec || spec != lastSpec {
-					compiled, pErr := parseTokenMaskCompiled(spec)
-					if pErr != nil {
-						return pErr
-					}
-					lastSpec = spec
-					hasLastSpec = true
-					lastCompiled = compiled
-				}
-				if lastCompiled == nil || lastCompiled.Empty() {
-					if err := row.SetResult(uint64(0)); err != nil {
-						return err
-					}
-					continue
-				}
+		RowExecutor: func(args []driver.Value) (any, error) {
+			if len(args) < 2 {
+				return uint64(0), nil
+			}
+			spec, ok := args[0].(string)
+			if !ok || spec == "" {
+				return uint64(0), nil
+			}
+			compiled, err := parseTokenMaskCompiled(spec)
+			if err != nil {
+				return nil, err
+			}
+			if compiled == nil || compiled.Empty() {
+				return uint64(0), nil
+			}
 
-				state.Reset(lastCompiled)
-				if fields, ok := (*row.GetValuePtr(1)).(string); ok && fields != "" {
-					state.MatchText(fields)
+			var state texttokens.TermMatchState
+			state.Reset(compiled)
+			if fields, ok := args[1].(string); ok && fields != "" {
+				state.MatchText(fields)
+			}
+			for _, rawArg := range args[2:] {
+				if state.Done() {
+					break
 				}
-				for colIdx := 2; colIdx < colCount && !state.Done(); colIdx++ {
-					rawArg := *row.GetValuePtr(colIdx)
-					if rawArg == nil {
-						continue
-					}
-					parts, ok := rawArg.(map[string]any)
-					if !ok {
-						continue
-					}
-					meta, _ := parts["metadata"].([]byte)
-					val, _ := parts["value"].([]byte)
-					if len(meta) == 0 && len(val) == 0 {
-						continue
-					}
-					v, vErr := pv.New(meta, val)
-					if vErr != nil {
-						return vErr
-					}
-					if err := state.MatchVariantValue(v, false); err != nil {
-						return err
-					}
+				if rawArg == nil {
+					continue
 				}
-				if err := row.SetResult(state.Mask()); err != nil {
-					return err
+				parts, ok := rawArg.(map[string]any)
+				if !ok {
+					continue
+				}
+				meta, _ := parts["metadata"].([]byte)
+				val, _ := parts["value"].([]byte)
+				if len(meta) == 0 && len(val) == 0 {
+					continue
+				}
+				v, vErr := pv.New(meta, val)
+				if vErr != nil {
+					return nil, vErr
+				}
+				if err := state.MatchVariantValue(v, false); err != nil {
+					return nil, err
 				}
 			}
-			return nil
+			return state.Mask(), nil
 		},
 	}
 }
