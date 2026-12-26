@@ -16,19 +16,10 @@ func TestCommitNotificationSurvivesPartialIngestFailure(t *testing.T) {
 		_, err := db.Exec("create table commit_records (id integer check (id > 0))")
 		return err
 	}))
-	before, changed, _ := s.CommitSnapshot()
-	var rejected ingest.Rejected
-	err := s.WithConn(func(conn driver.Conn) error {
-		var err error
-		rejected, err = ingest.BisectingWrite(ctx, 4, nil, func(lo, hi int) error {
-			// The first attempt rolls back on the invalid third row. Bisection
-			// commits the first half before this infrastructure fault ends ingest.
-			if lo == 3 {
-				return ingest.ErrNotRowFault
-			}
+	insertValues := func(values ...int64) error {
+		return s.WithConn(func(conn driver.Conn) error {
 			return ingest.InTransaction(ctx, conn, func() error {
-				values := []int64{1, 2, -1, 4}
-				for _, value := range values[lo:hi] {
+				for _, value := range values {
 					_, err := conn.(driver.ExecerContext).ExecContext(ctx, "insert into commit_records values (?)", []driver.NamedValue{{Ordinal: 1, Value: value}})
 					if err != nil {
 						return err
@@ -37,17 +28,40 @@ func TestCommitNotificationSurvivesPartialIngestFailure(t *testing.T) {
 				return nil
 			})
 		})
-		return err
-	})
-	require.ErrorIs(t, err, ingest.ErrNotRowFault)
-	require.Equal(t, 1, rejected.Count())
-	after, _, _ := s.CommitSnapshot()
-	require.Equal(t, before+1, after, "only the successful sub-batch should notify")
+	}
+
+	before, changed, _ := s.CommitSnapshot()
+
+	// 1. A rolled-back transaction hitting check (id > 0) does not notify.
+	require.Error(t, insertValues(1, 2, -1))
+	afterRollback, _, _ := s.CommitSnapshot()
+	require.Equal(t, before, afterRollback, "rolled-back transaction must not notify")
+	select {
+	case <-changed:
+		t.Fatal("rolled-back transaction woke subscribers")
+	default:
+	}
+
+	// 2. A committed transaction advances CommitSnapshot by +1 and wakes subscribers.
+	require.NoError(t, insertValues(1, 2))
+	after, changedAfterCommit, _ := s.CommitSnapshot()
+	require.Equal(t, before+1, after, "only the committed transaction should notify")
 	select {
 	case <-changed:
 	default:
-		t.Fatal("successful partial ingest did not wake subscribers")
+		t.Fatal("committed transaction did not wake subscribers")
 	}
+
+	// 3. A subsequent rolled-back transaction does not notify and leaves count == 2.
+	require.Error(t, insertValues(-1))
+	afterSecondRollback, _, _ := s.CommitSnapshot()
+	require.Equal(t, before+1, afterSecondRollback, "subsequent rolled-back transaction must not notify")
+	select {
+	case <-changedAfterCommit:
+		t.Fatal("subsequent rolled-back transaction woke subscribers")
+	default:
+	}
+
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		var count int
 		err := db.QueryRow("select count(*) from commit_records").Scan(&count)

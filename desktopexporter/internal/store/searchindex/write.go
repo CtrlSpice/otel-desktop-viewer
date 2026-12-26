@@ -8,19 +8,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
 type Entry struct {
-	NativeText     *string
+	Text           string
 	NativeIdentity string
 	Path           []any
+	Path0          string
+	Path1          string
+	PathLen        uint8
 	Kind           string
 	Container      bool
 	Attribute      bool
@@ -43,25 +49,48 @@ var (
 	emptyDigest       = digestRaw("empty")
 	missingDigest     = digestRaw("missing")
 	emptyStringDigest = digestRaw("string", "")
+	trueBoolDigest    = digestRaw("bool", "true")
+	falseBoolDigest   = digestRaw("bool", "false")
+
+	// EmptyDigest is the canonical digest for a null/empty Variant value.
+	EmptyDigest = emptyDigest
 )
 
-var wellKnownFieldPaths = map[string][]any{
-	"description":    {"description"},
-	"eventName":      {"eventName"},
-	"kind":           {"kind"},
-	"name":           {"name"},
-	"parentSpanId":   {"parentSpanId"},
-	"schemaUrl":      {"schemaUrl"},
-	"severityNumber": {"severityNumber"},
-	"severityText":   {"severityText"},
-	"spanId":         {"spanId"},
-	"status":         {"status"},
-	"statusMessage":  {"statusMessage"},
-	"traceId":        {"traceId"},
-	"traceState":     {"traceState"},
-	"unit":           {"unit"},
-	"version":        {"version"},
+// BoolDigest returns the precomputed canonical digest for a boolean value.
+func BoolDigest(b bool) string {
+	if b {
+		return trueBoolDigest
+	}
+	return falseBoolDigest
 }
+
+// DoubleDigest returns the canonical digest for v, matching
+// digest("double", strconv.FormatUint(math.Float64bits(util.CanonicalDouble(v)), 16))
+// without heap-allocating the intermediate hex string.
+func DoubleDigest(v float64) string {
+	bits := math.Float64bits(util.CanonicalDouble(v))
+	var hexBuf [20]byte
+	val := strconv.AppendUint(hexBuf[:0], bits, 16)
+	// Length-prefixed ["double", hex] is at most 8+6+8+16 = 38 bytes.
+	var buf [64]byte
+	off := 0
+	binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len("double")))
+	off += 8
+	off += copy(buf[off:], "double")
+	binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len(val)))
+	off += 8
+	off += copy(buf[off:], val)
+	sum := sha256.Sum256(buf[:off])
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
+}
+
+// Digest returns the length-prefixed SHA-256 hex digest of parts.
+func Digest(parts ...string) string { return digest(parts...) }
+
+// IsRootDocument reports whether segment names a top-level document column.
+func IsRootDocument(segment string) bool { return isRootDocument(segment) }
 
 type digestScratch struct {
 	h    hash.Hash
@@ -167,6 +196,14 @@ func digest(parts ...string) string {
 	case 2:
 		if parts[0] == "string" && parts[1] == "" {
 			return emptyStringDigest
+		}
+		if parts[0] == "bool" {
+			switch parts[1] {
+			case "true":
+				return trueBoolDigest
+			case "false":
+				return falseBoolDigest
+			}
 		}
 	}
 	return digestRaw(parts...)
@@ -351,36 +388,50 @@ type pathMemo struct {
 	m2 map[pathKey2]pathMemoEntry
 }
 
+func (m *pathMemo) resolve1(owner, p0, kind string) (path, pkey string) {
+	k := pathKey1{owner: owner, p0: p0, kind: kind}
+	if hit, ok := m.m1[k]; ok {
+		return hit.path, hit.pkey
+	}
+	path = jsonText1(p0)
+	pkey = digest(owner, path, kind)
+	if m.m1 == nil {
+		m.m1 = map[pathKey1]pathMemoEntry{}
+	}
+	m.m1[k] = pathMemoEntry{path: path, pkey: pkey}
+	return path, pkey
+}
+
+func (m *pathMemo) resolve2(owner, p0, p1, kind string) (path, pkey string) {
+	k := pathKey2{owner: owner, p0: p0, p1: p1, kind: kind}
+	if hit, ok := m.m2[k]; ok {
+		return hit.path, hit.pkey
+	}
+	path = jsonText2(p0, p1)
+	pkey = digest(owner, path, kind)
+	if m.m2 == nil {
+		m.m2 = map[pathKey2]pathMemoEntry{}
+	}
+	m.m2[k] = pathMemoEntry{path: path, pkey: pkey}
+	return path, pkey
+}
+
 func (m *pathMemo) resolve(owner string, e Entry) (path, pkey string) {
+	switch e.PathLen {
+	case 1:
+		return m.resolve1(owner, e.Path0, e.Kind)
+	case 2:
+		return m.resolve2(owner, e.Path0, e.Path1, e.Kind)
+	}
 	switch len(e.Path) {
 	case 1:
 		if p0, ok := e.Path[0].(string); ok {
-			k := pathKey1{owner: owner, p0: p0, kind: e.Kind}
-			if hit, ok := m.m1[k]; ok {
-				return hit.path, hit.pkey
-			}
-			path = jsonText1(p0)
-			pkey = digest(owner, path, e.Kind)
-			if m.m1 == nil {
-				m.m1 = map[pathKey1]pathMemoEntry{}
-			}
-			m.m1[k] = pathMemoEntry{path: path, pkey: pkey}
-			return path, pkey
+			return m.resolve1(owner, p0, e.Kind)
 		}
 	case 2:
 		if p0, ok0 := e.Path[0].(string); ok0 {
 			if p1, ok1 := e.Path[1].(string); ok1 {
-				k := pathKey2{owner: owner, p0: p0, p1: p1, kind: e.Kind}
-				if hit, ok := m.m2[k]; ok {
-					return hit.path, hit.pkey
-				}
-				path = jsonText2(p0, p1)
-				pkey = digest(owner, path, e.Kind)
-				if m.m2 == nil {
-					m.m2 = map[pathKey2]pathMemoEntry{}
-				}
-				m.m2[k] = pathMemoEntry{path: path, pkey: pkey}
-				return path, pkey
+				return m.resolve2(owner, p0, p1, e.Kind)
 			}
 		}
 	}
@@ -453,11 +504,22 @@ func entryValueIdentity(e Entry) string {
 	if e.NativeIdentity != "" {
 		return e.NativeIdentity
 	}
-	value := ""
-	if e.NativeText != nil {
-		value = *e.NativeText
+	switch e.Kind {
+	case "empty":
+		return emptyDigest
+	case "string":
+		if e.Text == "" {
+			return emptyStringDigest
+		}
+	case "bool":
+		switch e.Text {
+		case "true":
+			return trueBoolDigest
+		case "false":
+			return falseBoolDigest
+		}
 	}
-	return digest(e.Kind, value)
+	return digest(e.Kind, e.Text)
 }
 
 type ownerRow [9]string
@@ -466,8 +528,8 @@ type valueRow [3]string
 
 func buildValueRow(vkey string, e Entry) valueRow {
 	value := ""
-	if e.NativeText != nil && !e.Container {
-		value = *e.NativeText
+	if !e.Container {
+		value = e.Text
 	}
 	return valueRow{vkey, e.Kind, value}
 }
@@ -479,30 +541,47 @@ func entryValueColumnsWithKey(vkey string, e Entry) []string {
 
 func buildPathRow(pkey, owner, path string, e Entry) pathRow {
 	key := e.KeyText
-	if len(e.Path) > 1 {
-		relative := e.Path[1:]
-		if isRootDocument(e.Path[0]) {
-			relative = e.Path
+	scope := owner
+	switch e.PathLen {
+	case 1:
+		key = e.Path0
+		if owner == "metric" && e.Path0 == "metadata" {
+			scope = "metadata"
 		}
-		if len(relative) == 1 {
-			if s, ok := relative[0].(string); ok {
-				key = s
+	case 2:
+		if isRootDocument(e.Path0) {
+			key = path
+		} else {
+			key = e.Path1
+		}
+		if owner == "metric" && e.Path0 == "metadata" {
+			scope = "metadata"
+		}
+	default:
+		if len(e.Path) > 1 {
+			relative := e.Path[1:]
+			if isRootDocument(e.Path[0]) {
+				relative = e.Path
+			}
+			if len(relative) == 1 {
+				if s, ok := relative[0].(string); ok {
+					key = s
+				} else {
+					key = jsonText(relative)
+				}
 			} else {
 				key = jsonText(relative)
 			}
-		} else {
-			key = jsonText(relative)
+		} else if len(e.Path) > 0 {
+			if s, ok := e.Path[0].(string); ok {
+				key = s
+			} else {
+				key = fmt.Sprint(e.Path[0])
+			}
 		}
-	} else if len(e.Path) > 0 {
-		if s, ok := e.Path[0].(string); ok {
-			key = s
-		} else {
-			key = fmt.Sprint(e.Path[0])
+		if owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
+			scope = "metadata"
 		}
-	}
-	scope := owner
-	if owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
-		scope = "metadata"
 	}
 	isAttr := "false"
 	if e.Attribute {
@@ -527,11 +606,29 @@ func (o Object) Fingerprint() string {
 		identities = make([][2]string, 0, len(o.Entries))
 	}
 	for _, e := range o.Entries {
-		path := jsonText(e.Path)
+		var path string
+		switch e.PathLen {
+		case 1:
+			path = jsonText1(e.Path0)
+		case 2:
+			path = jsonText2(e.Path0, e.Path1)
+		default:
+			path = jsonText(e.Path)
+		}
 		pkey := digest(o.Owner, path, e.Kind)
 		identities = append(identities, [2]string{pkey, entryValueIdentity(e)})
 	}
 	return ownerFingerprintPairs(o, identities)
+}
+
+// AddStringField appends a depth-1 string field entry (or int64 for severityNumber)
+// without allocating a path slice or string pointer.
+func (o *Object) AddStringField(name, value string) {
+	kind := "string"
+	if name == "severityNumber" {
+		kind = "int64"
+	}
+	o.Entries = append(o.Entries, Entry{Path0: name, PathLen: 1, Kind: kind, Text: value})
 }
 
 func (o *Object) AddStrings(raw any) error {
@@ -563,26 +660,14 @@ func (o *Object) AddStrings(raw any) error {
 		return nil
 	}
 	slices.Sort(keys)
-	vals := make([]string, nonNil)
 	o.Entries = slices.Grow(o.Entries, nonNil)
-	idx := 0
 	for _, key := range keys {
 		if fields[key] != nil {
 			value, ok := fields[key].(string)
 			if !ok {
 				return fmt.Errorf("native catalogue field %s: unexpected %T", key, fields[key])
 			}
-			kind := "string"
-			if key == "severityNumber" {
-				kind = "int64"
-			}
-			vals[idx] = value
-			path, known := wellKnownFieldPaths[key]
-			if !known {
-				path = []any{key}
-			}
-			o.Entries = append(o.Entries, Entry{Path: path, Kind: kind, NativeText: &vals[idx]})
-			idx++
+			o.AddStringField(key, value)
 		}
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
@@ -308,9 +309,9 @@ func RecordContainerFailure(ctx context.Context, st *store.Store, count int) err
 	})
 }
 
-// IngestExperiment scrubs secrets, validates numeric/UUID invariants, encodes
-// Variant payloads outside the store lock, skips unchanged items, isolates
-// faulty Result rows via BisectingWrite, prunes superseded batches, and indexes search_owners atomically.
+// IngestExperiment scrubs secrets, validates numeric/UUID/UTF-8 invariants, encodes
+// Variant payloads outside the store lock, skips unchanged items, refuses
+// invalid Result rows up front, prunes superseded batches, and indexes search_owners atomically.
 func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatch, redactor *redaction.Redactor) (IngestOutcome, error) {
 	if redactor == nil {
 		return IngestOutcome{}, redaction.ErrNilRedactor
@@ -371,21 +372,16 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		}
 
 		committedCases := map[duckdb.UUID]bool{}
-		var rejected ingest.Rejected
+		rejected := ingest.NewRejected(selectedSkip)
 		if len(selectedResults) > 0 {
-			var writeErr error
-			rejected, writeErr = ingest.BisectingWrite(ctx, len(selectedResults), selectedSkip, func(lo, hi int) error {
-				slice := make([]preparedResult, 0, hi-lo)
-				for idx := lo; idx < hi; idx++ {
-					if _, bad := selectedSkip[idx]; bad {
-						continue
-					}
-					slice = append(slice, selectedResults[idx])
+			slice := make([]preparedResult, 0, len(selectedResults)-len(selectedSkip))
+			for idx, r := range selectedResults {
+				if _, bad := selectedSkip[idx]; bad {
+					continue
 				}
-				if len(slice) == 0 {
-					return nil
-				}
-
+				slice = append(slice, r)
+			}
+			if len(slice) > 0 {
 				var intervalRecords int
 				var writtenMap map[string]string
 				var removedRefs []string
@@ -423,9 +419,6 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						}
 						recordID := duckdb.UUID(uuid.New())
 						if err := insertEvalRecord(ctx, conn, exp, recordID, chunkCases, chunk); err != nil {
-							if errors.Is(err, redaction.ErrUnsealedPayload) {
-								return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
-							}
 							return err
 						}
 						intervalRecords++
@@ -445,31 +438,28 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 							      where experiment_id = $1::uuid
 							        and result_id in (select id from uuid_list($2))
 							  )`, expUUID, sliceResultIDs); err != nil {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							return err
 						}
 						if _, err := exec.ExecContext(ctx, `delete from eval_step_rows
 							where experiment_id = $1::uuid
 							  and result_id in (select id from uuid_list($2))`, expUUID, sliceResultIDs); err != nil {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							return err
 						}
 					}
 					if err := insertEvalSteps(ctx, conn, exp.id, slice); err != nil {
-						if errors.Is(err, redaction.ErrUnsealedPayload) {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
-						}
 						return err
 					}
 					if _, err := exec.ExecContext(ctx, stripSupersededElementsSQL, expUUID); err != nil {
-						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						return err
 					}
 					if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, expUUID); err != nil {
-						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						return err
 					}
 					objs, txWritten := collectCatalogueObjects(exp, allCases, slice, existing)
 					writtenMap = txWritten
 					if len(objs) > 0 {
 						if err := searchindex.Write(ctx, exec, objs); err != nil {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							return err
 						}
 					}
 					var staleIDs []int64
@@ -478,40 +468,37 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						var staleErr error
 						staleIDs, staleRefs, staleErr = findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
 						if staleErr != nil {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, staleErr)
+							return staleErr
 						}
 						removedRefs = staleRefs
 						if len(staleIDs) > 0 {
 							if err := searchindex.DeleteOwnersByIDs(ctx, exec, staleIDs); err != nil {
-								return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+								return err
 							}
 						}
 					}
 					if hadPriorState && (hasUpdatedCatalogueObject(objs) || len(staleIDs) > 0) {
 						if err := rebuildExperimentRootTokens(ctx, conn, exp.id); err != nil {
-							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							return err
 						}
 					}
 					return nil
 				})
-				if txErr == nil {
-					outcome.WrittenRecords += intervalRecords
-					outcome.WrittenResults += len(slice)
-					for _, cid := range intervalCases {
-						committedCases[cid] = true
-					}
-					for _, ref := range removedRefs {
-						delete(existing.ownerIDs, ref)
-						delete(existing.fingerprints, ref)
-					}
-					for ref, fp := range writtenMap {
-						existing.fingerprints[ref] = fp
-					}
+				if txErr != nil {
+					return txErr
 				}
-				return txErr
-			})
-			if writeErr != nil {
-				return writeErr
+				outcome.WrittenRecords += intervalRecords
+				outcome.WrittenResults += len(slice)
+				for _, cid := range intervalCases {
+					committedCases[cid] = true
+				}
+				for _, ref := range removedRefs {
+					delete(existing.ownerIDs, ref)
+					delete(existing.fingerprints, ref)
+				}
+				for ref, fp := range writtenMap {
+					existing.fingerprints[ref] = fp
+				}
 			}
 		}
 
@@ -629,6 +616,33 @@ func uniqueCasesForResults(results []preparedResult) []preparedCase {
 func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint64) (*preparedExperiment, []preparedResult, map[int]error, error) {
 	if r == nil {
 		return nil, nil, nil, redaction.ErrNilRedactor
+	}
+	for _, field := range []struct {
+		label string
+		value string
+	}{
+		{"evaluation", batch.Evaluation},
+		{"source", batch.Source},
+		{"name", batch.Name},
+	} {
+		if err := validateUTF8(field.label, field.value); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		}
+	}
+	for _, field := range []struct {
+		label string
+		value *string
+	}{
+		{"source_eval_id", batch.SourceEvalID},
+		{"source_path", batch.SourcePath},
+		{"model", batch.Model},
+		{"agent", batch.Agent},
+		{"prompt_variant", batch.PromptVariant},
+		{"cost_currency", batch.CostCurrency},
+	} {
+		if err := validateOptUTF8(field.label, field.value); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		}
 	}
 	evaluation, evalEmpty, err := sealTrimmedString(r, batch.Evaluation)
 	if err != nil {
@@ -939,6 +953,12 @@ func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, red
 	if r == nil {
 		return duckdb.UUID{}, redactedCaseInput{}, redaction.ErrNilRedactor
 	}
+	if err := validateOptUTF8("source_case_id", c.SourceCaseID); err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
+	if err := validateOptUTF8("case name", c.Name); err != nil {
+		return duckdb.UUID{}, redactedCaseInput{}, err
+	}
 	if err := c.Metadata.Validate(); err != nil {
 		return duckdb.UUID{}, redactedCaseInput{}, fmt.Errorf("case metadata: %w", err)
 	}
@@ -1063,6 +1083,19 @@ func buildCaseSearchObj(expID duckdb.UUID, expRef string, c preparedCase) (searc
 func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, caseID duckdb.UUID, caseRef string, item ResultInput) (preparedResult, error) {
 	if r == nil {
 		return preparedResult{}, redaction.ErrNilRedactor
+	}
+	for _, field := range []struct {
+		label string
+		value *string
+	}{
+		{"source_result_id", item.SourceResultID},
+		{"status", item.Status},
+		{"error_message", item.ErrorMessage},
+		{"cost_currency", item.CostCurrency},
+	} {
+		if err := validateOptUTF8(field.label, field.value); err != nil {
+			return preparedResult{}, err
+		}
 	}
 	if err := validateOptFinite("result cost", item.Cost); err != nil {
 		return preparedResult{}, err
@@ -1422,6 +1455,19 @@ func prepareGrade(
 	if r == nil {
 		return preparedGrade{}, redaction.ErrNilRedactor
 	}
+	for _, field := range []struct {
+		label string
+		value *string
+	}{
+		{"source_grade_id", g.SourceGradeID},
+		{"grade name", g.Name},
+		{"grader", g.Grader},
+		{"explanation", g.Explanation},
+	} {
+		if err := validateOptUTF8(field.label, field.value); err != nil {
+			return preparedGrade{}, err
+		}
+	}
 	if err := validateOptFinite("grade score", g.Score); err != nil {
 		return preparedGrade{}, err
 	}
@@ -1771,6 +1817,23 @@ func prepareStep(
 ) (preparedStep, error) {
 	if r == nil {
 		return preparedStep{}, redaction.ErrNilRedactor
+	}
+	for _, field := range []struct {
+		label string
+		value *string
+	}{
+		{"source_step_id", s.SourceStepID},
+		{"parent_step_id", s.ParentStepID},
+		{"turn_step_id", s.TurnStepID},
+		{"step kind", s.Kind},
+		{"step name", s.Name},
+		{"step status", s.Status},
+		{"step error_message", s.ErrorMessage},
+		{"step cost_currency", s.CostCurrency},
+	} {
+		if err := validateOptUTF8(field.label, field.value); err != nil {
+			return preparedStep{}, err
+		}
 	}
 	if err := validateOptFinite("step cost", s.Cost); err != nil {
 		return preparedStep{}, err
@@ -2600,6 +2663,20 @@ func cloneOpt[T any](v *T) *T {
 	return &cp
 }
 
+func validateUTF8(label, v string) error {
+	if utf8.ValidString(v) {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", label, ingest.ErrInvalidUTF8)
+}
+
+func validateOptUTF8(label string, v *string) error {
+	if v == nil {
+		return nil
+	}
+	return validateUTF8(label, *v)
+}
+
 func validateOptFinite(label string, v *float64) error {
 	if v == nil {
 		return nil
@@ -2616,9 +2693,9 @@ func addStrEntry(o *searchindex.Object, key string, val redaction.RedactedString
 		return err
 	}
 	o.Entries = append(o.Entries, searchindex.Entry{
-		Path:       []any{key},
-		Kind:       "string",
-		NativeText: &v,
+		Path: []any{key},
+		Kind: "string",
+		Text: v,
 	})
 	return nil
 }
@@ -2639,9 +2716,9 @@ func addOptStoredStrEntry(o *searchindex.Object, key string, val *storedString) 
 		return err
 	}
 	o.Entries = append(o.Entries, searchindex.Entry{
-		Path:       []any{key},
-		Kind:       "string",
-		NativeText: &v,
+		Path: []any{key},
+		Kind: "string",
+		Text: v,
 	})
 	return nil
 }
@@ -2649,9 +2726,9 @@ func addOptStoredStrEntry(o *searchindex.Object, key string, val *storedString) 
 func addUUIDEntry(o *searchindex.Object, key string, val duckdb.UUID) {
 	v := ingest.FormatUUID(val)
 	o.Entries = append(o.Entries, searchindex.Entry{
-		Path:       []any{key},
-		Kind:       "string",
-		NativeText: &v,
+		Path: []any{key},
+		Kind: "string",
+		Text: v,
 	})
 }
 
@@ -2668,9 +2745,9 @@ func addOptU64Entry(o *searchindex.Object, key string, val *uint64) {
 	}
 	text := strconv.FormatUint(*val, 10)
 	o.Entries = append(o.Entries, searchindex.Entry{
-		Path:       []any{key},
-		Kind:       "int64",
-		NativeText: &text,
+		Path: []any{key},
+		Kind: "int64",
+		Text: text,
 	})
 }
 
@@ -2683,7 +2760,7 @@ func addOptF64Entry(o *searchindex.Object, key string, val *float64) {
 	o.Entries = append(o.Entries, searchindex.Entry{
 		Path:           []any{key},
 		Kind:           "double",
-		NativeText:     &text,
+		Text:           text,
 		NativeIdentity: sha256Hex("double", bits),
 	})
 }
@@ -2694,8 +2771,8 @@ func addOptBoolEntry(o *searchindex.Object, key string, val *bool) {
 	}
 	text := strconv.FormatBool(*val)
 	o.Entries = append(o.Entries, searchindex.Entry{
-		Path:       []any{key},
-		Kind:       "bool",
-		NativeText: &text,
+		Path: []any{key},
+		Kind: "bool",
+		Text: text,
 	})
 }

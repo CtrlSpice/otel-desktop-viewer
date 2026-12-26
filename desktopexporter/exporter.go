@@ -102,7 +102,8 @@ func (e *desktopExporter) activeRedactor() *redaction.Redactor {
 	return e.redactor.Redactor()
 }
 
-// Each push path measures the full WithConn call and its telemetry item count.
+// Each push path seals and pre-stages the batch outside WithConn, then writes
+// inside WithConn. Telemetry measures the full push path and its item count.
 //
 // Each path applies IngestTimeout because queued batches use a fresh context
 // after the client request has completed.
@@ -121,10 +122,15 @@ func (e *desktopExporter) pushTraces(ctx context.Context, source ptrace.Traces) 
 		end(err)
 		return err
 	}
+	prepared, err := spans.Prepare(ctx, sealed)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
 	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = spans.IngestReport(ctx, conn, sealed)
+		rejected, iErr = spans.IngestPrepared(ctx, conn, prepared)
 		return iErr
 	})
 	end(err)
@@ -143,10 +149,15 @@ func (e *desktopExporter) pushMetrics(ctx context.Context, source pmetric.Metric
 		end(err)
 		return err
 	}
+	prepared, err := metrics.Prepare(ctx, sealed)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
 	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = metrics.IngestReport(ctx, conn, sealed)
+		rejected, iErr = metrics.IngestPrepared(ctx, conn, prepared)
 		return iErr
 	})
 	end(err)
@@ -165,10 +176,15 @@ func (e *desktopExporter) pushLogs(ctx context.Context, source plog.Logs) error 
 		end(err)
 		return err
 	}
+	prepared, err := logs.Prepare(ctx, sealed)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
 	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = logs.IngestReport(ctx, conn, sealed)
+		rejected, iErr = logs.IngestPrepared(ctx, conn, prepared)
 		return iErr
 	})
 	end(err)

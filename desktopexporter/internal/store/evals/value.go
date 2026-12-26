@@ -10,7 +10,9 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"unicode/utf8"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -167,10 +169,16 @@ func (v Value) redactWith(r *redaction.Redactor) Value {
 	}
 }
 
-// Validate checks that v and all nested children contain only recorded items and finite numbers.
+// Validate checks that v and all nested children contain only recorded items,
+// valid UTF-8 strings and map keys, and finite numbers.
 func (v Value) Validate() error {
 	switch v.kind {
-	case KindUnrecorded, KindNull, KindString, KindBool, KindInt64, KindUint64, KindBytes:
+	case KindUnrecorded, KindNull, KindBool, KindInt64, KindUint64, KindBytes:
+		return nil
+	case KindString:
+		if !utf8.ValidString(v.str) {
+			return ingest.ErrInvalidUTF8
+		}
 		return nil
 	case KindFloat64:
 		if math.IsNaN(v.f64) || math.IsInf(v.f64, 0) {
@@ -188,7 +196,10 @@ func (v Value) Validate() error {
 		}
 		return nil
 	case KindMap:
-		for _, child := range v.obj {
+		for k, child := range v.obj {
+			if !utf8.ValidString(k) {
+				return fmt.Errorf("map key: %w", ingest.ErrInvalidUTF8)
+			}
 			if !child.IsRecorded() {
 				return fmt.Errorf("map entry: %w", ErrUnrecordedContainerItem)
 			}
