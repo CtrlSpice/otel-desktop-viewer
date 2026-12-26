@@ -28,7 +28,7 @@
 		-- Rank exemplars from both value extremes. Non-finite and absent values
 		-- sort last. DOUBLE orders mixed numeric values; HUGEINT distinguishes
 		-- adjacent int64 values that DOUBLE cannot represent separately.
-		exemplars_valued as (
+		exemplars_valued as materialized (
 			select e.*,
 				case
 					when e.int_value is not null then struct_pack(
@@ -44,20 +44,42 @@
 			where e.metric_id = {{bind "metric_id"}}::uuid
 			  and e.metric_datapoint_id in (select id from filtered_dps where exemplar_count > 0)
 		),
-		exemplars_ranked as (
-			select e.*,
-				row_number() over (partition by e.metric_datapoint_id
-				                   order by e.from_end, e.id) as rn
-			from (
-				select e.*,
-					least(
-						row_number() over (partition by e.metric_datapoint_id
-							order by e.value_order asc nulls last, e.id),
-						row_number() over (partition by e.metric_datapoint_id
-							order by e.value_order desc nulls last, e.id)
-					) as from_end
-				from exemplars_valued e
-			) e
+		-- Precompute per-datapoint counts, extents, and dual-extreme top-5 IDs
+		-- in one hash aggregate without stacked window sorts.
+		exemplars_dp_top as materialized (
+			select e.metric_datapoint_id,
+				count(*) as exemplar_count,
+				min(e.value_order) as low,
+				max(e.value_order) as high,
+				case when count(*) > 5 then
+					list(e.id order by e.value_order asc nulls last, e.id)[1:5]
+				end as asc_ids,
+				case when count(*) > 5 then
+					list(e.id order by e.value_order desc nulls last, e.id)[1:5]
+				end as desc_ids
+			from exemplars_valued e
+			group by e.metric_datapoint_id
+		),
+		exemplars_dp_kept as (
+			select metric_datapoint_id, exemplar_count,
+				case when exemplar_count > 5 then
+					list_transform(
+						list_sort(
+							list_transform(
+								list_distinct(list_concat(asc_ids, desc_ids)),
+								lambda eid: struct_pack(
+									from_end := least(
+										coalesce(list_position(asc_ids, eid), 99),
+										coalesce(list_position(desc_ids, eid), 99)
+									),
+									id := eid
+								)
+							)
+						)[1:5],
+						lambda x: x.id
+					)
+				end as kept_ids
+			from exemplars_dp_top
 		),
 
 		selected_metric_json as materialized (
@@ -72,23 +94,16 @@
 					'droppedAttributesCount', s.scope.dropped_attributes_count) as scope_json{{end}}
 			from selected_metric s
 		),
-		-- Value extents used to rank exemplar-bearing datapoints.
-		exemplar_extents as (
-			select metric_datapoint_id,
-				min(value_order) as low,
-				max(value_order) as high
-			from exemplars_ranked
-			group by metric_datapoint_id
-		),
 		exemplars_agg as (
 			-- (timestamp, id) gives total order; json_group_array rejects ORDER BY.
 			select e.metric_datapoint_id,
 				-- Retain at most five exemplars per datapoint.
-				{{if arrow}}list({{template "exemplar"}} order by e.timestamp, e.id) filter (where e.rn <= 5){{else}}to_json(list(exemplar_json(e, attribute_document(e.attributes)) order by e.timestamp, e.id)
-				        filter (where e.rn <= 5)){{end}} as exemplars,
+				{{if arrow}}list({{template "exemplar"}} order by e.timestamp, e.id){{else}}to_json(list(exemplar_json(e, attribute_document(e.attributes)) order by e.timestamp, e.id)){{end}} as exemplars,
 				-- Count before capping so the wire reports withheld exemplars.
-				count(*) as exemplar_count
-			from exemplars_ranked e
+				any_value(k.exemplar_count) as exemplar_count
+			from exemplars_valued e
+			join exemplars_dp_kept k on k.metric_datapoint_id = e.metric_datapoint_id
+			where k.exemplar_count <= 5 or list_contains(k.kept_ids, e.id)
 			group by e.metric_datapoint_id
 		),
 		-- M4 retains each bucket's earliest, latest, minimum, and maximum scalar
@@ -606,25 +621,37 @@
 
 		-- Retain exemplar-bearing datapoints from both value extremes so scalar
 		-- election does not remove all trace links.
+		exemplar_carriers_ranked as (
+			select b.series_id, b.bucket_start,
+				count(*) as carrier_count,
+				list(b.id order by x.low asc nulls last, b.id)[1:2] as asc_ids,
+				list(b.id order by x.high desc nulls last, b.id)[1:2] as desc_ids
+			from bucketed_dps b
+			join exemplars_dp_top x on x.metric_datapoint_id = b.id
+			group by b.series_id, b.bucket_start
+		),
 		exemplar_carriers as (
-			select id from (
-				select id,
-					row_number() over (partition by series_id, bucket_start
-					                   order by from_end, id) as rn
-				from (
-					select b.id, b.series_id, b.bucket_start,
-						least(
-							row_number() over (partition by b.series_id, b.bucket_start
-								order by x.low asc nulls last, b.id),
-							row_number() over (partition by b.series_id, b.bucket_start
-								order by x.high desc nulls last, b.id)
-						) as from_end
-					from bucketed_dps b
-					join exemplar_extents x on x.metric_datapoint_id = b.id
-				)
-			)
 			-- At most two extra carriers plus the four elected datapoints.
-			where rn <= 2
+			select unnest(
+				case when carrier_count <= 2 then asc_ids
+				else list_transform(
+					list_sort(
+						list_transform(
+							list_distinct(list_concat(asc_ids, desc_ids)),
+							lambda cid: struct_pack(
+								from_end := least(
+									coalesce(list_position(asc_ids, cid), 99),
+									coalesce(list_position(desc_ids, cid), 99)
+								),
+								id := cid
+							)
+						)
+					)[1:2],
+					lambda x: x.id
+				)
+				end
+			) as id
+			from exemplar_carriers_ranked
 		),
 
 		-- Retain elected scalar points and capped exemplar carriers.
@@ -1005,7 +1032,7 @@
 			from (select distinct parts from series_label_comparisons
 				where key in (select key from series_label_keys))
 		),
-		series_label_classes as (
+		series_label_classes as materialized (
 			select t.series_id, k.key, c.signature,
 				dense_rank() over (partition by k.key order by c.signature nulls first) as class,
 				coalesce(r.info.label, '[absent]') as label,
@@ -1017,14 +1044,29 @@
 			left join series_label_comparisons c on c.series_id = t.series_id and c.key = k.key
 			left join series_label_renderings r on r.parts = c.parts
 		),
-		series_label_costs as (
-			select *, case when count(distinct coalesce(signature, '[missing]'))
-				over (partition by key, label) > 1 then
-				case when count(distinct coalesce(signature, '[missing]'))
-					over (partition by key, label, kind) > 1 then signature_cost
-					else label_cost + kind_cost + 3 end
-				else label_cost end as cost
+		series_label_kind_collisions as (
+			select key, label, kind,
+				min(coalesce(signature, '[missing]')) as min_sig,
+				max(coalesce(signature, '[missing]')) as max_sig
 			from series_label_classes
+			group by key, label, kind
+		),
+		series_label_label_collisions as (
+			select key, label,
+				min(min_sig) <> max(max_sig) as label_collides
+			from series_label_kind_collisions
+			group by key, label
+		),
+		series_label_costs as (
+			select c.*, case
+				when lc.label_collides then
+					case when kc.min_sig <> kc.max_sig then c.signature_cost
+						else c.label_cost + c.kind_cost + 3 end
+				else c.label_cost
+			end as cost
+			from series_label_classes c
+			join series_label_label_collisions lc on lc.key = c.key and lc.label = c.label
+			join series_label_kind_collisions kc on kc.key = c.key and kc.label = c.label and kc.kind = c.kind
 		),
 		series_label_columns as (
 			select key, list(class order by series_id) as groups,
@@ -1036,22 +1078,39 @@
 				struct_pack(key := key, groups := groups, cost := cost))), '[]'))) as key
 			from series_label_columns
 		),
-		series_label_preview_values as (
+		series_label_preview_values as materialized (
 			select c.series_id, c.key, c.class, c.kind,
 				case when c.signature is null then '[absent]'
 					else native_column_preview(e.value) end as preview
-			from series_label_costs c
+			from series_label_classes c
 			left join series_label_entries e on e.series_id = c.series_id and e.key = c.key
 			where c.key in (select key from series_label_selected)
 		),
-		series_label_preview_displays as (
-			select series_id, key, kind, case
-				when count(distinct class) over (partition by key, preview) <= 1 then preview
-				when count(distinct class) over (partition by key, preview, kind) <= 1
-					then preview || ' (' || kind || ')'
-				else preview || ' (value ' || class::varchar || ')'
-			end as text
+		series_label_preview_kind_collisions as (
+			select key, preview, kind,
+				min(class) as min_class,
+				max(class) as max_class
 			from series_label_preview_values
+			group by key, preview, kind
+		),
+		series_label_preview_collisions as (
+			select key, preview,
+				min(min_class) <> max(max_class) as preview_collides
+			from series_label_preview_kind_collisions
+			group by key, preview
+		),
+		series_label_preview_displays as (
+			select v.series_id, v.key, v.kind, case
+				when not pc.preview_collides then v.preview
+				when pkc.min_class = pkc.max_class
+					then v.preview || ' (' || v.kind || ')'
+				else v.preview || ' (value ' || v.class::varchar || ')'
+			end as text
+			from series_label_preview_values v
+			join series_label_preview_collisions pc
+				on pc.key = v.key and pc.preview is not distinct from v.preview
+			join series_label_preview_kind_collisions pkc
+				on pkc.key = v.key and pkc.preview is not distinct from v.preview and pkc.kind = v.kind
 		),
 		series_label_previews as (
 			select series_id, list(struct_pack(key := key, text := text, kind := kind) order by key) as previews
