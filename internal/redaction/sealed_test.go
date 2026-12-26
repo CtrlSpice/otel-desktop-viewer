@@ -58,6 +58,38 @@ func TestSealRedactsAndMarksPayloadsSealed(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, Mask, unwrapped.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().AsRaw()["password"])
 	})
+
+	t.Run("string", func(t *testing.T) {
+		sealed, err := r.SealString("  Authorization: Bearer raw-string-secret  ")
+		require.NoError(t, err)
+		assert.True(t, sealed.IsSealed())
+
+		unwrapped, err := sealed.Value()
+		require.NoError(t, err)
+		assert.Equal(t, " "+Mask+"  ", unwrapped)
+
+		trimmed, err := sealed.TrimSpace()
+		require.NoError(t, err)
+		assert.True(t, trimmed.IsSealed())
+		trimmedVal, err := trimmed.Value()
+		require.NoError(t, err)
+		assert.Equal(t, Mask, trimmedVal)
+	})
+
+	t.Run("optional string", func(t *testing.T) {
+		optNil, err := r.SealOptString(nil)
+		require.NoError(t, err)
+		assert.Nil(t, optNil)
+
+		raw := "Bearer raw-opt-secret"
+		optSealed, err := r.SealOptString(&raw)
+		require.NoError(t, err)
+		require.NotNil(t, optSealed)
+		assert.True(t, optSealed.IsSealed())
+		unwrapped, err := optSealed.Value()
+		require.NoError(t, err)
+		assert.Equal(t, Mask, unwrapped)
+	})
 }
 
 func TestNilRedactorSealFailsClosedWithoutMutatingInput(t *testing.T) {
@@ -86,6 +118,20 @@ func TestNilRedactorSealFailsClosedWithoutMutatingInput(t *testing.T) {
 	require.ErrorIs(t, err, ErrNilRedactor)
 	assert.False(t, sealedMetrics.IsSealed())
 	assert.Equal(t, "untouched-metric-secret", dp.Attributes().AsRaw()["api_key"])
+
+	sealedStr, err := nilRedactor.SealString("Bearer untouched-string-secret")
+	require.ErrorIs(t, err, ErrNilRedactor)
+	assert.False(t, sealedStr.IsSealed())
+
+	optNil, err := nilRedactor.SealOptString(nil)
+	require.ErrorIs(t, err, ErrNilRedactor)
+	assert.Nil(t, optNil)
+
+	rawOpt := "Bearer untouched-opt-secret"
+	optVal, err := nilRedactor.SealOptString(&rawOpt)
+	require.ErrorIs(t, err, ErrNilRedactor)
+	assert.Nil(t, optVal)
+	assert.Equal(t, "Bearer untouched-opt-secret", rawOpt)
 }
 
 func TestZeroValueRedactedPayloadsRejectUnwrap(t *testing.T) {
@@ -103,6 +149,14 @@ func TestZeroValueRedactedPayloadsRejectUnwrap(t *testing.T) {
 	assert.False(t, rm.IsSealed())
 	_, err = rm.Metrics()
 	require.ErrorIs(t, err, ErrUnsealedPayload)
+
+	var rs RedactedString
+	assert.False(t, rs.IsSealed())
+	_, err = rs.Value()
+	require.ErrorIs(t, err, ErrUnsealedPayload)
+	trimmed, err := rs.TrimSpace()
+	require.ErrorIs(t, err, ErrUnsealedPayload)
+	assert.False(t, trimmed.IsSealed())
 }
 
 func TestSealedPayloadFormattingAndLoggingHideInnerPayload(t *testing.T) {
@@ -124,6 +178,9 @@ func TestSealedPayloadFormattingAndLoggingHideInnerPayload(t *testing.T) {
 	rm, err := r.SealMetrics(md)
 	require.NoError(t, err)
 
+	rs, err := r.SealString("sensitive-string-marker")
+	require.NoError(t, err)
+
 	cases := []struct {
 		name   string
 		val    any
@@ -139,6 +196,9 @@ func TestSealedPayloadFormattingAndLoggingHideInnerPayload(t *testing.T) {
 		{name: "metrics value", val: rm, marker: "sensitive-metric-marker", want: "[redacted-metrics]"},
 		{name: "metrics ptr", val: &rm, marker: "sensitive-metric-marker", want: "[redacted-metrics]"},
 		{name: "metrics zero", val: RedactedMetrics{}, marker: "sensitive-metric-marker", want: "[redacted-metrics]"},
+		{name: "string value", val: rs, marker: "sensitive-string-marker", want: "[redacted-string]"},
+		{name: "string ptr", val: &rs, marker: "sensitive-string-marker", want: "[redacted-string]"},
+		{name: "string zero", val: RedactedString{}, marker: "sensitive-string-marker", want: "[redacted-string]"},
 	}
 
 	for _, tc := range cases {

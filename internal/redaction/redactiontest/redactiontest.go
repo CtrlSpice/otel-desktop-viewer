@@ -1,4 +1,4 @@
-// Package redactiontest provides test helpers that seal OTLP payloads through
+// Package redactiontest provides test helpers that seal payloads through
 // the real default Redactor.
 package redactiontest
 
@@ -11,6 +11,22 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
+
+// Default returns the real default Redactor for tests.
+func Default(tb testing.TB) *redaction.Redactor {
+	tb.Helper()
+	r, err := redaction.Default()
+	require.NoError(tb, err)
+	return r
+}
+
+// SealString redacts and seals s through redaction.Default().
+func SealString(tb testing.TB, s string) redaction.RedactedString {
+	tb.Helper()
+	sealed, err := Default(tb).SealString(s)
+	require.NoError(tb, err)
+	return sealed
+}
 
 // SealTraces redacts and seals td through redaction.Default().
 func SealTraces(tb testing.TB, td ptrace.Traces) redaction.RedactedTraces {

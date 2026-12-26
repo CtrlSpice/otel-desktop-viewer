@@ -7,6 +7,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/duckdb/duckdb-go/v2"
@@ -226,12 +227,65 @@ func buildInsertStepPayloadSQL() string {
 	) from appended_data`
 }
 
-func appendOptStr(b *array.StringBuilder, v *string) {
+func appendRedactedStr(b *array.StringBuilder, v redaction.RedactedString) error {
+	raw, err := v.Value()
+	if err != nil {
+		return err
+	}
+	b.Append(raw)
+	return nil
+}
+
+func appendOptRedactedStr(b *array.StringBuilder, v *redaction.RedactedString) error {
 	if v == nil {
 		b.AppendNull()
-		return
+		return nil
 	}
-	b.Append(*v)
+	return appendRedactedStr(b, *v)
+}
+
+func appendOptStoredStr(b *array.StringBuilder, v *storedString) error {
+	if v == nil {
+		b.AppendNull()
+		return nil
+	}
+	raw, err := v.value()
+	if err != nil {
+		return err
+	}
+	b.Append(raw)
+	return nil
+}
+
+func appendOptStepLink(b *array.StringBuilder, v *stepLink) error {
+	if v == nil {
+		b.AppendNull()
+		return nil
+	}
+	raw, err := v.value()
+	if err != nil {
+		return err
+	}
+	b.Append(raw)
+	return nil
+}
+
+func validatePreparedStepSealed(s preparedStep) error {
+	for _, rs := range []*redaction.RedactedString{s.sourceStepID, s.kind, s.name, s.status, s.errorMessage, s.costCurrency} {
+		if rs != nil {
+			if _, err := rs.Value(); err != nil {
+				return err
+			}
+		}
+	}
+	for _, link := range []*stepLink{s.parentStepID, s.turnStepID} {
+		if link != nil {
+			if _, err := link.value(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func appendOptUUID(b *array.StringBuilder, v *duckdb.UUID) {
@@ -280,14 +334,30 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 
 	b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(exp.id))
 	b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(recordID))
-	b.Field(2).(*array.StringBuilder).Append(exp.evaluation)
-	b.Field(3).(*array.StringBuilder).Append(exp.name)
-	b.Field(4).(*array.StringBuilder).Append(exp.source)
-	appendOptStr(b.Field(5).(*array.StringBuilder), exp.sourceEvalID)
-	appendOptStr(b.Field(6).(*array.StringBuilder), exp.sourcePath)
-	appendOptStr(b.Field(7).(*array.StringBuilder), exp.model)
-	appendOptStr(b.Field(8).(*array.StringBuilder), exp.agent)
-	appendOptStr(b.Field(9).(*array.StringBuilder), exp.promptVariant)
+	if err := appendRedactedStr(b.Field(2).(*array.StringBuilder), exp.evaluation); err != nil {
+		return err
+	}
+	if err := appendRedactedStr(b.Field(3).(*array.StringBuilder), exp.name); err != nil {
+		return err
+	}
+	if err := appendRedactedStr(b.Field(4).(*array.StringBuilder), exp.source); err != nil {
+		return err
+	}
+	if err := appendOptRedactedStr(b.Field(5).(*array.StringBuilder), exp.sourceEvalID); err != nil {
+		return err
+	}
+	if err := appendOptStoredStr(b.Field(6).(*array.StringBuilder), exp.sourcePath); err != nil {
+		return err
+	}
+	if err := appendOptRedactedStr(b.Field(7).(*array.StringBuilder), exp.model); err != nil {
+		return err
+	}
+	if err := appendOptRedactedStr(b.Field(8).(*array.StringBuilder), exp.agent); err != nil {
+		return err
+	}
+	if err := appendOptRedactedStr(b.Field(9).(*array.StringBuilder), exp.promptVariant); err != nil {
+		return err
+	}
 	appendOptVariant(b.Field(10).(*array.BinaryBuilder), exp.configBytes)
 	appendOptVariant(b.Field(11).(*array.BinaryBuilder), exp.metadataBytes)
 	b.Field(12).(*array.Uint64Builder).Append(exp.observedTimestamp)
@@ -298,7 +368,9 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 	appendOptU64(b.Field(17).(*array.Uint64Builder), exp.outputTokens)
 	appendOptU64(b.Field(18).(*array.Uint64Builder), exp.totalTokens)
 	appendOptF64(b.Field(19).(*array.Float64Builder), exp.cost)
-	appendOptStr(b.Field(20).(*array.StringBuilder), exp.costCurrency)
+	if err := appendOptStoredStr(b.Field(20).(*array.StringBuilder), exp.costCurrency); err != nil {
+		return err
+	}
 	appendOptUUID(b.Field(21).(*array.StringBuilder), exp.traceID)
 	appendOptU64(b.Field(22).(*array.Uint64Builder), exp.spanID)
 
@@ -308,12 +380,20 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 	for _, g := range exp.summaryGrades {
 		sg.Append(true)
 		sg.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(g.id))
-		appendOptStr(sg.FieldBuilder(1).(*array.StringBuilder), g.sourceGradeID)
-		appendOptStr(sg.FieldBuilder(2).(*array.StringBuilder), g.name)
-		appendOptStr(sg.FieldBuilder(3).(*array.StringBuilder), g.grader)
+		if err := appendOptStoredStr(sg.FieldBuilder(1).(*array.StringBuilder), g.sourceGradeID); err != nil {
+			return err
+		}
+		if err := appendOptStoredStr(sg.FieldBuilder(2).(*array.StringBuilder), g.name); err != nil {
+			return err
+		}
+		if err := appendOptStoredStr(sg.FieldBuilder(3).(*array.StringBuilder), g.grader); err != nil {
+			return err
+		}
 		appendOptBool(sg.FieldBuilder(4).(*array.BooleanBuilder), g.passed)
 		appendOptF64(sg.FieldBuilder(5).(*array.Float64Builder), g.score)
-		appendOptStr(sg.FieldBuilder(6).(*array.StringBuilder), g.explanation)
+		if err := appendOptStoredStr(sg.FieldBuilder(6).(*array.StringBuilder), g.explanation); err != nil {
+			return err
+		}
 		appendOptUUID(sg.FieldBuilder(7).(*array.StringBuilder), g.traceID)
 		appendOptU64(sg.FieldBuilder(8).(*array.Uint64Builder), g.spanID)
 		appendOptU64(sg.FieldBuilder(9).(*array.Uint64Builder), g.observedTimestamp)
@@ -326,9 +406,13 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 	for _, c := range cases {
 		cb.Append(true)
 		cb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(c.id))
-		appendOptStr(cb.FieldBuilder(1).(*array.StringBuilder), c.sourceCaseID)
+		if err := appendOptStoredStr(cb.FieldBuilder(1).(*array.StringBuilder), c.sourceCaseID); err != nil {
+			return err
+		}
 		appendOptU64(cb.FieldBuilder(2).(*array.Uint64Builder), c.ordinal)
-		appendOptStr(cb.FieldBuilder(3).(*array.StringBuilder), c.name)
+		if err := appendOptStoredStr(cb.FieldBuilder(3).(*array.StringBuilder), c.name); err != nil {
+			return err
+		}
 		appendOptVariant(cb.FieldBuilder(4).(*array.BinaryBuilder), c.inputBytes)
 		appendOptVariant(cb.FieldBuilder(5).(*array.BinaryBuilder), c.targetBytes)
 		appendOptVariant(cb.FieldBuilder(6).(*array.BinaryBuilder), c.metadataBytes)
@@ -345,11 +429,17 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 		rb.Append(true)
 		rb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
 		rb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
-		appendOptStr(rb.FieldBuilder(2).(*array.StringBuilder), r.sourceResultID)
+		if err := appendOptRedactedStr(rb.FieldBuilder(2).(*array.StringBuilder), r.sourceResultID); err != nil {
+			return err
+		}
 		appendOptU64(rb.FieldBuilder(3).(*array.Uint64Builder), r.repeatIndex)
 		appendOptU64(rb.FieldBuilder(4).(*array.Uint64Builder), r.ordinal)
-		appendOptStr(rb.FieldBuilder(5).(*array.StringBuilder), r.status)
-		appendOptStr(rb.FieldBuilder(6).(*array.StringBuilder), r.errorMessage)
+		if err := appendOptRedactedStr(rb.FieldBuilder(5).(*array.StringBuilder), r.status); err != nil {
+			return err
+		}
+		if err := appendOptRedactedStr(rb.FieldBuilder(6).(*array.StringBuilder), r.errorMessage); err != nil {
+			return err
+		}
 		appendOptVariant(rb.FieldBuilder(7).(*array.BinaryBuilder), r.outputBytes)
 		appendOptU64(rb.FieldBuilder(8).(*array.Uint64Builder), r.observedTimestamp)
 		appendOptU64(rb.FieldBuilder(9).(*array.Uint64Builder), r.startTime)
@@ -359,7 +449,9 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 		appendOptU64(rb.FieldBuilder(13).(*array.Uint64Builder), r.outputTokens)
 		appendOptU64(rb.FieldBuilder(14).(*array.Uint64Builder), r.totalTokens)
 		appendOptF64(rb.FieldBuilder(15).(*array.Float64Builder), r.cost)
-		appendOptStr(rb.FieldBuilder(16).(*array.StringBuilder), r.costCurrency)
+		if err := appendOptRedactedStr(rb.FieldBuilder(16).(*array.StringBuilder), r.costCurrency); err != nil {
+			return err
+		}
 		appendOptUUID(rb.FieldBuilder(17).(*array.StringBuilder), r.traceID)
 		appendOptU64(rb.FieldBuilder(18).(*array.Uint64Builder), r.spanID)
 		appendOptVariant(rb.FieldBuilder(19).(*array.BinaryBuilder), r.extrasBytes)
@@ -369,12 +461,20 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 			gb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(g.id))
 			gb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
 			gb.FieldBuilder(2).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
-			appendOptStr(gb.FieldBuilder(3).(*array.StringBuilder), g.sourceGradeID)
-			appendOptStr(gb.FieldBuilder(4).(*array.StringBuilder), g.name)
-			appendOptStr(gb.FieldBuilder(5).(*array.StringBuilder), g.grader)
+			if err := appendOptStoredStr(gb.FieldBuilder(3).(*array.StringBuilder), g.sourceGradeID); err != nil {
+				return err
+			}
+			if err := appendOptStoredStr(gb.FieldBuilder(4).(*array.StringBuilder), g.name); err != nil {
+				return err
+			}
+			if err := appendOptStoredStr(gb.FieldBuilder(5).(*array.StringBuilder), g.grader); err != nil {
+				return err
+			}
 			appendOptBool(gb.FieldBuilder(6).(*array.BooleanBuilder), g.passed)
 			appendOptF64(gb.FieldBuilder(7).(*array.Float64Builder), g.score)
-			appendOptStr(gb.FieldBuilder(8).(*array.StringBuilder), g.explanation)
+			if err := appendOptStoredStr(gb.FieldBuilder(8).(*array.StringBuilder), g.explanation); err != nil {
+				return err
+			}
 			appendOptUUID(gb.FieldBuilder(9).(*array.StringBuilder), g.traceID)
 			appendOptU64(gb.FieldBuilder(10).(*array.Uint64Builder), g.spanID)
 			appendOptU64(gb.FieldBuilder(11).(*array.Uint64Builder), g.observedTimestamp)
@@ -390,6 +490,14 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 const stepInsertChunkSize = 16384
 
 func insertEvalSteps(ctx context.Context, conn driver.Conn, expID duckdb.UUID, results []preparedResult) error {
+	for _, r := range results {
+		for _, s := range r.steps {
+			if err := validatePreparedStepSealed(s); err != nil {
+				return err
+			}
+		}
+	}
+
 	expStr := ingest.FormatUUID(expID)
 	alloc := arrowbridge.Allocator()
 	rowBuilder := array.NewRecordBuilder(alloc, evalStepRowSchema)
@@ -432,15 +540,29 @@ func insertEvalSteps(ctx context.Context, conn driver.Conn, expID duckdb.UUID, r
 			rowBuilder.Field(1).(*array.StringBuilder).Append(expStr)
 			rowBuilder.Field(2).(*array.StringBuilder).Append(resStr)
 			rowBuilder.Field(3).(*array.StringBuilder).Append(caseStr)
-			appendOptStr(rowBuilder.Field(4).(*array.StringBuilder), s.sourceStepID)
-			appendOptStr(rowBuilder.Field(5).(*array.StringBuilder), s.parentStepID)
-			appendOptStr(rowBuilder.Field(6).(*array.StringBuilder), s.turnStepID)
+			if err := appendOptRedactedStr(rowBuilder.Field(4).(*array.StringBuilder), s.sourceStepID); err != nil {
+				return err
+			}
+			if err := appendOptStepLink(rowBuilder.Field(5).(*array.StringBuilder), s.parentStepID); err != nil {
+				return err
+			}
+			if err := appendOptStepLink(rowBuilder.Field(6).(*array.StringBuilder), s.turnStepID); err != nil {
+				return err
+			}
 			appendOptU64(rowBuilder.Field(7).(*array.Uint64Builder), s.ordinal)
 			rowBuilder.Field(8).(*array.Uint32Builder).Append(uint32(stepOrder))
-			appendOptStr(rowBuilder.Field(9).(*array.StringBuilder), s.kind)
-			appendOptStr(rowBuilder.Field(10).(*array.StringBuilder), s.name)
-			appendOptStr(rowBuilder.Field(11).(*array.StringBuilder), s.status)
-			appendOptStr(rowBuilder.Field(12).(*array.StringBuilder), s.errorMessage)
+			if err := appendOptRedactedStr(rowBuilder.Field(9).(*array.StringBuilder), s.kind); err != nil {
+				return err
+			}
+			if err := appendOptRedactedStr(rowBuilder.Field(10).(*array.StringBuilder), s.name); err != nil {
+				return err
+			}
+			if err := appendOptRedactedStr(rowBuilder.Field(11).(*array.StringBuilder), s.status); err != nil {
+				return err
+			}
+			if err := appendOptRedactedStr(rowBuilder.Field(12).(*array.StringBuilder), s.errorMessage); err != nil {
+				return err
+			}
 			appendOptU64(rowBuilder.Field(13).(*array.Uint64Builder), s.observedTimestamp)
 			appendOptU64(rowBuilder.Field(14).(*array.Uint64Builder), s.startTime)
 			appendOptU64(rowBuilder.Field(15).(*array.Uint64Builder), s.endTime)
@@ -451,7 +573,9 @@ func insertEvalSteps(ctx context.Context, conn driver.Conn, expID duckdb.UUID, r
 			appendOptU64(rowBuilder.Field(20).(*array.Uint64Builder), s.reasoningTokens)
 			appendOptU64(rowBuilder.Field(21).(*array.Uint64Builder), s.totalTokens)
 			appendOptF64(rowBuilder.Field(22).(*array.Float64Builder), s.cost)
-			appendOptStr(rowBuilder.Field(23).(*array.StringBuilder), s.costCurrency)
+			if err := appendOptRedactedStr(rowBuilder.Field(23).(*array.StringBuilder), s.costCurrency); err != nil {
+				return err
+			}
 			appendOptUUID(rowBuilder.Field(24).(*array.StringBuilder), s.traceID)
 			appendOptU64(rowBuilder.Field(25).(*array.Uint64Builder), s.spanID)
 			rowCount++

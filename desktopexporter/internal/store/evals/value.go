@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strconv"
@@ -83,19 +84,62 @@ func (v Value) IsRecorded() bool { return v.kind != KindUnrecorded }
 // ErrUnrecordedContainerItem reports an unrecorded Value nested inside a Variant array or map.
 var ErrUnrecordedContainerItem = errors.New("nested Variant array or map item cannot be unrecorded")
 
-// Redact returns a copy of v with secret strings, secret map keys, secret bytes,
-// and blocked map keys masked while preserving composite map and array types.
-func (v Value) Redact(r *redaction.Redactor) Value {
-	if r == nil {
-		return v
+// RedactedValue wraps a Value minted by Value.Redact with a non-nil Redactor.
+// Zero values are unsealed and rejected by EncodeVariant and post-redaction helpers.
+type RedactedValue struct {
+	val    Value
+	sealed bool
+}
+
+var (
+	_ fmt.Stringer   = RedactedValue{}
+	_ fmt.GoStringer = RedactedValue{}
+	_ slog.LogValuer = RedactedValue{}
+)
+
+// IsSealed reports whether rv was minted by Value.Redact with a non-nil Redactor.
+func (rv RedactedValue) IsSealed() bool { return rv.sealed }
+
+// Kind returns the recorded value kind, or KindUnrecorded when unsealed.
+func (rv RedactedValue) Kind() ValueKind {
+	if !rv.sealed {
+		return KindUnrecorded
 	}
+	return rv.val.kind
+}
+
+// IsRecorded reports whether rv is sealed and holds a recorded value.
+func (rv RedactedValue) IsRecorded() bool {
+	return rv.sealed && rv.val.IsRecorded()
+}
+
+// String prevents formatting from dumping the inner payload.
+func (RedactedValue) String() string { return "[redacted-value]" }
+
+// GoString prevents %#v formatting from dumping the inner payload.
+func (RedactedValue) GoString() string { return "[redacted-value]" }
+
+// LogValue prevents structured logging from dumping the inner payload.
+func (RedactedValue) LogValue() slog.Value { return slog.StringValue("[redacted-value]") }
+
+// Redact returns a sealed RedactedValue with secret strings, secret map keys,
+// secret bytes, and blocked map keys masked while preserving composite map and
+// array types. A nil Redactor fails closed with redaction.ErrNilRedactor.
+func (v Value) Redact(r *redaction.Redactor) (RedactedValue, error) {
+	if r == nil {
+		return RedactedValue{}, redaction.ErrNilRedactor
+	}
+	return RedactedValue{val: v.redactWith(r), sealed: true}, nil
+}
+
+func (v Value) redactWith(r *redaction.Redactor) Value {
 	switch v.kind {
 	case KindString:
 		return StringValue(r.String(v.str))
 	case KindArray:
 		out := make([]Value, len(v.arr))
 		for i, item := range v.arr {
-			out[i] = item.Redact(r)
+			out[i] = item.redactWith(r)
 		}
 		return Value{kind: KindArray, arr: out}
 	case KindMap:
@@ -113,7 +157,7 @@ func (v Value) Redact(r *redaction.Redactor) Value {
 				out[rk] = StringValue(redaction.Mask)
 				continue
 			}
-			out[rk] = child.Redact(r)
+			out[rk] = child.redactWith(r)
 		}
 		return Value{kind: KindMap, obj: out}
 	case KindBytes:
@@ -218,17 +262,21 @@ func (v Value) CanonicalDigest() (string, error) {
 	}
 }
 
-// EncodeVariant encodes v into Parquet Variant metadata + value bytes for
-// variant_bytes_to_variant. KindUnrecorded returns nil so Arrow writes SQL NULL.
-func (v Value) EncodeVariant() ([]byte, error) {
-	if err := v.Validate(); err != nil {
+// EncodeVariant encodes a sealed RedactedValue into Parquet Variant metadata +
+// value bytes for variant_bytes_to_variant. Unsealed values fail closed with
+// redaction.ErrUnsealedPayload. Sealed KindUnrecorded returns nil so Arrow writes SQL NULL.
+func (rv RedactedValue) EncodeVariant() ([]byte, error) {
+	if !rv.sealed {
+		return nil, redaction.ErrUnsealedPayload
+	}
+	if err := rv.val.Validate(); err != nil {
 		return nil, err
 	}
-	if v.kind == KindUnrecorded {
+	if rv.val.kind == KindUnrecorded {
 		return nil, nil
 	}
 	var b pv.Builder
-	if err := v.appendVariant(&b); err != nil {
+	if err := rv.val.appendVariant(&b); err != nil {
 		return nil, err
 	}
 	built, err := b.Build()

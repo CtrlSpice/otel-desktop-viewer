@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -46,6 +47,13 @@ type RedactedMetrics struct {
 	sealed  bool
 }
 
+// RedactedString wraps a string minted by a non-nil Redactor.
+// Zero values are unsealed and rejected on unwrap or at store write doors.
+type RedactedString struct {
+	value  string
+	sealed bool
+}
+
 var (
 	_ fmt.Stringer   = RedactedTraces{}
 	_ fmt.GoStringer = RedactedTraces{}
@@ -56,6 +64,9 @@ var (
 	_ fmt.Stringer   = RedactedMetrics{}
 	_ fmt.GoStringer = RedactedMetrics{}
 	_ slog.LogValuer = RedactedMetrics{}
+	_ fmt.Stringer   = RedactedString{}
+	_ fmt.GoStringer = RedactedString{}
+	_ slog.LogValuer = RedactedString{}
 )
 
 // SealTraces redacts td in place and returns a sealed RedactedTraces value.
@@ -86,6 +97,31 @@ func (r *Redactor) SealMetrics(md pmetric.Metrics) (RedactedMetrics, error) {
 	}
 	r.Metrics(md)
 	return RedactedMetrics{metrics: md, sealed: true}, nil
+}
+
+// SealString redacts s and returns a sealed RedactedString value.
+// A nil receiver fails closed with ErrNilRedactor.
+func (r *Redactor) SealString(s string) (RedactedString, error) {
+	if r == nil {
+		return RedactedString{}, ErrNilRedactor
+	}
+	return RedactedString{value: r.String(s), sealed: true}, nil
+}
+
+// SealOptString redacts optional s and returns a sealed *RedactedString value.
+// A nil receiver fails closed with ErrNilRedactor even when s is nil.
+func (r *Redactor) SealOptString(s *string) (*RedactedString, error) {
+	if r == nil {
+		return nil, ErrNilRedactor
+	}
+	if s == nil {
+		return nil, nil
+	}
+	rs, err := r.SealString(*s)
+	if err != nil {
+		return nil, err
+	}
+	return &rs, nil
 }
 
 // IsSealed reports whether rt was minted by a non-nil Redactor.
@@ -170,4 +206,41 @@ func (RedactedMetrics) GoString() string {
 // LogValue prevents structured logging from dumping the inner payload.
 func (RedactedMetrics) LogValue() slog.Value {
 	return slog.StringValue("[redacted-metrics]")
+}
+
+// IsSealed reports whether rs was minted by a non-nil Redactor.
+func (rs RedactedString) IsSealed() bool {
+	return rs.sealed
+}
+
+// Value returns the redacted string or ErrUnsealedPayload when unsealed.
+func (rs RedactedString) Value() (string, error) {
+	if !rs.sealed {
+		return "", ErrUnsealedPayload
+	}
+	return rs.value, nil
+}
+
+// TrimSpace returns a sealed RedactedString with leading and trailing
+// whitespace removed, or ErrUnsealedPayload when unsealed.
+func (rs RedactedString) TrimSpace() (RedactedString, error) {
+	if !rs.sealed {
+		return RedactedString{}, ErrUnsealedPayload
+	}
+	return RedactedString{value: strings.TrimSpace(rs.value), sealed: true}, nil
+}
+
+// String prevents formatting from dumping the inner payload.
+func (RedactedString) String() string {
+	return "[redacted-string]"
+}
+
+// GoString prevents %#v formatting from dumping the inner payload.
+func (RedactedString) GoString() string {
+	return "[redacted-string]"
+}
+
+// LogValue prevents structured logging from dumping the inner payload.
+func (RedactedString) LogValue() slog.Value {
+	return slog.StringValue("[redacted-string]")
 }

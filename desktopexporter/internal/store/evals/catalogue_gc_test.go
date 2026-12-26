@@ -65,6 +65,7 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// Seed an OTLP span sharing a text token ("shared-catalogue-token") and an owned attribute.
 	td := ptrace.NewTraces()
@@ -132,7 +133,7 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 		Results: results755,
 	}
 
-	out755, err := evals.IngestExperiment(ctx, st, batch755, nil)
+	out755, err := evals.IngestExperiment(ctx, st, batch755, red)
 	require.NoError(t, err)
 	assert.Equal(t, 2, out755.WrittenRecords)
 	assert.Equal(t, totalCases, out755.WrittenResults)
@@ -160,7 +161,7 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 		Source:       "jsonl",
 		SourceEvalID: ptr("run-bisect-eval"),
 		Results:      splitResults,
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	assert.Equal(t, splitTotal, splitOut.WrittenResults)
 	assert.Equal(t, 1, splitOut.RejectedResults)
@@ -190,7 +191,7 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 			Explanation:   ptr("explain-updated-0001"),
 		},
 	}
-	updOut, err := evals.IngestExperiment(ctx, st, batch755, nil)
+	updOut, err := evals.IngestExperiment(ctx, st, batch755, red)
 	require.NoError(t, err)
 	assert.Equal(t, 1, updOut.WrittenRecords)
 	assert.Equal(t, 1, updOut.WrittenResults)
