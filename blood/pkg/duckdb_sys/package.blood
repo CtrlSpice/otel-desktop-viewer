@@ -1,0 +1,33 @@
+Package {
+    name: "duckdb_sys"
+    ffi: Ffi {
+        symbols: ["duckdb_shim_*"]
+        common: Link {
+            c_sources: [
+                "vendor/duckdb/static_extension_loader.c"
+                "shim/duckdb_blood_shim.c"
+            ]
+            include_dirs: [
+                "vendor/duckdb"
+                "shim"
+            ]
+            c_flags: ["-DDUCKDB_STATIC_BUILD"]
+        }
+        macos: Link {
+            lib_dirs: ["vendor/duckdb"]
+            libs: [
+                "duckdb_httplib"
+                "duckdb_loadable_extensions"
+                "autocomplete_extension"
+                "core_functions_extension"
+                "icu_extension"
+                "json_extension"
+                "parquet_extension"
+                "tpcds_extension"
+                "tpch_extension"
+                "duckdb_static"
+                "c++"
+            ]
+        }
+    }
+}

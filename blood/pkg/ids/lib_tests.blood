@@ -1,0 +1,307 @@
+namespace ids
+
+// --- Zero-allocation budget wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trace_from_hex(s: str) -> TraceId fails { InvalidTraceId } {
+    TraceId.from_hex(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_span_from_hex(s: str) -> SpanId fails { InvalidSpanId } {
+    SpanId.from_hex(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_timestamp_parse(s: str) -> TimestampNs fails { InvalidTimestamp } {
+    TimestampNs.parse_decimal(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_exact_i64(s: str) -> i64 fails { InvalidInt64 } {
+    parse_exact_i64(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_md5_prefix(data: [u8]) -> u64 {
+    md5_prefix_u64_be(data)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trace_from_base64(s: str) -> TraceId fails { InvalidTraceId } {
+    TraceId.from_base64(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_span_from_base64(s: str) -> SpanId fails { InvalidSpanId } {
+    SpanId.from_base64(s)?
+}
+
+// --- TraceId tests ---
+
+test "TraceId rejects all-zero across all constructors" {
+    let zeros: [u8; 16] = [0; 16]
+    let e_parts = try TraceId.from_parts(0, 0)
+    assert e_parts is .Err(InvalidTraceId.AllZero)
+    let e_bytes = try TraceId.from_bytes(zeros)
+    assert e_bytes is .Err(InvalidTraceId.AllZero)
+    let e_hex = try TraceId.from_hex("00000000000000000000000000000000")
+    assert e_hex is .Err(InvalidTraceId.AllZero)
+    let e_uuid = try TraceId.from_uuid("00000000-0000-0000-0000-000000000000")
+    assert e_uuid is .Err(InvalidTraceId.AllZero)
+    let e_b64_pad = try TraceId.from_base64("AAAAAAAAAAAAAAAAAAAAAA==")
+    assert e_b64_pad is .Err(InvalidTraceId.AllZero)
+    let e_b64_raw = try TraceId.from_base64("AAAAAAAAAAAAAAAAAAAAAA")
+    assert e_b64_raw is .Err(InvalidTraceId.AllZero)
+    let e_wire_hex = try TraceId.from_wire_str("00000000000000000000000000000000")
+    assert e_wire_hex is .Err(InvalidTraceId.AllZero)
+    let e_wire_b64 = try TraceId.from_wire_str("AAAAAAAAAAAAAAAAAAAAAA==")
+    assert e_wire_b64 is .Err(InvalidTraceId.AllZero)
+}
+
+test "TraceId round-trips hex, bytes, uuid, and base64" {
+    let raw: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    let id: TraceId = TraceId.from_bytes(raw)?
+    assert id.hi() == 0x0123_4567_89ab_cdef
+    assert id.lo() == 0xfedc_ba98_7654_3210
+    assert id.to_bytes() == raw
+    assert id.to_hex() == "0123456789abcdeffedcba9876543210"
+    assert id.to_uuid() == "01234567-89ab-cdef-fedc-ba9876543210"
+    assert TraceId.from_hex("0123456789ABCDEFFEDCBA9876543210")? == id
+    assert TraceId.from_uuid("01234567-89AB-CDEF-fedc-ba9876543210")? == id
+    // Standard base64 (padded & unpadded)
+    assert TraceId.from_base64("ASNFZ4mrze/+3LqYdlQyEA==")? == id
+    assert TraceId.from_base64("ASNFZ4mrze/+3LqYdlQyEA")? == id
+    // URL-safe base64 (padded & unpadded)
+    assert TraceId.from_base64("ASNFZ4mrze_-3LqYdlQyEA==")? == id
+    assert TraceId.from_base64("ASNFZ4mrze_-3LqYdlQyEA")? == id
+    // Wire str handles hex and base64
+    assert TraceId.from_wire_str("0123456789abcdeffedcba9876543210")? == id
+    assert TraceId.from_wire_str("ASNFZ4mrze_-3LqYdlQyEA==")? == id
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    id.push_hex_into(mut buf)
+    assert buf.to_str()? == "0123456789abcdeffedcba9876543210"
+    buf.clear()
+    id.push_uuid_into(mut buf)
+    assert buf.to_str()? == "01234567-89ab-cdef-fedc-ba9876543210"
+}
+
+test "TraceId rejects malformed inputs" {
+    let short: [u8; 15] = [1; 15]
+    assert (try TraceId.from_bytes(short)) is .Err(InvalidTraceId.BadLength { len: 15 })
+    assert (try TraceId.from_hex("0123")) is .Err(InvalidTraceId.BadLength { len: 4 })
+    assert (try TraceId.from_hex("0123456789abcdeffedcba987654321g")) is .Err(InvalidTraceId.BadHex)
+    assert (try TraceId.from_uuid("0123456789abcdeffedcba9876543210")) is .Err(InvalidTraceId.BadLength { len: 32 })
+    assert (try TraceId.from_uuid("01234567_89ab-cdef-fedc-ba9876543210")) is .Err(InvalidTraceId.BadUuid)
+    assert (try TraceId.from_base64("ASNFZ4mrze/+3LqYdlQyEA=")) is .Err(InvalidTraceId.BadBase64)
+    // Mixed standard and URL-safe alphabets must fail.
+    assert (try TraceId.from_base64("ASNFZ4mrze/_3LqYdlQyEA==")) is .Err(InvalidTraceId.BadBase64)
+    // Non-zero unused trailing bits must fail.
+    assert (try TraceId.from_base64("ASNFZ4mrze/+3LqYdlQyEB==")) is .Err(InvalidTraceId.BadBase64)
+    // Wrong decoded length must fail.
+    assert (try TraceId.from_base64("AAAAAAAAAAA=")) is .Err(InvalidTraceId.BadBase64)
+    assert (try TraceId.from_base64("")) is .Err(InvalidTraceId.BadBase64)
+}
+
+test "TraceId optional parsing" {
+    let empty: [u8; 0] = []
+    let zeros: [u8; 16] = [0; 16]
+    let one: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert TraceId.from_optional_bytes(empty)? is .None
+    assert TraceId.from_optional_bytes(zeros)? is .None
+    let some_b: Option<TraceId> = TraceId.from_optional_bytes(one)?
+    assert some_b is .Some(id) && id.lo() == 1 && id.hi() == 0
+    assert (try TraceId.from_optional_bytes(b"abc")) is .Err(InvalidTraceId.BadLength { len: 3 })
+
+    assert TraceId.from_optional_wire_str("")? is .None
+    assert TraceId.from_optional_wire_str("00000000000000000000000000000000")? is .None
+    assert TraceId.from_optional_wire_str("AAAAAAAAAAAAAAAAAAAAAA==")? is .None
+    assert TraceId.from_optional_wire_str("AAAAAAAAAAAAAAAAAAAAAA")? is .None
+    let some_s: Option<TraceId> = TraceId.from_optional_wire_str("00000000000000000000000000000001")?
+    assert some_s is .Some(id2) && id2.lo() == 1
+    assert (try TraceId.from_optional_wire_str("not-a-trace-id")) is .Err(InvalidTraceId.BadBase64)
+}
+
+// --- SpanId tests ---
+
+test "SpanId rejects all-zero across all constructors" {
+    let zeros: [u8; 8] = [0; 8]
+    assert (try SpanId.from_u64(0)) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_bytes(zeros)) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_hex("0000000000000000")) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_base64("AAAAAAAAAAA=")) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_base64("AAAAAAAAAAA")) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_wire_str("0000000000000000")) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_wire_str("AAAAAAAAAAA=")) is .Err(InvalidSpanId.AllZero)
+}
+
+test "SpanId round-trips hex, zero-padding, bytes, and base64" {
+    let raw: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a]
+    let id: SpanId = SpanId.from_bytes(raw)?
+    assert id.to_u64() == 42
+    assert id.to_bytes() == raw
+    assert id.to_hex() == "000000000000002a"
+    assert SpanId.from_hex("000000000000002A")? == id
+    assert SpanId.from_wire_str("000000000000002a")? == id
+
+    let raw2: [u8; 8] = [0xfb, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05]
+    let id2: SpanId = SpanId.from_bytes(raw2)?
+    assert SpanId.from_base64("+//+AQIDBAU=")? == id2
+    assert SpanId.from_base64("+//+AQIDBAU")? == id2
+    assert SpanId.from_base64("-__-AQIDBAU=")? == id2
+    assert SpanId.from_base64("-__-AQIDBAU")? == id2
+    assert SpanId.from_wire_str("-__-AQIDBAU=")? == id2
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    id.push_hex_into(mut buf)
+    assert buf.to_str()? == "000000000000002a"
+}
+
+test "SpanId rejects malformed inputs and supports optional parsing" {
+    assert (try SpanId.from_bytes(b"1234")) is .Err(InvalidSpanId.BadLength { len: 4 })
+    assert (try SpanId.from_hex("1234")) is .Err(InvalidSpanId.BadLength { len: 4 })
+    assert (try SpanId.from_hex("00000000000000zz")) is .Err(InvalidSpanId.BadHex)
+    assert (try SpanId.from_base64("+//-AQIDBAU=")) is .Err(InvalidSpanId.BadBase64)
+    assert (try SpanId.from_base64("AAAAAAAAAAA")) is .Err(InvalidSpanId.AllZero)
+    assert (try SpanId.from_base64("AAAAAAAAAAB=")) is .Err(InvalidSpanId.BadBase64)
+    assert (try SpanId.from_base64("ASNFZ4mrze/+3LqYdlQyEA==")) is .Err(InvalidSpanId.BadBase64)
+
+    let empty: [u8; 0] = []
+    let zeros: [u8; 8] = [0; 8]
+    assert SpanId.from_optional_bytes(empty)? is .None
+    assert SpanId.from_optional_bytes(zeros)? is .None
+    assert (try SpanId.from_optional_bytes(b"12")) is .Err(InvalidSpanId.BadLength { len: 2 })
+    assert SpanId.from_optional_wire_str("")? is .None
+    assert SpanId.from_optional_wire_str("0000000000000000")? is .None
+    assert SpanId.from_optional_wire_str("AAAAAAAAAAA=")? is .None
+    let s: Option<SpanId> = SpanId.from_optional_wire_str("0000000000000007")?
+    assert s is .Some(sid) && sid.to_u64() == 7
+    assert (try SpanId.from_optional_wire_str("bad!")) is .Err(InvalidSpanId.BadBase64)
+}
+
+// --- TimestampNs and parse_exact_i64 tests ---
+
+test "TimestampNs preserves full 64-bit precision and rejects invalid strings" {
+    assert TimestampNs.zero().as_u64() == 0
+    assert TimestampNs.from_u64(42).as_u64() == 42
+    assert TimestampNs.parse_decimal("0")?.as_u64() == 0
+    assert TimestampNs.parse_decimal("9007199254740993")?.as_u64() == 9_007_199_254_740_993
+    assert TimestampNs.parse_decimal("18446744073709551615")?.as_u64() == std.u64.MAX
+    assert (try TimestampNs.parse_decimal("")) is .Err(InvalidTimestamp.Empty)
+    assert (try TimestampNs.parse_decimal("1.0")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("1e5")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("1E5")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("-1")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("+1")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal(" 1")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("1 ")) is .Err(InvalidTimestamp.BadDigit)
+    assert (try TimestampNs.parse_decimal("18446744073709551616")) is .Err(InvalidTimestamp.Overflow)
+}
+
+test "parse_exact_i64 handles full signed 64-bit range strictly" {
+    assert parse_exact_i64("0")? == 0
+    assert parse_exact_i64("-0")? == 0
+    assert parse_exact_i64("9007199254740993")? == 9_007_199_254_740_993
+    assert parse_exact_i64("-9007199254740993")? == -9_007_199_254_740_993
+    assert parse_exact_i64("9223372036854775807")? == std.i64.MAX
+    assert parse_exact_i64("-9223372036854775808")? == std.i64.MIN
+    assert (try parse_exact_i64("")) is .Err(InvalidInt64.Empty)
+    assert (try parse_exact_i64("-")) is .Err(InvalidInt64.BadDigit)
+    assert (try parse_exact_i64("+1")) is .Err(InvalidInt64.BadDigit)
+    assert (try parse_exact_i64("1.0")) is .Err(InvalidInt64.BadDigit)
+    assert (try parse_exact_i64(" 42")) is .Err(InvalidInt64.BadDigit)
+    assert (try parse_exact_i64("9223372036854775808")) is .Err(InvalidInt64.Overflow)
+    assert (try parse_exact_i64("-9223372036854775809")) is .Err(InvalidInt64.Overflow)
+}
+
+// --- EntityUuid and hashing tests ---
+
+test "EntityUuid round-trips bytes, uuid, hex, and allows zero" {
+    let z: EntityUuid = EntityUuid.from_parts(0, 0)
+    assert z.to_uuid() == "00000000-0000-0000-0000-000000000000"
+    assert z.to_hex() == "00000000000000000000000000000000"
+    assert EntityUuid.from_uuid("00000000-0000-0000-0000-000000000000")? == z
+    assert (try EntityUuid.from_bytes(b"short")) is .Err(InvalidUuid.BadLength { len: 5 })
+    assert (try EntityUuid.from_uuid("bad")) is .Err(InvalidUuid.BadLength { len: 3 })
+    assert (try EntityUuid.from_uuid("00000000_0000-0000-0000-000000000000")) is .Err(InvalidUuid.BadFormat)
+
+    let raw: [u8; 16] = [
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
+        0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
+    ]
+    let u: EntityUuid = EntityUuid.from_bytes(raw)?
+    assert u.to_uuid() == "550e8400-e29b-41d4-a716-446655440000"
+    assert u.to_hex() == "550e8400e29b41d4a716446655440000"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    u.push_uuid_into(mut buf)
+    assert buf.to_str()? == "550e8400-e29b-41d4-a716-446655440000"
+    buf.clear()
+    u.push_hex_into(mut buf)
+    assert buf.to_str()? == "550e8400e29b41d4a716446655440000"
+}
+
+test "MD5 matches RFC 1321 test vectors and DuckDB helpers" {
+    assert encode_hex_lower(md5(b"")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert encode_hex_lower(md5(b"a")) == "0cc175b9c0f1b6a831c399e269772661"
+    assert encode_hex_lower(md5(b"abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert encode_hex_lower(md5(b"message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert encode_hex_lower(md5(b"abcdefghijklmnopqrstuvwxyz")) == "c3fcd3d76192e4007dfb496cca67e13b"
+    assert md5_uuid(b"abc").to_uuid() == "90015098-3cd2-4fb0-d696-3f7d28e17f72"
+    assert md5_prefix_u64_be(b"abc") == 0x9001_5098_3cd2_4fb0
+}
+
+test "SHA-256 identity helpers match Go reference encodings" {
+    // SHA-256("3:foo3:bar")
+    let dec_parts: Vec<str> = ["foo", "bar"]
+    let dec_expected: [u8; 32] = std.crypto.sha256(b"3:foo3:bar")
+    assert hash_decimal_len_uuid(dec_parts) == EntityUuid.from_sha256_prefix(dec_expected)
+    assert hash_decimal_len_uuid(["foo", "bar"]).to_hex() == encode_hex_lower(dec_expected[0..16])
+
+    // SHA-256(le64(3) || "foo" || le64(3) || "bar")
+    let le_payload: [u8; 22] = [
+        3, 0, 0, 0, 0, 0, 0, 0,
+        'f', 'o', 'o',
+        3, 0, 0, 0, 0, 0, 0, 0,
+        'b', 'a', 'r',
+    ]
+    let le_expected: [u8; 32] = std.crypto.sha256(le_payload)
+    assert hash_le64_len_uuid(["foo", "bar"]) == EntityUuid.from_sha256_prefix(le_expected)
+    assert hash_le64_len_hex64(["foo", "bar"]) == encode_hex_lower(le_expected)
+
+    // Empty parts list hashes the empty message.
+    let empty_digest: [u8; 32] = std.crypto.sha256(b"")
+    assert hash_decimal_len_uuid([]) == EntityUuid.from_sha256_prefix(empty_digest)
+    assert hash_le64_len_hex64([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "decode_base64_bytes handles standard, URL-safe, padded, unpadded, and rejects invalid" {
+    assert decode_base64_bytes("")? == []
+    assert decode_base64_bytes("Zm9v")? == b"foo"
+    assert decode_base64_bytes("Zm8=")? == b"fo"
+    assert decode_base64_bytes("Zm8")? == b"fo"
+    assert decode_base64_bytes("+/8=")? == [0xfb, 0xff]
+    assert decode_base64_bytes("-_8=")? == [0xfb, 0xff]
+    assert decode_base64_bytes("-_8")? == [0xfb, 0xff]
+    assert (try decode_base64_bytes("+_8=")) is .Err(std.Malformed { .. })
+    assert (try decode_base64_bytes("Zm 8=")) is .Err(std.Malformed { .. })
+    assert (try decode_base64_bytes("Zm9")) is .Err(std.Malformed { .. })
+    assert (try decode_base64_bytes("Zm8==")) is .Err(std.Malformed { .. })
+}
+
+test "hot parsers allocate zero heap memory" {
+    let tid: TraceId = zero_alloc_trace_from_hex("0123456789abcdeffedcba9876543210")?
+    assert tid.hi() == 0x0123_4567_89ab_cdef
+    let tid_b64: TraceId = zero_alloc_trace_from_base64("ASNFZ4mrze_-3LqYdlQyEA==")?
+    assert tid_b64 == tid
+    let sid: SpanId = zero_alloc_span_from_hex("000000000000002a")?
+    assert sid.to_u64() == 42
+    let sid_b64: SpanId = zero_alloc_span_from_base64("-__-AQIDBAU=")?
+    assert sid_b64.to_u64() == 0xfbff_fe01_0203_0405
+    assert zero_alloc_timestamp_parse("18446744073709551615")?.as_u64() == std.u64.MAX
+    assert zero_alloc_parse_exact_i64("-9223372036854775808")? == std.i64.MIN
+    assert zero_alloc_md5_prefix(b"abc") == 0x9001_5098_3cd2_4fb0
+}

@@ -1,0 +1,808 @@
+namespace redaction
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn redact_str(p: Policy, s: str) -> str {
+    p.redact_text(UnredactedText.from_str(s)).to_str()
+}
+
+test "DEFAULT_POLICY_YAML matches internal/redaction/policy.yaml on disk" {
+    let disk_yaml: str = provide { std.sys.Host } {
+        std.sys.Fs.read_text("../internal/redaction/policy.yaml")?
+    }
+    assert disk_yaml == DEFAULT_POLICY_YAML
+    let p_disk: Policy = policy_from_yaml_str(disk_yaml)?
+    let p_default: Policy = Policy.default()?
+    let sample: str = "Bearer top-secret-token"
+    assert redact_str(p_disk, sample) == MASK
+    assert redact_str(p_default, sample) == MASK
+}
+
+test "Default policy compiles and masks all 20 value patterns" {
+    let p: Policy = Policy.default()?
+
+    // 1. PEM and PGP private keys (and PGP public key preserved)
+    let pem: str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----"
+    assert redact_str(p, pem) == MASK
+    let pgp_priv: str = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nabc123secret\n-----END PGP PRIVATE KEY BLOCK-----"
+    assert redact_str(p, pgp_priv) == MASK
+    let pgp_pub: str = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG\n\nabc123public\n-----END PGP PUBLIC KEY BLOCK-----"
+    assert redact_str(p, pgp_pub) == pgp_pub
+
+    // 2. Bearer token
+    assert redact_str(p, "Bearer ey_abc.def+123/456=xyz") == MASK
+
+    // 3. Basic auth
+    assert redact_str(p, "Basic dXNlcjpwYXNzd29yZA==") == MASK
+
+    // 4. Authorization / Proxy-Authorization headers
+    assert redact_str(p, "Authorization: Token tok_secret_123, X-Other: ok") == "****, X-Other: ok"
+    assert redact_str(p, "Authorization: ApiKey key_secret_123\nHost: example.com") == "****\nHost: example.com"
+    assert redact_str(p, "Authorization: Api-Key key_secret_456, X-Other: ok") == "****, X-Other: ok"
+    assert redact_str(p, "Authorization: Bot bot_secret_789\nHost: example.com") == "****\nHost: example.com"
+    assert redact_str(p, "Proxy-Authorization: OAuth oauth_secret_abc, X-Other: ok") == "****, X-Other: ok"
+
+    // 5. Credentialed URLs across schemes
+    assert redact_str(p, "dial failed: postgres://admin:super-secret-pw@db.internal:5432/app?sslmode=disable")
+        == "dial failed: ****db.internal:5432/app?sslmode=disable"
+    assert redact_str(p, "dial failed: postgres://admin:p@ss:secret@db.internal:5432/app")
+        == "dial failed: ****db.internal:5432/app"
+    assert redact_str(p, "postgres://admin:ipv6-secret@[::1]:5432/app")
+        == "****[::1]:5432/app"
+    assert redact_str(p, "redis://:super-secret-redis@127.0.0.1:6379/0")
+        == "****127.0.0.1:6379/0"
+    assert redact_str(
+        p,
+        "mysql://u:pw1@h1 mariadb://u:pw2@h2 mongodb+srv://u:pw3@h3 rediss://:pw4@h4 amqps://u:pw5@h5 clickhouse://u:pw6@h6 sqlserver://u:pw7@h7 mssql://u:pw8@h8 nats://u:pw9@h9 wss://u:pw10@h10",
+    ) == "****h1 ****h2 ****h3 ****h4 ****h5 ****h6 ****h7 ****h8 ****h9 ****h10"
+    assert redact_str(p, r#"{"endpoint":"https://svc:super-secret-http@api.example.test/v1"}"#)
+        == r#"{"endpoint":"****api.example.test/v1"}"#
+
+    // 6. JWT
+    assert redact_str(p, "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.sig1234567890") == MASK
+
+    // 7. OpenAI API keys (sk-proj-, sk-svcacct-, sk-admin-, sk-None-, T3BlbkFJ)
+    let openai_proj: str = "sk-proj-"
+    openai_proj.push(repeat_str("xK9_", 24))
+    assert redact_str(p, openai_proj) == MASK
+    let openai_admin: str = r#"{"key":"sk-admin-"#
+    openai_admin.push(repeat_str("aB3_", 12))
+    openai_admin.push(r#"-"}"#)
+    assert redact_str(p, openai_admin) == r#"{"key":"****"}"#
+    let openai_none: str = "sk-None-"
+    openai_none.push(repeat_str("aB1_", 6))
+    assert redact_str(p, openai_none) == MASK
+    let openai_svc: str = "sk-svcacct-"
+    openai_svc.push(repeat_str("cD2_", 6))
+    assert redact_str(p, openai_svc) == MASK
+    let openai_classic: str = "sk-"
+    openai_classic.push(repeat_str("a", 20))
+    openai_classic.push("T3BlbkFJ")
+    openai_classic.push(repeat_str("b", 20))
+    assert redact_str(p, openai_classic) == MASK
+
+    // 8. Anthropic API keys
+    let ant_api: str = "sk-ant-api04-"
+    ant_api.push(repeat_str("kM9_", 6))
+    assert redact_str(p, ant_api) == MASK
+    let ant_admin: str = "sk-ant-admin01-"
+    ant_admin.push(repeat_str("kM9_", 6))
+    assert redact_str(p, ant_admin) == MASK
+    let ant_oat: str = "sk-ant-oat01-"
+    ant_oat.push(repeat_str("kM9_", 6))
+    assert redact_str(p, ant_oat) == MASK
+    let ant_ort: str = "sk-ant-ort01-"
+    ant_ort.push(repeat_str("kM9_", 6))
+    assert redact_str(p, ant_ort) == MASK
+
+    // 9. GCP / Gemini API keys
+    let gcp1: str = "AIza"
+    gcp1.push(repeat_str("B7-x_", 7))
+    assert redact_str(p, gcp1) == MASK
+    let gcp2: str = "AIza"
+    gcp2.push(repeat_str("B", 34))
+    gcp2.push("-")
+    assert redact_str(p, gcp2) == MASK
+
+    // 10. AWS access key IDs
+    assert redact_str(
+        p,
+        "AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE ABIAIOSFODNN7EXAMPLE ACCAIOSFODNN7EXAMPLE A3T9IOSFODNN7EXAMPLE",
+    ) == "**** **** **** **** ****"
+
+    // 11. Hugging Face tokens
+    let hf: str = "hf_"
+    hf.push(repeat_str("aB3", 11))
+    hf.push("z api_org_")
+    hf.push(repeat_str("kM9", 11))
+    hf.push("q")
+    assert redact_str(p, hf) == "**** ****"
+
+    // 12. OpenRouter API key
+    let or1: str = "sk-or-v1-"
+    or1.push(repeat_str("ab12cd34", 8))
+    assert redact_str(p, or1) == MASK
+    let or2: str = "sk-or-v2-"
+    or2.push(repeat_str("Ab12Cd34", 4))
+    assert redact_str(p, or2) == MASK
+
+    // 13. Groq API key
+    let groq: str = "gsk_"
+    groq.push(repeat_str("Qp8w", 13))
+    assert redact_str(p, groq) == MASK
+
+    // 14. GitHub classic token
+    let ghp: str = "ghp_"
+    ghp.push(repeat_str("A1b2C3", 6))
+    assert redact_str(p, ghp) == MASK
+
+    // 15. GitHub fine-grained token
+    let gh_fg: str = "github_pat_"
+    gh_fg.push(repeat_str("aB", 41))
+    assert redact_str(p, gh_fg) == MASK
+
+    // 16. Slack bot token
+    assert redact_str(p, "xoxb-1234567890-1234567890-AbCdEf123456") == MASK
+
+    // 17. Slack user/enterprise token
+    let xoxp: str = "xoxp-1234567890-1234567890-1234567890-"
+    xoxp.push(repeat_str("b", 30))
+    assert redact_str(p, xoxp) == MASK
+    let xoxe: str = "xoxe-1234567890-1234567890-1234567890-"
+    xoxe.push(repeat_str("a", 30))
+    assert redact_str(p, xoxe) == MASK
+
+    // 18. Slack app token
+    assert redact_str(p, "xapp-1-A0123BC45-987654321-abcdef0123456789") == MASK
+
+    // 19. Container secret assignment (object/array, plain and JSON-escaped)
+    assert redact_str(p, r#"{"signing_key":["k1"]}"#) == MASK
+    assert redact_str(p, r#"{\"api_key\":{\"nested\":\"secret\"}}"#) == MASK
+    assert redact_str(p, r#"{\"openaiApiKey\":{\"nested\":\"secret\"}}"#) == MASK
+
+    // 20. Scalar secret assignment (JSON, JSON-escaped, query, camelCase)
+    assert redact_str(p, r#"{\"api_key\":\"opaque_secret\",\"ok\":1}"#) == r#"{\****,\"ok\":1}"#
+    assert redact_str(p, r#"{\"api_key\": \"opaque_secret\"}"#) == r#"{\****}"#
+    assert redact_str(p, r#"{\"api_key\":\"a\\\"b\",\"ok\":1}"#) == r#"{\****,\"ok\":1}"#
+    assert redact_str(p, r#"{\"api_key\":\"a\\\\\",\"ok\":1}"#) == r#"{\****,\"ok\":1}"#
+    assert redact_str(p, r#"{\"api_key\":\"a\\nb\",\"ok\":1}"#) == r#"{\****,\"ok\":1}"#
+    assert redact_str(p, r#"{"openaiApiKey":"opaque_value","inputTokens":512}"#)
+        == r#"{"****,"inputTokens":512}"#
+    assert redact_str(p, "dbPassword=hunter2&ok=1") == "****&ok=1"
+    assert redact_str(p, r#"{\"openaiApiKey\":\"opaque_value\",\"ok\":1}"#) == r#"{\"****,\"ok\":1}"#
+    let cb_url: str = "https://example.test/cb?access_token=hf_"
+    cb_url.push(repeat_str("z", 34))
+    cb_url.push("&count=1")
+    assert redact_str(p, cb_url) == "https://example.test/cb****&count=1"
+}
+
+test "Default policy preserves benign URLs, prose, and identifiers" {
+    let p: Policy = Policy.default()?
+    let benign: Vec<str> = [
+        "http://127.0.0.1:4318/v1/traces",
+        "http://[::1]:4318/v1/traces",
+        "endpoints=http://127.0.0.1:4318,ops@example.com",
+        "https://app.example.test/cb?target=http://127.0.0.1:4318&user=ops@example.com",
+        "endpoint=http://127.0.0.1:4318;contact=ops@example.com",
+        "|http://127.0.0.1:4318|ops@example.com|",
+        "[http://localhost:8080](mailto:ops@example.com)",
+        "https://api.example.test:8443/v1/users/@alice",
+        "postgres://readonly@localhost:5432/analytics",
+        r#"{"auto_refresh":false,"last_refresh":1700000000,"user_access":["read"]}"#,
+        r#"{\"auto_refresh\":false,\"user_access\":[\"read\"]}"#,
+        r#"{"notapikey":"ok","monkey":"ok","maxTokens":10,"tokenizer":"cl100k"}"#,
+        "run a basic check before retrying",
+        "hf_dataset_v2",
+        "gen_ai.usage.input_tokens",
+        "credentialID",
+    ]
+    for i in 0..benign.len() {
+        let s: view str = benign.items.get(i)
+        assert redact_str(p, s) == s
+    }
+}
+
+test "Key patterns match snake, camelCase, access/refresh, and spare benign keys" {
+    let p: Policy = Policy.default()?
+    let blocked: Vec<str> = [
+        "secret",
+        "password",
+        "token",
+        "api_key",
+        "private_key",
+        "authorization",
+        "proxy-authorization",
+        "http.request.header.set_cookie",
+        "openaiApiKey",
+        "dbPassword",
+        "jwtSecret",
+        "githubToken",
+        "access",
+        "refresh",
+        "ACCESS",
+        "secret_key",
+        "aws_secret_key",
+        "signing_key",
+        "encryption_key",
+        "bearer_token",
+        "awsSecretKey",
+        "jwtSigningKey",
+        "dataEncryptionKey",
+    ]
+    for i in 0..blocked.len() {
+        let k: view str = blocked.items.get(i)
+        assert p.is_blocked_key(k)
+    }
+
+    let allowed: Vec<str> = [
+        "gen_ai.usage.input_tokens",
+        "public_key",
+        "cache_key",
+        "primary_key",
+        "session_key",
+        "publicKey",
+        "cacheKey",
+        "inputTokens",
+        "maxTokens",
+        "notapikey",
+    ]
+    for i in 0..allowed.len() {
+        let k: view str = allowed.items.get(i)
+        assert !p.is_blocked_key(k)
+    }
+}
+
+test "Adjacent vs overlapping interval merging matches Go" {
+    let base: Policy = Policy.default()?
+    let p1: Policy = Policy.with_custom_rules(base, [], [r"job-[0-9]+", r"job-[0-9]+/[a-z]+"])?
+    assert redact_str(p1, "job-7/private") == MASK
+
+    let p2: Policy = Policy.with_custom_rules(base, [], [r"job-[0-9]+/[a-z]+", r"job-[0-9]+"])?
+    assert redact_str(p2, "job-7/private") == MASK
+
+    let p3: Policy = Policy.with_custom_rules(base, [], [r"alpha_[0-9]+", r"[0-9]+_omega"])?
+    assert redact_str(p3, "prefix alpha_123_omega suffix") == "prefix **** suffix"
+
+    let p4: Policy = Policy.with_custom_rules(base, [], [r"secret", r"\*\*\*\*/suffix"])?
+    assert redact_str(p4, "secret/suffix") == "****/suffix"
+
+    let p5: Policy = Policy.with_custom_rules(base, [], [r"foo", r"bar"])?
+    assert redact_str(p5, "foobar") == "********"
+}
+
+test "Map redaction overwrites all blocked value kinds, disambiguates keys, and preserves binary bytes" {
+    let p: Policy = Policy.default()?
+    let mb: RawMapBuilder = RawMapBuilder.new()
+    mb.put_int("secret", 12345)
+    mb.put_bool("password", true)
+    mb.put_bytes("token", [1u8, 2u8, 3u8])
+    mb.put_empty("api_key")
+    mb.put_double("signing_key", 3.14)
+    mb.put_str("private_key", "line1\nline2")
+    let nested_map: RawMapBuilder = RawMapBuilder.new()
+    nested_map.put_str("inner", "hidden")
+    mb.put("openaiApiKey", RawValue.map(nested_map.into_raw()))
+    mb.put_int("inputTokens", 512)
+    mb.put_str("postgres://admin:secret@localhost:5432/db", "ok")
+
+    let k1: str = "sk-proj-"
+    k1.push(repeat_str("aB1_", 24))
+    let k2: str = "sk-proj-"
+    k2.push(repeat_str("zY9_", 24))
+    mb.put_int(k1, 10)
+    mb.put_int(k2, 20)
+
+    let payload: Vec<u8> = std.bytes.of_str("Authorization: Bearer topsecret")
+    mb.put_bytes("payload_bytes", move payload)
+    mb.put_bytes("binary_bytes", [0x00u8, 0xffu8, 0xfeu8, 0x42u8])
+
+    let mixed_items: Vec<RawValue> = [
+        RawValue.str_val("Bearer secret-in-slice"),
+        RawValue.int_val(99),
+        RawValue.bool_val(true),
+    ]
+    mb.put("mixed", RawValue.array(move mixed_items))
+
+    let rm: RedactedMap = p.redact_map(mb.build())
+    let blocked_keys: Vec<str> = [
+        "secret",
+        "password",
+        "token",
+        "api_key",
+        "signing_key",
+        "private_key",
+        "openaiApiKey",
+    ]
+    for i in 0..blocked_keys.len() {
+        let bk: view str = blocked_keys.items.get(i)
+        assert rm.last_str(bk) == Option<view str>.Some { value: MASK }
+    }
+
+    let found_input_tokens: bool = false
+    let found_dsn: bool = false
+    let found_col1: bool = false
+    let found_col2: bool = false
+    let found_payload_masked: bool = false
+    let found_binary_intact: bool = false
+    let found_mixed_ok: bool = false
+
+    for i in 0..rm.len() {
+        let k: view str = rm.key_at(i)
+        let v: view RedactedValue = rm.value_at(i)
+        if k == "inputTokens" {
+            assert v.as_int() == .Some(512)
+            found_input_tokens = true
+        } else if k == "****localhost:5432/db" {
+            assert v.as_str() == Option<view str>.Some { value: "ok" }
+            found_dsn = true
+        } else if k == "**** (1)" {
+            assert v.as_int() == .Some(10)
+            found_col1 = true
+        } else if k == "**** (2)" {
+            assert v.as_int() == .Some(20)
+            found_col2 = true
+        } else if k == "payload_bytes" {
+            let .Some(bs) = v.as_bytes() else { assert false; return }
+            assert std.bytes.eq(bs, b"****")
+            found_payload_masked = true
+        } else if k == "binary_bytes" {
+            let .Some(bs) = v.as_bytes() else { assert false; return }
+            let want: [u8; 4] = [0x00u8, 0xffu8, 0xfeu8, 0x42u8]
+            assert std.bytes.eq(bs, want)
+            found_binary_intact = true
+        } else if k == "mixed" {
+            assert v.array_len() == 3
+            let .Some(e0) = v.array_at(0) else { assert false; return }
+            let .Some(e1) = v.array_at(1) else { assert false; return }
+            let .Some(e2) = v.array_at(2) else { assert false; return }
+            assert e0.as_str() == Option<view str>.Some { value: MASK }
+            assert e1.as_int() == .Some(99)
+            assert e2.as_bool() == .Some(true)
+            found_mixed_ok = true
+        }
+    }
+    assert found_input_tokens
+    assert found_dsn
+    assert found_col1
+    assert found_col2
+    assert found_payload_masked
+    assert found_binary_intact
+    assert found_mixed_ok
+    // last_str returns None for non-string and absent keys, and last value for duplicates.
+    assert rm.last_str("inputTokens") == Option<view str>.None
+    assert rm.last_str("does_not_exist") == Option<view str>.None
+    let dup_mb: RawMapBuilder = RawMapBuilder.new()
+    dup_mb.put_str("env", "dev")
+    dup_mb.put_str("env", "prod")
+    let dup_rm: RedactedMap = p.redact_map(dup_mb.build())
+    assert dup_rm.last_str("env") == Option<view str>.Some { value: "prod" }
+    // redact_value covers standalone RedactedValue accessors.
+    let rval: RedactedValue = p.redact_value(RawValue.into_unredacted(RawValue.str_val("Bearer lone-secret")))
+    assert rval.kind() == ValueKind.Str
+    assert rval.as_str() == Option<view str>.Some { value: MASK }
+
+    // Literal existing "**** (1)" key forces collided keys to skip it.
+    let cb: RawMapBuilder = RawMapBuilder.new()
+    cb.put_int("**** (1)", 1)
+    let ck1: str = "sk-proj-"
+    ck1.push(repeat_str("aB1_", 24))
+    let ck2: str = "sk-proj-"
+    ck2.push(repeat_str("zY9_", 24))
+    cb.put_int(ck1, 2)
+    cb.put_int(ck2, 3)
+    let crm: RedactedMap = p.redact_map(cb.build())
+    let saw_c1: bool = false
+    let saw_c2: bool = false
+    let saw_c3: bool = false
+    for i in 0..crm.len() {
+        let k: view str = crm.key_at(i)
+        let v: view RedactedValue = crm.value_at(i)
+        if k == "**** (1)" {
+            assert v.as_int() == .Some(1)
+            saw_c1 = true
+        } else if k == "**** (2)" {
+            assert v.as_int() == .Some(2)
+            saw_c2 = true
+        } else if k == "**** (3)" {
+            assert v.as_int() == .Some(3)
+            saw_c3 = true
+        }
+    }
+    assert saw_c1 && saw_c2 && saw_c3
+
+    // Mixed invalid UTF-8 bytes with an embedded secret mask only the secret.
+    let mixed_bin: Vec<u8> = [0xffu8, 0xfeu8]
+    mixed_bin.append_move(std.bytes.of_str("Bearer topsecret"))
+    mixed_bin.push(0x00u8)
+    let mb_bin: RawMapBuilder = RawMapBuilder.new()
+    mb_bin.put_bytes("raw", move mixed_bin)
+    let rm_bin: RedactedMap = p.redact_map(mb_bin.build())
+    let rv_bin: view RedactedValue = rm_bin.value_at(0)
+    let .Some(got_bin) = rv_bin.as_bytes() else { assert false; return }
+    let want_bin: [u8; 7] = [0xffu8, 0xfeu8, '*', '*', '*', '*', 0x00u8]
+    assert std.bytes.eq(got_bin, want_bin)
+}
+
+test "Full Traces, Logs, and Metrics recursive redaction" {
+    let p: Policy = Policy.default()?
+    let tid: ids.TraceId = ids.TraceId.from_hex("0123456789abcdeffedcba9876543210")?
+    let sid: ids.SpanId = ids.SpanId.from_hex("0011223344556677")?
+    let psid: ids.SpanId = ids.SpanId.from_hex("8899aabbccddeeff")?
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000123456789)
+
+    // --- Traces ---
+    let res_attrs: RawMapBuilder = RawMapBuilder.new()
+    res_attrs.put_str("service.name", "svc")
+    res_attrs.put_str("api_key", "res-secret")
+    let scope_attrs: RawMapBuilder = RawMapBuilder.new()
+    scope_attrs.put_str("token", "scope-secret")
+    let span_attrs: RawMapBuilder = RawMapBuilder.new()
+    span_attrs.put_str("note", "Bearer span-secret")
+    let ev_attrs: RawMapBuilder = RawMapBuilder.new()
+    ev_attrs.put_str("password", "ev-secret")
+    let lk_attrs: RawMapBuilder = RawMapBuilder.new()
+    lk_attrs.put_str("secret", "lk-secret")
+
+    let ev_b: RawEventBuilder = RawEventBuilder.new("ev", ts)
+    ev_b.with_attributes(ev_attrs.into_raw())
+    let lk_b: RawLinkBuilder = RawLinkBuilder.new(.Some(tid), .Some(psid))
+    lk_b.with_attributes(lk_attrs.into_raw())
+    let span_b: RawSpanBuilder = RawSpanBuilder.new("op")
+    span_b.set_trace_id(.Some(tid))
+    span_b.set_span_id(.Some(sid))
+    span_b.set_parent_span_id(.Some(psid))
+    span_b.set_times(ts, ts)
+    span_b.with_attributes(span_attrs.into_raw())
+    span_b.push_event(ev_b.build())
+    span_b.push_link(lk_b.build())
+    span_b.set_status(2, "failed with Bearer status-secret")
+
+    let ss_b: RawScopeSpansBuilder = RawScopeSpansBuilder.new(
+        RawScope.new("tracer", "1.0", scope_attrs.into_raw()),
+    )
+    ss_b.push_span(span_b.build())
+    let rs_b: RawResourceSpansBuilder = RawResourceSpansBuilder.new(
+        RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+
+    let rt: RedactedTraces = p.redact_traces(tb.build())
+    let .Some(r_rs) = rt.resource_spans_at(0) else { assert false; return }
+    assert r_rs.resource().attributes().last_str("service.name") == Option<view str>.Some { value: "svc" }
+    assert r_rs.resource().attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(r_ss) = r_rs.scope_spans_at(0) else { assert false; return }
+    assert r_ss.scope().attributes().last_str("token") == Option<view str>.Some { value: MASK }
+    let .Some(r_sp) = r_ss.span_at(0) else { assert false; return }
+    assert r_sp.attributes().last_str("note") == Option<view str>.Some { value: MASK }
+    assert r_sp.status_message() == "failed with ****"
+    let .Some(r_ev) = r_sp.event_at(0) else { assert false; return }
+    assert r_ev.attributes().last_str("password") == Option<view str>.Some { value: MASK }
+    let .Some(r_lk) = r_sp.link_at(0) else { assert false; return }
+    assert r_lk.attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+
+    // --- Logs ---
+    let lres_attrs: RawMapBuilder = RawMapBuilder.new()
+    lres_attrs.put_str("api_key", "lres-secret")
+    let lscope_attrs: RawMapBuilder = RawMapBuilder.new()
+    lscope_attrs.put_str("secret", "lscope-secret")
+    let lrec_attrs: RawMapBuilder = RawMapBuilder.new()
+    lrec_attrs.put_str("dbPassword", "lrec-secret")
+    let lr_b: RawLogRecordBuilder = RawLogRecordBuilder.new()
+    lr_b.set_time(ts)
+    lr_b.set_severity(9, "INFO")
+    lr_b.set_body(RawValue.str_val("connected to postgres://admin:pw@db.local:5432/app"))
+    lr_b.with_attributes(lrec_attrs.into_raw())
+    let sl_b: RawScopeLogsBuilder = RawScopeLogsBuilder.new(
+        RawScope.new("logger", "1.0", lscope_attrs.into_raw()),
+    )
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: RawResourceLogsBuilder = RawResourceLogsBuilder.new(
+        RawResource.new(lres_attrs.into_raw()),
+    )
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: LogBatchBuilder = LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let rl: RedactedLogs = p.redact_logs(lb.build())
+    let .Some(r_rl) = rl.resource_logs_at(0) else { assert false; return }
+    assert r_rl.resource().attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(r_sl) = r_rl.scope_logs_at(0) else { assert false; return }
+    assert r_sl.scope().attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+    let .Some(r_lr) = r_sl.log_record_at(0) else { assert false; return }
+    assert r_lr.attributes().last_str("dbPassword") == Option<view str>.Some { value: MASK }
+    assert r_lr.body().as_str() == Option<view str>.Some { value: "connected to ****db.local:5432/app" }
+
+    // --- Metrics (all 5 kinds + metadata + exemplars) ---
+    let mres_attrs: RawMapBuilder = RawMapBuilder.new()
+    mres_attrs.put_str("token", "mres-secret")
+    let mscope_attrs: RawMapBuilder = RawMapBuilder.new()
+    mscope_attrs.put_str("secret", "mscope-secret")
+
+    let gauge_meta: RawMapBuilder = RawMapBuilder.new()
+    gauge_meta.put_str("api_key", "meta-secret")
+    let gdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    gdp_attrs.put_str("api_key", "gauge-secret")
+    let gex_attrs: RawMapBuilder = RawMapBuilder.new()
+    gex_attrs.put_str("token", "gauge-ex-secret")
+    let gex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(1.0))
+    gex_b.with_filtered_attributes(gex_attrs.into_raw())
+    let gdp_b: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Double(2.0))
+    gdp_b.with_attributes(gdp_attrs.into_raw())
+    gdp_b.push_exemplar(gex_b.build())
+    let gm_b: RawMetricBuilder = RawMetricBuilder.new("m.gauge")
+    gm_b.with_metadata(gauge_meta.into_raw())
+
+    let sdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    sdp_attrs.put_str("api_key", "sum-secret")
+    let sex_attrs: RawMapBuilder = RawMapBuilder.new()
+    sex_attrs.put_str("token", "sum-ex-secret")
+    let sex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Int(5))
+    sex_b.with_filtered_attributes(sex_attrs.into_raw())
+    let sdp_b: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Int(5))
+    sdp_b.with_attributes(sdp_attrs.into_raw())
+    sdp_b.push_exemplar(sex_b.build())
+    let sm_b: RawMetricBuilder = RawMetricBuilder.new("m.sum")
+
+    let hdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    hdp_attrs.put_str("api_key", "hist-secret")
+    let hex_attrs: RawMapBuilder = RawMapBuilder.new()
+    hex_attrs.put_str("token", "hist-ex-secret")
+    let hex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(3.0))
+    hex_b.with_filtered_attributes(hex_attrs.into_raw())
+    let hdp_b: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ts, 1)
+    hdp_b.with_attributes(hdp_attrs.into_raw())
+    hdp_b.push_exemplar(hex_b.build())
+    let hm_b: RawMetricBuilder = RawMetricBuilder.new("m.hist")
+
+    let ehdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    ehdp_attrs.put_str("api_key", "exphist-secret")
+    let ehex_attrs: RawMapBuilder = RawMapBuilder.new()
+    ehex_attrs.put_str("token", "exphist-ex-secret")
+    let ehex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(4.0))
+    ehex_b.with_filtered_attributes(ehex_attrs.into_raw())
+    let ehdp_b: RawExpHistogramPointBuilder = RawExpHistogramPointBuilder.new(ts, 1, 2)
+    ehdp_b.with_attributes(ehdp_attrs.into_raw())
+    ehdp_b.push_exemplar(ehex_b.build())
+    let ehm_b: RawMetricBuilder = RawMetricBuilder.new("m.exphist")
+
+    let sumdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    sumdp_attrs.put_str("api_key", "summary-secret")
+    let sumdp_b: RawSummaryPointBuilder = RawSummaryPointBuilder.new(ts, 1, 10.0)
+    sumdp_b.with_attributes(sumdp_attrs.into_raw())
+    sumdp_b.push_quantile(QuantileValue.new(0.99, 10.0))
+    let summ_b: RawMetricBuilder = RawMetricBuilder.new("m.summary")
+
+    let smetrics_b: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(
+        RawScope.new("meter", "1.0", mscope_attrs.into_raw()),
+    )
+    smetrics_b.push_metric(gm_b.build_gauge([gdp_b.build()]))
+    smetrics_b.push_metric(sm_b.build_sum([sdp_b.build()], 2, true))
+    smetrics_b.push_metric(hm_b.build_histogram([hdp_b.build()], 2))
+    smetrics_b.push_metric(ehm_b.build_exponential_histogram([ehdp_b.build()], 2))
+    smetrics_b.push_metric(summ_b.build_summary([sumdp_b.build()]))
+
+    let rm_b: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(
+        RawResource.new(mres_attrs.into_raw()),
+    )
+    rm_b.push_scope_metrics(smetrics_b.build())
+    let mb_batch: MetricBatchBuilder = MetricBatchBuilder.new()
+    mb_batch.push_resource_metrics(rm_b.build())
+
+    let rmet: RedactedMetrics = p.redact_metrics(mb_batch.build())
+    let .Some(r_rm) = rmet.resource_metrics_at(0) else { assert false; return }
+    assert r_rm.resource().attributes().last_str("token") == Option<view str>.Some { value: MASK }
+    let .Some(r_sm) = r_rm.scope_metrics_at(0) else { assert false; return }
+    assert r_sm.scope().attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+
+    let .Some(mg) = r_sm.metric_at(0) else { assert false; return }
+    assert mg.kind() == RedactedMetricKind.Gauge
+    assert mg.metadata().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mg_dp) = mg.number_point_at(0) else { assert false; return }
+    assert mg_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mg_ex) = mg_dp.exemplar_at(0) else { assert false; return }
+    assert mg_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(ms) = r_sm.metric_at(1) else { assert false; return }
+    assert ms.kind() == RedactedMetricKind.Sum
+    let .Some(ms_dp) = ms.number_point_at(0) else { assert false; return }
+    assert ms_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(ms_ex) = ms_dp.exemplar_at(0) else { assert false; return }
+    assert ms_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(mh) = r_sm.metric_at(2) else { assert false; return }
+    assert mh.kind() == RedactedMetricKind.Histogram
+    let .Some(mh_dp) = mh.histogram_point_at(0) else { assert false; return }
+    assert mh_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mh_ex) = mh_dp.exemplar_at(0) else { assert false; return }
+    assert mh_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(meh) = r_sm.metric_at(3) else { assert false; return }
+    assert meh.kind() == RedactedMetricKind.ExponentialHistogram
+    let .Some(meh_dp) = meh.exp_histogram_point_at(0) else { assert false; return }
+    assert meh_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(meh_ex) = meh_dp.exemplar_at(0) else { assert false; return }
+    assert meh_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(msum) = r_sm.metric_at(4) else { assert false; return }
+    assert msum.kind() == RedactedMetricKind.Summary
+    let .Some(msum_dp) = msum.summary_point_at(0) else { assert false; return }
+    assert msum_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+}
+
+test "Strict YAML parser rejects unknown fields and duplicate keys" {
+    let e_root = try policy_from_yaml_str("unknown_root: 1\n")
+    assert e_root is .Err(PolicyError.UnknownField { .. })
+
+    let e_proc = try policy_from_yaml_str("processors:\n  batch: {}\n")
+    assert e_proc is .Err(PolicyError.UnknownField { .. })
+
+    let e_red = try policy_from_yaml_str("processors:\n  redaction:\n    extra_key: []\n")
+    assert e_red is .Err(PolicyError.UnknownField { .. })
+
+    let e_bad_regex = try policy_from_yaml_str("processors:\n  redaction:\n    blocked_values:\n      - '[unclosed'\n")
+    assert e_bad_regex is .Err(PolicyError.InvalidPattern { .. })
+
+    let e_dup = try policy_from_yaml_str("processors:\n  redaction:\n    blocked_values: []\n    blocked_values: []\n")
+    assert e_dup is .Err(PolicyError.YamlParse { .. })
+}
+
+test "Policy.with_yaml_overlay preserves built-in rules and layers custom YAML rules" {
+    let p_empty: Policy = Policy.with_yaml_overlay("")?
+    assert redact_str(p_empty, "Bearer top-secret-token") == MASK
+    assert p_empty.is_blocked_key("api_key")
+
+    let p_obj: Policy = Policy.with_yaml_overlay("{}")?
+    assert redact_str(p_obj, "Bearer top-secret-token") == MASK
+    assert p_obj.is_blocked_key("openaiApiKey")
+
+    let overlay: str = "processors:\n  redaction:\n    blocked_key_patterns:\n      - '(?i)^tenant_secret$'\n    blocked_values:\n      - 'acme_live_[A-Za-z0-9]{8,}'\n"
+    let p_over: Policy = Policy.with_yaml_overlay(overlay)?
+    assert redact_str(p_over, "Bearer top-secret-token") == MASK
+    assert p_over.is_blocked_key("api_key")
+    assert p_over.is_blocked_key("tenant_secret")
+    assert redact_str(p_over, "id=acme_live_AbCd1234EfGh") == "id=****"
+
+    let e_bad_schema = try Policy.with_yaml_overlay("unknown_root: 1\n")
+    assert e_bad_schema is .Err(PolicyError.UnknownField { .. })
+
+    let e_empty_match = try Policy.with_yaml_overlay("processors:\n  redaction:\n    blocked_values:\n      - '.*'\n")
+    assert e_empty_match is .Err(PolicyError.InvalidPattern { .. })
+}
+
+test "Map key collision disambiguation preserves unchanged rk == k keys" {
+    let base: Policy = Policy.default()?
+    let p: Policy = Policy.with_custom_rules(base, [], [r"\*\*\*\*", r"secret_[a-z]+"])?
+
+    // Single unchanged key whose mask text equals itself must stay unchanged.
+    let solo: RawMapBuilder = RawMapBuilder.new()
+    solo.put_int("****", 7)
+    let r_solo: RedactedMap = p.redact_map(solo.build())
+    assert r_solo.len() == 1
+    assert r_solo.key_at(0) == "****"
+    assert r_solo.value_at(0).as_int() == .Some(7)
+
+    // Existing "**** (1)" matches "\*\*\*\*" with rk == k; colliding keys must skip to (2) and (3).
+    let mb: RawMapBuilder = RawMapBuilder.new()
+    mb.put_int("**** (1)", 100)
+    mb.put_int("secret_alpha", 200)
+    mb.put_int("secret_beta", 300)
+    let rm: RedactedMap = p.redact_map(mb.build())
+    assert rm.len() == 3
+    let found_1: bool = false
+    let found_2: bool = false
+    let found_3: bool = false
+    for i in 0..rm.len() {
+        let k: view str = rm.key_at(i)
+        let v: view RedactedValue = rm.value_at(i)
+        if k == "**** (1)" {
+            assert v.as_int() == .Some(100)
+            found_1 = true
+        } else if k == "**** (2)" {
+            assert v.as_int() == .Some(200)
+            found_2 = true
+        } else if k == "**** (3)" {
+            assert v.as_int() == .Some(300)
+            found_3 = true
+        }
+    }
+    assert found_1
+    assert found_2
+    assert found_3
+}
+
+test "Custom rule validation matches Go limits and edge cases" {
+    let base: Policy = Policy.default()?
+
+    // Note: Blood pkg/regex does not support \Q...\E literal quoting.
+    let good: Vec<str> = [
+        r"Bearer\s+\S+",
+        r"(?P<id>secret_[0-9]+)",
+        r"(?<id>secret_[0-9]+)",
+        r"(?U:BEGIN.+END)",
+        r"(?i)(?m)secret",
+        r"prefix_(?i)secret",
+        r"\x{41}+",
+        r"token_end\z",
+    ]
+    let p_good: Policy = Policy.with_custom_rules(base, [], good)?
+    assert redact_str(p_good, "Bearer abc") == MASK
+    assert redact_str(p_good, "prefix_SECRET") == MASK
+    assert redact_str(p_good, "AAA") == MASK
+    assert redact_str(p_good, "token_end") == MASK
+    let e_quote = try Policy.with_custom_rules(base, [], [r"\QC:\Users\moya\E"])
+    assert e_quote is .Err(PolicyError.InvalidPattern { .. })
+
+    let custom: Policy = Policy.with_custom_rules(
+        base,
+        [r"(?i)^customer_id$"],
+        [r"/Users/moya", r"\bacme_live_[A-Za-z0-9]{8,}"],
+    )?
+    let mb: RawMapBuilder = RawMapBuilder.new()
+    mb.put_str("customer_id", "48219")
+    mb.put_str("api_key", "built-in-still-active")
+    mb.put_str("note", "path=/Users/moya/db id=acme_live_AbCd1234EfGh")
+    let rm: RedactedMap = custom.redact_map(mb.build())
+    assert rm.last_str("customer_id") == Option<view str>.Some { value: MASK }
+    assert rm.last_str("api_key") == Option<view str>.Some { value: MASK }
+    assert rm.last_str("note") == Option<view str>.Some { value: "path=****/db id=****" }
+
+    let bad_cases: Vec<str> = [
+        "   ",
+        "foo\nbar",
+        repeat_str("a", MAX_CUSTOM_PATTERN_LENGTH + 1),
+        ".*",
+        "^",
+        "(foo)?",
+        r"\b",
+        r"^\b$",
+        r"secret|\b",
+        r"a|(b)?",
+        r"\Q\E",
+        r"(?i)",
+        r"\z",
+        r"C:\Users\moya",
+        "(abc",
+    ]
+    for i in 0..bad_cases.len() {
+        let expr: str = bad_cases.items.get(i).clone()
+        let r = try Policy.with_custom_rules(base, [], [move expr])
+        assert r is .Err(PolicyError.InvalidPattern { .. })
+    }
+
+    let too_many: Vec<str> = Vec.with_capacity<str>(MAX_CUSTOM_PATTERNS + 1)
+    for _i in 0..(MAX_CUSTOM_PATTERNS + 1) {
+        too_many.push("rule")
+    }
+    let e_many = try Policy.with_custom_rules(base, [], too_many)
+    assert e_many is .Err(PolicyError.TooManyPatterns { .. })
+}
+
+test "Show on sealed redacted types emits fixed sentinels" {
+    let p: Policy = Policy.default()?
+    let rt: RedactedText = p.redact_text(UnredactedText.from_str("hello world"))
+    assert "$rt" == "[redacted-text]"
+    assert std.text.show(rt) == "[redacted-text]"
+
+    let rv: RedactedValue = p.redact_value(RawValue.into_unredacted(RawValue.str_val("hello")))
+    assert "$rv" == "[redacted-value]"
+
+    let rm: RedactedMap = p.redact_map(RawMapBuilder.new().build())
+    assert "$rm" == "[redacted-map]"
+
+    let rtr: RedactedTraces = p.redact_traces(TraceBatchBuilder.new().build())
+    assert "$rtr" == "[redacted-traces]"
+
+    let rlg: RedactedLogs = p.redact_logs(LogBatchBuilder.new().build())
+    assert "$rlg" == "[redacted-logs]"
+
+    let rmt: RedactedMetrics = p.redact_metrics(MetricBatchBuilder.new().build())
+    assert "$rmt" == "[redacted-metrics]"
+}

@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.23"
+    members: [
+        "pkg/duckdb_sys"
+        "pkg/ids"
+        "pkg/redaction"
+        "pkg/variant"
+    ]
+}

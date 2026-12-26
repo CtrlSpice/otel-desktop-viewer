@@ -1,0 +1,264 @@
+namespace duckdb_sys
+
+test "opens in-memory v2 database and checks static extensions" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let ver = conn.query_str("select version()")?
+        assert ver is .Some(_)
+        if ver is .Some(v) {
+            assert v.starts_with("v2.")
+        }
+
+        // json extension
+        let j = conn.query_str("select json_extract_string('{\"k\":\"ok\"}', '$.k')")?
+        assert j == .Some("ok")
+
+        // parquet extension
+        let pq = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'parquet' and loaded")?
+        assert pq == .Some(1)
+
+        // icu extension
+        let icu = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'icu' and loaded")?
+        assert icu == .Some(1)
+
+        // built-in VARIANT decoding from raw bytes
+        let empty_obj = conn.query_str("select to_json(variant_bytes_to_variant('\\x01\\x00\\x00\\x02\\x00\\x00'::blob))")?
+        assert empty_obj == .Some("{}")
+    }
+}
+
+test "prepared statement binds blob into variant_bytes_to_variant and scalars" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let stmt = conn.prepare("select to_json(variant_bytes_to_variant(?)), ?, ?, ?, ?, ?")?
+        defer Statement.destroy(move stmt)
+
+        let raw_variant: [u8] = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        stmt.bind_blob(1, raw_variant)?
+        stmt.bind_bool(2, true)?
+        stmt.bind_i32(3, -42)?
+        stmt.bind_u64(4, 9000000000000u64)?
+        stmt.bind_f64(5, 3.5)?
+        stmt.bind_str(6, "hello")?
+
+        let res = stmt.query()?
+        defer ResultSet.destroy(move res)
+        assert res.row_count() == 1
+        assert res.col_count() == 6
+        assert res.get_str(0, 0)? == "{}"
+        assert res.get_bool(1, 0)
+        assert res.get_i64(2, 0) == -42
+        assert res.get_u64(3, 0) == 9000000000000u64
+        assert res.get_f64(4, 0) == 3.5
+        assert res.get_str(5, 0)? == "hello"
+    }
+}
+
+test "appender_create_query inserts variant blob, lists, and uuid" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table items (id uuid, payload variant, tags ubigint[], scores double[], label varchar)")?
+
+        let app = conn.appender_create_query(
+            "insert into items select id::uuid, variant_bytes_to_variant(payload), tags, scores, label from appended_data"
+            [.Varchar, .Blob, .ListUBigInt, .ListDouble, .Varchar]
+            "appended_data"
+            ["id", "payload", "tags", "scores", "label"]
+        )?
+
+        let uuid_str = "550e8400-e29b-41d4-a716-446655440000"
+        let raw_variant: [u8] = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        let tags: [u64] = [10u64, 20u64, 30u64]
+        let scores: [f64] = [1.5, 2.25]
+
+        let fill = try {
+            app.begin_row()?
+            app.append_str(uuid_str)?
+            app.append_blob(raw_variant)?
+            app.append_u64_list(tags)?
+            app.append_f64_list(scores)?
+            app.append_str("first")?
+            app.end_row()?
+
+            app.begin_row()?
+            app.append_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8")?
+            app.append_null()?
+            app.append_u64_list([])?
+            app.append_f64_list([])?
+            app.append_null()?
+            app.end_row()?
+        }
+        match fill {
+            .Err(e) => {
+                Appender.close_quiet(move app)
+                fail e
+            }
+            .Ok(_) => Appender.close(move app)?
+        }
+
+        let rs = conn.query("select id, to_json(payload), tags, scores, label from items order by id")?
+        defer ResultSet.destroy(move rs)
+        assert rs.row_count() == 2
+        assert rs.get_str(0, 0)? == uuid_str
+        assert rs.get_str(1, 0)? == "{}"
+        assert rs.get_str(2, 0)? == "[10, 20, 30]"
+        assert rs.get_str(3, 0)? == "[1.5, 2.25]"
+        assert rs.get_str(4, 0)? == "first"
+
+        assert rs.get_str(0, 1)? == "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        assert rs.is_null(1, 1)
+        assert rs.get_str(2, 1)? == "[]"
+        assert rs.get_str(3, 1)? == "[]"
+        assert rs.is_null(4, 1)
+    }
+}
+
+test "error messages propagate and table appender works" {
+    provide { DuckDbLive } {
+        let db = Database.open("")?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let bad = try { conn.exec("select * from nonexistent_table_xyz")? }
+        match bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("nonexistent_table_xyz")
+        }
+
+        conn.exec("create table kv (k uinteger, v varchar)")?
+        let app = conn.appender_create("", "kv")?
+        let fill = try {
+            app.begin_row()?
+            app.append_u32(7u32)?
+            app.append_str("seven")?
+            app.end_row()?
+            app.flush()?
+        }
+        match fill {
+            .Err(e) => {
+                Appender.close_quiet(move app)
+                fail e
+            }
+            .Ok(_) => Appender.close(move app)?
+        }
+
+        assert conn.query_u64("select k from kv")? == .Some(7u64)
+        assert conn.query_str("select v from kv")? == .Some("seven")
+    }
+}
+
+test "formats negative HUGEINT and DECIMAL values accurately" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let neg_huge = conn.query_str("select (-170141183460469231731687303715884105727)::hugeint")?
+        assert neg_huge == .Some("-170141183460469231731687303715884105727")
+
+        let neg_dec = conn.query_str("select (-123456789012345678901234567890.123456)::decimal(38, 6)")?
+        assert neg_dec == .Some("-123456789012345678901234567890.123456")
+
+        let neg_one = conn.query_str("select (-1)::hugeint")?
+        assert neg_one == .Some("-1")
+
+        let neg_small_dec = conn.query_str("select (-0.0042)::decimal(20, 4)")?
+        assert neg_small_dec == .Some("-0.0042")
+    }
+}
+
+test "appender_create_query rejects mismatched, excess, comma, and NUL col_names" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table t2 (a bigint, b varchar)")?
+
+        let too_many = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", "b", "c"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match too_many {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let too_few = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match too_few {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let with_comma = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", "b,c"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match with_comma {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains(",")
+        }
+
+        let zero_types_with_name = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select 1, 'x'"
+                []
+                "appended_data"
+                ["a"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match zero_types_with_name {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let nul_name = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+        let with_nul = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", nul_name]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match with_nul {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("NUL")
+        }
+    }
+}

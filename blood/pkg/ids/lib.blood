@@ -1,0 +1,568 @@
+namespace ids
+
+/// Failure when parsing or constructing a non-zero 128-bit W3C trace identifier.
+@derive(Copy, Eq, Show)
+pub enum InvalidTraceId {
+    AllZero
+    BadLength { len: u64 }
+    BadHex
+    BadBase64
+    BadUuid
+}
+
+/// Failure when parsing or constructing a non-zero 64-bit W3C span identifier.
+@derive(Copy, Eq, Show)
+pub enum InvalidSpanId {
+    AllZero
+    BadLength { len: u64 }
+    BadHex
+    BadBase64
+}
+
+/// Failure when parsing an unsigned decimal nanosecond timestamp.
+@derive(Copy, Eq, Show)
+pub enum InvalidTimestamp {
+    Empty
+    BadDigit
+    Overflow
+}
+
+/// Failure when parsing a strict signed 64-bit decimal integer.
+@derive(Copy, Eq, Show)
+pub enum InvalidInt64 {
+    Empty
+    BadDigit
+    Overflow
+}
+
+/// Failure when parsing a 128-bit entity UUID.
+@derive(Copy, Eq, Show)
+pub enum InvalidUuid {
+    BadLength { len: u64 }
+    BadFormat
+}
+
+/// Non-zero 128-bit W3C trace identifier stored as two big-endian 64-bit halves.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TraceId {
+    priv hi: u64
+    priv lo: u64
+}
+
+/// Non-zero 64-bit W3C span identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpanId {
+    priv bits: u64
+}
+
+/// Exact unsigned 64-bit nanosecond timestamp that never passes through floating point.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TimestampNs {
+    priv ns: u64
+}
+
+/// Deterministic 128-bit entity UUID (may be all-zero for general UUID payloads).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityUuid {
+    priv hi: u64
+    priv lo: u64
+}
+
+// --- Shared pure helpers ---
+
+priv fn load_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56)
+        | (b[at + 1].to_u64() << 48)
+        | (b[at + 2].to_u64() << 40)
+        | (b[at + 3].to_u64() << 32)
+        | (b[at + 4].to_u64() << 24)
+        | (b[at + 5].to_u64() << 16)
+        | (b[at + 6].to_u64() << 8)
+        | b[at + 7].to_u64()
+}
+
+priv fn parse_hex_range(b: [u8], start: u64, count: u64) -> Option<u64> {
+    let acc: u64 = 0
+    for i in 0..count {
+        let .Some(nib) = std.enc.hex_nibble(b[start + i]) else {
+            return .None
+        }
+        acc = (acc << 4) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_uuid_parts(s: str) -> (u64, u64) fails { InvalidUuid } {
+    let b: [u8] = s
+    if b.len != 36 {
+        fail .BadLength { len: b.len }
+    }
+    if b[8] != '-' || b[13] != '-' || b[18] != '-' || b[23] != '-' {
+        fail .BadFormat
+    }
+    let .Some(p0) = parse_hex_range(b, 0, 8) else { fail .BadFormat }
+    let .Some(p1) = parse_hex_range(b, 9, 4) else { fail .BadFormat }
+    let .Some(p2) = parse_hex_range(b, 14, 4) else { fail .BadFormat }
+    let .Some(p3) = parse_hex_range(b, 19, 4) else { fail .BadFormat }
+    let .Some(p4) = parse_hex_range(b, 24, 12) else { fail .BadFormat }
+    ((p0 << 32) | (p1 << 16) | p2, (p3 << 48) | p4)
+}
+
+priv fn base64_alphabet_for(s: [u8]) -> std.enc.Base64 fails { std.Malformed } {
+    let has_std: bool = false
+    let has_url: bool = false
+    let eq_count: u64 = 0
+    for i in 0..s.len {
+        let c: u8 = s[i]
+        if c == '=' {
+            eq_count += 1
+            if eq_count > 2 {
+                fail std.Malformed { at: i }
+            }
+        } else {
+            if eq_count > 0 {
+                fail std.Malformed { at: i }
+            }
+            if c == '+' || c == '/' {
+                has_std = true
+            } else if c == '-' || c == '_' {
+                has_url = true
+            }
+        }
+    }
+    if has_std && has_url {
+        fail std.Malformed { at: 0 }
+    }
+    if eq_count > 0 {
+        if has_url { .Url } else { .Standard }
+    } else {
+        if has_url { .UrlNoPad } else { .StandardNoPad }
+    }
+}
+
+priv fn decode_base64_fixed(s: [u8], mut out: [u8]) fails { std.Malformed } {
+    let alpha: std.enc.Base64 = base64_alphabet_for(s)?
+    let written: u64 = std.enc.base64_decode_into(s, alpha, mut out)?
+    if written != out.len {
+        fail std.Malformed { at: s.len }
+    }
+}
+
+priv fn push_hex16_parts_into(hi: u64, lo: u64, mut out: std.bytes.Bytes) {
+    out.push_hex(hi, 16, .Lower)
+    out.push_hex(lo, 16, .Lower)
+}
+
+priv fn push_uuid_parts_into(hi: u64, lo: u64, mut out: std.bytes.Bytes) {
+    out.push_hex(hi >> 32, 8, .Lower)
+    out.push_byte('-')
+    out.push_hex((hi >> 16) & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(hi & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(lo >> 48, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(lo & 0x0000_ffff_ffff_ffff, 12, .Lower)
+}
+
+priv fn format_hex32_parts(hi: u64, lo: u64) -> str {
+    let buf: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut buf, 0, hi)
+    std.bytes.store_u64_be_slice(mut buf, 8, lo)
+    std.enc.hex_str(buf)
+}
+
+priv fn format_uuid_parts(hi: u64, lo: u64) -> str {
+    let out: str = ""
+    std.text.push_hex_u64(mut out, hi >> 32, 8)
+    out.push("-")
+    std.text.push_hex_u64(mut out, (hi >> 16) & 0xffff, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, hi & 0xffff, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, lo >> 48, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, lo & 0x0000_ffff_ffff_ffff, 12)
+    out
+}
+
+priv fn write_decimal_len_colon(n: u64, mut buf: [u8; 21]) -> u64 {
+    let tmp: [u8; 20] = [0; 20]
+    let len: u64 = 0
+    let v: u64 = n
+    loop {
+        tmp[len] = '0' + (v % 10).to_u8()
+        len += 1
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    for i in 0..len {
+        buf[i] = tmp[len - 1 - i]
+    }
+    buf[len] = ':'
+    len + 1
+}
+
+priv fn sha256_le64_len(parts: Vec<str>) -> [u8; 32] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_bytes: [u8; 8] = [0; 8]
+    for part in parts {
+        let p: [u8] = part
+        std.bytes.store_u64_le_slice(mut len_bytes, 0, p.len)
+        h.update(len_bytes)
+        h.update(p)
+    }
+    h.finish()
+}
+
+// --- TraceId ---
+
+pub fn TraceId.from_parts(hi: u64, lo: u64) -> TraceId fails { InvalidTraceId } {
+    if hi == 0 && lo == 0 {
+        fail .AllZero
+    }
+    TraceId { hi, lo }
+}
+
+pub fn TraceId.from_bytes(b: [u8]) -> TraceId fails { InvalidTraceId } {
+    if b.len != 16 {
+        fail .BadLength { len: b.len }
+    }
+    TraceId.from_parts(load_u64_be(b, 0), load_u64_be(b, 8))?
+}
+
+pub fn TraceId.from_hex(s: str) -> TraceId fails { InvalidTraceId } {
+    let b: [u8] = s
+    if b.len != 32 {
+        fail .BadLength { len: b.len }
+    }
+    let .Some(hi) = parse_hex_range(b, 0, 16) else { fail .BadHex }
+    let .Some(lo) = parse_hex_range(b, 16, 16) else { fail .BadHex }
+    TraceId.from_parts(hi, lo)?
+}
+
+pub fn TraceId.from_uuid(s: str) -> TraceId fails { InvalidTraceId } {
+    let (hi, lo): (u64, u64) = parse_uuid_parts(s) catch {
+        InvalidUuid.BadLength { len } => fail InvalidTraceId.BadLength { len }
+        InvalidUuid.BadFormat => fail InvalidTraceId.BadUuid
+    }
+    TraceId.from_parts(hi, lo)?
+}
+
+pub fn TraceId.from_base64(s: str) -> TraceId fails { InvalidTraceId } {
+    let buf: [u8; 16] = [0; 16]
+    decode_base64_fixed(s, mut buf) catch {
+        std.Malformed { .. } => fail InvalidTraceId.BadBase64
+    }
+    TraceId.from_parts(load_u64_be(buf, 0), load_u64_be(buf, 8))?
+}
+
+pub fn TraceId.from_wire_str(s: str) -> TraceId fails { InvalidTraceId } {
+    if s.len() == 32 {
+        TraceId.from_hex(s)?
+    } else {
+        TraceId.from_base64(s)?
+    }
+}
+
+pub fn TraceId.from_optional_bytes(b: [u8]) -> Option<TraceId> fails { InvalidTraceId } {
+    if b.len == 0 {
+        return .None
+    }
+    if b.len != 16 {
+        fail .BadLength { len: b.len }
+    }
+    let hi: u64 = load_u64_be(b, 0)
+    let lo: u64 = load_u64_be(b, 8)
+    if hi == 0 && lo == 0 {
+        .None
+    } else {
+        .Some(TraceId { hi, lo })
+    }
+}
+
+pub fn TraceId.from_optional_wire_str(s: str) -> Option<TraceId> fails { InvalidTraceId } {
+    if s.len() == 0 {
+        return .None
+    }
+    let id: TraceId = TraceId.from_wire_str(s) catch {
+        InvalidTraceId.AllZero => return .None
+        e => fail e
+    }
+    .Some(id)
+}
+
+pub fn TraceId.hi(id: TraceId) -> u64 { id.hi }
+
+pub fn TraceId.lo(id: TraceId) -> u64 { id.lo }
+
+pub fn TraceId.to_bytes(id: TraceId) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut out, 0, id.hi)
+    std.bytes.store_u64_be_slice(mut out, 8, id.lo)
+    out
+}
+
+pub fn TraceId.to_hex(id: TraceId) -> str {
+    format_hex32_parts(id.hi, id.lo)
+}
+
+pub fn TraceId.to_uuid(id: TraceId) -> str {
+    format_uuid_parts(id.hi, id.lo)
+}
+
+pub fn TraceId.push_hex_into(id: TraceId, mut out: std.bytes.Bytes) {
+    push_hex16_parts_into(id.hi, id.lo, mut out)
+}
+
+pub fn TraceId.push_uuid_into(id: TraceId, mut out: std.bytes.Bytes) {
+    push_uuid_parts_into(id.hi, id.lo, mut out)
+}
+
+// --- SpanId ---
+
+pub fn SpanId.from_u64(bits: u64) -> SpanId fails { InvalidSpanId } {
+    if bits == 0 {
+        fail .AllZero
+    }
+    SpanId { bits }
+}
+
+pub fn SpanId.from_bytes(b: [u8]) -> SpanId fails { InvalidSpanId } {
+    if b.len != 8 {
+        fail .BadLength { len: b.len }
+    }
+    SpanId.from_u64(load_u64_be(b, 0))?
+}
+
+pub fn SpanId.from_hex(s: str) -> SpanId fails { InvalidSpanId } {
+    let b: [u8] = s
+    if b.len != 16 {
+        fail .BadLength { len: b.len }
+    }
+    let .Some(bits) = parse_hex_range(b, 0, 16) else { fail .BadHex }
+    SpanId.from_u64(bits)?
+}
+
+pub fn SpanId.from_base64(s: str) -> SpanId fails { InvalidSpanId } {
+    let buf: [u8; 8] = [0; 8]
+    decode_base64_fixed(s, mut buf) catch {
+        std.Malformed { .. } => fail InvalidSpanId.BadBase64
+    }
+    SpanId.from_u64(load_u64_be(buf, 0))?
+}
+
+pub fn SpanId.from_wire_str(s: str) -> SpanId fails { InvalidSpanId } {
+    if s.len() == 16 {
+        SpanId.from_hex(s)?
+    } else {
+        SpanId.from_base64(s)?
+    }
+}
+
+pub fn SpanId.from_optional_bytes(b: [u8]) -> Option<SpanId> fails { InvalidSpanId } {
+    if b.len == 0 {
+        return .None
+    }
+    if b.len != 8 {
+        fail .BadLength { len: b.len }
+    }
+    let bits: u64 = load_u64_be(b, 0)
+    if bits == 0 {
+        .None
+    } else {
+        .Some(SpanId { bits })
+    }
+}
+
+pub fn SpanId.from_optional_wire_str(s: str) -> Option<SpanId> fails { InvalidSpanId } {
+    if s.len() == 0 {
+        return .None
+    }
+    let id: SpanId = SpanId.from_wire_str(s) catch {
+        InvalidSpanId.AllZero => return .None
+        e => fail e
+    }
+    .Some(id)
+}
+
+pub fn SpanId.to_u64(id: SpanId) -> u64 { id.bits }
+
+pub fn SpanId.to_bytes(id: SpanId) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut out, 0, id.bits)
+    out
+}
+
+pub fn SpanId.to_hex(id: SpanId) -> str {
+    let buf: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut buf, 0, id.bits)
+    std.enc.hex_str(buf)
+}
+
+pub fn SpanId.push_hex_into(id: SpanId, mut out: std.bytes.Bytes) {
+    out.push_hex(id.bits, 16, .Lower)
+}
+
+// --- TimestampNs ---
+
+pub fn TimestampNs.zero() -> TimestampNs { TimestampNs { ns: 0 } }
+
+pub fn TimestampNs.from_u64(ns: u64) -> TimestampNs { TimestampNs { ns } }
+
+pub fn TimestampNs.parse_decimal(s: str) -> TimestampNs fails { InvalidTimestamp } {
+    let b: [u8] = s
+    if b.len == 0 {
+        fail .Empty
+    }
+    let acc: u64 = 0
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail .BadDigit
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            fail .Overflow
+        }
+        acc = acc * 10 + d
+    }
+    TimestampNs { ns: acc }
+}
+
+pub fn TimestampNs.as_u64(t: TimestampNs) -> u64 { t.ns }
+
+// --- Exact signed integer parsing ---
+
+/// Parses a strict signed ASCII decimal integer (optional leading `-`, `1+` ASCII digits).
+pub fn parse_exact_i64(s: str) -> i64 fails { InvalidInt64 } {
+    let b: [u8] = s
+    if b.len == 0 {
+        fail .Empty
+    }
+    let neg: bool = b[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start == b.len {
+        fail .BadDigit
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let acc: u64 = 0
+    for i in start..b.len {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail .BadDigit
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (limit - d) / 10 {
+            fail .Overflow
+        }
+        acc = acc * 10 + d
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808 {
+            std.i64.MIN
+        } else {
+            0 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+}
+
+// --- EntityUuid ---
+
+pub fn EntityUuid.from_parts(hi: u64, lo: u64) -> EntityUuid {
+    EntityUuid { hi, lo }
+}
+
+pub fn EntityUuid.from_bytes(b: [u8]) -> EntityUuid fails { InvalidUuid } {
+    if b.len != 16 {
+        fail .BadLength { len: b.len }
+    }
+    EntityUuid { hi: load_u64_be(b, 0), lo: load_u64_be(b, 8) }
+}
+
+pub fn EntityUuid.from_uuid(s: str) -> EntityUuid fails { InvalidUuid } {
+    let (hi, lo): (u64, u64) = parse_uuid_parts(s)?
+    EntityUuid { hi, lo }
+}
+
+pub fn EntityUuid.from_sha256_prefix(digest: [u8; 32]) -> EntityUuid {
+    EntityUuid { hi: load_u64_be(digest, 0), lo: load_u64_be(digest, 8) }
+}
+
+pub fn EntityUuid.to_uuid(u: EntityUuid) -> str {
+    format_uuid_parts(u.hi, u.lo)
+}
+
+pub fn EntityUuid.to_hex(u: EntityUuid) -> str {
+    format_hex32_parts(u.hi, u.lo)
+}
+
+pub fn EntityUuid.push_uuid_into(u: EntityUuid, mut out: std.bytes.Bytes) {
+    push_uuid_parts_into(u.hi, u.lo, mut out)
+}
+
+pub fn EntityUuid.push_hex_into(u: EntityUuid, mut out: std.bytes.Bytes) {
+    push_hex16_parts_into(u.hi, u.lo, mut out)
+}
+
+// --- Deterministic Go-compatible identity and encoding helpers ---
+
+/// Exact match to Go `ingest/identity.go` `hashID`: SHA-256 over `"<decimal_len>:<part>"`.
+pub fn hash_decimal_len_uuid(parts: Vec<str>) -> EntityUuid {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let prefix: [u8; 21] = [0; 21]
+    for part in parts {
+        let p: [u8] = part
+        let n: u64 = write_decimal_len_colon(p.len, mut prefix)
+        h.update(prefix[0..n])
+        h.update(p)
+    }
+    EntityUuid.from_sha256_prefix(h.finish())
+}
+
+/// Exact match to Go `nested/metrics.go` `stableID`: SHA-256 over `<le64 len><part>`.
+pub fn hash_le64_len_uuid(parts: Vec<str>) -> EntityUuid {
+    EntityUuid.from_sha256_prefix(sha256_le64_len(parts))
+}
+
+/// Exact match to Go `searchindex/write.go` `digest`: full 64 lowercase hex of SHA-256 over `<le64 len><part>`.
+pub fn hash_le64_len_hex64(parts: Vec<str>) -> str {
+    std.enc.hex_32(sha256_le64_len(parts))
+}
+
+/// Pure RFC 1321 MD5 digest delegating to `std.crypto.md5`.
+pub fn md5(data: [u8]) -> [u8; 16] {
+    std.crypto.md5(data)
+}
+
+/// Exact match to DuckDB `md5(data)::uuid`.
+pub fn md5_uuid(data: [u8]) -> EntityUuid {
+    let sum: [u8; 16] = std.crypto.md5(data)
+    EntityUuid { hi: load_u64_be(sum, 0), lo: load_u64_be(sum, 8) }
+}
+
+/// Exact match to Go `texttokens.TokenHash` (`binary.BigEndian.Uint64(md5(data)[:8])`).
+pub fn md5_prefix_u64_be(data: [u8]) -> u64 {
+    let sum: [u8; 16] = std.crypto.md5(data)
+    load_u64_be(sum, 0)
+}
+
+/// Encodes `data` as lowercase ASCII hexadecimal.
+pub fn encode_hex_lower(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+/// Strictly decodes standard or URL-safe base64 (padded or unpadded), rejecting mixed alphabets,
+/// invalid padding, whitespace, invalid characters, and non-zero trailing bits.
+pub fn decode_base64_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes: [u8] = s
+    if bytes.len == 0 {
+        return []
+    }
+    let alpha: std.enc.Base64 = base64_alphabet_for(bytes)?
+    std.enc.base64_decode_vec_with(bytes, alpha, .Strict)?
+}

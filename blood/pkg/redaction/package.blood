@@ -1,0 +1,10 @@
+Package {
+    name: "redaction"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

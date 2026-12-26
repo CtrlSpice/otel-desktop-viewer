@@ -1,0 +1,773 @@
+namespace variant
+
+// Parquet VARIANT v1 wire-format constants matching Go `ingest/variant.go`.
+pub const VARIANT_VERSION: u8 = 1
+pub const MAX_SHORT_STRING: u64 = 63
+pub const METADATA_MAX_SIZE: u64 = 134_217_728
+
+// Basic type tags in the low 2 bits of a VARIANT value header byte.
+priv const BASIC_PRIMITIVE: u8 = 0
+priv const BASIC_SHORT_STRING: u8 = 1
+priv const BASIC_OBJECT: u8 = 2
+priv const BASIC_ARRAY: u8 = 3
+
+// Primitive type codes shifted left by 2 bits with BASIC_PRIMITIVE (0).
+priv const PRIM_NULL: u8 = 0x00
+priv const PRIM_BOOL_TRUE: u8 = 0x04
+priv const PRIM_BOOL_FALSE: u8 = 0x08
+priv const PRIM_INT8: u8 = 0x0C
+priv const PRIM_INT16: u8 = 0x10
+priv const PRIM_INT32: u8 = 0x14
+priv const PRIM_INT64: u8 = 0x18
+priv const PRIM_DOUBLE: u8 = 0x1C
+priv const PRIM_BINARY: u8 = 0x3C
+priv const PRIM_LONG_STRING: u8 = 0x40
+
+priv const OBJECT_EMPTY_HEADER: u8 = 0x02
+priv const ARRAY_EMPTY_HEADER: u8 = 0x03
+
+priv const INT8_MIN: i64 = -128
+priv const INT8_MAX: i64 = 127
+priv const INT16_MIN: i64 = -32768
+priv const INT16_MAX: i64 = 32767
+priv const INT32_MIN: i64 = -2147483648
+priv const INT32_MAX: i64 = 2147483647
+priv const U32_MAX: u64 = 4_294_967_295
+
+// Failure returned when an encoded VARIANT exceeds Parquet v1 format bounds.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    MetadataTooLarge { size: u64 }
+    ValueTooLarge { size: u64 }
+}
+
+// Sealed Parquet VARIANT v1 blob (`metadata || value`).
+// Only functions in `variant` can construct it, and only from redacted inputs.
+@derive(Eq)
+pub struct EncodedVariant {
+    priv meta_len: u64
+    priv bytes: Vec<u8>
+}
+
+pub fn EncodedVariant.as_blob(v: EncodedVariant) -> [u8] {
+    v.bytes.view_of()
+}
+
+pub fn EncodedVariant.metadata(v: EncodedVariant) -> [u8] {
+    v.bytes.view_range(0, v.meta_len)
+}
+
+pub fn EncodedVariant.value(v: EncodedVariant) -> [u8] {
+    v.bytes.view_range(v.meta_len, v.bytes.len())
+}
+
+pub fn EncodedVariant.len(v: EncodedVariant) -> u64 {
+    v.bytes.len()
+}
+
+pub fn EncodedVariant.metadata_len(v: EncodedVariant) -> u64 {
+    v.meta_len
+}
+
+pub fn EncodedVariant.value_len(v: EncodedVariant) -> u64 {
+    v.bytes.len() - v.meta_len
+}
+
+pub fn EncodedVariant.into_blob(move v: EncodedVariant) -> Vec<u8> {
+    move v.bytes
+}
+
+// Reusable sealed destination buffer initialized to a valid empty-map VARIANT.
+pub struct EncodedVariantBuf {
+    priv meta_len: u64
+    priv buf: std.bytes.Bytes
+}
+
+priv fn write_empty_map(mut buf: std.bytes.Bytes) {
+    buf.clear()
+    buf.push_byte(VARIANT_VERSION)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(OBJECT_EMPTY_HEADER)
+    buf.push_byte(0)
+    buf.push_byte(0)
+}
+
+pub fn EncodedVariantBuf.new() -> EncodedVariantBuf {
+    EncodedVariantBuf.with_capacity(64)
+}
+
+pub fn EncodedVariantBuf.with_capacity(cap: u64) -> EncodedVariantBuf {
+    let real_cap: u64 = if cap < 6 { 6 } else { cap }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(real_cap)
+    write_empty_map(mut buf)
+    EncodedVariantBuf { meta_len: 3, buf: move buf }
+}
+
+pub fn EncodedVariantBuf.as_blob(b: EncodedVariantBuf) -> [u8] {
+    b.buf.view_of()
+}
+
+pub fn EncodedVariantBuf.metadata(b: EncodedVariantBuf) -> [u8] {
+    b.buf.view_range(0, b.meta_len)
+}
+
+pub fn EncodedVariantBuf.value(b: EncodedVariantBuf) -> [u8] {
+    b.buf.view_range(b.meta_len, b.buf.len())
+}
+
+pub fn EncodedVariantBuf.len(b: EncodedVariantBuf) -> u64 {
+    b.buf.len()
+}
+
+pub fn EncodedVariantBuf.metadata_len(b: EncodedVariantBuf) -> u64 {
+    b.meta_len
+}
+
+pub fn EncodedVariantBuf.value_len(b: EncodedVariantBuf) -> u64 {
+    b.buf.len() - b.meta_len
+}
+
+pub fn EncodedVariantBuf.to_encoded(b: EncodedVariantBuf) -> EncodedVariant {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(b.buf.len())
+    bytes.push_bytes(b.buf.view_of())
+    EncodedVariant { meta_len: b.meta_len, bytes: move bytes }
+}
+
+// --- Encoder scratch structures (zero heap allocations on warm path) ---
+
+@derive(Copy)
+priv struct KeySpan {
+    start: u32
+    len: u32
+}
+
+@derive(Copy)
+priv struct FieldEntry {
+    id: u32
+    offset: u64
+}
+
+pub struct Encoder {
+    priv val_buf: std.bytes.Bytes
+    priv dict_bytes: std.bytes.Bytes
+    priv dict_spans: Vec<KeySpan>
+    priv dict_table: Vec<u32>
+    priv dict_used_slots: Vec<u32>
+    priv dict_sorted: bool
+    priv entry_indices: Vec<u64>
+    priv sort_scratch: Vec<u64>
+    priv fields: Vec<FieldEntry>
+    priv offsets: Vec<u64>
+}
+
+pub fn Encoder.new() -> Encoder {
+    let dict_table: Vec<u32> = Vec.filled<u32>(64, 0)
+    Encoder {
+        val_buf: std.bytes.Bytes.with_capacity(512),
+        dict_bytes: std.bytes.Bytes.with_capacity(256),
+        dict_spans: Vec.with_capacity<KeySpan>(32),
+        dict_table: move dict_table,
+        dict_used_slots: Vec.with_capacity<u32>(32),
+        dict_sorted: true,
+        entry_indices: Vec.with_capacity<u64>(32),
+        sort_scratch: Vec.with_capacity<u64>(32),
+        fields: Vec.with_capacity<FieldEntry>(32),
+        offsets: Vec.with_capacity<u64>(32),
+    }
+}
+
+priv fn Encoder.reset(mut enc: Encoder) {
+    enc.val_buf.clear()
+    enc.dict_bytes.clear()
+    enc.dict_spans.clear()
+    let table_mut: [u32] = enc.dict_table.view_of_mut()
+    let used: [u32] = enc.dict_used_slots.view_of()
+    for i in 0..used.len {
+        table_mut[used[i].to_u64()] = 0
+    }
+    enc.dict_used_slots.clear()
+    enc.dict_sorted = true
+    enc.entry_indices.clear()
+    enc.sort_scratch.clear()
+    enc.fields.clear()
+    enc.offsets.clear()
+}
+
+// --- Pure wire-format helpers ---
+
+@inline
+priv fn variant_int_size(v: u64) -> u8 {
+    if v <= 0xFF {
+        1
+    } else if v <= 0xFFFF {
+        2
+    } else if v <= 0xFF_FFFF {
+        3
+    } else {
+        4
+    }
+}
+
+@inline
+priv fn variant_short_string_header(size: u64) -> u8 {
+    (size.to_u8() << 2) | BASIC_SHORT_STRING
+}
+
+@inline
+priv fn variant_array_header(large: bool, offset_size: u8) -> u8 {
+    let large_bit: u8 = if large { 1 } else { 0 }
+    (large_bit << 4) | ((offset_size - 1) << 2) | BASIC_ARRAY
+}
+
+@inline
+priv fn variant_object_header(large: bool, id_size: u8, offset_size: u8) -> u8 {
+    let large_bit: u8 = if large { 1 } else { 0 }
+    (large_bit << 6) | ((id_size - 1) << 4) | ((offset_size - 1) << 2) | BASIC_OBJECT
+}
+
+@inline
+priv fn push_var_offset(mut out: std.bytes.Bytes, v: u64, nbytes: u8) {
+    match nbytes {
+        1 => out.push_byte(v.to_u8())
+        2 => out.push_u16_le(v.to_u16())
+        3 => out.push_u24_le(v.to_u32())
+        _ => out.push_u32_le(v.to_u32())
+    }
+}
+
+@inline
+priv fn put_var_offset(mut out: std.bytes.Bytes, at: u64, v: u64, nbytes: u8) {
+    match nbytes {
+        1 => out.set(at, v.to_u8())
+        2 => out.put_u16_le(at, v.to_u16())
+        3 => out.put_u24_le(at, v.to_u32())
+        _ => out.put_u32_le(at, v.to_u32())
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..b.len {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    h
+}
+
+priv fn truncate_u64_vec(mut v: Vec<u64>, new_len: u64) {
+    while v.len() > new_len {
+        let _: u64 = v.pop() catch { std.NotFound => break }
+    }
+}
+
+priv fn truncate_fields(mut v: Vec<FieldEntry>, new_len: u64) {
+    while v.len() > new_len {
+        let _: FieldEntry = v.pop() catch { std.NotFound => break }
+    }
+}
+
+// --- Open-addressed dictionary table (zero allocations when warmed up) ---
+
+priv fn Encoder.grow_dict_table(mut enc: Encoder) {
+    let old_cap: u64 = enc.dict_table.len()
+    let new_cap: u64 = if old_cap == 0 { 64 } else { old_cap * 2 }
+    let new_table: Vec<u32> = Vec.filled<u32>(new_cap, 0)
+    enc.dict_used_slots.clear()
+    let mask: u64 = new_cap - 1
+    let spans: [KeySpan] = enc.dict_spans.view_of()
+    let table_mut: [u32] = new_table.view_of_mut()
+    for i in 0..spans.len {
+        let sp: KeySpan = spans[i]
+        let s: u64 = sp.start.to_u64()
+        let key: [u8] = enc.dict_bytes.view_range(s, s + sp.len.to_u64())
+        let slot: u64 = hash_bytes(key) & mask
+        while table_mut[slot] != 0 {
+            slot = (slot + 1) & mask
+        }
+        table_mut[slot] = (i + 1).to_u32()
+        enc.dict_used_slots.push(slot.to_u32())
+    }
+    enc.dict_table = move new_table
+}
+
+priv fn Encoder.key_matches(enc: Encoder, id: u32, key: [u8]) -> bool {
+    let sp: KeySpan = enc.dict_spans[id.to_u64()]
+    let s: u64 = sp.start.to_u64()
+    std.bytes.eq(enc.dict_bytes.view_range(s, s + sp.len.to_u64()), key)
+}
+
+priv fn Encoder.prev_key_less(enc: Encoder, key: [u8]) -> bool {
+    let n: u64 = enc.dict_spans.len()
+    if n == 0 {
+        return true
+    }
+    let sp: KeySpan = enc.dict_spans[n - 1]
+    let s: u64 = sp.start.to_u64()
+    std.bytes.cmp(enc.dict_bytes.view_range(s, s + sp.len.to_u64()), key) == .Less
+}
+
+priv fn Encoder.add_key(mut enc: Encoder, key: [u8]) -> u32 fails { Error } {
+    if enc.dict_spans.len() * 2 >= enc.dict_table.len() {
+        enc.grow_dict_table()
+    }
+    let mask: u64 = enc.dict_table.len() - 1
+    let slot: u64 = hash_bytes(key) & mask
+    let found: bool = false
+    let existing_id: u32 = 0
+    loop {
+        let entry: u32 = enc.dict_table[slot]
+        if entry == 0 {
+            break
+        }
+        let id: u32 = entry - 1
+        if enc.key_matches(id, key) {
+            found = true
+            existing_id = id
+            break
+        }
+        slot = (slot + 1) & mask
+    }
+    if found {
+        return existing_id
+    }
+
+    let start: u64 = enc.dict_bytes.len()
+    if start + key.len > METADATA_MAX_SIZE {
+        fail .MetadataTooLarge { size: start + key.len }
+    }
+    if enc.dict_sorted && !enc.prev_key_less(key) {
+        enc.dict_sorted = false
+    }
+    let id_u64: u64 = enc.dict_spans.len()
+    enc.dict_bytes.push_bytes(key)
+    enc.dict_spans.push(KeySpan { start: start.to_u32(), len: key.len.to_u32() })
+    let table_mut: [u32] = enc.dict_table.view_of_mut()
+    table_mut[slot] = (id_u64 + 1).to_u32()
+    enc.dict_used_slots.push(slot.to_u32())
+    id_u64.to_u32()
+}
+
+// --- Zero-alloc stable index sorting (insertion for small, merge for wide) ---
+
+priv fn entry_idx_less(m: redaction.RedactedMap, a: u64, b: u64) -> bool {
+    let ka: [u8] = m.key_at(a)
+    let kb: [u8] = m.key_at(b)
+    match std.bytes.cmp(ka, kb) {
+        .Less => true
+        .Greater => false
+        .Equal => a < b
+    }
+}
+
+priv fn insertion_sort_indices(m: redaction.RedactedMap, mut items: [u64]) {
+    let n: u64 = items.len
+    let i: u64 = 1
+    while i < n {
+        let cur: u64 = items[i]
+        let j: u64 = i
+        while j > 0 && entry_idx_less(m, cur, items[j - 1]) {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = cur
+        i += 1
+    }
+}
+
+priv fn merge_sort_range(m: redaction.RedactedMap, mut items: [u64], mut scratch: [u64], lo: u64, hi: u64) {
+    let len: u64 = hi - lo
+    if len <= 24 {
+        insertion_sort_indices(m, mut items[lo..hi])
+        return
+    }
+    let mid: u64 = lo + len / 2
+    merge_sort_range(m, mut items, mut scratch, lo, mid)
+    merge_sort_range(m, mut items, mut scratch, mid, hi)
+    let i: u64 = lo
+    let j: u64 = mid
+    let k: u64 = lo
+    while i < mid && j < hi {
+        if entry_idx_less(m, items[j], items[i]) {
+            scratch[k] = items[j]
+            j += 1
+        } else {
+            scratch[k] = items[i]
+            i += 1
+        }
+        k += 1
+    }
+    while i < mid {
+        scratch[k] = items[i]
+        i += 1
+        k += 1
+    }
+    while j < hi {
+        scratch[k] = items[j]
+        j += 1
+        k += 1
+    }
+    let p: u64 = lo
+    while p < hi {
+        items[p] = scratch[p]
+        p += 1
+    }
+}
+
+priv fn is_strictly_sorted_keys(m: redaction.RedactedMap, n: u64) -> bool {
+    let i: u64 = 1
+    while i < n {
+        let prev_k: [u8] = m.key_at(i - 1)
+        let cur_k: [u8] = m.key_at(i)
+        if std.bytes.cmp(prev_k, cur_k) != .Less {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// --- Value, array, and map encoders ---
+
+priv fn Encoder.append_str_bytes(mut enc: Encoder, s: [u8]) fails { Error } {
+    if s.len <= MAX_SHORT_STRING {
+        enc.val_buf.push_byte(variant_short_string_header(s.len))
+        enc.val_buf.push_bytes(s)
+        return
+    }
+    if s.len > U32_MAX {
+        fail .ValueTooLarge { size: s.len }
+    }
+    enc.val_buf.push_byte(PRIM_LONG_STRING)
+    enc.val_buf.push_u32_le(s.len.to_u32())
+    enc.val_buf.push_bytes(s)
+}
+
+priv fn Encoder.append_int(mut enc: Encoder, n: i64) {
+    if n >= INT8_MIN && n <= INT8_MAX {
+        enc.val_buf.push_byte(PRIM_INT8)
+        enc.val_buf.push_byte(n.to_u8())
+    } else if n >= INT16_MIN && n <= INT16_MAX {
+        enc.val_buf.push_byte(PRIM_INT16)
+        enc.val_buf.push_u16_le(n.to_u16())
+    } else if n >= INT32_MIN && n <= INT32_MAX {
+        enc.val_buf.push_byte(PRIM_INT32)
+        enc.val_buf.push_u32_le(n.to_u32())
+    } else {
+        enc.val_buf.push_byte(PRIM_INT64)
+        enc.val_buf.push_u64_le(n.to_u64())
+    }
+}
+
+priv fn Encoder.append_array(mut enc: Encoder, v: redaction.RedactedValue) fails { Error } {
+    let n: u64 = v.array_len()
+    if n == 0 {
+        enc.val_buf.push_byte(ARRAY_EMPTY_HEADER)
+        enc.val_buf.push_byte(0)
+        enc.val_buf.push_byte(0)
+        return
+    }
+    let start: u64 = enc.val_buf.len()
+    let off_base: u64 = enc.offsets.len()
+    enc.offsets.reserve(n)
+    for i in 0..n {
+        enc.offsets.push(enc.val_buf.len() - start)
+        let .Some(child) = v.array_at(i) else { continue }
+        enc.append_value(child)?
+    }
+
+    let data_size: u64 = enc.val_buf.len() - start
+    let is_large: bool = n > 0xFF
+    let size_bytes: u8 = if is_large { 4 } else { 1 }
+    let offset_size: u8 = variant_int_size(data_size)
+    let header_size: u64 = 1 + size_bytes.to_u64() + (n + 1) * offset_size.to_u64()
+
+    let cur_len: u64 = enc.val_buf.len()
+    enc.val_buf.resize(cur_len + header_size, 0)
+    enc.val_buf.copy_within(start + header_size, start, data_size)
+
+    enc.val_buf.set(start, variant_array_header(is_large, offset_size))
+    put_var_offset(mut enc.val_buf, start + 1, n, size_bytes)
+    let offsets_start: u64 = start + 1 + size_bytes.to_u64()
+    let offs: [u64] = enc.offsets.view_of()
+    for i in 0..n {
+        put_var_offset(
+            mut enc.val_buf,
+            offsets_start + i * offset_size.to_u64(),
+            offs[off_base + i],
+            offset_size,
+        )
+    }
+    put_var_offset(
+        mut enc.val_buf,
+        offsets_start + n * offset_size.to_u64(),
+        data_size,
+        offset_size,
+    )
+
+    truncate_u64_vec(mut enc.offsets, off_base)
+}
+
+priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap) fails { Error } {
+    let n: u64 = m.len()
+    if n == 0 {
+        enc.val_buf.push_byte(OBJECT_EMPTY_HEADER)
+        enc.val_buf.push_byte(0)
+        enc.val_buf.push_byte(0)
+        return
+    }
+    let start: u64 = enc.val_buf.len()
+    let field_base: u64 = enc.fields.len()
+    enc.fields.reserve(n)
+    let max_id: u32 = 0
+
+    if n == 1 || is_strictly_sorted_keys(m, n) {
+        for i in 0..n {
+            let key: [u8] = m.key_at(i)
+            let id: u32 = enc.add_key(key)?
+            if id > max_id {
+                max_id = id
+            }
+            enc.fields.push(FieldEntry { id, offset: enc.val_buf.len() - start })
+            enc.append_value(m.value_at(i))?
+        }
+    } else {
+        let entry_base: u64 = enc.entry_indices.len()
+        enc.entry_indices.reserve(n)
+        for i in 0..n {
+            enc.entry_indices.push(i)
+        }
+        let entry_end: u64 = entry_base + n
+        if n <= 24 {
+            let slice: [u64] = enc.entry_indices.view_of_mut()
+            insertion_sort_indices(m, mut slice[entry_base..entry_end])
+        } else {
+            let needed_scratch: u64 = enc.entry_indices.len()
+            if enc.sort_scratch.len() < needed_scratch {
+                enc.sort_scratch.reserve(needed_scratch - enc.sort_scratch.len())
+                while enc.sort_scratch.len() < needed_scratch {
+                    enc.sort_scratch.push(0)
+                }
+            }
+            let slice: [u64] = enc.entry_indices.view_of_mut()
+            let scratch: [u64] = enc.sort_scratch.view_of_mut()
+            merge_sort_range(m, mut slice, mut scratch, entry_base, entry_end)
+        }
+
+        // Deduplicate sorted indices keeping the last received value per key.
+        let write_pos: u64 = entry_base
+        let read_pos: u64 = entry_base
+        let indices_mut: [u64] = enc.entry_indices.view_of_mut()
+        while read_pos < entry_end {
+            let cur_key: [u8] = m.key_at(indices_mut[read_pos])
+            let run_end: u64 = read_pos + 1
+            while run_end < entry_end && std.bytes.eq(m.key_at(indices_mut[run_end]), cur_key) {
+                run_end += 1
+            }
+            indices_mut[write_pos] = indices_mut[run_end - 1]
+            write_pos += 1
+            read_pos = run_end
+        }
+        truncate_u64_vec(mut enc.entry_indices, write_pos)
+
+        let i: u64 = entry_base
+        while i < write_pos {
+            let idx: u64 = enc.entry_indices[i]
+            let key: [u8] = m.key_at(idx)
+            let id: u32 = enc.add_key(key)?
+            if id > max_id {
+                max_id = id
+            }
+            enc.fields.push(FieldEntry { id, offset: enc.val_buf.len() - start })
+            enc.append_value(m.value_at(idx))?
+            i += 1
+        }
+        truncate_u64_vec(mut enc.entry_indices, entry_base)
+    }
+
+    let sz: u64 = enc.fields.len() - field_base
+    let data_size: u64 = enc.val_buf.len() - start
+    let is_large: bool = sz > 0xFF
+    let size_bytes: u8 = if is_large { 4 } else { 1 }
+    let id_size: u8 = variant_int_size(max_id.to_u64())
+    let offset_size: u8 = variant_int_size(data_size)
+    let header_size: u64 = 1 + size_bytes.to_u64() + sz * id_size.to_u64() + (sz + 1) * offset_size.to_u64()
+
+    let cur_len: u64 = enc.val_buf.len()
+    enc.val_buf.resize(cur_len + header_size, 0)
+    enc.val_buf.copy_within(start + header_size, start, data_size)
+
+    enc.val_buf.set(start, variant_object_header(is_large, id_size, offset_size))
+    put_var_offset(mut enc.val_buf, start + 1, sz, size_bytes)
+    let id_start: u64 = start + 1 + size_bytes.to_u64()
+    let offset_start: u64 = id_start + sz * id_size.to_u64()
+    let fields: [FieldEntry] = enc.fields.view_of()
+    for i in 0..sz {
+        let f: FieldEntry = fields[field_base + i]
+        put_var_offset(mut enc.val_buf, id_start + i * id_size.to_u64(), f.id.to_u64(), id_size)
+        put_var_offset(mut enc.val_buf, offset_start + i * offset_size.to_u64(), f.offset, offset_size)
+    }
+    put_var_offset(mut enc.val_buf, offset_start + sz * offset_size.to_u64(), data_size, offset_size)
+
+    truncate_fields(mut enc.fields, field_base)
+}
+
+priv fn Encoder.append_value(mut enc: Encoder, v: redaction.RedactedValue) fails { Error } {
+    match v.kind() {
+        .Empty => enc.val_buf.push_byte(PRIM_NULL)
+        .Bool => {
+            if v.as_bool() ?? false {
+                enc.val_buf.push_byte(PRIM_BOOL_TRUE)
+            } else {
+                enc.val_buf.push_byte(PRIM_BOOL_FALSE)
+            }
+        }
+        .Int => enc.append_int(v.as_int() ?? 0)
+        .Double => {
+            enc.val_buf.push_byte(PRIM_DOUBLE)
+            enc.val_buf.push_u64_le(std.f64.to_bits(v.as_double() ?? 0.0))
+        }
+        .Str => {
+            let .Some(s) = v.as_str() else {
+                enc.val_buf.push_byte(variant_short_string_header(0))
+                return
+            }
+            enc.append_str_bytes(s)?
+        }
+        .Bytes => {
+            let .Some(b) = v.as_bytes() else {
+                enc.val_buf.push_byte(PRIM_BINARY)
+                enc.val_buf.push_u32_le(0)
+                return
+            }
+            if b.len > U32_MAX {
+                fail .ValueTooLarge { size: b.len }
+            }
+            enc.val_buf.push_byte(PRIM_BINARY)
+            enc.val_buf.push_u32_le(b.len.to_u32())
+            enc.val_buf.push_bytes(b)
+        }
+        .Array => enc.append_array(v)?
+        .Map => {
+            let .Some(m) = v.as_map() else {
+                enc.val_buf.push_byte(OBJECT_EMPTY_HEADER)
+                enc.val_buf.push_byte(0)
+                enc.val_buf.push_byte(0)
+                return
+            }
+            enc.append_map(m)?
+        }
+    }
+}
+
+priv fn Encoder.metadata_layout(enc: Encoder) -> (u8, u64) fails { Error } {
+    let nkeys: u64 = enc.dict_spans.len()
+    let total_dict_size: u64 = enc.dict_bytes.len()
+    let max_size: u64 = if total_dict_size > nkeys { total_dict_size } else { nkeys }
+    if max_size > METADATA_MAX_SIZE {
+        fail .MetadataTooLarge { size: max_size }
+    }
+    let offset_size: u8 = variant_int_size(max_size)
+    let offset_start: u64 = 1 + offset_size.to_u64()
+    let string_start: u64 = offset_start + (nkeys + 1) * offset_size.to_u64()
+    let metadata_size: u64 = string_start + total_dict_size
+    if metadata_size > METADATA_MAX_SIZE {
+        fail .MetadataTooLarge { size: metadata_size }
+    }
+    (offset_size, metadata_size)
+}
+
+priv fn Encoder.write_encoded(enc: Encoder, offset_size: u8, mut dst: std.bytes.Bytes) {
+    let nkeys: u64 = enc.dict_spans.len()
+    let total_dict_size: u64 = enc.dict_bytes.len()
+    let sorted_bit: u8 = if nkeys > 0 && enc.dict_sorted { 1 << 4 } else { 0 }
+    dst.push_byte(VARIANT_VERSION | ((offset_size - 1) << 6) | sorted_bit)
+    push_var_offset(mut dst, nkeys, offset_size)
+    let spans: [KeySpan] = enc.dict_spans.view_of()
+    for i in 0..nkeys {
+        push_var_offset(mut dst, spans[i].start.to_u64(), offset_size)
+    }
+    push_var_offset(mut dst, total_dict_size, offset_size)
+    dst.push_bytes(enc.dict_bytes.view_of())
+    dst.push_bytes(enc.val_buf.view_of())
+}
+
+priv fn Encoder.finish_into(enc: Encoder, mut out: EncodedVariantBuf) fails { Error } {
+    let (offset_size, metadata_size): (u8, u64) = enc.metadata_layout()?
+    let total_len: u64 = metadata_size + enc.val_buf.len()
+    out.buf.clear()
+    out.buf.reserve(total_len)
+    enc.write_encoded(offset_size, mut out.buf)
+    out.meta_len = metadata_size
+}
+
+priv fn Encoder.finish_owned(enc: Encoder) -> EncodedVariant fails { Error } {
+    let (offset_size, metadata_size): (u8, u64) = enc.metadata_layout()?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(metadata_size + enc.val_buf.len())
+    enc.write_encoded(offset_size, mut out)
+    EncodedVariant { meta_len: metadata_size, bytes: out.into_vec() }
+}
+
+// --- Public encoding entrypoints (redacted inputs only) ---
+
+pub fn Encoder.encode_value_into(
+    mut enc: Encoder,
+    v: redaction.RedactedValue,
+    mut out: EncodedVariantBuf,
+) fails { Error } {
+    enc.reset()
+    defer enc.reset()
+    enc.append_value(v)?
+    enc.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_map_into(
+    mut enc: Encoder,
+    m: redaction.RedactedMap,
+    mut out: EncodedVariantBuf,
+) fails { Error } {
+    if m.is_empty() {
+        write_empty_map(mut out.buf)
+        out.meta_len = 3
+        return
+    }
+    enc.reset()
+    defer enc.reset()
+    enc.append_map(m)?
+    enc.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_value(
+    mut enc: Encoder,
+    v: redaction.RedactedValue,
+) -> EncodedVariant fails { Error } {
+    enc.reset()
+    defer enc.reset()
+    enc.append_value(v)?
+    enc.finish_owned()?
+}
+
+pub fn Encoder.encode_map(
+    mut enc: Encoder,
+    m: redaction.RedactedMap,
+) -> EncodedVariant fails { Error } {
+    if m.is_empty() {
+        let bytes: Vec<u8> = [VARIANT_VERSION, 0, 0, OBJECT_EMPTY_HEADER, 0, 0]
+        return EncodedVariant { meta_len: 3, bytes: move bytes }
+    }
+    enc.reset()
+    defer enc.reset()
+    enc.append_map(m)?
+    enc.finish_owned()?
+}
+
+pub fn encode_value(v: redaction.RedactedValue) -> EncodedVariant fails { Error } {
+    let enc: Encoder = Encoder.new()
+    enc.encode_value(v)?
+}
+
+pub fn encode_map(m: redaction.RedactedMap) -> EncodedVariant fails { Error } {
+    let enc: Encoder = Encoder.new()
+    enc.encode_map(m)?
+}
