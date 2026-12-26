@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: Documentation
     url: https://github.com/CtrlSpice/otel-desktop-viewer/tree/main/docs
     about: Browse setup guides, CLI options, Docker usage, and architecture notes.
+  - name: First contribution help
+    url: https://github.com/CtrlSpice/otel-desktop-viewer/blob/main/docs/CONTRIBUTING.md
+    about: New here? Read the contributor guide to see how pull requests work and how to reach out for help picking a first issue.
