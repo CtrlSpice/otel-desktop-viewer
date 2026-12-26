@@ -18,6 +18,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -164,7 +165,8 @@ func TestGetStats_WithTraces(t *testing.T) {
 	tr := buildTestTraces(baseTime)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, tr)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, tr))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -188,7 +190,8 @@ func TestGetStats_WithLogs(t *testing.T) {
 	lg := buildTestLogs(baseTime)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, lg)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, lg))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -208,7 +211,8 @@ func TestGetStats_WithMetrics(t *testing.T) {
 	m := buildTestMetrics()
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, m)
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, m))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -228,13 +232,14 @@ func TestGetStats_AllSignals(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(ctx, conn, buildTestTraces(baseTime)); err != nil {
+		if _, err := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, buildTestTraces(baseTime))); err != nil {
 			return err
 		}
-		if err := logs.Ingest(ctx, conn, buildTestLogs(baseTime)); err != nil {
+		if _, err := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, buildTestLogs(baseTime))); err != nil {
 			return err
 		}
-		return metrics.Ingest(ctx, conn, buildTestMetrics())
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, buildTestMetrics()))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -374,7 +379,8 @@ func TestGetStats_NoRejectionsWhenNothingRefused(t *testing.T) {
 
 	baseTime := time.Now().UnixNano()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, buildTestTraces(baseTime))
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, buildTestTraces(baseTime)))
+		return ingestErr
 	}))
 
 	var got struct {
@@ -393,7 +399,8 @@ func TestGetStats_CarriesRejections(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	for range 2 {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return spans.Ingest(ctx, conn, buildTestTraces(baseTime))
+			_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, buildTestTraces(baseTime)))
+			return ingestErr
 		}))
 	}
 
@@ -480,7 +487,8 @@ func TestGetStats_LogLastReceivedUsesNewerObservedOnlyLogs(t *testing.T) {
 	observedOnly.Body().SetStr("observed-only-ts")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, lg)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, lg))
+		return ingestErr
 	}))
 
 	result := getStats(t, s, ctx)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -38,8 +39,10 @@ func TestAggregateLogsGroupingAndBucketing(t *testing.T) {
 	addLog("payment-service", bucket2+10, "", plog.SeverityNumberError, "/api/pay")
 	addLog("payment-service", bucket2+20, "INFO", plog.SeverityNumberInfo, "")
 
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return Ingest(ctx, conn, batch)
+		_, err := IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	// 1. Total count with no groupBy

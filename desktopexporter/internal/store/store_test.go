@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -130,19 +131,22 @@ func runStoreTests(t *testing.T, tests []storeTest) {
 			// Ingest two traces, three logs, and one metric via pdata
 			traces := buildStoreTestTraces()
 			err = s.WithConn(func(conn driver.Conn) error {
-				return spans.Ingest(ctx, conn, traces)
+				_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+				return ingestErr
 			})
 			assert.NoError(t, err, "spans table should exist and accept data")
 
 			logData := buildStoreTestLogs()
 			err = s.WithConn(func(conn driver.Conn) error {
-				return logs.Ingest(ctx, conn, logData)
+				_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, logData))
+				return ingestErr
 			})
 			assert.NoError(t, err, "logs table should exist and accept data")
 
 			metricData := buildStoreTestMetrics()
 			err = s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, metricData)
+				_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, metricData))
+				return ingestErr
 			})
 			assert.NoError(t, err, "metrics table should exist and accept data")
 
@@ -319,7 +323,8 @@ func TestStoreExponentialHistogramConstraint(t *testing.T) {
 	dp.Negative().BucketCounts().FromRaw([]uint64{1, 2})
 
 	err = s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, m)
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, m))
+		return ingestErr
 	})
 	assert.NoError(t, err, "ExponentialHistogram ingest should satisfy chk_exponential_histogram_fields constraint")
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -99,8 +100,10 @@ func TestMetricsOverviewBucketsServicesAndSearchQuery(t *testing.T) {
 	dp3.SetTimestamp(pcommon.Timestamp(base + 300_000))
 	dp3.SetDoubleValue(5)
 
+	sealed := redactiontest.SealMetrics(t, md)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		_, err := metrics.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	overview := callMetricsOverview(t, h, map[string]any{"options": map[string]any{"targetBuckets": 10}})

@@ -9,10 +9,9 @@ handles its data requests.
 ```mermaid
 flowchart LR
   Source[OTel SDK or Collector] -->|OTLP gRPC or HTTP| Receiver[otlp receiver]
-  Receiver --> Redaction[redaction processor]
-  Redaction --> Batch[batch processor]
+  Receiver --> Batch[batch processor]
   Batch --> Exporter[desktop exporter]
-  Exporter -->|Arrow batches| DB[(DuckDB)]
+  Exporter -->|redacted Arrow batches| DB[(DuckDB)]
   Frontend[Frontend] <-->|Arrow and JSON-RPC over HTTP| HTTP[HTTP server]
   CLI[CLI] <-->|JSON-RPC over HTTP| HTTP
   MCP[MCP client] <-->|Streamable HTTP or stdio| HTTP

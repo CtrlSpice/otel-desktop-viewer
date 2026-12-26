@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -592,8 +593,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		addGauge("svc-b", "us", t1, 300)
 		addGauge("svc-b", "eu", t2, 500)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -635,8 +638,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		dp2.SetTimestamp(1_000_000_000_000)
 		dp2.SetDoubleValue(2)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		_, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", []any{"mixed.metric", nil, nil}))
@@ -669,8 +674,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		addHist("svc-b", t1, []uint64{5, 5, 0, 0}, 10, 200)
 		addHist("svc-b", t2, []uint64{2, 6, 2, 0}, 10, 350)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -720,8 +727,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 		dp.SetIntValue(7)
 		dp.Attributes().PutStr("service.name", "upstream")
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -768,8 +777,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		addDelta("svc-b", "/checkout", tB2, 20)
 		addDelta("svc-c", "/checkout", tC1, 47.5)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		bySvcRes, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -841,8 +852,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 			dp.SetTimestamp(t1)
 			dp.SetDoubleValue(item.val)
 		}
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{

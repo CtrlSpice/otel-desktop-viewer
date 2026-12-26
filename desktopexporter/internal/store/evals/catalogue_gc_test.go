@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -75,7 +76,8 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 	sp.SetEndTimestamp(200)
 	sp.Attributes().PutStr("http.route", "/checkout")
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, td))
+		return ingestErr
 	}))
 
 	// 1. Brand-new 755-case run (2 chunks: 512 + 243 results) plus planned unrun case.

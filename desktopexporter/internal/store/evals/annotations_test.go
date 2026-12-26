@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
@@ -519,7 +520,10 @@ func TestEvalAnnotationsSurviveRetentionPruning(t *testing.T) {
 		sp.SetStartTimestamp(pcommon.Timestamp(time.Now().Add(-time.Duration(50-i) * time.Minute).UnixNano()))
 		sp.SetEndTimestamp(pcommon.Timestamp(time.Now().Add(-time.Duration(49-i) * time.Minute).UnixNano()))
 	}
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, td) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
 	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "orca-bench",

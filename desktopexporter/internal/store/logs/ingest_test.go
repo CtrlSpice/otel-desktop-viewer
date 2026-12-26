@@ -15,6 +15,8 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,8 +42,10 @@ func TestLogTimestampsRoundTripAndSearchAcrossUint64Range(t *testing.T) {
 	fallback.SetObservedTimestamp(pcommon.Timestamp(^uint64(0)))
 	fallback.Body().SetStr("fallback")
 
+	sealed := redactiontest.SealLogs(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, err := logs.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		rows, err := db.QueryContext(ctx, `select timestamp, observed_timestamp from logs order by timestamp, observed_timestamp`)
@@ -111,7 +115,11 @@ func TestArrowPreservesReceivedFloatBitsAcrossSharedContexts(t *testing.T) {
 		log.Body().SetDouble(math.Float64frombits(bit))
 		log.Attributes().PutDouble("bits", math.Float64frombits(bit))
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	sealed := redactiontest.SealLogs(t, data)
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, err := logs.IngestReport(ctx, conn, sealed)
+		return err
+	}))
 	verify := func() {
 		require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 			for i, bit := range bits {
@@ -143,6 +151,7 @@ func TestIngestReport_BeginFaultDoesNotBlameValidRows(t *testing.T) {
 	recs.AppendEmpty().Body().SetStr("log-one")
 	recs.AppendEmpty().Body().SetStr("log-two")
 
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
 		exec := conn.(driver.ExecerContext)
 		_, beginErr := exec.ExecContext(ctx, "begin transaction", nil)
@@ -151,7 +160,7 @@ func TestIngestReport_BeginFaultDoesNotBlameValidRows(t *testing.T) {
 			_, _ = exec.ExecContext(ctx, "rollback", nil)
 		}()
 
-		rep, ingestErr := logs.IngestReport(ctx, conn, batch)
+		rep, ingestErr := logs.IngestReport(ctx, conn, sealed)
 		require.Error(t, ingestErr)
 		require.ErrorIs(t, ingestErr, ingest.ErrNotRowFault)
 		assert.Zero(t, rep.Count(), "transaction begin fault must not blame valid rows")
@@ -182,6 +191,7 @@ func TestIngestReport_CommitFaultDoesNotBlameValidRows(t *testing.T) {
 	recs.AppendEmpty().Body().SetStr("log-one")
 	recs.AppendEmpty().Body().SetStr("log-two")
 
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
 		dconn, ok := conn.(*duckdb.Conn)
 		require.True(t, ok)
@@ -189,7 +199,7 @@ func TestIngestReport_CommitFaultDoesNotBlameValidRows(t *testing.T) {
 			Conn:      dconn,
 			commitErr: driver.ErrBadConn,
 		}
-		rep, ingestErr := logs.IngestReport(ctx, wrapped, batch)
+		rep, ingestErr := logs.IngestReport(ctx, wrapped, sealed)
 		require.Error(t, ingestErr)
 		require.ErrorIs(t, ingestErr, ingest.ErrNotRowFault)
 		require.ErrorIs(t, ingestErr, driver.ErrBadConn)
@@ -197,5 +207,26 @@ func TestIngestReport_CommitFaultDoesNotBlameValidRows(t *testing.T) {
 		return nil
 	}))
 
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from logs"))
+}
+
+func TestIngestReportRejectsUnsealedLogs(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCanceled, err := logs.IngestReport(canceledCtx, nil, redaction.RedactedLogs{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, repCanceled.Count())
+
+	var rep ingest.Rejected
+	err = s.WithConn(func(conn driver.Conn) error {
+		var iErr error
+		rep, iErr = logs.IngestReport(ctx, conn, redaction.RedactedLogs{})
+		return iErr
+	})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, rep.Count())
 	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from logs"))
 }

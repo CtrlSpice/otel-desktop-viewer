@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"go.opentelemetry.io/collector/otelcol"
 )
@@ -82,13 +81,13 @@ func URIs(o ConfigOptions) []string {
 		// its defaults.
 		`yaml:exporters::desktop: {}`,
 		`yaml:service::pipelines::traces::receivers: [otlp]`,
-		`yaml:service::pipelines::traces::processors: [redaction, batch]`,
+		`yaml:service::pipelines::traces::processors: [batch]`,
 		`yaml:service::pipelines::traces::exporters: [desktop]`,
 		`yaml:service::pipelines::metrics::receivers: [otlp]`,
-		`yaml:service::pipelines::metrics::processors: [redaction, batch]`,
+		`yaml:service::pipelines::metrics::processors: [batch]`,
 		`yaml:service::pipelines::metrics::exporters: [desktop]`,
 		`yaml:service::pipelines::logs::receivers: [otlp]`,
-		`yaml:service::pipelines::logs::processors: [redaction, batch]`,
+		`yaml:service::pipelines::logs::processors: [batch]`,
 		`yaml:service::pipelines::logs::exporters: [desktop]`,
 	}
 	if o.SettingsFile != "" {
@@ -128,7 +127,6 @@ func URIs(o ConfigOptions) []string {
 			URIs = append(URIs, `yaml:extensions::duckdb::setting_sources::`+entry.key+`: `+quoteConfmapYAMLString(string(entry.value)))
 		}
 	}
-	URIs = append(URIs, "yaml:"+redaction.Policy)
 	return append(URIs, telemetryURIs(o)...)
 }
 

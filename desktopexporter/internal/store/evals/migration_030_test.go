@@ -18,6 +18,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -40,13 +41,19 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 	sp.SetSpanID(pcommon.SpanID{7: 7})
 	sp.SetName("orders-gateway payment-retry")
 	sp.Attributes().PutStr("http.route", "/v1/pay")
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, td) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
 	ld := plog.NewLogs()
 	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	lr.Body().SetStr("payment retry succeeded on db")
 	lr.Attributes().PutStr("env", "staging")
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return logs.Ingest(ctx, c, ld) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, c, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	const totalPoints = 200_000
 	const batchPoints = 50_000
@@ -69,7 +76,10 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 			dp.Attributes().PutStr("route", "/checkout")
 			dp.Attributes().PutStr("req", fmt.Sprintf("req-%05d", (offset+i)%40000))
 		}
-		require.NoError(t, st.WithConn(func(c driver.Conn) error { return metrics.Ingest(ctx, c, m) }))
+		require.NoError(t, st.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(ctx, c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		}))
 	}
 
 	// 2. Seed two Evals runs totaling 5,000 steps across 200 cases.
