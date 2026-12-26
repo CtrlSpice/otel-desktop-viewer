@@ -101,55 +101,80 @@ func encodeTestVariantScalar(tb testing.TB, val any) []byte {
 	return append(out, v.Bytes()...)
 }
 
+func testCompactEntries(tb testing.TB, root string, raw []byte) []Entry {
+	tb.Helper()
+	var tmp Object
+	require.NoError(tb, tmp.addNative(root, raw, false))
+	for i := range tmp.Entries {
+		e := &tmp.Entries[i]
+		switch len(e.Path) {
+		case 1:
+			if p0, ok := e.Path[0].(string); ok {
+				e.Path0, e.PathLen, e.Path = p0, 1, nil
+			}
+		case 2:
+			if p0, ok0 := e.Path[0].(string); ok0 {
+				if p1, ok1 := e.Path[1].(string); ok1 {
+					e.Path0, e.Path1, e.PathLen, e.Path = p0, p1, 2, nil
+				}
+			}
+		}
+	}
+	return tmp.Entries
+}
+
 type benchWorkload struct {
-	resources  []map[string]any
-	scopes     []map[string]any
-	spanAttrs  [][]byte
-	eventAttrs []byte
-	logAttrs   [][]byte
-	logBodies  [][]byte
+	resources  []ResourceContext
+	scopes     []ScopeContext
+	spanAttrs  [][]Entry
+	eventAttrs []Entry
+	logAttrs   [][]Entry
+	logBodies  [][]Entry
 	traceIDs   []string
 }
 
 func newBenchWorkload(tb testing.TB, numServices, numTraces int) *benchWorkload {
 	tb.Helper()
 	w := &benchWorkload{
-		resources: make([]map[string]any, numServices),
-		scopes:    make([]map[string]any, numServices),
-		spanAttrs: make([][]byte, 16),
-		logAttrs:  make([][]byte, 16),
-		logBodies: make([][]byte, 16),
+		resources: make([]ResourceContext, numServices),
+		scopes:    make([]ScopeContext, numServices),
+		spanAttrs: make([][]Entry, 16),
+		logAttrs:  make([][]Entry, 16),
+		logBodies: make([][]Entry, 16),
 		traceIDs:  make([]string, numTraces),
 	}
 	for i := range numServices {
 		resID := uuid.MustParse(fmt.Sprintf("10000000-0000-4000-8000-%012x", i+1))
 		scopeID := uuid.MustParse(fmt.Sprintf("20000000-0000-4000-8000-%012x", i+1))
-		w.resources[i] = map[string]any{
-			"id":         duckdb.UUID(resID),
-			"schema_url": "https://opentelemetry.io/schemas/1.27.0",
-			"attributes": encodeTestVariantMap(tb, map[string]any{
-				"service.name":           fmt.Sprintf("checkout-service-%02d", i),
-				"service.namespace":      "production",
-				"service.version":        "2.14.3",
-				"deployment.environment": "us-west-2",
-				"host.name":              fmt.Sprintf("node-%02d.internal", i),
-				"k8s.cluster.name":       "prod-west",
-				"telemetry.sdk.language": "go",
-				"telemetry.sdk.name":     "opentelemetry",
-			}),
+		resRaw := encodeTestVariantMap(tb, map[string]any{
+			"service.name":           fmt.Sprintf("checkout-service-%02d", i),
+			"service.namespace":      "production",
+			"service.version":        "2.14.3",
+			"deployment.environment": "us-west-2",
+			"host.name":              fmt.Sprintf("node-%02d.internal", i),
+			"k8s.cluster.name":       "prod-west",
+			"telemetry.sdk.language": "go",
+			"telemetry.sdk.name":     "opentelemetry",
+		})
+		w.resources[i] = ResourceContext{
+			ID:         duckdb.UUID(resID),
+			SchemaURL:  "https://opentelemetry.io/schemas/1.27.0",
+			Attributes: resRaw,
+			Entries:    testCompactEntries(tb, "attributes", resRaw),
 		}
-		w.scopes[i] = map[string]any{
-			"id":         duckdb.UUID(scopeID),
-			"schema_url": "https://opentelemetry.io/schemas/1.27.0",
-			"name":       fmt.Sprintf("go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/%02d", i),
-			"version":    "0.56.0",
-			"attributes": encodeTestVariantMap(tb, map[string]any{
-				"library.group": "http",
-			}),
+		scopeRaw := encodeTestVariantMap(tb, map[string]any{
+			"library.group": "http",
+		})
+		w.scopes[i] = ScopeContext{
+			ID:        duckdb.UUID(scopeID),
+			SchemaURL: "https://opentelemetry.io/schemas/1.27.0",
+			Name:      fmt.Sprintf("go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/%02d", i),
+			Version:   "0.56.0",
+			Entries:   testCompactEntries(tb, "attributes", scopeRaw),
 		}
 	}
 	for i := range w.spanAttrs {
-		w.spanAttrs[i] = encodeTestVariantMap(tb, map[string]any{
+		w.spanAttrs[i] = testCompactEntries(tb, "attributes", encodeTestVariantMap(tb, map[string]any{
 			"http.request.method":       "POST",
 			"http.response.status_code": int64(200 + (i%3)*100),
 			"http.route":                fmt.Sprintf("/api/v1/orders/%d", i%4),
@@ -165,15 +190,15 @@ func newBenchWorkload(tb testing.TB, numServices, numTraces int) *benchWorkload 
 			"user.region":               "ca-central-1",
 			"request.retry":             i%2 == 0,
 			"latency.bucket":            float64(i) * 1.25,
-		})
+		}))
 	}
-	w.eventAttrs = encodeTestVariantMap(tb, map[string]any{
+	w.eventAttrs = testCompactEntries(tb, "attributes", encodeTestVariantMap(tb, map[string]any{
 		"exception.type":    "context.DeadlineExceeded",
 		"exception.message": "upstream timeout after 250ms waiting for payment-service",
 		"event.severity":    "warn",
-	})
+	}))
 	for i := range w.logAttrs {
-		w.logAttrs[i] = encodeTestVariantMap(tb, map[string]any{
+		w.logAttrs[i] = testCompactEntries(tb, "attributes", encodeTestVariantMap(tb, map[string]any{
 			"http.request.method":       "GET",
 			"http.response.status_code": int64(200),
 			"code.filepath":             "checkout/handler.go",
@@ -184,8 +209,8 @@ func newBenchWorkload(tb testing.TB, numServices, numTraces int) *benchWorkload 
 			"cache.hit":                 i%3 == 0,
 			"region":                    "us-west-2",
 			"worker.pool":               "default",
-		})
-		w.logBodies[i] = encodeTestVariantScalar(tb, fmt.Sprintf("processed order checkout request=%d status=ok latency_ms=%d", i, 12+i))
+		}))
+		w.logBodies[i] = testCompactEntries(tb, "body", encodeTestVariantScalar(tb, fmt.Sprintf("processed order checkout request=%d status=ok latency_ms=%d", i, 12+i)))
 	}
 	for i := range numTraces {
 		w.traceIDs[i] = fmt.Sprintf("30000000000040008000%012x", i+1)
@@ -200,13 +225,15 @@ func (w *benchWorkload) populateBatch(tb testing.TB, batchNum, spansPerBatch, lo
 	numTraces := len(w.traceIDs)
 	for i := range spansPerBatch {
 		svc := i % numServices
-		resRef, scopeRef, err := b.Contexts(w.resources[svc], w.scopes[svc])
-		require.NoError(tb, err)
+		resRef, scopeRef := b.RegisterContexts(w.resources[svc], w.scopes[svc])
 
 		traceHex := w.traceIDs[i%numTraces]
 		spanSeq := uint64(batchNum*spansPerBatch + i + 1)
 		spanHex := fmt.Sprintf("%016x", spanSeq)
 		rootKey := traceHex + ":" + spanHex
+		attrEntries := w.spanAttrs[i%len(w.spanAttrs)]
+		entries := make([]Entry, len(attrEntries), len(attrEntries)+7)
+		copy(entries, attrEntries)
 		parent := Object{
 			Ref:         "span:span:" + rootKey,
 			Signal:      "span",
@@ -215,22 +242,21 @@ func (w *benchWorkload) populateBatch(tb testing.TB, batchNum, spansPerBatch, lo
 			RecordKey:   rootKey,
 			ResourceRef: resRef,
 			ScopeRef:    scopeRef,
+			Entries:     entries,
 		}
-		require.NoError(tb, parent.AddNative("attributes", w.spanAttrs[i%len(w.spanAttrs)]))
-		require.NoError(tb, parent.AddStrings(map[string]any{
-			"traceId":       traceHex,
-			"spanId":        spanHex,
-			"parentSpanId":  nil,
-			"name":          "POST /api/v1/orders",
-			"statusMessage": "",
-			"traceState":    "",
-			"kind":          "Server",
-			"status":        "Ok",
-		}))
+		parent.AddStringField("kind", "Server")
+		parent.AddStringField("name", "POST /api/v1/orders")
+		parent.AddStringField("spanId", spanHex)
+		parent.AddStringField("status", "Ok")
+		parent.AddStringField("statusMessage", "")
+		parent.AddStringField("traceId", traceHex)
+		parent.AddStringField("traceState", "")
 		b.Add(parent)
 
 		if i%4 == 0 {
 			evID := uuid.MustParse(fmt.Sprintf("40000000-%04x-4000-8000-%012x", batchNum&0xffff, i+1)).String()
+			evEntries := make([]Entry, len(w.eventAttrs), len(w.eventAttrs)+1)
+			copy(evEntries, w.eventAttrs)
 			ev := Object{
 				Ref:       "span:event:" + evID,
 				Signal:    "span",
@@ -238,19 +264,23 @@ func (w *benchWorkload) populateBatch(tb testing.TB, batchNum, spansPerBatch, lo
 				RootKey:   rootKey,
 				RecordKey: evID,
 				ParentRef: parent.Ref,
+				Entries:   evEntries,
 			}
-			require.NoError(tb, ev.AddNative("attributes", w.eventAttrs))
-			require.NoError(tb, ev.AddStrings(map[string]any{"name": "exception"}))
+			ev.AddStringField("name", "exception")
 			b.Add(ev)
 		}
 	}
 
 	for i := range logsPerBatch {
 		svc := i % numServices
-		resRef, scopeRef, err := b.Contexts(w.resources[svc], w.scopes[svc])
-		require.NoError(tb, err)
+		resRef, scopeRef := b.RegisterContexts(w.resources[svc], w.scopes[svc])
 
 		logID := uuid.MustParse(fmt.Sprintf("50000000-%04x-4000-8000-%012x", batchNum&0xffff, i+1)).String()
+		attrs := w.logAttrs[i%len(w.logAttrs)]
+		body := w.logBodies[i%len(w.logBodies)]
+		entries := make([]Entry, 0, len(attrs)+len(body)+3)
+		entries = append(entries, attrs...)
+		entries = append(entries, body...)
 		o := Object{
 			Ref:         "log:log:" + logID,
 			Signal:      "log",
@@ -259,16 +289,11 @@ func (w *benchWorkload) populateBatch(tb testing.TB, batchNum, spansPerBatch, lo
 			RecordKey:   logID,
 			ResourceRef: resRef,
 			ScopeRef:    scopeRef,
+			Entries:     entries,
 		}
-		require.NoError(tb, o.AddNative("attributes", w.logAttrs[i%len(w.logAttrs)]))
-		require.NoError(tb, o.AddNative("body", w.logBodies[i%len(w.logBodies)]))
-		require.NoError(tb, o.AddStrings(map[string]any{
-			"traceId":        nil,
-			"spanId":         nil,
-			"severityText":   "INFO",
-			"severityNumber": "9",
-			"eventName":      "",
-		}))
+		o.AddStringField("eventName", "")
+		o.AddStringField("severityNumber", "9")
+		o.AddStringField("severityText", "INFO")
 		b.Add(o)
 	}
 	return &b
@@ -420,29 +445,31 @@ func TestMultiBatchSameTraceIDPostingDeduplication(t *testing.T) {
 	sharedTraceHex := "82000000000040008000000000000001"
 	sharedTraceUUID := "82000000-0000-4000-8000-000000000001"
 
-	resource := map[string]any{
-		"id":         duckdb.UUID(resID),
-		"schema_url": "https://opentelemetry.io/schemas/1.27.0",
-		"attributes": encodeTestVariantMap(t, map[string]any{
-			"service.name":      "billing-api",
-			"service.namespace": "prod",
-			"env.tag":           "sharedresourcetoken",
-		}),
+	resRaw := encodeTestVariantMap(t, map[string]any{
+		"service.name":      "billing-api",
+		"service.namespace": "prod",
+		"env.tag":           "sharedresourcetoken",
+	})
+	resource := ResourceContext{
+		ID:         duckdb.UUID(resID),
+		SchemaURL:  "https://opentelemetry.io/schemas/1.27.0",
+		Attributes: resRaw,
+		Entries:    testCompactEntries(t, "attributes", resRaw),
 	}
-	scope := map[string]any{
-		"id":         duckdb.UUID(scopeID),
-		"schema_url": "",
-		"name":       "billing.tracer",
-		"version":    "1.0.0",
-		"attributes": encodeTestVariantMap(t, map[string]any{
-			"scope.tag": "sharedscopetoken",
-		}),
+	scopeRaw := encodeTestVariantMap(t, map[string]any{
+		"scope.tag": "sharedscopetoken",
+	})
+	scope := ScopeContext{
+		ID:        duckdb.UUID(scopeID),
+		SchemaURL: "",
+		Name:      "billing.tracer",
+		Version:   "1.0.0",
+		Entries:   testCompactEntries(t, "attributes", scopeRaw),
 	}
 
 	writeSpanBatch := func(spanHex, eventID, spanWord, uniqueWord string) {
 		var b Batch
-		resRef, scopeRef, err := b.Contexts(resource, scope)
-		require.NoError(t, err)
+		resRef, scopeRef := b.RegisterContexts(resource, scope)
 
 		rootKey := sharedTraceHex + ":" + spanHex
 		sp := Object{
@@ -453,23 +480,20 @@ func TestMultiBatchSameTraceIDPostingDeduplication(t *testing.T) {
 			RecordKey:   rootKey,
 			ResourceRef: resRef,
 			ScopeRef:    scopeRef,
+			Entries: testCompactEntries(t, "attributes", encodeTestVariantMap(t, map[string]any{
+				"http.request.method": "POST",
+				"shared.marker":       spanWord,
+				"batch.marker":        uniqueWord,
+				"html<>&key":          "escaped\u2028\u2029val",
+			})),
 		}
-		require.NoError(t, sp.AddNative("attributes", encodeTestVariantMap(t, map[string]any{
-			"http.request.method": "POST",
-			"shared.marker":       spanWord,
-			"batch.marker":        uniqueWord,
-			"html<>&key":          "escaped\u2028\u2029val",
-		})))
-		require.NoError(t, sp.AddStrings(map[string]any{
-			"traceId":       sharedTraceHex,
-			"spanId":        spanHex,
-			"parentSpanId":  nil,
-			"name":          "checkout.charge",
-			"statusMessage": "",
-			"traceState":    "",
-			"kind":          "Server",
-			"status":        "Ok",
-		}))
+		sp.AddStringField("kind", "Server")
+		sp.AddStringField("name", "checkout.charge")
+		sp.AddStringField("spanId", spanHex)
+		sp.AddStringField("status", "Ok")
+		sp.AddStringField("statusMessage", "")
+		sp.AddStringField("traceId", sharedTraceHex)
+		sp.AddStringField("traceState", "")
 		b.Add(sp)
 
 		ev := Object{
@@ -479,12 +503,12 @@ func TestMultiBatchSameTraceIDPostingDeduplication(t *testing.T) {
 			RootKey:   rootKey,
 			RecordKey: eventID,
 			ParentRef: sp.Ref,
+			Entries: testCompactEntries(t, "attributes", encodeTestVariantMap(t, map[string]any{
+				"shared.marker": spanWord,
+				"event.note":    uniqueWord,
+			})),
 		}
-		require.NoError(t, ev.AddNative("attributes", encodeTestVariantMap(t, map[string]any{
-			"shared.marker": spanWord,
-			"event.note":    uniqueWord,
-		})))
-		require.NoError(t, ev.AddStrings(map[string]any{"name": "span-event"}))
+		ev.AddStringField("name", "span-event")
 		b.Add(ev)
 
 		require.NoError(t, sqlConn.Raw(func(raw any) error {
@@ -538,26 +562,56 @@ func TestMultiBatchMetricPostingDeduplication(t *testing.T) {
 	metricID := duckdb.UUID(uuid.MustParse("90000000-0000-4000-8000-000000000001"))
 	resID := uuid.MustParse("91000000-0000-4000-8000-000000000001")
 	scopeID := uuid.MustParse("92000000-0000-4000-8000-000000000001")
-	resource := map[string]any{
-		"id":         duckdb.UUID(resID),
-		"schema_url": "",
-		"attributes": encodeTestVariantMap(t, map[string]any{"service.name": "metrics-svc"}),
+	resRaw := encodeTestVariantMap(t, map[string]any{"service.name": "metrics-svc"})
+	resource := ResourceContext{
+		ID:         duckdb.UUID(resID),
+		SchemaURL:  "",
+		Attributes: resRaw,
+		Entries:    testCompactEntries(t, "attributes", resRaw),
 	}
-	scope := map[string]any{
-		"id":         duckdb.UUID(scopeID),
-		"schema_url": "",
-		"name":       "metrics-scope",
-		"version":    "1.0",
-		"attributes": encodeTestVariantMap(t, map[string]any{}),
+	scope := ScopeContext{
+		ID:        duckdb.UUID(scopeID),
+		SchemaURL: "",
+		Name:      "metrics-scope",
+		Version:   "1.0",
 	}
-	meta := encodeTestVariantMap(t, map[string]any{"meta.key": "metatoken"})
+	meta := testCompactEntries(t, "metadata", encodeTestVariantMap(t, map[string]any{"meta.key": "metatoken"}))
+	metricRoot := uuid.UUID(metricID).String()
 
 	for batchNum, label := range []string{"dpone", "dptwo"} {
 		var b Batch
-		require.NoError(t, b.Metric(metricID, meta, resource, scope, "http.duration", "request latency", "ms"))
-		ptID := duckdb.UUID(uuid.MustParse(fmt.Sprintf("93000000-0000-4000-8000-%012x", batchNum+1)))
-		attrs := encodeTestVariantMap(t, map[string]any{"shared.label": "commonval", "unique.label": label})
-		require.NoError(t, b.Datapoint(metricID, ptID, attrs, resource, scope))
+		resRef, scopeRef := b.RegisterContexts(resource, scope)
+		metaEntries := make([]Entry, len(meta), len(meta)+3)
+		copy(metaEntries, meta)
+		mObj := Object{
+			Ref:         "metric:metric:" + metricRoot,
+			Signal:      "metric",
+			Owner:       "metric",
+			RootKey:     metricRoot,
+			RecordKey:   metricRoot,
+			ResourceRef: resRef,
+			ScopeRef:    scopeRef,
+			Entries:     metaEntries,
+		}
+		mObj.AddStringField("description", "request latency")
+		mObj.AddStringField("name", "http.duration")
+		mObj.AddStringField("unit", "ms")
+		b.addStream(mObj)
+
+		ptKey := fmt.Sprintf("93000000-0000-4000-8000-%012x", batchNum+1)
+		attrs := testCompactEntries(t, "attributes", encodeTestVariantMap(t, map[string]any{"shared.label": "commonval", "unique.label": label}))
+		dpObj := Object{
+			Ref:         "metric:datapoint:" + ptKey,
+			Signal:      "metric",
+			Owner:       "datapoint",
+			RootKey:     metricRoot,
+			RecordKey:   ptKey,
+			ParentRef:   "metric:metric:" + metricRoot,
+			ResourceRef: resRef,
+			ScopeRef:    scopeRef,
+			Entries:     attrs,
+		}
+		b.Add(dpObj)
 		require.NoError(t, sqlConn.Raw(func(raw any) error {
 			return b.Write(ctx, raw.(driver.Conn))
 		}))

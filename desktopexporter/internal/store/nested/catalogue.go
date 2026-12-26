@@ -8,33 +8,54 @@ import (
 
 // A received metric owns its descriptor and points. RootKey groups received
 // records under their logical metric without replacing earlier descriptors.
-func catalogueMetric(b *searchindex.Batch, metric, record duckdb.UUID, metadata []byte, resource, scope map[string]any, name, description, unit string) error {
-	r, s, err := b.Contexts(resource, scope)
-	if err != nil {
-		return err
-	}
+func catalogueMetric(b *searchindex.Batch, metric, record duckdb.UUID, entries []searchindex.Entry, res searchindex.ResourceContext, scope searchindex.ScopeContext, name, description, unit string) {
+	r, s := b.RegisterContexts(res, scope)
 	key := ingest.FormatUUID(record)
-	o := searchindex.Object{Ref: "metric:record:" + key, Signal: "metric", Owner: "metric", RootKey: ingest.FormatUUID(metric), RecordKey: key, ResourceRef: r, ScopeRef: s}
-	if err := o.AddNative("metadata", metadata); err != nil {
-		return err
+	meta := make([]searchindex.Entry, len(entries), len(entries)+3)
+	copy(meta, entries)
+	o := searchindex.Object{
+		Ref:         "metric:record:" + key,
+		Signal:      "metric",
+		Owner:       "metric",
+		RootKey:     ingest.FormatUUID(metric),
+		RecordKey:   key,
+		ResourceRef: r,
+		ScopeRef:    s,
+		Entries:     meta,
 	}
-	if err := o.AddStrings(map[string]any{"name": name, "description": description, "unit": unit}); err != nil {
-		return err
-	}
+	o.AddStringField("name", name)
+	o.AddStringField("description", description)
+	o.AddStringField("unit", unit)
 	b.Add(o)
-	return nil
 }
 
-func cataloguePoint(b *searchindex.Batch, metric, record, point duckdb.UUID, attrs []byte, resource, scope map[string]any) error {
-	r, s, err := b.Contexts(resource, scope)
-	if err != nil {
-		return err
-	}
+func cataloguePoint(b *searchindex.Batch, metric, record, point duckdb.UUID, entries []searchindex.Entry, res searchindex.ResourceContext, scope searchindex.ScopeContext) {
+	r, s := b.RegisterContexts(res, scope)
 	key := ingest.FormatUUID(point)
-	o := searchindex.Object{Ref: "metric:datapoint:" + key, Signal: "metric", Owner: "datapoint", RootKey: ingest.FormatUUID(metric), RecordKey: key, ParentRef: "metric:record:" + ingest.FormatUUID(record), ResourceRef: r, ScopeRef: s}
-	if err := o.AddNative("attributes", attrs); err != nil {
-		return err
+	o := searchindex.Object{
+		Ref:         "metric:datapoint:" + key,
+		Signal:      "metric",
+		Owner:       "datapoint",
+		RootKey:     ingest.FormatUUID(metric),
+		RecordKey:   key,
+		ParentRef:   "metric:record:" + ingest.FormatUUID(record),
+		ResourceRef: r,
+		ScopeRef:    s,
+		Entries:     entries,
 	}
 	b.Add(o)
-	return nil
+}
+
+func catalogueExemplar(b *searchindex.Batch, metric, point, exemplar duckdb.UUID, entries []searchindex.Entry) {
+	key := ingest.FormatUUID(exemplar)
+	o := searchindex.Object{
+		Ref:       "metric:exemplar:" + key,
+		Signal:    "metric",
+		Owner:     "exemplar",
+		RootKey:   ingest.FormatUUID(metric),
+		RecordKey: key,
+		ParentRef: "metric:datapoint:" + ingest.FormatUUID(point),
+		Entries:   entries,
+	}
+	b.Add(o)
 }

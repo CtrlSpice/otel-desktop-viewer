@@ -182,14 +182,13 @@ func TestTokenStageInterningAndDeduplication(t *testing.T) {
 
 	// Single-visit log root with duplicate words in object entries must deduplicate
 	// without allocating postSeen.
-	logVal := "alpha beta alpha"
 	require.NoError(t, ts.addObjectTokens(Object{
 		Signal:    "log",
 		Owner:     "log",
 		RootKey:   logRoot,
 		RecordKey: logRoot,
 		Entries: []Entry{
-			{KeyText: "alpha", NativeText: &logVal},
+			{KeyText: "alpha", Text: "alpha beta alpha"},
 		},
 	}))
 	require.Len(t, ts.postings, 2)
@@ -204,13 +203,12 @@ func TestTokenStageInterningAndDeduplication(t *testing.T) {
 	require.NotNil(t, ts.postSeen)
 
 	// Multi-object trace sharing the same root across spans must backfill and deduplicate.
-	val1, val2 := "alpha gamma", "beta gamma delta"
 	require.NoError(t, ts.addObjectTokens(Object{
 		Signal:  "span",
 		Owner:   "span",
 		RootKey: traceHex + ":0000000000000001",
 		Entries: []Entry{
-			{KeyText: "http.method", NativeText: &val1},
+			{KeyText: "http.method", Text: "alpha gamma"},
 		},
 	}))
 	require.NoError(t, ts.addObjectTokens(Object{
@@ -218,7 +216,7 @@ func TestTokenStageInterningAndDeduplication(t *testing.T) {
 		Owner:   "span",
 		RootKey: traceHex + ":0000000000000002",
 		Entries: []Entry{
-			{KeyText: "http.method", NativeText: &val2},
+			{KeyText: "http.method", Text: "beta gamma delta"},
 		},
 	}))
 

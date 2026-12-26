@@ -3,12 +3,28 @@ package searchindex
 import (
 	"context"
 	"database/sql/driver"
-	"fmt"
 
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/google/uuid"
 )
+
+// ResourceContext holds a pre-encoded resource owner ready for deduplicated batch registration.
+type ResourceContext struct {
+	ID         duckdb.UUID
+	SchemaURL  string
+	Attributes []byte
+	Entries    []Entry
+}
+
+// ScopeContext holds a pre-encoded instrumentation scope owner ready for deduplicated batch registration.
+type ScopeContext struct {
+	ID        duckdb.UUID
+	Name      string
+	Version   string
+	SchemaURL string
+	Entries   []Entry
+}
 
 // Batch contains only rows selected by one native append pass. A failed pass
 // discards it; Write runs after the final appender close in that transaction.
@@ -17,10 +33,6 @@ type Batch struct {
 	streamErr error
 	contexts  map[string]bool
 	services  []serviceResource
-}
-
-func (o *Object) AddNative(root string, raw []byte) error {
-	return o.addNative(root, raw, false)
 }
 
 // AddNativeDocument indexes a Variant column including its root scalar, null, or
@@ -42,80 +54,58 @@ func (o *Object) addNative(root string, raw []byte, includeRoot bool) error {
 	return err
 }
 
-// NativeMatches compares an incoming native appender cell with the native
-// metadata already returned by metric identity resolution. It adds no query.
-func NativeMatches(raw, metadata, value []byte) (bool, error) {
-	var incoming, stored Object
-	v, err := pv.New(metadata, value)
-	if err != nil {
-		return false, err
-	}
-	_, storedID, err := stored.walkNative(v, []any{"metadata"}, "")
-	if err != nil {
-		return false, err
-	}
-	m, err := pv.NewMetadata(raw)
-	if err != nil {
-		return false, err
-	}
-	v, err = pv.NewWithMetadata(m, raw[m.SizeBytes():])
-	if err != nil {
-		return false, err
-	}
-	_, incomingID, err := incoming.walkNative(v, []any{"metadata"}, "")
-	return incomingID == storedID, err
-}
-
-func (b *Batch) Contexts(resource, scope map[string]any) (string, string, error) {
+// RegisterContexts records resource and scope owners once per batch without
+// mutating caller-owned Entry slices or re-parsing Variant bytes.
+func (b *Batch) RegisterContexts(res ResourceContext, scope ScopeContext) (string, string) {
 	if b.contexts == nil {
 		b.contexts = map[string]bool{}
 	}
-	refs := make([]string, 2)
-	for i, input := range []map[string]any{resource, scope} {
-		owner := "resource"
-		if i == 1 {
-			owner = "scope"
-		}
-		id, ok := input["id"].(duckdb.UUID)
-		if !ok {
-			return "", "", fmt.Errorf("invalid native %s identity", owner)
-		}
-		key := uuid.UUID(id).String()
-		refs[i] = owner + ":" + key
-		if b.contexts[refs[i]] {
-			continue
-		}
-		o := Object{Ref: refs[i], Owner: owner, RecordKey: key}
-		if err := o.AddNative("attributes", input["attributes"].([]byte)); err != nil {
-			return "", "", err
-		}
-		if owner == "resource" {
-			name, namespace := digest("missing"), digest("string", "")
-			for _, entry := range o.Entries {
-				if len(entry.Path) != 2 {
+	resKey := uuid.UUID(res.ID).String()
+	resRef := "resource:" + resKey
+	if !b.contexts[resRef] {
+		entries := make([]Entry, len(res.Entries), len(res.Entries)+1)
+		copy(entries, res.Entries)
+		o := Object{Ref: resRef, Owner: "resource", RecordKey: resKey, Entries: entries}
+		name, namespace := missingDigest, emptyStringDigest
+		for _, entry := range res.Entries {
+			var attrKey string
+			if entry.PathLen == 2 && entry.Path0 == "attributes" {
+				attrKey = entry.Path1
+			} else if entry.PathLen == 0 && len(entry.Path) == 2 && entry.Path[0] == "attributes" {
+				s, ok := entry.Path[1].(string)
+				if !ok {
 					continue
 				}
-				switch entry.Path[1] {
-				case "service.name":
-					name = entry.NativeIdentity
-				case "service.namespace":
-					namespace = entry.NativeIdentity
-				}
+				attrKey = s
+			} else {
+				continue
 			}
-			b.services = append(b.services, serviceResource{key, digest(name, namespace), input["attributes"].([]byte)})
+			switch attrKey {
+			case "service.name":
+				name = entryValueIdentity(entry)
+			case "service.namespace":
+				namespace = entryValueIdentity(entry)
+			}
 		}
-		fields := map[string]any{"schemaUrl": input["schema_url"]}
-		if owner == "scope" {
-			fields["name"] = input["name"]
-			fields["version"] = input["version"]
-		}
-		if err := o.AddStrings(fields); err != nil {
-			return "", "", err
-		}
+		b.services = append(b.services, serviceResource{resKey, digest(name, namespace), res.Attributes})
+		o.AddStringField("schemaUrl", res.SchemaURL)
 		b.addStream(o)
-		b.contexts[refs[i]] = true
+		b.contexts[resRef] = true
 	}
-	return refs[0], refs[1], nil
+
+	scopeKey := uuid.UUID(scope.ID).String()
+	scopeRef := "scope:" + scopeKey
+	if !b.contexts[scopeRef] {
+		entries := make([]Entry, len(scope.Entries), len(scope.Entries)+3)
+		copy(entries, scope.Entries)
+		o := Object{Ref: scopeRef, Owner: "scope", RecordKey: scopeKey, Entries: entries}
+		o.AddStringField("name", scope.Name)
+		o.AddStringField("schemaUrl", scope.SchemaURL)
+		o.AddStringField("version", scope.Version)
+		b.addStream(o)
+		b.contexts[scopeRef] = true
+	}
+	return resRef, scopeRef
 }
 
 func (b *Batch) Add(o Object) { o.NewOwner = true; b.addStream(o) }
@@ -124,45 +114,4 @@ func (b *Batch) Write(ctx context.Context, conn driver.Conn) error {
 		return err
 	}
 	return b.writeServices(ctx, conn)
-}
-
-func (b *Batch) Metric(id duckdb.UUID, metadata []byte, resource, scope map[string]any, name, description, unit string) error {
-	root := uuid.UUID(id).String()
-	r, s, err := b.Contexts(resource, scope)
-	if err != nil {
-		return err
-	}
-	o := Object{Ref: "metric:metric:" + root, Signal: "metric", Owner: "metric", RootKey: root, RecordKey: root, ResourceRef: r, ScopeRef: s}
-	if err := o.AddNative("metadata", metadata); err != nil {
-		return err
-	}
-	if err := o.AddStrings(map[string]any{"name": name, "description": description, "unit": unit}); err != nil {
-		return err
-	}
-	b.addStream(o)
-	return nil
-}
-
-func (b *Batch) Datapoint(metric, point duckdb.UUID, attrs []byte, resource, scope map[string]any) error {
-	root, key := uuid.UUID(metric).String(), uuid.UUID(point).String()
-	r, s, err := b.Contexts(resource, scope)
-	if err != nil {
-		return err
-	}
-	o := Object{Ref: "metric:datapoint:" + key, Signal: "metric", Owner: "datapoint", RootKey: root, RecordKey: key, ParentRef: "metric:metric:" + root, ResourceRef: r, ScopeRef: s}
-	if err := o.AddNative("attributes", attrs); err != nil {
-		return err
-	}
-	b.Add(o)
-	return nil
-}
-
-func (b *Batch) Exemplar(metric, point, exemplar duckdb.UUID, attrs []byte) error {
-	root, key := uuid.UUID(metric).String(), uuid.UUID(exemplar).String()
-	o := Object{Ref: "metric:exemplar:" + key, Signal: "metric", Owner: "exemplar", RootKey: root, RecordKey: key, ParentRef: "metric:datapoint:" + uuid.UUID(point).String()}
-	if err := o.AddNative("attributes", attrs); err != nil {
-		return err
-	}
-	b.Add(o)
-	return nil
 }

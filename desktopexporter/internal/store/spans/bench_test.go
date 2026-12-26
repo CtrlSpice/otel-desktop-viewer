@@ -89,10 +89,16 @@ func BenchmarkIngestBatch(b *testing.B) {
 				b.StartTimer()
 
 				start := time.Now()
-				err = s.WithConn(func(conn driver.Conn) error {
-					_, ingestErr := spans.IngestReport(ctx, conn, sealed)
-					return ingestErr
-				})
+				prepared, err := spans.Prepare(ctx, sealed)
+				var lockElapsed time.Duration
+				if err == nil {
+					lockStart := time.Now()
+					err = s.WithConn(func(conn driver.Conn) error {
+						_, ingestErr := spans.IngestPrepared(ctx, conn, prepared)
+						return ingestErr
+					})
+					lockElapsed = time.Since(lockStart)
+				}
 				elapsed := time.Since(start)
 
 				b.StopTimer()
@@ -100,6 +106,7 @@ func BenchmarkIngestBatch(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.ReportMetric(float64(elapsed.Milliseconds()), "ms/batch")
+				b.ReportMetric(float64(lockElapsed.Milliseconds()), "lock-ms/batch")
 				s.Close()
 				b.StartTimer()
 			}

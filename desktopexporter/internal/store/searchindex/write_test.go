@@ -5,10 +5,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,15 +29,18 @@ func referenceDigest(parts ...string) string {
 func referenceOwnerFingerprint(o Object) string {
 	identities := make([]string, 0, len(o.Entries))
 	for _, e := range o.Entries {
-		b, _ := json.Marshal(e.Path)
+		pathSlice := e.Path
+		switch e.PathLen {
+		case 1:
+			pathSlice = []any{e.Path0}
+		case 2:
+			pathSlice = []any{e.Path0, e.Path1}
+		}
+		b, _ := json.Marshal(pathSlice)
 		pkey := referenceDigest(o.Owner, string(b), e.Kind)
 		vkey := e.NativeIdentity
 		if vkey == "" {
-			val := ""
-			if e.NativeText != nil {
-				val = *e.NativeText
-			}
-			vkey = referenceDigest(e.Kind, val)
+			vkey = referenceDigest(e.Kind, e.Text)
 		}
 		identities = append(identities, pkey+vkey)
 	}
@@ -62,6 +68,15 @@ func TestDigestParity(t *testing.T) {
 	}
 	for i, parts := range cases {
 		require.Equal(t, referenceDigest(parts...), digest(parts...), "case %d", i)
+	}
+	require.Equal(t, referenceDigest("empty"), EmptyDigest)
+	require.Equal(t, referenceDigest("bool", "true"), BoolDigest(true))
+	require.Equal(t, referenceDigest("bool", "false"), BoolDigest(false))
+	require.Equal(t, BoolDigest(true), Digest("bool", "true"))
+	require.Equal(t, BoolDigest(false), Digest("bool", "false"))
+	for _, v := range []float64{0, math.Copysign(0, -1), 1.5, -42.25, math.Inf(1), math.Inf(-1), math.NaN(), math.Float64frombits(0x7ff8000000000042), math.MaxFloat64, math.SmallestNonzeroFloat64} {
+		want := referenceDigest("double", strconv.FormatUint(math.Float64bits(util.CanonicalDouble(v)), 16))
+		require.Equal(t, want, DoubleDigest(v), "DoubleDigest(%v)", v)
 	}
 }
 
@@ -117,7 +132,6 @@ func TestJSONTextParity(t *testing.T) {
 
 func TestOwnerFingerprintParity(t *testing.T) {
 	t.Parallel()
-	strPtr := func(s string) *string { return &s }
 
 	small := Object{
 		Ref:         "log:log:1",
@@ -128,7 +142,7 @@ func TestOwnerFingerprintParity(t *testing.T) {
 		ResourceRef: "resource:r1",
 		ScopeRef:    "scope:s1",
 		Entries: []Entry{
-			{Path: []any{"body"}, Kind: "string", NativeText: strPtr("ok")},
+			{Path0: "body", PathLen: 1, Kind: "string", Text: "ok"},
 		},
 	}
 	empty := Object{
@@ -149,12 +163,13 @@ func TestOwnerFingerprintParity(t *testing.T) {
 		ResourceRef: "resource:r1",
 		ScopeRef:    "scope:s1",
 		Entries: []Entry{
-			{Path: []any{"attributes", "z.key"}, Kind: "string", NativeText: strPtr("v1"), NativeIdentity: referenceDigest("string", "v1"), Attribute: true, KeyText: "z.key"},
-			{Path: []any{"attributes", "a<b&c>d"}, Kind: "string", NativeText: strPtr("v2"), NativeIdentity: referenceDigest("string", "v2"), Attribute: true, KeyText: "a<b&c>d"},
-			{Path: []any{"attributes", "sep\u2028\u2029"}, Kind: "int64", NativeText: strPtr("42"), NativeIdentity: referenceDigest("int64", "42"), Attribute: true, KeyText: "sep\u2028\u2029"},
-			{Path: []any{"attributes", "nested", uint32(0)}, Kind: "bool", NativeText: strPtr("true"), NativeIdentity: referenceDigest("bool", "true"), Attribute: true},
-			{Path: []any{"attributes", "dup"}, Kind: "string", NativeText: strPtr("b"), NativeIdentity: referenceDigest("string", "b"), Attribute: true, KeyText: "dup"},
-			{Path: []any{"attributes", "dup"}, Kind: "string", NativeText: strPtr("a"), NativeIdentity: referenceDigest("string", "a"), Attribute: true, KeyText: "dup"},
+			{Path0: "attributes", Path1: "z.key", PathLen: 2, Kind: "string", Text: "v1", NativeIdentity: referenceDigest("string", "v1"), Attribute: true, KeyText: "z.key"},
+			{Path0: "attributes", Path1: "a<b&c>d", PathLen: 2, Kind: "string", Text: "v2", NativeIdentity: referenceDigest("string", "v2"), Attribute: true, KeyText: "a<b&c>d"},
+			{Path0: "attributes", Path1: "sep\u2028\u2029", PathLen: 2, Kind: "int64", Text: "42", NativeIdentity: referenceDigest("int64", "42"), Attribute: true, KeyText: "sep\u2028\u2029"},
+			{Path0: "attributes", Path1: "", PathLen: 2, Kind: "string", Text: "empty-key", Attribute: true, KeyText: ""},
+			{Path: []any{"attributes", "nested", uint32(0)}, Kind: "bool", Text: "true", NativeIdentity: referenceDigest("bool", "true"), Attribute: true},
+			{Path: []any{"attributes", "dup"}, Kind: "string", Text: "b", NativeIdentity: referenceDigest("string", "b"), Attribute: true, KeyText: "dup"},
+			{Path: []any{"attributes", "dup"}, Kind: "string", Text: "a", NativeIdentity: referenceDigest("string", "a"), Attribute: true, KeyText: "dup"},
 		},
 	}
 	require.NoError(t, large.AddStrings(map[string]any{

@@ -138,7 +138,7 @@ func TestMultiChunkFreshImportReimportDeleteAndClearOrphans(t *testing.T) {
 	assert.Equal(t, 2, out755.WrittenRecords)
 	assert.Equal(t, totalCases, out755.WrittenResults)
 
-	// Add a second smaller run with a BisectingWrite split (>512 valid results plus 1 bad NaN score in middle).
+	// Add a second smaller run with >512 valid results plus 1 bad NaN score in the middle.
 	const splitTotal = 520
 	badScore := math.NaN()
 	splitResults := make([]evals.ResultInput, splitTotal+1)

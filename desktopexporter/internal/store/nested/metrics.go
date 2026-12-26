@@ -8,12 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
+	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/duckdb/duckdb-go/v2"
@@ -25,6 +24,46 @@ import (
 const pointFlushBatchSize = 16384
 
 var ErrUnsupportedMetricType = errors.New("unsupported metric type")
+
+type preparedExemplar struct {
+	id         duckdb.UUID
+	filtered   []byte
+	entryStart int
+	entryEnd   int
+}
+
+type preparedPoint struct {
+	id           duckdb.UUID
+	attributes   []byte
+	attributeKey string
+	entryStart   int
+	entryEnd     int
+	exemplars    []preparedExemplar
+}
+
+type preparedMetric struct {
+	metric      pmetric.Metric
+	id          duckdb.UUID
+	recordID    duckdb.UUID
+	resIdx      int
+	scopeIdx    int
+	temporality int32
+	monotonic   bool
+	metadata    []byte
+	points      []preparedPoint
+}
+
+// PreparedMetrics holds a validated, pre-encoded metrics batch ready to be
+// committed inside a single DuckDB transaction.
+type PreparedMetrics struct {
+	sealed      bool
+	consumed    bool
+	resources   []ingest.PreparedResource
+	scopes      []ingest.PreparedScope
+	metrics     []preparedMetric
+	catalogue   searchindex.Batch
+	preRejected map[int]error
+}
 
 func stableID(parts ...string) duckdb.UUID {
 	h := sha256.New()
@@ -40,6 +79,10 @@ func stableID(parts ...string) duckdb.UUID {
 }
 
 func MetricIdentity(m pmetric.Metric, r, s map[string]any) (duckdb.UUID, int32, bool) {
+	return metricIdentity(m, r["payload_id"].(duckdb.UUID), s["id"].(duckdb.UUID))
+}
+
+func metricIdentity(m pmetric.Metric, resourcePayloadID, scopeID duckdb.UUID) (duckdb.UUID, int32, bool) {
 	var temporality int32
 	var monotonic bool
 	switch m.Type() {
@@ -51,155 +94,402 @@ func MetricIdentity(m pmetric.Metric, r, s map[string]any) (duckdb.UUID, int32, 
 	case pmetric.MetricTypeExponentialHistogram:
 		temporality = int32(m.ExponentialHistogram().AggregationTemporality())
 	}
-	id := stableID(ingest.FormatUUID(r["payload_id"].(duckdb.UUID)), ingest.FormatUUID(s["id"].(duckdb.UUID)), m.Name(), m.Unit(), m.Type().String(), strconv.FormatInt(int64(temporality), 10), strconv.FormatBool(monotonic))
+	id := stableID(
+		ingest.FormatUUID(resourcePayloadID),
+		ingest.FormatUUID(scopeID),
+		m.Name(),
+		m.Unit(),
+		m.Type().String(),
+		strconv.FormatInt(int64(temporality), 10),
+		strconv.FormatBool(monotonic),
+	)
 	return id, temporality, monotonic
 }
 
-func IngestMetrics(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (ingest.Rejected, error) {
+func isSupportedMetricType(t pmetric.MetricType) bool {
+	switch t {
+	case pmetric.MetricTypeGauge, pmetric.MetricTypeSum, pmetric.MetricTypeHistogram, pmetric.MetricTypeExponentialHistogram:
+		return true
+	default:
+		return false
+	}
+}
+
+func rejectMetric(preRejected map[int]error, ordinal int, metric pmetric.Metric, fallback error) {
+	if !isSupportedMetricType(metric.Type()) {
+		preRejected[ordinal] = fmt.Errorf("%w: %s", ErrUnsupportedMetricType, metric.Type())
+		return
+	}
+	preRejected[ordinal] = fallback
+}
+
+func preparePoint(ctx context.Context, attrs pcommon.Map, exemplars pmetric.ExemplarSlice, dst []searchindex.Entry) (preparedPoint, []searchindex.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return preparedPoint{}, nil, err
+	}
+	entryStart := len(dst)
+	raw, attrKey, dst, err := ingest.EncodeDatapointAttributes(attrs, dst)
+	if err != nil {
+		return preparedPoint{}, nil, err
+	}
+	entryEnd := len(dst)
+	var preparedExemplars []preparedExemplar
+	if exLen := exemplars.Len(); exLen > 0 {
+		preparedExemplars = make([]preparedExemplar, 0, exLen)
+		for _, ex := range exemplars.All() {
+			exStart := len(dst)
+			filtered, nextDst, err := ingest.EncodeAttributes("attributes", ex.FilteredAttributes(), dst)
+			if err != nil {
+				return preparedPoint{}, nil, err
+			}
+			dst = nextDst
+			preparedExemplars = append(preparedExemplars, preparedExemplar{
+				id:         duckdb.UUID(uuid.New()),
+				filtered:   filtered,
+				entryStart: exStart,
+				entryEnd:   len(dst),
+			})
+		}
+	}
+	return preparedPoint{
+		id:           duckdb.UUID(uuid.New()),
+		attributes:   raw,
+		attributeKey: attrKey,
+		entryStart:   entryStart,
+		entryEnd:     entryEnd,
+		exemplars:    preparedExemplars,
+	}, dst, nil
+}
+
+func prepareMetricPoints(ctx context.Context, metric pmetric.Metric, dst []searchindex.Entry) ([]preparedPoint, []searchindex.Entry, error) {
+	switch metric.Type() {
+	case pmetric.MetricTypeGauge:
+		dps := metric.Gauge().DataPoints()
+		points := make([]preparedPoint, 0, dps.Len())
+		for _, dp := range dps.All() {
+			pt, nextDst, err := preparePoint(ctx, dp.Attributes(), dp.Exemplars(), dst)
+			if err != nil {
+				return nil, nil, err
+			}
+			dst = nextDst
+			points = append(points, pt)
+		}
+		return points, dst, nil
+	case pmetric.MetricTypeSum:
+		dps := metric.Sum().DataPoints()
+		points := make([]preparedPoint, 0, dps.Len())
+		for _, dp := range dps.All() {
+			pt, nextDst, err := preparePoint(ctx, dp.Attributes(), dp.Exemplars(), dst)
+			if err != nil {
+				return nil, nil, err
+			}
+			dst = nextDst
+			points = append(points, pt)
+		}
+		return points, dst, nil
+	case pmetric.MetricTypeHistogram:
+		dps := metric.Histogram().DataPoints()
+		points := make([]preparedPoint, 0, dps.Len())
+		for _, dp := range dps.All() {
+			pt, nextDst, err := preparePoint(ctx, dp.Attributes(), dp.Exemplars(), dst)
+			if err != nil {
+				return nil, nil, err
+			}
+			dst = nextDst
+			points = append(points, pt)
+		}
+		return points, dst, nil
+	case pmetric.MetricTypeExponentialHistogram:
+		dps := metric.ExponentialHistogram().DataPoints()
+		points := make([]preparedPoint, 0, dps.Len())
+		for _, dp := range dps.All() {
+			pt, nextDst, err := preparePoint(ctx, dp.Attributes(), dp.Exemplars(), dst)
+			if err != nil {
+				return nil, nil, err
+			}
+			dst = nextDst
+			points = append(points, pt)
+		}
+		return points, dst, nil
+	default:
+		return nil, nil, fmt.Errorf("%w: %s", ErrUnsupportedMetricType, metric.Type())
+	}
+}
+
+// PrepareMetrics validates, encodes, and catalogues sealed metrics outside
+// DuckDB's write lock. Any per-metric encoding or validation failure rejects
+// only that metric ordinal without touching sibling metrics.
+func PrepareMetrics(ctx context.Context, sealed redaction.RedactedMetrics) (*PreparedMetrics, error) {
 	m, err := sealed.Metrics()
 	if err != nil {
-		return ingest.Rejected{}, err
+		return nil, err
 	}
-	count := 0
-	skip := map[int]error{}
-	for _, r := range m.ResourceMetrics().All() {
-		for _, s := range r.ScopeMetrics().All() {
-			for _, metric := range s.Metrics().All() {
-				switch metric.Type() {
-				case pmetric.MetricTypeGauge, pmetric.MetricTypeSum, pmetric.MetricTypeHistogram, pmetric.MetricTypeExponentialHistogram:
-				default:
-					skip[count] = fmt.Errorf("%w: %s", ErrUnsupportedMetricType, metric.Type())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	prepared := &PreparedMetrics{
+		sealed:      true,
+		preRejected: map[int]error{},
+	}
+	var metricEntries []searchindex.Entry
+	ordinal := 0
+
+	for _, rm := range m.ResourceMetrics().All() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		res, resErr := ingest.EncodeResource(rm.Resource(), rm.SchemaUrl())
+		if resErr != nil {
+			for _, sm := range rm.ScopeMetrics().All() {
+				for _, metric := range sm.Metrics().All() {
+					rejectMetric(prepared.preRejected, ordinal, metric, resErr)
+					ordinal++
 				}
-				count++
+			}
+			continue
+		}
+		resAdded := false
+		resIdx := -1
+
+		for _, sm := range rm.ScopeMetrics().All() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			scope, scopeErr := ingest.EncodeScope(sm.Scope(), sm.SchemaUrl())
+			if scopeErr != nil {
+				for _, metric := range sm.Metrics().All() {
+					rejectMetric(prepared.preRejected, ordinal, metric, scopeErr)
+					ordinal++
+				}
+				continue
+			}
+			scopeAdded := false
+			scopeIdx := -1
+
+			for _, metric := range sm.Metrics().All() {
+				current := ordinal
+				ordinal++
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if !isSupportedMetricType(metric.Type()) {
+					prepared.preRejected[current] = fmt.Errorf("%w: %s", ErrUnsupportedMetricType, metric.Type())
+					continue
+				}
+				if !utf8.ValidString(metric.Name()) {
+					prepared.preRejected[current] = fmt.Errorf("%w in metric name", ingest.ErrInvalidUTF8)
+					continue
+				}
+				if !utf8.ValidString(metric.Description()) {
+					prepared.preRejected[current] = fmt.Errorf("%w in metric description", ingest.ErrInvalidUTF8)
+					continue
+				}
+				if !utf8.ValidString(metric.Unit()) {
+					prepared.preRejected[current] = fmt.Errorf("%w in metric unit", ingest.ErrInvalidUTF8)
+					continue
+				}
+
+				clear(metricEntries)
+				metricEntries = metricEntries[:0]
+
+				metadata, nextEntries, err := ingest.EncodeAttributes("metadata", metric.Metadata(), metricEntries)
+				if err != nil {
+					prepared.preRejected[current] = err
+					continue
+				}
+				metricEntries = nextEntries
+				metaEnd := len(metricEntries)
+
+				points, nextEntries, err := prepareMetricPoints(ctx, metric, metricEntries)
+				if err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, ctxErr
+					}
+					prepared.preRejected[current] = err
+					continue
+				}
+				metricEntries = nextEntries
+
+				if !resAdded {
+					resIdx = len(prepared.resources)
+					prepared.resources = append(prepared.resources, res)
+					resAdded = true
+				}
+				if !scopeAdded {
+					scopeIdx = len(prepared.scopes)
+					prepared.scopes = append(prepared.scopes, scope)
+					scopeAdded = true
+				}
+
+				id, temporality, mono := metricIdentity(metric, res.PayloadID, scope.ID)
+				recordID := duckdb.UUID(uuid.New())
+				prepared.metrics = append(prepared.metrics, preparedMetric{
+					metric:      metric,
+					id:          id,
+					recordID:    recordID,
+					resIdx:      resIdx,
+					scopeIdx:    scopeIdx,
+					temporality: temporality,
+					monotonic:   mono,
+					metadata:    metadata,
+					points:      points,
+				})
+
+				resCtx := prepared.resources[resIdx].SearchContext
+				scopeCtx := prepared.scopes[scopeIdx].SearchContext
+				for i := range points {
+					pt := &points[i]
+					for j := range pt.exemplars {
+						ex := &pt.exemplars[j]
+						catalogueExemplar(&prepared.catalogue, id, pt.id, ex.id, metricEntries[ex.entryStart:ex.entryEnd])
+					}
+					cataloguePoint(&prepared.catalogue, id, recordID, pt.id, metricEntries[pt.entryStart:pt.entryEnd], resCtx, scopeCtx)
+				}
+				catalogueMetric(&prepared.catalogue, id, recordID, metricEntries[:metaEnd], resCtx, scopeCtx, metric.Name(), metric.Description(), metric.Unit())
+				clear(metricEntries)
+				metricEntries = metricEntries[:0]
 			}
 		}
 	}
-	return ingest.BisectingWrite(ctx, count, skip, func(lo, hi int) error {
-		return ingest.InTransaction(ctx, conn, func() (err error) {
-			a := metricAppender(ctx, conn)
-			defer a.Discard()
-			p := pointAppender(ctx, conn)
-			defer p.Discard()
-			ex := exemplarAppender(ctx, conn)
-			defer ex.Discard()
-			var catalogue searchindex.Batch
-			ordinal := 0
-			for _, rm := range m.ResourceMetrics().All() {
-				resource, err := ingest.ResourceInput(rm.Resource(), rm.SchemaUrl())
-				if err != nil {
+
+	return prepared, nil
+}
+
+// IngestPreparedMetrics writes a pre-staged metrics batch in a single DuckDB
+// transaction. Each PreparedMetrics may only be consumed once.
+func IngestPreparedMetrics(ctx context.Context, conn driver.Conn, prepared *PreparedMetrics) (rejected ingest.Rejected, err error) {
+	if prepared == nil || !prepared.sealed {
+		return ingest.Rejected{}, redaction.ErrUnsealedPayload
+	}
+	if prepared.consumed {
+		return ingest.Rejected{}, errors.New("IngestPreparedMetrics: prepared batch already consumed")
+	}
+	prepared.consumed = true
+	defer func() {
+		err = ingest.InterruptedContextError(ctx, err)
+		if rejected.Count() == 0 {
+			rejected = ingest.Rejected{}
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return ingest.Rejected{}, err
+	}
+
+	rejected = ingest.NewRejected(prepared.preRejected)
+	if len(prepared.metrics) == 0 {
+		return rejected, nil
+	}
+
+	txErr := ingest.InTransaction(ctx, conn, func() error {
+		a := metricAppender(ctx, conn)
+		defer a.Discard()
+		p := pointAppender(ctx, conn)
+		defer p.Discard()
+		ex := exemplarAppender(ctx, conn)
+		defer ex.Discard()
+
+		lastResIdx, lastScopeIdx := -1, -1
+		for i := range prepared.metrics {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pm := &prepared.metrics[i]
+			res := &prepared.resources[pm.resIdx]
+			scope := &prepared.scopes[pm.scopeIdx]
+			if pm.resIdx != lastResIdx || pm.scopeIdx != lastScopeIdx {
+				a.SetContext(res.AppenderMap(), scope.AppenderMap())
+				lastResIdx, lastScopeIdx = pm.resIdx, pm.scopeIdx
+			}
+
+			b := a.Builder()
+			b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(pm.id))
+			b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(res.ID))
+			b.Field(2).(*array.StringBuilder).Append(ingest.FormatUUID(res.PayloadID))
+			b.Field(3).(*array.StringBuilder).Append(ingest.FormatUUID(scope.ID))
+			b.Field(4).(*array.StringBuilder).Append(pm.metric.Name())
+			b.Field(5).(*array.StringBuilder).Append(pm.metric.Description())
+			b.Field(6).(*array.StringBuilder).Append(pm.metric.Unit())
+			b.Field(7).(*array.BinaryBuilder).Append(pm.metadata)
+			b.Field(8).(*array.StringBuilder).Append(pm.metric.Type().String())
+			b.Field(9).(*array.Int32Builder).Append(pm.temporality)
+			b.Field(10).(*array.BooleanBuilder).Append(pm.monotonic)
+			b.Field(11).(*array.StringBuilder).Append(res.ServiceName)
+			b.Field(14).(*array.StringBuilder).Append(ingest.FormatUUID(pm.recordID))
+			a.FinishParent()
+			if a.Len() >= pointFlushBatchSize {
+				if err := a.Flush(); err != nil {
 					return err
 				}
-				resourceID := resource["id"].(duckdb.UUID)
-				service := ""
-				if v, ok := util.LastValue(rm.Resource().Attributes(), "service.name"); ok {
-					service = v.AsString()
-				}
-				for _, sm := range rm.ScopeMetrics().All() {
-					scope, err := ingest.ScopeInput(sm.Scope(), sm.SchemaUrl())
-					if err != nil {
+			}
+
+			writer := &pointWriter{
+				record:     pm.recordID,
+				metric:     pm.id,
+				resourceID: res.ID,
+				points:     p,
+				exemplars:  ex,
+			}
+			switch pm.metric.Type() {
+			case pmetric.MetricTypeGauge:
+				dps := pm.metric.Gauge().DataPoints()
+				for j := 0; j < dps.Len(); j++ {
+					if err := writer.number(dps.At(j), &pm.points[j]); err != nil {
 						return err
 					}
-					a.SetContext(resource, scope)
-					for _, metric := range sm.Metrics().All() {
-						current := ordinal
-						ordinal++
-						if _, bad := skip[current]; bad || current < lo || current >= hi {
-							continue
-						}
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						id, temporality, mono := MetricIdentity(metric, resource, scope)
-						metadata, err := ingest.AttributeBytes(metric.Metadata())
-						if err != nil {
-							return err
-						}
-						b := a.Builder()
-						b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(id))
-						b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(resourceID))
-						b.Field(2).(*array.StringBuilder).Append(ingest.FormatUUID(resource["payload_id"].(duckdb.UUID)))
-						b.Field(3).(*array.StringBuilder).Append(ingest.FormatUUID(scope["id"].(duckdb.UUID)))
-						for i, v := range []string{metric.Name(), metric.Description(), metric.Unit()} {
-							b.Field(i + 4).(*array.StringBuilder).Append(v)
-						}
-						b.Field(7).(*array.BinaryBuilder).Append(metadata)
-						b.Field(8).(*array.StringBuilder).Append(metric.Type().String())
-						b.Field(9).(*array.Int32Builder).Append(temporality)
-						b.Field(10).(*array.BooleanBuilder).Append(mono)
-						b.Field(11).(*array.StringBuilder).Append(service)
-						recordID := duckdb.UUID(uuid.New())
-						b.Field(14).(*array.StringBuilder).Append(ingest.FormatUUID(recordID))
-						a.FinishParent()
-						if a.Len() >= pointFlushBatchSize {
-							if err := a.Flush(); err != nil {
-								return err
-							}
-						}
-
-						writer := &pointWriter{
-							record:     recordID,
-							metric:     id,
-							resourceID: resourceID,
-							points:     p,
-							exemplars:  ex,
-							resource:   resource,
-							scope:      scope,
-							catalogue:  &catalogue,
-						}
-						switch metric.Type() {
-						case pmetric.MetricTypeGauge:
-							for _, dp := range metric.Gauge().DataPoints().All() {
-								if err := writer.number(dp); err != nil {
-									return err
-								}
-							}
-						case pmetric.MetricTypeSum:
-							for _, dp := range metric.Sum().DataPoints().All() {
-								if err := writer.number(dp); err != nil {
-									return err
-								}
-							}
-						case pmetric.MetricTypeHistogram:
-							for _, dp := range metric.Histogram().DataPoints().All() {
-								if err := writer.histogram(dp); err != nil {
-									return err
-								}
-							}
-						case pmetric.MetricTypeExponentialHistogram:
-							for _, dp := range metric.ExponentialHistogram().DataPoints().All() {
-								if err := writer.exponential(dp); err != nil {
-									return err
-								}
-							}
-						}
-						if err := catalogueMetric(&catalogue, id, recordID, metadata, resource, scope, metric.Name(), metric.Description(), metric.Unit()); err != nil {
-							return err
-						}
+				}
+			case pmetric.MetricTypeSum:
+				dps := pm.metric.Sum().DataPoints()
+				for j := 0; j < dps.Len(); j++ {
+					if err := writer.number(dps.At(j), &pm.points[j]); err != nil {
+						return err
+					}
+				}
+			case pmetric.MetricTypeHistogram:
+				dps := pm.metric.Histogram().DataPoints()
+				for j := 0; j < dps.Len(); j++ {
+					if err := writer.histogram(dps.At(j), &pm.points[j]); err != nil {
+						return err
+					}
+				}
+			case pmetric.MetricTypeExponentialHistogram:
+				dps := pm.metric.ExponentialHistogram().DataPoints()
+				for j := 0; j < dps.Len(); j++ {
+					if err := writer.exponential(dps.At(j), &pm.points[j]); err != nil {
+						return err
 					}
 				}
 			}
-			if err := a.Close(); err != nil {
-				return err
-			}
-			if err := p.Close(); err != nil {
-				return err
-			}
-			if err := ex.Close(); err != nil {
-				return err
-			}
-			if err := catalogue.Write(ctx, conn); err != nil {
-				return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
-			}
-			return nil
-		})
+		}
+		if err := a.Close(); err != nil {
+			return err
+		}
+		if err := p.Close(); err != nil {
+			return err
+		}
+		if err := ex.Close(); err != nil {
+			return err
+		}
+		return prepared.catalogue.Write(ctx, conn)
 	})
+	if txErr != nil {
+		return ingest.Rejected{}, txErr
+	}
+	return rejected, nil
+}
+
+// IngestMetrics prepares and writes a sealed metrics batch on conn.
+func IngestMetrics(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (ingest.Rejected, error) {
+	prepared, err := PrepareMetrics(ctx, sealed)
+	if err != nil {
+		return ingest.Rejected{}, err
+	}
+	return IngestPreparedMetrics(ctx, conn, prepared)
 }
 
 type pointWriter struct {
 	record, metric, resourceID duckdb.UUID
 	points, exemplars          *arrowingest.Appender
-	resource, scope            map[string]any
-	catalogue                  *searchindex.Batch
 	ordinal                    uint32
 }
 
@@ -222,8 +512,7 @@ func (w *pointWriter) listU64(i int, v []uint64) {
 	b.ValueBuilder().(*array.Uint64Builder).AppendValues(v, nil)
 }
 
-func (w *pointWriter) prefix(t, start pcommon.Timestamp, flags pmetric.DataPointFlags) duckdb.UUID {
-	id := duckdb.UUID(uuid.New())
+func (w *pointWriter) prefix(id duckdb.UUID, t, start pcommon.Timestamp, flags pmetric.DataPointFlags) {
 	b := w.pb()
 	b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(id))
 	b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(w.record))
@@ -234,26 +523,13 @@ func (w *pointWriter) prefix(t, start pcommon.Timestamp, flags pmetric.DataPoint
 	w.u64(5, uint64(t))
 	w.u64(6, uint64(start))
 	w.u32(7, uint32(flags))
-	return id
 }
 
-func (w *pointWriter) suffix(id duckdb.UUID, attrs pcommon.Map, exemplars pmetric.ExemplarSlice) error {
-	raw, err := ingest.AttributeBytes(attrs)
-	if err != nil {
-		return err
-	}
+func (w *pointWriter) suffix(pt *preparedPoint, exemplars pmetric.ExemplarSlice) error {
 	b := w.pb()
-	b.Field(24).(*array.BinaryBuilder).Append(raw)
-	ids, err := ingest.AttributeIdentities(attrs)
-	if err != nil {
-		return err
-	}
-	parts := make([]string, len(ids))
-	for i, aid := range ids {
-		parts[i] = ingest.FormatUUID(aid)
-	}
-	b.Field(25).(*array.StringBuilder).Append(strings.Join(parts, ","))
-	w.u32(26, uint32(exemplars.Len()))
+	b.Field(24).(*array.BinaryBuilder).Append(pt.attributes)
+	b.Field(25).(*array.StringBuilder).Append(pt.attributeKey)
+	w.u32(26, uint32(len(pt.exemplars)))
 	w.points.FinishRow()
 	if w.points.Len() >= pointFlushBatchSize {
 		if err := w.points.Flush(); err != nil {
@@ -262,14 +538,13 @@ func (w *pointWriter) suffix(id duckdb.UUID, attrs pcommon.Map, exemplars pmetri
 	}
 
 	eb := w.exemplars.Builder()
-	var exOrdinal uint32
-	for _, ex := range exemplars.All() {
-		eid := duckdb.UUID(uuid.New())
-		eb.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(eid))
-		eb.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(id))
+	for exOrdinal := 0; exOrdinal < len(pt.exemplars); exOrdinal++ {
+		ex := exemplars.At(exOrdinal)
+		pex := &pt.exemplars[exOrdinal]
+		eb.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(pex.id))
+		eb.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(pt.id))
 		eb.Field(2).(*array.StringBuilder).Append(ingest.FormatUUID(w.metric))
-		eb.Field(3).(*array.Uint32Builder).Append(exOrdinal)
-		exOrdinal++
+		eb.Field(3).(*array.Uint32Builder).Append(uint32(exOrdinal))
 		eb.Field(4).(*array.Uint64Builder).Append(uint64(ex.Timestamp()))
 		switch ex.ValueType() {
 		case pmetric.ExemplarValueTypeDouble:
@@ -292,26 +567,19 @@ func (w *pointWriter) suffix(id duckdb.UUID, attrs pcommon.Map, exemplars pmetri
 		} else {
 			eb.Field(8).(*array.Uint64Builder).Append(binary.BigEndian.Uint64(sid[:]))
 		}
-		filtered, err := ingest.AttributeBytes(ex.FilteredAttributes())
-		if err != nil {
-			return err
-		}
-		eb.Field(9).(*array.BinaryBuilder).Append(filtered)
+		eb.Field(9).(*array.BinaryBuilder).Append(pex.filtered)
 		w.exemplars.FinishRow()
 		if w.exemplars.Len() >= pointFlushBatchSize {
 			if err := w.exemplars.Flush(); err != nil {
 				return err
 			}
 		}
-		if err := w.catalogue.Exemplar(w.metric, id, eid, filtered); err != nil {
-			return err
-		}
 	}
-	return cataloguePoint(w.catalogue, w.metric, w.record, id, raw, w.resource, w.scope)
+	return nil
 }
 
-func (w *pointWriter) number(dp pmetric.NumberDataPoint) error {
-	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
+func (w *pointWriter) number(dp pmetric.NumberDataPoint, pt *preparedPoint) error {
+	w.prefix(pt.id, dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
 	switch dp.ValueType() {
 	case pmetric.NumberDataPointValueTypeDouble:
 		w.f64(8, dp.DoubleValue())
@@ -327,11 +595,11 @@ func (w *pointWriter) number(dp pmetric.NumberDataPoint) error {
 	for i := 11; i < 24; i++ {
 		w.null(i)
 	}
-	return w.suffix(id, dp.Attributes(), dp.Exemplars())
+	return w.suffix(pt, dp.Exemplars())
 }
 
-func (w *pointWriter) histogram(dp pmetric.HistogramDataPoint) error {
-	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
+func (w *pointWriter) histogram(dp pmetric.HistogramDataPoint, pt *preparedPoint) error {
+	w.prefix(pt.id, dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
 	for i := 8; i < 11; i++ {
 		w.null(i)
 	}
@@ -346,11 +614,11 @@ func (w *pointWriter) histogram(dp pmetric.HistogramDataPoint) error {
 	for i := 17; i < 24; i++ {
 		w.null(i)
 	}
-	return w.suffix(id, dp.Attributes(), dp.Exemplars())
+	return w.suffix(pt, dp.Exemplars())
 }
 
-func (w *pointWriter) exponential(dp pmetric.ExponentialHistogramDataPoint) error {
-	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
+func (w *pointWriter) exponential(dp pmetric.ExponentialHistogramDataPoint, pt *preparedPoint) error {
+	w.prefix(pt.id, dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
 	for i := 8; i < 11; i++ {
 		w.null(i)
 	}
@@ -367,5 +635,5 @@ func (w *pointWriter) exponential(dp pmetric.ExponentialHistogramDataPoint) erro
 	w.listU64(21, dp.Positive().BucketCounts().AsRaw())
 	w.i32(22, dp.Negative().Offset())
 	w.listU64(23, dp.Negative().BucketCounts().AsRaw())
-	return w.suffix(id, dp.Attributes(), dp.Exemplars())
+	return w.suffix(pt, dp.Exemplars())
 }

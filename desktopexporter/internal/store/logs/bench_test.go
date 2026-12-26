@@ -101,6 +101,105 @@ func createMixedBodyLogsPdata(baseTime int64, n int) plog.Logs {
 	return ld
 }
 
+func benchLogs(logCount int) plog.Logs {
+	ld := plog.NewLogs()
+	const resources = 12
+
+	for r := range resources {
+		rl := ld.ResourceLogs().AppendEmpty()
+		res := rl.Resource().Attributes()
+		res.PutStr("service.name", fmt.Sprintf("svc-%d", r))
+		res.PutStr("service.version", "1.2.3")
+		res.PutStr("deployment.environment", "bench")
+		res.PutStr("host.name", fmt.Sprintf("host-%d", r))
+
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("bench.scope")
+		sl.Scope().SetVersion("1.0.0")
+
+		now := pcommon.NewTimestampFromTime(time.Now())
+		for i := r; i < logCount; i += resources {
+			rec := sl.LogRecords().AppendEmpty()
+			var tid [16]byte
+			var sid [8]byte
+			for b := range 8 {
+				sid[b] = byte(i >> (b * 8))
+				tid[b] = byte(i >> (b * 8))
+			}
+			rec.SetTraceID(tid)
+			rec.SetSpanID(sid)
+			rec.SetTimestamp(now + pcommon.Timestamp(i))
+			rec.SetObservedTimestamp(now + pcommon.Timestamp(i))
+			rec.SetSeverityText("INFO")
+			rec.SetSeverityNumber(plog.SeverityNumberInfo)
+			rec.SetEventName("http.request")
+			rec.Body().SetStr(fmt.Sprintf("GET /api/v1/resource %05d completed", i))
+
+			a := rec.Attributes()
+			a.PutStr("http.request.method", "GET")
+			a.PutInt("http.response.status_code", 200)
+			a.PutStr("url.path", "/api/v1/resource")
+			a.PutStr("url.scheme", "https")
+			a.PutStr("server.address", "example.internal")
+			a.PutInt("server.port", 8443)
+			a.PutStr("network.protocol.version", "1.1")
+			a.PutStr("user_agent.original", "bench/1.0")
+			a.PutBool("http.request.resend", false)
+			a.PutDouble("http.request.body.size", 1024)
+			a.PutStr("client.address", "10.0.0.1")
+		}
+	}
+	return ld
+}
+
+// BenchmarkIngestBatch measures wall time to pre-stage and write one OTLP log
+// batch, reporting total time and the store-connection lock duration. Sizes
+// bracket the sending queue's 8192-item batch threshold.
+func BenchmarkIngestBatch(b *testing.B) {
+	for _, logCount := range []int{100, 1_000, 8_192, 20_000} {
+		b.Run(fmt.Sprintf("logs=%d", logCount), func(b *testing.B) {
+			ctx := context.Background()
+			sealed := redactiontest.SealLogs(b, benchLogs(logCount))
+
+			var totalElapsed, totalLock time.Duration
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				s, err := store.NewStore(ctx, "", zap.NewNop())
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+
+				start := time.Now()
+				prepared, prepErr := logs.Prepare(ctx, sealed)
+				if prepErr != nil {
+					b.Fatal(prepErr)
+				}
+				lockStart := time.Now()
+				err = s.WithConn(func(conn driver.Conn) error {
+					_, ingestErr := logs.IngestPrepared(ctx, conn, prepared)
+					return ingestErr
+				})
+				lockElapsed := time.Since(lockStart)
+				elapsed := time.Since(start)
+
+				b.StopTimer()
+				if err != nil {
+					b.Fatal(err)
+				}
+				totalElapsed += elapsed
+				totalLock += lockElapsed
+				s.Close()
+				b.StartTimer()
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalElapsed.Nanoseconds())/float64(time.Millisecond)/float64(b.N), "ms/batch")
+			b.ReportMetric(float64(totalLock.Nanoseconds())/float64(time.Millisecond)/float64(b.N), "lock-ms/batch")
+		})
+	}
+}
+
 func BenchmarkSearchLogSummariesLimit(b *testing.B) {
 	ctx := context.Background()
 	s, err := store.NewStore(ctx, "", zap.NewNop())

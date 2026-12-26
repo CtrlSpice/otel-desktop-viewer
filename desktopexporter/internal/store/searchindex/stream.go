@@ -50,56 +50,70 @@ func (c *streamCatalogue) internValue(vkey string, e Entry) uint32 {
 	return id
 }
 
+func (c *streamCatalogue) resolveStreamPath1(owner, p0 string, e Entry) (pkey string, pathID uint32) {
+	k := pathKey1{owner: owner, p0: p0, kind: e.Kind}
+	entry, hit := c.pathMemo.m1[k]
+	if !hit {
+		path := jsonText1(p0)
+		entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
+		if c.pathMemo.m1 == nil {
+			c.pathMemo.m1 = map[pathKey1]pathMemoEntry{}
+		}
+		if e.Attribute {
+			entry.localID = c.internPath(entry.pkey, owner, path, e)
+			entry.hasLocal = true
+		}
+		c.pathMemo.m1[k] = entry
+		return entry.pkey, entry.localID
+	}
+	if e.Attribute && !entry.hasLocal {
+		entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
+		entry.hasLocal = true
+		c.pathMemo.m1[k] = entry
+	}
+	return entry.pkey, entry.localID
+}
+
+func (c *streamCatalogue) resolveStreamPath2(owner, p0, p1 string, e Entry) (pkey string, pathID uint32) {
+	k := pathKey2{owner: owner, p0: p0, p1: p1, kind: e.Kind}
+	entry, hit := c.pathMemo.m2[k]
+	if !hit {
+		path := jsonText2(p0, p1)
+		entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
+		if c.pathMemo.m2 == nil {
+			c.pathMemo.m2 = map[pathKey2]pathMemoEntry{}
+		}
+		if e.Attribute {
+			entry.localID = c.internPath(entry.pkey, owner, path, e)
+			entry.hasLocal = true
+		}
+		c.pathMemo.m2[k] = entry
+		return entry.pkey, entry.localID
+	}
+	if e.Attribute && !entry.hasLocal {
+		entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
+		entry.hasLocal = true
+		c.pathMemo.m2[k] = entry
+	}
+	return entry.pkey, entry.localID
+}
+
 func (c *streamCatalogue) resolveStreamPath(owner string, e Entry) (pkey string, pathID uint32) {
+	switch e.PathLen {
+	case 1:
+		return c.resolveStreamPath1(owner, e.Path0, e)
+	case 2:
+		return c.resolveStreamPath2(owner, e.Path0, e.Path1, e)
+	}
 	switch len(e.Path) {
 	case 1:
 		if p0, ok := e.Path[0].(string); ok {
-			k := pathKey1{owner: owner, p0: p0, kind: e.Kind}
-			entry, hit := c.pathMemo.m1[k]
-			if !hit {
-				path := jsonText1(p0)
-				entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
-				if c.pathMemo.m1 == nil {
-					c.pathMemo.m1 = map[pathKey1]pathMemoEntry{}
-				}
-				if e.Attribute {
-					entry.localID = c.internPath(entry.pkey, owner, path, e)
-					entry.hasLocal = true
-				}
-				c.pathMemo.m1[k] = entry
-				return entry.pkey, entry.localID
-			}
-			if e.Attribute && !entry.hasLocal {
-				entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
-				entry.hasLocal = true
-				c.pathMemo.m1[k] = entry
-			}
-			return entry.pkey, entry.localID
+			return c.resolveStreamPath1(owner, p0, e)
 		}
 	case 2:
 		if p0, ok0 := e.Path[0].(string); ok0 {
 			if p1, ok1 := e.Path[1].(string); ok1 {
-				k := pathKey2{owner: owner, p0: p0, p1: p1, kind: e.Kind}
-				entry, hit := c.pathMemo.m2[k]
-				if !hit {
-					path := jsonText2(p0, p1)
-					entry = pathMemoEntry{path: path, pkey: digest(owner, path, e.Kind)}
-					if c.pathMemo.m2 == nil {
-						c.pathMemo.m2 = map[pathKey2]pathMemoEntry{}
-					}
-					if e.Attribute {
-						entry.localID = c.internPath(entry.pkey, owner, path, e)
-						entry.hasLocal = true
-					}
-					c.pathMemo.m2[k] = entry
-					return entry.pkey, entry.localID
-				}
-				if e.Attribute && !entry.hasLocal {
-					entry.localID = c.internPath(entry.pkey, owner, entry.path, e)
-					entry.hasLocal = true
-					c.pathMemo.m2[k] = entry
-				}
-				return entry.pkey, entry.localID
+				return c.resolveStreamPath2(owner, p0, p1, e)
 			}
 		}
 	}
@@ -115,13 +129,22 @@ func (c *streamCatalogue) resolveValueIdentity(e Entry) string {
 	if e.NativeIdentity != "" {
 		return e.NativeIdentity
 	}
-	value := ""
-	if e.NativeText != nil {
-		value = *e.NativeText
+	switch e.Kind {
+	case "empty":
+		return emptyDigest
+	case "string":
+		if e.Text == "" {
+			return emptyStringDigest
+		}
+	case "bool":
+		switch e.Text {
+		case "true":
+			return trueBoolDigest
+		case "false":
+			return falseBoolDigest
+		}
 	}
-	if e.Kind == "string" && value == "" {
-		return emptyStringDigest
-	}
+	value := e.Text
 	if len(value) <= 64 {
 		k := valDigestKey{kind: e.Kind, value: value}
 		if hit, ok := c.valDigestMemo[k]; ok {

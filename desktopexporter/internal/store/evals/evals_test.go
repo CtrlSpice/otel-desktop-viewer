@@ -2069,3 +2069,59 @@ func TestGradePassedBooleanSearch(t *testing.T) {
 		require.ErrorIs(t, qErr, search.ErrInvalidQuery)
 	}
 }
+
+func TestInvalidUTF8RefusesOnlyFaultyResults(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
+
+	badUTF8 := string([]byte{0xff, 0xfe})
+	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "utf8-validation",
+		Name:              "utf8-run",
+		Source:            "jsonl",
+		SourceEvalID:      ptr("utf8-eval-1"),
+		ObservedTimestamp: 1700000300000000000,
+		Results: []evals.ResultInput{
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("c-good"), Input: evals.StringValue("valid input")},
+				SourceResultID: ptr("r-good"),
+				Status:         ptr("pass"),
+				Output:         evals.StringValue("valid output"),
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("c-bad-status"), Input: evals.StringValue("ok")},
+				SourceResultID: ptr("r-bad-status"),
+				Status:         ptr(badUTF8),
+				Output:         evals.StringValue("ok"),
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("c-bad-output"), Input: evals.StringValue("ok")},
+				SourceResultID: ptr("r-bad-output"),
+				Status:         ptr("pass"),
+				Output:         evals.StringValue(badUTF8),
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("c-bad-key"), Input: evals.StringValue("ok")},
+				SourceResultID: ptr("r-bad-key"),
+				Status:         ptr("pass"),
+				Output:         evals.MapValue(map[string]evals.Value{badUTF8: evals.StringValue("v")}),
+			},
+		},
+	}, red)
+	require.NoError(t, err)
+	assert.Equal(t, 1, out.WrittenResults)
+	assert.Equal(t, 3, out.RejectedResults)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var resultCount, refusedCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_results`).Scan(&resultCount))
+		require.NoError(t, db.QueryRow(`select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals' and kind = 'eval_refused'`).Scan(&refusedCount))
+		assert.Equal(t, 1, resultCount)
+		assert.Equal(t, 3, refusedCount)
+		return nil
+	}))
+}
