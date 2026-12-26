@@ -162,3 +162,75 @@ func TestTokenMetaAndRegexMatchDuckDBSQLBitForBit(t *testing.T) {
 		require.ElementsMatch(t, goTokens, sqlTokens)
 	}
 }
+
+func TestTokenStageInterningAndDeduplication(t *testing.T) {
+	t.Parallel()
+	ts := newTokenStage()
+	logRoot := "a0000000-0000-4000-8000-000000000001"
+	traceHex := "B0000000000040008000000000000001"
+	traceCanon := "b0000000-0000-4000-8000-000000000001"
+
+	// CanonicalRootUUID fast path vs uppercase / compact hex / invalid.
+	got, err := CanonicalRootUUID("log", logRoot, logRoot)
+	require.NoError(t, err)
+	require.Equal(t, logRoot, got)
+	got, err = CanonicalRootUUID("span", traceHex+":0000000000000001", "")
+	require.NoError(t, err)
+	require.Equal(t, traceCanon, got)
+	_, err = CanonicalRootUUID("log", "not-a-uuid", "not-a-uuid")
+	require.Error(t, err)
+
+	// Single-visit log root with duplicate words in object entries must deduplicate
+	// without allocating postSeen.
+	logVal := "alpha beta alpha"
+	require.NoError(t, ts.addObjectTokens(Object{
+		Signal:    "log",
+		Owner:     "log",
+		RootKey:   logRoot,
+		RecordKey: logRoot,
+		Entries: []Entry{
+			{KeyText: "alpha", NativeText: &logVal},
+		},
+	}))
+	require.Len(t, ts.postings, 2)
+	require.Nil(t, ts.postSeen, "single-visit roots should not allocate postSeen")
+
+	// Direct addUniqueTokens on a second unique root still leaves postSeen nil,
+	// and a repeat call on the same root backfills and deduplicates.
+	logRoot2 := "a0000000-0000-4000-8000-000000000002"
+	ts.addUniqueTokens(signalCodeLog, logRoot2, []string{"alpha", "zeta"})
+	require.Nil(t, ts.postSeen, "distinct single-visit roots should not allocate postSeen")
+	ts.addUniqueTokens(signalCodeLog, logRoot2, []string{"zeta", "omega"})
+	require.NotNil(t, ts.postSeen)
+
+	// Multi-object trace sharing the same root across spans must backfill and deduplicate.
+	val1, val2 := "alpha gamma", "beta gamma delta"
+	require.NoError(t, ts.addObjectTokens(Object{
+		Signal:  "span",
+		Owner:   "span",
+		RootKey: traceHex + ":0000000000000001",
+		Entries: []Entry{
+			{KeyText: "http.method", NativeText: &val1},
+		},
+	}))
+	require.NoError(t, ts.addObjectTokens(Object{
+		Signal:  "span",
+		Owner:   "span",
+		RootKey: traceHex + ":0000000000000002",
+		Entries: []Entry{
+			{KeyText: "http.method", NativeText: &val2},
+		},
+	}))
+
+	// Collect postings per (signal, rootID) and ensure exact uniqueness.
+	byRoot := map[string][]string{}
+	for _, packed := range ts.postings {
+		r := ts.roots[packed>>32]
+		tok := ts.tokens[uint32(packed)].Token
+		k := strconv.Itoa(int(r.signal)) + ":" + r.rootID
+		byRoot[k] = append(byRoot[k], tok)
+	}
+	require.ElementsMatch(t, []string{"alpha", "beta"}, byRoot["3:"+logRoot])
+	require.ElementsMatch(t, []string{"alpha", "zeta", "omega"}, byRoot["3:"+logRoot2])
+	require.ElementsMatch(t, []string{"http.method", "http", "method", "alpha", "gamma", "beta", "delta"}, byRoot["2:"+traceCanon])
+}

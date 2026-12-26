@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"hash"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -31,21 +34,419 @@ type Object struct {
 	Entries                                                                  []Entry
 }
 
-func digest(parts ...string) string {
-	h := sha256.New()
-	var size [8]byte
-	for _, part := range parts {
-		binary.LittleEndian.PutUint64(size[:], uint64(len(part)))
-		h.Write(size[:])
-		h.Write([]byte(part))
-	}
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }
+const (
+	digestStackLimit           = 512
+	maxEncodedStringSliceBytes = 64 << 20
+)
 
-func ownerFingerprint(o Object, identities []string) string {
-	sort.Strings(identities)
-	return digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
+var (
+	emptyDigest       = digestRaw("empty")
+	missingDigest     = digestRaw("missing")
+	emptyStringDigest = digestRaw("string", "")
+)
+
+var wellKnownFieldPaths = map[string][]any{
+	"description":    {"description"},
+	"eventName":      {"eventName"},
+	"kind":           {"kind"},
+	"name":           {"name"},
+	"parentSpanId":   {"parentSpanId"},
+	"schemaUrl":      {"schemaUrl"},
+	"severityNumber": {"severityNumber"},
+	"severityText":   {"severityText"},
+	"spanId":         {"spanId"},
+	"status":         {"status"},
+	"statusMessage":  {"statusMessage"},
+	"traceId":        {"traceId"},
+	"traceState":     {"traceState"},
+	"unit":           {"unit"},
+	"version":        {"version"},
+}
+
+type digestScratch struct {
+	h    hash.Hash
+	sum  [sha256.Size]byte
+	buf  [512]byte
+	used int
+}
+
+var digestPool = sync.Pool{
+	New: func() any {
+		return &digestScratch{h: sha256.New()}
+	},
+}
+
+func (s *digestScratch) reset() {
+	s.h.Reset()
+	s.used = 0
+}
+
+func (s *digestScratch) flush() {
+	if s.used > 0 {
+		_, _ = s.h.Write(s.buf[:s.used])
+		s.used = 0
+	}
+}
+
+func (s *digestScratch) writeUint64(v uint64) {
+	if len(s.buf)-s.used < 8 {
+		s.flush()
+	}
+	binary.LittleEndian.PutUint64(s.buf[s.used:s.used+8], v)
+	s.used += 8
+}
+
+func (s *digestScratch) writeString(str string) {
+	for len(str) > 0 {
+		if s.used == len(s.buf) {
+			s.flush()
+		}
+		n := copy(s.buf[s.used:], str)
+		s.used += n
+		str = str[n:]
+	}
+}
+
+func (s *digestScratch) writeLenPrefixed(part string) {
+	s.writeUint64(uint64(len(part)))
+	s.writeString(part)
+}
+
+func (s *digestScratch) sumHex() string {
+	s.flush()
+	s.h.Sum(s.sum[:0])
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], s.sum[:])
+	return string(hexBuf[:])
+}
+
+func digestRaw(parts ...string) string {
+	fitsStack := len(parts) <= digestStackLimit/8
+	if fitsStack {
+		total := len(parts) * 8
+		for _, part := range parts {
+			if len(part) > digestStackLimit-total {
+				fitsStack = false
+				break
+			}
+			total += len(part)
+		}
+	}
+	if fitsStack {
+		var buf [digestStackLimit]byte
+		off := 0
+		for _, part := range parts {
+			binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len(part)))
+			off += 8
+			off += copy(buf[off:], part)
+		}
+		sum := sha256.Sum256(buf[:off])
+		var hexBuf [sha256.Size * 2]byte
+		hex.Encode(hexBuf[:], sum[:])
+		return string(hexBuf[:])
+	}
+	s := digestPool.Get().(*digestScratch)
+	s.reset()
+	for _, part := range parts {
+		s.writeLenPrefixed(part)
+	}
+	out := s.sumHex()
+	digestPool.Put(s)
+	return out
+}
+
+func digest(parts ...string) string {
+	switch len(parts) {
+	case 1:
+		switch parts[0] {
+		case "empty":
+			return emptyDigest
+		case "missing":
+			return missingDigest
+		}
+	case 2:
+		if parts[0] == "string" && parts[1] == "" {
+			return emptyStringDigest
+		}
+	}
+	return digestRaw(parts...)
+}
+
+func isJSONSafeASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonText1(s0 string) string {
+	if isJSONSafeASCII(s0) && len(s0) <= maxEncodedStringSliceBytes-4 {
+		total := len(s0) + 4
+		if total <= 128 {
+			var buf [128]byte
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf[:n+2])
+		}
+		if total >= 0 && total <= maxEncodedStringSliceBytes {
+			buf := make([]byte, total)
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf)
+		}
+	}
+	b, _ := json.Marshal([]any{s0})
+	return string(b)
+}
+
+func jsonText2(s0, s1 string) string {
+	if isJSONSafeASCII(s0) && isJSONSafeASCII(s1) &&
+		len(s0) <= maxEncodedStringSliceBytes-7 &&
+		len(s1) <= maxEncodedStringSliceBytes-7-len(s0) {
+		total := len(s0) + len(s1) + 7
+		if total <= 256 {
+			var buf [256]byte
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ','
+			buf[n+2] = '"'
+			n += 3
+			n += copy(buf[n:], s1)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf[:n+2])
+		}
+		if total >= 0 && total <= maxEncodedStringSliceBytes {
+			buf := make([]byte, total)
+			buf[0] = '['
+			buf[1] = '"'
+			n := 2 + copy(buf[2:], s0)
+			buf[n] = '"'
+			buf[n+1] = ','
+			buf[n+2] = '"'
+			n += 3
+			n += copy(buf[n:], s1)
+			buf[n] = '"'
+			buf[n+1] = ']'
+			return string(buf)
+		}
+	}
+	b, _ := json.Marshal([]any{s0, s1})
+	return string(b)
+}
+
+func fillJSONStringSlice(dst []byte, slice []any) int {
+	off := 0
+	dst[off] = '['
+	off++
+	for i, elem := range slice {
+		if i > 0 {
+			dst[off] = ','
+			off++
+		}
+		dst[off] = '"'
+		off++
+		off += copy(dst[off:], elem.(string))
+		dst[off] = '"'
+		off++
+	}
+	dst[off] = ']'
+	off++
+	return off
+}
+
+func encodeStringSlice(slice []any) (string, bool) {
+	return encodeStringSliceWithCap(slice, maxEncodedStringSliceBytes)
+}
+
+func encodeStringSliceWithCap(slice []any, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || maxBytes > maxEncodedStringSliceBytes {
+		maxBytes = maxEncodedStringSliceBytes
+	}
+	// Every element requires at least 3 bytes (quotes plus comma or closing
+	// bracket), plus the opening bracket, so len(slice) > maxBytes/3 can never fit.
+	if len(slice) == 0 || len(slice) > maxBytes/3 {
+		return "", false
+	}
+	total := len(slice) + 1 // '[' + ']' + (len(slice)-1) commas
+	for _, elem := range slice {
+		s, ok := elem.(string)
+		if !ok || !isJSONSafeASCII(s) {
+			return "", false
+		}
+		if len(s) > maxBytes-2 || total > maxBytes-len(s)-2 {
+			return "", false
+		}
+		total += len(s) + 2
+	}
+	if total < 0 || total > maxEncodedStringSliceBytes {
+		return "", false
+	}
+	if total <= 256 {
+		var buf [256]byte
+		n := fillJSONStringSlice(buf[:], slice)
+		return string(buf[:n]), true
+	}
+	buf := make([]byte, total)
+	n := fillJSONStringSlice(buf, slice)
+	return string(buf[:n]), true
+}
+
+func jsonText(v any) string {
+	if slice, ok := v.([]any); ok {
+		if slice == nil {
+			return "null"
+		}
+		switch len(slice) {
+		case 0:
+			return "[]"
+		case 1:
+			if s0, ok := slice[0].(string); ok {
+				return jsonText1(s0)
+			}
+		case 2:
+			if s0, ok0 := slice[0].(string); ok0 {
+				if s1, ok1 := slice[1].(string); ok1 {
+					return jsonText2(s0, s1)
+				}
+			}
+		default:
+			if encoded, ok := encodeStringSlice(slice); ok {
+				return encoded
+			}
+		}
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+type pathKey1 struct {
+	owner, p0, kind string
+}
+
+type pathKey2 struct {
+	owner, p0, p1, kind string
+}
+
+type pathMemoEntry struct {
+	path     string
+	pkey     string
+	localID  uint32
+	hasLocal bool
+}
+
+type pathMemo struct {
+	m1 map[pathKey1]pathMemoEntry
+	m2 map[pathKey2]pathMemoEntry
+}
+
+func (m *pathMemo) resolve(owner string, e Entry) (path, pkey string) {
+	switch len(e.Path) {
+	case 1:
+		if p0, ok := e.Path[0].(string); ok {
+			k := pathKey1{owner: owner, p0: p0, kind: e.Kind}
+			if hit, ok := m.m1[k]; ok {
+				return hit.path, hit.pkey
+			}
+			path = jsonText1(p0)
+			pkey = digest(owner, path, e.Kind)
+			if m.m1 == nil {
+				m.m1 = map[pathKey1]pathMemoEntry{}
+			}
+			m.m1[k] = pathMemoEntry{path: path, pkey: pkey}
+			return path, pkey
+		}
+	case 2:
+		if p0, ok0 := e.Path[0].(string); ok0 {
+			if p1, ok1 := e.Path[1].(string); ok1 {
+				k := pathKey2{owner: owner, p0: p0, p1: p1, kind: e.Kind}
+				if hit, ok := m.m2[k]; ok {
+					return hit.path, hit.pkey
+				}
+				path = jsonText2(p0, p1)
+				pkey = digest(owner, path, e.Kind)
+				if m.m2 == nil {
+					m.m2 = map[pathKey2]pathMemoEntry{}
+				}
+				m.m2[k] = pathMemoEntry{path: path, pkey: pkey}
+				return path, pkey
+			}
+		}
+	}
+	path = jsonText(e.Path)
+	pkey = digest(owner, path, e.Kind)
+	return path, pkey
+}
+
+func ownerFingerprintPairs(o Object, identities [][2]string) string {
+	// Every identities[i][0] is a 64-byte hex SHA-256 digest, so sorting by
+	// (pair[0], pair[1]) is identical to sorting pair[0]+pair[1].
+	slices.SortFunc(identities, func(a, b [2]string) int {
+		if c := strings.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return strings.Compare(a[1], b[1])
+	})
+	var joinedLen uint64
+	for _, pair := range identities {
+		joinedLen += uint64(len(pair[0])) + uint64(len(pair[1]))
+	}
+	headerParts := [7]string{o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef}
+	total := uint64(8 * 8)
+	fitsStack := joinedLen <= digestStackLimit-total
+	if fitsStack {
+		total += joinedLen
+		for _, part := range headerParts {
+			if uint64(len(part)) > digestStackLimit-total {
+				fitsStack = false
+				break
+			}
+			total += uint64(len(part))
+		}
+	}
+	if fitsStack {
+		var buf [digestStackLimit]byte
+		off := 0
+		for _, part := range headerParts {
+			binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len(part)))
+			off += 8
+			off += copy(buf[off:], part)
+		}
+		binary.LittleEndian.PutUint64(buf[off:off+8], joinedLen)
+		off += 8
+		for _, pair := range identities {
+			off += copy(buf[off:], pair[0])
+			off += copy(buf[off:], pair[1])
+		}
+		sum := sha256.Sum256(buf[:off])
+		var hexBuf [sha256.Size * 2]byte
+		hex.Encode(hexBuf[:], sum[:])
+		return string(hexBuf[:])
+	}
+	s := digestPool.Get().(*digestScratch)
+	s.reset()
+	for _, part := range headerParts {
+		s.writeLenPrefixed(part)
+	}
+	s.writeUint64(joinedLen)
+	for _, pair := range identities {
+		s.writeString(pair[0])
+		s.writeString(pair[1])
+	}
+	out := s.sumHex()
+	digestPool.Put(s)
+	return out
 }
 
 func entryValueIdentity(e Entry) string {
@@ -59,15 +460,24 @@ func entryValueIdentity(e Entry) string {
 	return digest(e.Kind, value)
 }
 
-func entryValueColumns(e Entry) []string {
+type ownerRow [9]string
+type pathRow [8]string
+type valueRow [3]string
+
+func buildValueRow(vkey string, e Entry) valueRow {
 	value := ""
 	if e.NativeText != nil && !e.Container {
 		value = *e.NativeText
 	}
-	return []string{entryValueIdentity(e), e.Kind, value}
+	return valueRow{vkey, e.Kind, value}
 }
 
-func entryPathColumns(owner, path string, e Entry) []string {
+func entryValueColumnsWithKey(vkey string, e Entry) []string {
+	r := buildValueRow(vkey, e)
+	return []string{r[0], r[1], r[2]}
+}
+
+func buildPathRow(pkey, owner, path string, e Entry) pathRow {
 	key := e.KeyText
 	if len(e.Path) > 1 {
 		relative := e.Path[1:]
@@ -84,26 +494,44 @@ func entryPathColumns(owner, path string, e Entry) []string {
 			key = jsonText(relative)
 		}
 	} else if len(e.Path) > 0 {
-		key = fmt.Sprint(e.Path[0])
+		if s, ok := e.Path[0].(string); ok {
+			key = s
+		} else {
+			key = fmt.Sprint(e.Path[0])
+		}
 	}
 	scope := owner
 	if owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
 		scope = "metadata"
 	}
-	pkey := digest(owner, path, e.Kind)
-	return []string{pkey, owner, path, e.Kind, key, e.KeyText, scope, fmt.Sprint(e.Attribute)}
+	isAttr := "false"
+	if e.Attribute {
+		isAttr = "true"
+	}
+	return pathRow{pkey, owner, path, e.Kind, key, e.KeyText, scope, isAttr}
+}
+
+func entryPathColumnsWithKey(pkey, owner, path string, e Entry) []string {
+	r := buildPathRow(pkey, owner, path, e)
+	return []string{r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]}
 }
 
 // Fingerprint returns the deterministic SHA-256 digest stored in search_owners
 // for o and its entries.
 func (o Object) Fingerprint() string {
-	identities := make([]string, 0, len(o.Entries))
+	var stackIDs [16][2]string
+	var identities [][2]string
+	if len(o.Entries) <= len(stackIDs) {
+		identities = stackIDs[:0]
+	} else {
+		identities = make([][2]string, 0, len(o.Entries))
+	}
 	for _, e := range o.Entries {
 		path := jsonText(e.Path)
 		pkey := digest(o.Owner, path, e.Kind)
-		identities = append(identities, pkey+entryValueIdentity(e))
+		identities = append(identities, [2]string{pkey, entryValueIdentity(e)})
 	}
-	return ownerFingerprint(o, identities)
+	return ownerFingerprintPairs(o, identities)
 }
 
 func (o *Object) AddStrings(raw any) error {
@@ -114,11 +542,30 @@ func (o *Object) AddStrings(raw any) error {
 	if !ok {
 		return fmt.Errorf("native catalogue fields: unexpected %T", raw)
 	}
-	keys := make([]string, 0, len(fields))
-	for k := range fields {
-		keys = append(keys, k)
+	if len(fields) == 0 {
+		return nil
 	}
-	sort.Strings(keys)
+	var stackKeys [16]string
+	var keys []string
+	if len(fields) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(fields))
+	}
+	nonNil := 0
+	for k, v := range fields {
+		keys = append(keys, k)
+		if v != nil {
+			nonNil++
+		}
+	}
+	if nonNil == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	vals := make([]string, nonNil)
+	o.Entries = slices.Grow(o.Entries, nonNil)
+	idx := 0
 	for _, key := range keys {
 		if fields[key] != nil {
 			value, ok := fields[key].(string)
@@ -129,7 +576,13 @@ func (o *Object) AddStrings(raw any) error {
 			if key == "severityNumber" {
 				kind = "int64"
 			}
-			o.Entries = append(o.Entries, Entry{Path: []any{key}, Kind: kind, NativeText: &value})
+			vals[idx] = value
+			path, known := wellKnownFieldPaths[key]
+			if !known {
+				path = []any{key}
+			}
+			o.Entries = append(o.Entries, Entry{Path: path, Kind: kind, NativeText: &vals[idx]})
+			idx++
 		}
 	}
 	return nil
@@ -155,23 +608,28 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	appendOnly := true
 	paths := map[string][]string{}
 	values := map[string][]string{}
+	var pm pathMemo
+	var identities [][2]string
 	tokens := newTokenStage()
 	for _, o := range objects {
 		immutableContext := o.Signal == "" && (o.Owner == "resource" || o.Owner == "scope")
 		if !o.NewOwner && !immutableContext {
 			appendOnly = false
 		}
-		identities := make([]string, 0, len(o.Entries))
+		identities = identities[:0]
 		for _, e := range o.Entries {
-			path := jsonText(e.Path)
-			pkey := digest(o.Owner, path, e.Kind)
+			path, pkey := pm.resolve(o.Owner, e)
 			vkey := entryValueIdentity(e)
-			identities = append(identities, pkey+vkey)
+			identities = append(identities, [2]string{pkey, vkey})
 			if !e.Attribute {
 				continue
 			}
-			paths[pkey] = entryPathColumns(o.Owner, path, e)
-			values[vkey] = entryValueColumns(e)
+			if _, exists := paths[pkey]; !exists {
+				paths[pkey] = entryPathColumnsWithKey(pkey, o.Owner, path, e)
+			}
+			if _, exists := values[vkey]; !exists {
+				values[vkey] = entryValueColumnsWithKey(vkey, e)
+			}
 			linkRefs = append(linkRefs, o.Ref)
 			linkPaths = append(linkPaths, pkey)
 			linkValues = append(linkValues, vkey)
@@ -187,7 +645,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		parents = append(parents, o.ParentRef)
 		resources = append(resources, o.ResourceRef)
 		scopes = append(scopes, o.ScopeRef)
-		fingerprints = append(fingerprints, ownerFingerprint(o, identities))
+		fingerprints = append(fingerprints, ownerFingerprintPairs(o, identities))
 	}
 	ownerCols := [][]string{refs, signals, owners, roots, records, parents, resources, scopes, fingerprints}
 	if appendOnly {
