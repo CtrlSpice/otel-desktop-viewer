@@ -2,8 +2,8 @@
 
 Hi, welcome. I'm happy to have you.
 
-Bug reports, docs fixes, design work and code are welcome. Please follow our
-[Code of Conduct](CODE_OF_CONDUCT.md).
+Bug reports, documentation issues, and feature ideas are welcome in GitHub
+issues. Please follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 If you're new to open source and want to help but aren't sure where to start,
 please [poke me](mailto:amelia.ardath@gmail.com), publicly or privately, however
@@ -13,10 +13,12 @@ choose a first contribution.
 ## Choose a change
 
 [Open an issue](https://github.com/CtrlSpice/otel-desktop-viewer/issues/new/choose)
-to report a bug, suggest a feature or ask for help choosing a first contribution.
+to report a bug or documentation issue, suggest an enhancement, or propose a
+feature.
 
-Before substantial product or architectural work, discuss the approach in an
-issue and wait for maintainer agreement.
+Please open an issue and wait until we agree on the change before starting a
+pull request, even for small fixes. I close unprompted pull requests so I can
+give accepted work proper attention.
 
 You can use AI tools, but reviewers should not be able to tell. Review and
 understand their output, keep it within the agreed scope, and take responsibility
@@ -96,9 +98,15 @@ The [Makefile](../Makefile) lists individual build and test commands.
 
 ## Open a pull request
 
-Use a draft while work or checks are incomplete. Describe what changed and why
-in short bullet points, with relevant test results. Add `Fixes #…` or `Closes #…`
-when the change resolves an issue and matches the agreed scope.
+Use a draft while work or checks are still in progress. Keep the whole PR
+description to 2 to 4 standalone present-tense bullets, with no headings, intro,
+or outro. Format each bullet as `- **Short lead-in:** One plain sentence.` using
+a 2 to 4 word sentence-case lead-in with the colon inside the bold text.
+
+Explain what changed and why, include any change-specific test results, and fold
+`Fixes #123` or `Closes #123` into a bullet sentence instead of adding a
+separate line. Stick to plain punctuation outside code spans (no em dashes,
+spaced en dashes, or semicolons).
 
 By contributing, you agree to license your work under the project's
 [Apache 2.0 license](../LICENSE).

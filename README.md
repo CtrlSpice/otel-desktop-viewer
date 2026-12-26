@@ -248,7 +248,7 @@ Her name is **Lulu**. She is very pink, and I love her. She's been our [mascot](
 
 ## Contribute
 
-See the [Contributor guide](docs/CONTRIBUTING.md). Please read our [Code of Conduct](docs/CODE_OF_CONDUCT.md) before participating.
+Bug reports and ideas are welcome in GitHub issues, though I only review pull requests for issues we have agreed on first. See the [Contributor guide](docs/CONTRIBUTING.md) and our [Code of Conduct](docs/CODE_OF_CONDUCT.md) before participating.
 
 ## Code signing policy
 
