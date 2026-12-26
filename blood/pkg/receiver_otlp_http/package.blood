@@ -7,4 +7,5 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", source: .Blood }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

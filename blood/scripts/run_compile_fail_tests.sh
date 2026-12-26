@@ -2,6 +2,7 @@
 set -euo pipefail
 
 BLOOD="${BLOOD:-/Users/moya/.blood/bin/blood}"
+export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/blood-compile-fail.XXXXXX")"
 trap 'rm -rf "$TMP_BASE"' EXIT
@@ -27,7 +28,9 @@ if [ -d "$ROOT/pkg/duckdb_sys" ]; then
   copy_pkg "pkg/duckdb_sys"
   if [ -d "$ROOT/pkg/duckdb_sys/vendor" ]; then
     mkdir -p "$WS/pkg/duckdb_sys/vendor"
-    cp -R "$ROOT/pkg/duckdb_sys/vendor/." "$WS/pkg/duckdb_sys/vendor/"
+    # Blood refuses symlinks inside package directories; use APFS CoW clone when supported.
+    cp -cR "$ROOT/pkg/duckdb_sys/vendor/." "$WS/pkg/duckdb_sys/vendor/" 2>/dev/null \
+      || cp -R "$ROOT/pkg/duckdb_sys/vendor/." "$WS/pkg/duckdb_sys/vendor/"
   fi
 fi
 
@@ -36,7 +39,7 @@ if [ -f "$ROOT/package.lock" ]; then
 fi
 if [ -d "$ROOT/.blood/pkgs" ]; then
   mkdir -p "$WS/.blood"
-  cp -R "$ROOT/.blood/pkgs" "$WS/.blood/pkgs"
+  ln -s "$ROOT/.blood/pkgs" "$WS/.blood/pkgs"
 fi
 
 # Optionally include Slice 2+ packages if present.

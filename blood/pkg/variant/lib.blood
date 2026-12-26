@@ -783,6 +783,30 @@ priv fn Encoder.finish_owned(enc: Encoder) -> EncodedVariant fails { Error } {
     EncodedVariant { meta_len: metadata_size, bytes: out.into_vec() }
 }
 
+priv fn encoder_fuzz_primitives(
+    mut enc: Encoder,
+    keys: [str],
+    ints: [i64],
+    strs: [str],
+    mut out: EncodedVariantBuf,
+) -> EncodedVariant fails { Error } {
+    defer enc.reset()
+    for i in 0u64..keys.len {
+        let kb: Vec<u8> = std.bytes.of_str(keys[i])
+        let _id: u32 = enc.add_key(kb)?
+    }
+    for i in 0u64..ints.len {
+        enc.append_int(ints[i])
+    }
+    for i in 0u64..strs.len {
+        let sb: Vec<u8> = std.bytes.of_str(strs[i])
+        enc.append_str_bytes(sb)?
+    }
+    let owned: EncodedVariant = enc.finish_owned()?
+    enc.finish_into(mut out)?
+    owned
+}
+
 // --- Public encoding entrypoints (redacted inputs only) ---
 
 priv fn finalize_encode_into(

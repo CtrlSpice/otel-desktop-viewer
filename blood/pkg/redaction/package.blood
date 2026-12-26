@@ -7,4 +7,5 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "yaml", source: .Blood }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }
