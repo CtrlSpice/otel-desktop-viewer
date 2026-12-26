@@ -421,48 +421,6 @@ func (ts *tokenStage) addUniqueTokens(sigCode uint8, rootID string, toks []strin
 	}
 }
 
-func (ts *tokenStage) addTokens(sigCode uint8, rootID string, toks []string) {
-	if len(toks) == 0 {
-		return
-	}
-	rootIdx, existed := ts.internRoot(sigCode, rootID)
-	if !existed {
-		if len(ts.tidSeen) > 0 {
-			clear(ts.tidSeen)
-		}
-		ts.tidBuf = ts.tidBuf[:0]
-		for _, tok := range toks {
-			tid := ts.internToken(tok)
-			if _, dup := ts.tidSeen[tid]; !dup {
-				ts.tidSeen[tid] = struct{}{}
-				ts.tidBuf = append(ts.tidBuf, tid)
-			}
-		}
-		ts.addUniqueTokenIDs(rootIdx, false, ts.tidBuf)
-		return
-	}
-	r := &ts.roots[rootIdx]
-	if !r.multi {
-		if ts.postSeen == nil {
-			ts.postSeen = make(map[uint64]struct{}, r.firstLen*2+len(toks))
-		}
-		for _, packed := range ts.postings[r.firstPos : r.firstPos+r.firstLen] {
-			ts.postSeen[packed] = struct{}{}
-		}
-		r.multi = true
-	}
-	hi := uint64(rootIdx) << 32
-	for _, tok := range toks {
-		tid := ts.internToken(tok)
-		packed := hi | uint64(tid)
-		if _, dup := ts.postSeen[packed]; dup {
-			continue
-		}
-		ts.postSeen[packed] = struct{}{}
-		ts.postings = append(ts.postings, packed)
-	}
-}
-
 func (ts *tokenStage) addObjectTokens(o Object) error {
 	if len(o.Entries) == 0 {
 		return nil

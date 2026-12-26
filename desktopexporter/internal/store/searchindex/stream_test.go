@@ -400,11 +400,10 @@ func BenchmarkTokenStageAddTokens(b *testing.B) {
 		ts := newTokenStage()
 		// 500 log roots (unique) + 500 span hits across 50 shared trace roots
 		for _, r := range roots {
-			ts.addTokens(signalCodeLog, r, toks)
+			ts.addUniqueTokens(signalCodeLog, r, toks)
 		}
-		for j, r := range roots {
-			ts.addTokens(signalCodeSpan, roots[j%50], toks)
-			_ = r
+		for j := range roots {
+			ts.addUniqueTokens(signalCodeSpan, roots[j%50], toks)
 		}
 	}
 }
