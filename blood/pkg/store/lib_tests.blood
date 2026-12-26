@@ -1,0 +1,569 @@
+namespace store
+
+priv fn test_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    if std.sys.Fs.exists("${p1}/tables/_order")? {
+        return p1
+    }
+    if std.sys.Fs.exists("${p2}/tables/_order")? {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn make_policy() -> redaction.Policy fails { Error } {
+    redaction.Policy.default() catch { e => fail Error { message: "default redaction policy failed: ${e}" } }
+}
+
+priv fn sample_resource(service: str, extra_key: str, extra_val: str) -> redaction.RawResource {
+    let mb = redaction.RawMapBuilder.new()
+    mb.put_str("service.name", service)
+    mb.put_str("service.namespace", "checkout-ns")
+    if !extra_key.is_empty() {
+        mb.put_str(extra_key, extra_val)
+    }
+    redaction.RawResource.new(mb.into_raw(), 0)
+}
+
+priv fn sample_scope(name: str, version: str) -> redaction.RawScope {
+    let mb = redaction.RawMapBuilder.new()
+    mb.put_str("scope.tag", "v1")
+    redaction.RawScope.new(name, version, mb.into_raw(), 0)
+}
+
+priv fn test_trace_id(hi: u64, lo: u64) -> ids.TraceId fails { Error } {
+    ids.TraceId.from_parts(hi, lo) catch { e => fail Error { message: "bad test trace id: ${e}" } }
+}
+
+priv fn test_span_id(bits: u64) -> ids.SpanId fails { Error } {
+    ids.SpanId.from_u64(bits) catch { e => fail Error { message: "bad test span id: ${e}" } }
+}
+
+priv fn build_rich_traces(
+    policy: redaction.Policy
+    tid: ids.TraceId
+    root_sid: ids.SpanId
+    child_sid: ids.SpanId
+) -> redaction.RedactedTraces fails { Error } {
+    let ev_attrs = redaction.RawMapBuilder.new()
+    ev_attrs.put_str("event.detail", "cache miss")
+    ev_attrs.put_str("api_key", "sk-ant-api03-secretvalue1234567890abcdef")
+    let ev = redaction.RawEventBuilder.new("cache.lookup", ids.TimestampNs.from_u64(1700000000000000123u64))
+    ev.with_attributes(ev_attrs.into_raw())
+
+    let lk_attrs = redaction.RawMapBuilder.new()
+    lk_attrs.put_str("link.kind", "retry")
+    let lk = redaction.RawLinkBuilder.new(.Some(test_trace_id(9, 99)?), .Some(test_span_id(77)?))
+    lk.set_trace_state("congo=t61rcWkgMzE")
+    lk.with_attributes(lk_attrs.into_raw())
+    lk.set_flags(1)
+
+    let sp1_attrs = redaction.RawMapBuilder.new()
+    sp1_attrs.put_str("http.method", "POST")
+    sp1_attrs.put_str("authorization", "Bearer super-secret-token-value")
+    sp1_attrs.put_int("http.status_code", 200)
+    sp1_attrs.put_int("big_int", 9007199254740993i64)
+    let sp1 = redaction.RawSpanBuilder.new("POST /checkout")
+    sp1.set_trace_id(.Some(tid))
+    sp1.set_span_id(.Some(root_sid))
+    sp1.set_trace_state("vendor=1")
+    sp1.set_kind(2)
+    sp1.set_times(
+        ids.TimestampNs.from_u64(1700000000000000001u64)
+        ids.TimestampNs.from_u64(1700000000000050001u64)
+    )
+    sp1.with_attributes(sp1_attrs.into_raw())
+    sp1.push_event(ev.build())
+    sp1.push_link(lk.build())
+    sp1.set_status(1, "ok")
+    sp1.set_flags(1)
+
+    let sp2_attrs = redaction.RawMapBuilder.new()
+    sp2_attrs.put_str("db.system", "duckdb")
+    let sp2 = redaction.RawSpanBuilder.new("SELECT orders")
+    sp2.set_trace_id(.Some(tid))
+    sp2.set_span_id(.Some(child_sid))
+    sp2.set_parent_span_id(.Some(root_sid))
+    sp2.set_kind(3)
+    sp2.set_times(
+        ids.TimestampNs.from_u64(1700000000000010000u64)
+        ids.TimestampNs.from_u64(1700000000000020000u64)
+    )
+    sp2.with_attributes(sp2_attrs.into_raw())
+    sp2.set_status(0, "")
+
+    let ss = redaction.RawScopeSpansBuilder.new(sample_scope("checkout.tracer", "1.0.0"), "https://otel.dev/scope")
+    ss.push_span(sp1.build())
+    ss.push_span(sp2.build())
+    let rs = redaction.RawResourceSpansBuilder.new(sample_resource("checkout", "env", "prod"), "https://otel.dev/res")
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    policy.redact_traces(tb.build())
+}
+
+test "schema v30 init on memory and file DB with reopen and wrong version check" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let mem = Store.open_memory(ddl)?
+        defer Store.close(move mem)
+        assert mem.schema_version()? == 30
+        assert store_query_str(mem, "select current_setting('enable_external_access')::varchar")? == .Some("false")
+        assert store_query_str(mem, "select current_setting('allow_community_extensions')::varchar")? == .Some("false")
+        assert store_query_str(mem, "select current_setting('autoinstall_known_extensions')::varchar")? == .Some("false")
+        let macro_count = store_query_u64(mem, "select count(*) from duckdb_functions() where function_type = 'macro' and internal = false")?
+        assert (macro_count ?? 0) >= 51
+        let table_count = store_query_u64(mem, "select count(*) from information_schema.tables where table_schema = 'main' and table_name in ('spans', 'logs', 'metric_records', 'metric_points', 'exemplars', 'search_owners', 'search_paths', 'search_values', 'search_postings', 'search_tokens', 'search_token_postings', 'search_services', 'search_service_resources', 'schema_meta')")?
+        assert table_count == .Some(14u64)
+        let view_count = store_query_u64(mem, "select count(*) from information_schema.tables where table_schema = 'main' and table_type = 'VIEW' and table_name in ('events', 'links', 'metrics', 'metric_datapoints', 'metric_series')")?
+        assert view_count == .Some(5u64)
+        let idx_count = store_query_u64(mem, "select count(*) from duckdb_indexes() where schema_name = 'main'")?
+        assert (idx_count ?? 0) >= 6
+
+        let tmp = std.r#test.TempDir.with_prefix("blood-store-v30")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("telemetry.duckdb")?
+        let s1 = Store.open(db_path, ddl)?
+        defer Store.close(move s1)
+        assert s1.schema_version()? == 30
+        s1.checkpoint()?
+
+        // Reopening existing v30 database succeeds cleanly and locks down external access.
+        let s2 = Store.open(db_path, ddl)?
+        defer Store.close(move s2)
+        assert s2.schema_version()? == 30
+        assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
+
+        // Wrong schema version fails cleanly.
+        let bad_path = tmp.join("bad.duckdb")?
+        let raw_db = duckdb_sys.Database.open(bad_path)?
+        defer duckdb_sys.Database.close(move raw_db)
+        let raw_conn = duckdb_sys.Connection.connect(raw_db)?
+        defer duckdb_sys.Connection.disconnect(move raw_conn)
+        raw_conn.exec("create table schema_meta (version integer); insert into schema_meta values (29)")?
+
+        let wrong = try {
+            let s3 = Store.open(bad_path, ddl)?
+            Store.close(move s3)
+        }
+        match wrong {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("29")
+        }
+
+        // Malformed schema_meta column type (BIGINT instead of INTEGER) fails cleanly.
+        let bad_type_path = tmp.join("bad_type.duckdb")?
+        let bt_db = duckdb_sys.Database.open(bad_type_path)?
+        defer duckdb_sys.Database.close(move bt_db)
+        let bt_conn = duckdb_sys.Connection.connect(bt_db)?
+        defer duckdb_sys.Connection.disconnect(move bt_conn)
+        bt_conn.exec("create table schema_meta (version bigint); insert into schema_meta values (30)")?
+
+        let bad_type = try {
+            let s4 = Store.open(bad_type_path, ddl)?
+            Store.close(move s4)
+        }
+        match bad_type {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("malformed schema metadata")
+        }
+
+        // Malformed schema_meta extra column fails cleanly.
+        let bad_col_path = tmp.join("bad_col.duckdb")?
+        let bc_db = duckdb_sys.Database.open(bad_col_path)?
+        defer duckdb_sys.Database.close(move bc_db)
+        let bc_conn = duckdb_sys.Connection.connect(bc_db)?
+        defer duckdb_sys.Connection.disconnect(move bc_conn)
+        bc_conn.exec("create table schema_meta (version integer, extra varchar); insert into schema_meta values (30, 'x')")?
+
+        let bad_col = try {
+            let s5 = Store.open(bad_col_path, ddl)?
+            Store.close(move s5)
+        }
+        match bad_col {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("malformed schema metadata")
+        }
+    }
+}
+
+test "ingests redacted spans, events, links, masks secrets, preserves u64 timestamps" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let tid = test_trace_id(0x0102030405060708u64, 0x1112131415161718u64)?
+        let traces = build_rich_traces(policy, tid, test_span_id(1)?, test_span_id(2)?)?
+        let rep = s.ingest_traces(traces)?
+        assert rep.accepted == 2
+        assert rep.rejected == 0
+
+        let counts = s.table_counts()?
+        assert counts.spans == 2
+        assert counts.search_owners >= 4
+        assert counts.search_tokens > 0
+        assert counts.search_token_postings > 0
+        assert counts.search_services == 1
+        assert counts.search_service_resources == 1
+
+        // Verify masked authorization header and >2^53 timestamp.
+        assert store_query_str(s, "select attributes['authorization']::varchar from spans where span_id = 1")? == .Some("****")
+        assert store_query_u64(s, "select start_time from spans where span_id = 1")? == .Some(1700000000000000001u64)
+        assert store_query_u64(s, "select count(*) from spans where span_id = 1 and parent_span_id is null")? == .Some(1u64)
+        assert store_query_u64(s, "select parent_span_id from spans where span_id = 2")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from events")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from links")? == .Some(1u64)
+        // Empty events/links on child span are stored as [], not NULL.
+        assert store_query_u64(s, "select len(events) from spans where span_id = 2")? == .Some(0u64)
+        assert store_query_u64(s, "select len(links) from spans where span_id = 2")? == .Some(0u64)
+        assert store_query_u64(s, "select count(*) from spans where span_id = 2 and events is not null and links is not null")? == .Some(1u64)
+        // Masked secret inside event attributes.
+        assert store_query_str(s, "select attributes['api_key']::varchar from events")? == .Some("****")
+    }
+}
+
+test "multi-batch same trace_id produces zero duplicate search_token_postings" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let tid = test_trace_id(0xdeadbeefu64, 0xcafebabeu64)?
+
+        // Batch 1: root span with shared attribute token "checkout".
+        let a1 = redaction.RawMapBuilder.new()
+        a1.put_str("workflow", "checkout")
+        a1.put_str("stage", "ingress")
+        let sp1 = redaction.RawSpanBuilder.new("root checkout")
+        sp1.set_trace_id(.Some(tid))
+        sp1.set_span_id(.Some(test_span_id(10)?))
+        sp1.with_attributes(a1.into_raw())
+        let ss1 = redaction.RawScopeSpansBuilder.new(sample_scope("svc", "1.0"))
+        ss1.push_span(sp1.build())
+        let rs1 = redaction.RawResourceSpansBuilder.new(sample_resource("checkout", "env", "prod"))
+        rs1.push_scope_spans(ss1.build())
+        let tb1 = redaction.TraceBatchBuilder.new()
+        tb1.push_resource_spans(rs1.build())
+        let r1 = s.ingest_traces(policy.redact_traces(tb1.build()))?
+        assert r1.accepted == 1
+
+        // Batch 2: child span of SAME trace_id sharing overlapping tokens ("checkout", "workflow").
+        let a2 = redaction.RawMapBuilder.new()
+        a2.put_str("workflow", "checkout")
+        a2.put_str("stage", "payment")
+        let sp2 = redaction.RawSpanBuilder.new("child checkout")
+        sp2.set_trace_id(.Some(tid))
+        sp2.set_span_id(.Some(test_span_id(20)?))
+        sp2.set_parent_span_id(.Some(test_span_id(10)?))
+        sp2.with_attributes(a2.into_raw())
+        let ss2 = redaction.RawScopeSpansBuilder.new(sample_scope("svc", "1.0"))
+        ss2.push_span(sp2.build())
+        let rs2 = redaction.RawResourceSpansBuilder.new(sample_resource("checkout", "env", "prod"))
+        rs2.push_scope_spans(ss2.build())
+        let tb2 = redaction.TraceBatchBuilder.new()
+        tb2.push_resource_spans(rs2.build())
+        let r2 = s.ingest_traces(policy.redact_traces(tb2.build()))?
+        assert r2.accepted == 1
+
+        let dup_postings = store_query_u64(s, "select count(*) from (select signal, root_id, token_id, count(*) as c from search_token_postings group by signal, root_id, token_id having c > 1)")?
+        assert dup_postings == .Some(0u64)
+    }
+}
+
+test "deduplicates span keys within batch and across batches" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let tid = test_trace_id(1, 2)?
+
+        let sp_first = redaction.RawSpanBuilder.new("first-wins")
+        sp_first.set_trace_id(.Some(tid))
+        sp_first.set_span_id(.Some(test_span_id(42)?))
+
+        let sp_dup = redaction.RawSpanBuilder.new("second-dropped")
+        sp_dup.set_trace_id(.Some(tid))
+        sp_dup.set_span_id(.Some(test_span_id(42)?))
+
+        let ss = redaction.RawScopeSpansBuilder.new(sample_scope("dup", "1"))
+        ss.push_span(sp_first.build())
+        ss.push_span(sp_dup.build())
+        let rs = redaction.RawResourceSpansBuilder.new(sample_resource("dup-svc", "", ""))
+        rs.push_scope_spans(ss.build())
+        let tb = redaction.TraceBatchBuilder.new()
+        tb.push_resource_spans(rs.build())
+        let redacted = policy.redact_traces(tb.build())
+
+        let r1 = s.ingest_traces(redacted)?
+        assert r1.accepted == 1
+        assert r1.rejected == 1
+        assert store_query_str(s, "select name from spans where span_id = 42")? == .Some("first-wins")
+
+        // Second batch with same span keys is completely rejected.
+        let sp_again = redaction.RawSpanBuilder.new("third-dropped")
+        sp_again.set_trace_id(.Some(tid))
+        sp_again.set_span_id(.Some(test_span_id(42)?))
+        let ss2 = redaction.RawScopeSpansBuilder.new(sample_scope("dup", "1"))
+        ss2.push_span(sp_again.build())
+        let rs2 = redaction.RawResourceSpansBuilder.new(sample_resource("dup-svc", "", ""))
+        rs2.push_scope_spans(ss2.build())
+        let tb2 = redaction.TraceBatchBuilder.new()
+        tb2.push_resource_spans(rs2.build())
+        let r2 = s.ingest_traces(policy.redact_traces(tb2.build()))?
+        assert r2.accepted == 0
+        assert r2.rejected == 1
+        assert s.table_counts()?.spans == 1
+    }
+}
+
+test "ingests logs with null/non-null trace context and scalar/map bodies" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ids.TimestampNs.from_u64(1700000000000000005u64))
+        l1.set_observed_time(ids.TimestampNs.from_u64(1700000000000000010u64))
+        l1.set_severity(17, "ERROR")
+        l1.set_body(redaction.RawValue.str_val("failed with password=hunter2"))
+        l1.set_event_name("auth.fail")
+
+        let body_map = redaction.RawMapBuilder.new()
+        body_map.put_str("msg", "payment settled")
+        body_map.put_int("cents", 4200)
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ids.TimestampNs.from_u64(1700000000000000020u64))
+        l2.set_severity(9, "INFO")
+        l2.set_body(redaction.RawValue.map(body_map.into_raw()))
+        l2.set_trace_context(.Some(test_trace_id(7, 8)?), .Some(test_span_id(99)?))
+
+        let sl = redaction.RawScopeLogsBuilder.new(sample_scope("log.svc", "2.0"))
+        sl.push_log_record(l1.build())
+        sl.push_log_record(l2.build())
+        let rl = redaction.RawResourceLogsBuilder.new(sample_resource("logger", "", ""))
+        rl.push_scope_logs(sl.build())
+        let lb = redaction.LogBatchBuilder.new()
+        lb.push_resource_logs(rl.build())
+
+        let rep = s.ingest_logs(policy.redact_logs(lb.build()))?
+        assert rep.accepted == 2
+        assert rep.rejected == 0
+        assert s.table_counts()?.logs == 2
+        assert store_query_u64(s, "select count(*) from logs where trace_id is null and span_id is null")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from logs where trace_id is not null and span_id = 99")? == .Some(1u64)
+        let err_body = store_query_str(s, "select body::varchar from logs where severity_text = 'ERROR'")? ?? ""
+        assert err_body.contains("****")
+        assert !err_body.contains("hunter2")
+        assert store_query_str(s, "select body['msg']::varchar from logs where severity_text = 'INFO'")? == .Some("payment settled")
+    }
+}
+
+test "ingests all metric kinds, rejects summary, populates views and exemplars" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let ex_attrs = redaction.RawMapBuilder.new()
+        ex_attrs.put_str("sample", "hot")
+        let ex = redaction.RawExemplarBuilder.new(ids.TimestampNs.from_u64(1700000000000000000u64), .Double(12.5))
+        ex.with_filtered_attributes(ex_attrs.into_raw())
+        ex.set_trace_context(.Some(test_trace_id(3, 4)?), .Some(test_span_id(55)?))
+
+        let ga_attrs = redaction.RawMapBuilder.new()
+        ga_attrs.put_str("host", "a")
+        let gp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(100), .Double(3.25))
+        gp.with_attributes(ga_attrs.into_raw())
+        gp.push_exemplar(ex.build())
+        let gm = redaction.RawMetricBuilder.new("cpu.util", "CPU utilization", "1").build_gauge([gp.build()])
+
+        let sp_dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(200), .Int(42))
+        let sm_metric = redaction.RawMetricBuilder.new("http.reqs", "Requests", "1").build_sum([sp_dp.build()], 2, true)
+
+        let hp = redaction.RawHistogramPointBuilder.new(ids.TimestampNs.from_u64(300), 10)
+        hp.set_sum(.Some(55.5))
+        hp.set_min_max(.Some(1.0), .Some(20.0))
+        hp.set_buckets([2u64, 5u64, 3u64], [5.0, 10.0])
+        let hm = redaction.RawMetricBuilder.new("http.latency", "Latency", "ms").build_histogram([hp.build()], 1)
+
+        let ehp = redaction.RawExpHistogramPointBuilder.new(ids.TimestampNs.from_u64(400), 6, 1)
+        ehp.set_sum(.Some(15.0))
+        ehp.set_zero(1, 0.001)
+        ehp.set_positive(0, [2u64, 3u64])
+        ehp.set_negative(-1, [0u64])
+        let ehm = redaction.RawMetricBuilder.new("rpc.dur", "RPC duration", "ms").build_exponential_histogram([ehp.build()], 2)
+
+        let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(500), 4, 10.0)
+        let summ = redaction.RawMetricBuilder.new("legacy.summary", "Rejected", "1").build_summary([sum_dp.build()])
+
+        let sc_m = redaction.RawScopeMetricsBuilder.new(sample_scope("metrics.svc", "1.0"))
+        sc_m.push_metric(gm)
+        sc_m.push_metric(sm_metric)
+        sc_m.push_metric(hm)
+        sc_m.push_metric(ehm)
+        sc_m.push_metric(summ)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("metrics-app", "", ""))
+        rm.push_scope_metrics(sc_m.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+
+        let rep = s.ingest_metrics(policy.redact_metrics(mb.build()))?
+        assert rep.accepted == 4
+        assert rep.rejected == 1
+
+        let counts = s.table_counts()?
+        assert counts.metric_records == 4
+        assert counts.metric_points == 4
+        assert counts.exemplars == 1
+        assert store_query_u64(s, "select count(*) from metrics")? == .Some(4u64)
+        assert store_query_u64(s, "select count(*) from metric_datapoints")? == .Some(4u64)
+        assert store_query_u64(s, "select count(*) from metric_series")? == .Some(4u64)
+        assert store_query_str(s, "select value_type from metric_points where int_value = 42")? == .Some("Int")
+        assert store_query_str(s, "select bucket_counts::varchar from metric_points where count = 10")? == .Some("[2, 5, 3]")
+        assert store_query_u64(s, "select zero_count from metric_points where scale = 1")? == .Some(1u64)
+    }
+}
+
+test "explicit rollback on every typestate leaves zero rows committed" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let tid = test_trace_id(11, 22)?
+
+        // Rollback OpenTx.
+        let t0 = s.begin_ingest()?
+        OpenTx.rollback(move t0)
+
+        // Rollback SignalWrittenTx.
+        let t1 = s.begin_ingest()?
+        let s1 = t1.write_traces(build_rich_traces(policy, tid, test_span_id(1)?, test_span_id(2)?)?)?
+        SignalWrittenTx.rollback(move s1)
+
+        // Rollback IndexedTx.
+        let t2 = s.begin_ingest()?
+        let s2 = t2.write_traces(build_rich_traces(policy, tid, test_span_id(3)?, test_span_id(4)?)?)?
+        let i2 = s2.write_search_index()?
+        IndexedTx.rollback(move i2)
+
+        let counts = s.table_counts()?
+        assert counts.spans == 0
+        assert counts.search_owners == 0
+        assert counts.search_token_postings == 0
+        assert counts.search_services == 0
+    }
+}
+
+test "capability separation via ReadStore and IngestStore layers" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let traces = build_rich_traces(policy, test_trace_id(99, 100)?, test_span_id(1)?, test_span_id(2)?)?
+        provide { ReadStore.Live(s), IngestStore.Live(s) } {
+            let rep = IngestStore.ingest_traces(traces)?
+            assert rep.accepted == 2
+            assert ReadStore.schema_version()? == 30
+            assert ReadStore.table_counts()?.spans == 2
+            assert ReadStore.trace_count()? == 1
+            let svcs = ReadStore.service_names()?
+            assert svcs.len() == 1
+            assert svcs.items.get(0) == "checkout"
+        }
+    }
+}
+
+test "profiles 2000 spans, 2000 logs, and 2000 metric datapoints" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let n: u64 = 2000
+
+        // 2,000 spans
+        let ss = redaction.RawScopeSpansBuilder.new(sample_scope("bench.tracer", "1.0"))
+        for i in 1..(n + 1) {
+            let am = redaction.RawMapBuilder.new()
+            am.put_str("http.method", "GET")
+            am.put_str("http.route", "/api/items")
+            am.put_int("item.id", i.to_i64())
+            let sp = redaction.RawSpanBuilder.new("GET /api/items")
+            sp.set_trace_id(.Some(test_trace_id(1, i)?))
+            sp.set_span_id(.Some(test_span_id(i)?))
+            sp.set_times(ids.TimestampNs.from_u64(1700000000000000000u64 + i), ids.TimestampNs.from_u64(1700000000000001000u64 + i))
+            sp.with_attributes(am.into_raw())
+            ss.push_span(sp.build())
+        }
+        let rs = redaction.RawResourceSpansBuilder.new(sample_resource("bench-api", "env", "perf"))
+        rs.push_scope_spans(ss.build())
+        let tb = redaction.TraceBatchBuilder.new()
+        tb.push_resource_spans(rs.build())
+        let rt = s.ingest_traces(policy.redact_traces(tb.build()))?
+        assert rt.accepted == n
+
+        // 2,000 logs
+        let sl = redaction.RawScopeLogsBuilder.new(sample_scope("bench.logger", "1.0"))
+        for i in 1..(n + 1) {
+            let am = redaction.RawMapBuilder.new()
+            am.put_str("component", "router")
+            am.put_int("seq", i.to_i64())
+            let lr = redaction.RawLogRecordBuilder.new()
+            lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64 + i))
+            lr.set_severity(9, "INFO")
+            lr.set_body(redaction.RawValue.str_val("handled request ok"))
+            lr.with_attributes(am.into_raw())
+            sl.push_log_record(lr.build())
+        }
+        let rl = redaction.RawResourceLogsBuilder.new(sample_resource("bench-api", "env", "perf"))
+        rl.push_scope_logs(sl.build())
+        let lb = redaction.LogBatchBuilder.new()
+        lb.push_resource_logs(rl.build())
+        let rlog = s.ingest_logs(policy.redact_logs(lb.build()))?
+        assert rlog.accepted == n
+
+        // 2,000 metric datapoints
+        let pts: Vec<redaction.RawNumberPoint> = []
+        for i in 1..(n + 1) {
+            let am = redaction.RawMapBuilder.new()
+            am.put_str("host", "node-1")
+            am.put_int("bucket", (i % 16).to_i64())
+            let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000000u64 + i), .Double(i.to_f64()))
+            dp.with_attributes(am.into_raw())
+            pts.push(dp.build())
+        }
+        let metric = redaction.RawMetricBuilder.new("bench.latency", "Bench latency", "ms").build_gauge(move pts)
+        let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("bench.metrics", "1.0"))
+        sm.push_metric(metric)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("bench-api", "env", "perf"))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let rm_rep = s.ingest_metrics(policy.redact_metrics(mb.build()))?
+        assert rm_rep.accepted == n
+
+        let rss = std.perf.peak_rss_bytes() ?? 0
+        let counts = s.table_counts()?
+        assert counts.spans == n
+        assert counts.logs == n
+        assert counts.metric_points == n
+        std.sys.Stdio.eprintln(
+            "spans(2000): variant_encode_ns=${rt.timings.variant_encode_ns} signal_write_ns=${rt.timings.signal_write_ns} search_plan_ns=${rt.timings.search_plan_ns} search_write_ns=${rt.timings.search_write_ns} commit_ns=${rt.timings.commit_ns}"
+        )
+        std.sys.Stdio.eprintln(
+            "logs(2000): variant_encode_ns=${rlog.timings.variant_encode_ns} signal_write_ns=${rlog.timings.signal_write_ns} search_plan_ns=${rlog.timings.search_plan_ns} search_write_ns=${rlog.timings.search_write_ns} commit_ns=${rlog.timings.commit_ns}"
+        )
+        std.sys.Stdio.eprintln(
+            "metrics(2000): variant_encode_ns=${rm_rep.timings.variant_encode_ns} signal_write_ns=${rm_rep.timings.signal_write_ns} search_plan_ns=${rm_rep.timings.search_plan_ns} search_write_ns=${rm_rep.timings.search_write_ns} commit_ns=${rm_rep.timings.commit_ns}"
+        )
+        std.sys.Stdio.eprintln("peak_rss_bytes=${rss}")
+    }
+}

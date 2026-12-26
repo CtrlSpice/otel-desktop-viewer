@@ -1,0 +1,189 @@
+namespace store
+
+pub const SCHEMA_VERSION: i64 = 30
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "failed to read DDL file: ${path}" }
+        std.Malformed { .. } => fail Error { message: "DDL file is not valid UTF-8: ${path}" }
+    }
+}
+
+priv fn parse_order_lines(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in content.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn strip_sql_suffix(name: str) -> str {
+    if name.ends_with(".sql") {
+        name[0..(name.len() - 4)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn sql_quote_literal(s: str) -> str {
+    let escaped = s.replace("'", "''")
+    "'${escaped}'"
+}
+
+priv fn table_exists(
+    conn: duckdb_sys.Connection
+    name: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let lit = sql_quote_literal(name)
+    let opt = conn_query_u64(
+        conn
+        "select count(*) from information_schema.tables where table_catalog = current_database() and table_schema = current_schema() and table_name = ${lit}"
+    )?
+    (opt ?? 0) > 0
+}
+
+priv fn type_exists(
+    conn: duckdb_sys.Connection
+    name: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let lit = sql_quote_literal(name)
+    let opt = conn_query_u64(
+        conn
+        "select count(*) from duckdb_types() where database_name = current_database() and schema_name = current_schema() and type_name = ${lit}"
+    )?
+    (opt ?? 0) > 0
+}
+
+priv fn verify_existing_schema(
+    conn: duckdb_sys.Connection
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    if !table_exists(conn, "schema_meta")? {
+        if table_exists(conn, "spans")? || table_exists(conn, "logs")? || table_exists(conn, "metric_records")? {
+            fail Error { message: "database has telemetry tables without schema_meta (pre-versioning schema unsupported)" }
+        }
+        return false
+    }
+    let shape = conn_query(
+        conn
+        "select count(*), count(*) filter (where column_name = 'version' and data_type = 'INTEGER') from duckdb_columns() where database_name = current_database() and schema_name = current_schema() and table_name = 'schema_meta'"
+    )?
+    let shape_check = try {
+        if shape.row_count() == 0 {
+            fail Error { message: "schema_meta column check returned no rows" }
+        }
+        let col_count = shape.get_u64(0, 0)
+        let valid_count = shape.get_u64(1, 0)
+        if col_count != 1 || valid_count != 1 {
+            fail Error { message: "schema_meta has malformed schema metadata: expected 1 INTEGER column 'version', found cols=${col_count} valid=${valid_count}" }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move shape)
+    match shape_check {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+    let res = conn_query(conn, "select count(*), min(version), max(version) from schema_meta")?
+    let check = try {
+        if res.row_count() == 0 {
+            fail Error { message: "schema_meta returned no rows" }
+        }
+        let n = res.get_u64(0, 0)
+        if n != 1 {
+            fail Error { message: "schema_meta must contain exactly 1 row, found ${n}" }
+        }
+        if res.is_null(1, 0) || res.is_null(2, 0) {
+            fail Error { message: "schema_meta contains NULL version" }
+        }
+        let min_v = res.get_i64(1, 0)
+        let max_v = res.get_i64(2, 0)
+        if min_v != SCHEMA_VERSION || max_v != SCHEMA_VERSION {
+            fail Error { message: "unsupported schema version: expected ${SCHEMA_VERSION}, found min=${min_v} max=${max_v}" }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move res)
+    match check {
+        .Err(e) => fail e
+        .Ok(_) => true
+    }
+}
+
+priv fn apply_ddl_dir(
+    conn: duckdb_sys.Connection
+    ddl_dir: str
+    subdir: str
+    probe_types: bool
+) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let dir_path = std.path.join(ddl_dir, subdir)
+    let order_path = std.path.join(dir_path, "_order")
+    let order_text = read_file_text(order_path)?
+    let entries = parse_order_lines(order_text)
+    for i in 0..entries.len() {
+        let filename = entries.items.get(i).clone()
+        if probe_types {
+            let tname = strip_sql_suffix(filename)
+            if type_exists(conn, tname)? {
+                continue
+            }
+        }
+        let sql_path = std.path.join(dir_path, filename)
+        let sql = read_file_text(sql_path)?
+        conn.exec(sql) catch {
+            e => fail Error { message: "apply DDL ${subdir}/${filename}: ${e.message}" }
+        }
+    }
+}
+
+priv fn lock_down_external_access(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let rs = conn_query(conn, "select current_setting('enable_external_access')::boolean")?
+    let enabled = try {
+        if rs.row_count() == 0 {
+            fail Error { message: "failed to read DuckDB enable_external_access setting" }
+        }
+        rs.get_bool(0, 0)
+    }
+    duckdb_sys.ResultSet.destroy(move rs)
+    let is_enabled = match enabled {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+    if is_enabled {
+        conn_exec(conn, "set allow_community_extensions = false")?
+        conn_exec(conn, "set autoinstall_known_extensions = false")?
+        conn_exec(conn, "set enable_external_access = false")?
+    }
+}
+
+priv fn init_schema_v30(
+    conn: duckdb_sys.Connection
+    ddl_dir: str
+) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    conn.register_otel_udf_stubs() catch { e => fail map_db_err(e) }
+    conn_exec(conn, "set variant_minimum_shredding_size = 0")?
+    let already_init = verify_existing_schema(conn)?
+    if !already_init {
+        conn_exec(conn, "BEGIN TRANSACTION")?
+        let applied = try {
+            apply_ddl_dir(conn, ddl_dir, "types", true)?
+            apply_ddl_dir(conn, ddl_dir, "tables", false)?
+            apply_ddl_dir(conn, ddl_dir, "indexes", false)?
+            apply_ddl_dir(conn, ddl_dir, "macros", false)?
+            conn_exec(conn, "create table if not exists schema_meta (version integer)")?
+            conn_exec(conn, "insert into schema_meta (version) values (${SCHEMA_VERSION})")?
+            conn_exec(conn, "COMMIT")?
+        }
+        match applied {
+            .Err(e) => {
+                let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+                fail e
+            }
+            .Ok(_) => {}
+        }
+    }
+    lock_down_external_access(conn)?
+}

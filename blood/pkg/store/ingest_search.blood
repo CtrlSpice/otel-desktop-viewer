@@ -1,0 +1,274 @@
+namespace store
+
+priv fn drop_search_tables(conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
+    drop_temp_table(conn, "stream_services")
+    drop_temp_table(conn, "stream_existing_root_tokens")
+    drop_temp_table(conn, "stream_root_tokens")
+    drop_temp_table(conn, "stream_root_tokens_raw")
+    drop_temp_table(conn, "stream_tokens")
+    drop_temp_table(conn, "stream_links")
+    drop_temp_table(conn, "stream_values")
+    drop_temp_table(conn, "stream_paths")
+    drop_temp_table(conn, "stream_added_owners")
+    drop_temp_table(conn, "stream_new_refs")
+    drop_temp_table(conn, "stream_owners")
+}
+
+priv fn write_search_plan(
+    conn: duckdb_sys.Connection
+    plan: searchindex.BatchPlan
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if plan.owners.is_empty() && plan.services.is_empty() {
+        return
+    }
+    let res = try {
+        if !plan.owners.is_empty() {
+            conn_exec(
+                conn
+                "create or replace temp table stream_owners (ref varchar, signal varchar, owner varchar, root_key varchar, record_key varchar, parent_ref varchar, resource_ref varchar, scope_ref varchar, fingerprint varchar, local_id uinteger)"
+            )?
+            let oapp = conn_appender_create(conn, "temp", "stream_owners")?
+            let ofill = try {
+                for i in 0..plan.owners.len() {
+                    let o: view searchindex.OwnerRow = plan.owners.items.get(i)
+                    oapp.begin_row() catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.ref_key) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.signal) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.owner) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.root_key) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.record_key) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.parent_ref) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.resource_ref) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.scope_ref) catch { e => fail map_db_err(e) }
+                    oapp.append_str(o.fingerprint) catch { e => fail map_db_err(e) }
+                    oapp.append_u32(o.local_id) catch { e => fail map_db_err(e) }
+                    oapp.end_row() catch { e => fail map_db_err(e) }
+                }
+            }
+            match ofill {
+                .Err(e) => {
+                    app_close_quiet(move oapp)
+                    fail e
+                }
+                .Ok(_) => app_close(move oapp)?
+            }
+
+            conn_exec(
+                conn
+                "create or replace temp table stream_new_refs as select i.ref, i.local_id from stream_owners i where not exists (select 1 from search_owners o where o.ref = i.ref)"
+            )?
+            conn_exec(
+                conn
+                "insert into search_owners (ref, signal, owner, root_key, record_key, parent_ref, resource_ref, scope_ref, fingerprint) select i.ref, i.signal, i.owner, i.root_key, i.record_key, nullif(i.parent_ref, ''), nullif(i.resource_ref, ''), nullif(i.scope_ref, ''), i.fingerprint from stream_owners i join stream_new_refs nr using(ref) on conflict(ref) do nothing"
+            )?
+            conn_exec(
+                conn
+                "create or replace temp table stream_added_owners as select o.id, o.signal, o.owner, o.record_key, nr.local_id from search_owners o join stream_new_refs nr using(ref)"
+            )?
+
+            if !plan.postings.is_empty() {
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_paths (identity varchar, owner varchar, path varchar, kind varchar, key varchar, key_text varchar, attribute_scope varchar, is_attribute boolean, local_id uinteger)"
+                )?
+                let papp = conn_appender_create(conn, "temp", "stream_paths")?
+                let pfill = try {
+                    for i in 0..plan.paths.len() {
+                        let p: view searchindex.PathRow = plan.paths.items.get(i)
+                        papp.begin_row() catch { e => fail map_db_err(e) }
+                        papp.append_str(p.identity) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.owner) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.path_json) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.kind) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.key) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.key_text) catch { e => fail map_db_err(e) }
+                        papp.append_str(p.attribute_scope) catch { e => fail map_db_err(e) }
+                        papp.append_bool(p.is_attribute) catch { e => fail map_db_err(e) }
+                        papp.append_u32(p.local_id) catch { e => fail map_db_err(e) }
+                        papp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+                match pfill {
+                    .Err(e) => {
+                        app_close_quiet(move papp)
+                        fail e
+                    }
+                    .Ok(_) => app_close(move papp)?
+                }
+
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_values (identity varchar, kind varchar, value varchar, local_id uinteger)"
+                )?
+                let vapp = conn_appender_create(conn, "temp", "stream_values")?
+                let vfill = try {
+                    for i in 0..plan.values.len() {
+                        let v: view searchindex.ValueRow = plan.values.items.get(i)
+                        vapp.begin_row() catch { e => fail map_db_err(e) }
+                        vapp.append_str(v.identity) catch { e => fail map_db_err(e) }
+                        vapp.append_str(v.kind) catch { e => fail map_db_err(e) }
+                        match v.value {
+                            .Some(s) => vapp.append_str(s) catch { e => fail map_db_err(e) }
+                            .None => vapp.append_null() catch { e => fail map_db_err(e) }
+                        }
+                        vapp.append_u32(v.local_id) catch { e => fail map_db_err(e) }
+                        vapp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+                match vfill {
+                    .Err(e) => {
+                        app_close_quiet(move vapp)
+                        fail e
+                    }
+                    .Ok(_) => app_close(move vapp)?
+                }
+
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_links (owner_id uinteger, path_id uinteger, value_id uinteger)"
+                )?
+                let lapp = conn_appender_create(conn, "temp", "stream_links")?
+                let lfill = try {
+                    for i in 0..plan.postings.len() {
+                        let l = plan.postings.items.get(i)
+                        lapp.begin_row() catch { e => fail map_db_err(e) }
+                        lapp.append_u32(l.owner_local_id) catch { e => fail map_db_err(e) }
+                        lapp.append_u32(l.path_local_id) catch { e => fail map_db_err(e) }
+                        lapp.append_u32(l.value_local_id) catch { e => fail map_db_err(e) }
+                        lapp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+                match lfill {
+                    .Err(e) => {
+                        app_close_quiet(move lapp)
+                        fail e
+                    }
+                    .Ok(_) => app_close(move lapp)?
+                }
+
+                conn_exec(
+                    conn
+                    "with added_paths as materialized (insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) select identity, owner, path::json, kind, key, key_text, attribute_scope, is_attribute from stream_paths i where not exists (select 1 from search_paths p where p.identity = i.identity) returning id), path_ids as materialized (select p.id, i.local_id from search_paths p join stream_paths i using(identity) cross join (select count(*) n from added_paths) done where done.n >= 0), added_values as materialized (insert into search_values (identity, kind, value) select identity, kind, value from stream_values i where not exists (select 1 from search_values v where v.identity = i.identity) returning id), value_ids as materialized (select v.id, i.local_id from search_values v join stream_values i using(identity) cross join (select count(*) n from added_values) done where done.n >= 0) insert into search_postings select o.id, p.id, v.id from stream_links l join stream_added_owners o on o.local_id = l.owner_id join path_ids p on p.local_id = l.path_id join value_ids v on v.local_id = l.value_id"
+                )?
+            }
+
+            if !plan.root_tokens.is_empty() {
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_tokens (token_hash ubigint not null, token_len uinteger not null, sig0 ubigint not null, sig1 ubigint not null, sig2 ubigint not null, sig3 ubigint not null, token varchar not null)"
+                )?
+                let tapp = conn_appender_create(conn, "temp", "stream_tokens")?
+                let tfill = try {
+                    for i in 0..plan.tokens.len() {
+                        let t: view searchindex.TokenRow = plan.tokens.items.get(i)
+                        tapp.begin_row() catch { e => fail map_db_err(e) }
+                        tapp.append_u64(t.token_hash) catch { e => fail map_db_err(e) }
+                        tapp.append_u32(t.token_len) catch { e => fail map_db_err(e) }
+                        tapp.append_u64(t.sig0) catch { e => fail map_db_err(e) }
+                        tapp.append_u64(t.sig1) catch { e => fail map_db_err(e) }
+                        tapp.append_u64(t.sig2) catch { e => fail map_db_err(e) }
+                        tapp.append_u64(t.sig3) catch { e => fail map_db_err(e) }
+                        tapp.append_str(t.token) catch { e => fail map_db_err(e) }
+                        tapp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+                match tfill {
+                    .Err(e) => {
+                        app_close_quiet(move tapp)
+                        fail e
+                    }
+                    .Ok(_) => app_close(move tapp)?
+                }
+
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_root_tokens_raw (signal utinyint not null, root_id varchar not null, token_hash ubigint not null, token varchar not null)"
+                )?
+                let rtapp = conn_appender_create(conn, "temp", "stream_root_tokens_raw")?
+                let rtfill = try {
+                    for i in 0..plan.root_tokens.len() {
+                        let rt: view searchindex.RootTokenRow = plan.root_tokens.items.get(i)
+                        rtapp.begin_row() catch { e => fail map_db_err(e) }
+                        rtapp.append_u8(rt.signal) catch { e => fail map_db_err(e) }
+                        rtapp.append_str(rt.root_id.to_uuid()) catch { e => fail map_db_err(e) }
+                        rtapp.append_u64(rt.token_hash) catch { e => fail map_db_err(e) }
+                        rtapp.append_str(rt.token) catch { e => fail map_db_err(e) }
+                        rtapp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+                match rtfill {
+                    .Err(e) => {
+                        app_close_quiet(move rtapp)
+                        fail e
+                    }
+                    .Ok(_) => app_close(move rtapp)?
+                }
+
+                conn_exec(
+                    conn
+                    "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select i.token_hash, i.token_len, i.sig0, i.sig1, i.sig2, i.sig3, i.token from stream_tokens i where not exists (select 1 from search_tokens t where t.token_hash = i.token_hash and t.token = i.token)"
+                )?
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_root_tokens as select distinct r.signal, r.root_id::uuid as root_id, t.id as token_id from stream_root_tokens_raw r join search_tokens t on t.token_hash = r.token_hash and t.token = r.token where r.signal not in (0::utinyint, 1::utinyint) or exists (select 1 from stream_added_owners o where o.signal = '' and ((o.owner = 'resource' and r.signal = 0::utinyint) or (o.owner = 'scope' and r.signal = 1::utinyint)) and try_cast(o.record_key as uuid) = r.root_id::uuid)"
+                )?
+                let existing_filter = if plan.append_only_logs {
+                    " where signal in (2::utinyint, 4::utinyint, 5::utinyint)"
+                } else {
+                    ""
+                }
+                conn_exec(
+                    conn
+                    "create or replace temp table stream_existing_root_tokens as select distinct p.signal, p.root_id, p.token_id from search_token_postings p join (select distinct signal, root_id from stream_root_tokens${existing_filter}) r on r.signal = p.signal and r.root_id = p.root_id"
+                )?
+                conn_exec(
+                    conn
+                    "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s where not exists (select 1 from stream_existing_root_tokens e where e.signal = s.signal and e.root_id = s.root_id and e.token_id = s.token_id)"
+                )?
+            }
+        }
+
+        if !plan.services.is_empty() {
+            conn_exec(
+                conn
+                "create or replace temp table stream_services (resource_id varchar, service_ref varchar, name varchar, namespace varchar, name_kind varchar, namespace_kind varchar, name_preview varchar, namespace_preview varchar)"
+            )?
+            let svapp = conn_appender_create(conn, "temp", "stream_services")?
+            let svfill = try {
+                for i in 0..plan.services.len() {
+                    let sv: view searchindex.ServiceRow = plan.services.items.get(i)
+                    svapp.begin_row() catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.resource_id.to_uuid()) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.service_ref) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.name) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.r#namespace) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.name_kind) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.namespace_kind) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.name_preview) catch { e => fail map_db_err(e) }
+                    svapp.append_str(sv.namespace_preview) catch { e => fail map_db_err(e) }
+                    svapp.end_row() catch { e => fail map_db_err(e) }
+                }
+            }
+            match svfill {
+                .Err(e) => {
+                    app_close_quiet(move svapp)
+                    fail e
+                }
+                .Ok(_) => app_close(move svapp)?
+            }
+            conn_exec(
+                conn
+                "insert into search_services (ref, name, namespace, name_kind, namespace_kind, name_preview, namespace_preview) select distinct on (service_ref) service_ref, name, namespace, name_kind, namespace_kind, name_preview, namespace_preview from stream_services i where not exists (select 1 from search_services s where s.ref = i.service_ref) order by service_ref, resource_id"
+            )?
+            conn_exec(
+                conn
+                "insert into search_service_resources select resource_id::uuid, service_ref from stream_services on conflict(resource_id) do nothing"
+            )?
+        }
+    }
+    drop_search_tables(conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}

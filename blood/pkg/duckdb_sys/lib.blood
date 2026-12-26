@@ -65,6 +65,7 @@ priv extern service RawDuckDb {
     fn append_f64_list(app: u64, vals: [f64]) -> i32 = "duckdb_shim_append_f64_list"
     fn appender_flush(app: u64) -> i32 = "duckdb_shim_appender_flush"
     fn appender_close(app: u64) -> i32 = "duckdb_shim_appender_close"
+    fn register_otel_udf_stubs(conn: u64) -> i32 = "duckdb_shim_register_otel_udf_stubs"
 }
 
 @derive(Eq, Show)
@@ -240,6 +241,7 @@ pub service DuckDb {
     fn appender_flush(app: Appender) fails { DbError }
     fn appender_close(move app: Appender) fails { DbError }
     fn appender_close_quiet(move app: Appender)
+    fn register_otel_udf_stubs(conn: Connection) fails { DbError }
 }
 
 pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
@@ -530,6 +532,10 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
         let Appender { raw } = app
         let _ = RawDuckDb.appender_close(raw)
     }
+
+    fn register_otel_udf_stubs(conn: Connection) fails { DbError } {
+        check_rc(RawDuckDb.register_otel_udf_stubs(conn.raw))?
+    }
 }
 
 pub bundle DuckDbLive = { RawDuckDb, DuckDb.Live }
@@ -769,4 +775,8 @@ pub fn Connection.appender_create(
     table: str
 ) -> Appender needs { DuckDb } fails { DbError } {
     DuckDb.appender_create(conn, schema, table)?
+}
+
+pub fn Connection.register_otel_udf_stubs(conn: Connection) needs { DuckDb } fails { DbError } {
+    DuckDb.register_otel_udf_stubs(conn)?
 }

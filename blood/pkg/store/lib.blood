@@ -1,0 +1,680 @@
+namespace store
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct StageTimings {
+    pub variant_encode_ns: u64
+    pub signal_write_ns: u64
+    pub search_plan_ns: u64
+    pub search_write_ns: u64
+    pub commit_ns: u64
+}
+
+pub fn StageTimings.zero() -> StageTimings {
+    StageTimings {
+        variant_encode_ns: 0
+        signal_write_ns: 0
+        search_plan_ns: 0
+        search_write_ns: 0
+        commit_ns: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IngestReport {
+    pub accepted: u64
+    pub rejected: u64
+    pub timings: StageTimings
+}
+
+@derive(Eq, Show)
+pub struct TableCounts {
+    pub spans: u64
+    pub logs: u64
+    pub metric_records: u64
+    pub metric_points: u64
+    pub exemplars: u64
+    pub search_owners: u64
+    pub search_paths: u64
+    pub search_values: u64
+    pub search_postings: u64
+    pub search_tokens: u64
+    pub search_token_postings: u64
+    pub search_services: u64
+    pub search_service_resources: u64
+}
+
+// Opaque store handle with no raw Database or Connection escape hatches.
+pub linear struct Store {
+    priv db: duckdb_sys.Database
+}
+
+// Linear typestate transaction pipeline: OpenTx -> SignalWrittenTx -> IndexedTx -> IngestReport.
+pub linear struct OpenTx {
+    priv conn: duckdb_sys.Connection
+}
+
+pub linear struct SignalWrittenTx {
+    priv conn: duckdb_sys.Connection
+    priv plan: searchindex.BatchPlan
+    priv accepted: u64
+    priv rejected: u64
+    priv timings: StageTimings
+}
+
+pub linear struct IndexedTx {
+    priv conn: duckdb_sys.Connection
+    priv accepted: u64
+    priv rejected: u64
+    priv timings: StageTimings
+}
+
+// Read-only capability separated from ingestion.
+pub service ReadStore {
+    fn schema_version() -> i64 fails { Error }
+    fn table_counts() -> TableCounts fails { Error }
+    fn trace_count() -> u64 fails { Error }
+    fn service_names() -> Vec<str> fails { Error }
+}
+
+// Write-only ingestion capability separated from arbitrary reads.
+pub service IngestStore {
+    fn ingest_traces(traces: redaction.RedactedTraces) -> IngestReport fails { Error }
+    fn ingest_logs(logs: redaction.RedactedLogs) -> IngestReport fails { Error }
+    fn ingest_metrics(metrics: redaction.RedactedMetrics) -> IngestReport fails { Error }
+}
+
+pub layer ReadStore.Live(s: Store): ReadStore needs { duckdb_sys.DuckDb } {
+    fn schema_version() -> i64 fails { Error } {
+        s.schema_version()?
+    }
+
+    fn table_counts() -> TableCounts fails { Error } {
+        s.table_counts()?
+    }
+
+    fn trace_count() -> u64 fails { Error } {
+        s.trace_count()?
+    }
+
+    fn service_names() -> Vec<str> fails { Error } {
+        s.service_names()?
+    }
+}
+
+pub layer IngestStore.Live(s: Store): IngestStore needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn ingest_traces(traces: redaction.RedactedTraces) -> IngestReport fails { Error } {
+        s.ingest_traces(traces)?
+    }
+
+    fn ingest_logs(logs: redaction.RedactedLogs) -> IngestReport fails { Error } {
+        s.ingest_logs(logs)?
+    }
+
+    fn ingest_metrics(metrics: redaction.RedactedMetrics) -> IngestReport fails { Error } {
+        s.ingest_metrics(metrics)?
+    }
+}
+
+// --- Shared package-private helpers ---
+
+priv fn map_db_err(e: duckdb_sys.DbError) -> Error {
+    Error { message: e.message.clone() }
+}
+
+priv fn map_variant_err(e: variant.Error) -> Error {
+    Error { message: "variant encode failed: ${e}" }
+}
+
+priv fn conn_exec(conn: duckdb_sys.Connection, sql: str) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.exec(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn conn_query(conn: duckdb_sys.Connection, sql: str) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.query(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn conn_query_u64(conn: duckdb_sys.Connection, sql: str) -> Option<u64> needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.query_u64(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn conn_query_i64(conn: duckdb_sys.Connection, sql: str) -> Option<i64> needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.query_i64(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn conn_query_str(conn: duckdb_sys.Connection, sql: str) -> Option<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.query_str(sql) catch { e => fail map_db_err(e) }
+}
+
+priv fn conn_appender_create(
+    conn: duckdb_sys.Connection
+    schema: str
+    table: str
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.appender_create(schema, table) catch { e => fail map_db_err(e) }
+}
+
+priv fn app_close(move app: duckdb_sys.Appender) needs { duckdb_sys.DuckDb } fails { Error } {
+    duckdb_sys.Appender.close(move app) catch { e => fail map_db_err(e) }
+}
+
+priv fn app_close_quiet(move app: duckdb_sys.Appender) needs { duckdb_sys.DuckDb } {
+    duckdb_sys.Appender.close_quiet(move app)
+}
+
+priv fn cleanup_exec(conn: duckdb_sys.Connection, sql: str) -> bool needs { duckdb_sys.DuckDb } {
+    try {
+        conn.exec(sql)?
+        true
+    } catch {
+        duckdb_sys.DbError { .. } => false
+    }
+}
+
+priv fn rollback_and_disconnect(move conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
+    let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+    duckdb_sys.Connection.disconnect(move conn)
+}
+
+priv fn drop_temp_table(conn: duckdb_sys.Connection, name: str) needs { duckdb_sys.DuckDb } {
+    let _dropped = cleanup_exec(conn, "drop table if exists ${name}")
+}
+
+// Buffered CSPRNG UUIDv4 generator backed by std.sys.Random.
+priv struct UuidGen {
+    buf: Vec<u8>
+    pos: u64
+}
+
+priv fn make_uuid_gen() -> UuidGen {
+    UuidGen { buf: [], pos: 0 }
+}
+
+priv fn load_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56)
+        | (b[at + 1].to_u64() << 48)
+        | (b[at + 2].to_u64() << 40)
+        | (b[at + 3].to_u64() << 32)
+        | (b[at + 4].to_u64() << 24)
+        | (b[at + 5].to_u64() << 16)
+        | (b[at + 6].to_u64() << 8)
+        | b[at + 7].to_u64()
+}
+
+priv fn next_uuid(mut g: UuidGen) -> ids.EntityUuid needs { std.sys.Random } fails { Error } {
+    if g.pos + 16 > g.buf.len() {
+        let chunk = std.sys.Random.bytes(4096) catch {
+            e => fail Error { message: "random bytes failed: ${e}" }
+        }
+        if chunk.len() < 16 {
+            fail Error { message: "random source returned fewer than 16 bytes" }
+        }
+        g.buf = move chunk
+        g.pos = 0
+    }
+    let slice = g.buf.view_range(g.pos, g.pos + 16)
+    g.pos += 16
+    let hi = (load_u64_be(slice, 0) & 0xffff_ffff_ffff_0fffu64) | 0x0000_0000_0000_4000u64
+    let lo = (load_u64_be(slice, 8) & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64
+    ids.EntityUuid.from_parts(hi, lo)
+}
+
+// Per-batch resource and scope staging so each distinct context encodes its VARIANT once.
+priv struct ContextStager {
+    res_map: Map<ids.EntityUuid, u32>
+    sc_map: Map<ids.EntityUuid, u32>
+    res_rows: Vec<StagedResource>
+    sc_rows: Vec<StagedScope>
+    next_res: u32
+    next_sc: u32
+}
+
+priv struct StagedResource {
+    local_id: u32
+    id_str: str
+    payload_id_str: str
+    schema_url: str
+    attrs_blob: Vec<u8>
+    dropped: u32
+}
+
+priv struct StagedScope {
+    local_id: u32
+    id_str: str
+    name: str
+    version: str
+    schema_url: str
+    attrs_blob: Vec<u8>
+    dropped: u32
+}
+
+priv fn make_context_stager() -> ContextStager {
+    ContextStager {
+        res_map: Map.new<ids.EntityUuid, u32>()
+        sc_map: Map.new<ids.EntityUuid, u32>()
+        res_rows: []
+        sc_rows: []
+        next_res: 0
+        next_sc: 0
+    }
+}
+
+priv fn intern_resource(
+    mut st: ContextStager
+    res: redaction.RedactedResource
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> (u32, ids.EntityUuid, ids.EntityUuid) fails { Error } {
+    let payload_id = searchindex.resource_payload_id(res.attributes(), res.dropped_attributes_count())
+    let res_id = searchindex.resource_id(payload_id, schema_url)
+    if st.res_map.lookup(res_id) is .Some(local_id) {
+        return (local_id, res_id, payload_id)
+    }
+    let t0 = std.perf.now_ns()
+    enc.encode_map_into(res.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+    let blob: Vec<u8> = []
+    blob.push_bytes(vbuf.as_blob())
+    variant_encode_ns += std.perf.now_ns() - t0
+    let local_id = st.next_res
+    st.next_res += 1
+    st.res_map.insert(res_id, local_id)
+    st.res_rows.push(StagedResource {
+        local_id: local_id
+        id_str: res_id.to_uuid()
+        payload_id_str: payload_id.to_uuid()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: res.dropped_attributes_count()
+    })
+    (local_id, res_id, payload_id)
+}
+
+priv fn intern_scope(
+    mut st: ContextStager
+    sc: redaction.RedactedScope
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> (u32, ids.EntityUuid) fails { Error } {
+    let sc_id = searchindex.scope_id(
+        sc.name()
+        sc.version()
+        schema_url
+        sc.attributes()
+        sc.dropped_attributes_count()
+    )
+    if st.sc_map.lookup(sc_id) is .Some(local_id) {
+        return (local_id, sc_id)
+    }
+    let t0 = std.perf.now_ns()
+    enc.encode_map_into(sc.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+    let blob: Vec<u8> = []
+    blob.push_bytes(vbuf.as_blob())
+    variant_encode_ns += std.perf.now_ns() - t0
+    let local_id = st.next_sc
+    st.next_sc += 1
+    st.sc_map.insert(sc_id, local_id)
+    st.sc_rows.push(StagedScope {
+        local_id: local_id
+        id_str: sc_id.to_uuid()
+        name: sc.name().to_owned()
+        version: sc.version().to_owned()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: sc.dropped_attributes_count()
+    })
+    (local_id, sc_id)
+}
+
+priv fn flush_context_tables(
+    st: ContextStager
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(
+        conn
+        "create or replace temp table stage_resources (local_id uinteger, id varchar, payload_id varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+    let rapp = conn_appender_create(conn, "temp", "stage_resources")?
+    let rfill = try {
+        for i in 0..st.res_rows.len() {
+            let r: view StagedResource = st.res_rows.items.get(i)
+            rapp.begin_row() catch { e => fail map_db_err(e) }
+            rapp.append_u32(r.local_id) catch { e => fail map_db_err(e) }
+            rapp.append_str(r.id_str) catch { e => fail map_db_err(e) }
+            rapp.append_str(r.payload_id_str) catch { e => fail map_db_err(e) }
+            rapp.append_str(r.schema_url) catch { e => fail map_db_err(e) }
+            rapp.append_blob(r.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+            rapp.append_u32(r.dropped) catch { e => fail map_db_err(e) }
+            rapp.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match rfill {
+        .Err(e) => {
+            app_close_quiet(move rapp)
+            fail e
+        }
+        .Ok(_) => app_close(move rapp)?
+    }
+
+    conn_exec(
+        conn
+        "create or replace temp table stage_scopes (local_id uinteger, id varchar, name varchar, version varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+    let sapp = conn_appender_create(conn, "temp", "stage_scopes")?
+    let sfill = try {
+        for i in 0..st.sc_rows.len() {
+            let sc: view StagedScope = st.sc_rows.items.get(i)
+            sapp.begin_row() catch { e => fail map_db_err(e) }
+            sapp.append_u32(sc.local_id) catch { e => fail map_db_err(e) }
+            sapp.append_str(sc.id_str) catch { e => fail map_db_err(e) }
+            sapp.append_str(sc.name) catch { e => fail map_db_err(e) }
+            sapp.append_str(sc.version) catch { e => fail map_db_err(e) }
+            sapp.append_str(sc.schema_url) catch { e => fail map_db_err(e) }
+            sapp.append_blob(sc.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+            sapp.append_u32(sc.dropped) catch { e => fail map_db_err(e) }
+            sapp.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match sfill {
+        .Err(e) => {
+            app_close_quiet(move sapp)
+            fail e
+        }
+        .Ok(_) => app_close(move sapp)?
+    }
+}
+
+priv fn drop_context_tables(conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
+    drop_temp_table(conn, "stage_resources")
+    drop_temp_table(conn, "stage_scopes")
+}
+
+// --- Store lifecycle ---
+
+pub fn Store.open(
+    path: str
+    ddl_dir: str
+) -> Store needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let db = duckdb_sys.Database.open(path) catch { e => fail map_db_err(e) }
+    let init = try {
+        let conn = duckdb_sys.Connection.connect(db) catch { e => fail map_db_err(e) }
+        let res = try { init_schema_v30(conn, ddl_dir)? }
+        duckdb_sys.Connection.disconnect(move conn)
+        match res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    match init {
+        .Err(e) => {
+            duckdb_sys.Database.close(move db)
+            fail e
+        }
+        .Ok(_) => Store { db: move db }
+    }
+}
+
+pub fn Store.open_memory(
+    ddl_dir: str
+) -> Store needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    Store.open(":memory:", ddl_dir)?
+}
+
+pub fn Store.close(move s: Store) needs { duckdb_sys.DuckDb } {
+    let Store { db } = s
+    duckdb_sys.Database.close(move db)
+}
+
+pub fn Store.checkpoint(s: Store) needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try { conn_exec(conn, "CHECKPOINT")? }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}
+
+pub fn Store.schema_version(s: Store) -> i64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let opt = conn_query_i64(conn, "select version from schema_meta limit 1")?
+        match opt {
+            .Some(v) => v
+            .None => fail Error { message: "schema_meta is empty" }
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn count_table(
+    conn: duckdb_sys.Connection
+    table: str
+) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let opt = conn_query_u64(conn, "select count(*) from ${table}")?
+    opt ?? 0
+}
+
+pub fn Store.table_counts(s: Store) -> TableCounts needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        TableCounts {
+            spans: count_table(conn, "spans")?
+            logs: count_table(conn, "logs")?
+            metric_records: count_table(conn, "metric_records")?
+            metric_points: count_table(conn, "metric_points")?
+            exemplars: count_table(conn, "exemplars")?
+            search_owners: count_table(conn, "search_owners")?
+            search_paths: count_table(conn, "search_paths")?
+            search_values: count_table(conn, "search_values")?
+            search_postings: count_table(conn, "search_postings")?
+            search_tokens: count_table(conn, "search_tokens")?
+            search_token_postings: count_table(conn, "search_token_postings")?
+            search_services: count_table(conn, "search_services")?
+            search_service_resources: count_table(conn, "search_service_resources")?
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(c) => c
+    }
+}
+
+pub fn Store.trace_count(s: Store) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let opt = conn_query_u64(conn, "select count(distinct trace_id) from spans")?
+        opt ?? 0
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+pub fn Store.service_names(s: Store) -> Vec<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let rs = conn_query(conn, "select distinct name from search_services where name <> '' order by name")?
+        let rows = try {
+            let out: Vec<str> = []
+            let count = rs.row_count()
+            for r in 0..count {
+                if !rs.is_null(0, r) {
+                    let s_val = rs.get_str(0, r) catch { e => fail map_db_err(e) }
+                    out.push(move s_val)
+                }
+            }
+            out
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match rows {
+            .Err(e) => fail e
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn store_query_u64(
+    s: Store
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try { conn_query_u64(conn, sql)? }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn store_query_str(
+    s: Store
+    sql: str
+) -> Option<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try { conn_query_str(conn, sql)? }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+// --- Typestate transaction pipeline ---
+
+pub fn Store.begin_ingest(s: Store) -> OpenTx needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "set variant_minimum_shredding_size = 0")?
+        conn_exec(conn, "BEGIN TRANSACTION")?
+    }
+    match res {
+        .Err(e) => {
+            duckdb_sys.Connection.disconnect(move conn)
+            fail e
+        }
+        .Ok(_) => OpenTx { conn: move conn }
+    }
+}
+
+pub fn OpenTx.rollback(move tx: OpenTx) needs { duckdb_sys.DuckDb } {
+    let OpenTx { conn } = tx
+    rollback_and_disconnect(move conn)
+}
+
+pub fn SignalWrittenTx.rollback(move tx: SignalWrittenTx) needs { duckdb_sys.DuckDb } {
+    let SignalWrittenTx { conn, .. } = tx
+    rollback_and_disconnect(move conn)
+}
+
+pub fn IndexedTx.rollback(move tx: IndexedTx) needs { duckdb_sys.DuckDb } {
+    let IndexedTx { conn, .. } = tx
+    rollback_and_disconnect(move conn)
+}
+
+pub fn SignalWrittenTx.write_search_index(
+    move tx: SignalWrittenTx
+) -> IndexedTx needs { duckdb_sys.DuckDb } fails { Error } {
+    let SignalWrittenTx { conn, plan, accepted, rejected, timings } = tx
+    let t0 = std.perf.now_ns()
+    let res = try { write_search_plan(conn, plan)? }
+    let search_write_ns = std.perf.now_ns() - t0
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok(_) => IndexedTx {
+            conn: move conn
+            accepted: accepted
+            rejected: rejected
+            timings: StageTimings {
+                variant_encode_ns: timings.variant_encode_ns
+                signal_write_ns: timings.signal_write_ns
+                search_plan_ns: timings.search_plan_ns
+                search_write_ns: search_write_ns
+                commit_ns: timings.commit_ns
+            }
+        }
+    }
+}
+
+pub fn IndexedTx.commit(
+    move tx: IndexedTx
+) -> IngestReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let IndexedTx { conn, accepted, rejected, timings } = tx
+    let t0 = std.perf.now_ns()
+    let res = try { conn_exec(conn, "COMMIT")? }
+    let commit_ns = std.perf.now_ns() - t0
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok(_) => {
+            duckdb_sys.Connection.disconnect(move conn)
+            IngestReport {
+                accepted: accepted
+                rejected: rejected
+                timings: StageTimings {
+                    variant_encode_ns: timings.variant_encode_ns
+                    signal_write_ns: timings.signal_write_ns
+                    search_plan_ns: timings.search_plan_ns
+                    search_write_ns: timings.search_write_ns
+                    commit_ns: commit_ns
+                }
+            }
+        }
+    }
+}
+
+// --- Convenience end-to-end ingest methods ---
+
+pub fn Store.ingest_traces(
+    s: Store
+    traces: redaction.RedactedTraces
+) -> IngestReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let tx0 = s.begin_ingest()?
+    let tx1 = tx0.write_traces(traces)?
+    let tx2 = tx1.write_search_index()?
+    tx2.commit()?
+}
+
+pub fn Store.ingest_logs(
+    s: Store
+    logs: redaction.RedactedLogs
+) -> IngestReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let tx0 = s.begin_ingest()?
+    let tx1 = tx0.write_logs(logs)?
+    let tx2 = tx1.write_search_index()?
+    tx2.commit()?
+}
+
+pub fn Store.ingest_metrics(
+    s: Store
+    metrics: redaction.RedactedMetrics
+) -> IngestReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let tx0 = s.begin_ingest()?
+    let tx1 = tx0.write_metrics(metrics)?
+    let tx2 = tx1.write_search_index()?
+    tx2.commit()?
+}
