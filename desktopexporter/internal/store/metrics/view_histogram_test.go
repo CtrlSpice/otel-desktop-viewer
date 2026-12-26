@@ -95,7 +95,7 @@ func TestHistogramOptionalStatisticsPreservePresence(t *testing.T) {
 			}
 
 			require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, md)
+				return ingestMetrics(t, ctx, conn, md)
 			}))
 			require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 				rows, err := db.QueryContext(ctx, `select timestamp::varchar, sum, min, max
@@ -219,7 +219,7 @@ func TestHistogramReductionRequiresEveryInputSum(t *testing.T) {
 			}
 
 			require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, md)
+				return ingestMetrics(t, ctx, conn, md)
 			}))
 			metricID := findMetricRef(t, s, ctx, "partial-"+tc.name)
 			raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -272,7 +272,7 @@ func TestHistogramSelectionIsPartitionedByExactScopeIdentity(t *testing.T) {
 		dp.BucketCounts().FromRaw([]uint64{fixture.count, 0})
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -338,7 +338,7 @@ func TestExpHistogramMerge_FoldsBucketsBelowMergedZeroThreshold(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -412,7 +412,7 @@ func TestCumulativeHistogramMerge_DifferencesAcrossBuckets(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("climb.hist", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -489,7 +489,7 @@ func TestCumulativeHistogramMerge_UnchangedReadingsRetainRecordedCounts(t *testi
 	}
 	fixture := makeHistogramFixtureT("unchanged.hist", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	metricID := searchMetricsAll(t, s, ctx)[0]["metricRef"].(string)
 	for _, targetBuckets := range []int64{0, 1, 100} {
@@ -545,7 +545,7 @@ func TestCumulativeHistogramMerge_ResetIsConsistentAcrossFields(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("reset.hist", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -587,7 +587,7 @@ func TestHistogramReductionPreservesUnsignedCountDomain(t *testing.T) {
 		t.Helper()
 		s, ctx := storetest.New(t)
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, fixture)
+			return ingestMetrics(t, ctx, conn, fixture)
 		}))
 		summaries := searchMetricsAll(t, s, ctx)
 		require.Len(t, summaries, 1)
@@ -678,7 +678,7 @@ func TestGetMetricView_WindowSummaryIsOneBucket(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("window.hist", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -747,7 +747,7 @@ func TestGetMetricView_BoundsMismatchIsReported(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("drift.hist", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -831,7 +831,7 @@ func TestExpHistogramMerge_RescalesBeforeSumming(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -906,7 +906,7 @@ func TestExpHistogramMerge_CumulativeSubtractsAcrossAScaleChange(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -961,7 +961,7 @@ func TestGetMetricView_Quantiles(t *testing.T) {
 		count: 60, sum: 200,
 	}})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1089,7 +1089,7 @@ func TestGetMetricView_QuantileHandWorked(t *testing.T) {
 			for _, c := range tc.counts {
 				total += c
 			}
-			return metrics.Ingest(ctx, conn,
+			return ingestMetrics(t, ctx, conn,
 				makeHistogramFixtureT(name, pmetric.AggregationTemporalityDelta, []histTestDP{{
 					timestamp: base, bounds: tc.bounds, counts: tc.counts,
 					count: total, sum: float64(total),
@@ -1099,7 +1099,7 @@ func TestGetMetricView_QuantileHandWorked(t *testing.T) {
 	for i, tc := range expCases {
 		name := fmt.Sprintf("hw.exp.%d", i)
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn,
+			return ingestMetrics(t, ctx, conn,
 				makeExpHistogramFixtureT(name, pmetric.AggregationTemporalityDelta, []expHistTestDP{{
 					timestamp: base, scale: tc.scale,
 					zeroCount: tc.zeroCount, zeroThreshold: 0,
@@ -1185,7 +1185,7 @@ func TestGetMetricView_QuantileHandWorked(t *testing.T) {
 
 	t.Run("aggregate p50 over merged series", func(t *testing.T) {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn,
+			return ingestMetrics(t, ctx, conn,
 				makeHistogramFixtureT("hw.merge", pmetric.AggregationTemporalityDelta, []histTestDP{
 					{timestamp: base, attrs: map[string]string{"route": "/a"},
 						bounds: []float64{1, 2, 5, 10}, counts: []uint64{0, 50, 50, 0, 0}, count: 100, sum: 100},
@@ -1244,7 +1244,7 @@ func TestGetMetricView_CrossSeriesAggregate(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1316,7 +1316,7 @@ func TestGetMetricView_EmptyExplicitBoundsAggregate(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	metricID := findMetricRef(t, s, ctx, "agg.catch-all")
@@ -1426,7 +1426,7 @@ func TestGetMetricView_MergedRowsCarryTheirBucket(t *testing.T) {
 		at(25*time.Second, "VER"),
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1519,7 +1519,7 @@ func TestGetMetricAggregateView(t *testing.T) {
 		})
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn,
+		return ingestMetrics(t, ctx, conn,
 			makeExpHistogramFixtureT("agg.only", pmetric.AggregationTemporalityDelta, dps))
 	}))
 
@@ -1592,7 +1592,7 @@ func TestGetMetricAggregateView(t *testing.T) {
 			})
 		}
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn,
+			return ingestMetrics(t, ctx, conn,
 				makeSumFixtureT("agg.scalar", pmetric.AggregationTemporalityCumulative, sums))
 		}))
 		scalarID := findMetricRef(t, s, ctx, "agg.scalar")
@@ -1651,7 +1651,7 @@ func TestGetMetricView_HistogramMergeFollowsTheZoneAcrossDST(t *testing.T) {
 	fixture := makeHistogramFixtureT("dst.hist", pmetric.AggregationTemporalityDelta,
 		[]histTestDP{dp(morning), dp(evening), dp(monday)})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1737,7 +1737,7 @@ func TestGetMetricView_ColumnWindowMergesTheWholeColumn(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("column.hist", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1867,7 +1867,7 @@ func TestHistogramPointsOwnTheirBounds(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("bounds.hist", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, `select count(distinct explicit_bounds) from metric_datapoints`))
@@ -1904,7 +1904,7 @@ func TestHistogramPointsOwnTheirBounds(t *testing.T) {
 
 	// Reingestion restores every point's original bounds without a cache.
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, makeHistogramFixtureT("bounds.hist",
+		return ingestMetrics(t, ctx, conn, makeHistogramFixtureT("bounds.hist",
 			pmetric.AggregationTemporalityDelta, dps))
 	}))
 	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, `select count(distinct explicit_bounds) from metric_datapoints`))
@@ -1980,7 +1980,7 @@ func TestCumulativeMergeAgainstTheOtelSDK(t *testing.T) {
 	s, storeCtx := storetest.New(t)
 	for _, md := range sink.batches {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(storeCtx, conn, md)
+			return ingestMetrics(t, storeCtx, conn, md)
 		}))
 	}
 
@@ -2056,7 +2056,7 @@ func TestHistogramContribution(t *testing.T) {
 						{timestamp: later, attrs: b, scale: 0, posCounts: []uint64{2}, zeroThreshold: 1, count: 2},
 					})
 				}
-				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, fixture) }))
+				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, fixture) }))
 				metricID := findMetricRef(t, s, ctx, "contribution")
 				var sourceID, seriesID string
 				require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -2154,7 +2154,7 @@ func TestHistogramContributionCumulativeReset(t *testing.T) {
 					{timestamp: later, attrs: b, zeroCount: 4, count: 4},
 				})
 			}
-			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, fixture) }))
+			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, fixture) }))
 			metricID := findMetricRef(t, s, ctx, "reset.contribution")
 			var sourceID string
 			require.NoError(t, s.WithDBRead(func(db *sql.DB) error {

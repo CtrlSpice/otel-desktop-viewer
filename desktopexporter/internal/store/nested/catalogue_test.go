@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -65,8 +66,10 @@ func TestReceivedMetricCatalogueOwnershipAndLifecycle(t *testing.T) {
 	s, err := store.NewStore(t.Context(), path, nil)
 	require.NoError(t, err)
 	ingest := func(marker string, times ...uint64) {
+		sealed := redactiontest.SealMetrics(t, metricFixture(marker, times...))
 		require.NoError(t, s.WithConn(func(c driver.Conn) error {
-			return metrics.Ingest(t.Context(), c, metricFixture(marker, times...))
+			_, err := metrics.IngestReport(t.Context(), c, sealed)
+			return err
 		}))
 	}
 	ingest("old", 10, 30)

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -23,7 +24,8 @@ func insertNamedLog(t *testing.T, s *Store, body string) {
 	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	rec.Body().SetStr(body)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, batch)
+		_, ingestErr := logs.IngestReport(context.Background(), conn, redactiontest.SealLogs(t, batch))
+		return ingestErr
 	}))
 }
 

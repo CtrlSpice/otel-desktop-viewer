@@ -10,6 +10,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -27,21 +28,18 @@ func resourceServiceName(attrs pcommon.Map) string {
 	return ""
 }
 
-// Ingest is IngestReport for callers with nowhere to put the report. Refused
-// rows are still skipped rather than failing the batch.
-func Ingest(ctx context.Context, conn driver.Conn, traces ptrace.Traces) error {
-	_, err := IngestReport(ctx, conn, traces)
-	return err
-}
-
-// IngestReport ingests trace spans into the spans, events and links
+// IngestReport ingests sealed trace spans into the spans, events and links
 // tables, reporting the spans it could not write. A non-empty Rejected is not a
 // failure: the batch landed without them. The caller must hold any required
 // lock on the connection.
 //
 // Check span identities before appending self-contained payloads. Bisection
 // isolates bad rows without separating owners from their attributes.
-func IngestReport(ctx context.Context, conn driver.Conn, traces ptrace.Traces) (_ ingest.Rejected, err error) {
+func IngestReport(ctx context.Context, conn driver.Conn, sealed redaction.RedactedTraces) (_ ingest.Rejected, err error) {
+	traces, err := sealed.Traces()
+	if err != nil {
+		return ingest.Rejected{}, err
+	}
 	defer func() { err = ingest.InterruptedContextError(ctx, err) }()
 
 	if err := ctx.Err(); err != nil {

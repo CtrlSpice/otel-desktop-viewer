@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -36,8 +37,10 @@ func TestExportPreviewBoundsAndMetricSelection(t *testing.T) {
 	other := sm.Metrics().AppendEmpty()
 	other.SetName("other-metric")
 	other.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
+	sealed := redactiontest.SealMetrics(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, data)
+		_, err := metrics.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 	var metricID, otherMetricID, seriesID, pointID string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -161,8 +164,10 @@ func TestExportReconstructionFailuresAreNotAttachments(t *testing.T) {
 	metric := data.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	metric.SetName("export-errors")
 	metric.SetEmptyGauge().DataPoints().AppendEmpty().SetDoubleValue(1)
+	sealed := redactiontest.SealMetrics(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, data)
+		_, err := metrics.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 	var id string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {

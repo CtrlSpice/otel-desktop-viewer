@@ -18,6 +18,8 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -26,6 +28,12 @@ import (
 )
 
 const maxNano = 1<<63 - 1
+
+func ingestMetrics(tb testing.TB, ctx context.Context, conn driver.Conn, md pmetric.Metrics) error {
+	tb.Helper()
+	_, err := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(tb, md))
+	return err
+}
 
 // These values keep each quantile fixture timestamp in a distinct bucket.
 const (
@@ -283,7 +291,7 @@ func TestExactMetricSeriesPreservesMetricOwnership(t *testing.T) {
 		point.Attributes().PutStr("series", "one")
 		point.SetIntValue(int64(i + 1))
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, data)
+			return ingestMetrics(t, ctx, conn, data)
 		}))
 	}
 
@@ -363,7 +371,7 @@ func TestResourceSchemaURLChangesKeepMetricIdentity(t *testing.T) {
 	ingestBatch := func(t *testing.T, s *store.Store, batch pmetric.Metrics) {
 		t.Helper()
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, batch)
+			return ingestMetrics(t, ctx, conn, batch)
 		}))
 	}
 
@@ -496,7 +504,7 @@ func TestReceivedMetricIntegersUseExactDecimalWireValues(t *testing.T) {
 	exponentialPoint.Positive().BucketCounts().FromRaw([]uint64{maxUint64})
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	fixtureRange := store.BoundedTimeRange(0, 500)
@@ -600,7 +608,7 @@ func TestExemplarSpanIDsRoundTripAndEmptyIsNull(t *testing.T) {
 		}
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	got := getMetricFullByName(t, s, ctx, "exemplar_span_ids")
@@ -664,7 +672,7 @@ func TestExemplarValuesRoundTripByType(t *testing.T) {
 		tc.setValue(ex)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	got := getMetricFullByName(t, s, ctx, "typed_exemplars")
@@ -784,7 +792,7 @@ func TestDeleteMetric(t *testing.T) {
 		s, ctx := storetest.New(t)
 
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+			return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 		})
 		assert.NoError(t, err)
 
@@ -814,7 +822,7 @@ func TestDeleteMetric(t *testing.T) {
 
 		for i := 0; i < 3; i++ {
 			err := s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+				return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 			})
 			assert.NoError(t, err)
 		}
@@ -860,7 +868,7 @@ func TestDeleteMetric(t *testing.T) {
 			dp.SetIntValue(1)
 		}
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			return ingestMetrics(t, ctx, conn, md)
 		})
 		assert.NoError(t, err)
 		assert.Len(t, searchMetricsAll(t, s, ctx), 2)
@@ -896,7 +904,7 @@ func TestDeleteMetric(t *testing.T) {
 			dp.SetIntValue(1)
 		}
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			return ingestMetrics(t, ctx, conn, md)
 		})
 		assert.NoError(t, err)
 		assert.Len(t, searchSummariesAll(t, s, ctx), 2)
@@ -935,7 +943,7 @@ func TestDeleteMetric(t *testing.T) {
 			dp.SetIntValue(1)
 		}
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			return ingestMetrics(t, ctx, conn, md)
 		})
 		assert.NoError(t, err)
 		assert.Len(t, searchSummariesAll(t, s, ctx), 2)
@@ -957,7 +965,7 @@ func TestDeleteMetric(t *testing.T) {
 		s, ctx := storetest.New(t)
 
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+			return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 		})
 		assert.NoError(t, err)
 		assert.Len(t, searchMetricsAll(t, s, ctx), 5)
@@ -974,7 +982,7 @@ func TestDeleteMetric(t *testing.T) {
 		s, ctx := storetest.New(t)
 
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+			return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 		})
 		assert.NoError(t, err)
 
@@ -1039,7 +1047,7 @@ func TestMetrics_FindOrInsertIdempotent(t *testing.T) {
 	const batches = 5
 	for i := 0; i < batches; i++ {
 		err := s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+			return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 		})
 		require.NoError(t, err)
 	}
@@ -1122,12 +1130,12 @@ func TestMetrics_DistinctIdentitiesStayDistinct(t *testing.T) {
 			s, ctx := storetest.New(t)
 
 			err := s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, mk(t, func(pmetric.Metric, pmetric.ScopeMetrics, pmetric.ResourceMetrics) {}))
+				return ingestMetrics(t, ctx, conn, mk(t, func(pmetric.Metric, pmetric.ScopeMetrics, pmetric.ResourceMetrics) {}))
 			})
 			require.NoError(t, err)
 
 			err = s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, mk(t, tc.mutate))
+				return ingestMetrics(t, ctx, conn, mk(t, tc.mutate))
 			})
 			require.NoError(t, err)
 
@@ -1160,7 +1168,7 @@ func TestMetrics_NonIdentifyingVariantsReuseIdentity(t *testing.T) {
 	}
 	for _, variant := range []bool{false, true} {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, makeBatch(variant))
+			return ingestMetrics(t, ctx, conn, makeBatch(variant))
 		}))
 	}
 	assert.Equal(t, 1, storetest.CountRows(t, s, ctx, `select count(*) from metrics`))
@@ -1184,7 +1192,7 @@ func TestMetricRecordIdentityIsUnique(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		_, err := db.Exec(`insert into metric_records select * from metric_records where name = 'gauge_metric'`)
@@ -1208,7 +1216,7 @@ func TestMetrics_ServiceNameDenormStaysConsistent(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	})
 	require.NoError(t, err)
 
@@ -1226,7 +1234,7 @@ func TestEmptyMetrics(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, pmetric.NewMetrics())
+		return ingestMetrics(t, ctx, conn, pmetric.NewMetrics())
 	})
 	assert.NoError(t, err)
 
@@ -1240,7 +1248,7 @@ func TestClearMetrics(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	})
 	assert.NoError(t, err)
 
@@ -1311,7 +1319,7 @@ func TestExpHistogramZeroThresholdRoundTrip(t *testing.T) {
 	dp2.Negative().BucketCounts().FromRaw([]uint64{})
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	byName := make(map[string]map[string]any)
@@ -1501,7 +1509,7 @@ func TestIngestMetrics_LargeBatchStaysConsistent(t *testing.T) {
 
 	const batchSize = 101
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdataN(batchSize))
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdataN(batchSize))
 	})
 	assert.NoError(t, err)
 
@@ -1545,10 +1553,11 @@ func TestIngest_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	sealed := redactiontest.SealMetrics(t, createTestMetricsPdataN(1))
 	var rejected ingest.Rejected
 	err := s.WithConn(func(conn driver.Conn) error {
 		var err error
-		rejected, err = metrics.IngestReport(ctx, conn, createTestMetricsPdataN(1))
+		rejected, err = metrics.IngestReport(ctx, conn, sealed)
 		return err
 	})
 	require.ErrorIs(t, err, context.Canceled)
@@ -1561,12 +1570,13 @@ func TestIngest_CanceledDuringIngest(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	sealed := redactiontest.SealMetrics(t, createTestMetricsPdataN(100))
 	var rejected ingest.Rejected
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- s.WithConn(func(conn driver.Conn) error {
 			var err error
-			rejected, err = metrics.IngestReport(ctx, conn, createTestMetricsPdataN(100))
+			rejected, err = metrics.IngestReport(ctx, conn, sealed)
 			return err
 		})
 	}()
@@ -1622,7 +1632,7 @@ func TestMetricSeries_SplitByResource(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, ctx, conn, buildTwoReplicaMetrics(t))
 	}))
 
 	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from (select distinct resource.id from metrics)"),
@@ -1676,7 +1686,7 @@ func TestMetricSeries_ResourceOnlyDiffersByHostNameSplits(t *testing.T) {
 	}
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from (select distinct resource.id from metrics)"),
@@ -1716,14 +1726,14 @@ func TestMetricSeries_IDsAreStableAcrossReingest(t *testing.T) {
 	}
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, ctx, conn, buildTwoReplicaMetrics(t))
 	}))
 	first := seriesIDs()
 	require.Len(t, first, 2, "two replicas are two series")
 
 	// The same content again: same ids, no new rows.
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, ctx, conn, buildTwoReplicaMetrics(t))
 	}))
 	assert.Equal(t, first, seriesIDs(),
 		"re-ingesting the same series must not mint new ids")
@@ -1750,7 +1760,7 @@ func TestMetricSeries_IDsAreStableAcrossReingest(t *testing.T) {
 
 	other, otherCtx := storetest.New(t)
 	require.NoError(t, other.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(otherCtx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, otherCtx, conn, buildTwoReplicaMetrics(t))
 	}))
 	metricIDs := func(rows []map[string]any) []string {
 		ids := make([]string, 0, len(rows))
@@ -1811,7 +1821,7 @@ func TestExactMetricAndSeriesIDsSurvivePersistentReopen(t *testing.T) {
 
 	first := open()
 	require.NoError(t, first.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, ctx, conn, buildTwoReplicaMetrics(t))
 	}))
 	metricIDs := readIDs(first, "metrics")
 	seriesIDs := readIDs(first, "metric_series")
@@ -1823,7 +1833,7 @@ func TestExactMetricAndSeriesIDsSurvivePersistentReopen(t *testing.T) {
 	assert.Equal(t, metricIDs, readIDs(reopened, "metrics"))
 	assert.Equal(t, seriesIDs, readIDs(reopened, "metric_series"))
 	require.NoError(t, reopened.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTwoReplicaMetrics(t))
+		return ingestMetrics(t, ctx, conn, buildTwoReplicaMetrics(t))
 	}))
 	assert.Equal(t, metricIDs, readIDs(reopened, "metrics"))
 	assert.Equal(t, seriesIDs, readIDs(reopened, "metric_series"))
@@ -1870,10 +1880,10 @@ func TestMetricSeries_SplitsWhenResourcePayloadChanges(t *testing.T) {
 
 	base := time.Now().UnixNano()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildInstanceMetrics(t, nil, 0, base))
+		return ingestMetrics(t, ctx, conn, buildInstanceMetrics(t, nil, 0, base))
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildInstanceMetrics(t, map[string]string{
+		return ingestMetrics(t, ctx, conn, buildInstanceMetrics(t, map[string]string{
 			"telemetry.sdk.name":     "opentelemetry",
 			"telemetry.sdk.language": "go",
 			"telemetry.sdk.version":  "1.28.0",
@@ -1899,7 +1909,7 @@ func TestMetricSeries_DroppedResourceCountPreservesExactOwners(t *testing.T) {
 
 	for i, dropped := range []uint32{0, 3} {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn,
+			return ingestMetrics(t, ctx, conn,
 				buildInstanceMetrics(t, nil, dropped, base+int64(i)*10_000_000))
 		}))
 	}
@@ -1974,7 +1984,7 @@ func TestIngest_SingleBucketHistogram(t *testing.T) {
 	}})
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}), "ingesting a single-bucket histogram must not fail")
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -2027,7 +2037,7 @@ func TestIngest_NilArraysReachingTheAppender(t *testing.T) {
 		require.Nil(t, dp.BucketCounts().AsRaw(), "precondition: bucket_counts is nil, not empty")
 
 		require.NoError(t, s.WithConn(func(c driver.Conn) error {
-			return metrics.Ingest(ctx, c, md)
+			return ingestMetrics(t, ctx, c, md)
 		}))
 	})
 
@@ -2049,7 +2059,7 @@ func TestIngest_NilArraysReachingTheAppender(t *testing.T) {
 		require.Nil(t, dp.Negative().BucketCounts().AsRaw(), "precondition: negative buckets are nil")
 
 		require.NoError(t, s.WithConn(func(c driver.Conn) error {
-			return metrics.Ingest(ctx, c, md)
+			return ingestMetrics(t, ctx, c, md)
 		}))
 	})
 }
@@ -2074,7 +2084,7 @@ func TestMetricMetadataRoundTrip(t *testing.T) {
 	dp.Attributes().PutStr("route", "/cart")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	got := getMetricFullByName(t, s, ctx, "requests.total")
@@ -2135,7 +2145,7 @@ func TestMetricTimestampsRoundTripAcrossUint64Range(t *testing.T) {
 		exemplar.SetIntValue(int64(i))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -2210,7 +2220,7 @@ func TestAggregationTemporalityNumericIdentityAndWireProjection(t *testing.T) {
 	gaugeDP.SetTimestamp(9)
 	gaugeDP.SetIntValue(9)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	var count, distinctCodes int
@@ -2310,10 +2320,11 @@ func TestSummaryRejectionPreservesAcceptedEmptyMetrics(t *testing.T) {
 				appendSummary()
 			}
 
+			sealed := redactiontest.SealMetrics(t, batch)
 			var rejected ingest.Rejected
 			require.NoError(t, s.WithConn(func(conn driver.Conn) error {
 				var err error
-				rejected, err = metrics.IngestReport(ctx, conn, batch)
+				rejected, err = metrics.IngestReport(ctx, conn, sealed)
 				return err
 			}))
 			require.Equal(t, 1, rejected.Count())
@@ -2352,4 +2363,23 @@ func TestSummaryRejectionPreservesAcceptedEmptyMetrics(t *testing.T) {
 				where key like 'rejected.%'`))
 		})
 	}
+}
+
+func TestIngestReportRejectsUnsealedMetrics(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCanceled, err := metrics.IngestReport(canceledCtx, nil, redaction.RedactedMetrics{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, repCanceled.Count())
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(ctx, conn, redaction.RedactedMetrics{})
+		return err
+	})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	require.Equal(t, 0, storetest.CountRows(t, s, ctx, `select count(*) from metrics`))
+	require.Equal(t, 0, storetest.CountRows(t, s, ctx, `select count(*) from metric_datapoints`))
 }

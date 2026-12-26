@@ -17,6 +17,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -45,7 +46,10 @@ func TestSearchLogPageSelectedColumns(t *testing.T) {
 	other := sl.LogRecords().AppendEmpty()
 	other.SetTimestamp(1)
 	other.Body().SetStr("outside page")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	columns := []logs.Column{
 		{Source: "log", Kind: "field", Key: "timeUnixNano"},
 		{Source: "log", Kind: "field", Key: "flags"},
@@ -116,7 +120,10 @@ func TestSearchLogPage(t *testing.T) {
 		record.SetTimestamp(0)
 		record.SetObservedTimestamp(pcommon.Timestamp(18446744073709551614))
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	type result struct {
 		Logs  []logSummaryJSON `json:"logs"`
 		Total int              `json:"total"`
@@ -175,7 +182,10 @@ func TestSearchLogPageSortsSeverityNumerically(t *testing.T) {
 		records.At(i).SetSeverityNumber(severity)
 		records.At(i).SetSeverityText([]string{"ZZZ", "AAA", "MMM"}[i])
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	for _, tc := range []struct {
 		direction string
 		want      []int32
@@ -230,7 +240,8 @@ func TestGetTraceLogSummariesPreservesTraceScopedRowsAndOrder(t *testing.T) {
 	span.SetStartTimestamp(1)
 	span.SetEndTimestamp(2)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	data := plog.NewLogs()
@@ -270,7 +281,8 @@ func TestGetTraceLogSummariesPreservesTraceScopedRowsAndOrder(t *testing.T) {
 	otherTrace.Body().SetStr("same-span-other-trace")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 
 	// Fix the equal-time IDs so the expected ID tie-break is explicit rather
@@ -346,7 +358,8 @@ func TestGetTraceLogSummariesIgnoresSearchTimeRangeAndHasNoDefaultLimit(t *testi
 		record.Body().SetStr("complete")
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 
 	clipped, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -390,7 +403,8 @@ func TestLogScalarMembershipExecution(t *testing.T) {
 	records.At(1).Attributes().PutInt("same.key", 42)
 	records.At(0).Attributes().PutEmptySlice("received.array").AppendEmpty().SetStr("value")
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 
 	searchCount := func(field *search.FieldDefinition, operator, value string) (int, error) {
@@ -459,7 +473,10 @@ func TestNativeArrayAndBodyPredicates(t *testing.T) {
 	}
 	records.AppendEmpty().Attributes().PutEmptySlice("values")
 	records.AppendEmpty().Body().SetEmptyMap().PutStr("status", "ready")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	for _, tc := range []struct {
 		kind, operator, value string
 		want                  int
@@ -512,7 +529,8 @@ func TestRegexpSearchExecutes(t *testing.T) {
 		lr.Body().SetStr(body)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ld)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
 	}))
 
 	run := func(operator, pattern string) []any {
@@ -551,7 +569,10 @@ func TestLogErrorNavigation(t *testing.T) {
 	data := createTestLogsPdata(1700000000123456789)
 	records := data.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
 	records.At(2).SetSeverityNumber(21) // Fatal is also an error-navigation target.
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	type target struct {
 		LogRef string `json:"logRef"`
 		Offset int    `json:"offset"`
@@ -689,7 +710,7 @@ func TestLogTimePredicateNullHandling(t *testing.T) {
 		lr.SetObservedTimestamp(pcommon.Timestamp(tc.obs))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		if err := logs.Ingest(ctx, conn, ld); err != nil {
+		if _, err := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld)); err != nil {
 			return err
 		}
 		execer := conn.(driver.ExecerContext)
@@ -764,7 +785,10 @@ func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
 		rl.Resource().Attributes().PutStr("env", "dev")
 	})
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	var apiProdRef, apiStagingRef string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -848,7 +872,8 @@ func TestSearchLogsRegexpUsesFullStringMatchOnAttributes(t *testing.T) {
 	lr.SetTimestamp(pcommon.Timestamp(100))
 	lr.Attributes().PutStr("s", "ab")
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ld)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
 	}))
 
 	runAttr := func(operator, pattern string) []any {
@@ -897,7 +922,10 @@ func TestSearchLogsHardeningLikeRegexpAndBooleanCasing(t *testing.T) {
 	wild.Attributes().PutBool("flag", false)
 	wild.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(false)
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	run := func(query *search.QueryNode) ([]string, error) {
 		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -1043,7 +1071,10 @@ func TestSearchLogsBodySortMatchesNativePreview(t *testing.T) {
 		a.AppendEmpty().SetInt(5)
 	})
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		_, err := db.ExecContext(ctx, `update logs set body = null where event_name = 'sql_null_body'`)
 		return err

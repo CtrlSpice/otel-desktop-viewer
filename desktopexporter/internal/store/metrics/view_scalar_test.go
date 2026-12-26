@@ -17,6 +17,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -42,7 +43,7 @@ func TestMetricViewRetainsIdentityResourceOutsideDatapointWindow(t *testing.T) {
 	metricPayload.SetDescription("received description")
 	metricPayload.Metadata().PutStr("metadata.key", "metadata value")
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -114,10 +115,11 @@ func TestMetricViewProjectsMonotonicityOnlyForSum(t *testing.T) {
 	summaryMetric.SetName("summary")
 	summaryMetric.SetEmptySummary().DataPoints().AppendEmpty().SetTimestamp(timestamp)
 
+	sealed := redactiontest.SealMetrics(t, md)
 	var rejected ingest.Rejected
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
 		var err error
-		rejected, err = metrics.IngestReport(ctx, conn, md)
+		rejected, err = metrics.IngestReport(ctx, conn, sealed)
 		return err
 	}))
 	require.Equal(t, 1, rejected.Count())
@@ -170,7 +172,7 @@ func TestGetMetricView_MergedSeriesKeepTheirLabels(t *testing.T) {
 		dp(0, "VER"), dp(time.Second, "VER"),
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -252,7 +254,7 @@ func TestGetMetricView_ScalarViewBuckets(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("climb.total", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -357,7 +359,7 @@ func TestGetMetricView_RateSlopeAndStats(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("slope.total", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -472,7 +474,7 @@ func TestGetMetricView_DatapointLimitMatchesResponseOrder(t *testing.T) {
 	}
 	fixture := makeHistogramFixtureT("order.hist", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -529,7 +531,7 @@ func TestGetMetricView_ViewGridRespectsCadence(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("sparse.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -582,7 +584,7 @@ func TestGetMetricView_ViewGridRespectsCadence(t *testing.T) {
 	}
 	denseFixture := makeSumFixtureT("dense.total", pmetric.AggregationTemporalityDelta, dense)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, denseFixture)
+		return ingestMetrics(t, ctx, conn, denseFixture)
 	}))
 	all := searchMetricsAll(t, s, ctx)
 	var denseID string
@@ -624,7 +626,7 @@ func TestGetMetricView_CountsDescribeTheWindow(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("counts.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -685,7 +687,7 @@ func TestGetMetricView_CountsDescribeTheWindow(t *testing.T) {
 	}
 	hfixture := makeHistogramFixtureT("counts.hist", pmetric.AggregationTemporalityDelta, hdps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, hfixture)
+		return ingestMetrics(t, ctx, conn, hfixture)
 	}))
 	var histID string
 	for _, sum := range searchMetricsAll(t, s, ctx) {
@@ -744,7 +746,7 @@ func TestGetMetricView_Deterministic(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("ties.total", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -853,7 +855,7 @@ func TestGetMetricView_DatapointNarrowing(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("narrow.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -972,7 +974,7 @@ func TestGetMetricView_ScalarPoolAggregate(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("pool.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1094,7 +1096,7 @@ func TestGetMetricView_Sparkline(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("spiky.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1189,7 +1191,7 @@ func TestGetMetricView_SeriesFilter(t *testing.T) {
 		}
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn,
+		return ingestMetrics(t, ctx, conn,
 			makeExpHistogramFixtureT("filter.me", pmetric.AggregationTemporalityDelta, dps))
 	}))
 
@@ -1254,7 +1256,7 @@ func TestGetMetricView_TimezoneAlignedBuckets(t *testing.T) {
 		},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1313,7 +1315,7 @@ func TestGetMetricView_NullBoundsSpanTheData(t *testing.T) {
 	}
 	fixture := makeExpHistogramFixtureT("fit.duration", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summaries := searchMetricsAll(t, s, ctx)
@@ -1388,7 +1390,7 @@ func TestGetMetricView_NullableBoundsDetermineEffectiveWindow(t *testing.T) {
 		dp.SetIntValue(timestamp)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	summariesRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -1513,7 +1515,7 @@ func TestGetMetricView_BucketsFollowTheZoneAcrossDST(t *testing.T) {
 		{timestamp: monday, value: 3, attrs: attrs},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1606,7 +1608,7 @@ func TestGetMetricView_ExemplarsAreCappedPerBucket(t *testing.T) {
 		ex.SetSpanID(pcommon.SpanID([8]byte{byte(i), 2, 3, 4, 5, 6, 7, 8}))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1673,7 +1675,7 @@ func TestGetMetricView_ExemplarListIsCappedAndCounted(t *testing.T) {
 		ex.SetSpanID(pcommon.SpanID([8]byte{byte(i), 2, 3, 4, 5, 6, 7, 8}))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1726,7 +1728,7 @@ func TestGetMetricView_ExemplarSelectionKeepsBothExtremes(t *testing.T) {
 		ex.SetSpanID(pcommon.SpanID([8]byte{byte(i), 2, 3, 4, 5, 6, 7, 8}))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1786,7 +1788,7 @@ func TestGetMetricView_IntegerExemplarSelectionRemainsExactAbove2Pow53(t *testin
 		ex.SetIntValue(baseValue + int64(i))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		for i := range n {
@@ -1841,7 +1843,7 @@ func TestGetMetricView_MixedExemplarSelectionUsesExactIntegerTieBreak(t *testing
 		}
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		for i := range n {
@@ -1915,7 +1917,7 @@ func TestGetMetricView_ExemplarCarriersAreTheExtremeOnes(t *testing.T) {
 		ex.SetSpanID(pcommon.SpanID([8]byte{byte(i), 2, 3, 4, 5, 6, 7, 8}))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 	summaries := searchMetricsAll(t, s, ctx)
 	require.Len(t, summaries, 1)
@@ -1972,7 +1974,7 @@ func TestSeriesCountsAreWindowAndLifetime(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("cardinality.total", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	summarise := func(from, to time.Time) map[string]any {
@@ -2140,7 +2142,7 @@ func TestScalarCounterArithmetic(t *testing.T) {
 	}
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 	raw := getMetricFullByNameInRange(t, s, ctx, "test.counter", store.BoundedTimeRange(0, 400))
 
@@ -2305,7 +2307,7 @@ func TestScalarMetricViewIncludesInactiveValueNulls(t *testing.T) {
 					dp.SetDoubleValue(math.Copysign(0, -1))
 				}
 				require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-					return metrics.Ingest(ctx, conn, data)
+					return ingestMetrics(t, ctx, conn, data)
 				}))
 				view := getMetricFullByNameInRange(t, s, ctx, "scalar.nulls", store.TimeRange{})
 				datapoints := metricDatapoints(view)
@@ -2359,7 +2361,7 @@ func TestGaugeGapsPreserveRealBoundaries(t *testing.T) {
 		add("continuous", second, 0)
 	}
 	add("singleton", 50, 1)
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 	id := findMetricRef(t, s, ctx, "gaps")
 	window := store.BoundedTimeRange(base, base+int64(time.Minute)-1)
 	type point struct {
@@ -2526,7 +2528,7 @@ func TestSparklineGapsSurviveNumericFiltering(t *testing.T) {
 					}
 				}
 			}
-			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 			id := findMetricRef(t, s, ctx, "sparkline-filtering")
 			raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 				// Preview breaks come from the main chart, before numeric filtering.
@@ -2607,7 +2609,7 @@ func TestGaugeGapsUseBucketOccupancyDuringRepeatedHours(t *testing.T) {
 					p.SetTimestamp(pcommon.Timestamp(stamp(clock)))
 					p.SetIntValue(0)
 				}
-				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 				id := findMetricRef(t, s, ctx, "calendar-occupancy")
 				start := time.Date(2026, 11, 1, 4, 0, 0, 0, time.UTC)
 				raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -2685,7 +2687,7 @@ func TestGaugeGapsFollowCalendarBuckets(t *testing.T) {
 				p.SetTimestamp(pcommon.NewTimestampFromTime(timestamp))
 				p.SetIntValue(0)
 			}
-			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+			require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 			id := findMetricRef(t, s, ctx, "calendar")
 			raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 				return metrics.GetMetricView(ctx, db, id, store.TimeRange{}, tc.buckets, nil, nil, 0, 0, 0, nil, tc.zone, nil, 0)
@@ -2748,7 +2750,7 @@ func TestGaugeGapsAcrossClockChanges(t *testing.T) {
 					p.SetTimestamp(pcommon.NewTimestampFromTime(timestamp))
 					p.SetIntValue(0)
 				}
-				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+				require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 				id := findMetricRef(t, s, ctx, "clock-change")
 				raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 					window := store.BoundedTimeRange(start.UnixNano(), start.Add(time.Duration(tc.windowHours)*time.Hour).UnixNano()-1)
@@ -2797,7 +2799,7 @@ func TestGaugeGapsAcrossSkippedDateAtMillisecondResolution(t *testing.T) {
 		p.SetTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Duration(i) * time.Millisecond)))
 		p.SetIntValue(0)
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 	id := findMetricRef(t, s, ctx, "skipped-date-fine-grid")
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 		return metrics.GetMetricView(ctx, db, id, store.BoundedTimeRange(start.UnixNano(), start.Add(2*time.Second).UnixNano()-1),
@@ -2827,7 +2829,7 @@ func TestGetMetricView_ScalarSingleWholeWindowBucket(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("requests.total", pmetric.AggregationTemporalityCumulative, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	id := findMetricRef(t, s, ctx, "requests.total")
@@ -2918,7 +2920,7 @@ func TestGetMetricView_DeltaMonotonicSumRateAndNoFalseReset(t *testing.T) {
 	}
 	fixture := makeSumFixtureT("delta.requests", pmetric.AggregationTemporalityDelta, dps)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, fixture)
+		return ingestMetrics(t, ctx, conn, fixture)
 	}))
 
 	id := findMetricRef(t, s, ctx, "delta.requests")
@@ -2969,7 +2971,7 @@ func TestGetMetricView_DeltaMonotonicSumRateAndNoFalseReset(t *testing.T) {
 		{timestamp: start, value: 42, attrs: map[string]string{"route": "/once"}},
 	})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, singleFixture)
+		return ingestMetrics(t, ctx, conn, singleFixture)
 	}))
 	singleID := findMetricRef(t, s, ctx, "delta.single.point")
 

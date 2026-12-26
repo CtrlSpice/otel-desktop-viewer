@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.uber.org/zap"
@@ -107,8 +108,10 @@ func BenchmarkSearchLogSummariesLimit(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
+	sealed := redactiontest.SealLogs(b, createTestLogsPdataN(time.Now().UnixNano(), 20_000))
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createTestLogsPdataN(time.Now().UnixNano(), 20_000))
+		_, ingestErr := logs.IngestReport(ctx, conn, sealed)
+		return ingestErr
 	}); err != nil {
 		b.Fatal(err)
 	}
@@ -147,8 +150,10 @@ func BenchmarkSearchLogBodySort(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
+	sealed := redactiontest.SealLogs(b, createMixedBodyLogsPdata(time.Now().UnixNano(), 8_000))
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createMixedBodyLogsPdata(time.Now().UnixNano(), 8_000))
+		_, ingestErr := logs.IngestReport(ctx, conn, sealed)
+		return ingestErr
 	}); err != nil {
 		b.Fatal(err)
 	}

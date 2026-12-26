@@ -21,6 +21,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -55,8 +56,10 @@ func newRPCTestHandlerWithData(t *testing.T) (*rpc.Handler, *store.Store) {
 	span.SetName("test")
 	span.SetStartTimestamp(pcommon.Timestamp(base))
 	span.SetEndTimestamp(pcommon.Timestamp(base + time.Second.Nanoseconds()))
+	sealedTraces := redactiontest.SealTraces(t, tr)
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(t.Context(), conn, tr)
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
 	}))
 
 	ld := plog.NewLogs()
@@ -70,8 +73,10 @@ func newRPCTestHandlerWithData(t *testing.T) (*rpc.Handler, *store.Store) {
 	rec.SetEventName("request.failed")
 	rec.SetSeverityText("INFO")
 	rec.SetSeverityNumber(plog.SeverityNumberInfo)
+	sealedLogs := redactiontest.SealLogs(t, ld)
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(t.Context(), conn, ld)
+		_, err := logs.IngestReport(t.Context(), conn, sealedLogs)
+		return err
 	}))
 
 	md := pmetric.NewMetrics()
@@ -87,8 +92,10 @@ func newRPCTestHandlerWithData(t *testing.T) (*rpc.Handler, *store.Store) {
 	dp := met.SetEmptyGauge().DataPoints().AppendEmpty()
 	dp.SetTimestamp(pcommon.Timestamp(base))
 	dp.SetDoubleValue(42.0)
+	sealedMetrics := redactiontest.SealMetrics(t, md)
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(t.Context(), conn, md)
+		_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+		return err
 	}))
 
 	return h, st
@@ -762,8 +769,10 @@ func TestGetStatsLogLastReceivedMatchesPerRecordObservedFallback(t *testing.T) {
 	zeroTS := recs.AppendEmpty()
 	zeroTS.SetTimestamp(0)
 	zeroTS.SetObservedTimestamp(500)
+	sealedLogs := redactiontest.SealLogs(t, ld)
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(t.Context(), conn, ld)
+		_, err := logs.IngestReport(t.Context(), conn, sealedLogs)
+		return err
 	}))
 
 	res, err := h.Handle(t.Context(), createRPCRequest("getStats", nil))

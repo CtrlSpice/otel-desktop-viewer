@@ -19,6 +19,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -67,8 +68,10 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	addSpan(trace1, "checkout", "POST /checkout", 1, 0, 1_000_000_000, 1_200_000_000, ptrace.StatusCodeOk)
 	addSpan(trace2, "checkout", "POST /checkout", 1, 0, 2_000_000_000, 2_800_000_000, ptrace.StatusCodeError)
 	addSpan(trace2, "db", "db.query", 2, 1, 2_100_000_000, 2_600_000_000, ptrace.StatusCodeError)
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	ctx := context.Background()
@@ -233,8 +236,10 @@ func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
 		dp.Attributes().PutStr("http.route", "/checkout")
 	}
 
+	sealed := redactiontest.SealMetrics(t, md)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, md)
+		_, err := metrics.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	// Look up minted metricRefs from the store via SQL in test.
@@ -335,8 +340,10 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_250_000_000))
 	sp.Status().SetCode(ptrace.StatusCodeError)
 	sp.Attributes().PutStr("http.route", "/checkout")
+	sealedSpans := redactiontest.SealTraces(t, spanData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, spanData)
+		_, err := spans.IngestReport(context.Background(), conn, sealedSpans)
+		return err
 	}))
 
 	md := pmetric.NewMetrics()
@@ -353,8 +360,10 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	dp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 	dp.SetTimestamp(pcommon.Timestamp(1_700_000_060_000_000_000))
 	dp.SetIntValue(42)
+	sealedMetrics := redactiontest.SealMetrics(t, md)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, md)
+		_, err := metrics.IngestReport(context.Background(), conn, sealedMetrics)
+		return err
 	}))
 
 	ctx := context.Background()
@@ -898,8 +907,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	spChild.SetStartTimestamp(pcommon.Timestamp(baseNs + 50_000_000))
 	spChild.SetEndTimestamp(pcommon.Timestamp(baseNs + 400_000_000))
 	spChild.Status().SetCode(ptrace.StatusCodeError)
+	sealedTraces := redactiontest.SealTraces(t, trData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, trData)
+		_, err := spans.IngestReport(ctx, conn, sealedTraces)
+		return err
 	}))
 
 	// Ingest logs correlated to trace and span.
@@ -914,8 +925,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	lr.SetSpanID([8]byte{7: 1})
 	lr.Body().SetStr("payment timeout")
 	lr.Attributes().PutStr("http.status", "500")
+	sealedLogs := redactiontest.SealLogs(t, lgData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, lgData)
+		_, err := logs.IngestReport(ctx, conn, sealedLogs)
+		return err
 	}))
 
 	// Ingest multi-service counter metric.
@@ -946,8 +959,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 		dp2.SetIntValue(entry.val2)
 		dp2.Attributes().PutStr("status", entry.status)
 	}
+	sealedMetrics := redactiontest.SealMetrics(t, mData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, mData)
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	}))
 
 	// Ingest two eval runs with a shared case and step.

@@ -23,6 +23,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,8 +82,10 @@ func TestSearchTraceSummariesPublicRPCReturnsWholeTraceAndMatchedSpans(t *testin
 	addSpan("service-a", 1, 0, 100, 500, ptrace.StatusCodeOk)
 	addSpan("service-b", 2, 1, 200, 300, ptrace.StatusCodeOk)
 	addSpan("service-a", 3, 1, 50, 80, ptrace.StatusCodeError)
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	requestBody := `{"jsonrpc":"2.0","id":1,"method":"searchTraceSummaries","params":{` +
@@ -690,8 +693,10 @@ func TestRPCHandlerRejectsNotificationEnvelopes(t *testing.T) {
 	batch := plog.NewLogs()
 	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	rec.Body().SetStr("keep-log")
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, batch)
+		_, err := logs.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	for _, payload := range []string{
@@ -732,8 +737,10 @@ func TestRPCHandlerEnvelopeStrictnessAndErrorID(t *testing.T) {
 	batch := plog.NewLogs()
 	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	rec.Body().SetStr("keep-log")
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, batch)
+		_, err := logs.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	s, err := NewServer("127.0.0.1:0", 0, str, zap.NewNop(), telemetry.Disabled())

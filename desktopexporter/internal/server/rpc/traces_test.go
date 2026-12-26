@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -210,8 +211,10 @@ func TestGetTraceComputesExactUnsignedTimingAndStableOrder(t *testing.T) {
 	earlier.SetName("earlier")
 	earlier.SetStartTimestamp(pcommon.Timestamp(maximum - 1000))
 	earlier.SetEndTimestamp(pcommon.Timestamp(maximum - 900))
+	sealedTraces := redactiontest.SealTraces(t, traces)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, traces)
+		_, err := spans.IngestReport(context.Background(), conn, sealedTraces)
+		return err
 	}))
 
 	result, err := NewHandler(s, zap.NewNop()).Handle(context.Background(), createRequest("getTraceOverview", []string{"00000000000000000000000000000003"}))
@@ -295,8 +298,10 @@ func TestGetSpanResolutionNeverGuesses(t *testing.T) {
 		span.SetStartTimestamp(1)
 		span.SetEndTimestamp(2)
 	}
+	sealedData := redactiontest.SealTraces(t, data)
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealedData)
+		return err
 	}))
 
 	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{"spanId": "000000000000002A"}))
@@ -364,8 +369,10 @@ func TestGetSpanAmbiguityUsesLookaheadAndExactCount(t *testing.T) {
 		span.SetStartTimestamp(pcommon.Timestamp(i))
 		span.SetEndTimestamp(pcommon.Timestamp(i + 1))
 	}
+	sealedData := redactiontest.SealTraces(t, data)
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealedData)
+		return err
 	}))
 
 	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{
@@ -446,8 +453,10 @@ func TestGetSpanReturnsFullExactDetailAndOnlyCompositeLogs(t *testing.T) {
 		link.SetFlags(16)
 		link.SetDroppedAttributesCount(17)
 	}
+	sealedData := redactiontest.SealTraces(t, data)
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealedData)
+		return err
 	}))
 
 	logData := plog.NewLogs()
@@ -467,8 +476,10 @@ func TestGetSpanReturnsFullExactDetailAndOnlyCompositeLogs(t *testing.T) {
 		record.SetDroppedAttributesCount(22)
 		record.Body().SetStr(fmt.Sprintf("trace-%d", id[15]))
 	}
+	sealedLogs := redactiontest.SealLogs(t, logData)
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, logData)
+		_, err := logs.IngestReport(context.Background(), conn, sealedLogs)
+		return err
 	}))
 
 	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{
@@ -654,7 +665,11 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 		e.Attributes().PutStr("unselected.event", strings.Repeat("event", 500))
 		s.Links().AppendEmpty().Attributes().PutStr("link.detail", "complete")
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedData := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedData)
+		return err
+	}))
 	trace := readArrowDataset(t, h, "getTraceView", `{"traceId":"`+testTraceIDHex+`","columns":[{"source":"span","key":"deep"}]}`)
 	rows := traceRows(t, trace)
 	require.Equal(t, 1, rows.Len())
@@ -726,7 +741,11 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 	child.SetStartTimestamp(150)
 	child.SetEndTimestamp(175)
 	child.Attributes().PutStr("new.span.key", "received later")
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, added) }))
+	sealedAdded := redactiontest.SealTraces(t, added)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedAdded)
+		return err
+	}))
 	refreshed := readArrowDataset(t, h, "getTraceView", `{"traceId":"`+testTraceIDHex+`"}`)
 	require.Equal(t, 2, traceRows(t, refreshed).Len())
 	catalogue := refreshed.Column(refreshed.Schema().FieldIndices("availableColumns")[0]).(*array.List).ListValues().(*array.Struct)

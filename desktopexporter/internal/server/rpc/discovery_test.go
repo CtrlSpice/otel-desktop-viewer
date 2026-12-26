@@ -19,6 +19,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -35,8 +36,10 @@ func TestDiscoveryQueryResultColumns(t *testing.T) {
 	ctx := context.Background()
 	for _, populated := range []bool{false, true} {
 		if populated {
+			sealed := redactiontest.SealTraces(t, buildTestTraces())
 			require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-				return spans.Ingest(ctx, conn, buildTestTraces())
+				_, err := spans.IngestReport(ctx, conn, sealed)
+				return err
 			}))
 		}
 		for _, kind := range []string{"services", "keys", "values"} {
@@ -73,8 +76,10 @@ func TestDiscoveryNULStrings(t *testing.T) {
 	resource.Resource().Attributes().PutStr("service.namespace", "ns\x00")
 	span := resource.ScopeSpans().At(0).Spans().At(0)
 	span.Attributes().PutStr("a\x00'b", "value\x00'雪")
+	sealedData := redactiontest.SealTraces(t, data)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealedData)
+		return err
 	}))
 	for _, kind := range []string{"services", "keys", "values"} {
 		options := map[string]any{"kind": kind, "serviceName": "svc\x00'雪", "namespace": "ns\x00", "term": "\x00"}
@@ -112,7 +117,11 @@ func TestArrowDiscoveryReceivedValues(t *testing.T) {
 		span := data.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 		span.SetTraceID(pcommon.TraceID{15: byte(index + 1)})
 		require.NoError(t, span.Attributes().PutEmpty("exact").FromRaw(value))
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+		sealedTraces := redactiontest.SealTraces(t, data)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+			return err
+		}))
 	}
 	params := map[string]any{"options": map[string]any{"kind": "values", "signal": "traces", "ownerType": "span", "key": "exact", "sortBy": "name", "sortDirection": "desc"}}
 	legacy, err := h.Handle(t.Context(), createRequest("discoverTelemetry", params))
@@ -191,15 +200,27 @@ func TestServiceIdentityRetainsTypesAcrossDiscoveryAndSignalSearch(t *testing.T)
 		s.SetTraceID([16]byte{byte(index + 1)})
 		s.SetStartTimestamp(100)
 		s.Attributes().PutInt("identity-index", int64(index))
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+		sealedTraces := redactiontest.SealTraces(t, data)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := spans.IngestReport(ctx, conn, sealedTraces)
+			return err
+		}))
 		ld := buildTestLogs()
 		attrs.CopyTo(ld.ResourceLogs().At(0).Resource().Attributes())
 		ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).SetTimestamp(100)
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+		sealedLogs := redactiontest.SealLogs(t, ld)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := logs.IngestReport(ctx, conn, sealedLogs)
+			return err
+		}))
 		md := buildTestMetrics()
 		attrs.CopyTo(md.ResourceMetrics().At(0).Resource().Attributes())
 		md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).SetTimestamp(100)
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+		sealedMetrics := redactiontest.SealMetrics(t, md)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+			return err
+		}))
 	}
 	result, err := h.Handle(ctx, createRequest("discoverTelemetry", map[string]any{"options": map[string]any{"kind": "services"}}))
 	require.NoError(t, err)
@@ -264,19 +285,31 @@ func TestHomeSearchCountsBeforePaginationAndFiltersAttributes(t *testing.T) {
 			s.SetName("other")
 			s.Attributes().PutStr("excluded", "yes")
 		}
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+		sealedTraces := redactiontest.SealTraces(t, data)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := spans.IngestReport(ctx, conn, sealedTraces)
+			return err
+		}))
 	}
 	ld := buildTestLogs()
 	l := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
 	l.SetTimestamp(0)
 	l.SetObservedTimestamp(100)
 	l.Body().SetStr("needle")
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+	sealedLogs := redactiontest.SealLogs(t, ld)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := logs.IngestReport(ctx, conn, sealedLogs)
+		return err
+	}))
 	md := buildTestMetrics()
 	m := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 	m.SetName("needle")
 	m.Gauge().DataPoints().At(0).SetTimestamp(100)
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+	sealedMetrics := redactiontest.SealMetrics(t, md)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
+	}))
 	predicate := map[string]any{"type": "condition", "query": map[string]any{"field": map[string]any{"searchScope": "global"}, "fieldOperator": "CONTAINS", "value": "needle"}}
 	queries := map[string]any{"traces": predicate, "logs": predicate, "metrics": predicate}
 	options := map[string]any{"kind": "services", "queries": queries, "startTime": "100", "endTime": "100", "limit": 1}
@@ -340,7 +373,11 @@ func TestHomeServicesMetricResourcesTotals(t *testing.T) {
 		dp.SetTimestamp(spec.ts)
 		dp.SetIntValue(1)
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+	sealedMetrics := redactiontest.SealMetrics(t, md)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
+	}))
 
 	readTotals := func(queries map[string]any) map[string]uint64 {
 		t.Helper()
@@ -389,8 +426,10 @@ func TestDiscoveryNamespaceValuesAndPagination(t *testing.T) {
 			second.SetSpanID([8]byte{42})
 			second.Attributes().PutStr("exact'key", "9007199254740993")
 		}
+		sealedTraces := redactiontest.SealTraces(t, traces)
 		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-			return spans.Ingest(ctx, conn, traces)
+			_, err := spans.IngestReport(ctx, conn, sealedTraces)
+			return err
 		}))
 	}
 	type page struct {
@@ -455,8 +494,10 @@ func TestDiscoveryValueSortAcrossPages(t *testing.T) {
 		span := traces.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 		span.SetSpanID([8]byte{byte(index + 1)})
 		span.Attributes().PutStr("sortable", name)
+		sealedTraces := redactiontest.SealTraces(t, traces)
 		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-			return spans.Ingest(ctx, conn, traces)
+			_, err := spans.IngestReport(ctx, conn, sealedTraces)
+			return err
 		}))
 	}
 	for _, tc := range []struct {
@@ -497,8 +538,10 @@ func TestDiscoveryValueSortAcrossPages(t *testing.T) {
 func TestHomeLinksMatchMissingNamespaceAcrossSignals(t *testing.T) {
 	h := setupHandlerWithData(t)
 	ctx := context.Background()
+	sealedMetrics := redactiontest.SealMetrics(t, buildTestMetrics())
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTestMetrics())
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	}))
 	for _, method := range []string{"searchTraceSummaries", "searchLogSummaries", "searchMetricSummaries"} {
 		for _, key := range []string{"service.namespace", "service.name"} {
@@ -576,8 +619,10 @@ func TestDiscoveryKindCountsDistinctRecordsWithinOwnerAndSignal(t *testing.T) {
 			s.Links().AppendEmpty().Attributes().PutInt("attempt", 1)
 		}
 	}
+	sealedData := redactiontest.SealTraces(t, data)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealedData)
+		return err
 	}))
 	for index := range 3 {
 		ld := buildTestLogs()
@@ -590,8 +635,10 @@ func TestDiscoveryKindCountsDistinctRecordsWithinOwnerAndSignal(t *testing.T) {
 		} else {
 			scope.Scope().Attributes().PutInt("attempt", 1)
 		}
+		sealedLogs := redactiontest.SealLogs(t, ld)
 		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-			return logs.Ingest(ctx, conn, ld)
+			_, err := logs.IngestReport(ctx, conn, sealedLogs)
+			return err
 		}))
 		md := buildTestMetrics()
 		rm := md.ResourceMetrics().At(0)
@@ -603,8 +650,10 @@ func TestDiscoveryKindCountsDistinctRecordsWithinOwnerAndSignal(t *testing.T) {
 		} else {
 			sm.Scope().Attributes().PutInt("attempt", 1)
 		}
+		sealedMetrics := redactiontest.SealMetrics(t, md)
 		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+			return err
 		}))
 	}
 	for _, tc := range []struct {
@@ -741,7 +790,11 @@ func TestServicesGroupResourcesWithoutSplittingScopesOrDoubleCountingTraces(t *t
 			}
 		}
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	for _, window := range []bool{false, true} {
 		options := map[string]any{"kind": "services", "queries": map[string]any{}}
 		want := 400
@@ -798,7 +851,11 @@ func TestServiceCountIsScalarBeyondOneSummaryPage(t *testing.T) {
 		span.SetTraceID(pcommon.TraceID{15: 1})
 		span.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	count, err := h.Handle(t.Context(), createRequest("getServiceCount", nil))
 	require.NoError(t, err)
 	require.EqualValues(t, 105, count)
@@ -820,7 +877,11 @@ func TestServiceCatalogueBoundsLabelsButKeepsExactSelectionAndCopy(t *testing.T)
 		span.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
 		span.SetSpanID(pcommon.SpanID{7: 1})
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	read := func(options string) *array.Struct {
 		record := readArrowDataset(t, h, "discoverTelemetry", `{"options":`+options+`}`)
 		return record.Column(0).(*array.List).ListValues().(*array.Struct)
@@ -868,7 +929,11 @@ func TestServiceCatalogueCanonicalNaNsAcrossDistinctResources(t *testing.T) {
 		span.SetTraceID(pcommon.TraceID{15: 1})
 		span.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	count, err := h.Handle(t.Context(), createRequest("getServiceCount", nil))
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
@@ -910,7 +975,11 @@ func TestServiceMapConnections(t *testing.T) {
 	add("api", "one", 1, 7, 1, 160) // same-service span is not an edge
 	add("api", "one", 3, 1, 0, 90)
 	add("worker", "", 3, 2, 1, 95) // same edge in a second trace
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(ctx, conn, sealedTraces)
+		return err
+	}))
 	read := func(options map[string]any) struct {
 		Rows      [][]json.RawMessage `json:"rows"`
 		Truncated bool                `json:"truncated"`
@@ -1009,7 +1078,11 @@ func TestDiscoverySQLInputBoundaries(t *testing.T) {
 	resource.Resource().Attributes().PutStr("service.name", hostile)
 	resource.Resource().Attributes().PutStr("service.namespace", hostile)
 	span.Attributes().PutStr(hostile, hostile)
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	for _, kind := range []string{"services", "keys", "values", "home-values"} {
 		options := map[string]any{"kind": kind, "serviceName": hostile, "namespace": hostile, "queries": map[string]any{}}
 		if kind == "keys" || kind == "values" {
