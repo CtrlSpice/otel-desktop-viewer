@@ -18,6 +18,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -167,6 +168,7 @@ func TestPromptfooSQLiteJSONAndJSONLAdapters(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	// 1. Promptfoo SQLite with one normalized eval (eval_results) and one legacy eval (evals.results JSON blob).
 	dbPath := filepath.Join(t.TempDir(), "promptfoo.db")
@@ -258,7 +260,7 @@ func TestPromptfooSQLiteJSONAndJSONLAdapters(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rawDB.Close())
 
-	sumDB, err := evals.ImportPath(ctx, st, dbPath, nil, evals.ImportOptions{})
+	sumDB, err := evals.ImportPath(ctx, st, dbPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatPromptfooSQLite, sumDB.Format)
 	assert.Equal(t, 2, sumDB.Experiments)
@@ -305,7 +307,7 @@ func TestPromptfooSQLiteJSONAndJSONLAdapters(t *testing.T) {
 		}
 	}`), 0o600))
 
-	sumV3, err := evals.ImportPath(ctx, st, v3Path, nil, evals.ImportOptions{})
+	sumV3, err := evals.ImportPath(ctx, st, v3Path, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatPromptfooJSON, sumV3.Format)
 	assert.Equal(t, 2, sumV3.Experiments)
@@ -346,7 +348,7 @@ func TestPromptfooSQLiteJSONAndJSONLAdapters(t *testing.T) {
 			`{"id":"jl-2","provider":"openai:gpt-4o","prompt":"Bye","vars":{"name":"Bob"},"response":{"output":"Bye Bob"},"gradingResult":{"pass":false,"score":0}}`+"\n",
 	), 0o600))
 
-	sumJSONL, err := evals.ImportPath(ctx, st, jsonlPath, nil, evals.ImportOptions{})
+	sumJSONL, err := evals.ImportPath(ctx, st, jsonlPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatPromptfooJSONL, sumJSONL.Format)
 	assert.Equal(t, 2, sumJSONL.WrittenResults)
@@ -367,6 +369,7 @@ func TestInspectEvalArchiveDeflateAndZstdPlusSQLiteBuffer(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	// 1. Build an Inspect .eval ZIP archive mixing Deflate (method 8) and Zstandard (method 93).
 	evalArchivePath := filepath.Join(t.TempDir(), "2026-05-03_math-eval_run77.eval")
@@ -444,7 +447,7 @@ func TestInspectEvalArchiveDeflateAndZstdPlusSQLiteBuffer(t *testing.T) {
 	require.NoError(t, zw.Close())
 	require.NoError(t, os.WriteFile(evalArchivePath, archiveBuf.Bytes(), 0o600))
 
-	sumZip, err := evals.ImportPath(ctx, st, evalArchivePath, nil, evals.ImportOptions{})
+	sumZip, err := evals.ImportPath(ctx, st, evalArchivePath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatInspectArchive, sumZip.Format)
 	assert.Equal(t, 1, sumZip.Experiments)
@@ -512,7 +515,7 @@ func TestInspectEvalArchiveDeflateAndZstdPlusSQLiteBuffer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, bufDB.Close())
 
-	sumBuf, err := evals.ImportPath(ctx, st, bufDBPath, nil, evals.ImportOptions{})
+	sumBuf, err := evals.ImportPath(ctx, st, bufDBPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatInspectSQLite, sumBuf.Format)
 	assert.Equal(t, 1, sumBuf.Experiments)
@@ -539,6 +542,7 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	// 1. Create a real Parquet file via an isolated DuckDB connector.
 	parquetPath := filepath.Join(t.TempDir(), "custom-bench.parquet")
@@ -576,7 +580,7 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 		require.NoError(t, err)
 	}()
 
-	sumPq, err := evals.ImportPath(ctx, st, parquetPath, nil, evals.ImportOptions{})
+	sumPq, err := evals.ImportPath(ctx, st, parquetPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatParquet, sumPq.Format)
 	assert.Equal(t, 1, sumPq.Experiments)
@@ -621,7 +625,7 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 			`{"case_id":"g4","input":"good","output":"ok","score":0.5}`+"\n",
 	), 0o600))
 
-	sumJL, err := evals.ImportPath(ctx, st, jsonlPath, nil, evals.ImportOptions{})
+	sumJL, err := evals.ImportPath(ctx, st, jsonlPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, evals.FormatGenericJSONL, sumJL.Format)
 	assert.Equal(t, 2, sumJL.WrittenResults)
@@ -631,12 +635,12 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 	recordsBefore := queryCount(t, st, `select count(*) from eval_records`)
 	badEvalZip := filepath.Join(t.TempDir(), "corrupt.eval")
 	require.NoError(t, os.WriteFile(badEvalZip, []byte("PK\x03\x04truncated"), 0o600))
-	_, err = evals.ImportPath(ctx, st, badEvalZip, nil, evals.ImportOptions{})
+	_, err = evals.ImportPath(ctx, st, badEvalZip, red, evals.ImportOptions{})
 	require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 	badParquet := filepath.Join(t.TempDir(), "corrupt.parquet")
 	require.NoError(t, os.WriteFile(badParquet, []byte("PAR1notparquet"), 0o600))
-	_, err = evals.ImportPath(ctx, st, badParquet, nil, evals.ImportOptions{})
+	_, err = evals.ImportPath(ctx, st, badParquet, red, evals.ImportOptions{})
 	require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 	assert.Equal(t, recordsBefore, queryCount(t, st, `select count(*) from eval_records`))
@@ -655,6 +659,7 @@ func importAndVerifyOfflineDriftDir(t *testing.T, driftDir string) {
 	require.NotEmpty(t, entries, "OTEL_EVALS_DRIFT_DIR %q contained no artifacts", driftDir)
 
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 	importedTargets := 0
 	seenFormats := map[evals.SourceFormat]int{}
 	for _, entry := range entries {
@@ -664,7 +669,7 @@ func importAndVerifyOfflineDriftDir(t *testing.T, driftDir string) {
 		}
 		target := filepath.Join(driftDir, name)
 		t.Run(name, func(t *testing.T) {
-			summary, importErr := evals.ImportPath(ctx, st, target, nil, evals.ImportOptions{})
+			summary, importErr := evals.ImportPath(ctx, st, target, red, evals.ImportOptions{})
 			require.NoError(t, importErr, "schema drift importing %s", name)
 			assert.GreaterOrEqual(t, summary.Experiments, 1, "expected at least 1 Experiment in %s", name)
 			assert.GreaterOrEqual(t, summary.WrittenResults+summary.SkippedUnchanged, 1, "expected at least 1 Result in %s", name)
@@ -952,6 +957,7 @@ func TestOfflineDriftProvidersImport(t *testing.T) {
 func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	red := redactiontest.Default(t)
 
 	t.Run("numeric uint64 bounds and full 64-bit precision", func(t *testing.T) {
 		t.Parallel()
@@ -1000,13 +1006,13 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 			starPq := filepath.Join(dir, "*.parquet")
 			writeParquet(starPq, "star-case", largeTS)
 
-			sumStar, err := evals.ImportPath(ctx, st, starPq, nil, evals.ImportOptions{})
+			sumStar, err := evals.ImportPath(ctx, st, starPq, red, evals.ImportOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, 1, sumStar.WrittenResults)
 			assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'secret-case'`))
 		}
 
-		sumBracket, err := evals.ImportPath(ctx, st, bracketPq, nil, evals.ImportOptions{})
+		sumBracket, err := evals.ImportPath(ctx, st, bracketPq, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sumBracket.WrittenResults)
 		assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'decoy-bracket-case'`))
@@ -1046,7 +1052,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				require.NoError(t, err)
 				_, _ = w.Write([]byte(`{}`))
 			})
-			_, err := evals.ImportPath(ctx, st, badZip, nil, evals.ImportOptions{})
+			_, err := evals.ImportPath(ctx, st, badZip, red, evals.ImportOptions{})
 			require.ErrorIs(t, err, evals.ErrInvalidContainer)
 		}
 
@@ -1058,7 +1064,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 			require.NoError(t, err)
 			_, _ = w.Write([]byte("/etc/passwd"))
 		})
-		_, err := evals.ImportPath(ctx, st, symlinkZip, nil, evals.ImportOptions{})
+		_, err := evals.ImportPath(ctx, st, symlinkZip, red, evals.ImportOptions{})
 		require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 		// Colliding entry names must be rejected.
@@ -1069,7 +1075,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				_, _ = w.Write([]byte(`{"eval":{"eval_id":"dup","task":"t"}}`))
 			}
 		})
-		_, err = evals.ImportPath(ctx, st, dupZip, nil, evals.ImportOptions{})
+		_, err = evals.ImportPath(ctx, st, dupZip, red, evals.ImportOptions{})
 		require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 		// Cumulative uncompressed byte cap (> 512 MiB across 9 Zstd entries of 64 MiB each) must abort cleanly.
@@ -1089,7 +1095,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				_, _ = sw.Write([]byte(`"}`))
 			}
 		})
-		_, err = evals.ImportPath(ctx, st, bombZip, nil, evals.ImportOptions{})
+		_, err = evals.ImportPath(ctx, st, bombZip, red, evals.ImportOptions{})
 		require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 		// Valid .eval archive with per-sample attachments and model step usage cost.
@@ -1118,7 +1124,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				}]
 			}`))
 		})
-		sumAtt, err := evals.ImportPath(ctx, st, attZip, nil, evals.ImportOptions{})
+		sumAtt, err := evals.ImportPath(ctx, st, attZip, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sumAtt.WrittenResults)
 
@@ -1151,7 +1157,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, vdb.Close())
 
-		_, err = evals.ImportPath(ctx, st, ftsPath, nil, evals.ImportOptions{})
+		_, err = evals.ImportPath(ctx, st, ftsPath, red, evals.ImportOptions{})
 		require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 		// Attachment bomb inside a sample (> 32 MiB expanded from a single 1 MiB attachment) isolates that sample.
@@ -1180,7 +1186,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, bdb.Close())
 
-		sumBomb, err := evals.ImportPath(ctx, st, bombDBPath, nil, evals.ImportOptions{})
+		sumBomb, err := evals.ImportPath(ctx, st, bombDBPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sumBomb.WrittenResults)
 		assert.Equal(t, 1, sumBomb.RejectedResults)
@@ -1214,7 +1220,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, pfDB.Close())
 
-		sumSQLite, err := evals.ImportPath(ctx, st, pfDBPath, nil, evals.ImportOptions{})
+		sumSQLite, err := evals.ImportPath(ctx, st, pfDBPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		require.Len(t, sumSQLite.ExperimentIDs, 1)
 
@@ -1236,7 +1242,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				"score": 1.0
 			}]
 		}`), 0o600))
-		sumJSON, err := evals.ImportPath(ctx, st, pfJSONPath, nil, evals.ImportOptions{})
+		sumJSON, err := evals.ImportPath(ctx, st, pfJSONPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		require.Len(t, sumJSON.ExperimentIDs, 1)
 		assert.Equal(t, sumSQLite.ExperimentIDs[0], sumJSON.ExperimentIDs[0], "SQLite and JSON exports for the same evalId must share ExperimentID")
@@ -1263,7 +1269,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		`)
 		require.NoError(t, err)
 		require.NoError(t, cDB.Close())
-		_, err = evals.ImportPath(ctx, st, corruptDBPath, nil, evals.ImportOptions{})
+		_, err = evals.ImportPath(ctx, st, corruptDBPath, red, evals.ImportOptions{})
 		require.ErrorIs(t, err, evals.ErrInvalidContainer)
 
 		// 520-line Promptfoo JSONL crossing MaxResultsPerRecord (512) must produce 2 Experiments, not 3.
@@ -1277,7 +1283,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		jlPath := filepath.Join(t.TempDir(), "chunked-pf.jsonl")
 		require.NoError(t, os.WriteFile(jlPath, jl.Bytes(), 0o600))
 
-		sumChunked, err := evals.ImportPath(ctx, st, jlPath, nil, evals.ImportOptions{})
+		sumChunked, err := evals.ImportPath(ctx, st, jlPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sumChunked.Experiments)
 		assert.Equal(t, 520, sumChunked.WrittenResults)
@@ -1294,7 +1300,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, os.WriteFile(trailingFaultPath, trailingFaultJL.Bytes(), 0o600))
 
 		stTrailing := newEvalTestStore(t)
-		sumTrailing, err := evals.ImportPath(ctx, stTrailing, trailingFaultPath, nil, evals.ImportOptions{})
+		sumTrailing, err := evals.ImportPath(ctx, stTrailing, trailingFaultPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sumTrailing.Experiments)
 		assert.Equal(t, 513, sumTrailing.WrittenResults)
@@ -1308,7 +1314,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 			`{"case_id":"bad-only","input":"x","output":"y","trace_id":"not-a-valid-uuid"}`+"\n"+
 				`{corrupt-second-line`+"\n",
 		), 0o600))
-		sumAllBad, err := evals.ImportPath(ctx, stTrailing, allFailedJL, nil, evals.ImportOptions{})
+		sumAllBad, err := evals.ImportPath(ctx, stTrailing, allFailedJL, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 0, sumAllBad.Experiments)
 		assert.Equal(t, 0, sumAllBad.WrittenResults)
@@ -1367,7 +1373,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, f.Truncate((64<<20)+16))
 		require.NoError(t, f.Close())
 
-		sumHb, err := evals.ImportPath(ctx, st, jobsRoot, nil, evals.ImportOptions{})
+		sumHb, err := evals.ImportPath(ctx, st, jobsRoot, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sumHb.Experiments)
 		assert.Equal(t, 1, sumHb.WrittenResults)
@@ -1417,7 +1423,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		} {
 			p := filepath.Join(t.TempDir(), name)
 			require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
-			_, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+			_, err := evals.ImportPath(ctx, st, p, red, evals.ImportOptions{})
 			require.ErrorIs(t, err, evals.ErrInvalidContainer, "expected %s to be rejected", name)
 		}
 		assert.Zero(t, queryCount(t, st, `select count(*) from eval_experiments`))
@@ -1434,7 +1440,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				{"case_id": "c1", "model": "claude-4", "output": "4", "score": 1.0}
 			]
 		}`), 0o600))
-		sumEnv, err := evals.ImportPath(ctx, st, envPath, nil, evals.ImportOptions{})
+		sumEnv, err := evals.ImportPath(ctx, st, envPath, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sumEnv.Experiments)
 		assert.Equal(t, 2, sumEnv.WrittenResults)
@@ -1473,7 +1479,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, evals.FormatGenericJSON, format)
 
-		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, p, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sum.Experiments)
 		assert.Equal(t, 1, sum.WrittenResults)
@@ -1491,7 +1497,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 				{"result_id": "r2", "case_id": "c1", "case": {"input": "q1", "target": null}, "output": "ok2", "score": 0.5}
 			]
 		}`), 0o600))
-		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, p, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sum.WrittenResults)
 		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
@@ -1502,6 +1508,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	red := redactiontest.Default(t)
 
 	t.Run("promptIdx above MaxInt64 never wraps negative or panics", func(t *testing.T) {
 		t.Parallel()
@@ -1560,7 +1567,7 @@ func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) 
 		require.Len(t, emptyBatches, 1)
 
 		for _, b := range batches {
-			_, inErr := evals.IngestExperiment(ctx, st, b, nil)
+			_, inErr := evals.IngestExperiment(ctx, st, b, red)
 			require.NoError(t, inErr)
 		}
 		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_results`))
@@ -1623,7 +1630,7 @@ func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) 
 			}
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, p, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sum.Experiments)
 		assert.Equal(t, 4, sum.WrittenResults)
@@ -1760,6 +1767,7 @@ func TestHarborATIFStepHierarchyAndSubagents(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	trialDir := filepath.Join(t.TempDir(), "cpu-spike__trial01")
 	require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "agent"), 0o755))
@@ -1848,7 +1856,7 @@ func TestHarborATIFStepHierarchyAndSubagents(t *testing.T) {
 		]
 	}`), 0o600))
 
-	sum, err := evals.ImportPath(ctx, st, trialDir, nil, evals.ImportOptions{})
+	sum, err := evals.ImportPath(ctx, st, trialDir, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, sum.Experiments)
 	assert.Equal(t, 1, sum.WrittenResults)
@@ -1967,6 +1975,7 @@ func TestInspectStepHierarchyEventsAndMessagesFallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	archivePath := filepath.Join(t.TempDir(), "2026-05-03_hier-eval_run88.eval")
 	var archiveBuf bytes.Buffer
@@ -2034,7 +2043,7 @@ func TestInspectStepHierarchyEventsAndMessagesFallback(t *testing.T) {
 	require.NoError(t, zw.Close())
 	require.NoError(t, os.WriteFile(archivePath, archiveBuf.Bytes(), 0o600))
 
-	sum, err := evals.ImportPath(ctx, st, archivePath, nil, evals.ImportOptions{})
+	sum, err := evals.ImportPath(ctx, st, archivePath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, sum.WrittenResults)
 
@@ -2149,6 +2158,7 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := newEvalTestStore(t)
+	red := redactiontest.Default(t)
 
 	// 1. Promptfoo v3 JSON with explicit toolCalls parentStepID AND multi-turn messages.
 	pfPath := filepath.Join(t.TempDir(), "promptfoo-hier.json")
@@ -2197,7 +2207,7 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 		}
 	}`), 0o600))
 
-	sumPF, err := evals.ImportPath(ctx, st, pfPath, nil, evals.ImportOptions{})
+	sumPF, err := evals.ImportPath(ctx, st, pfPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, sumPF.WrittenResults)
 
@@ -2208,7 +2218,7 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 			`{"source_case_id":"tab-case-2","source_result_id":"tab-res-2","input":"nested turn","output":"ok","steps":[{"source_step_id":"sub-agent","kind":"tool","name":"delegate"},{"source_step_id":"sub-model","parent_step_id":"sub-agent","kind":"model","name":"gpt-5-mini"},{"source_step_id":"sub-tool-legacy","parent_step_id":"sub-model","kind":"tool","name":"sub_exec"},{"source_step_id":"sub-tool-explicit","parent_step_id":"sub-agent","turn_step_id":"sub-model","kind":"tool","name":"sub_read"}]}`+"\n",
 	), 0o600))
 
-	sumTab, err := evals.ImportPath(ctx, st, tabPath, nil, evals.ImportOptions{})
+	sumTab, err := evals.ImportPath(ctx, st, tabPath, red, evals.ImportOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 2, sumTab.WrittenResults)
 
@@ -2285,6 +2295,7 @@ func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
 func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	red := redactiontest.Default(t)
 
 	t.Run("mixed succeeded ATIF trajectory and errored no-trajectory repeat unify into one Case", func(t *testing.T) {
 		t.Parallel()
@@ -2325,7 +2336,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 			"steps": [{"step_id": 1, "source": "user", "message": "Investigate cache refresh incident"}]
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sum.Experiments)
 		assert.Equal(t, 2, sum.WrittenResults)
@@ -2424,7 +2435,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 			"steps": [{"step_id": 1, "source": "user", "message": "Current time: 2026-10-20T00:05:00Z\nFind slow traces"}]
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sum.WrittenResults)
 		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
@@ -2500,7 +2511,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 			"trial_name": "triage__003"
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 3, sum.WrittenResults)
 		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
@@ -2566,7 +2577,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 			"steps": [{"step_id": 1, "source": "user", "message": "Missing checksum prompt"}]
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 4, sum.WrittenResults)
 		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'versioned-task'`))
@@ -2638,7 +2649,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 			"exception_info": {"exception_type": "QuotaError", "exception_message": "limit"}
 		}`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 2, sum.Experiments)
 		assert.Equal(t, 67, sum.WrittenResults)
@@ -2841,7 +2852,7 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 		}`), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(badRewardDir, "reward.json"), []byte(`{broken-reward-json`), 0o600))
 
-		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		sum, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 1, sum.Experiments)
 		assert.Equal(t, 3, sum.WrittenResults)

@@ -10,6 +10,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -27,21 +28,14 @@ func resourceServiceName(attrs pcommon.Map) string {
 	return ""
 }
 
-// Ingest ingests log records from pdata into the logs table.
-// The caller must hold any required lock on the connection.
-//
-// Each log carries its body, attributes, Resource and Scope in one append.
-// Ingest is IngestReport for callers with nowhere to put the report. Records
-// the store refused are still skipped rather than failing the batch; this form
-// just cannot say how many there were.
-func Ingest(ctx context.Context, conn driver.Conn, logs plog.Logs) error {
-	_, err := IngestReport(ctx, conn, logs)
-	return err
-}
-
-// IngestReport ingests a batch and reports the records it could not write. A
-// non-empty Rejected is not a failure: the batch landed, minus those rows.
-func IngestReport(ctx context.Context, conn driver.Conn, logs plog.Logs) (_ ingest.Rejected, err error) {
+// IngestReport ingests a sealed batch and reports the records it could not
+// write. A non-empty Rejected is not a failure: the batch landed, minus those
+// rows. The caller must hold any required lock on the connection.
+func IngestReport(ctx context.Context, conn driver.Conn, sealed redaction.RedactedLogs) (_ ingest.Rejected, err error) {
+	logs, err := sealed.Logs()
+	if err != nil {
+		return ingest.Rejected{}, err
+	}
 	defer func() { err = ingest.InterruptedContextError(ctx, err) }()
 
 	if err := ctx.Err(); err != nil {

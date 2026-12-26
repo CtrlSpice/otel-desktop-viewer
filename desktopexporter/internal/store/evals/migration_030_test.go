@@ -18,6 +18,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -32,6 +33,7 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "scale-v29.duckdb")
 	st, err := store.NewStore(ctx, dbPath, zap.NewNop())
 	require.NoError(t, err)
+	red := redactiontest.Default(t)
 
 	// 1. Seed OTLP spans, logs, and 200k metric datapoints (~1M+ search_postings).
 	td := ptrace.NewTraces()
@@ -40,13 +42,19 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 	sp.SetSpanID(pcommon.SpanID{7: 7})
 	sp.SetName("orders-gateway payment-retry")
 	sp.Attributes().PutStr("http.route", "/v1/pay")
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, td) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
 	ld := plog.NewLogs()
 	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	lr.Body().SetStr("payment retry succeeded on db")
 	lr.Attributes().PutStr("env", "staging")
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return logs.Ingest(ctx, c, ld) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, c, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 
 	const totalPoints = 200_000
 	const batchPoints = 50_000
@@ -69,7 +77,10 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 			dp.Attributes().PutStr("route", "/checkout")
 			dp.Attributes().PutStr("req", fmt.Sprintf("req-%05d", (offset+i)%40000))
 		}
-		require.NoError(t, st.WithConn(func(c driver.Conn) error { return metrics.Ingest(ctx, c, m) }))
+		require.NoError(t, st.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(ctx, c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		}))
 	}
 
 	// 2. Seed two Evals runs totaling 5,000 steps across 200 cases.
@@ -135,7 +146,7 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 			SourceEvalID:      ptr(fmt.Sprintf("eval-%d", runIdx)),
 			ObservedTimestamp: uint64(1_700_000_000_000_000_000 + runIdx),
 			Results:           results,
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return out
 	}
@@ -402,7 +413,7 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 		var res evals.EvalTagMutationResult
 		wErr := migrated.WithDBWrite(func(db *sql.DB) error {
 			var innerErr error
-			res, innerErr = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Flaky")
+			res, innerErr = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Flaky", red)
 			return innerErr
 		})
 		return res, wErr
@@ -411,7 +422,7 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 	assert.Equal(t, []string{"flaky"}, addTagRes.Tags)
 
 	require.NoError(t, migrated.WithDBWrite(func(db *sql.DB) error {
-		_, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Migrated note")
+		_, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Migrated note", red)
 		return err
 	}))
 

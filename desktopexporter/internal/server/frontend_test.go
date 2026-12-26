@@ -8,7 +8,7 @@ import (
 )
 
 func TestEmbeddedFrontendMatchesBuild(t *testing.T) {
-	assets, err := staticFS()
+	assets, err := frontendFS()
 	require.NoError(t, err)
 	data, err := fs.ReadFile(assets, "index.html")
 	require.NoError(t, err, "rebuild the embedded frontend")

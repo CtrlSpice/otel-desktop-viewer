@@ -16,8 +16,8 @@ import (
 )
 
 // searchAttributeMatches finds keys/owners first and values only after selection.
-func (h *Handler) searchAttributeMatches(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := parseAttributeMatchParams(req.Params)
+func (h *Handler) searchAttributeMatches(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := parseAttributeMatchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -99,10 +99,20 @@ func parseAttributeMatchParams(raw json.RawMessage) (*searchindex.DiscoveryOptio
 	return options, nil
 }
 
-func (h *Handler) getFieldValueCompletions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseFieldValuesParams(req.Params)
-	if err != nil {
-		return nil, err
+type fieldValueCompletionsReq struct {
+	Signal string    `json:"signal"`
+	Field  string    `json:"field"`
+	Term   string    `json:"term"`
+	Limit  Int64Wire `json:"limit"`
+}
+
+func (h *Handler) getFieldValueCompletions(ctx context.Context, req fieldValueCompletionsReq) (json.RawMessage, error) {
+	limit := req.Limit.Int64()
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 500 {
+		limit = 500
 	}
 
 	// Dispatch by signal using a table so each branch shares one handler path.
@@ -111,13 +121,13 @@ func (h *Handler) getFieldValueCompletions(ctx context.Context, req *jsonrpc2.Re
 		"logs":    logs.GetFieldValueCompletions,
 		"metrics": metrics.GetFieldValueCompletions,
 	}
-	get, ok := bySignal[params.signal]
+	get, ok := bySignal[req.Signal]
 	if !ok {
-		return nil, fmt.Errorf("%w: unknown signal %q", jsonrpc2.ErrInvalidParams, params.signal)
+		return nil, fmt.Errorf("%w: unknown signal %q", jsonrpc2.ErrInvalidParams, req.Signal)
 	}
 
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
-		return get(ctx, db, params.field, params.term, params.limit)
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return get(ctx, db, req.Field, req.Term, limit)
 	})
 }
 
@@ -147,7 +157,7 @@ func parseFieldValuesParams(raw json.RawMessage) (fieldValuesParams, error) {
 		values[index] = value
 	}
 	// Same decoder targetBuckets uses: accepts a JSON number or a string.
-	limit, err := parseTimestampParam(params[3], "limit")
+	limit, err := parseInt64Param(params[3], "limit")
 	if err != nil {
 		return fieldValuesParams{}, err
 	}

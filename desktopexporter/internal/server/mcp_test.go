@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
@@ -19,6 +20,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -28,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
+	"golang.org/x/exp/jsonrpc2"
 )
 
 func httpUIClientOptions() *mcp.ClientOptions {
@@ -67,8 +70,10 @@ func TestMCPStreamableHTTPEndToEnd(t *testing.T) {
 	addSpan(trace1, "checkout", "POST /checkout", 1, 0, 1_000_000_000, 1_200_000_000, ptrace.StatusCodeOk)
 	addSpan(trace2, "checkout", "POST /checkout", 1, 0, 2_000_000_000, 2_800_000_000, ptrace.StatusCodeError)
 	addSpan(trace2, "db", "db.query", 2, 1, 2_100_000_000, 2_600_000_000, ptrace.StatusCodeError)
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, data)
+		_, err := spans.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	ctx := context.Background()
@@ -233,8 +238,10 @@ func TestMCPStreamableHTTPMetricChartEndToEnd(t *testing.T) {
 		dp.Attributes().PutStr("http.route", "/checkout")
 	}
 
+	sealed := redactiontest.SealMetrics(t, md)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, md)
+		_, err := metrics.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 
 	// Look up minted metricRefs from the store via SQL in test.
@@ -335,8 +342,10 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_250_000_000))
 	sp.Status().SetCode(ptrace.StatusCodeError)
 	sp.Attributes().PutStr("http.route", "/checkout")
+	sealedSpans := redactiontest.SealTraces(t, spanData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, spanData)
+		_, err := spans.IngestReport(context.Background(), conn, sealedSpans)
+		return err
 	}))
 
 	md := pmetric.NewMetrics()
@@ -353,8 +362,10 @@ func TestMCPStreamableHTTPDiscoverAndQuery(t *testing.T) {
 	dp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 	dp.SetTimestamp(pcommon.Timestamp(1_700_000_060_000_000_000))
 	dp.SetIntValue(42)
+	sealedMetrics := redactiontest.SealMetrics(t, md)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, md)
+		_, err := metrics.IngestReport(context.Background(), conn, sealedMetrics)
+		return err
 	}))
 
 	ctx := context.Background()
@@ -898,8 +909,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	spChild.SetStartTimestamp(pcommon.Timestamp(baseNs + 50_000_000))
 	spChild.SetEndTimestamp(pcommon.Timestamp(baseNs + 400_000_000))
 	spChild.Status().SetCode(ptrace.StatusCodeError)
+	sealedTraces := redactiontest.SealTraces(t, trData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, trData)
+		_, err := spans.IngestReport(ctx, conn, sealedTraces)
+		return err
 	}))
 
 	// Ingest logs correlated to trace and span.
@@ -914,8 +927,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	lr.SetSpanID([8]byte{7: 1})
 	lr.Body().SetStr("payment timeout")
 	lr.Attributes().PutStr("http.status", "500")
+	sealedLogs := redactiontest.SealLogs(t, lgData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, lgData)
+		_, err := logs.IngestReport(ctx, conn, sealedLogs)
+		return err
 	}))
 
 	// Ingest multi-service counter metric.
@@ -946,8 +961,10 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 		dp2.SetIntValue(entry.val2)
 		dp2.Attributes().PutStr("status", entry.status)
 	}
+	sealedMetrics := redactiontest.SealMetrics(t, mData)
 	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, mData)
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	}))
 
 	// Ingest two eval runs with a shared case and step.
@@ -956,6 +973,7 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	f64Ptr := func(v float64) *float64 { return &v }
 	boolPtr := func(v bool) *bool { return &v }
 	sharedCase := "case-shared"
+	red := redactiontest.Default(t)
 	var run1ID, run2ID string
 	for i, spec := range []struct {
 		name   string
@@ -996,7 +1014,7 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 				},
 			},
 		}
-		out, inErr := evals.IngestExperiment(ctx, str, batch, nil)
+		out, inErr := evals.IngestExperiment(ctx, str, batch, red)
 		require.NoError(t, inErr)
 		id := ingest.FormatUUID(out.ExperimentID)
 		if i == 0 {
@@ -1132,4 +1150,89 @@ func TestMCPAllTenHeadlessToolsAgainstProductionRPC(t *testing.T) {
 	assert.Contains(t, qText, traceIDHex)
 	hqText := callOK(mcpserver.ToolQuery, map[string]any{"sql": "select histogram_quantile(0.95, [1.0, 2.0, 5.0, 10.0], [0, 0, 0, 0, 5]) as p95"})
 	assert.Contains(t, hqText, "10")
+}
+
+func TestIsRPCNotFoundAndServerDataSourceMapsEvalAnnotationTarget(t *testing.T) {
+	str, _ := storetest.New(t)
+	h := rpc.NewHandler(str, zap.NewNop())
+	ds := &serverDataSource{handler: h}
+
+	require.True(t, isRPCNotFound(rpc.ErrEvalAnnotationTargetNotFound))
+	require.Equal(t, -32023, rpc.ErrCodeEvalAnnotationTargetNotFound)
+
+	_, err := ds.CallRPC(context.Background(), "addEvalTag", map[string]any{
+		"scopeKind":  "experiment",
+		"evaluation": "missing-eval",
+		"scopeKey":   "00000000-0000-0000-0000-000000000099",
+		"tag":        "regression",
+	})
+	require.ErrorIs(t, err, mcpserver.ErrNotFound)
+}
+
+func TestRPCHandlerDirectDispatch(t *testing.T) {
+	str, _ := storetest.New(t)
+	h := rpc.NewHandler(str, zap.NewNop())
+	ctx := context.Background()
+
+	// CallDirect with nil params.
+	res, err := h.CallDirect(ctx, "getStats", nil)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	// CallDirect with []any params.
+	res, err = h.CallDirect(ctx, "query", []any{"select 1 as n"})
+	require.NoError(t, err)
+	raw, ok := res.(json.RawMessage)
+	require.True(t, ok)
+	assert.Contains(t, string(raw), "1")
+
+	// CallDirect with map[string]any params (including interior gap).
+	res, err = h.CallDirect(ctx, "searchTraceSummaries", map[string]any{
+		"endTime": "100",
+		"limit":   5,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	// CallDirect with unknown named parameter.
+	_, err = h.CallDirect(ctx, "searchTraceSummaries", map[string]any{
+		"bogus": 1,
+	})
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	assert.Contains(t, err.Error(), `"bogus"`)
+
+	// CallDirect with unknown method.
+	_, err = h.CallDirect(ctx, "noSuchMethod", nil)
+	require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+
+	// ReadArrowDirect with map[string]any, []any, nil, unknown key, unknown method, and getSpanLogs param mapping.
+	data, rows, err := h.ReadArrowDirect(ctx, "getTraceAttributeDefinitions", nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	data, rows, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", []any{nil, nil})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	data, rows, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", map[string]any{"limit": 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	// getSpanLogs reuses getSpan's named parameter schema.
+	data, rows, err = h.ReadArrowDirect(ctx, "getSpanLogs", map[string]any{
+		"spanId":  "0000000000000001",
+		"traceId": "00000000000000000000000000000001",
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, data)
+	assert.Equal(t, int64(0), rows)
+
+	_, _, err = h.ReadArrowDirect(ctx, "searchTraceSummaries", map[string]any{"bogus": 1})
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	_, _, err = h.ReadArrowDirect(ctx, "noSuchArrowMethod", nil)
+	require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
 }

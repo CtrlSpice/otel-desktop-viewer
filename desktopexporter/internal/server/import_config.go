@@ -2,10 +2,10 @@ package server
 
 import "net/http"
 
-// importConfigHandler reports the OTLP receiver ports configured for CLI and UI imports.
-func (s *Server) importConfigHandler(w http.ResponseWriter, _ *http.Request) {
+// serveImportConfig reports the OTLP receiver ports configured for CLI and UI imports.
+func (s *HTTPServer) serveImportConfig(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.otlpHTTPPort <= 0 {
+	if s.host.otlpHTTPPort <= 0 {
 		http.Error(w, "OTLP HTTP import is not configured", http.StatusServiceUnavailable)
 		return
 	}
@@ -13,7 +13,7 @@ func (s *Server) importConfigHandler(w http.ResponseWriter, _ *http.Request) {
 		OTLPHTTPPort int `json:"otlpHttpPort"`
 		OTLPGRPCPort int `json:"otlpGrpcPort,omitempty"`
 	}{
-		OTLPHTTPPort: s.otlpHTTPPort,
-		OTLPGRPCPort: s.otlpGRPCPort,
+		OTLPHTTPPort: s.host.otlpHTTPPort,
+		OTLPGRPCPort: s.host.otlpGRPCPort,
 	})
 }

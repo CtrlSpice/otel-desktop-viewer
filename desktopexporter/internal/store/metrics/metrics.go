@@ -13,7 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
-	"go.opentelemetry.io/collector/pdata/pmetric"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 )
 
 var (
@@ -24,21 +24,18 @@ var (
 	ErrMetricsStoreInternal  = errors.New("metrics store internal error")
 )
 
-// Ingest appends received metric records, points and exemplars atomically.
-func Ingest(ctx context.Context, conn driver.Conn, m pmetric.Metrics) error {
-	_, err := IngestReport(ctx, conn, m)
-	return err
-}
-
 // IngestReport reports rejected Metrics while retaining accepted records.
-func IngestReport(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (rejected ingest.Rejected, err error) {
+func IngestReport(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (rejected ingest.Rejected, err error) {
+	if _, err := sealed.Metrics(); err != nil {
+		return ingest.Rejected{}, err
+	}
 	defer func() {
 		err = ingest.InterruptedContextError(ctx, err)
 		if rejected.Count() == 0 {
 			rejected = ingest.Rejected{}
 		}
 	}()
-	return nested.IngestMetrics(ctx, conn, m)
+	return nested.IngestMetrics(ctx, conn, sealed)
 }
 
 // GetMetric returns the exact stored Metric identity and a catalogue of its

@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -229,7 +230,10 @@ func TestDiscoveryNativeServiceLabels(t *testing.T) {
 			resource.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().SetTimestamp(100)
 			conn, err := db.Conn(t.Context())
 			require.NoError(t, err)
-			require.NoError(t, conn.Raw(func(raw any) error { return logs.Ingest(t.Context(), raw.(driver.Conn), data) }))
+			require.NoError(t, conn.Raw(func(raw any) error {
+				_, ingestErr := logs.IngestReport(t.Context(), raw.(driver.Conn), redactiontest.SealLogs(t, data))
+				return ingestErr
+			}))
 			require.NoError(t, conn.Close())
 			var raw string
 			var builder discovery.Builder

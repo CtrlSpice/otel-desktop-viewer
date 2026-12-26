@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
@@ -166,6 +167,76 @@ func cleanDatasetsList(datasets []string) []string {
 	return out
 }
 
+type summaryFilterPlan struct {
+	idWhere      string
+	datasetWhere string
+	timeWhere    string
+	args         []any
+	empty        bool
+}
+
+func (p *summaryFilterPlan) bind(v any) string {
+	p.args = append(p.args, v)
+	return "$" + strconv.Itoa(len(p.args))
+}
+
+func resolveSummaryFilterPlan(
+	ctx context.Context,
+	db *sql.DB,
+	timeRange timerange.TimeRange,
+	criteria any,
+	datasets []string,
+) (*summaryFilterPlan, error) {
+	var searchTree *search.QueryNode
+	if criteria != nil {
+		var err error
+		searchTree, err = search.ParseQueryTree(criteria)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+	}
+
+	var matchedIDs []string
+	if searchTree != nil {
+		var findErr error
+		matchedIDs, findErr = findMatchingExperimentIDs(ctx, db, searchTree)
+		if findErr != nil {
+			if errors.Is(findErr, errEvalQueryBuild) || errors.Is(findErr, search.ErrInvalidQuery) {
+				return nil, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, findErr)
+			}
+			return nil, findErr
+		}
+		if len(matchedIDs) == 0 {
+			return &summaryFilterPlan{empty: true}, nil
+		}
+	}
+
+	plan := &summaryFilterPlan{
+		idWhere:      "true",
+		datasetWhere: "true",
+		timeWhere:    "true",
+	}
+	if len(matchedIDs) > 0 {
+		plan.idWhere = "er.id in (select id from uuid_list(" + plan.bind(matchedIDs) + "))"
+	}
+	cleanedDatasets := cleanDatasetsList(datasets)
+	if len(cleanedDatasets) > 0 {
+		plan.datasetWhere = "latest_evaluation = any(" + plan.bind(cleanedDatasets) + "::varchar[])"
+	}
+
+	var timeFilters []string
+	if timeRange.Start != nil {
+		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) >= "+plan.bind(strconv.FormatUint(*timeRange.Start, 10))+"::ubigint")
+	}
+	if timeRange.End != nil {
+		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) <= "+plan.bind(strconv.FormatUint(*timeRange.End, 10))+"::ubigint")
+	}
+	if len(timeFilters) > 0 {
+		plan.timeWhere = strings.Join(timeFilters, " and ")
+	}
+	return plan, nil
+}
+
 func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRunSummariesOptions, arrow bool) (string, []any, bool, error) {
 	if opts.Options.Limit != nil && *opts.Options.Limit < 1 {
 		return "", nil, false, ErrInvalidEvalLimit
@@ -175,7 +246,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		return "", nil, false, err
 	}
 
-	filterPlan, err := resolveExperimentFilterPlan(ctx, db, opts.TimeRange, opts.Criteria, opts.Datasets)
+	filterPlan, err := resolveSummaryFilterPlan(ctx, db, opts.TimeRange, opts.Criteria, opts.Datasets)
 	if err != nil {
 		return "", nil, false, err
 	}
@@ -187,14 +258,15 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	if opts.Options.Limit != nil {
 		limitClause = " limit " + filterPlan.bind(*opts.Options.Limit)
 	}
-	targetWhere := filterPlan.targetWhere
+	idWhere := filterPlan.idWhere
+	datasetWhere := filterPlan.datasetWhere
 	timeWhere := filterPlan.timeWhere
 	args := filterPlan.args
 
 	summaryGradeItem := `struct_pack(
 		id := sg.g.id::varchar,
 		sourceGradeID := sg.g.source_grade_id,
-		name := coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+		name := sg.metric_name,
 		rawName := sg.g.name,
 		grader := sg.g.grader,
 		passed := sg.g.passed,
@@ -209,7 +281,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		summaryGradeItem = `json_object(
 			'id', sg.g.id::varchar,
 			'sourceGradeID', sg.g.source_grade_id,
-			'name', coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+			'name', sg.metric_name,
 			'rawName', sg.g.name,
 			'grader', sg.g.grader,
 			'passed', sg.g.passed,
@@ -222,100 +294,128 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		)`
 	}
 
-	sqlText := `with target_experiments as materialized (
-		select e.id,
-		       e.evaluation,
-		       e.name,
-		       e.source,
-		       e.source_eval_id,
-		       e.source_path,
-		       e.model,
-		       e.agent,
-		       e.prompt_variant,
-		       ` + reasoningEffortExprSQL("e") + ` as reasoning_effort,
-		       e.observed_timestamp,
-		       e.start_time,
-		       e.end_time,
-		       e.duration,
-		       e.input_tokens,
-		       e.output_tokens,
-		       e.total_tokens,
-		       e.cost,
-		       e.cost_currency,
-		       e.summary_grades
-		from eval_experiments e
-		where ` + targetWhere + `
-	),
-	latest_result_records as materialized (
-		select experiment_id, record_id, received_order, r.id as result_id
+	latestEvalCol := ""
+	datasetWhereClause := ""
+	if datasetWhere != "true" {
+		latestEvalCol = `
+			       first_value(er.evaluation) over (partition by er.id order by er.received_order desc) as latest_evaluation,`
+		datasetWhereClause = `
+		where ` + datasetWhere
+	}
+
+	targetExpInnerSQL := `select tr.id,
+		       tr.evaluation,
+		       tr.name,
+		       tr.source,
+		       tr.source_eval_id,
+		       tr.source_path,
+		       tr.model,
+		       tr.agent,
+		       tr.prompt_variant,
+		       tr.config,
+		       tr.metadata,
+		       tr.observed_timestamp,
+		       tr.start_time,
+		       tr.end_time,
+		       tr.duration,
+		       tr.input_tokens,
+		       tr.output_tokens,
+		       tr.total_tokens,
+		       tr.cost,
+		       tr.cost_currency,
+		       tr.summary_grades
+		from target_records tr
+		where tr.exp_rev = 1`
+
+	sqlText := `with target_records as materialized (
+		select id,
+		       record_id,
+		       received_order,
+		       exp_rev,
+		       evaluation,
+		       name,
+		       source,
+		       source_eval_id,
+		       source_path,
+		       model,
+		       agent,
+		       prompt_variant,
+		       case when exp_rev = 1 then config else null::variant end as config,
+		       case when exp_rev = 1 then metadata else null::variant end as metadata,
+		       observed_timestamp,
+		       start_time,
+		       end_time,
+		       duration,
+		       input_tokens,
+		       output_tokens,
+		       total_tokens,
+		       cost,
+		       cost_currency,
+		       case when exp_rev = 1 then summary_grades else null end as summary_grades,
+		       cases,
+		       results,
+		       grades
 		from (
-			select id as experiment_id, record_id, received_order, unnest(results) as r
-			from eval_records
-			where id in (select id from target_experiments)
-		) raw_results
-		qualify row_number() over(partition by r.id order by received_order desc) = 1
+			select er.id,
+			       er.record_id,
+			       er.received_order,
+			       row_number() over (partition by er.id order by er.received_order desc) as exp_rev,` + latestEvalCol + `
+			       er.evaluation,
+			       er.name,
+			       er.source,
+			       er.source_eval_id,
+			       er.source_path,
+			       er.model,
+			       er.agent,
+			       er.prompt_variant,
+			       er.config,
+			       er.metadata,
+			       er.observed_timestamp,
+			       er.start_time,
+			       er.end_time,
+			       er.duration,
+			       er.input_tokens,
+			       er.output_tokens,
+			       er.total_tokens,
+			       er.cost,
+			       er.cost_currency,
+			       er.summary_grades,
+			       list_transform(er.cases, lambda c: struct_pack(
+			           id := c.id,
+			           source_case_id := c.source_case_id
+			       )) as cases,
+			       list_transform(er.results, lambda r: struct_pack(
+			           id := r.id,
+			           case_id := r.case_id,
+			           status := r.status,
+			           error_message := r.error_message,
+			           start_time := r.start_time,
+			           end_time := r.end_time,
+			           duration := r.duration,
+			           input_tokens := r.input_tokens,
+			           output_tokens := r.output_tokens,
+			           total_tokens := r.total_tokens,
+			           cost := r.cost,
+			           cost_currency := r.cost_currency
+			       )) as results,
+			       list_transform(er.grades, lambda g: struct_pack(
+			           result_id := g.result_id,
+			           name := g.name,
+			           grader := g.grader,
+			           passed := g.passed,
+			           score := g.score
+			       )) as grades
+			from eval_records er
+			where ` + idWhere + `
+		) ranked` + datasetWhereClause + `
 	),
-	ordered_result_grades as (
-		select g_rows.experiment_id,
-		       win.received_order,
-		       g_rows.ord as grade_ord,
-		       g_rows.g.result_id,
-		       g_rows.g.case_id,
-		       coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
-		       g_rows.g.passed,
-		       g_rows.g.score
-		from (
-			select id as experiment_id,
-			       record_id,
-			       unnest(grades) as g,
-			       generate_subscripts(grades, 1) as ord
-			from eval_records
-			where id in (select id from target_experiments)
-		) g_rows
-		join latest_result_records win
-		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+	target_experiments as materialized (
+		` + wrapWithReasoningEffortSQL(targetExpInnerSQL, "config", "metadata") + `
 	),
-	ordered_summary_grades as (
-		select sg.experiment_id,
-		       sg.ord as grade_ord,
-		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
-		       sg.g.passed,
-		       sg.g.score
-		from (
-			select id as experiment_id,
-			       unnest(summary_grades) as g,
-			       generate_subscripts(summary_grades, 1) as ord
-			from target_experiments
-		) sg
-	),
-	primary_result_grader as (
-		select experiment_id,
-		       arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name,
-		       coalesce(bool_or(passed is not null), false) as any_grade_passed_rule
-		from ordered_result_grades
-		group by experiment_id
-	),
-	primary_summary_grader as (
-		select experiment_id,
-		       arg_min(metric_name, grade_ord) as metric_name,
-		       arg_min(score, grade_ord) as first_score,
-		       arg_min(passed, grade_ord) as first_passed,
-		       coalesce(bool_or(passed is not null), false) as any_summary_passed_rule
-		from ordered_summary_grades
-		group by experiment_id
-	),
-	result_primary_grades as (
-		select g.experiment_id,
-		       g.result_id,
-		       g.passed,
-		       g.score
-		from ordered_result_grades g
-		join primary_result_grader prg
-		  on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name
-		qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1
-	),
-	exp_results as (
+	exp_results as materialized (
 		select raw_r.experiment_id,
+		       raw_r.record_id,
+		       raw_r.received_order,
 		       raw_r.r.id,
 		       raw_r.r.case_id,
 		       raw_r.r.status,
@@ -330,23 +430,79 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       raw_r.r.cost_currency
 		from (
 			select id as experiment_id, record_id, received_order, unnest(results) as r
-			from eval_records
-			where id in (select id from target_experiments)
+			from target_records
 		) raw_r
 		qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1
 	),
-	exp_cases as (
+	ordered_result_grades as materialized (
+		select g_rows.experiment_id,
+		       win.received_order,
+		       g_rows.ord as grade_ord,
+		       g_rows.g.result_id,
+		       coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
+		       g_rows.g.passed,
+		       g_rows.g.score
+		from (
+			select id as experiment_id,
+			       record_id,
+			       unnest(grades) as g,
+			       generate_subscripts(grades, 1) as ord
+			from target_records
+		) g_rows
+		join exp_results win
+		  on win.record_id = g_rows.record_id and win.id = g_rows.g.result_id
+	),
+	exp_summary_grades as materialized (
+		select sg.experiment_id,
+		       sg.ord as grade_ord,
+		       sg.g as g,
+		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
+		       sg.g.passed as passed,
+		       sg.g.score as score
+		from (
+			select id as experiment_id,
+			       unnest(summary_grades) as g,
+			       generate_subscripts(summary_grades, 1) as ord
+			from target_experiments
+		) sg
+	),
+	primary_result_grader as materialized (
+		select experiment_id,
+		       arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name,
+		       coalesce(bool_or(passed is not null), false) as any_grade_passed_rule
+		from ordered_result_grades
+		group by experiment_id
+	),
+	primary_summary_grader as (
+		select experiment_id,
+		       arg_min(metric_name, grade_ord) as metric_name,
+		       arg_min(score, grade_ord) as first_score,
+		       arg_min(passed, grade_ord) as first_passed,
+		       coalesce(bool_or(passed is not null), false) as any_summary_passed_rule
+		from exp_summary_grades
+		group by experiment_id
+	),
+	result_primary_grades as (
+		select g.experiment_id,
+		       g.result_id,
+		       g.passed,
+		       g.score
+		from ordered_result_grades g
+		join primary_result_grader prg
+		  on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name
+		qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1
+	),
+	exp_cases as materialized (
 		select raw_c.experiment_id,
 		       raw_c.c.id,
-		       raw_c.c.source_case_id
+		       coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) as compare_key
 		from (
 			select id as experiment_id, received_order, unnest(cases) as c
-			from eval_records
-			where id in (select id from target_experiments)
+			from target_records
 		) raw_c
 		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
 	),
-	result_rollups as (
+	result_rollups as materialized (
 		select r.experiment_id,
 		       r.id as result_id,
 		       r.case_id,
@@ -426,60 +582,50 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		           lower(coalesce(s.kind, '')) = 'tool' and ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + `
 		       ), false) as has_tool_error
 		from eval_step_rows s
-		where s.experiment_id in (select id from target_experiments)
+		join target_experiments te on te.id = s.experiment_id
 		group by s.experiment_id
 	),
 	summary_grades_agg as (
 		select sg.experiment_id,
 		       ` + func() string {
 		if arrow {
-			return "list(" + summaryGradeItem + " order by sg.ord)"
+			return "list(" + summaryGradeItem + " order by sg.grade_ord)"
 		}
-		return "to_json(list(" + summaryGradeItem + " order by sg.ord))"
+		return "to_json(list(" + summaryGradeItem + " order by sg.grade_ord))"
 	}() + ` as items
-		from (
-			select id as experiment_id,
-			       unnest(summary_grades) as g,
-			       generate_subscripts(summary_grades, 1) as ord
-			from target_experiments
-		) sg
+		from exp_summary_grades sg
 		group by sg.experiment_id
 	),
 	exp_local_tags as (
 		select t.scope_key as experiment_id,
 		       list(t.tag order by t.tag asc) as tags
 		from eval_tags t
+		join target_experiments te on te.id::varchar = t.scope_key
 		where t.scope_kind = 'experiment'
 		  and t.evaluation = ''
-		  and t.scope_key in (select id::varchar from target_experiments)
 		group by t.scope_key
 	),
 	exp_local_notes as (
 		select n.scope_key as experiment_id,
 		       n.note
 		from eval_notes n
+		join target_experiments te on te.id::varchar = n.scope_key
 		where n.scope_kind = 'experiment'
 		  and n.evaluation = ''
-		  and n.scope_key in (select id::varchar from target_experiments)
+	),
+	annotated_case_keys as (
+		select evaluation, scope_key from eval_tags where scope_kind = 'case'
+		union
+		select evaluation, scope_key from eval_notes where scope_kind = 'case'
 	),
 	exp_tagged_cases as (
 		select ec.experiment_id,
-		       count(distinct coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar))::bigint as tagged_case_count
+		       count(distinct ec.compare_key)::bigint as tagged_case_count
 		from exp_cases ec
 		join target_experiments te on te.id = ec.experiment_id
-		where exists (
-			select 1
-			from eval_tags t
-			where t.scope_kind = 'case'
-			  and t.evaluation = trim(te.evaluation)
-			  and t.scope_key = coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar)
-		) or exists (
-			select 1
-			from eval_notes n
-			where n.scope_kind = 'case'
-			  and n.evaluation = trim(te.evaluation)
-			  and n.scope_key = coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar)
-		)
+		join annotated_case_keys ack
+		  on ack.evaluation = trim(te.evaluation)
+		 and ack.scope_key = ec.compare_key
 		group by ec.experiment_id
 	),
 	assembled as (
@@ -603,14 +749,14 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       ` + passRatioExprSQL("has_pass_rule", "case_count", "graded_case_count", "passed_any_cases", "summary_first_passed") + ` as pass_at_k
 		from assembled
 	),
-	ordered as (
+	ordered as materialized (
 		select *
 		from with_pass_rate
 		order by ` + orderSQL + limitClause + `
 	),
 	matched_case_keys as (
 		select distinct trim(te.evaluation) as evaluation,
-		       coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar) as compare_key
+		       ec.compare_key
 		from ordered o
 		join target_experiments te on te.id::varchar = o.id
 		join exp_cases ec on ec.experiment_id = te.id
@@ -618,21 +764,37 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	available_local_tags as (
 		select tag, count(*)::bigint as count
 		from (
-			select t.scope_kind, t.evaluation, t.scope_key, t.tag
+			select t.tag
 			from eval_tags t
-			where (t.scope_kind = 'experiment' and t.evaluation = '' and t.scope_key in (select id from ordered))
-			   or (t.scope_kind = 'case' and exists (
-				   select 1
-				   from matched_case_keys mk
-				   where mk.evaluation = t.evaluation
-				     and mk.compare_key = t.scope_key
-			   ))
+			join ordered o on o.id = t.scope_key
+			where t.scope_kind = 'experiment'
+			  and t.evaluation = ''
+			union all
+			select t.tag
+			from eval_tags t
+			join matched_case_keys mk
+			  on mk.evaluation = t.evaluation
+			 and mk.compare_key = t.scope_key
+			where t.scope_kind = 'case'
 		) scoped
 		group by tag
 		order by count desc, tag asc
 	)`
 
-	emptySummaryGradesArrow := `(select coalesce(list(` + summaryGradeItem + `), []) from (select unnest([]::struct(
+	emptySummaryGradesArrow := `(select coalesce(list(struct_pack(
+		id := sg.g.id::varchar,
+		sourceGradeID := sg.g.source_grade_id,
+		name := coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+		rawName := sg.g.name,
+		grader := sg.g.grader,
+		passed := sg.g.passed,
+		score := sg.g.score,
+		explanation := sg.g.explanation,
+		traceId := trace_id_wire(sg.g.trace_id),
+		spanId := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		observedTimestamp := sg.g.observed_timestamp,
+		extras := sg.g.extras
+	)), []) from (select unnest([]::struct(
 		id uuid,
 		source_grade_id varchar,
 		name varchar,
@@ -811,8 +973,8 @@ func SearchRunSummariesJSON(ctx context.Context, db *sql.DB, opts SearchRunSumma
 }
 
 func checkRunExists(ctx context.Context, db queryRower, runID string) error {
-	var found string
-	err := db.QueryRowContext(ctx, `select id::varchar from eval_experiments where id = $1::uuid limit 1`, runID).Scan(&found)
+	var found int
+	err := db.QueryRowContext(ctx, `select 1 from eval_records where id = $1::uuid limit 1`, runID).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrRunNotFound
 	}
@@ -820,49 +982,72 @@ func checkRunExists(ctx context.Context, db queryRower, runID string) error {
 }
 
 const (
-	runViewHeaderAndCasesCTEs = `exp_header as materialized (
-		select * exclude(record_id, received_order, cases, results, grades)
-		from eval_records
-		where id = $1::uuid
-		qualify row_number() over(order by received_order desc) = 1
+	runViewMatchRecordsCTEs = `run_records as materialized (
+		select er.id,
+		       er.record_id,
+		       er.received_order,
+		       row_number() over (order by er.received_order desc) as exp_rev,
+		       er.evaluation,
+		       er.name,
+		       er.source,
+		       er.source_eval_id,
+		       er.source_path,
+		       er.model,
+		       er.agent,
+		       er.prompt_variant,
+		       er.config,
+		       er.metadata,
+		       er.observed_timestamp,
+		       er.start_time,
+		       er.end_time,
+		       er.duration,
+		       er.input_tokens,
+		       er.output_tokens,
+		       er.total_tokens,
+		       er.cost,
+		       er.cost_currency,
+		       er.trace_id,
+		       er.span_id,
+		       er.summary_grades,
+		       er.cases,
+		       er.results,
+		       er.grades
+		from eval_records er
+		where er.id = $1::uuid
 	),
-	latest_result_records as materialized (
-		select record_id, received_order, r.id as result_id
-		from (
-			select record_id, received_order, unnest(results) as r
-			from eval_records
-			where id = $1::uuid
-		) raw_results
-		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	exp_header as materialized (
+		select * exclude(record_id, received_order, exp_rev, cases, results, grades)
+		from run_records
+		where exp_rev = 1
 	),`
 
 	runViewMatchSupportCTEs = `exp_match_results as materialized (
-		select r.id,
-		       r.case_id,
-		       r.source_result_id,
-		       r.repeat_index,
-		       r.ordinal,
-		       r.status,
-		       r.error_message,
-		       r.output,
-		       r.observed_timestamp,
-		       r.start_time,
-		       r.end_time,
-		       r.duration,
-		       r.input_tokens,
-		       r.output_tokens,
-		       r.total_tokens,
-		       r.cost,
-		       r.cost_currency,
-		       r.trace_id,
-		       r.span_id,
-		       r.extras
+		select raw_results.record_id as _record_id,
+		       raw_results.r.id,
+		       raw_results.r.case_id,
+		       raw_results.r.source_result_id,
+		       raw_results.r.repeat_index,
+		       raw_results.r.ordinal,
+		       raw_results.r.status,
+		       raw_results.r.error_message,
+		       raw_results.r.output,
+		       raw_results.r.observed_timestamp,
+		       raw_results.r.start_time,
+		       raw_results.r.end_time,
+		       raw_results.r.duration,
+		       raw_results.r.input_tokens,
+		       raw_results.r.output_tokens,
+		       raw_results.r.total_tokens,
+		       raw_results.r.cost,
+		       raw_results.r.cost_currency,
+		       raw_results.r.trace_id,
+		       raw_results.r.span_id,
+		       raw_results.r.extras
 		from (
-			select received_order, unnest(results) as r
-			from eval_records
-			where id = $1::uuid
+			select record_id, received_order, unnest(results) as r
+			from run_records
 		) raw_results
-		qualify row_number() over(partition by r.id order by received_order desc) = 1
+		qualify row_number() over(partition by raw_results.r.id order by raw_results.received_order desc) = 1
 	),
 	exp_all_grades as materialized (
 		select 'experiment'::varchar as target_kind,
@@ -901,41 +1086,12 @@ const (
 		from (
 			select record_id,
 			       unnest(grades) as g
-			from eval_records
-			where id = $1::uuid
+			from run_records
 		) g_rows
-		join latest_result_records win
-		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+		join exp_match_results win
+		  on win._record_id = g_rows.record_id and win.id = g_rows.g.result_id
 	)`
 )
-
-func variantObjectFieldSQL(objExpr, key string) string {
-	return `case when ` + objExpr + ` is not null and variant_type(` + objExpr + `) = 'OBJECT' then ` + objExpr + `['` + key + `'] else null::variant end`
-}
-
-func variantArrayFirstSQL(arrExpr string) string {
-	return `case when ` + arrExpr + ` is not null and variant_type(` + arrExpr + `) = 'ARRAY' then (` + arrExpr + `::variant[])[1] else null::variant end`
-}
-
-func reasoningEffortExprSQL(alias string) string {
-	metaObj := `case when ` + alias + `.metadata is not null and variant_type(` + alias + `.metadata) = 'OBJECT' then ` + alias + `.metadata else null::variant end`
-	cfgObj := `case when ` + alias + `.config is not null and variant_type(` + alias + `.config) = 'OBJECT' then ` + alias + `.config else null::variant end`
-	firstAgent := variantArrayFirstSQL(variantObjectFieldSQL(cfgObj, "agents"))
-	agentObj := variantObjectFieldSQL(cfgObj, "agent")
-	candidates := []string{
-		variantScalarTextSQL(variantObjectFieldSQL(metaObj, "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(metaObj, "model_generate_config"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(metaObj, "metadata"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(cfgObj, "model_generate_config"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(cfgObj, "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(cfgObj, "config"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(firstAgent, "kwargs"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(firstAgent, "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(agentObj, "kwargs"), "reasoning_effort")),
-		variantScalarTextSQL(variantObjectFieldSQL(agentObj, "reasoning_effort")),
-	}
-	return `coalesce(` + strings.Join(candidates, ", ") + `)`
-}
 
 func variantScalarTextSQL(valExpr string) string {
 	return `case
@@ -945,74 +1101,139 @@ func variantScalarTextSQL(valExpr string) string {
 	end`
 }
 
-func storedFacetScalarSelectSQL(facetKey string, candidates ...string) string {
-	exprs := make([]string, len(candidates))
-	for i, c := range candidates {
-		exprs[i] = variantScalarTextSQL(c)
-	}
-	return `select cmo.case_id, '` + facetKey + `'::varchar as key, coalesce(` + strings.Join(exprs, ", ") + `) as value from case_meta_objects cmo`
+// wrapWithReasoningEffortSQL wraps a SELECT query exposing metadata and config columns
+// and computes reasoning_effort via staged single-reference projections so DuckDB
+// parses and optimizes an O(1) AST rather than an exponentially nested CASE tree.
+func wrapWithReasoningEffortSQL(innerSQL string, extraExclude ...string) string {
+	excludeCols := []string{"m", "c", "m_mgc", "m_meta", "c_mgc", "c_cfg", "c_agents", "c_agent", "c_a0", "c_agent_kw", "c_a0_kw"}
+	excludeCols = append(excludeCols, extraExclude...)
+	return `select s3.* exclude(` + strings.Join(excludeCols, ", ") + `),
+		       list_extract(
+		           list_filter(
+		               list_transform(
+		                   [
+		                       case when s3.m is not null then s3.m['reasoning_effort'] else null::variant end,
+		                       case when s3.m_mgc is not null and variant_type(s3.m_mgc) = 'OBJECT' then s3.m_mgc['reasoning_effort'] else null::variant end,
+		                       case when s3.m_meta is not null and variant_type(s3.m_meta) = 'OBJECT' then s3.m_meta['reasoning_effort'] else null::variant end,
+		                       case when s3.c_mgc is not null and variant_type(s3.c_mgc) = 'OBJECT' then s3.c_mgc['reasoning_effort'] else null::variant end,
+		                       case when s3.c is not null then s3.c['reasoning_effort'] else null::variant end,
+		                       case when s3.c_cfg is not null and variant_type(s3.c_cfg) = 'OBJECT' then s3.c_cfg['reasoning_effort'] else null::variant end,
+		                       case when s3.c_a0_kw is not null and variant_type(s3.c_a0_kw) = 'OBJECT' then s3.c_a0_kw['reasoning_effort'] else null::variant end,
+		                       case when s3.c_a0 is not null and variant_type(s3.c_a0) = 'OBJECT' then s3.c_a0['reasoning_effort'] else null::variant end,
+		                       case when s3.c_agent_kw is not null and variant_type(s3.c_agent_kw) = 'OBJECT' then s3.c_agent_kw['reasoning_effort'] else null::variant end,
+		                       case when s3.c_agent is not null and variant_type(s3.c_agent) = 'OBJECT' then s3.c_agent['reasoning_effort'] else null::variant end
+		                   ],
+		                   lambda v: ` + variantScalarTextSQL("v") + `
+		               ),
+		               lambda s: s is not null
+		           ),
+		           1
+		       ) as reasoning_effort
+		from (
+			select s2.*,
+			       case when s2.c_a0 is not null and variant_type(s2.c_a0) = 'OBJECT' then s2.c_a0['kwargs'] else null::variant end as c_a0_kw
+			from (
+				select s1.*,
+				       case when s1.c_agents is not null and variant_type(s1.c_agents) = 'ARRAY' then (s1.c_agents::variant[])[1] else null::variant end as c_a0,
+				       case when s1.c_agent is not null and variant_type(s1.c_agent) = 'OBJECT' then s1.c_agent['kwargs'] else null::variant end as c_agent_kw
+				from (
+					select s0.*,
+					       case when s0.m is not null then s0.m['model_generate_config'] else null::variant end as m_mgc,
+					       case when s0.m is not null then s0.m['metadata'] else null::variant end as m_meta,
+					       case when s0.c is not null then s0.c['model_generate_config'] else null::variant end as c_mgc,
+					       case when s0.c is not null then s0.c['config'] else null::variant end as c_cfg,
+					       case when s0.c is not null then s0.c['agents'] else null::variant end as c_agents,
+					       case when s0.c is not null then s0.c['agent'] else null::variant end as c_agent
+					from (
+						select base.*,
+						       case when base.metadata is not null and variant_type(base.metadata) = 'OBJECT' then base.metadata else null::variant end as m,
+						       case when base.config is not null and variant_type(base.config) = 'OBJECT' then base.config else null::variant end as c
+						from (
+							` + innerSQL + `
+						) base
+					) s0
+				) s1
+			) s2
+		) s3`
 }
 
-func storedFacetTagsSelectSQL(tagExpr string) string {
-	return `select cmo.case_id, 'tags'::varchar as key, ` + variantScalarTextSQL("tag_item.val") + ` as value
-		from case_meta_objects cmo
-		cross join unnest(
-			case
-				when ` + tagExpr + ` is not null and variant_type(` + tagExpr + `) = 'ARRAY'
-					then ` + tagExpr + `::variant[]
-				else []::variant[]
-			end
-		) as tag_item(val)
-		union all
-		select cmo.case_id, 'tags'::varchar as key, ` + variantScalarTextSQL(tagExpr) + ` as value
-		from case_meta_objects cmo
-		where ` + tagExpr + ` is not null and variant_type(` + tagExpr + `) <> 'ARRAY'`
+func firstNonNullVariantTextSQL(candidates []string) string {
+	return `list_extract(
+		list_filter(
+			list_transform([` + strings.Join(candidates, ", ") + `], lambda v: ` + variantScalarTextSQL("v") + `),
+			lambda s: s is not null
+		),
+		1
+	)`
+}
+
+func variantToArrayOrSingletonSQL(expr string) string {
+	return `case
+		when ` + expr + ` is null then []::variant[]
+		when variant_type(` + expr + `) = 'ARRAY' then ` + expr + `::variant[]
+		else [` + expr + `]
+	end`
 }
 
 func storedFacetsCTEsSQL() string {
-	return `case_meta_objects as (
-		select eck.case_id,
-		       case when eck.case_metadata is not null and variant_type(eck.case_metadata) = 'OBJECT' then eck.case_metadata else null::variant end as c_obj,
-		       case
-		           when eck.case_metadata is not null
-		            and variant_type(eck.case_metadata) = 'OBJECT'
-		            and eck.case_metadata['task_metadata'] is not null
-		            and variant_type(eck.case_metadata['task_metadata']) = 'OBJECT'
-		               then eck.case_metadata['task_metadata']
-		           else null::variant
-		       end as t_obj,
-		       case when eck.exp_metadata is not null and variant_type(eck.exp_metadata) = 'OBJECT' then eck.exp_metadata else null::variant end as e_obj
-		from exp_case_keys eck
+	return `case_meta_objects as materialized (
+		select case_id,
+		       case when c_obj is not null then c_obj['category'] else null::variant end as c_cat,
+		       case when c_obj is not null then c_obj['orca_category'] else null::variant end as c_ocat,
+		       case when t_obj is not null then t_obj['category'] else null::variant end as t_cat,
+		       case when t_obj is not null then t_obj['orca_category'] else null::variant end as t_ocat,
+		       case when e_obj is not null then e_obj['category'] else null::variant end as e_cat,
+		       case when e_obj is not null then e_obj['orca_category'] else null::variant end as e_ocat,
+		       case when c_obj is not null then c_obj['difficulty'] else null::variant end as c_diff,
+		       case when t_obj is not null then t_obj['difficulty'] else null::variant end as t_diff,
+		       case when e_obj is not null then e_obj['difficulty'] else null::variant end as e_diff,
+		       case when c_obj is not null then c_obj['domain'] else null::variant end as c_dom,
+		       case when t_obj is not null then t_obj['domain'] else null::variant end as t_dom,
+		       case when e_obj is not null then e_obj['domain'] else null::variant end as e_dom,
+		       case when c_obj is not null then c_obj['tags'] else null::variant end as c_tags,
+		       case when t_obj is not null then t_obj['tags'] else null::variant end as t_tags,
+		       case when e_obj is not null then e_obj['tags'] else null::variant end as e_tags
+		from (
+			select eck.case_id,
+			       case when eck.case_metadata is not null and variant_type(eck.case_metadata) = 'OBJECT' then eck.case_metadata else null::variant end as c_obj,
+			       case
+			           when eck.case_metadata is not null
+			            and variant_type(eck.case_metadata) = 'OBJECT'
+			            and eck.case_metadata['task_metadata'] is not null
+			            and variant_type(eck.case_metadata['task_metadata']) = 'OBJECT'
+			               then eck.case_metadata['task_metadata']
+			           else null::variant
+			       end as t_obj,
+			       case when eck.exp_metadata is not null and variant_type(eck.exp_metadata) = 'OBJECT' then eck.exp_metadata else null::variant end as e_obj
+			from exp_case_keys eck
+		) objs
 	),
 	case_stored_facet_entries as (
 		select distinct case_id, key, value
 		from (
-			` + storedFacetScalarSelectSQL("category",
-		variantObjectFieldSQL("cmo.c_obj", "category"),
-		variantObjectFieldSQL("cmo.c_obj", "orca_category"),
-		variantObjectFieldSQL("cmo.t_obj", "category"),
-		variantObjectFieldSQL("cmo.t_obj", "orca_category"),
-		variantObjectFieldSQL("cmo.e_obj", "category"),
-		variantObjectFieldSQL("cmo.e_obj", "orca_category"),
-	) + `
+			select cmo.case_id,
+			       sf.f.key as key,
+			       sf.f.value as value
+			from case_meta_objects cmo
+			cross join unnest([
+				struct_pack(key := 'category'::varchar, value := ` + firstNonNullVariantTextSQL([]string{"cmo.c_cat", "cmo.c_ocat", "cmo.t_cat", "cmo.t_ocat", "cmo.e_cat", "cmo.e_ocat"}) + `),
+				struct_pack(key := 'difficulty'::varchar, value := ` + firstNonNullVariantTextSQL([]string{"cmo.c_diff", "cmo.t_diff", "cmo.e_diff"}) + `),
+				struct_pack(key := 'domain'::varchar, value := ` + firstNonNullVariantTextSQL([]string{"cmo.c_dom", "cmo.t_dom", "cmo.e_dom"}) + `)
+			]) as sf(f)
 			union all
-			` + storedFacetScalarSelectSQL("difficulty",
-		variantObjectFieldSQL("cmo.c_obj", "difficulty"),
-		variantObjectFieldSQL("cmo.t_obj", "difficulty"),
-		variantObjectFieldSQL("cmo.e_obj", "difficulty"),
-	) + `
-			union all
-			` + storedFacetScalarSelectSQL("domain",
-		variantObjectFieldSQL("cmo.c_obj", "domain"),
-		variantObjectFieldSQL("cmo.t_obj", "domain"),
-		variantObjectFieldSQL("cmo.e_obj", "domain"),
-	) + `
-			union all
-			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.c_obj", "tags")) + `
-			union all
-			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.t_obj", "tags")) + `
-			union all
-			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.e_obj", "tags")) + `
+			select cmo.case_id,
+			       'tags'::varchar as key,
+			       ` + variantScalarTextSQL("tag_item.val") + ` as value
+			from case_meta_objects cmo
+			cross join unnest(
+				list_concat(
+					list_concat(
+						` + variantToArrayOrSingletonSQL("cmo.c_tags") + `,
+						` + variantToArrayOrSingletonSQL("cmo.t_tags") + `
+					),
+					` + variantToArrayOrSingletonSQL("cmo.e_tags") + `
+				)
+			) as tag_item(val)
 		) raw_facets
 		where value is not null
 	),
@@ -1203,7 +1424,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	summaryGradeItem := `struct_pack(
 		id := sg.g.id::varchar,
 		sourceGradeID := sg.g.source_grade_id,
-		name := coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+		name := sg.metric_name,
 		rawName := sg.g.name,
 		grader := sg.g.grader,
 		passed := sg.g.passed,
@@ -1218,7 +1439,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		summaryGradeItem = `json_object(
 			'id', sg.g.id::varchar,
 			'sourceGradeID', sg.g.source_grade_id,
-			'name', coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+			'name', sg.metric_name,
 			'rawName', sg.g.name,
 			'grader', sg.g.grader,
 			'passed', sg.g.passed,
@@ -1231,12 +1452,150 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		)`
 	}
 
+	inlineMatch := hasMatch && literalMatchedExpr == ""
 	caseTargetCol := ""
-	if hasMatch && literalMatchedExpr == "" {
+	runRecordsCasesExpr := `list_transform(er.cases, lambda c: struct_pack(
+			           id := c.id,
+			           source_case_id := c.source_case_id,
+			           ordinal := c.ordinal,
+			           name := c.name,
+			           input := c.input,
+			           metadata := c.metadata
+			       )) as cases`
+	runRecordsResultsExpr := `list_transform(er.results, lambda r: struct_pack(
+			           id := r.id,
+			           case_id := r.case_id,
+			           source_result_id := r.source_result_id,
+			           repeat_index := r.repeat_index,
+			           ordinal := r.ordinal,
+			           status := r.status,
+			           error_message := r.error_message,
+			           observed_timestamp := r.observed_timestamp,
+			           start_time := r.start_time,
+			           end_time := r.end_time,
+			           duration := r.duration,
+			           input_tokens := r.input_tokens,
+			           output_tokens := r.output_tokens,
+			           total_tokens := r.total_tokens,
+			           cost := r.cost,
+			           cost_currency := r.cost_currency,
+			           trace_id := r.trace_id,
+			           span_id := r.span_id,
+			           extras := r.extras
+			       )) as results`
+	runRecordsGradesExpr := `list_transform(er.grades, lambda g: struct_pack(
+			           id := g.id,
+			           result_id := g.result_id,
+			           case_id := g.case_id,
+			           source_grade_id := g.source_grade_id,
+			           name := g.name,
+			           grader := g.grader,
+			           passed := g.passed,
+			           score := g.score
+			       )) as grades`
+	headerExcludeCols := []string{"config"}
+	if inlineMatch {
 		caseTargetCol = `
 		       c.target,`
+		runRecordsCasesExpr = `er.cases`
+		runRecordsResultsExpr = `er.results`
+		runRecordsGradesExpr = `er.grades`
+		headerExcludeCols = nil
 	}
-	sqlText := `with recursive ` + runViewHeaderAndCasesCTEs + `
+
+	expHeaderInnerSQL := `select rr.id,
+		       rr.evaluation,
+		       rr.name,
+		       rr.source,
+		       rr.source_eval_id,
+		       rr.source_path,
+		       rr.model,
+		       rr.agent,
+		       rr.prompt_variant,
+		       rr.config,
+		       rr.metadata,
+		       rr.observed_timestamp,
+		       rr.start_time,
+		       rr.end_time,
+		       rr.duration,
+		       rr.input_tokens,
+		       rr.output_tokens,
+		       rr.total_tokens,
+		       rr.cost,
+		       rr.cost_currency,
+		       rr.trace_id,
+		       rr.span_id,
+		       rr.summary_grades
+		from run_records rr
+		where rr.exp_rev = 1`
+
+	sqlText := `with recursive run_records as materialized (
+		select id,
+		       record_id,
+		       received_order,
+		       exp_rev,
+		       evaluation,
+		       name,
+		       source,
+		       source_eval_id,
+		       source_path,
+		       model,
+		       agent,
+		       prompt_variant,
+		       case when exp_rev = 1 then config else null::variant end as config,
+		       case when exp_rev = 1 then metadata else null::variant end as metadata,
+		       observed_timestamp,
+		       start_time,
+		       end_time,
+		       duration,
+		       input_tokens,
+		       output_tokens,
+		       total_tokens,
+		       cost,
+		       cost_currency,
+		       trace_id,
+		       span_id,
+		       case when exp_rev = 1 then summary_grades else null end as summary_grades,
+		       cases,
+		       results,
+		       grades
+		from (
+			select er.id,
+			       er.record_id,
+			       er.received_order,
+			       row_number() over (order by er.received_order desc) as exp_rev,
+			       er.evaluation,
+			       er.name,
+			       er.source,
+			       er.source_eval_id,
+			       er.source_path,
+			       er.model,
+			       er.agent,
+			       er.prompt_variant,
+			       er.config,
+			       er.metadata,
+			       er.observed_timestamp,
+			       er.start_time,
+			       er.end_time,
+			       er.duration,
+			       er.input_tokens,
+			       er.output_tokens,
+			       er.total_tokens,
+			       er.cost,
+			       er.cost_currency,
+			       er.trace_id,
+			       er.span_id,
+			       er.summary_grades,
+			       ` + runRecordsCasesExpr + `,
+			       ` + runRecordsResultsExpr + `,
+			       ` + runRecordsGradesExpr + `
+			from eval_records er
+			where er.id = $1::uuid
+		) ranked
+	),
+	exp_header as materialized (
+		` + wrapWithReasoningEffortSQL(expHeaderInnerSQL, headerExcludeCols...) + `
+	),
 	exp_cases as materialized (
 		select c.id,
 		       c.source_case_id,
@@ -1246,13 +1605,14 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       c.metadata
 		from (
 			select received_order, unnest(cases) as c
-			from eval_records
-			where id = $1::uuid
+			from run_records
 		) raw_cases
 		qualify row_number() over(partition by c.id order by received_order desc) = 1
 	),
 	exp_results as materialized (
-		select r.id,
+		select raw_results.record_id,
+		       raw_results.received_order,
+		       r.id,
 		       r.case_id,
 		       r.source_result_id,
 		       r.repeat_index,
@@ -1279,9 +1639,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       trace_id_wire(r.trace_id) as trace_id,
 		       case when r.span_id is null then null else span_id_wire(r.span_id) end as span_id
 		from (
-			select received_order, unnest(results) as r
-			from eval_records
-			where id = $1::uuid
+			select record_id, received_order, unnest(results) as r
+			from run_records
 		) raw_results
 		qualify row_number() over(partition by r.id order by received_order desc) = 1
 	),
@@ -1301,11 +1660,10 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			select record_id,
 			       unnest(grades) as g,
 			       generate_subscripts(grades, 1) as ord
-			from eval_records
-			where id = $1::uuid
+			from run_records
 		) g_rows
-		join latest_result_records win
-		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+		join exp_results win
+		  on win.record_id = g_rows.record_id and win.id = g_rows.g.result_id
 	),
 	rollup_raw_steps as materialized (
 		select s.experiment_id,
@@ -1323,18 +1681,19 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	),
 	` + stepResolutionCTEsSQL("rollup_raw_steps", "rollup_") + `,
 	` + stepRollupsFromResolvedCTEsSQL("rollup_resolved_steps") + `,
-	ordered_summary_grades as (
+	exp_summary_grades as materialized (
 		select sg.ord as grade_ord,
+		       sg.g as g,
 		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
-		       sg.g.passed,
-		       sg.g.score
+		       sg.g.passed as passed,
+		       sg.g.score as score
 		from (
 			select unnest(summary_grades) as g,
 			       generate_subscripts(summary_grades, 1) as ord
 			from exp_header
 		) sg
 	),
-	grader_order_rows as (
+	grader_order_rows as materialized (
 		select metric_name,
 		       row_number() over(order by first_seen) as ord
 		from (
@@ -1347,10 +1706,10 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	summary_grader_order_rows as (
 		select metric_name,
 		       min(grade_ord) as ord
-		from ordered_summary_grades
+		from exp_summary_grades
 		group by metric_name
 	),
-	primary_result_grader as (
+	primary_result_grader as materialized (
 		select metric_name,
 		       (select coalesce(bool_or(passed is not null), false) from exp_grades) as any_grade_passed_rule
 		from grader_order_rows
@@ -1362,7 +1721,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       arg_min(score, grade_ord) as first_score,
 		       arg_min(passed, grade_ord) as first_passed,
 		       coalesce(bool_or(passed is not null), false) as any_summary_passed_rule
-		from ordered_summary_grades
+		from exp_summary_grades
 	),
 	result_primary_grades as (
 		select g.result_id, g.passed, g.score
@@ -1370,7 +1729,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		join primary_result_grader prg on prg.metric_name = g.metric_name
 		qualify row_number() over(partition by g.result_id order by g.grade_ord asc) = 1
 	),
-	result_rollups as (
+	result_rollups as materialized (
 		select r.id as result_id,
 		       r.case_id,
 		       r.is_error,
@@ -1405,7 +1764,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency
 		from result_rollups
 	),
-	case_rollups as (
+	case_rollups as materialized (
 		select c.id as case_id,
 		       count(rr.result_id) as res_count,
 		       coalesce(bool_or(rr.is_error), false) as has_error,
@@ -1472,22 +1831,17 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		 and n.evaluation = eck.evaluation
 		 and n.scope_key = eck.compare_key
 	),
+	annotated_case_keys as (
+		select evaluation, scope_key from eval_tags where scope_kind = 'case'
+		union
+		select evaluation, scope_key from eval_notes where scope_kind = 'case'
+	),
 	run_tagged_case_count as (
 		select count(distinct eck.compare_key)::bigint as tagged_case_count
 		from exp_case_keys eck
-		where exists (
-			select 1
-			from eval_tags t
-			where t.scope_kind = 'case'
-			  and t.evaluation = eck.evaluation
-			  and t.scope_key = eck.compare_key
-		) or exists (
-			select 1
-			from eval_notes n
-			where n.scope_kind = 'case'
-			  and n.evaluation = eck.evaluation
-			  and n.scope_key = eck.compare_key
-		)
+		join annotated_case_keys ack
+		  on ack.evaluation = eck.evaluation
+		 and ack.scope_key = eck.compare_key
 	),
 	local_tag_facets as (
 		select t.tag,
@@ -1502,33 +1856,72 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	run_available_local_tags as (
 		select tag, count(*)::bigint as count
 		from (
-			select t.scope_kind, t.evaluation, t.scope_key, t.tag
+			select t.tag
 			from eval_tags t
-			cross join exp_header eh
-			where (t.scope_kind = 'experiment' and t.evaluation = '' and t.scope_key = eh.id::varchar)
-			   or (t.scope_kind = 'case' and t.evaluation = trim(eh.evaluation) and t.scope_key in (select compare_key from exp_case_keys))
+			where t.scope_kind = 'experiment'
+			  and t.evaluation = ''
+			  and t.scope_key = $1::uuid::varchar
+			union all
+			select t.tag
+			from eval_tags t
+			join (select distinct evaluation, compare_key from exp_case_keys) ck
+			  on ck.evaluation = t.evaluation
+			 and ck.compare_key = t.scope_key
+			where t.scope_kind = 'case'
 		) scoped
 		group by tag
 	),
 	` + storedFacetsCTEsSQL() + `,
+	other_records as materialized (
+		select er.id,
+		       er.received_order,
+		       er.evaluation,
+		       row_number() over (partition by er.id order by er.received_order desc) as exp_rev,
+		       list_transform(er.cases, lambda c: struct_pack(
+		           id := c.id,
+		           source_case_id := c.source_case_id
+		       )) as cases
+		from eval_records er
+		where er.id <> $1::uuid
+	),
+	other_exps as materialized (
+		select id, evaluation
+		from other_records
+		where exp_rev = 1
+	),
+	other_cases as materialized (
+		select raw_c.experiment_id,
+		       raw_c.c.id as case_id,
+		       nullif(trim(raw_c.c.source_case_id), '') as source_key
+		from (
+			select id as experiment_id, received_order, unnest(cases) as c
+			from other_records
+		) raw_c
+		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+	),
 	comparable_runs as materialized (
-		select distinct other_exp.id::varchar as id
-		from exp_header base_exp
-		cross join exp_cases base
-		join eval_cases other
-		  on other.experiment_id <> $1::uuid
-		join eval_experiments other_exp
-		  on other_exp.id = other.experiment_id
-		where other.id = base.id
-		   or (
-		     nullif(trim(base.source_case_id), '') is not null
-		     and trim(other.source_case_id) = trim(base.source_case_id)
-		     and (
-		       base_exp.evaluation = other_exp.evaluation
-		       or trim(base_exp.evaluation) = ''
-		       or trim(other_exp.evaluation) = ''
-		     )
-		   )
+		select id
+		from (
+			select oc.experiment_id::varchar as id
+			from other_cases oc
+			join (select distinct id as case_id from exp_cases) bc
+			  on bc.case_id = oc.case_id
+			union
+			select oc.experiment_id::varchar as id
+			from other_cases oc
+			join other_exps oe on oe.id = oc.experiment_id
+			join (
+				select distinct nullif(trim(c.source_case_id), '') as source_key,
+				       eh.evaluation
+				from exp_cases c
+				cross join exp_header eh
+				where nullif(trim(c.source_case_id), '') is not null
+			) bs
+			  on bs.source_key = oc.source_key
+			where bs.evaluation = oe.evaluation
+			   or trim(bs.evaluation) = ''
+			   or trim(oe.evaluation) = ''
+		) matched_runs
 		order by id asc
 	),
 	header_summary as (
@@ -1541,7 +1934,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       te.model,
 		       te.agent,
 		       te.prompt_variant,
-		       ` + reasoningEffortExprSQL("te") + ` as reasoning_effort,
+		       te.reasoning_effort,
 		       trace_id_wire(te.trace_id) as trace_id,
 		       case when te.span_id is null then null else span_id_wire(te.span_id) end as span_id,
 		       te.observed_timestamp,
@@ -1579,11 +1972,11 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       coalesce(ct.passed_any_cases, 0)::bigint as passed_any_cases,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint when psg.first_passed is false then 1::bigint else 0::bigint end as failed_count,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::bigint else 0::bigint end as error_count,
-		       case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce((select any_grade_passed_rule from primary_result_grader), false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule,
+		       case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule,
 		       coalesce(rt.any_result_error, false) as has_error,
 		       ct.pass_at_1_mean as pass_at_1_mean,
-		       coalesce((select metric_name from primary_result_grader), psg.metric_name) as primary_metric_name,
-		       case when (select metric_name from primary_result_grader) is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean,
+		       coalesce(prg.metric_name, psg.metric_name) as primary_metric_name,
+		       case when prg.metric_name is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean,
 		       coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
 		       coalesce(st.has_tool_error, false) as has_tool_error,
 		       psg.first_passed as summary_first_passed
@@ -1592,6 +1985,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		cross join case_totals ct
 		cross join primary_summary_grader psg
 		cross join step_totals st
+		left join primary_result_grader prg on true
 	)`
 
 	if hasMatch && literalMatchedExpr == "" {
@@ -1667,31 +2061,31 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			primaryMetricMean := h.primary_metric_mean,
 			toolCallCount := h.tool_call_count,
 			hasToolError := h.has_tool_error,
-			summaryGrades := (select coalesce(list(` + summaryGradeItem + ` order by sg.ord), []) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg),
+			summaryGrades := (select coalesce(list(` + summaryGradeItem + ` order by sg.grade_ord), []) from exp_summary_grades sg),
 			localTags := coalesce((
 				select list(t.tag order by t.tag asc)
 				from eval_tags t
 				where t.scope_kind = 'experiment'
 				  and t.evaluation = ''
-				  and t.scope_key = h.id
+				  and t.scope_key = $1::uuid::varchar
 			), []::varchar[]),
 			localNote := (
 				select n.note
 				from eval_notes n
 				where n.scope_kind = 'experiment'
 				  and n.evaluation = ''
-				  and n.scope_key = h.id
+				  and n.scope_key = $1::uuid::varchar
 				limit 1
 			),
 			taggedCaseCount := coalesce((select tagged_case_count from run_tagged_case_count), 0::bigint),
 			availableLocalTags := (select coalesce(list(struct_pack(tag := alt.tag, count := alt.count) order by alt.count desc, alt.tag asc), []::struct(tag varchar, count bigint)[]) from run_available_local_tags alt)
 		) as run,
 		(select coalesce(list(id order by id asc), []) from comparable_runs) as comparableRunIDs,
-		case
-			when exists (select 1 from grader_order_rows)
-				then (select coalesce(list(metric_name order by ord asc), []) from grader_order_rows)
-			else (select coalesce(list(metric_name order by ord asc), []) from summary_grader_order_rows)
-		end as graders,
+		coalesce(
+			(select list(metric_name order by ord asc) from grader_order_rows),
+			(select list(metric_name order by ord asc) from summary_grader_order_rows),
+			[]::varchar[]
+		) as graders,
 		(select coalesce(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc), [])
 			from exp_cases c
 			left join case_rollups cr on cr.case_id = c.id
@@ -1783,31 +2177,31 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'primaryMetricMean', double_wire_json(h.primary_metric_mean),
 			'toolCallCount', h.tool_call_count,
 			'hasToolError', h.has_tool_error,
-			'summaryGrades', coalesce((select to_json(list(` + summaryGradeItem + ` order by sg.ord)) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg), json('[]')),
+			'summaryGrades', coalesce((select to_json(list(` + summaryGradeItem + ` order by sg.grade_ord)) from exp_summary_grades sg), json('[]')),
 			'localTags', coalesce((
 				select to_json(list(t.tag order by t.tag asc))
 				from eval_tags t
 				where t.scope_kind = 'experiment'
 				  and t.evaluation = ''
-				  and t.scope_key = h.id
+				  and t.scope_key = $1::uuid::varchar
 			), json('[]')),
 			'localNote', (
 				select n.note
 				from eval_notes n
 				where n.scope_kind = 'experiment'
 				  and n.evaluation = ''
-				  and n.scope_key = h.id
+				  and n.scope_key = $1::uuid::varchar
 				limit 1
 			),
 			'taggedCaseCount', coalesce((select tagged_case_count from run_tagged_case_count), 0::bigint),
 			'availableLocalTags', coalesce((select to_json(list(json_object('tag', alt.tag, 'count', alt.count) order by alt.count desc, alt.tag asc)) from run_available_local_tags alt), json('[]'))
 		),
 		'comparableRunIDs', coalesce((select to_json(list(id order by id asc)) from comparable_runs), json('[]')),
-		'graders', case
-			when exists (select 1 from grader_order_rows)
-				then coalesce((select to_json(list(metric_name order by ord asc)) from grader_order_rows), json('[]'))
-			else coalesce((select to_json(list(metric_name order by ord asc)) from summary_grader_order_rows), json('[]'))
-		end,
+		'graders', coalesce(
+			(select to_json(list(metric_name order by ord asc)) from grader_order_rows),
+			(select to_json(list(metric_name order by ord asc)) from summary_grader_order_rows),
+			json('[]')
+		),
 		'cases', coalesce((select to_json(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc))
 			from exp_cases c
 			left join case_rollups cr on cr.case_id = c.id
@@ -1826,7 +2220,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 }
 
 func runViewCaseMatchSQL(caseFilterSQL string, matchCTEs []string, matchPredicate string) string {
-	sqlText := `with ` + runViewHeaderAndCasesCTEs + `
+	sqlText := `with ` + runViewMatchRecordsCTEs + `
 	exp_cases as materialized (
 		select c.id,
 		       c.source_case_id,
@@ -1837,8 +2231,7 @@ func runViewCaseMatchSQL(caseFilterSQL string, matchCTEs []string, matchPredicat
 		       c.metadata
 		from (
 			select received_order, unnest(cases) as c
-			from eval_records
-			where id = $1::uuid
+			from run_records
 		) raw_cases
 		` + caseFilterSQL + `
 		qualify row_number() over(partition by c.id order by received_order desc) = 1

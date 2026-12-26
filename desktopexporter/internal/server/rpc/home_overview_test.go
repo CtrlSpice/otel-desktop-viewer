@@ -9,6 +9,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -80,8 +81,10 @@ func TestHomeOverviewSinglePointAndInvertedWindow(t *testing.T) {
 	sp.SetName("single")
 	sp.SetStartTimestamp(pcommon.Timestamp(ts))
 	sp.SetEndTimestamp(pcommon.Timestamp(ts + 10_000_000))
+	sealed := redactiontest.SealTraces(t, td)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	single := callHomeOverview(t, h, []any{map[string]any{"targetBuckets": 20}})
@@ -155,14 +158,18 @@ func TestHomeOverviewMergesSignalsNamespacesAndErrors(t *testing.T) {
 	dp.SetTimestamp(pcommon.Timestamp(base + 300_000))
 	dp.SetDoubleValue(1)
 
+	sealedTraces := redactiontest.SealTraces(t, td)
+	sealedLogs := redactiontest.SealLogs(t, ld)
+	sealedMetrics := redactiontest.SealMetrics(t, md)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(ctx, conn, td); err != nil {
+		if _, err := spans.IngestReport(ctx, conn, sealedTraces); err != nil {
 			return err
 		}
-		if err := logs.Ingest(ctx, conn, ld); err != nil {
+		if _, err := logs.IngestReport(ctx, conn, sealedLogs); err != nil {
 			return err
 		}
-		return metrics.Ingest(ctx, conn, md)
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	}))
 
 	overview := callHomeOverview(t, h, []any{map[string]any{"targetBuckets": 10}})

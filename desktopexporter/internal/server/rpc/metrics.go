@@ -11,8 +11,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (h *Handler) searchMetricSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseSearchParams(req.Params)
+func (h *Handler) searchMetricSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseSearchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -21,18 +21,19 @@ func (h *Handler) searchMetricSummaries(ctx context.Context, req *jsonrpc2.Reque
 	})
 }
 
-func (h *Handler) getMetric(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	metricRef, err := parseSingleIDParam(req.Params, ErrInvalidMetricRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+type metricRefReq struct {
+	MetricRef MetricRefWire `json:"metricRef"`
+}
+
+func (h *Handler) getMetric(ctx context.Context, req metricRefReq) (json.RawMessage, error) {
+	metricRef := req.MetricRef.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return metrics.GetMetric(ctx, db, metricRef)
 	})
 }
 
-func (h *Handler) getMetricSeries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseGetMetricSeriesParams(req.Params)
+func (h *Handler) getMetricSeries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseGetMetricSeriesParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -41,8 +42,8 @@ func (h *Handler) getMetricSeries(ctx context.Context, req *jsonrpc2.Request) (a
 	})
 }
 
-func (h *Handler) getMetricSeriesOrder(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseMetricSeriesOrderParams(req.Params)
+func (h *Handler) getMetricSeriesOrder(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseMetricSeriesOrderParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -51,8 +52,8 @@ func (h *Handler) getMetricSeriesOrder(ctx context.Context, req *jsonrpc2.Reques
 	})
 }
 
-func (h *Handler) getMetricView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseGetMetricViewParams(req.Params, false)
+func (h *Handler) getMetricView(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseGetMetricViewParams(rawParams, false)
 	if err != nil {
 		return nil, err
 	}
@@ -63,23 +64,20 @@ func (h *Handler) getMetricView(ctx context.Context, req *jsonrpc2.Request) (any
 	})
 }
 
-func (h *Handler) clearMetrics(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	return h.clearSignal(ctx, req, metrics.Clear, "Metrics cleared successfully")
+func (h *Handler) clearMetrics(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, metrics.Clear, "Metrics cleared successfully")
 }
 
 // deleteMetric deletes one Metric and its dependent rows.
 // It takes one Metric reference because the store cascade is keyed by one
 // metric_id.
-func (h *Handler) deleteMetric(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	metricRef, err := parseSingleIDParam(req.Params, ErrInvalidMetricRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
+func (h *Handler) deleteMetric(ctx context.Context, req metricRefReq) (string, error) {
+	metricRef := req.MetricRef.String()
 
 	if err := h.store.WithDBWrite(func(db *sql.DB) error {
 		return metrics.DeleteMetric(ctx, db, metricRef)
 	}); err != nil {
-		return nil, h.handleStoreError(ctx, err)
+		return "", h.handleStoreError(ctx, err)
 	}
 
 	return "Metric deleted successfully", nil
@@ -90,8 +88,8 @@ func (h *Handler) deleteMetric(ctx context.Context, req *jsonrpc2.Request) (any,
 // Separate method rather than a flag on getMetricView:
 // the two are fetched on different triggers -- metric selection versus legend
 // selection -- so they are different requests, not one request in two modes.
-func (h *Handler) getMetricAggregateView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseGetMetricViewParams(req.Params, true)
+func (h *Handler) getMetricAggregateView(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseGetMetricViewParams(rawParams, true)
 	if err != nil {
 		return nil, err
 	}
@@ -102,12 +100,8 @@ func (h *Handler) getMetricAggregateView(ctx context.Context, req *jsonrpc2.Requ
 	})
 }
 
-func (h *Handler) getMetricAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getMetricAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return metrics.GetMetricAttributeDefinitions(ctx, db)
 	})
 }

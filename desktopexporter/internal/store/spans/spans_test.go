@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -91,7 +92,8 @@ func TestSearchTraceSummariesNullableTimeRangesExecute(t *testing.T) {
 		span.SetEndTimestamp(pcommon.Timestamp(timestamp + 10))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
 	}))
 
 	start, end := uint64(200), uint64(200)
@@ -134,7 +136,8 @@ func TestSearchTraceSummariesDurationExact(t *testing.T) {
 	span.SetStartTimestamp(1)
 	span.SetEndTimestamp(pcommon.Timestamp(duration + 1))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
 	}))
 
 	// This is the JSON-shaped condition emitted by the frontend service.
@@ -232,7 +235,8 @@ func TestSearchTraceSummariesFiltersSelectWholeTracesAndAnnotateMatches(t *testi
 	addSpan("service-a", "0000000000000003", "0000000000000001", "outside error", 50, 80, ptrace.StatusCodeError)
 	addSpan("service-b", "0000000000000004", "0000000000000001", "outside match", 400, 450, ptrace.StatusCodeOk)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
 	}))
 
 	query := &search.QueryNode{
@@ -290,7 +294,8 @@ func TestTraceSummaryOrdering(t *testing.T) {
 	traces, trace1Hex, trace2Hex, trace3Hex := buildTracesForSummaryOrdering(baseTime)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err, "failed to ingest spans")
 
@@ -321,7 +326,8 @@ func TestTraceSummaryLimit(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	traces, trace1Hex, trace2Hex, trace3Hex := buildTracesForSummaryOrdering(baseTime)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -369,7 +375,8 @@ func TestEmptySpans(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, ptrace.NewTraces())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, ptrace.NewTraces()))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -384,7 +391,8 @@ func TestClearTraces(t *testing.T) {
 
 	traces := createTestTracePdata()
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -461,7 +469,8 @@ func TestTraceSuite(t *testing.T) {
 	traces := createTestTracePdata()
 	testTraceID := "00000000000000000000000000000099"
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err, "failed to ingest test trace")
 
@@ -563,7 +572,8 @@ func TestSearchTraceSummaries(t *testing.T) {
 	traces := createTestTracePdata()
 	testTraceID := "00000000000000000000000000000099"
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err, "failed to ingest test trace")
 
@@ -1212,7 +1222,8 @@ func TestIngestSpans_LargeBatchStaysConsistent(t *testing.T) {
 	const batchSize = 8193
 	traces := createTestTracesPdataN(batchSize)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -1261,7 +1272,7 @@ func TestIngest_CanceledContext(t *testing.T) {
 	var rejected ingest.Rejected
 	err := s.WithConn(func(conn driver.Conn) error {
 		var err error
-		rejected, err = spans.IngestReport(ctx, conn, createTestTracesPdataN(1))
+		rejected, err = spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, createTestTracesPdataN(1)))
 		return err
 	})
 	require.ErrorIs(t, err, context.Canceled)
@@ -1273,7 +1284,7 @@ func TestIngest_CanceledDuringIngest(t *testing.T) {
 	s, _ := storetest.New(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	traces := createTestTracesPdataN(100)
+	traces := redactiontest.SealTraces(t, createTestTracesPdataN(100))
 
 	var rejected ingest.Rejected
 	errCh := make(chan error, 1)
@@ -1298,7 +1309,8 @@ func TestGetTraceViewWith32CharHexTraceID(t *testing.T) {
 
 	traces := createTestTracePdata()
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -1318,7 +1330,8 @@ func TestDeleteSpansByTraceIDs(t *testing.T) {
 	traces := createTestTracePdata()
 	testTraceID := "00000000000000000000000000000099"
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -1615,7 +1628,8 @@ func TestSpans_ServiceNameDenormStaysConsistent(t *testing.T) {
 	traces, _, _, _ := buildTracesForSummaryOrdering(baseTime)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	})
 	require.NoError(t, err)
 
@@ -1665,7 +1679,8 @@ func TestSchemaURLsAreStored(t *testing.T) {
 	span.SetSpanID(pcommon.SpanID([8]byte{2}))
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	var gotRes, gotScope string
@@ -1756,7 +1771,8 @@ func TestGetTraceViewReportsUnplacedSpans(t *testing.T) {
 	add(traces, cycleWithEarlyChild, "0000000000000062", "0000000000000061", 20)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	type placement struct {
@@ -1963,7 +1979,8 @@ func TestSpanAndLinkFlagsRoundTrip(t *testing.T) {
 	link.SetFlags(linkFlags)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -2021,7 +2038,8 @@ func TestSearchTraceSummariesByFlags(t *testing.T) {
 	sp2.SetEndTimestamp(2000)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 
 	run := func(fieldName string, value string) []map[string]any {

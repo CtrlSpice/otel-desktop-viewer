@@ -18,11 +18,17 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 )
+
+type storeOwner interface {
+	Store() *store.Store
+}
 
 // storeHost is the extension capability required by the exporter.
 type storeHost interface {
-	Store() *store.Store
+	storeOwner
+	redaction.Provider
 }
 
 // desktopExporter writes one signal's batches to the extension-owned store.
@@ -33,10 +39,12 @@ type desktopExporter struct {
 	// landed without them -- so nothing else would ever mention them.
 	logger *zap.Logger
 
-	// store is resolved in Start and never changes afterwards. The collector
-	// guarantees extensions are started first, so by the time the pipeline
-	// calls the push functions this is non-nil.
-	store *store.Store
+	// store and redactor are resolved in Start and never change afterwards.
+	// The collector guarantees extensions are started first, so by the time
+	// the pipeline calls the push functions both are non-nil. Calling
+	// redactor.Redactor() on each push picks up live settings reloads.
+	store    *store.Store
+	redactor redaction.Provider
 }
 
 func newDesktopExporter(cfg *Config, settings component.TelemetrySettings) (*desktopExporter, error) {
@@ -51,28 +59,47 @@ func newDesktopExporter(cfg *Config, settings component.TelemetrySettings) (*des
 	return &desktopExporter{tel: tel, logger: logger}, nil
 }
 
-// Start resolves the shared store from the collector's extensions. Exactly one
-// store-owning extension must be configured: none is a configuration error
-// (add `duckdb:` under extensions and service::extensions), and more than one
-// would make the choice fall to map iteration order, so it is rejected rather
-// than silently picking a writer target at random.
+// Start resolves the shared store and active redactor provider from the
+// collector's extensions. Exactly one store-owning extension must be
+// configured: none is a configuration error (add `duckdb:` under extensions
+// and service::extensions), and more than one would make the choice fall to
+// map iteration order, so it is rejected rather than silently picking a writer
+// target at random.
 func (e *desktopExporter) Start(_ context.Context, host component.Host) error {
-	var found *store.Store
-	for _, ext := range host.GetExtensions() {
-		sh, ok := ext.(storeHost)
-		if !ok {
-			continue
-		}
-		if found != nil {
-			return errors.New("multiple store extensions configured; the desktop exporter needs exactly one duckdb extension")
-		}
-		found = sh.Store()
-	}
-	if found == nil {
+	if host == nil {
 		return errors.New("no store extension configured: add `duckdb` to extensions and service::extensions")
 	}
-	e.store = found
+	var owners []storeOwner
+	for _, ext := range host.GetExtensions() {
+		if so, ok := ext.(storeOwner); ok {
+			owners = append(owners, so)
+		}
+	}
+	if len(owners) == 0 {
+		return errors.New("no store extension configured: add `duckdb` to extensions and service::extensions")
+	}
+	if len(owners) > 1 {
+		return errors.New("multiple store extensions configured; the desktop exporter needs exactly one duckdb extension")
+	}
+	so := owners[0]
+	st := so.Store()
+	if st == nil {
+		return errors.New("no store extension configured: add `duckdb` to extensions and service::extensions")
+	}
+	sh, ok := so.(storeHost)
+	if !ok || sh.Redactor() == nil {
+		return errors.New("store extension does not provide a redactor")
+	}
+	e.store = st
+	e.redactor = sh
 	return nil
+}
+
+func (e *desktopExporter) activeRedactor() *redaction.Redactor {
+	if e.redactor == nil {
+		return nil
+	}
+	return e.redactor.Redactor()
 }
 
 // Each push path measures the full WithConn call and its telemetry item count.
@@ -89,10 +116,15 @@ func (e *desktopExporter) pushTraces(ctx context.Context, source ptrace.Traces) 
 
 	items := source.SpanCount()
 	ctx, end := e.tel.Ingest(ctx, "traces", items)
+	sealed, err := e.activeRedactor().SealTraces(source)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
-	err := e.store.WithConn(func(conn driver.Conn) error {
+	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = spans.IngestReport(ctx, conn, source)
+		rejected, iErr = spans.IngestReport(ctx, conn, sealed)
 		return iErr
 	})
 	end(err)
@@ -106,10 +138,15 @@ func (e *desktopExporter) pushMetrics(ctx context.Context, source pmetric.Metric
 
 	items := source.DataPointCount()
 	ctx, end := e.tel.Ingest(ctx, "metrics", items)
+	sealed, err := e.activeRedactor().SealMetrics(source)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
-	err := e.store.WithConn(func(conn driver.Conn) error {
+	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = metrics.IngestReport(ctx, conn, source)
+		rejected, iErr = metrics.IngestReport(ctx, conn, sealed)
 		return iErr
 	})
 	end(err)
@@ -123,10 +160,15 @@ func (e *desktopExporter) pushLogs(ctx context.Context, source plog.Logs) error 
 
 	items := source.LogRecordCount()
 	ctx, end := e.tel.Ingest(ctx, "logs", items)
+	sealed, err := e.activeRedactor().SealLogs(source)
+	if err != nil {
+		end(err)
+		return err
+	}
 	var rejected ingest.Rejected
-	err := e.store.WithConn(func(conn driver.Conn) error {
+	err = e.store.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rejected, iErr = logs.IngestReport(ctx, conn, source)
+		rejected, iErr = logs.IngestReport(ctx, conn, sealed)
 		return iErr
 	})
 	end(err)

@@ -1,21 +1,15 @@
 package redaction
 
 import (
-	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/component/componenttest"
-	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	"go.opentelemetry.io/collector/processor"
 )
 
 func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
@@ -252,32 +246,9 @@ func TestNilRedactorAndInvalidConfigs(t *testing.T) {
 
 	_, err = newRedactor(Config{BlockedValues: []string{"[unclosed"}})
 	require.Error(t, err)
-
-	_, err = compileProcessorConfig(nil)
-	require.Error(t, err)
-	_, err = compileProcessorConfig(struct{}{})
-	require.Error(t, err)
 }
 
-type stubRedactorHost struct {
-	component.Host
-	ext map[component.ID]component.Component
-}
-
-func (h stubRedactorHost) GetExtensions() map[component.ID]component.Component {
-	return h.ext
-}
-
-type stubRedactorExtension struct {
-	component.Component
-	ptr *atomic.Pointer[Redactor]
-}
-
-func (e stubRedactorExtension) Redactor() *Redactor {
-	return e.ptr.Load()
-}
-
-func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
+func TestWithCustomRulesValidation(t *testing.T) {
 	base, err := Default()
 	require.NoError(t, err)
 	same, err := WithCustomRules(nil, nil)
@@ -347,39 +318,6 @@ func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
 		tooMany[i] = "rule"
 	}
 	require.ErrorContains(t, ValidateCustomPatterns("blockedValues", tooMany), "cannot exceed")
-
-	// Processor swaps live when a Provider extension updates its atomic Redactor.
-	var live atomic.Pointer[Redactor]
-	live.Store(base)
-	host := stubRedactorHost{
-		Host: componenttest.NewNopHost(),
-		ext: map[component.ID]component.Component{
-			component.MustNewID("duckdb"): stubRedactorExtension{ptr: &live},
-		},
-	}
-	sink := &consumertest.LogsSink{}
-	factory := NewFactory()
-	lp, err := factory.CreateLogs(
-		context.Background(),
-		processor.Settings{ID: component.MustNewID("redaction"), TelemetrySettings: componenttest.NewNopTelemetrySettings()},
-		createDefaultConfig(),
-		sink,
-	)
-	require.NoError(t, err)
-	require.NoError(t, lp.Start(context.Background(), host))
-	t.Cleanup(func() { require.NoError(t, lp.Shutdown(context.Background())) })
-
-	sendLog := func(body string) string {
-		ld := plog.NewLogs()
-		ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(body)
-		require.NoError(t, lp.ConsumeLogs(context.Background(), ld))
-		all := sink.AllLogs()
-		return all[len(all)-1].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str()
-	}
-
-	assert.Equal(t, "opened /Users/moya/secret", sendLog("opened /Users/moya/secret"))
-	live.Store(custom)
-	assert.Equal(t, "opened ****/secret", sendLog("opened /Users/moya/secret"))
 }
 
 func TestOverlappingAndChainedValuePatternsResolveAgainstOriginalInput(t *testing.T) {
