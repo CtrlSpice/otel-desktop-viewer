@@ -4,7 +4,7 @@ DUCKDB_LIB_SRC := $(GOMODCACHE)/go.duckdb.org/libduckdb/darwin-arm64@v0.20001.0
 DUCKDB_INC_SRC := $(GOMODCACHE)/github.com/duckdb/duckdb-go-bindings@v0.20001.0/include
 DUCKDB_VENDOR := pkg/duckdb_sys/vendor/duckdb
 
-.PHONY: vendor-duckdb check test lint bench test-compile-fail clean
+.PHONY: vendor-duckdb check test lint bench build test-compile-fail clean
 
 vendor-duckdb:
 	@mkdir -p $(DUCKDB_VENDOR)
@@ -26,6 +26,9 @@ lint: vendor-duckdb
 
 bench: vendor-duckdb
 	$(BLOOD) bench
+
+build: vendor-duckdb
+	mkdir -p bin && $(BLOOD) build app/otel_blood_ingest -o bin/otel-blood-ingest
 
 test-compile-fail: vendor-duckdb
 	@./scripts/run_compile_fail_tests.sh

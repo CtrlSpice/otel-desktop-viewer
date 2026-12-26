@@ -1,0 +1,1106 @@
+namespace otel_blood_ingest
+
+priv fn proto_options_for(body_len: u64) -> proto.Options {
+    let base: proto.Options = proto.Options.standard()
+    let max_bytes: u64 = if body_len > base.max_message_bytes {
+        body_len
+    } else {
+        base.max_message_bytes
+    }
+    let min_fields: u64 = max_bytes / 2u64
+    let max_fields: u64 = if min_fields > base.max_fields {
+        min_fields
+    } else {
+        base.max_fields
+    }
+    proto.Options {
+        max_message_bytes: max_bytes,
+        max_depth: base.max_depth,
+        max_fields: max_fields,
+        max_unknown_bytes: max_bytes,
+        discard_unknown: base.discard_unknown,
+    }
+}
+
+priv fn proto_err(err: proto.Error, label: str) -> DecodeError {
+    DecodeError { message: "$label: protobuf decode error at offset ${err.at}" }
+}
+
+priv fn proto_msg_err(msg: str) -> DecodeError {
+    DecodeError { message: msg.clone() }
+}
+
+priv fn read_proto_str(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> str fails { DecodeError } {
+    r.string(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_bytes(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> [u8] fails { DecodeError } {
+    r.bytes_view(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_child(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> proto.Reader fails { DecodeError } {
+    r.child(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_u32(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> u32 fails { DecodeError } {
+    r.uint32(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_fixed32(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> u32 fails { DecodeError } {
+    r.fixed32(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_fixed64(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> u64 fails { DecodeError } {
+    r.fixed64(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_sfixed64(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> i64 fails { DecodeError } {
+    r.sfixed64(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_int64(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> i64 fails { DecodeError } {
+    r.int64(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_sint32(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> i32 fails { DecodeError } {
+    r.sint32(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_bool(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> bool fails { DecodeError } {
+    r.bool(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_enum(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> i32 fails { DecodeError } {
+    r.enum_i32(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn read_proto_double(r: proto.Reader, data: [u8], f: proto.Field, label: str) -> f64 fails { DecodeError } {
+    r.double(data, f) catch { e => fail proto_err(e, label) }
+}
+
+priv fn next_proto_field(mut r: proto.Reader, data: [u8], label: str) -> Option<proto.Field> fails { DecodeError } {
+    r.next(data) catch { e => fail proto_err(e, label) }
+}
+
+priv fn try_parse_trace_id_bytes(bytes: [u8]) -> (bool, Option<ids.TraceId>) {
+    let tid: ids.TraceId = ids.TraceId.from_bytes(bytes) catch {
+        ids.InvalidTraceId.AllZero => return (false, .None)
+        ids.InvalidTraceId.BadLength { .. } => return (false, .None)
+        ids.InvalidTraceId.BadHex => return (false, .None)
+        ids.InvalidTraceId.BadBase64 => return (false, .None)
+        ids.InvalidTraceId.BadUuid => return (false, .None)
+    }
+    (true, .Some(tid))
+}
+
+priv fn try_parse_span_id_bytes(bytes: [u8]) -> (bool, Option<ids.SpanId>) {
+    let sid: ids.SpanId = ids.SpanId.from_bytes(bytes) catch {
+        ids.InvalidSpanId.AllZero => return (false, .None)
+        ids.InvalidSpanId.BadLength { .. } => return (false, .None)
+        ids.InvalidSpanId.BadHex => return (false, .None)
+        ids.InvalidSpanId.BadBase64 => return (false, .None)
+    }
+    (true, .Some(sid))
+}
+
+priv fn try_parse_opt_trace_id_bytes(bytes: [u8]) -> (bool, Option<ids.TraceId>) {
+    let opt_tid: Option<ids.TraceId> = ids.TraceId.from_optional_bytes(bytes) catch {
+        ids.InvalidTraceId.AllZero => return (false, .None)
+        ids.InvalidTraceId.BadLength { .. } => return (false, .None)
+        ids.InvalidTraceId.BadHex => return (false, .None)
+        ids.InvalidTraceId.BadBase64 => return (false, .None)
+        ids.InvalidTraceId.BadUuid => return (false, .None)
+    }
+    (true, opt_tid)
+}
+
+priv fn try_parse_opt_span_id_bytes(bytes: [u8]) -> (bool, Option<ids.SpanId>) {
+    let opt_sid: Option<ids.SpanId> = ids.SpanId.from_optional_bytes(bytes) catch {
+        ids.InvalidSpanId.AllZero => return (false, .None)
+        ids.InvalidSpanId.BadLength { .. } => return (false, .None)
+        ids.InvalidSpanId.BadHex => return (false, .None)
+        ids.InvalidSpanId.BadBase64 => return (false, .None)
+    }
+    (true, opt_sid)
+}
+
+priv fn parse_optional_trace_id_proto(bytes: [u8], label: str) -> Option<ids.TraceId> fails { DecodeError } {
+    ids.TraceId.from_optional_bytes(bytes) catch {
+        _ => fail proto_msg_err("invalid trace_id bytes in $label")
+    }
+}
+
+priv fn parse_optional_span_id_proto(bytes: [u8], label: str) -> Option<ids.SpanId> fails { DecodeError } {
+    ids.SpanId.from_optional_bytes(bytes) catch {
+        _ => fail proto_msg_err("invalid span_id bytes in $label")
+    }
+}
+
+// --- Common OTLP v1 protobuf messages (verified against otlp@v1.11.1 *.pb.go) ---
+
+priv fn decode_any_value_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawValue fails { DecodeError } {
+    let out: redaction.RawValue = redaction.RawValue.empty()
+    while next_proto_field(mut r, data, "AnyValue")? is .Some(f) {
+        match f.number() {
+            1 => {
+                let s: str = read_proto_str(r, data, f, "AnyValue.string_value")?
+                out = redaction.RawValue.str_owned(move s)
+            }
+            2 => out = redaction.RawValue.bool_val(read_proto_bool(r, data, f, "AnyValue.bool_value")?)
+            3 => out = redaction.RawValue.int_val(read_proto_int64(r, data, f, "AnyValue.int_value")?)
+            4 => out = redaction.RawValue.double_val(read_proto_double(r, data, f, "AnyValue.double_value")?)
+            5 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "AnyValue.array_value")?
+                out = decode_array_value_proto(mut child, data)?
+            }
+            6 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "AnyValue.kvlist_value")?
+                out = decode_kvlist_value_proto(mut child, data)?
+            }
+            7 => {
+                let bv: Vec<u8> = r.bytes(data, f) catch { e => fail proto_err(e, "AnyValue.bytes_value") }
+                out = redaction.RawValue.bytes_val(move bv)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn decode_array_value_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawValue fails { DecodeError } {
+    let items: Vec<redaction.RawValue> = []
+    while next_proto_field(mut r, data, "ArrayValue")? is .Some(f) {
+        if f.number() == 1 {
+            let child: proto.Reader = read_proto_child(r, data, f, "ArrayValue.values")?
+            items.push(decode_any_value_proto(mut child, data)?)
+        }
+    }
+    redaction.RawValue.array(move items)
+}
+
+priv fn decode_kvlist_value_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawValue fails { DecodeError } {
+    let b: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    while next_proto_field(mut r, data, "KeyValueList")? is .Some(f) {
+        if f.number() == 1 {
+            let child: proto.Reader = read_proto_child(r, data, f, "KeyValueList.values")?
+            decode_kv_into_proto(mut child, data, mut b)?
+        }
+    }
+    redaction.RawValue.map(b.into_raw())
+}
+
+priv fn decode_kv_into_proto(
+    mut r: proto.Reader,
+    data: [u8],
+    mut b: redaction.RawMapBuilder,
+) fails { DecodeError } {
+    let key: str = ""
+    let value: redaction.RawValue = redaction.RawValue.empty()
+    while next_proto_field(mut r, data, "KeyValue")? is .Some(f) {
+        match f.number() {
+            1 => key = read_proto_str(r, data, f, "KeyValue.key")?
+            2 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "KeyValue.value")?
+                value = decode_any_value_proto(mut child, data)?
+            }
+            _ => {}
+        }
+    }
+    b.put(key, move value)
+}
+
+priv fn decode_resource_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawResource fails { DecodeError } {
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped: u32 = 0
+    while next_proto_field(mut r, data, "Resource")? is .Some(f) {
+        match f.number() {
+            1 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Resource.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            2 => dropped = read_proto_u32(r, data, f, "Resource.dropped_attributes_count")?
+            _ => {}
+        }
+    }
+    redaction.RawResource.new(attrs.into_raw(), dropped)
+}
+
+priv fn decode_scope_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawScope fails { DecodeError } {
+    let name: str = ""
+    let version: str = ""
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped: u32 = 0
+    while next_proto_field(mut r, data, "InstrumentationScope")? is .Some(f) {
+        match f.number() {
+            1 => name = read_proto_str(r, data, f, "InstrumentationScope.name")?
+            2 => version = read_proto_str(r, data, f, "InstrumentationScope.version")?
+            3 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "InstrumentationScope.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            4 => dropped = read_proto_u32(r, data, f, "InstrumentationScope.dropped_attributes_count")?
+            _ => {}
+        }
+    }
+    redaction.RawScope.new(name, version, attrs.into_raw(), dropped)
+}
+
+// --- Traces (trace/v1/trace.pb.go) ---
+
+priv fn decode_span_event_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawEvent fails { DecodeError } {
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let name: str = ""
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped: u32 = 0
+    while next_proto_field(mut r, data, "Span.Event")? is .Some(f) {
+        match f.number() {
+            1 => ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "Event.time_unix_nano")?)
+            2 => name = read_proto_str(r, data, f, "Event.name")?
+            3 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Event.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            4 => dropped = read_proto_u32(r, data, f, "Event.dropped_attributes_count")?
+            _ => {}
+        }
+    }
+    let b: redaction.RawEventBuilder = redaction.RawEventBuilder.new(name, ts)
+    b.with_attributes(attrs.into_raw())
+    b.set_dropped_attributes_count(dropped)
+    b.build()
+}
+
+priv fn decode_span_link_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawLink fails { DecodeError } {
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let trace_state: str = ""
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped: u32 = 0
+    let flags: u32 = 0
+    while next_proto_field(mut r, data, "Span.Link")? is .Some(f) {
+        match f.number() {
+            1 => trace_id = parse_optional_trace_id_proto(
+                read_proto_bytes(r, data, f, "Link.trace_id")?,
+                "Link.trace_id",
+            )?
+            2 => span_id = parse_optional_span_id_proto(
+                read_proto_bytes(r, data, f, "Link.span_id")?,
+                "Link.span_id",
+            )?
+            3 => trace_state = read_proto_str(r, data, f, "Link.trace_state")?
+            4 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Link.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            5 => dropped = read_proto_u32(r, data, f, "Link.dropped_attributes_count")?
+            6 => flags = read_proto_fixed32(r, data, f, "Link.flags")?
+            _ => {}
+        }
+    }
+    let b: redaction.RawLinkBuilder = redaction.RawLinkBuilder.new(trace_id, span_id)
+    b.set_trace_state(trace_state)
+    b.with_attributes(attrs.into_raw())
+    b.set_dropped_attributes_count(dropped)
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_span_proto(mut r: proto.Reader, data: [u8]) -> Option<redaction.RawSpan> fails { DecodeError } {
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let parent_span_id: Option<ids.SpanId> = .None
+    let trace_state: str = ""
+    let name: str = ""
+    let kind: i32 = 0
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let end_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped_attrs: u32 = 0
+    let events: Vec<redaction.RawEvent> = []
+    let dropped_events: u32 = 0
+    let links: Vec<redaction.RawLink> = []
+    let dropped_links: u32 = 0
+    let status_code: i32 = 0
+    let status_message: str = ""
+    let flags: u32 = 0
+    let invalid_id: bool = false
+
+    while next_proto_field(mut r, data, "Span")? is .Some(f) {
+        match f.number() {
+            1 => {
+                let b: [u8] = read_proto_bytes(r, data, f, "Span.trace_id")?
+                let (ok, opt_tid): (bool, Option<ids.TraceId>) = try_parse_trace_id_bytes(b)
+                if ok {
+                    trace_id = opt_tid
+                } else {
+                    invalid_id = true
+                }
+            }
+            2 => {
+                let b: [u8] = read_proto_bytes(r, data, f, "Span.span_id")?
+                let (ok, opt_sid): (bool, Option<ids.SpanId>) = try_parse_span_id_bytes(b)
+                if ok {
+                    span_id = opt_sid
+                } else {
+                    invalid_id = true
+                }
+            }
+            3 => trace_state = read_proto_str(r, data, f, "Span.trace_state")?
+            4 => {
+                let b: [u8] = read_proto_bytes(r, data, f, "Span.parent_span_id")?
+                let (ok, opt_pid): (bool, Option<ids.SpanId>) = try_parse_opt_span_id_bytes(b)
+                if ok {
+                    parent_span_id = opt_pid
+                } else {
+                    invalid_id = true
+                }
+            }
+            5 => name = read_proto_str(r, data, f, "Span.name")?
+            6 => kind = read_proto_enum(r, data, f, "Span.kind")?
+            7 => start_ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "Span.start_time_unix_nano")?)
+            8 => end_ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "Span.end_time_unix_nano")?)
+            9 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Span.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            10 => dropped_attrs = read_proto_u32(r, data, f, "Span.dropped_attributes_count")?
+            11 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Span.events")?
+                events.push(decode_span_event_proto(mut child, data)?)
+            }
+            12 => dropped_events = read_proto_u32(r, data, f, "Span.dropped_events_count")?
+            13 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Span.links")?
+                links.push(decode_span_link_proto(mut child, data)?)
+            }
+            14 => dropped_links = read_proto_u32(r, data, f, "Span.dropped_links_count")?
+            15 => {
+                let st: proto.Reader = read_proto_child(r, data, f, "Span.status")?
+                while next_proto_field(mut st, data, "Status")? is .Some(sf) {
+                    match sf.number() {
+                        2 => status_message = read_proto_str(st, data, sf, "Status.message")?
+                        3 => status_code = read_proto_enum(st, data, sf, "Status.code")?
+                        _ => {}
+                    }
+                }
+            }
+            16 => flags = read_proto_fixed32(r, data, f, "Span.flags")?
+            _ => {}
+        }
+    }
+
+    if invalid_id || !(trace_id is .Some(_)) || !(span_id is .Some(_)) {
+        return .None
+    }
+
+    let b: redaction.RawSpanBuilder = redaction.RawSpanBuilder.new(name)
+    b.set_trace_id(trace_id)
+    b.set_span_id(span_id)
+    b.set_parent_span_id(parent_span_id)
+    b.set_trace_state(trace_state)
+    b.set_kind(kind)
+    b.set_times(start_ts, end_ts)
+    b.with_attributes(attrs.into_raw())
+    b.set_dropped_attributes_count(dropped_attrs)
+    events.drain_with(|move ev: redaction.RawEvent| {
+        b.push_event(move ev)
+    })
+    b.set_dropped_events_count(dropped_events)
+    links.drain_with(|move lk: redaction.RawLink| {
+        b.push_link(move lk)
+    })
+    b.set_dropped_links_count(dropped_links)
+    b.set_status(status_code, status_message)
+    b.set_flags(flags)
+    .Some(b.build())
+}
+
+/// Decodes an OTLP/HTTP Protobuf v1 ExportTraceServiceRequest into a linear unredacted batch.
+pub fn decode_traces_proto(body: [u8]) -> DecodedTraces fails { DecodeError } {
+    let root: proto.Reader = proto.Reader.new(body, proto_options_for(body.len)) catch {
+        e => fail proto_err(e, "ExportTraceServiceRequest")
+    }
+    let batch: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    let rejected: u64 = 0
+    while next_proto_field(mut root, body, "ExportTraceServiceRequest")? is .Some(f) {
+        if f.number() == 1 {
+            let rs_r: proto.Reader = read_proto_child(root, body, f, "ResourceSpans")?
+            let resource: redaction.RawResource = redaction.RawResource.empty()
+            let rs_schema: str = ""
+            let scope_spans: Vec<redaction.RawScopeSpans> = []
+            while next_proto_field(mut rs_r, body, "ResourceSpans")? is .Some(rf) {
+                match rf.number() {
+                    1 => {
+                        let res_r: proto.Reader = read_proto_child(rs_r, body, rf, "Resource")?
+                        resource = decode_resource_proto(mut res_r, body)?
+                    }
+                    2 => {
+                        let ss_r: proto.Reader = read_proto_child(rs_r, body, rf, "ScopeSpans")?
+                        let scope: redaction.RawScope = redaction.RawScope.empty()
+                        let ss_schema: str = ""
+                        let spans: Vec<redaction.RawSpan> = []
+                        while next_proto_field(mut ss_r, body, "ScopeSpans")? is .Some(sf) {
+                            match sf.number() {
+                                1 => {
+                                    let sc_r: proto.Reader = read_proto_child(ss_r, body, sf, "InstrumentationScope")?
+                                    scope = decode_scope_proto(mut sc_r, body)?
+                                }
+                                2 => {
+                                    let sp_r: proto.Reader = read_proto_child(ss_r, body, sf, "Span")?
+                                    match decode_span_proto(mut sp_r, body)? {
+                                        .Some(sp) => spans.push(move sp)
+                                        .None => rejected += 1
+                                    }
+                                }
+                                3 => ss_schema = read_proto_str(ss_r, body, sf, "ScopeSpans.schema_url")?
+                                _ => {}
+                            }
+                        }
+                        let ss_b: redaction.RawScopeSpansBuilder = redaction.RawScopeSpansBuilder.new(
+                            move scope,
+                            ss_schema,
+                        )
+                        spans.drain_with(|move sp: redaction.RawSpan| {
+                            ss_b.push_span(move sp)
+                        })
+                        scope_spans.push(ss_b.build())
+                    }
+                    3 => rs_schema = read_proto_str(rs_r, body, rf, "ResourceSpans.schema_url")?
+                    _ => {}
+                }
+            }
+            let rs_b: redaction.RawResourceSpansBuilder = redaction.RawResourceSpansBuilder.new(
+                move resource,
+                rs_schema,
+            )
+            scope_spans.drain_with(|move ss: redaction.RawScopeSpans| {
+                rs_b.push_scope_spans(move ss)
+            })
+            batch.push_resource_spans(rs_b.build())
+        }
+    }
+    DecodedTraces { batch: batch.build(), rejected }
+}
+
+// --- Logs (logs/v1/logs.pb.go) ---
+
+priv fn decode_log_record_proto(mut r: proto.Reader, data: [u8]) -> Option<redaction.RawLogRecord> fails { DecodeError } {
+    let time_ns: ids.TimestampNs = ids.TimestampNs.zero()
+    let observed_ns: ids.TimestampNs = ids.TimestampNs.zero()
+    let severity_number: i32 = 0
+    let severity_text: str = ""
+    let body: redaction.RawValue = redaction.RawValue.empty()
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let dropped_attrs: u32 = 0
+    let flags: u32 = 0
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let event_name: str = ""
+    let invalid_id: bool = false
+
+    while next_proto_field(mut r, data, "LogRecord")? is .Some(f) {
+        match f.number() {
+            1 => time_ns = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "LogRecord.time_unix_nano")?)
+            2 => severity_number = read_proto_enum(r, data, f, "LogRecord.severity_number")?
+            3 => severity_text = read_proto_str(r, data, f, "LogRecord.severity_text")?
+            5 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "LogRecord.body")?
+                body = decode_any_value_proto(mut child, data)?
+            }
+            6 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "LogRecord.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            7 => dropped_attrs = read_proto_u32(r, data, f, "LogRecord.dropped_attributes_count")?
+            8 => flags = read_proto_fixed32(r, data, f, "LogRecord.flags")?
+            9 => {
+                let b: [u8] = read_proto_bytes(r, data, f, "LogRecord.trace_id")?
+                let (ok, opt_tid): (bool, Option<ids.TraceId>) = try_parse_opt_trace_id_bytes(b)
+                if ok {
+                    trace_id = opt_tid
+                } else {
+                    invalid_id = true
+                }
+            }
+            10 => {
+                let b: [u8] = read_proto_bytes(r, data, f, "LogRecord.span_id")?
+                let (ok, opt_sid): (bool, Option<ids.SpanId>) = try_parse_opt_span_id_bytes(b)
+                if ok {
+                    span_id = opt_sid
+                } else {
+                    invalid_id = true
+                }
+            }
+            11 => observed_ns = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "LogRecord.observed_time_unix_nano")?,
+            )
+            12 => event_name = read_proto_str(r, data, f, "LogRecord.event_name")?
+            _ => {}
+        }
+    }
+
+    if invalid_id {
+        return .None
+    }
+
+    let b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    b.set_time(time_ns)
+    b.set_observed_time(observed_ns)
+    b.set_severity(severity_number, severity_text)
+    b.set_body(move body)
+    b.with_attributes(attrs.into_raw())
+    b.set_dropped_attributes_count(dropped_attrs)
+    b.set_flags(flags)
+    b.set_trace_context(trace_id, span_id)
+    b.set_event_name(event_name)
+    .Some(b.build())
+}
+
+/// Decodes an OTLP/HTTP Protobuf v1 ExportLogsServiceRequest into a linear unredacted batch.
+pub fn decode_logs_proto(body: [u8]) -> DecodedLogs fails { DecodeError } {
+    let root: proto.Reader = proto.Reader.new(body, proto_options_for(body.len)) catch {
+        e => fail proto_err(e, "ExportLogsServiceRequest")
+    }
+    let batch: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    let rejected: u64 = 0
+    while next_proto_field(mut root, body, "ExportLogsServiceRequest")? is .Some(f) {
+        if f.number() == 1 {
+            let rl_r: proto.Reader = read_proto_child(root, body, f, "ResourceLogs")?
+            let resource: redaction.RawResource = redaction.RawResource.empty()
+            let rl_schema: str = ""
+            let scope_logs: Vec<redaction.RawScopeLogs> = []
+            while next_proto_field(mut rl_r, body, "ResourceLogs")? is .Some(rf) {
+                match rf.number() {
+                    1 => {
+                        let res_r: proto.Reader = read_proto_child(rl_r, body, rf, "Resource")?
+                        resource = decode_resource_proto(mut res_r, body)?
+                    }
+                    2 => {
+                        let sl_r: proto.Reader = read_proto_child(rl_r, body, rf, "ScopeLogs")?
+                        let scope: redaction.RawScope = redaction.RawScope.empty()
+                        let sl_schema: str = ""
+                        let lrs: Vec<redaction.RawLogRecord> = []
+                        while next_proto_field(mut sl_r, body, "ScopeLogs")? is .Some(sf) {
+                            match sf.number() {
+                                1 => {
+                                    let sc_r: proto.Reader = read_proto_child(sl_r, body, sf, "InstrumentationScope")?
+                                    scope = decode_scope_proto(mut sc_r, body)?
+                                }
+                                2 => {
+                                    let lr_r: proto.Reader = read_proto_child(sl_r, body, sf, "LogRecord")?
+                                    match decode_log_record_proto(mut lr_r, body)? {
+                                        .Some(lr) => lrs.push(move lr)
+                                        .None => rejected += 1
+                                    }
+                                }
+                                3 => sl_schema = read_proto_str(sl_r, body, sf, "ScopeLogs.schema_url")?
+                                _ => {}
+                            }
+                        }
+                        let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(
+                            move scope,
+                            sl_schema,
+                        )
+                        lrs.drain_with(|move lr: redaction.RawLogRecord| {
+                            sl_b.push_log_record(move lr)
+                        })
+                        scope_logs.push(sl_b.build())
+                    }
+                    3 => rl_schema = read_proto_str(rl_r, body, rf, "ResourceLogs.schema_url")?
+                    _ => {}
+                }
+            }
+            let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(
+                move resource,
+                rl_schema,
+            )
+            scope_logs.drain_with(|move sl: redaction.RawScopeLogs| {
+                rl_b.push_scope_logs(move sl)
+            })
+            batch.push_resource_logs(rl_b.build())
+        }
+    }
+    DecodedLogs { batch: batch.build(), rejected }
+}
+
+// --- Metrics (metrics/v1/metrics.pb.go) ---
+
+priv fn decode_exemplar_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawExemplar fails { DecodeError } {
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let value: redaction.NumberValue = redaction.NumberValue.Empty
+    let span_id: Option<ids.SpanId> = .None
+    let trace_id: Option<ids.TraceId> = .None
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    while next_proto_field(mut r, data, "Exemplar")? is .Some(f) {
+        match f.number() {
+            2 => ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "Exemplar.time_unix_nano")?)
+            3 => value = redaction.NumberValue.Double(read_proto_double(r, data, f, "Exemplar.as_double")?)
+            4 => span_id = parse_optional_span_id_proto(
+                read_proto_bytes(r, data, f, "Exemplar.span_id")?,
+                "Exemplar.span_id",
+            )?
+            5 => trace_id = parse_optional_trace_id_proto(
+                read_proto_bytes(r, data, f, "Exemplar.trace_id")?,
+                "Exemplar.trace_id",
+            )?
+            6 => value = redaction.NumberValue.Int(read_proto_sfixed64(r, data, f, "Exemplar.as_int")?)
+            7 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Exemplar.filtered_attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            _ => {}
+        }
+    }
+    let b: redaction.RawExemplarBuilder = redaction.RawExemplarBuilder.new(ts, value)
+    b.with_filtered_attributes(attrs.into_raw())
+    b.set_trace_context(trace_id, span_id)
+    b.build()
+}
+
+priv fn decode_number_point_proto(mut r: proto.Reader, data: [u8]) -> redaction.RawNumberPoint fails { DecodeError } {
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let value: redaction.NumberValue = redaction.NumberValue.Empty
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    while next_proto_field(mut r, data, "NumberDataPoint")? is .Some(f) {
+        match f.number() {
+            2 => start_ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "NumberDataPoint.start_time_unix_nano")?,
+            )
+            3 => ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "NumberDataPoint.time_unix_nano")?)
+            4 => value = redaction.NumberValue.Double(read_proto_double(r, data, f, "NumberDataPoint.as_double")?)
+            5 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "NumberDataPoint.exemplars")?
+                exemplars.push(decode_exemplar_proto(mut child, data)?)
+            }
+            6 => value = redaction.NumberValue.Int(read_proto_sfixed64(r, data, f, "NumberDataPoint.as_int")?)
+            7 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "NumberDataPoint.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            8 => flags = read_proto_u32(r, data, f, "NumberDataPoint.flags")?
+            _ => {}
+        }
+    }
+    let b: redaction.RawNumberPointBuilder = redaction.RawNumberPointBuilder.new(ts, value)
+    b.set_start_time(start_ts)
+    b.with_attributes(attrs.into_raw())
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_histogram_point_proto(
+    mut r: proto.Reader,
+    data: [u8],
+) -> redaction.RawHistogramPoint fails { DecodeError } {
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: Option<f64> = .None
+    let bucket_counts: Vec<u64> = []
+    let explicit_bounds: Vec<f64> = []
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    while next_proto_field(mut r, data, "HistogramDataPoint")? is .Some(f) {
+        match f.number() {
+            2 => start_ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "HistogramDataPoint.start_time_unix_nano")?,
+            )
+            3 => ts = ids.TimestampNs.from_u64(read_proto_fixed64(r, data, f, "HistogramDataPoint.time_unix_nano")?)
+            4 => count = read_proto_fixed64(r, data, f, "HistogramDataPoint.count")?
+            5 => sum = .Some(read_proto_double(r, data, f, "HistogramDataPoint.sum")?)
+            6 => r.read_repeated_fixed64(data, f, mut bucket_counts) catch {
+                e => fail proto_err(e, "HistogramDataPoint.bucket_counts")
+            }
+            7 => r.read_repeated_double(data, f, mut explicit_bounds) catch {
+                e => fail proto_err(e, "HistogramDataPoint.explicit_bounds")
+            }
+            8 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "HistogramDataPoint.exemplars")?
+                exemplars.push(decode_exemplar_proto(mut child, data)?)
+            }
+            9 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "HistogramDataPoint.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            10 => flags = read_proto_u32(r, data, f, "HistogramDataPoint.flags")?
+            11 => min_val = .Some(read_proto_double(r, data, f, "HistogramDataPoint.min")?)
+            12 => max_val = .Some(read_proto_double(r, data, f, "HistogramDataPoint.max")?)
+            _ => {}
+        }
+    }
+    let b: redaction.RawHistogramPointBuilder = redaction.RawHistogramPointBuilder.new(ts, count)
+    b.set_start_time(start_ts)
+    b.set_sum(sum)
+    b.set_buckets(move bucket_counts, move explicit_bounds)
+    b.set_min_max(min_val, max_val)
+    b.with_attributes(attrs.into_raw())
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_exp_buckets_proto(mut r: proto.Reader, data: [u8]) -> (i32, Vec<u64>) fails { DecodeError } {
+    let offset: i32 = 0
+    let counts: Vec<u64> = []
+    while next_proto_field(mut r, data, "Buckets")? is .Some(f) {
+        match f.number() {
+            1 => offset = read_proto_sint32(r, data, f, "Buckets.offset")?
+            2 => r.read_repeated_uint64(data, f, mut counts) catch {
+                e => fail proto_err(e, "Buckets.bucket_counts")
+            }
+            _ => {}
+        }
+    }
+    (offset, move counts)
+}
+
+priv fn decode_exp_histogram_point_proto(
+    mut r: proto.Reader,
+    data: [u8],
+) -> redaction.RawExpHistogramPoint fails { DecodeError } {
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: Option<f64> = .None
+    let scale: i32 = 0
+    let zero_count: u64 = 0
+    let zero_threshold: f64 = 0.0
+    let pos_offset: i32 = 0
+    let pos_counts: Vec<u64> = []
+    let neg_offset: i32 = 0
+    let neg_counts: Vec<u64> = []
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    while next_proto_field(mut r, data, "ExponentialHistogramDataPoint")? is .Some(f) {
+        match f.number() {
+            1 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "ExponentialHistogramDataPoint.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            2 => start_ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "ExponentialHistogramDataPoint.start_time_unix_nano")?,
+            )
+            3 => ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "ExponentialHistogramDataPoint.time_unix_nano")?,
+            )
+            4 => count = read_proto_fixed64(r, data, f, "ExponentialHistogramDataPoint.count")?
+            5 => sum = .Some(read_proto_double(r, data, f, "ExponentialHistogramDataPoint.sum")?)
+            6 => scale = read_proto_sint32(r, data, f, "ExponentialHistogramDataPoint.scale")?
+            7 => zero_count = read_proto_fixed64(r, data, f, "ExponentialHistogramDataPoint.zero_count")?
+            8 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "ExponentialHistogramDataPoint.positive")?
+                let (off, cnts): (i32, Vec<u64>) = decode_exp_buckets_proto(mut child, data)?
+                pos_offset = off
+                pos_counts = move cnts
+            }
+            9 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "ExponentialHistogramDataPoint.negative")?
+                let (off, cnts): (i32, Vec<u64>) = decode_exp_buckets_proto(mut child, data)?
+                neg_offset = off
+                neg_counts = move cnts
+            }
+            10 => flags = read_proto_u32(r, data, f, "ExponentialHistogramDataPoint.flags")?
+            11 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "ExponentialHistogramDataPoint.exemplars")?
+                exemplars.push(decode_exemplar_proto(mut child, data)?)
+            }
+            12 => min_val = .Some(read_proto_double(r, data, f, "ExponentialHistogramDataPoint.min")?)
+            13 => max_val = .Some(read_proto_double(r, data, f, "ExponentialHistogramDataPoint.max")?)
+            14 => zero_threshold = read_proto_double(
+                r,
+                data,
+                f,
+                "ExponentialHistogramDataPoint.zero_threshold",
+            )?
+            _ => {}
+        }
+    }
+    let b: redaction.RawExpHistogramPointBuilder = redaction.RawExpHistogramPointBuilder.new(
+        ts,
+        count,
+        scale,
+    )
+    b.set_start_time(start_ts)
+    b.set_sum(sum)
+    b.set_zero(zero_count, zero_threshold)
+    b.set_positive(pos_offset, move pos_counts)
+    b.set_negative(neg_offset, move neg_counts)
+    b.set_min_max(min_val, max_val)
+    b.with_attributes(attrs.into_raw())
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_summary_point_proto(
+    mut r: proto.Reader,
+    data: [u8],
+) -> redaction.RawSummaryPoint fails { DecodeError } {
+    let attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: f64 = 0.0
+    let quantiles: Vec<redaction.QuantileValue> = []
+    let flags: u32 = 0
+    while next_proto_field(mut r, data, "SummaryDataPoint")? is .Some(f) {
+        match f.number() {
+            2 => start_ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "SummaryDataPoint.start_time_unix_nano")?,
+            )
+            3 => ts = ids.TimestampNs.from_u64(
+                read_proto_fixed64(r, data, f, "SummaryDataPoint.time_unix_nano")?,
+            )
+            4 => count = read_proto_fixed64(r, data, f, "SummaryDataPoint.count")?
+            5 => sum = read_proto_double(r, data, f, "SummaryDataPoint.sum")?
+            6 => {
+                let q_r: proto.Reader = read_proto_child(r, data, f, "SummaryDataPoint.quantile_values")?
+                let qv: f64 = 0.0
+                let vv: f64 = 0.0
+                while next_proto_field(mut q_r, data, "ValueAtQuantile")? is .Some(qf) {
+                    match qf.number() {
+                        1 => qv = read_proto_double(q_r, data, qf, "ValueAtQuantile.quantile")?
+                        2 => vv = read_proto_double(q_r, data, qf, "ValueAtQuantile.value")?
+                        _ => {}
+                    }
+                }
+                quantiles.push(redaction.QuantileValue.new(qv, vv))
+            }
+            7 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "SummaryDataPoint.attributes")?
+                decode_kv_into_proto(mut child, data, mut attrs)?
+            }
+            8 => flags = read_proto_u32(r, data, f, "SummaryDataPoint.flags")?
+            _ => {}
+        }
+    }
+    let b: redaction.RawSummaryPointBuilder = redaction.RawSummaryPointBuilder.new(ts, count, sum)
+    b.set_start_time(start_ts)
+    b.with_attributes(attrs.into_raw())
+    for q in quantiles {
+        b.push_quantile(q)
+    }
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_metric_proto(mut r: proto.Reader, data: [u8]) -> Option<redaction.RawMetric> fails { DecodeError } {
+    let name: str = ""
+    let description: str = ""
+    let unit: str = ""
+    let metadata: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let kind_tag: u8 = 0
+    let temporality: i32 = 0
+    let is_monotonic: bool = false
+    let num_pts: Vec<redaction.RawNumberPoint> = []
+    let hist_pts: Vec<redaction.RawHistogramPoint> = []
+    let exp_pts: Vec<redaction.RawExpHistogramPoint> = []
+    let sum_pts: Vec<redaction.RawSummaryPoint> = []
+
+    while next_proto_field(mut r, data, "Metric")? is .Some(f) {
+        match f.number() {
+            1 => name = read_proto_str(r, data, f, "Metric.name")?
+            2 => description = read_proto_str(r, data, f, "Metric.description")?
+            3 => unit = read_proto_str(r, data, f, "Metric.unit")?
+            5 => {
+                kind_tag = 1
+                num_pts = []
+                let g_r: proto.Reader = read_proto_child(r, data, f, "Gauge")?
+                while next_proto_field(mut g_r, data, "Gauge")? is .Some(gf) {
+                    if gf.number() == 1 {
+                        let dp_r: proto.Reader = read_proto_child(g_r, data, gf, "NumberDataPoint")?
+                        num_pts.push(decode_number_point_proto(mut dp_r, data)?)
+                    }
+                }
+            }
+            7 => {
+                kind_tag = 2
+                num_pts = []
+                temporality = 0
+                is_monotonic = false
+                let s_r: proto.Reader = read_proto_child(r, data, f, "Sum")?
+                while next_proto_field(mut s_r, data, "Sum")? is .Some(sf) {
+                    match sf.number() {
+                        1 => {
+                            let dp_r: proto.Reader = read_proto_child(s_r, data, sf, "NumberDataPoint")?
+                            num_pts.push(decode_number_point_proto(mut dp_r, data)?)
+                        }
+                        2 => temporality = read_proto_enum(s_r, data, sf, "Sum.aggregation_temporality")?
+                        3 => is_monotonic = read_proto_bool(s_r, data, sf, "Sum.is_monotonic")?
+                        _ => {}
+                    }
+                }
+            }
+            9 => {
+                kind_tag = 3
+                hist_pts = []
+                temporality = 0
+                let h_r: proto.Reader = read_proto_child(r, data, f, "Histogram")?
+                while next_proto_field(mut h_r, data, "Histogram")? is .Some(hf) {
+                    match hf.number() {
+                        1 => {
+                            let dp_r: proto.Reader = read_proto_child(h_r, data, hf, "HistogramDataPoint")?
+                            hist_pts.push(decode_histogram_point_proto(mut dp_r, data)?)
+                        }
+                        2 => temporality = read_proto_enum(h_r, data, hf, "Histogram.aggregation_temporality")?
+                        _ => {}
+                    }
+                }
+            }
+            10 => {
+                kind_tag = 4
+                exp_pts = []
+                temporality = 0
+                let eh_r: proto.Reader = read_proto_child(r, data, f, "ExponentialHistogram")?
+                while next_proto_field(mut eh_r, data, "ExponentialHistogram")? is .Some(ehf) {
+                    match ehf.number() {
+                        1 => {
+                            let dp_r: proto.Reader = read_proto_child(
+                                eh_r,
+                                data,
+                                ehf,
+                                "ExponentialHistogramDataPoint",
+                            )?
+                            exp_pts.push(decode_exp_histogram_point_proto(mut dp_r, data)?)
+                        }
+                        2 => temporality = read_proto_enum(
+                            eh_r,
+                            data,
+                            ehf,
+                            "ExponentialHistogram.aggregation_temporality",
+                        )?
+                        _ => {}
+                    }
+                }
+            }
+            11 => {
+                kind_tag = 5
+                sum_pts = []
+                let sm_r: proto.Reader = read_proto_child(r, data, f, "Summary")?
+                while next_proto_field(mut sm_r, data, "Summary")? is .Some(smf) {
+                    if smf.number() == 1 {
+                        let dp_r: proto.Reader = read_proto_child(sm_r, data, smf, "SummaryDataPoint")?
+                        sum_pts.push(decode_summary_point_proto(mut dp_r, data)?)
+                    }
+                }
+            }
+            12 => {
+                let child: proto.Reader = read_proto_child(r, data, f, "Metric.metadata")?
+                decode_kv_into_proto(mut child, data, mut metadata)?
+            }
+            _ => {}
+        }
+    }
+
+    if kind_tag == 0 {
+        return .None
+    }
+    let mb: redaction.RawMetricBuilder = redaction.RawMetricBuilder.new(name, description, unit)
+    mb.with_metadata(metadata.into_raw())
+    let metric: redaction.RawMetric = match kind_tag {
+        1 => mb.build_gauge(move num_pts)
+        2 => mb.build_sum(move num_pts, temporality, is_monotonic)
+        3 => mb.build_histogram(move hist_pts, temporality)
+        4 => mb.build_exponential_histogram(move exp_pts, temporality)
+        _ => mb.build_summary(move sum_pts)
+    }
+    .Some(move metric)
+}
+
+/// Decodes an OTLP/HTTP Protobuf v1 ExportMetricsServiceRequest into a linear unredacted batch.
+pub fn decode_metrics_proto(body: [u8]) -> DecodedMetrics fails { DecodeError } {
+    let root: proto.Reader = proto.Reader.new(body, proto_options_for(body.len)) catch {
+        e => fail proto_err(e, "ExportMetricsServiceRequest")
+    }
+    let batch: redaction.MetricBatchBuilder = redaction.MetricBatchBuilder.new()
+    while next_proto_field(mut root, body, "ExportMetricsServiceRequest")? is .Some(f) {
+        if f.number() == 1 {
+            let rm_r: proto.Reader = read_proto_child(root, body, f, "ResourceMetrics")?
+            let resource: redaction.RawResource = redaction.RawResource.empty()
+            let rm_schema: str = ""
+            let scope_metrics: Vec<redaction.RawScopeMetrics> = []
+            while next_proto_field(mut rm_r, body, "ResourceMetrics")? is .Some(rf) {
+                match rf.number() {
+                    1 => {
+                        let res_r: proto.Reader = read_proto_child(rm_r, body, rf, "Resource")?
+                        resource = decode_resource_proto(mut res_r, body)?
+                    }
+                    2 => {
+                        let sm_r: proto.Reader = read_proto_child(rm_r, body, rf, "ScopeMetrics")?
+                        let scope: redaction.RawScope = redaction.RawScope.empty()
+                        let sm_schema: str = ""
+                        let metrics: Vec<redaction.RawMetric> = []
+                        while next_proto_field(mut sm_r, body, "ScopeMetrics")? is .Some(sf) {
+                            match sf.number() {
+                                1 => {
+                                    let sc_r: proto.Reader = read_proto_child(sm_r, body, sf, "InstrumentationScope")?
+                                    scope = decode_scope_proto(mut sc_r, body)?
+                                }
+                                2 => {
+                                    let m_r: proto.Reader = read_proto_child(sm_r, body, sf, "Metric")?
+                                    if decode_metric_proto(mut m_r, body)? is .Some(metric) {
+                                        metrics.push(move metric)
+                                    }
+                                }
+                                3 => sm_schema = read_proto_str(sm_r, body, sf, "ScopeMetrics.schema_url")?
+                                _ => {}
+                            }
+                        }
+                        let sm_b: redaction.RawScopeMetricsBuilder = redaction.RawScopeMetricsBuilder.new(
+                            move scope,
+                            sm_schema,
+                        )
+                        metrics.drain_with(|move metric: redaction.RawMetric| {
+                            sm_b.push_metric(move metric)
+                        })
+                        scope_metrics.push(sm_b.build())
+                    }
+                    3 => rm_schema = read_proto_str(rm_r, body, rf, "ResourceMetrics.schema_url")?
+                    _ => {}
+                }
+            }
+            let rm_b: redaction.RawResourceMetricsBuilder = redaction.RawResourceMetricsBuilder.new(
+                move resource,
+                rm_schema,
+            )
+            scope_metrics.drain_with(|move sm: redaction.RawScopeMetrics| {
+                rm_b.push_scope_metrics(move sm)
+            })
+            batch.push_resource_metrics(rm_b.build())
+        }
+    }
+    DecodedMetrics { batch: batch.build(), rejected: 0 }
+}
+
+// --- OTLP Protobuf partial-success response encoder ---
+
+/// Encodes an OTLP/HTTP Protobuf v1 Export*ServiceResponse payload.
+pub fn encode_partial_success_proto(rejected: u64, error_message: str) -> Vec<u8> {
+    if rejected == 0 {
+        return []
+    }
+    let w: proto.Writer = proto.Writer.new()
+    let pos: u64 = w.begin_message(1)
+    w.int64(1, rejected.to_i64())
+    if !error_message.is_empty() {
+        w.string(2, error_message)
+    }
+    w.end_message(1, pos)
+    w.finish()
+}

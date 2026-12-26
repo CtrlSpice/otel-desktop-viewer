@@ -1,0 +1,1546 @@
+namespace otel_blood_ingest
+
+/// Failure reported when an OTLP JSON or Protobuf payload cannot be decoded.
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub message: str
+}
+
+/// Decoded trace batch paired with the number of rejected spans for OTLP partial success.
+pub linear struct DecodedTraces {
+    pub batch: redaction.UnredactedTraces
+    pub rejected: u64
+}
+
+/// Decoded log batch paired with the number of rejected log records for OTLP partial success.
+pub linear struct DecodedLogs {
+    pub batch: redaction.UnredactedLogs
+    pub rejected: u64
+}
+
+/// Decoded metric batch paired with the number of rejected data points for OTLP partial success.
+pub linear struct DecodedMetrics {
+    pub batch: redaction.UnredactedMetrics
+    pub rejected: u64
+}
+
+// --- Shared error and scalar parsing helpers ---
+
+priv fn decode_err(msg: str) -> DecodeError {
+    DecodeError { message: msg.clone() }
+}
+
+priv fn json_err(err: std.json.Bad, src: [u8]) -> DecodeError {
+    DecodeError { message: err.format_in(src) }
+}
+
+priv fn next_json_field(mut c: std.json.Cursor, src: [u8]) -> Option<std.json.Field> fails { DecodeError } {
+    c.next_field() catch { e => fail json_err(e, src) }
+}
+
+priv fn next_json_elem(mut c: std.json.Cursor, src: [u8]) -> Option<std.json.Cursor> fails { DecodeError } {
+    c.next_elem() catch { e => fail json_err(e, src) }
+}
+
+priv fn strip_utf8_bom(body: [u8]) -> [u8] {
+    if body.len >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+        body[3..body.len]
+    } else {
+        body
+    }
+}
+
+priv fn is_null(c: std.json.Cursor, src: [u8]) -> bool fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    k == std.json.Kind.Null
+}
+
+priv fn expect_object(c: std.json.Cursor, src: [u8], label: str) fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k != std.json.Kind.Object {
+        fail decode_err("expected JSON object for $label")
+    }
+}
+
+priv fn expect_array(c: std.json.Cursor, src: [u8], label: str) fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k != std.json.Kind.Array {
+        fail decode_err("expected JSON array for $label")
+    }
+}
+
+priv fn parse_json_str(c: std.json.Cursor, src: [u8], label: str) -> str fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k == std.json.Kind.Null {
+        return ""
+    }
+    if k != std.json.Kind.Str {
+        fail decode_err("expected JSON string for $label")
+    }
+    c.as_str() catch { e => fail json_err(e, src) }
+}
+
+priv fn parse_json_bool(c: std.json.Cursor, src: [u8], label: str) -> bool fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k == std.json.Kind.Null {
+        return false
+    }
+    if k != std.json.Kind.Bool {
+        fail decode_err("expected JSON boolean for $label")
+    }
+    c.as_bool() catch { e => fail json_err(e, src) }
+}
+
+priv fn parse_exact_u64_json(c: std.json.Cursor, src: [u8], label: str) -> u64 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k == std.json.Kind.Null {
+        return 0
+    }
+    let text: str = match k {
+        std.json.Kind.Str => c.as_str() catch { e => fail json_err(e, src) }
+        std.json.Kind.Number => {
+            let raw: [u8] = c.raw() catch { e => fail json_err(e, src) }
+            std.bytes.to_str(raw) catch { _ => fail decode_err("invalid number bytes for $label") }
+        }
+        _ => fail decode_err("expected integer or decimal string for $label")
+    }
+    let ts: ids.TimestampNs = ids.TimestampNs.parse_decimal(text) catch {
+        _ => fail decode_err("invalid unsigned 64-bit integer for $label")
+    }
+    ts.as_u64()
+}
+
+priv fn parse_exact_i64_json(c: std.json.Cursor, src: [u8], label: str) -> i64 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k == std.json.Kind.Null {
+        return 0
+    }
+    let text: str = match k {
+        std.json.Kind.Str => c.as_str() catch { e => fail json_err(e, src) }
+        std.json.Kind.Number => {
+            let raw: [u8] = c.raw() catch { e => fail json_err(e, src) }
+            std.bytes.to_str(raw) catch { _ => fail decode_err("invalid number bytes for $label") }
+        }
+        _ => fail decode_err("expected integer or decimal string for $label")
+    }
+    ids.parse_exact_i64(text) catch {
+        _ => fail decode_err("invalid signed 64-bit integer for $label")
+    }
+}
+
+priv fn parse_exact_u32_json(c: std.json.Cursor, src: [u8], label: str) -> u32 fails { DecodeError } {
+    let v: u64 = parse_exact_u64_json(c, src, label)?
+    if v > std.u32.MAX.to_u64() {
+        fail decode_err("unsigned 32-bit integer overflow for $label")
+    }
+    v.to_u32()
+}
+
+priv fn parse_exact_i32_json(c: std.json.Cursor, src: [u8], label: str) -> i32 fails { DecodeError } {
+    let v: i64 = parse_exact_i64_json(c, src, label)?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail decode_err("signed 32-bit integer overflow for $label")
+    }
+    v.to_i32()
+}
+
+priv fn parse_timestamp_json(c: std.json.Cursor, src: [u8], label: str) -> ids.TimestampNs fails { DecodeError } {
+    ids.TimestampNs.from_u64(parse_exact_u64_json(c, src, label)?)
+}
+
+priv fn parse_double_json(c: std.json.Cursor, src: [u8], label: str) -> f64 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    if k == std.json.Kind.Null {
+        return 0.0
+    }
+    if k == std.json.Kind.Number {
+        return c.as_f64() catch { e => fail json_err(e, src) }
+    }
+    if k == std.json.Kind.Str {
+        let s: str = c.as_str() catch { e => fail json_err(e, src) }
+        if s == "NaN" {
+            return std.f64.NAN
+        }
+        if s == "Infinity" {
+            return std.f64.INFINITY
+        }
+        if s == "-Infinity" {
+            return std.f64.NEG_INFINITY
+        }
+        let trimmed: [u8] = std.bytes.trim_ascii(s)
+        if s.len == 0 || trimmed.len != s.len {
+            fail decode_err("invalid double string for $label")
+        }
+        let v: f64 = std.num.parse_f64(s) catch {
+            _ => fail decode_err("invalid double string for $label")
+        }
+        if !std.f64.is_finite(v) {
+            fail decode_err("invalid double string for $label")
+        }
+        return v
+    }
+    fail decode_err("expected JSON number or NaN/Infinity string for $label")
+}
+
+priv fn parse_opt_double_json(c: std.json.Cursor, src: [u8], label: str) -> Option<f64> fails { DecodeError } {
+    if is_null(c, src)? {
+        .None
+    } else {
+        .Some(parse_double_json(c, src, label)?)
+    }
+}
+
+priv fn parse_u64_array_json(c: std.json.Cursor, src: [u8], label: str) -> Vec<u64> fails { DecodeError } {
+    if is_null(c, src)? {
+        return []
+    }
+    expect_array(c, src, label)?
+    let out: Vec<u64> = []
+    let cur: std.json.Cursor = c
+    while next_json_elem(mut cur, src)? is .Some(elem) {
+        out.push(parse_exact_u64_json(elem, src, label)?)
+    }
+    out
+}
+
+priv fn parse_f64_array_json(c: std.json.Cursor, src: [u8], label: str) -> Vec<f64> fails { DecodeError } {
+    if is_null(c, src)? {
+        return []
+    }
+    expect_array(c, src, label)?
+    let out: Vec<f64> = []
+    let cur: std.json.Cursor = c
+    while next_json_elem(mut cur, src)? is .Some(elem) {
+        out.push(parse_double_json(elem, src, label)?)
+    }
+    out
+}
+
+// --- OTLP proto3 enum parsers (accept integer codes and standard enum names) ---
+
+priv fn span_kind_from_name(name: str) -> i32 fails { DecodeError } {
+    match name {
+        "SPAN_KIND_UNSPECIFIED" => 0
+        "SPAN_KIND_INTERNAL" => 1
+        "SPAN_KIND_SERVER" => 2
+        "SPAN_KIND_CLIENT" => 3
+        "SPAN_KIND_PRODUCER" => 4
+        "SPAN_KIND_CONSUMER" => 5
+        _ => fail decode_err("unknown span kind enum")
+    }
+}
+
+priv fn parse_span_kind_json(c: std.json.Cursor, src: [u8]) -> i32 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    match k {
+        std.json.Kind.Null => 0
+        std.json.Kind.Number => parse_exact_i32_json(c, src, "span.kind")?
+        std.json.Kind.Str => span_kind_from_name(c.as_str() catch { e => fail json_err(e, src) })?
+        _ => fail decode_err("expected integer or enum name for span.kind")
+    }
+}
+
+priv fn status_code_from_name(name: str) -> i32 fails { DecodeError } {
+    match name {
+        "STATUS_CODE_UNSET" => 0
+        "STATUS_CODE_OK" => 1
+        "STATUS_CODE_ERROR" => 2
+        _ => fail decode_err("unknown status code enum")
+    }
+}
+
+priv fn parse_status_code_json(c: std.json.Cursor, src: [u8]) -> i32 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    match k {
+        std.json.Kind.Null => 0
+        std.json.Kind.Number => parse_exact_i32_json(c, src, "status.code")?
+        std.json.Kind.Str => status_code_from_name(c.as_str() catch { e => fail json_err(e, src) })?
+        _ => fail decode_err("expected integer or enum name for status.code")
+    }
+}
+
+priv fn severity_number_from_name(name: str) -> i32 fails { DecodeError } {
+    match name {
+        "SEVERITY_NUMBER_UNSPECIFIED" => 0
+        "SEVERITY_NUMBER_TRACE" => 1
+        "SEVERITY_NUMBER_TRACE2" => 2
+        "SEVERITY_NUMBER_TRACE3" => 3
+        "SEVERITY_NUMBER_TRACE4" => 4
+        "SEVERITY_NUMBER_DEBUG" => 5
+        "SEVERITY_NUMBER_DEBUG2" => 6
+        "SEVERITY_NUMBER_DEBUG3" => 7
+        "SEVERITY_NUMBER_DEBUG4" => 8
+        "SEVERITY_NUMBER_INFO" => 9
+        "SEVERITY_NUMBER_INFO2" => 10
+        "SEVERITY_NUMBER_INFO3" => 11
+        "SEVERITY_NUMBER_INFO4" => 12
+        "SEVERITY_NUMBER_WARN" => 13
+        "SEVERITY_NUMBER_WARN2" => 14
+        "SEVERITY_NUMBER_WARN3" => 15
+        "SEVERITY_NUMBER_WARN4" => 16
+        "SEVERITY_NUMBER_ERROR" => 17
+        "SEVERITY_NUMBER_ERROR2" => 18
+        "SEVERITY_NUMBER_ERROR3" => 19
+        "SEVERITY_NUMBER_ERROR4" => 20
+        "SEVERITY_NUMBER_FATAL" => 21
+        "SEVERITY_NUMBER_FATAL2" => 22
+        "SEVERITY_NUMBER_FATAL3" => 23
+        "SEVERITY_NUMBER_FATAL4" => 24
+        _ => fail decode_err("unknown severity number enum")
+    }
+}
+
+priv fn parse_severity_number_json(c: std.json.Cursor, src: [u8]) -> i32 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    match k {
+        std.json.Kind.Null => 0
+        std.json.Kind.Number => parse_exact_i32_json(c, src, "log.severityNumber")?
+        std.json.Kind.Str => severity_number_from_name(c.as_str() catch { e => fail json_err(e, src) })?
+        _ => fail decode_err("expected integer or enum name for log.severityNumber")
+    }
+}
+
+priv fn temporality_from_name(name: str) -> i32 fails { DecodeError } {
+    match name {
+        "AGGREGATION_TEMPORALITY_UNSPECIFIED" => 0
+        "AGGREGATION_TEMPORALITY_DELTA" => 1
+        "AGGREGATION_TEMPORALITY_CUMULATIVE" => 2
+        _ => fail decode_err("unknown aggregation temporality enum")
+    }
+}
+
+priv fn parse_temporality_json(c: std.json.Cursor, src: [u8]) -> i32 fails { DecodeError } {
+    let k: std.json.Kind = c.kind() catch { e => fail json_err(e, src) }
+    match k {
+        std.json.Kind.Null => 0
+        std.json.Kind.Number => parse_exact_i32_json(c, src, "aggregationTemporality")?
+        std.json.Kind.Str => temporality_from_name(c.as_str() catch { e => fail json_err(e, src) })?
+        _ => fail decode_err("expected integer or enum name for aggregationTemporality")
+    }
+}
+
+// --- Common OTLP JSON structures ---
+
+priv fn decode_any_value_json(c: std.json.Cursor, src: [u8]) -> redaction.RawValue fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawValue.empty()
+    }
+    expect_object(c, src, "AnyValue")?
+    let out: redaction.RawValue = redaction.RawValue.empty()
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("stringValue") || f.key_eq("string_value") {
+            if !is_null(f.value, src)? {
+                let s: str = parse_json_str(f.value, src, "AnyValue.stringValue")?
+                out = redaction.RawValue.str_owned(move s)
+            }
+        } else if f.key_eq("boolValue") || f.key_eq("bool_value") {
+            if !is_null(f.value, src)? {
+                out = redaction.RawValue.bool_val(parse_json_bool(f.value, src, "AnyValue.boolValue")?)
+            }
+        } else if f.key_eq("intValue") || f.key_eq("int_value") {
+            if !is_null(f.value, src)? {
+                out = redaction.RawValue.int_val(parse_exact_i64_json(f.value, src, "AnyValue.intValue")?)
+            }
+        } else if f.key_eq("doubleValue") || f.key_eq("double_value") {
+            if !is_null(f.value, src)? {
+                out = redaction.RawValue.double_val(parse_double_json(f.value, src, "AnyValue.doubleValue")?)
+            }
+        } else if f.key_eq("bytesValue") || f.key_eq("bytes_value") {
+            if !is_null(f.value, src)? {
+                let s: str = parse_json_str(f.value, src, "AnyValue.bytesValue")?
+                let raw_bytes: Vec<u8> = ids.decode_base64_bytes(s) catch {
+                    _ => fail decode_err("invalid base64 in AnyValue.bytesValue")
+                }
+                out = redaction.RawValue.bytes_val(move raw_bytes)
+            }
+        } else if f.key_eq("arrayValue") || f.key_eq("array_value") {
+            if !is_null(f.value, src)? {
+                out = decode_array_value_json(f.value, src)?
+            }
+        } else if f.key_eq("kvlistValue") || f.key_eq("kvlist_value") {
+            if !is_null(f.value, src)? {
+                out = decode_kvlist_value_json(f.value, src)?
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_array_value_json(c: std.json.Cursor, src: [u8]) -> redaction.RawValue fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawValue.array([])
+    }
+    expect_object(c, src, "ArrayValue")?
+    let items: Vec<redaction.RawValue> = []
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("values") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "ArrayValue.values")?
+                let arr: std.json.Cursor = f.value
+                while next_json_elem(mut arr, src)? is .Some(elem) {
+                    items.push(decode_any_value_json(elem, src)?)
+                }
+            }
+        }
+    }
+    redaction.RawValue.array(move items)
+}
+
+priv fn decode_kvlist_value_json(c: std.json.Cursor, src: [u8]) -> redaction.RawValue fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawValue.map(redaction.RawMap.empty())
+    }
+    expect_object(c, src, "KeyValueList")?
+    let map: redaction.RawMap = redaction.RawMap.empty()
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("values") {
+            map = decode_attributes_json(f.value, src, "KeyValueList.values")?
+        }
+    }
+    redaction.RawValue.map(move map)
+}
+
+priv fn decode_attributes_json(c: std.json.Cursor, src: [u8], label: str) -> redaction.RawMap fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawMap.empty()
+    }
+    expect_array(c, src, label)?
+    let b: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    let arr: std.json.Cursor = c
+    while next_json_elem(mut arr, src)? is .Some(elem) {
+        if is_null(elem, src)? {
+            continue
+        }
+        expect_object(elem, src, "KeyValue")?
+        let key: str = ""
+        let val: redaction.RawValue = redaction.RawValue.empty()
+        let kv: std.json.Cursor = elem
+        while next_json_field(mut kv, src)? is .Some(kf) {
+            if kf.key_eq("key") {
+                key = parse_json_str(kf.value, src, "KeyValue.key")?
+            } else if kf.key_eq("value") {
+                val = decode_any_value_json(kf.value, src)?
+            }
+        }
+        b.put(key, move val)
+    }
+    b.into_raw()
+}
+
+priv fn decode_resource_json(c: std.json.Cursor, src: [u8]) -> redaction.RawResource fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawResource.empty()
+    }
+    expect_object(c, src, "Resource")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "Resource.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped = parse_exact_u32_json(f.value, src, "Resource.droppedAttributesCount")?
+        }
+    }
+    redaction.RawResource.new(move attrs, dropped)
+}
+
+priv fn decode_scope_json(c: std.json.Cursor, src: [u8]) -> redaction.RawScope fails { DecodeError } {
+    if is_null(c, src)? {
+        return redaction.RawScope.empty()
+    }
+    expect_object(c, src, "InstrumentationScope")?
+    let name: str = ""
+    let version: str = ""
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("name") {
+            name = parse_json_str(f.value, src, "InstrumentationScope.name")?
+        } else if f.key_eq("version") {
+            version = parse_json_str(f.value, src, "InstrumentationScope.version")?
+        } else if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "InstrumentationScope.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped = parse_exact_u32_json(f.value, src, "InstrumentationScope.droppedAttributesCount")?
+        }
+    }
+    redaction.RawScope.new(name, version, move attrs, dropped)
+}
+
+priv fn try_parse_trace_id_str(s: str) -> (bool, Option<ids.TraceId>) {
+    let tid: ids.TraceId = ids.TraceId.from_wire_str(s) catch {
+        ids.InvalidTraceId.AllZero => return (false, .None)
+        ids.InvalidTraceId.BadLength { .. } => return (false, .None)
+        ids.InvalidTraceId.BadHex => return (false, .None)
+        ids.InvalidTraceId.BadBase64 => return (false, .None)
+        ids.InvalidTraceId.BadUuid => return (false, .None)
+    }
+    (true, .Some(tid))
+}
+
+priv fn try_parse_span_id_str(s: str) -> (bool, Option<ids.SpanId>) {
+    let sid: ids.SpanId = ids.SpanId.from_wire_str(s) catch {
+        ids.InvalidSpanId.AllZero => return (false, .None)
+        ids.InvalidSpanId.BadLength { .. } => return (false, .None)
+        ids.InvalidSpanId.BadHex => return (false, .None)
+        ids.InvalidSpanId.BadBase64 => return (false, .None)
+    }
+    (true, .Some(sid))
+}
+
+priv fn try_parse_opt_trace_id_str(s: str) -> (bool, Option<ids.TraceId>) {
+    let opt_tid: Option<ids.TraceId> = ids.TraceId.from_optional_wire_str(s) catch {
+        ids.InvalidTraceId.AllZero => return (false, .None)
+        ids.InvalidTraceId.BadLength { .. } => return (false, .None)
+        ids.InvalidTraceId.BadHex => return (false, .None)
+        ids.InvalidTraceId.BadBase64 => return (false, .None)
+        ids.InvalidTraceId.BadUuid => return (false, .None)
+    }
+    (true, opt_tid)
+}
+
+priv fn try_parse_opt_span_id_str(s: str) -> (bool, Option<ids.SpanId>) {
+    let opt_sid: Option<ids.SpanId> = ids.SpanId.from_optional_wire_str(s) catch {
+        ids.InvalidSpanId.AllZero => return (false, .None)
+        ids.InvalidSpanId.BadLength { .. } => return (false, .None)
+        ids.InvalidSpanId.BadHex => return (false, .None)
+        ids.InvalidSpanId.BadBase64 => return (false, .None)
+    }
+    (true, opt_sid)
+}
+
+priv fn parse_optional_trace_id_json(c: std.json.Cursor, src: [u8], label: str) -> Option<ids.TraceId> fails { DecodeError } {
+    let s: str = parse_json_str(c, src, label)?
+    ids.TraceId.from_optional_wire_str(s) catch {
+        _ => fail decode_err("invalid traceId for $label")
+    }
+}
+
+priv fn parse_optional_span_id_json(c: std.json.Cursor, src: [u8], label: str) -> Option<ids.SpanId> fails { DecodeError } {
+    let s: str = parse_json_str(c, src, label)?
+    ids.SpanId.from_optional_wire_str(s) catch {
+        _ => fail decode_err("invalid spanId for $label")
+    }
+}
+
+// --- Traces ---
+
+priv fn decode_span_event_json(c: std.json.Cursor, src: [u8]) -> redaction.RawEvent fails { DecodeError } {
+    expect_object(c, src, "Span.Event")?
+    let name: str = ""
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "Event.timeUnixNano")?
+        } else if f.key_eq("name") {
+            name = parse_json_str(f.value, src, "Event.name")?
+        } else if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "Event.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped = parse_exact_u32_json(f.value, src, "Event.droppedAttributesCount")?
+        }
+    }
+    let b: redaction.RawEventBuilder = redaction.RawEventBuilder.new(name, ts)
+    b.with_attributes(move attrs)
+    b.set_dropped_attributes_count(dropped)
+    b.build()
+}
+
+priv fn decode_span_link_json(c: std.json.Cursor, src: [u8]) -> redaction.RawLink fails { DecodeError } {
+    expect_object(c, src, "Span.Link")?
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let trace_state: str = ""
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped: u32 = 0
+    let flags: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("traceId") || f.key_eq("trace_id") {
+            trace_id = parse_optional_trace_id_json(f.value, src, "Link.traceId")?
+        } else if f.key_eq("spanId") || f.key_eq("span_id") {
+            span_id = parse_optional_span_id_json(f.value, src, "Link.spanId")?
+        } else if f.key_eq("traceState") || f.key_eq("trace_state") {
+            trace_state = parse_json_str(f.value, src, "Link.traceState")?
+        } else if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "Link.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped = parse_exact_u32_json(f.value, src, "Link.droppedAttributesCount")?
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "Link.flags")?
+        }
+    }
+    let b: redaction.RawLinkBuilder = redaction.RawLinkBuilder.new(trace_id, span_id)
+    b.set_trace_state(trace_state)
+    b.with_attributes(move attrs)
+    b.set_dropped_attributes_count(dropped)
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_span_json(c: std.json.Cursor, src: [u8]) -> Option<redaction.RawSpan> fails { DecodeError } {
+    expect_object(c, src, "Span")?
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let parent_span_id: Option<ids.SpanId> = .None
+    let trace_state: str = ""
+    let name: str = ""
+    let kind: i32 = 0
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let end_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped_attrs: u32 = 0
+    let events: Vec<redaction.RawEvent> = []
+    let dropped_events: u32 = 0
+    let links: Vec<redaction.RawLink> = []
+    let dropped_links: u32 = 0
+    let status_code: i32 = 0
+    let status_message: str = ""
+    let flags: u32 = 0
+    let invalid_id: bool = false
+
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("traceId") || f.key_eq("trace_id") {
+            let s: str = parse_json_str(f.value, src, "Span.traceId")?
+            let (ok, opt_tid): (bool, Option<ids.TraceId>) = try_parse_trace_id_str(s)
+            if ok {
+                trace_id = opt_tid
+            } else {
+                invalid_id = true
+            }
+        } else if f.key_eq("spanId") || f.key_eq("span_id") {
+            let s: str = parse_json_str(f.value, src, "Span.spanId")?
+            let (ok, opt_sid): (bool, Option<ids.SpanId>) = try_parse_span_id_str(s)
+            if ok {
+                span_id = opt_sid
+            } else {
+                invalid_id = true
+            }
+        } else if f.key_eq("parentSpanId") || f.key_eq("parent_span_id") {
+            let s: str = parse_json_str(f.value, src, "Span.parentSpanId")?
+            let (ok, opt_pid): (bool, Option<ids.SpanId>) = try_parse_opt_span_id_str(s)
+            if ok {
+                parent_span_id = opt_pid
+            } else {
+                invalid_id = true
+            }
+        } else if f.key_eq("traceState") || f.key_eq("trace_state") {
+            trace_state = parse_json_str(f.value, src, "Span.traceState")?
+        } else if f.key_eq("name") {
+            name = parse_json_str(f.value, src, "Span.name")?
+        } else if f.key_eq("kind") {
+            kind = parse_span_kind_json(f.value, src)?
+        } else if f.key_eq("startTimeUnixNano") || f.key_eq("start_time_unix_nano") {
+            start_ts = parse_timestamp_json(f.value, src, "Span.startTimeUnixNano")?
+        } else if f.key_eq("endTimeUnixNano") || f.key_eq("end_time_unix_nano") {
+            end_ts = parse_timestamp_json(f.value, src, "Span.endTimeUnixNano")?
+        } else if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "Span.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped_attrs = parse_exact_u32_json(f.value, src, "Span.droppedAttributesCount")?
+        } else if f.key_eq("events") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "Span.events")?
+                let arr: std.json.Cursor = f.value
+                while next_json_elem(mut arr, src)? is .Some(ev_cur) {
+                    events.push(decode_span_event_json(ev_cur, src)?)
+                }
+            }
+        } else if f.key_eq("droppedEventsCount") || f.key_eq("dropped_events_count") {
+            dropped_events = parse_exact_u32_json(f.value, src, "Span.droppedEventsCount")?
+        } else if f.key_eq("links") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "Span.links")?
+                let arr: std.json.Cursor = f.value
+                while next_json_elem(mut arr, src)? is .Some(lk_cur) {
+                    links.push(decode_span_link_json(lk_cur, src)?)
+                }
+            }
+        } else if f.key_eq("droppedLinksCount") || f.key_eq("dropped_links_count") {
+            dropped_links = parse_exact_u32_json(f.value, src, "Span.droppedLinksCount")?
+        } else if f.key_eq("status") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "Span.status")?
+                let st: std.json.Cursor = f.value
+                while next_json_field(mut st, src)? is .Some(sf) {
+                    if sf.key_eq("code") {
+                        status_code = parse_status_code_json(sf.value, src)?
+                    } else if sf.key_eq("message") {
+                        status_message = parse_json_str(sf.value, src, "Status.message")?
+                    }
+                }
+            }
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "Span.flags")?
+        }
+    }
+
+    if invalid_id || !(trace_id is .Some(_)) || !(span_id is .Some(_)) {
+        return .None
+    }
+
+    let b: redaction.RawSpanBuilder = redaction.RawSpanBuilder.new(name)
+    b.set_trace_id(trace_id)
+    b.set_span_id(span_id)
+    b.set_parent_span_id(parent_span_id)
+    b.set_trace_state(trace_state)
+    b.set_kind(kind)
+    b.set_times(start_ts, end_ts)
+    b.with_attributes(move attrs)
+    b.set_dropped_attributes_count(dropped_attrs)
+    events.drain_with(|move ev: redaction.RawEvent| {
+        b.push_event(move ev)
+    })
+    b.set_dropped_events_count(dropped_events)
+    links.drain_with(|move lk: redaction.RawLink| {
+        b.push_link(move lk)
+    })
+    b.set_dropped_links_count(dropped_links)
+    b.set_status(status_code, status_message)
+    b.set_flags(flags)
+    .Some(b.build())
+}
+
+priv fn decode_scope_spans_json(
+    c: std.json.Cursor,
+    src: [u8],
+    mut rejected: u64,
+) -> redaction.RawScopeSpans fails { DecodeError } {
+    expect_object(c, src, "ScopeSpans")?
+    let scope: redaction.RawScope = redaction.RawScope.empty()
+    let schema_url: str = ""
+    let spans: Vec<redaction.RawSpan> = []
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("scope") {
+            scope = decode_scope_json(f.value, src)?
+        } else if f.key_eq("schemaUrl") || f.key_eq("schema_url") {
+            schema_url = parse_json_str(f.value, src, "ScopeSpans.schemaUrl")?
+        } else if f.key_eq("spans") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "ScopeSpans.spans")?
+                let arr: std.json.Cursor = f.value
+                while next_json_elem(mut arr, src)? is .Some(sp_cur) {
+                    if is_null(sp_cur, src)? {
+                        rejected += 1
+                    } else {
+                        match decode_span_json(sp_cur, src)? {
+                            .Some(sp) => spans.push(move sp)
+                            .None => rejected += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let b: redaction.RawScopeSpansBuilder = redaction.RawScopeSpansBuilder.new(move scope, schema_url)
+    spans.drain_with(|move sp: redaction.RawSpan| {
+        b.push_span(move sp)
+    })
+    b.build()
+}
+
+/// Decodes an OTLP/HTTP JSON v1 ExportTraceServiceRequest into a linear unredacted batch.
+pub fn decode_traces_json(body: [u8]) -> DecodedTraces fails { DecodeError } {
+    let src: [u8] = strip_utf8_bom(body)
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    expect_object(root, src, "ExportTraceServiceRequest")?
+    let batch: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    let rejected: u64 = 0
+    while next_json_field(mut root, src)? is .Some(f) {
+        if f.key_eq("resourceSpans") || f.key_eq("resource_spans") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "resourceSpans")?
+                let rs_arr: std.json.Cursor = f.value
+                while next_json_elem(mut rs_arr, src)? is .Some(rs_cur) {
+                    if is_null(rs_cur, src)? {
+                        continue
+                    }
+                    expect_object(rs_cur, src, "ResourceSpans")?
+                    let resource: redaction.RawResource = redaction.RawResource.empty()
+                    let rs_schema: str = ""
+                    let scope_spans: Vec<redaction.RawScopeSpans> = []
+                    let rs_obj: std.json.Cursor = rs_cur
+                    while next_json_field(mut rs_obj, src)? is .Some(rf) {
+                        if rf.key_eq("resource") {
+                            resource = decode_resource_json(rf.value, src)?
+                        } else if rf.key_eq("schemaUrl") || rf.key_eq("schema_url") {
+                            rs_schema = parse_json_str(rf.value, src, "ResourceSpans.schemaUrl")?
+                        } else if rf.key_eq("scopeSpans") || rf.key_eq("scope_spans") {
+                            if !is_null(rf.value, src)? {
+                                expect_array(rf.value, src, "scopeSpans")?
+                                let ss_arr: std.json.Cursor = rf.value
+                                while next_json_elem(mut ss_arr, src)? is .Some(ss_cur) {
+                                    if is_null(ss_cur, src)? {
+                                        continue
+                                    }
+                                    scope_spans.push(decode_scope_spans_json(ss_cur, src, mut rejected)?)
+                                }
+                            }
+                        }
+                    }
+                    let rs_b: redaction.RawResourceSpansBuilder = redaction.RawResourceSpansBuilder.new(
+                        move resource,
+                        rs_schema,
+                    )
+                    scope_spans.drain_with(|move ss: redaction.RawScopeSpans| {
+                        rs_b.push_scope_spans(move ss)
+                    })
+                    batch.push_resource_spans(rs_b.build())
+                }
+            }
+        }
+    }
+    if !root.at_end() {
+        fail decode_err("trailing content after JSON object")
+    }
+    DecodedTraces { batch: batch.build(), rejected }
+}
+
+// --- Logs ---
+
+priv fn decode_log_record_json(c: std.json.Cursor, src: [u8]) -> Option<redaction.RawLogRecord> fails { DecodeError } {
+    expect_object(c, src, "LogRecord")?
+    let time_ns: ids.TimestampNs = ids.TimestampNs.zero()
+    let observed_ns: ids.TimestampNs = ids.TimestampNs.zero()
+    let severity_number: i32 = 0
+    let severity_text: str = ""
+    let body: redaction.RawValue = redaction.RawValue.empty()
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let dropped_attrs: u32 = 0
+    let flags: u32 = 0
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let event_name: str = ""
+    let invalid_id: bool = false
+
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            time_ns = parse_timestamp_json(f.value, src, "LogRecord.timeUnixNano")?
+        } else if f.key_eq("observedTimeUnixNano") || f.key_eq("observed_time_unix_nano") {
+            observed_ns = parse_timestamp_json(f.value, src, "LogRecord.observedTimeUnixNano")?
+        } else if f.key_eq("severityNumber") || f.key_eq("severity_number") {
+            severity_number = parse_severity_number_json(f.value, src)?
+        } else if f.key_eq("severityText") || f.key_eq("severity_text") {
+            severity_text = parse_json_str(f.value, src, "LogRecord.severityText")?
+        } else if f.key_eq("body") {
+            body = decode_any_value_json(f.value, src)?
+        } else if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "LogRecord.attributes")?
+        } else if f.key_eq("droppedAttributesCount") || f.key_eq("dropped_attributes_count") {
+            dropped_attrs = parse_exact_u32_json(f.value, src, "LogRecord.droppedAttributesCount")?
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "LogRecord.flags")?
+        } else if f.key_eq("traceId") || f.key_eq("trace_id") {
+            let s: str = parse_json_str(f.value, src, "LogRecord.traceId")?
+            let (ok, opt_tid): (bool, Option<ids.TraceId>) = try_parse_opt_trace_id_str(s)
+            if ok {
+                trace_id = opt_tid
+            } else {
+                invalid_id = true
+            }
+        } else if f.key_eq("spanId") || f.key_eq("span_id") {
+            let s: str = parse_json_str(f.value, src, "LogRecord.spanId")?
+            let (ok, opt_sid): (bool, Option<ids.SpanId>) = try_parse_opt_span_id_str(s)
+            if ok {
+                span_id = opt_sid
+            } else {
+                invalid_id = true
+            }
+        } else if f.key_eq("eventName") || f.key_eq("event_name") {
+            event_name = parse_json_str(f.value, src, "LogRecord.eventName")?
+        }
+    }
+
+    if invalid_id {
+        return .None
+    }
+
+    let b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    b.set_time(time_ns)
+    b.set_observed_time(observed_ns)
+    b.set_severity(severity_number, severity_text)
+    b.set_body(move body)
+    b.with_attributes(move attrs)
+    b.set_dropped_attributes_count(dropped_attrs)
+    b.set_flags(flags)
+    b.set_trace_context(trace_id, span_id)
+    b.set_event_name(event_name)
+    .Some(b.build())
+}
+
+/// Decodes an OTLP/HTTP JSON v1 ExportLogsServiceRequest into a linear unredacted batch.
+pub fn decode_logs_json(body: [u8]) -> DecodedLogs fails { DecodeError } {
+    let src: [u8] = strip_utf8_bom(body)
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    expect_object(root, src, "ExportLogsServiceRequest")?
+    let batch: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    let rejected: u64 = 0
+    while next_json_field(mut root, src)? is .Some(f) {
+        if f.key_eq("resourceLogs") || f.key_eq("resource_logs") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "resourceLogs")?
+                let rl_arr: std.json.Cursor = f.value
+                while next_json_elem(mut rl_arr, src)? is .Some(rl_cur) {
+                    if is_null(rl_cur, src)? {
+                        continue
+                    }
+                    expect_object(rl_cur, src, "ResourceLogs")?
+                    let resource: redaction.RawResource = redaction.RawResource.empty()
+                    let rl_schema: str = ""
+                    let scope_logs: Vec<redaction.RawScopeLogs> = []
+                    let rl_obj: std.json.Cursor = rl_cur
+                    while next_json_field(mut rl_obj, src)? is .Some(rf) {
+                        if rf.key_eq("resource") {
+                            resource = decode_resource_json(rf.value, src)?
+                        } else if rf.key_eq("schemaUrl") || rf.key_eq("schema_url") {
+                            rl_schema = parse_json_str(rf.value, src, "ResourceLogs.schemaUrl")?
+                        } else if rf.key_eq("scopeLogs") || rf.key_eq("scope_logs") {
+                            if !is_null(rf.value, src)? {
+                                expect_array(rf.value, src, "scopeLogs")?
+                                let sl_arr: std.json.Cursor = rf.value
+                                while next_json_elem(mut sl_arr, src)? is .Some(sl_cur) {
+                                    if is_null(sl_cur, src)? {
+                                        continue
+                                    }
+                                    expect_object(sl_cur, src, "ScopeLogs")?
+                                    let scope: redaction.RawScope = redaction.RawScope.empty()
+                                    let sl_schema: str = ""
+                                    let lrs: Vec<redaction.RawLogRecord> = []
+                                    let sl_obj: std.json.Cursor = sl_cur
+                                    while next_json_field(mut sl_obj, src)? is .Some(sf) {
+                                        if sf.key_eq("scope") {
+                                            scope = decode_scope_json(sf.value, src)?
+                                        } else if sf.key_eq("schemaUrl") || sf.key_eq("schema_url") {
+                                            sl_schema = parse_json_str(sf.value, src, "ScopeLogs.schemaUrl")?
+                                        } else if sf.key_eq("logRecords") || sf.key_eq("log_records") {
+                                            if !is_null(sf.value, src)? {
+                                                expect_array(sf.value, src, "logRecords")?
+                                                let lr_arr: std.json.Cursor = sf.value
+                                                while next_json_elem(mut lr_arr, src)? is .Some(lr_cur) {
+                                                    if is_null(lr_cur, src)? {
+                                                        rejected += 1
+                                                    } else {
+                                                        match decode_log_record_json(lr_cur, src)? {
+                                                            .Some(lr) => lrs.push(move lr)
+                                                            .None => rejected += 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(
+                                        move scope,
+                                        sl_schema,
+                                    )
+                                    lrs.drain_with(|move lr: redaction.RawLogRecord| {
+                                        sl_b.push_log_record(move lr)
+                                    })
+                                    scope_logs.push(sl_b.build())
+                                }
+                            }
+                        }
+                    }
+                    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(
+                        move resource,
+                        rl_schema,
+                    )
+                    scope_logs.drain_with(|move sl: redaction.RawScopeLogs| {
+                        rl_b.push_scope_logs(move sl)
+                    })
+                    batch.push_resource_logs(rl_b.build())
+                }
+            }
+        }
+    }
+    if !root.at_end() {
+        fail decode_err("trailing content after JSON object")
+    }
+    DecodedLogs { batch: batch.build(), rejected }
+}
+
+// --- Metrics ---
+
+priv fn decode_exemplar_json(c: std.json.Cursor, src: [u8]) -> redaction.RawExemplar fails { DecodeError } {
+    expect_object(c, src, "Exemplar")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let value: redaction.NumberValue = redaction.NumberValue.Empty
+    let trace_id: Option<ids.TraceId> = .None
+    let span_id: Option<ids.SpanId> = .None
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("filteredAttributes") || f.key_eq("filtered_attributes") {
+            attrs = decode_attributes_json(f.value, src, "Exemplar.filteredAttributes")?
+        } else if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "Exemplar.timeUnixNano")?
+        } else if f.key_eq("asDouble") || f.key_eq("as_double") {
+            if !is_null(f.value, src)? {
+                value = redaction.NumberValue.Double(parse_double_json(f.value, src, "Exemplar.asDouble")?)
+            }
+        } else if f.key_eq("asInt") || f.key_eq("as_int") {
+            if !is_null(f.value, src)? {
+                value = redaction.NumberValue.Int(parse_exact_i64_json(f.value, src, "Exemplar.asInt")?)
+            }
+        } else if f.key_eq("traceId") || f.key_eq("trace_id") {
+            trace_id = parse_optional_trace_id_json(f.value, src, "Exemplar.traceId")?
+        } else if f.key_eq("spanId") || f.key_eq("span_id") {
+            span_id = parse_optional_span_id_json(f.value, src, "Exemplar.spanId")?
+        }
+    }
+    let b: redaction.RawExemplarBuilder = redaction.RawExemplarBuilder.new(ts, value)
+    b.with_filtered_attributes(move attrs)
+    b.set_trace_context(trace_id, span_id)
+    b.build()
+}
+
+priv fn decode_exemplars_json(c: std.json.Cursor, src: [u8]) -> Vec<redaction.RawExemplar> fails { DecodeError } {
+    if is_null(c, src)? {
+        return []
+    }
+    expect_array(c, src, "exemplars")?
+    let out: Vec<redaction.RawExemplar> = []
+    let arr: std.json.Cursor = c
+    while next_json_elem(mut arr, src)? is .Some(elem) {
+        if !is_null(elem, src)? {
+            out.push(decode_exemplar_json(elem, src)?)
+        }
+    }
+    out
+}
+
+priv fn decode_number_point_json(c: std.json.Cursor, src: [u8]) -> redaction.RawNumberPoint fails { DecodeError } {
+    expect_object(c, src, "NumberDataPoint")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let value: redaction.NumberValue = redaction.NumberValue.Empty
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "NumberDataPoint.attributes")?
+        } else if f.key_eq("startTimeUnixNano") || f.key_eq("start_time_unix_nano") {
+            start_ts = parse_timestamp_json(f.value, src, "NumberDataPoint.startTimeUnixNano")?
+        } else if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "NumberDataPoint.timeUnixNano")?
+        } else if f.key_eq("asDouble") || f.key_eq("as_double") {
+            if !is_null(f.value, src)? {
+                value = redaction.NumberValue.Double(parse_double_json(f.value, src, "NumberDataPoint.asDouble")?)
+            }
+        } else if f.key_eq("asInt") || f.key_eq("as_int") {
+            if !is_null(f.value, src)? {
+                value = redaction.NumberValue.Int(parse_exact_i64_json(f.value, src, "NumberDataPoint.asInt")?)
+            }
+        } else if f.key_eq("exemplars") {
+            exemplars = decode_exemplars_json(f.value, src)?
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "NumberDataPoint.flags")?
+        }
+    }
+    let b: redaction.RawNumberPointBuilder = redaction.RawNumberPointBuilder.new(ts, value)
+    b.set_start_time(start_ts)
+    b.with_attributes(move attrs)
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_number_points_json(c: std.json.Cursor, src: [u8]) -> Vec<redaction.RawNumberPoint> fails { DecodeError } {
+    if is_null(c, src)? {
+        return []
+    }
+    expect_array(c, src, "dataPoints")?
+    let out: Vec<redaction.RawNumberPoint> = []
+    let arr: std.json.Cursor = c
+    while next_json_elem(mut arr, src)? is .Some(elem) {
+        if !is_null(elem, src)? {
+            out.push(decode_number_point_json(elem, src)?)
+        }
+    }
+    out
+}
+
+priv fn decode_histogram_point_json(c: std.json.Cursor, src: [u8]) -> redaction.RawHistogramPoint fails { DecodeError } {
+    expect_object(c, src, "HistogramDataPoint")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: Option<f64> = .None
+    let bucket_counts: Vec<u64> = []
+    let explicit_bounds: Vec<f64> = []
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "HistogramDataPoint.attributes")?
+        } else if f.key_eq("startTimeUnixNano") || f.key_eq("start_time_unix_nano") {
+            start_ts = parse_timestamp_json(f.value, src, "HistogramDataPoint.startTimeUnixNano")?
+        } else if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "HistogramDataPoint.timeUnixNano")?
+        } else if f.key_eq("count") {
+            count = parse_exact_u64_json(f.value, src, "HistogramDataPoint.count")?
+        } else if f.key_eq("sum") {
+            sum = parse_opt_double_json(f.value, src, "HistogramDataPoint.sum")?
+        } else if f.key_eq("bucketCounts") || f.key_eq("bucket_counts") {
+            bucket_counts = parse_u64_array_json(f.value, src, "HistogramDataPoint.bucketCounts")?
+        } else if f.key_eq("explicitBounds") || f.key_eq("explicit_bounds") {
+            explicit_bounds = parse_f64_array_json(f.value, src, "HistogramDataPoint.explicitBounds")?
+        } else if f.key_eq("min") {
+            min_val = parse_opt_double_json(f.value, src, "HistogramDataPoint.min")?
+        } else if f.key_eq("max") {
+            max_val = parse_opt_double_json(f.value, src, "HistogramDataPoint.max")?
+        } else if f.key_eq("exemplars") {
+            exemplars = decode_exemplars_json(f.value, src)?
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "HistogramDataPoint.flags")?
+        }
+    }
+    let b: redaction.RawHistogramPointBuilder = redaction.RawHistogramPointBuilder.new(ts, count)
+    b.set_start_time(start_ts)
+    b.set_sum(sum)
+    b.set_buckets(move bucket_counts, move explicit_bounds)
+    b.set_min_max(min_val, max_val)
+    b.with_attributes(move attrs)
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_exp_buckets_json(c: std.json.Cursor, src: [u8]) -> (i32, Vec<u64>) fails { DecodeError } {
+    if is_null(c, src)? {
+        return (0, [])
+    }
+    expect_object(c, src, "ExponentialHistogramDataPoint.Buckets")?
+    let offset: i32 = 0
+    let counts: Vec<u64> = []
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("offset") {
+            offset = parse_exact_i32_json(f.value, src, "Buckets.offset")?
+        } else if f.key_eq("bucketCounts") || f.key_eq("bucket_counts") {
+            counts = parse_u64_array_json(f.value, src, "Buckets.bucketCounts")?
+        }
+    }
+    (offset, move counts)
+}
+
+priv fn decode_exp_histogram_point_json(
+    c: std.json.Cursor,
+    src: [u8],
+) -> redaction.RawExpHistogramPoint fails { DecodeError } {
+    expect_object(c, src, "ExponentialHistogramDataPoint")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: Option<f64> = .None
+    let scale: i32 = 0
+    let zero_count: u64 = 0
+    let zero_threshold: f64 = 0.0
+    let pos_offset: i32 = 0
+    let pos_counts: Vec<u64> = []
+    let neg_offset: i32 = 0
+    let neg_counts: Vec<u64> = []
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let exemplars: Vec<redaction.RawExemplar> = []
+    let flags: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "ExponentialHistogramDataPoint.attributes")?
+        } else if f.key_eq("startTimeUnixNano") || f.key_eq("start_time_unix_nano") {
+            start_ts = parse_timestamp_json(f.value, src, "ExponentialHistogramDataPoint.startTimeUnixNano")?
+        } else if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "ExponentialHistogramDataPoint.timeUnixNano")?
+        } else if f.key_eq("count") {
+            count = parse_exact_u64_json(f.value, src, "ExponentialHistogramDataPoint.count")?
+        } else if f.key_eq("sum") {
+            sum = parse_opt_double_json(f.value, src, "ExponentialHistogramDataPoint.sum")?
+        } else if f.key_eq("scale") {
+            scale = parse_exact_i32_json(f.value, src, "ExponentialHistogramDataPoint.scale")?
+        } else if f.key_eq("zeroCount") || f.key_eq("zero_count") {
+            zero_count = parse_exact_u64_json(f.value, src, "ExponentialHistogramDataPoint.zeroCount")?
+        } else if f.key_eq("zeroThreshold") || f.key_eq("zero_threshold") {
+            zero_threshold = parse_double_json(f.value, src, "ExponentialHistogramDataPoint.zeroThreshold")?
+        } else if f.key_eq("positive") {
+            let (off, cnts): (i32, Vec<u64>) = decode_exp_buckets_json(f.value, src)?
+            pos_offset = off
+            pos_counts = move cnts
+        } else if f.key_eq("negative") {
+            let (off, cnts): (i32, Vec<u64>) = decode_exp_buckets_json(f.value, src)?
+            neg_offset = off
+            neg_counts = move cnts
+        } else if f.key_eq("min") {
+            min_val = parse_opt_double_json(f.value, src, "ExponentialHistogramDataPoint.min")?
+        } else if f.key_eq("max") {
+            max_val = parse_opt_double_json(f.value, src, "ExponentialHistogramDataPoint.max")?
+        } else if f.key_eq("exemplars") {
+            exemplars = decode_exemplars_json(f.value, src)?
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "ExponentialHistogramDataPoint.flags")?
+        }
+    }
+    let b: redaction.RawExpHistogramPointBuilder = redaction.RawExpHistogramPointBuilder.new(
+        ts,
+        count,
+        scale,
+    )
+    b.set_start_time(start_ts)
+    b.set_sum(sum)
+    b.set_zero(zero_count, zero_threshold)
+    b.set_positive(pos_offset, move pos_counts)
+    b.set_negative(neg_offset, move neg_counts)
+    b.set_min_max(min_val, max_val)
+    b.with_attributes(move attrs)
+    exemplars.drain_with(|move ex: redaction.RawExemplar| {
+        b.push_exemplar(move ex)
+    })
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_summary_point_json(c: std.json.Cursor, src: [u8]) -> redaction.RawSummaryPoint fails { DecodeError } {
+    expect_object(c, src, "SummaryDataPoint")?
+    let attrs: redaction.RawMap = redaction.RawMap.empty()
+    let start_ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let ts: ids.TimestampNs = ids.TimestampNs.zero()
+    let count: u64 = 0
+    let sum: f64 = 0.0
+    let quantiles: Vec<redaction.QuantileValue> = []
+    let flags: u32 = 0
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("attributes") {
+            attrs = decode_attributes_json(f.value, src, "SummaryDataPoint.attributes")?
+        } else if f.key_eq("startTimeUnixNano") || f.key_eq("start_time_unix_nano") {
+            start_ts = parse_timestamp_json(f.value, src, "SummaryDataPoint.startTimeUnixNano")?
+        } else if f.key_eq("timeUnixNano") || f.key_eq("time_unix_nano") {
+            ts = parse_timestamp_json(f.value, src, "SummaryDataPoint.timeUnixNano")?
+        } else if f.key_eq("count") {
+            count = parse_exact_u64_json(f.value, src, "SummaryDataPoint.count")?
+        } else if f.key_eq("sum") {
+            sum = parse_double_json(f.value, src, "SummaryDataPoint.sum")?
+        } else if f.key_eq("quantileValues") || f.key_eq("quantile_values") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "SummaryDataPoint.quantileValues")?
+                let q_arr: std.json.Cursor = f.value
+                while next_json_elem(mut q_arr, src)? is .Some(q_cur) {
+                    if is_null(q_cur, src)? {
+                        continue
+                    }
+                    expect_object(q_cur, src, "ValueAtQuantile")?
+                    let qv: f64 = 0.0
+                    let vv: f64 = 0.0
+                    let q_obj: std.json.Cursor = q_cur
+                    while next_json_field(mut q_obj, src)? is .Some(qf) {
+                        if qf.key_eq("quantile") {
+                            qv = parse_double_json(qf.value, src, "ValueAtQuantile.quantile")?
+                        } else if qf.key_eq("value") {
+                            vv = parse_double_json(qf.value, src, "ValueAtQuantile.value")?
+                        }
+                    }
+                    quantiles.push(redaction.QuantileValue.new(qv, vv))
+                }
+            }
+        } else if f.key_eq("flags") {
+            flags = parse_exact_u32_json(f.value, src, "SummaryDataPoint.flags")?
+        }
+    }
+    let b: redaction.RawSummaryPointBuilder = redaction.RawSummaryPointBuilder.new(ts, count, sum)
+    b.set_start_time(start_ts)
+    b.with_attributes(move attrs)
+    for q in quantiles {
+        b.push_quantile(q)
+    }
+    b.set_flags(flags)
+    b.build()
+}
+
+priv fn decode_metric_json(c: std.json.Cursor, src: [u8]) -> Option<redaction.RawMetric> fails { DecodeError } {
+    expect_object(c, src, "Metric")?
+    let name: str = ""
+    let description: str = ""
+    let unit: str = ""
+    let metadata: redaction.RawMap = redaction.RawMap.empty()
+    let kind_tag: u8 = 0
+    let temporality: i32 = 0
+    let is_monotonic: bool = false
+    let num_pts: Vec<redaction.RawNumberPoint> = []
+    let hist_pts: Vec<redaction.RawHistogramPoint> = []
+    let exp_pts: Vec<redaction.RawExpHistogramPoint> = []
+    let sum_pts: Vec<redaction.RawSummaryPoint> = []
+
+    let cur: std.json.Cursor = c
+    while next_json_field(mut cur, src)? is .Some(f) {
+        if f.key_eq("name") {
+            name = parse_json_str(f.value, src, "Metric.name")?
+        } else if f.key_eq("description") {
+            description = parse_json_str(f.value, src, "Metric.description")?
+        } else if f.key_eq("unit") {
+            unit = parse_json_str(f.value, src, "Metric.unit")?
+        } else if f.key_eq("metadata") {
+            metadata = decode_attributes_json(f.value, src, "Metric.metadata")?
+        } else if f.key_eq("gauge") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "Gauge")?
+                kind_tag = 1
+                num_pts = []
+                let g: std.json.Cursor = f.value
+                while next_json_field(mut g, src)? is .Some(gf) {
+                    if gf.key_eq("dataPoints") || gf.key_eq("data_points") {
+                        num_pts = decode_number_points_json(gf.value, src)?
+                    }
+                }
+            }
+        } else if f.key_eq("sum") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "Sum")?
+                kind_tag = 2
+                num_pts = []
+                temporality = 0
+                is_monotonic = false
+                let s_cur: std.json.Cursor = f.value
+                while next_json_field(mut s_cur, src)? is .Some(sf) {
+                    if sf.key_eq("dataPoints") || sf.key_eq("data_points") {
+                        num_pts = decode_number_points_json(sf.value, src)?
+                    } else if sf.key_eq("aggregationTemporality") || sf.key_eq("aggregation_temporality") {
+                        temporality = parse_temporality_json(sf.value, src)?
+                    } else if sf.key_eq("isMonotonic") || sf.key_eq("is_monotonic") {
+                        is_monotonic = parse_json_bool(sf.value, src, "Sum.isMonotonic")?
+                    }
+                }
+            }
+        } else if f.key_eq("histogram") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "Histogram")?
+                kind_tag = 3
+                hist_pts = []
+                temporality = 0
+                let h_cur: std.json.Cursor = f.value
+                while next_json_field(mut h_cur, src)? is .Some(hf) {
+                    if hf.key_eq("dataPoints") || hf.key_eq("data_points") {
+                        if !is_null(hf.value, src)? {
+                            expect_array(hf.value, src, "Histogram.dataPoints")?
+                            let arr: std.json.Cursor = hf.value
+                            while next_json_elem(mut arr, src)? is .Some(dp_cur) {
+                                if !is_null(dp_cur, src)? {
+                                    hist_pts.push(decode_histogram_point_json(dp_cur, src)?)
+                                }
+                            }
+                        }
+                    } else if hf.key_eq("aggregationTemporality") || hf.key_eq("aggregation_temporality") {
+                        temporality = parse_temporality_json(hf.value, src)?
+                    }
+                }
+            }
+        } else if f.key_eq("exponentialHistogram") || f.key_eq("exponential_histogram") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "ExponentialHistogram")?
+                kind_tag = 4
+                exp_pts = []
+                temporality = 0
+                let eh_cur: std.json.Cursor = f.value
+                while next_json_field(mut eh_cur, src)? is .Some(ehf) {
+                    if ehf.key_eq("dataPoints") || ehf.key_eq("data_points") {
+                        if !is_null(ehf.value, src)? {
+                            expect_array(ehf.value, src, "ExponentialHistogram.dataPoints")?
+                            let arr: std.json.Cursor = ehf.value
+                            while next_json_elem(mut arr, src)? is .Some(dp_cur) {
+                                if !is_null(dp_cur, src)? {
+                                    exp_pts.push(decode_exp_histogram_point_json(dp_cur, src)?)
+                                }
+                            }
+                        }
+                    } else if ehf.key_eq("aggregationTemporality") || ehf.key_eq("aggregation_temporality") {
+                        temporality = parse_temporality_json(ehf.value, src)?
+                    }
+                }
+            }
+        } else if f.key_eq("summary") {
+            if !is_null(f.value, src)? {
+                expect_object(f.value, src, "Summary")?
+                kind_tag = 5
+                sum_pts = []
+                let sm_cur: std.json.Cursor = f.value
+                while next_json_field(mut sm_cur, src)? is .Some(smf) {
+                    if smf.key_eq("dataPoints") || smf.key_eq("data_points") {
+                        if !is_null(smf.value, src)? {
+                            expect_array(smf.value, src, "Summary.dataPoints")?
+                            let arr: std.json.Cursor = smf.value
+                            while next_json_elem(mut arr, src)? is .Some(dp_cur) {
+                                if !is_null(dp_cur, src)? {
+                                    sum_pts.push(decode_summary_point_json(dp_cur, src)?)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if kind_tag == 0 {
+        return .None
+    }
+    let mb: redaction.RawMetricBuilder = redaction.RawMetricBuilder.new(name, description, unit)
+    mb.with_metadata(move metadata)
+    let metric: redaction.RawMetric = match kind_tag {
+        1 => mb.build_gauge(move num_pts)
+        2 => mb.build_sum(move num_pts, temporality, is_monotonic)
+        3 => mb.build_histogram(move hist_pts, temporality)
+        4 => mb.build_exponential_histogram(move exp_pts, temporality)
+        _ => mb.build_summary(move sum_pts)
+    }
+    .Some(move metric)
+}
+
+/// Decodes an OTLP/HTTP JSON v1 ExportMetricsServiceRequest into a linear unredacted batch.
+pub fn decode_metrics_json(body: [u8]) -> DecodedMetrics fails { DecodeError } {
+    let src: [u8] = strip_utf8_bom(body)
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    expect_object(root, src, "ExportMetricsServiceRequest")?
+    let batch: redaction.MetricBatchBuilder = redaction.MetricBatchBuilder.new()
+    while next_json_field(mut root, src)? is .Some(f) {
+        if f.key_eq("resourceMetrics") || f.key_eq("resource_metrics") {
+            if !is_null(f.value, src)? {
+                expect_array(f.value, src, "resourceMetrics")?
+                let rm_arr: std.json.Cursor = f.value
+                while next_json_elem(mut rm_arr, src)? is .Some(rm_cur) {
+                    if is_null(rm_cur, src)? {
+                        continue
+                    }
+                    expect_object(rm_cur, src, "ResourceMetrics")?
+                    let resource: redaction.RawResource = redaction.RawResource.empty()
+                    let rm_schema: str = ""
+                    let scope_metrics: Vec<redaction.RawScopeMetrics> = []
+                    let rm_obj: std.json.Cursor = rm_cur
+                    while next_json_field(mut rm_obj, src)? is .Some(rf) {
+                        if rf.key_eq("resource") {
+                            resource = decode_resource_json(rf.value, src)?
+                        } else if rf.key_eq("schemaUrl") || rf.key_eq("schema_url") {
+                            rm_schema = parse_json_str(rf.value, src, "ResourceMetrics.schemaUrl")?
+                        } else if rf.key_eq("scopeMetrics") || rf.key_eq("scope_metrics") {
+                            if !is_null(rf.value, src)? {
+                                expect_array(rf.value, src, "scopeMetrics")?
+                                let sm_arr: std.json.Cursor = rf.value
+                                while next_json_elem(mut sm_arr, src)? is .Some(sm_cur) {
+                                    if is_null(sm_cur, src)? {
+                                        continue
+                                    }
+                                    expect_object(sm_cur, src, "ScopeMetrics")?
+                                    let scope: redaction.RawScope = redaction.RawScope.empty()
+                                    let sm_schema: str = ""
+                                    let metrics: Vec<redaction.RawMetric> = []
+                                    let sm_obj: std.json.Cursor = sm_cur
+                                    while next_json_field(mut sm_obj, src)? is .Some(sf) {
+                                        if sf.key_eq("scope") {
+                                            scope = decode_scope_json(sf.value, src)?
+                                        } else if sf.key_eq("schemaUrl") || sf.key_eq("schema_url") {
+                                            sm_schema = parse_json_str(sf.value, src, "ScopeMetrics.schemaUrl")?
+                                        } else if sf.key_eq("metrics") {
+                                            if !is_null(sf.value, src)? {
+                                                expect_array(sf.value, src, "metrics")?
+                                                let m_arr: std.json.Cursor = sf.value
+                                                while next_json_elem(mut m_arr, src)? is .Some(m_cur) {
+                                                    if !is_null(m_cur, src)? {
+                                                        if decode_metric_json(m_cur, src)? is .Some(metric) {
+                                                            metrics.push(move metric)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let sm_b: redaction.RawScopeMetricsBuilder = redaction.RawScopeMetricsBuilder.new(
+                                        move scope,
+                                        sm_schema,
+                                    )
+                                    metrics.drain_with(|move metric: redaction.RawMetric| {
+                                        sm_b.push_metric(move metric)
+                                    })
+                                    scope_metrics.push(sm_b.build())
+                                }
+                            }
+                        }
+                    }
+                    let rm_b: redaction.RawResourceMetricsBuilder = redaction.RawResourceMetricsBuilder.new(
+                        move resource,
+                        rm_schema,
+                    )
+                    scope_metrics.drain_with(|move sm: redaction.RawScopeMetrics| {
+                        rm_b.push_scope_metrics(move sm)
+                    })
+                    batch.push_resource_metrics(rm_b.build())
+                }
+            }
+        }
+    }
+    if !root.at_end() {
+        fail decode_err("trailing content after JSON object")
+    }
+    DecodedMetrics { batch: batch.build(), rejected: 0 }
+}
+
+// --- OTLP JSON partial-success response encoder ---
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            0x08 => out.push_str("\\b")
+            0x0C => out.push_str("\\f")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c < 0x20 {
+                    out.push_str("\\u")
+                    out.push_hex(c.to_u64(), 4, .Lower)
+                } else {
+                    out.push_byte(c)
+                }
+            }
+        }
+    }
+}
+
+/// Encodes an OTLP/HTTP JSON v1 Export*ServiceResponse body.
+pub fn encode_partial_success_json(field_name: str, rejected: u64, error_message: str) -> str {
+    if rejected == 0 {
+        return "{}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"partialSuccess\":{\"")
+    push_json_escaped(mut out, field_name)
+    out.push_str("\":\"")
+    out.push_u64(rejected)
+    out.push_str("\",\"errorMessage\":\"")
+    push_json_escaped(mut out, error_message)
+    out.push_str("\"}}")
+    out.into_str_lossy()
+}
