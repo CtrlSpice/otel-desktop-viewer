@@ -1,0 +1,10 @@
+Package {
+    name: "coalescer"
+    deps: [
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "ids" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+        Dep { name: "store", allow_ffi: true }
+    ]
+}

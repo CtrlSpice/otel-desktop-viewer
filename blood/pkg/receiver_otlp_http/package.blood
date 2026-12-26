@@ -1,0 +1,10 @@
+Package {
+    name: "receiver_otlp_http"
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

@@ -1,0 +1,41 @@
+namespace ingest
+
+/// Typed sink failure returned to modular telemetry receivers.
+@derive(Eq, Show)
+pub enum SinkError {
+    Overloaded { retry_after_secs: u32 }
+    ShuttingDown
+    Storage { message: str }
+}
+
+/// Per-caller durable commit summary returned by `TelemetrySink`.
+@derive(Eq, Show)
+pub struct SubmitReport {
+    pub accepted: u64
+    pub rejected: u64
+    pub redact_ns: u64 = 0u64
+    pub variant_encode_ns: u64 = 0u64
+    pub signal_write_ns: u64 = 0u64
+    pub search_plan_ns: u64 = 0u64
+    pub search_write_ns: u64 = 0u64
+    pub commit_ns: u64 = 0u64
+    pub coalesced_requests: u64 = 1u64
+    pub commit_seq: u64 = 0u64
+}
+
+/// Universal modular receiver sink contract.
+///
+/// Accepts ONLY linear `redaction.Unredacted*` batches so receivers never touch
+/// `Policy`, `store`, or `duckdb_sys` and cannot bypass redaction, backpressure,
+/// coalescing, or `BisectingWrite`.
+pub shareable service TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> SubmitReport fails { SinkError }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> SubmitReport fails { SinkError }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> SubmitReport fails { SinkError }
+}
+
+/// Minimal read-only health capability for receiver `/healthz` probes without
+/// exposing `store` or `duckdb_sys` to receiver packages.
+pub shareable service HealthProbe {
+    fn schema_version() -> i64 fails { SinkError }
+}

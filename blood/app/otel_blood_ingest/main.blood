@@ -5,7 +5,8 @@ priv const DEFAULT_DDL_DIR: str = "../desktopexporter/internal/store/queries/ddl
 priv const FALLBACK_DDL_DIR: str = "desktopexporter/internal/store/queries/ddl"
 priv const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432u64
 priv const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
-priv const DRAIN_TIMEOUT_MS: u64 = 2000u64
+priv const DEFAULT_WORKERS: u64 = 16u64
+priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
 
 @derive(Eq, Show)
 priv struct CliError {
@@ -18,6 +19,10 @@ priv struct CliOptions {
     listen: str
     ddl_dir: Option<str>
     max_body_bytes: u64
+    max_queued_items: u64
+    max_batch_items: u64
+    admit_timeout_ms: u64
+    workers: u64
     profile: bool
     help: bool
 }
@@ -27,7 +32,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--profile]"
+    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -104,6 +109,10 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let listen: str = DEFAULT_LISTEN
     let ddl_dir: Option<str> = .None
     let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
+    let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
+    let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
+    let workers: u64 = DEFAULT_WORKERS
     let profile: bool = false
     let help: bool = false
 
@@ -125,6 +134,21 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             max_body_bytes = parse_u64_strict(v, "--max-body-bytes")?
             if max_body_bytes == 0 {
                 fail cli_err("--max-body-bytes must be greater than zero")
+            }
+        } else if arg == "--max-queued-items" {
+            let v = next_flag_value(args, mut i, "--max-queued-items")?
+            max_queued_items = parse_u64_strict(v, "--max-queued-items")?
+        } else if arg == "--max-batch-items" {
+            let v = next_flag_value(args, mut i, "--max-batch-items")?
+            max_batch_items = parse_u64_strict(v, "--max-batch-items")?
+        } else if arg == "--admit-timeout-ms" {
+            let v = next_flag_value(args, mut i, "--admit-timeout-ms")?
+            admit_timeout_ms = parse_u64_strict(v, "--admit-timeout-ms")?
+        } else if arg == "--workers" {
+            let v = next_flag_value(args, mut i, "--workers")?
+            workers = parse_u64_strict(v, "--workers")?
+            if workers == 0 {
+                fail cli_err("--workers must be greater than zero")
             }
         } else if arg == "--profile" {
             profile = true
@@ -149,8 +173,20 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         listen: move listen
         ddl_dir: move ddl_dir
         max_body_bytes: max_body_bytes
+        max_queued_items: max_queued_items
+        max_batch_items: max_batch_items
+        admit_timeout_ms: admit_timeout_ms
+        workers: workers
         profile: profile
         help: help
+    }
+}
+
+priv fn validate_queue_config(opts: CliOptions) -> coalescer.QueueConfig fails { CliError } {
+    coalescer.QueueConfig.new(opts.max_queued_items, opts.max_batch_items, opts.admit_timeout_ms) catch {
+        coalescer.ConfigError.ZeroMaxQueued => fail cli_err("--max-queued-items must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatch => fail cli_err("--max-batch-items must be greater than zero")
+        coalescer.ConfigError.MaxBatchExceedsQueue => fail cli_err("--max-batch-items cannot exceed --max-queued-items")
     }
 }
 
@@ -193,6 +229,102 @@ priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sy
     }
 }
 
+priv fn supervise_receiver(
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    policy: redaction.Policy,
+    client: coalescer.Client,
+    server_cfg: receiver_otlp_http.ServerConfig,
+) -> Option<str> needs {
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.tasks.Tasks
+} {
+    let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+    let sink_ref = std.sync.Shared.share(shared_client)
+    let probe_ref = std.sync.Shared.share(shared_client)
+    defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let stop_tok = cancel_src.token()
+
+    let done_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move done_flag)
+
+    let err_ch = std.sync.Channel.new<str>(1u64)
+    defer std.sync.Channel.release(move err_ch)
+
+    provide {
+        coalescer.TelemetrySinkLive(policy, sink_ref)
+        coalescer.HealthProbeLive(probe_ref)
+    } {
+        scope {
+            let srv_task = fork {
+                receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                    std.sys.IoError { kind, path } => {
+                        let _ = err_ch.try_send("${kind}: ${path}")
+                    }
+                    http.RouteConflict.Duplicate { path, .. } => {
+                        let _ = err_ch.try_send("duplicate route: ${path}")
+                    }
+                    http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => {
+                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
+                    }
+                    http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => {
+                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
+                    }
+                    http.RouteConflict.DuplicateRouteId { id } => {
+                        let _ = err_ch.try_send("duplicate route id: ${id}")
+                    }
+                    http.RouteConflict.InvalidPattern { path, reason, .. } => {
+                        let _ = err_ch.try_send("invalid route ${path}: ${reason}")
+                    }
+                    http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => {
+                        let _ = err_ch.try_send("route backtrack limit exceeded (${worst_visits} > ${limit})")
+                    }
+                }
+                std.sync.Shared.with(done_flag) { a => a.store(true, .Release) }
+            }
+
+            loop {
+                let is_done = std.sync.Shared.with(done_flag) { a => a.load(.Acquire) }
+                if is_done {
+                    break
+                }
+                let sig_res = try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? }
+                match sig_res {
+                    .Ok(.Some(_sig)) => {
+                        cancel_src.cancel()
+                        break
+                    }
+                    .Ok(.None) => continue
+                    .Err(e) => {
+                        if e.is_interrupted() {
+                            continue
+                        }
+                        let _ = err_ch.try_send("signal wait failed: ${e}")
+                        cancel_src.cancel()
+                        break
+                    }
+                }
+            }
+
+            std.tasks.Task.join_ok(move srv_task)
+        }
+    }
+
+    match err_ch.try_recv() {
+        .Ok(msg) => .Some(msg)
+        .Err(_) => .None
+    }
+}
+
 priv fn run_server() -> u8 needs {
     duckdb_sys.DuckDb
     std.sys.Env
@@ -203,6 +335,7 @@ priv fn run_server() -> u8 needs {
     std.sys.Signals
     std.sys.Stdio
     std.sys.Random
+    std.tasks.Tasks
 } {
     let args = std.os.args()
     let opts = parse_args(args.view_of()) catch {
@@ -217,6 +350,12 @@ priv fn run_server() -> u8 needs {
         return 0u8
     }
 
+    let queue_cfg = validate_queue_config(opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
     let (host_str, listen_addr) = parse_listen_addr(opts.listen) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.message}")
@@ -241,9 +380,10 @@ priv fn run_server() -> u8 needs {
     } else {
         DEFAULT_MAX_DECOMPRESSED_BYTES
     }
-    let server_cfg = ServerConfig {
+    let server_cfg = receiver_otlp_http.ServerConfig {
         max_body_bytes: opts.max_body_bytes
         max_decompressed_bytes: max_decompressed
+        worker_count: opts.workers
         profile: opts.profile
     }
 
@@ -288,45 +428,37 @@ priv fn run_server() -> u8 needs {
 
     std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${opts.db_path})")
 
-    let serve_opts = http.ServeOptions {
-        config: http.Config { max_body: server_cfg.max_body_bytes }
-        drain_ms: DRAIN_TIMEOUT_MS
-    }
-
-    let serve_err: Option<str> = .None
-    provide {
-        store.IngestStore.Live(db)
-        store.ReadStore.Live(db)
-        OtlpApp(policy, server_cfg)
-    } {
-        http.serve_on_signals(listener, signals, serve_opts) { _ => http.TickAction.Continue } catch {
-            std.sys.IoError { kind, path } => serve_err = .Some("${kind}: ${path}")
-            http.RouteConflict.Duplicate { path, .. } => serve_err = .Some("duplicate route: ${path}")
-            http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => serve_err = .Some("ambiguous route: ${first_path} vs ${second_path}")
-            http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => serve_err = .Some("ambiguous route: ${first_path} vs ${second_path}")
-            http.RouteConflict.DuplicateRouteId { id } => serve_err = .Some("duplicate route id: ${id}")
-            http.RouteConflict.InvalidPattern { path, reason, .. } => serve_err = .Some("invalid route ${path}: ${reason}")
-            http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => serve_err = .Some("route backtrack limit exceeded (${worst_visits} > ${limit})")
-        }
+    let coalescer_res = try {
+        coalescer.with_coalescer(move db, queue_cfg) { client =>
+            supervise_receiver(listener, signals, policy, client, server_cfg)
+        }?
     }
 
     let _sig_closed = try { std.sys.Signals.close(move signals)? }
     std.sys.Net.close_quiet(move listener)
-    let _ckpt = try { db.checkpoint()? }
-    store.Store.close(move db)
 
-    match serve_err {
-        .None => 0u8
-        .Some(msg) => {
-            std.sys.Stdio.eprintln("error: server failed: ${msg}")
+    match coalescer_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: coalescer failed: ${e.message}")
             1u8
+        }
+        .Ok((serve_err, db_back)) => {
+            let _ckpt = try { db_back.checkpoint()? }
+            store.Store.close(move db_back)
+            match serve_err {
+                .None => 0u8
+                .Some(msg) => {
+                    std.sys.Stdio.eprintln("error: server failed: ${msg}")
+                    1u8
+                }
+            }
         }
     }
 }
 
 /// Entrypoint for the Collector-free OTLP/HTTP ingest server binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host, duckdb_sys.DuckDbLive } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, duckdb_sys.DuckDbLive } {
         run_server()
     }
 }

@@ -57,8 +57,10 @@ type bloodProfileLine struct {
 	SearchWriteNS   uint64 `json:"search_write_ns"`
 	CommitNS        uint64 `json:"commit_ns"`
 	TotalNS         uint64 `json:"total_ns"`
-	Accepted        uint64 `json:"accepted"`
-	Rejected        uint64 `json:"rejected"`
+	Accepted          uint64 `json:"accepted"`
+	Rejected          uint64 `json:"rejected"`
+	CoalescedRequests uint64 `json:"coalesced_requests"`
+	CommitSeq         uint64 `json:"commit_seq"`
 }
 
 type profileSums struct {
@@ -75,6 +77,8 @@ type profileSums struct {
 	TotalNS         uint64
 	Accepted        uint64
 	Rejected        uint64
+	CommitSeqs      map[uint64]struct{}
+	MaxCoalesced    uint64
 }
 
 func (p *profileSums) add(l bloodProfileLine) {
@@ -91,6 +95,19 @@ func (p *profileSums) add(l bloodProfileLine) {
 	p.TotalNS += l.TotalNS
 	p.Accepted += l.Accepted
 	p.Rejected += l.Rejected
+	if l.CommitSeq != 0 {
+		if p.CommitSeqs == nil {
+			p.CommitSeqs = make(map[uint64]struct{})
+		}
+		p.CommitSeqs[l.CommitSeq] = struct{}{}
+	}
+	if l.CoalescedRequests > p.MaxCoalesced {
+		p.MaxCoalesced = l.CoalescedRequests
+	}
+}
+
+func (p profileSums) distinctCommits() int {
+	return len(p.CommitSeqs)
 }
 
 type ingestMetrics struct {
@@ -398,7 +415,88 @@ func stopGracefully(cmd *exec.Cmd) error {
 	}
 }
 
+func newPooledHTTPClient(workers int) *http.Client {
+	if workers < 1 {
+		workers = 1
+	}
+	tr := &http.Transport{
+		MaxIdleConns:        workers * 2,
+		MaxIdleConnsPerHost: workers * 2,
+		MaxConnsPerHost:     workers * 2,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   120 * time.Second,
+	}
+}
+
+func sendOTLPRequests(ctx context.Context, client *http.Client, baseURL, label string, reqs []otlpRequest, workers int) error {
+	if workers <= 1 || len(reqs) <= 1 {
+		for _, r := range reqs {
+			status, respBody, _, err := postOTLP(ctx, client, baseURL, r)
+			if err != nil {
+				return fmt.Errorf("%s POST %s: %w", label, r.Name, err)
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("%s POST %s returned HTTP %d: %s", label, r.Name, status, string(respBody))
+			}
+		}
+		return nil
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan otlpRequest, len(reqs))
+	for _, r := range reqs {
+		ch <- r
+	}
+	close(ch)
+
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range ch {
+				if reqCtx.Err() != nil {
+					return
+				}
+				status, respBody, _, err := postOTLP(reqCtx, client, baseURL, r)
+				if err != nil {
+					select {
+					case errCh <- fmt.Errorf("%s POST %s: %w", label, r.Name, err):
+						cancel()
+					default:
+					}
+					return
+				}
+				if status != http.StatusOK {
+					select {
+					case errCh <- fmt.Errorf("%s POST %s returned HTTP %d: %s", label, r.Name, status, string(respBody)):
+						cancel()
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
+}
+
 func runGoIngest(ctx context.Context, goBin, dbPath string, reqs []otlpRequest) (ingestMetrics, error) {
+	return runGoIngestWithWorkers(ctx, goBin, dbPath, reqs, 1)
+}
+
+func runGoIngestWithWorkers(ctx context.Context, goBin, dbPath string, reqs []otlpRequest, workers int) (ingestMetrics, error) {
 	removeDBFiles(dbPath)
 	ports, err := getFreePorts(3)
 	if err != nil {
@@ -430,18 +528,12 @@ func runGoIngest(ctx context.Context, goBin, dbPath string, reqs []otlpRequest) 
 		return ingestMetrics{}, fmt.Errorf("go viewer failed to start: %w\noutput:\n%s", err, outBuf.String())
 	}
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := newPooledHTTPClient(workers)
+	defer client.CloseIdleConnections()
 	t0 := time.Now()
-	for _, r := range reqs {
-		status, respBody, _, err := postOTLP(ctx, client, httpBase, r)
-		if err != nil {
-			_ = stopGracefully(cmd)
-			return ingestMetrics{}, fmt.Errorf("go POST %s: %w", r.Name, err)
-		}
-		if status != http.StatusOK {
-			_ = stopGracefully(cmd)
-			return ingestMetrics{}, fmt.Errorf("go POST %s returned HTTP %d: %s", r.Name, status, string(respBody))
-		}
+	if err := sendOTLPRequests(ctx, client, httpBase, "go", reqs, workers); err != nil {
+		_ = stopGracefully(cmd)
+		return ingestMetrics{}, err
 	}
 	httpWall := time.Since(t0)
 
@@ -528,6 +620,10 @@ func startBloodProcess(cmd *exec.Cmd) (string, func(), error) {
 }
 
 func runBloodIngest(ctx context.Context, bloodBin, dbPath, ddlDir string, reqs []otlpRequest) (ingestMetrics, error) {
+	return runBloodIngestWithWorkers(ctx, bloodBin, dbPath, ddlDir, reqs, 1)
+}
+
+func runBloodIngestWithWorkers(ctx context.Context, bloodBin, dbPath, ddlDir string, reqs []otlpRequest, workers int) (ingestMetrics, error) {
 	removeDBFiles(dbPath)
 	cmd := exec.CommandContext(ctx, bloodBin,
 		"--db", dbPath,
@@ -609,20 +705,13 @@ func runBloodIngest(ctx context.Context, bloodBin, dbPath, ddlDir string, reqs [
 		return ingestMetrics{}, fmt.Errorf("blood healthz failed: %w\nstderr:\n%s", err, strings.Join(otherLines, "\n"))
 	}
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := newPooledHTTPClient(workers)
+	defer client.CloseIdleConnections()
 	t0 := time.Now()
-	for _, r := range reqs {
-		status, respBody, _, err := postOTLP(ctx, client, baseURL, r)
-		if err != nil {
-			_ = stopGracefully(cmd)
-			wg.Wait()
-			return ingestMetrics{}, fmt.Errorf("blood POST %s: %w", r.Name, err)
-		}
-		if status != http.StatusOK {
-			_ = stopGracefully(cmd)
-			wg.Wait()
-			return ingestMetrics{}, fmt.Errorf("blood POST %s returned HTTP %d: %s", r.Name, status, string(respBody))
-		}
+	if err := sendOTLPRequests(ctx, client, baseURL, "blood", reqs, workers); err != nil {
+		_ = stopGracefully(cmd)
+		wg.Wait()
+		return ingestMetrics{}, err
 	}
 	httpWall := time.Since(t0)
 

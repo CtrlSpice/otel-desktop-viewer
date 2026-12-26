@@ -1,0 +1,1664 @@
+namespace store
+
+// Persistent single-writer DuckDB session with pre-created TEMP staging tables.
+// Exposes no raw Connection escape hatch so all writes flow through linear typestates.
+pub linear struct WriterSession {
+    priv conn: duckdb_sys.Connection
+    priv commits: u64
+    priv rollbacks: u64
+}
+
+pub linear struct SessionOpenTx {
+    priv conn: duckdb_sys.Connection
+    priv commits: u64
+    priv rollbacks: u64
+}
+
+pub linear struct SessionWrittenTx {
+    priv conn: duckdb_sys.Connection
+    priv commits: u64
+    priv rollbacks: u64
+    priv plan: searchindex.BatchPlan
+    priv accepted: u64
+    priv rejected: u64
+    priv caller_outcomes: Vec<CallerOutcome>
+    priv timings: StageTimings
+}
+
+pub linear struct SessionIndexedTx {
+    priv conn: duckdb_sys.Connection
+    priv commits: u64
+    priv rollbacks: u64
+    priv accepted: u64
+    priv rejected: u64
+    priv caller_outcomes: Vec<CallerOutcome>
+    priv timings: StageTimings
+}
+
+priv fn precreate_temp_tables(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    // Context staging tables.
+    conn_exec(
+        conn
+        "create or replace temp table stage_resources (local_id uinteger, id varchar, payload_id varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_scopes (local_id uinteger, id varchar, name varchar, version varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+
+    // Signal staging tables.
+    conn_exec(
+        conn
+        "create or replace temp table stage_span_keys (trace_id varchar, span_id ubigint)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_spans (trace_id varchar, trace_state varchar, span_id ubigint, parent_span_id ubigint, flags uinteger, name varchar, kind integer, start_time ubigint, end_time ubigint, res_local_id uinteger, sc_local_id uinteger, attributes blob, dropped_attrs uinteger, dropped_events uinteger, dropped_links uinteger, status_code integer, status_message varchar, service_name varchar)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_events (id varchar, trace_id varchar, span_id ubigint, name varchar, timestamp ubigint, attributes blob, dropped_attrs uinteger, ordinal uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_links (id varchar, trace_id varchar, span_id ubigint, linked_trace_id varchar, linked_span_id ubigint, trace_state varchar, attributes blob, dropped_attrs uinteger, flags uinteger, ordinal uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_logs (id varchar, timestamp ubigint, observed_timestamp ubigint, trace_id varchar, span_id ubigint, severity_text varchar, severity_number integer, body blob, res_local_id uinteger, sc_local_id uinteger, attributes blob, dropped_attrs uinteger, flags uinteger, event_name varchar, service_name varchar)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_metric_records (id varchar, res_local_id uinteger, sc_local_id uinteger, name varchar, description varchar, unit varchar, metadata blob, metric_type varchar, aggregation_temporality integer, is_monotonic boolean, service_name varchar, record_id varchar)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_metric_points (id varchar, record_id varchar, point_ordinal uinteger, metric_id varchar, resource_id varchar, timestamp ubigint, start_time ubigint, flags uinteger, double_value double, int_value bigint, value_type varchar, count ubigint, sum double, min double, max double, bucket_counts ubigint[], explicit_bounds double[], scale integer, zero_count ubigint, zero_threshold double, positive_bucket_offset integer, positive_bucket_counts ubigint[], negative_bucket_offset integer, negative_bucket_counts ubigint[], attributes blob, attribute_key varchar, exemplar_count uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stage_exemplars (id varchar, metric_datapoint_id varchar, metric_id varchar, exemplar_ordinal uinteger, timestamp ubigint, double_value double, int_value bigint, trace_id varchar, span_id ubigint, attributes blob)"
+    )?
+
+    // Search-index staging tables.
+    conn_exec(
+        conn
+        "create or replace temp table stream_owners (ref varchar, signal varchar, owner varchar, root_key varchar, record_key varchar, parent_ref varchar, resource_ref varchar, scope_ref varchar, fingerprint varchar, local_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_new_refs (ref varchar, local_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_added_owners (id bigint, signal varchar, owner varchar, record_key varchar, local_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_paths (identity varchar, owner varchar, path varchar, kind varchar, key varchar, key_text varchar, attribute_scope varchar, is_attribute boolean, local_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_values (identity varchar, kind varchar, value varchar, local_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_links (owner_id uinteger, path_id uinteger, value_id uinteger)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_tokens (token_hash ubigint not null, token_len uinteger not null, sig0 ubigint not null, sig1 ubigint not null, sig2 ubigint not null, sig3 ubigint not null, token varchar not null)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_root_tokens_raw (signal utinyint not null, root_id varchar not null, token_hash ubigint not null, token varchar not null)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_root_tokens (signal utinyint, root_id uuid, token_id bigint)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_existing_root_tokens (signal utinyint, root_id uuid, token_id bigint)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table stream_services (resource_id varchar, service_ref varchar, name varchar, namespace varchar, name_kind varchar, namespace_kind varchar, name_preview varchar, namespace_preview varchar)"
+    )?
+}
+
+pub fn Store.open_writer(
+    s: Store
+) -> WriterSession needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let init = try {
+        conn_exec(conn, "set variant_minimum_shredding_size = 0")?
+        precreate_temp_tables(conn)?
+    }
+    match init {
+        .Err(e) => {
+            duckdb_sys.Connection.disconnect(move conn)
+            fail e
+        }
+        .Ok(_) => WriterSession { conn: move conn, commits: 0, rollbacks: 0 }
+    }
+}
+
+pub fn WriterSession.commit_count(sess: WriterSession) -> u64 { sess.commits }
+pub fn WriterSession.rollback_count(sess: WriterSession) -> u64 { sess.rollbacks }
+
+pub fn WriterSession.close(move sess: WriterSession) needs { duckdb_sys.DuckDb } {
+    let WriterSession { conn, .. } = sess
+    duckdb_sys.Connection.disconnect(move conn)
+}
+
+pub fn WriterSession.begin_tx(
+    move sess: WriterSession
+) -> Result<SessionOpenTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb } {
+    let WriterSession { conn, commits, rollbacks } = sess
+    let res = try { conn_exec(conn, "BEGIN TRANSACTION")? }
+    match res {
+        .Ok(_) => .Ok(SessionOpenTx { conn: move conn, commits: commits, rollbacks: rollbacks })
+        .Err(e) => .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks }, move e))
+    }
+}
+
+pub fn SessionOpenTx.rollback(
+    move tx: SessionOpenTx
+) -> WriterSession needs { duckdb_sys.DuckDb } {
+    let SessionOpenTx { conn, commits, rollbacks } = tx
+    let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+    WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }
+}
+
+pub fn SessionWrittenTx.rollback(
+    move tx: SessionWrittenTx
+) -> WriterSession needs { duckdb_sys.DuckDb } {
+    let SessionWrittenTx { conn, commits, rollbacks, .. } = tx
+    let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+    WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }
+}
+
+pub fn SessionIndexedTx.rollback(
+    move tx: SessionIndexedTx
+) -> WriterSession needs { duckdb_sys.DuckDb } {
+    let SessionIndexedTx { conn, commits, rollbacks, .. } = tx
+    let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+    WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }
+}
+
+// --- Pure in-memory pre-transaction staging (runs BEFORE BEGIN TRANSACTION) ---
+
+priv struct PreStagedSpanRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    pi: u64
+    key: SpanKey
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    ev_start: u64
+    ev_len: u64
+    lk_start: u64
+    lk_len: u64
+    ev_ids: Vec<ids.EntityUuid>
+    lk_ids: Vec<ids.EntityUuid>
+    span: StagedSpan
+}
+
+priv struct PreStagedLogRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    li: u64
+    log_id: ids.EntityUuid
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    log: StagedLog
+}
+
+priv struct PreStagedMetricRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    mi: u64
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    accepted_points: u64
+    point_ids: Vec<ids.EntityUuid>
+    point_src_indices: Vec<u64>
+}
+
+@derive(Copy)
+priv struct PreStagedContextRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    is_trace: bool
+    is_log: bool
+    id: ids.EntityUuid
+}
+
+priv struct PreparedMixedBatch {
+    only_logs: bool
+    candidate_keys: Vec<SpanKey>
+    res_rows: Vec<StagedResource>
+    res_refs: Vec<PreStagedContextRef>
+    sc_rows: Vec<StagedScope>
+    sc_refs: Vec<PreStagedContextRef>
+    spans: Vec<PreStagedSpanRef>
+    events: Vec<StagedEvent>
+    links: Vec<StagedLink>
+    logs: Vec<PreStagedLogRef>
+    metric_refs: Vec<PreStagedMetricRef>
+    metric_records: Vec<StagedMetricRecord>
+    metric_points: Vec<StagedMetricPoint>
+    exemplars: Vec<StagedExemplar>
+    outcomes: Vec<CallerOutcome>
+    variant_encode_ns: u64
+    search_plan_ns: u64
+}
+
+priv fn add_rejected(mut outcomes: Vec<CallerOutcome>, caller_idx: u64, n: u64) {
+    let prev = outcomes.items.get(caller_idx)
+    outcomes.items.set(caller_idx, CallerOutcome { accepted: prev.accepted, rejected: prev.rejected + n })
+}
+
+priv fn add_accepted(mut outcomes: Vec<CallerOutcome>, caller_idx: u64, n: u64) {
+    let prev = outcomes.items.get(caller_idx)
+    outcomes.items.set(caller_idx, CallerOutcome { accepted: prev.accepted + n, rejected: prev.rejected })
+}
+
+priv fn encode_map_try(
+    mut enc: variant.Encoder
+    m: redaction.RedactedMap
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Option<Vec<u8>> {
+    let t0 = std.perf.now_ns()
+    let res = try { enc.encode_map_into(m, mut vbuf)? }
+    variant_encode_ns += std.perf.now_ns() - t0
+    match res {
+        .Ok(_) => {
+            let blob: Vec<u8> = []
+            blob.push_bytes(vbuf.as_blob())
+            .Some(move blob)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn encode_value_try(
+    mut enc: variant.Encoder
+    v: redaction.RedactedValue
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Option<Vec<u8>> {
+    let t0 = std.perf.now_ns()
+    let res = try { enc.encode_value_into(v, mut vbuf)? }
+    variant_encode_ns += std.perf.now_ns() - t0
+    match res {
+        .Ok(_) => {
+            let blob: Vec<u8> = []
+            blob.push_bytes(vbuf.as_blob())
+            .Some(move blob)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn intern_resource_pre(
+    mut ctx_stager: ContextStager
+    mut res_refs: Vec<PreStagedContextRef>
+    caller_idx: u64
+    ri: u64
+    is_trace: bool
+    is_log: bool
+    res: redaction.RedactedResource
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Option<(u32, ids.EntityUuid, ids.EntityUuid)> {
+    let payload_id = searchindex.resource_payload_id(res.attributes(), res.dropped_attributes_count())
+    let res_id = searchindex.resource_id(payload_id, schema_url)
+    if ctx_stager.res_map.lookup(res_id) is .Some(local_id) {
+        return .Some((local_id, res_id, payload_id))
+    }
+    let .Some(blob) = encode_map_try(mut enc, res.attributes(), mut vbuf, mut variant_encode_ns) else {
+        return .None
+    }
+    let local_id = ctx_stager.next_res
+    ctx_stager.next_res += 1
+    ctx_stager.res_map.insert(res_id, local_id)
+    ctx_stager.res_rows.push(StagedResource {
+        local_id: local_id
+        id_str: res_id.to_uuid()
+        payload_id_str: payload_id.to_uuid()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: res.dropped_attributes_count()
+    })
+    res_refs.push(PreStagedContextRef {
+        caller_idx: caller_idx
+        ri: ri
+        si: 0
+        is_trace: is_trace
+        is_log: is_log
+        id: res_id
+    })
+    .Some((local_id, res_id, payload_id))
+}
+
+priv fn intern_scope_pre(
+    mut ctx_stager: ContextStager
+    mut sc_refs: Vec<PreStagedContextRef>
+    caller_idx: u64
+    ri: u64
+    si: u64
+    is_trace: bool
+    is_log: bool
+    sc: redaction.RedactedScope
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Option<(u32, ids.EntityUuid)> {
+    let sc_id = searchindex.scope_id(
+        sc.name()
+        sc.version()
+        schema_url
+        sc.attributes()
+        sc.dropped_attributes_count()
+    )
+    if ctx_stager.sc_map.lookup(sc_id) is .Some(local_id) {
+        return .Some((local_id, sc_id))
+    }
+    let .Some(blob) = encode_map_try(mut enc, sc.attributes(), mut vbuf, mut variant_encode_ns) else {
+        return .None
+    }
+    let local_id = ctx_stager.next_sc
+    ctx_stager.next_sc += 1
+    ctx_stager.sc_map.insert(sc_id, local_id)
+    ctx_stager.sc_rows.push(StagedScope {
+        local_id: local_id
+        id_str: sc_id.to_uuid()
+        name: sc.name().to_owned()
+        version: sc.version().to_owned()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: sc.dropped_attributes_count()
+    })
+    sc_refs.push(PreStagedContextRef {
+        caller_idx: caller_idx
+        ri: ri
+        si: si
+        is_trace: is_trace
+        is_log: is_log
+        id: sc_id
+    })
+    .Some((local_id, sc_id))
+}
+
+priv fn truncate_vec<T>(mut v: Vec<T>, target_len: u64) {
+    while v.len() > target_len {
+        let popped = try { v.pop()? }
+        match popped {
+            .Ok(_) => {}
+            .Err(std.NotFound { .. }) => break
+        }
+    }
+}
+
+priv fn stage_exemplars_pre(
+    exemplars_len: u64
+    metric_id_str: str
+    point_id_str: str
+    get_ex: (u64) -> Option<view redaction.RedactedExemplar>
+    mut ugen: UuidGen
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+    mut ex_buf: Vec<StagedExemplar>
+) -> bool needs { std.sys.Random } fails { Error } {
+    let saved_len = ex_buf.len()
+    for ei in 0..exemplars_len {
+        let .Some(ex) = get_ex(ei) else { continue }
+        let .Some(f_attrs) = encode_map_try(mut enc, ex.filtered_attributes(), mut vbuf, mut variant_encode_ns) else {
+            truncate_vec(mut ex_buf, saved_len)
+            return false
+        }
+        let ex_id = next_uuid(mut ugen)?
+        let (dbl_opt, int_opt): (Option<f64>, Option<i64>) = match ex.value() {
+            .Double(v) => (.Some(v), .None)
+            .Int(v) => (.None, .Some(v))
+            .Empty => (.None, .None)
+        }
+        let tid_opt: Option<str> = match ex.trace_id() {
+            .Some(tid) => .Some(tid.to_uuid())
+            .None => .None
+        }
+        let sid_opt: Option<u64> = match ex.span_id() {
+            .Some(sid) => .Some(sid.to_u64())
+            .None => .None
+        }
+        ex_buf.push(StagedExemplar {
+            id_str: ex_id.to_uuid()
+            metric_datapoint_id_str: point_id_str.clone()
+            metric_id_str: metric_id_str.clone()
+            exemplar_ordinal: ei.to_u32()
+            timestamp: ex.time_unix_nano().as_u64()
+            double_value: dbl_opt
+            int_value: int_opt
+            trace_uuid: move tid_opt
+            span_id: sid_opt
+            attrs_blob: move f_attrs
+        })
+    }
+    true
+}
+
+priv fn prestage_mixed_batch(
+    batches: [SignalBatch]
+) -> PreparedMixedBatch needs { std.sys.Random } fails { Error } {
+    let variant_encode_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+    let only_logs: bool = true
+    let candidate_keys: Vec<SpanKey> = []
+    let seen_keys = Set.new<SpanKey>()
+    let ctx_stager = make_context_stager()
+    let res_refs: Vec<PreStagedContextRef> = []
+    let sc_refs: Vec<PreStagedContextRef> = []
+    let enc = variant.Encoder.new()
+    let vbuf = variant.EncodedVariantBuf.new()
+    let ugen = make_uuid_gen()
+
+    let spans: Vec<PreStagedSpanRef> = []
+    let events: Vec<StagedEvent> = []
+    let links: Vec<StagedLink> = []
+    let logs: Vec<PreStagedLogRef> = []
+    let metric_refs: Vec<PreStagedMetricRef> = []
+    let metric_records: Vec<StagedMetricRecord> = []
+    let metric_points: Vec<StagedMetricPoint> = []
+    let exemplars: Vec<StagedExemplar> = []
+
+    let outcomes: Vec<CallerOutcome> = Vec.with_capacity(batches.len)
+    for _ in 0..batches.len {
+        outcomes.push(CallerOutcome { accepted: 0, rejected: 0 })
+    }
+
+    for bi in 0..batches.len {
+        let batch: view SignalBatch = batches[bi]
+        match batch {
+            .Traces(traces) => {
+                only_logs = false
+                for ri in 0..traces.resource_spans_len() {
+                    let .Some(rs) = traces.resource_spans_at(ri) else { continue }
+                    let res = rs.resource()
+                    let res_schema = rs.schema_url().to_owned()
+                    let svc_name = searchindex.service_name(res.attributes())
+                    let res_interned: Option<(u32, ids.EntityUuid)> = .None
+                    for si in 0..rs.scope_spans_len() {
+                        let .Some(ss) = rs.scope_spans_at(si) else { continue }
+                        let sc = ss.scope()
+                        let sc_schema = ss.schema_url().to_owned()
+                        let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+                        for pi in 0..ss.spans_len() {
+                            let .Some(sp) = ss.span_at(pi) else { continue }
+                            let .Some(tid) = sp.trace_id() else {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let .Some(sid) = sp.span_id() else {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let key = SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() }
+                            if seen_keys.contains(key) {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let .Some(span_attrs) = encode_map_try(mut enc, sp.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let (res_local_id, res_id) = match res_interned {
+                                .Some(pair) => pair
+                                .None => {
+                                    let .Some((lid, rid, _)) = intern_resource_pre(
+                                        mut ctx_stager
+                                        mut res_refs
+                                        bi
+                                        ri
+                                        true
+                                        false
+                                        res
+                                        res_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, 1)
+                                        continue
+                                    }
+                                    res_interned = .Some((lid, rid))
+                                    (lid, rid)
+                                }
+                            }
+                            let (sc_local_id, sc_id) = match sc_interned {
+                                .Some(pair) => pair
+                                .None => {
+                                    let .Some((lid, scid)) = intern_scope_pre(
+                                        mut ctx_stager
+                                        mut sc_refs
+                                        bi
+                                        ri
+                                        si
+                                        true
+                                        false
+                                        sc
+                                        sc_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, 1)
+                                        continue
+                                    }
+                                    sc_interned = .Some((lid, scid))
+                                    (lid, scid)
+                                }
+                            }
+
+                            let ev_start = events.len()
+                            let ev_ids: Vec<ids.EntityUuid> = []
+                            let trace_uuid = tid.to_uuid()
+                            let ev_ok = for ei in 0..sp.events_len() {
+                                let .Some(ev) = sp.event_at(ei) else { continue }
+                                let .Some(ev_attrs) = encode_map_try(mut enc, ev.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                    break false
+                                }
+                                let ev_id = next_uuid(mut ugen)?
+                                ev_ids.push(ev_id)
+                                events.push(StagedEvent {
+                                    id_str: ev_id.to_uuid()
+                                    trace_uuid: trace_uuid.clone()
+                                    span_id: sid.to_u64()
+                                    name: ev.name().to_owned()
+                                    timestamp: ev.time_unix_nano().as_u64()
+                                    attrs_blob: move ev_attrs
+                                    dropped_attrs: ev.dropped_attributes_count()
+                                    ordinal: ei.to_u32()
+                                })
+                            } else {
+                                true
+                            }
+                            if !ev_ok {
+                                truncate_vec(mut events, ev_start)
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+
+                            let lk_start = links.len()
+                            let lk_ids: Vec<ids.EntityUuid> = []
+                            let lk_ok = for li in 0..sp.links_len() {
+                                let .Some(lk) = sp.link_at(li) else { continue }
+                                let .Some(lk_attrs) = encode_map_try(mut enc, lk.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                    break false
+                                }
+                                let lk_id = next_uuid(mut ugen)?
+                                lk_ids.push(lk_id)
+                                let ltid_opt: Option<str> = match lk.trace_id() {
+                                    .Some(ltid) => .Some(ltid.to_uuid())
+                                    .None => .None
+                                }
+                                let lsid_opt: Option<u64> = match lk.span_id() {
+                                    .Some(lsid) => .Some(lsid.to_u64())
+                                    .None => .None
+                                }
+                                links.push(StagedLink {
+                                    id_str: lk_id.to_uuid()
+                                    trace_uuid: trace_uuid.clone()
+                                    span_id: sid.to_u64()
+                                    linked_trace_uuid: move ltid_opt
+                                    linked_span_id: lsid_opt
+                                    trace_state: lk.trace_state().to_owned()
+                                    attrs_blob: move lk_attrs
+                                    dropped_attrs: lk.dropped_attributes_count()
+                                    flags: lk.flags()
+                                    ordinal: li.to_u32()
+                                })
+                            } else {
+                                true
+                            }
+                            if !lk_ok {
+                                truncate_vec(mut events, ev_start)
+                                truncate_vec(mut links, lk_start)
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+
+                            seen_keys.insert(key)
+                            candidate_keys.push(key)
+                            let parent_opt: Option<u64> = match sp.parent_span_id() {
+                                .Some(pid) => .Some(pid.to_u64())
+                                .None => .None
+                            }
+                            let ev_len = events.len() - ev_start
+                            let lk_len = links.len() - lk_start
+                            spans.push(PreStagedSpanRef {
+                                caller_idx: bi
+                                ri: ri
+                                si: si
+                                pi: pi
+                                key: key
+                                res_local_id: res_local_id
+                                sc_local_id: sc_local_id
+                                res_id: res_id
+                                sc_id: sc_id
+                                ev_start: ev_start
+                                ev_len: ev_len
+                                lk_start: lk_start
+                                lk_len: lk_len
+                                ev_ids: move ev_ids
+                                lk_ids: move lk_ids
+                                span: StagedSpan {
+                                    trace_uuid: move trace_uuid
+                                    trace_state: sp.trace_state().to_owned()
+                                    span_id: sid.to_u64()
+                                    parent_span_id: parent_opt
+                                    flags: sp.flags()
+                                    name: sp.name().to_owned()
+                                    kind: sp.kind()
+                                    start_time: sp.start_time_unix_nano().as_u64()
+                                    end_time: sp.end_time_unix_nano().as_u64()
+                                    res_local_id: res_local_id
+                                    sc_local_id: sc_local_id
+                                    attrs_blob: move span_attrs
+                                    dropped_attrs: sp.dropped_attributes_count()
+                                    dropped_events: sp.dropped_events_count()
+                                    dropped_links: sp.dropped_links_count()
+                                    status_code: sp.status_code()
+                                    status_message: sp.status_message().to_owned()
+                                    service_name: svc_name.clone()
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            .Logs(logs_batch) => {
+                for ri in 0..logs_batch.resource_logs_len() {
+                    let .Some(rl) = logs_batch.resource_logs_at(ri) else { continue }
+                    let res = rl.resource()
+                    let res_schema = rl.schema_url().to_owned()
+                    let svc_name = searchindex.service_name(res.attributes())
+                    let res_interned: Option<(u32, ids.EntityUuid)> = .None
+                    for si in 0..rl.scope_logs_len() {
+                        let .Some(sl) = rl.scope_logs_at(si) else { continue }
+                        let sc = sl.scope()
+                        let sc_schema = sl.schema_url().to_owned()
+                        let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+                        for li in 0..sl.log_records_len() {
+                            let .Some(lr) = sl.log_record_at(li) else { continue }
+                            let .Some(body_blob) = encode_value_try(mut enc, lr.body(), mut vbuf, mut variant_encode_ns) else {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let .Some(attrs_blob) = encode_map_try(mut enc, lr.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                add_rejected(mut outcomes, bi, 1)
+                                continue
+                            }
+                            let (res_local_id, res_id) = match res_interned {
+                                .Some(pair) => pair
+                                .None => {
+                                    let .Some((lid, rid, _)) = intern_resource_pre(
+                                        mut ctx_stager
+                                        mut res_refs
+                                        bi
+                                        ri
+                                        false
+                                        true
+                                        res
+                                        res_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, 1)
+                                        continue
+                                    }
+                                    res_interned = .Some((lid, rid))
+                                    (lid, rid)
+                                }
+                            }
+                            let (sc_local_id, sc_id) = match sc_interned {
+                                .Some(pair) => pair
+                                .None => {
+                                    let .Some((lid, scid)) = intern_scope_pre(
+                                        mut ctx_stager
+                                        mut sc_refs
+                                        bi
+                                        ri
+                                        si
+                                        false
+                                        true
+                                        sc
+                                        sc_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, 1)
+                                        continue
+                                    }
+                                    sc_interned = .Some((lid, scid))
+                                    (lid, scid)
+                                }
+                            }
+                            let log_id = next_uuid(mut ugen)?
+                            let trace_opt: Option<str> = match lr.trace_id() {
+                                .Some(tid) => .Some(tid.to_uuid())
+                                .None => .None
+                            }
+                            let span_opt: Option<u64> = match lr.span_id() {
+                                .Some(sid) => .Some(sid.to_u64())
+                                .None => .None
+                            }
+                            logs.push(PreStagedLogRef {
+                                caller_idx: bi
+                                ri: ri
+                                si: si
+                                li: li
+                                log_id: log_id
+                                res_local_id: res_local_id
+                                sc_local_id: sc_local_id
+                                res_id: res_id
+                                sc_id: sc_id
+                                log: StagedLog {
+                                    id_str: log_id.to_uuid()
+                                    timestamp: lr.time_unix_nano().as_u64()
+                                    observed_timestamp: lr.observed_time_unix_nano().as_u64()
+                                    trace_uuid: move trace_opt
+                                    span_id: span_opt
+                                    severity_text: lr.severity_text().to_owned()
+                                    severity_number: lr.severity_number()
+                                    body_blob: move body_blob
+                                    res_local_id: res_local_id
+                                    sc_local_id: sc_local_id
+                                    attrs_blob: move attrs_blob
+                                    dropped_attrs: lr.dropped_attributes_count()
+                                    flags: lr.flags()
+                                    event_name: lr.event_name().to_owned()
+                                    service_name: svc_name.clone()
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            .Metrics(metrics_batch) => {
+                only_logs = false
+                for ri in 0..metrics_batch.resource_metrics_len() {
+                    let .Some(rm) = metrics_batch.resource_metrics_at(ri) else { continue }
+                    let res = rm.resource()
+                    let res_schema = rm.schema_url().to_owned()
+                    let svc_name = searchindex.service_name(res.attributes())
+                    let res_interned: Option<(u32, ids.EntityUuid, ids.EntityUuid)> = .None
+                    for si in 0..rm.scope_metrics_len() {
+                        let .Some(sm) = rm.scope_metrics_at(si) else { continue }
+                        let sc = sm.scope()
+                        let sc_schema = sm.schema_url().to_owned()
+                        let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+                        for mi in 0..sm.metrics_len() {
+                            let .Some(m) = sm.metric_at(mi) else { continue }
+                            let m_kind = m.kind()
+                            if m_kind == .Summary {
+                                add_rejected(mut outcomes, bi, m.summary_points_len())
+                                continue
+                            }
+                            let pt_total: u64 = match m_kind {
+                                .Gauge | .Sum => m.number_points_len()
+                                .Histogram => m.histogram_points_len()
+                                .ExponentialHistogram => m.exp_histogram_points_len()
+                                .Summary => 0
+                            }
+                            let .Some(meta_blob) = encode_map_try(mut enc, m.metadata(), mut vbuf, mut variant_encode_ns) else {
+                                add_rejected(mut outcomes, bi, if pt_total == 0 { 1 } else { pt_total })
+                                continue
+                            }
+                            let (res_local_id, res_id, res_payload_id) = match res_interned {
+                                .Some(triple) => triple
+                                .None => {
+                                    let .Some((lid, rid, pid)) = intern_resource_pre(
+                                        mut ctx_stager
+                                        mut res_refs
+                                        bi
+                                        ri
+                                        false
+                                        false
+                                        res
+                                        res_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, if pt_total == 0 { 1 } else { pt_total })
+                                        continue
+                                    }
+                                    res_interned = .Some((lid, rid, pid))
+                                    (lid, rid, pid)
+                                }
+                            }
+                            let (sc_local_id, sc_id) = match sc_interned {
+                                .Some(pair) => pair
+                                .None => {
+                                    let .Some((lid, scid)) = intern_scope_pre(
+                                        mut ctx_stager
+                                        mut sc_refs
+                                        bi
+                                        ri
+                                        si
+                                        false
+                                        false
+                                        sc
+                                        sc_schema
+                                        mut enc
+                                        mut vbuf
+                                        mut variant_encode_ns
+                                    ) else {
+                                        add_rejected(mut outcomes, bi, if pt_total == 0 { 1 } else { pt_total })
+                                        continue
+                                    }
+                                    sc_interned = .Some((lid, scid))
+                                    (lid, scid)
+                                }
+                            }
+                            let m_type = metric_type_name(m_kind)
+                            let temporality = m.aggregation_temporality()
+                            let is_mono = m.is_monotonic()
+                            let m_id = searchindex.metric_id(res_payload_id, sc_id, m.name(), m.unit(), m_type, temporality, is_mono)
+                            let rec_id = next_uuid(mut ugen)?
+                            let m_id_str = m_id.to_uuid()
+                            let rec_id_str = rec_id.to_uuid()
+                            let res_id_str = res_id.to_uuid()
+
+                            let pts_start = metric_points.len()
+                            let ex_start = exemplars.len()
+                            let accepted_pts: u64 = 0
+                            let point_ordinal: u32 = 0
+                            let point_ids: Vec<ids.EntityUuid> = []
+                            let point_src_indices: Vec<u64> = []
+                            match m_kind {
+                                .Gauge | .Sum => {
+                                    for pi in 0..m.number_points_len() {
+                                        let .Some(dp) = m.number_point_at(pi) else { continue }
+                                        let .Some(attrs_blob) = encode_map_try(mut enc, dp.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let pt_id = next_uuid(mut ugen)?
+                                        let pt_id_str = pt_id.to_uuid()
+                                        let ex_len = dp.exemplars_len()
+                                        if !stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut ugen, mut enc, mut vbuf, mut variant_encode_ns, mut exemplars)? {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let (dbl_opt, int_opt, vt): (Option<f64>, Option<i64>, str) = match dp.value() {
+                                            .Double(v) => (.Some(v), .None, "Double")
+                                            .Int(v) => (.None, .Some(v), "Int")
+                                            .Empty => (.None, .None, "Empty")
+                                        }
+                                        metric_points.push(StagedMetricPoint {
+                                            id_str: move pt_id_str
+                                            record_id_str: rec_id_str.clone()
+                                            point_ordinal: point_ordinal
+                                            metric_id_str: m_id_str.clone()
+                                            resource_id_str: res_id_str.clone()
+                                            timestamp: dp.time_unix_nano().as_u64()
+                                            start_time: dp.start_time_unix_nano().as_u64()
+                                            flags: dp.flags()
+                                            double_value: dbl_opt
+                                            int_value: int_opt
+                                            value_type: .Some(move vt)
+                                            count: .None
+                                            sum: .None
+                                            min: .None
+                                            max: .None
+                                            bucket_counts: .None
+                                            explicit_bounds: .None
+                                            scale: .None
+                                            zero_count: .None
+                                            zero_threshold: .None
+                                            positive_bucket_offset: .None
+                                            positive_bucket_counts: .None
+                                            negative_bucket_offset: .None
+                                            negative_bucket_counts: .None
+                                            attrs_blob: move attrs_blob
+                                            attribute_key: searchindex.attribute_key_str(dp.attributes())
+                                            exemplar_count: ex_len.to_u32()
+                                        })
+                                        point_ids.push(pt_id)
+                                        point_src_indices.push(pi)
+                                        point_ordinal += 1
+                                        accepted_pts += 1
+                                    }
+                                }
+                                .Histogram => {
+                                    for pi in 0..m.histogram_points_len() {
+                                        let .Some(dp) = m.histogram_point_at(pi) else { continue }
+                                        let .Some(attrs_blob) = encode_map_try(mut enc, dp.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let pt_id = next_uuid(mut ugen)?
+                                        let pt_id_str = pt_id.to_uuid()
+                                        let ex_len = dp.exemplars_len()
+                                        if !stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut ugen, mut enc, mut vbuf, mut variant_encode_ns, mut exemplars)? {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let bc: Vec<u64> = []
+                                        let bc_view = dp.bucket_counts()
+                                        for k in 0..bc_view.len { bc.push(bc_view[k]) }
+                                        let eb: Vec<f64> = []
+                                        let eb_view = dp.explicit_bounds()
+                                        for k in 0..eb_view.len { eb.push(eb_view[k]) }
+                                        metric_points.push(StagedMetricPoint {
+                                            id_str: move pt_id_str
+                                            record_id_str: rec_id_str.clone()
+                                            point_ordinal: point_ordinal
+                                            metric_id_str: m_id_str.clone()
+                                            resource_id_str: res_id_str.clone()
+                                            timestamp: dp.time_unix_nano().as_u64()
+                                            start_time: dp.start_time_unix_nano().as_u64()
+                                            flags: dp.flags()
+                                            double_value: .None
+                                            int_value: .None
+                                            value_type: .None
+                                            count: .Some(dp.count())
+                                            sum: dp.sum()
+                                            min: dp.min()
+                                            max: dp.max()
+                                            bucket_counts: .Some(move bc)
+                                            explicit_bounds: .Some(move eb)
+                                            scale: .None
+                                            zero_count: .None
+                                            zero_threshold: .None
+                                            positive_bucket_offset: .None
+                                            positive_bucket_counts: .None
+                                            negative_bucket_offset: .None
+                                            negative_bucket_counts: .None
+                                            attrs_blob: move attrs_blob
+                                            attribute_key: searchindex.attribute_key_str(dp.attributes())
+                                            exemplar_count: ex_len.to_u32()
+                                        })
+                                        point_ids.push(pt_id)
+                                        point_src_indices.push(pi)
+                                        point_ordinal += 1
+                                        accepted_pts += 1
+                                    }
+                                }
+                                .ExponentialHistogram => {
+                                    for pi in 0..m.exp_histogram_points_len() {
+                                        let .Some(dp) = m.exp_histogram_point_at(pi) else { continue }
+                                        let .Some(attrs_blob) = encode_map_try(mut enc, dp.attributes(), mut vbuf, mut variant_encode_ns) else {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let pt_id = next_uuid(mut ugen)?
+                                        let pt_id_str = pt_id.to_uuid()
+                                        let ex_len = dp.exemplars_len()
+                                        if !stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut ugen, mut enc, mut vbuf, mut variant_encode_ns, mut exemplars)? {
+                                            add_rejected(mut outcomes, bi, 1)
+                                            continue
+                                        }
+                                        let pos_b: Vec<u64> = []
+                                        let pos_view = dp.positive_buckets()
+                                        for k in 0..pos_view.len { pos_b.push(pos_view[k]) }
+                                        let neg_b: Vec<u64> = []
+                                        let neg_view = dp.negative_buckets()
+                                        for k in 0..neg_view.len { neg_b.push(neg_view[k]) }
+                                        metric_points.push(StagedMetricPoint {
+                                            id_str: move pt_id_str
+                                            record_id_str: rec_id_str.clone()
+                                            point_ordinal: point_ordinal
+                                            metric_id_str: m_id_str.clone()
+                                            resource_id_str: res_id_str.clone()
+                                            timestamp: dp.time_unix_nano().as_u64()
+                                            start_time: dp.start_time_unix_nano().as_u64()
+                                            flags: dp.flags()
+                                            double_value: .None
+                                            int_value: .None
+                                            value_type: .None
+                                            count: .Some(dp.count())
+                                            sum: dp.sum()
+                                            min: dp.min()
+                                            max: dp.max()
+                                            bucket_counts: .None
+                                            explicit_bounds: .None
+                                            scale: .Some(dp.scale())
+                                            zero_count: .Some(dp.zero_count())
+                                            zero_threshold: .Some(dp.zero_threshold())
+                                            positive_bucket_offset: .Some(dp.positive_offset())
+                                            positive_bucket_counts: .Some(move pos_b)
+                                            negative_bucket_offset: .Some(dp.negative_offset())
+                                            negative_bucket_counts: .Some(move neg_b)
+                                            attrs_blob: move attrs_blob
+                                            attribute_key: searchindex.attribute_key_str(dp.attributes())
+                                            exemplar_count: ex_len.to_u32()
+                                        })
+                                        point_ids.push(pt_id)
+                                        point_src_indices.push(pi)
+                                        point_ordinal += 1
+                                        accepted_pts += 1
+                                    }
+                                }
+                                .Summary => {}
+                            }
+                            if accepted_pts == 0 && pt_total > 0 {
+                                truncate_vec(mut exemplars, ex_start)
+                                truncate_vec(mut metric_points, pts_start)
+                                continue
+                            }
+                            metric_records.push(StagedMetricRecord {
+                                id_str: move m_id_str
+                                res_local_id: res_local_id
+                                sc_local_id: sc_local_id
+                                name: m.name().to_owned()
+                                description: m.description().to_owned()
+                                unit: m.unit().to_owned()
+                                metadata_blob: move meta_blob
+                                metric_type: move m_type
+                                aggregation_temporality: temporality
+                                is_monotonic: is_mono
+                                service_name: svc_name.clone()
+                                record_id_str: move rec_id_str
+                            })
+                            metric_refs.push(PreStagedMetricRef {
+                                caller_idx: bi
+                                ri: ri
+                                si: si
+                                mi: mi
+                                res_local_id: res_local_id
+                                sc_local_id: sc_local_id
+                                res_id: res_id
+                                sc_id: sc_id
+                                accepted_points: accepted_pts
+                                point_ids: move point_ids
+                                point_src_indices: move point_src_indices
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PreparedMixedBatch {
+        only_logs: only_logs
+        candidate_keys: move candidate_keys
+        res_rows: move ctx_stager.res_rows
+        res_refs: move res_refs
+        sc_rows: move ctx_stager.sc_rows
+        sc_refs: move sc_refs
+        spans: move spans
+        events: move events
+        links: move links
+        logs: move logs
+        metric_refs: move metric_refs
+        metric_records: move metric_records
+        metric_points: move metric_points
+        exemplars: move exemplars
+        outcomes: move outcomes
+        variant_encode_ns: variant_encode_ns
+        search_plan_ns: search_plan_ns
+    }
+}
+
+priv fn add_used_contexts(
+    batches: [SignalBatch]
+    res_refs: [PreStagedContextRef]
+    sc_refs: [PreStagedContextRef]
+    used_res: Set<u32>
+    used_sc: Set<u32>
+    mut plan_builder: searchindex.PlanBuilder
+    mut search_plan_ns: u64
+) {
+    let tp = std.perf.now_ns()
+    for i in 0..res_refs.len {
+        let rref: view PreStagedContextRef = res_refs[i]
+        if !used_res.contains(i.to_u32()) {
+            continue
+        }
+        let batch: view SignalBatch = batches[rref.caller_idx]
+        if rref.is_trace {
+            if batch is .Traces(traces) {
+                if traces.resource_spans_at(rref.ri) is .Some(rs) {
+                    let res_schema = rs.schema_url().to_owned()
+                    plan_builder.add_resource_with_schema(rref.id, rs.resource(), res_schema)
+                }
+            }
+        } else if rref.is_log {
+            if batch is .Logs(logs) {
+                if logs.resource_logs_at(rref.ri) is .Some(rl) {
+                    let res_schema = rl.schema_url().to_owned()
+                    plan_builder.add_resource_with_schema(rref.id, rl.resource(), res_schema)
+                }
+            }
+        } else {
+            if batch is .Metrics(metrics) {
+                if metrics.resource_metrics_at(rref.ri) is .Some(rm) {
+                    let res_schema = rm.schema_url().to_owned()
+                    plan_builder.add_resource_with_schema(rref.id, rm.resource(), res_schema)
+                }
+            }
+        }
+    }
+    for i in 0..sc_refs.len {
+        let sref: view PreStagedContextRef = sc_refs[i]
+        if !used_sc.contains(i.to_u32()) {
+            continue
+        }
+        let batch: view SignalBatch = batches[sref.caller_idx]
+        if sref.is_trace {
+            if batch is .Traces(traces) {
+                if traces.resource_spans_at(sref.ri) is .Some(rs) {
+                    if rs.scope_spans_at(sref.si) is .Some(ss) {
+                        let sc_schema = ss.schema_url().to_owned()
+                        plan_builder.add_scope_with_schema(sref.id, ss.scope(), sc_schema)
+                    }
+                }
+            }
+        } else if sref.is_log {
+            if batch is .Logs(logs) {
+                if logs.resource_logs_at(sref.ri) is .Some(rl) {
+                    if rl.scope_logs_at(sref.si) is .Some(sl) {
+                        let sc_schema = sl.schema_url().to_owned()
+                        plan_builder.add_scope_with_schema(sref.id, sl.scope(), sc_schema)
+                    }
+                }
+            }
+        } else {
+            if batch is .Metrics(metrics) {
+                if metrics.resource_metrics_at(sref.ri) is .Some(rm) {
+                    if rm.scope_metrics_at(sref.si) is .Some(sm) {
+                        let sc_schema = sm.schema_url().to_owned()
+                        plan_builder.add_scope_with_schema(sref.id, sm.scope(), sc_schema)
+                    }
+                }
+            }
+        }
+    }
+    search_plan_ns += std.perf.now_ns() - tp
+}
+
+priv fn write_prepared_mixed_inner(
+    conn: duckdb_sys.Connection
+    batches: [SignalBatch]
+    move staged: PreparedMixedBatch
+) -> (searchindex.BatchPlan, u64, u64, Vec<CallerOutcome>, StageTimings) needs { duckdb_sys.DuckDb } fails { Error } {
+    let existing_keys = load_existing_span_keys(conn, staged.candidate_keys, true)?
+    let outcomes = staged.outcomes
+    let search_plan_ns = staged.search_plan_ns
+    let variant_encode_ns = staged.variant_encode_ns
+
+    let used_res = Set.new<u32>()
+    let used_sc = Set.new<u32>()
+    let plan_builder = searchindex.PlanBuilder.new(staged.only_logs)
+
+    let spans_out: Vec<StagedSpan> = []
+    let events_out: Vec<StagedEvent> = []
+    let links_out: Vec<StagedLink> = []
+    let logs_out: Vec<StagedLog> = []
+
+    // Filter spans against existing DB keys so duplicates are excluded from both
+    // spans insert and search_* indexing with zero orphan postings.
+    for i in 0..staged.spans.len() {
+        let sr: view PreStagedSpanRef = staged.spans.items.get(i)
+        if existing_keys.contains(sr.key) {
+            add_rejected(mut outcomes, sr.caller_idx, 1)
+            continue
+        }
+        used_res.insert(sr.res_local_id)
+        used_sc.insert(sr.sc_local_id)
+        add_accepted(mut outcomes, sr.caller_idx, 1)
+        spans_out.push(StagedSpan {
+            trace_uuid: sr.span.trace_uuid.clone()
+            trace_state: sr.span.trace_state.clone()
+            span_id: sr.span.span_id
+            parent_span_id: sr.span.parent_span_id
+            flags: sr.span.flags
+            name: sr.span.name.clone()
+            kind: sr.span.kind
+            start_time: sr.span.start_time
+            end_time: sr.span.end_time
+            res_local_id: sr.span.res_local_id
+            sc_local_id: sr.span.sc_local_id
+            attrs_blob: sr.span.attrs_blob.clone()
+            dropped_attrs: sr.span.dropped_attrs
+            dropped_events: sr.span.dropped_events
+            dropped_links: sr.span.dropped_links
+            status_code: sr.span.status_code
+            status_message: sr.span.status_message.clone()
+            service_name: sr.span.service_name.clone()
+        })
+        for ei in 0..sr.ev_len {
+            let ev: view StagedEvent = staged.events.items.get(sr.ev_start + ei)
+            events_out.push(StagedEvent {
+                id_str: ev.id_str.clone()
+                trace_uuid: ev.trace_uuid.clone()
+                span_id: ev.span_id
+                name: ev.name.clone()
+                timestamp: ev.timestamp
+                attrs_blob: ev.attrs_blob.clone()
+                dropped_attrs: ev.dropped_attrs
+                ordinal: ev.ordinal
+            })
+        }
+        for li in 0..sr.lk_len {
+            let lk: view StagedLink = staged.links.items.get(sr.lk_start + li)
+            links_out.push(StagedLink {
+                id_str: lk.id_str.clone()
+                trace_uuid: lk.trace_uuid.clone()
+                span_id: lk.span_id
+                linked_trace_uuid: match lk.linked_trace_uuid {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                linked_span_id: lk.linked_span_id
+                trace_state: lk.trace_state.clone()
+                attrs_blob: lk.attrs_blob.clone()
+                dropped_attrs: lk.dropped_attrs
+                flags: lk.flags
+                ordinal: lk.ordinal
+            })
+        }
+    }
+
+    for i in 0..staged.logs.len() {
+        let lr: view PreStagedLogRef = staged.logs.items.get(i)
+        used_res.insert(lr.res_local_id)
+        used_sc.insert(lr.sc_local_id)
+        add_accepted(mut outcomes, lr.caller_idx, 1)
+        logs_out.push(StagedLog {
+            id_str: lr.log.id_str.clone()
+            timestamp: lr.log.timestamp
+            observed_timestamp: lr.log.observed_timestamp
+            trace_uuid: match lr.log.trace_uuid {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            span_id: lr.log.span_id
+            severity_text: lr.log.severity_text.clone()
+            severity_number: lr.log.severity_number
+            body_blob: lr.log.body_blob.clone()
+            res_local_id: lr.log.res_local_id
+            sc_local_id: lr.log.sc_local_id
+            attrs_blob: lr.log.attrs_blob.clone()
+            dropped_attrs: lr.log.dropped_attrs
+            flags: lr.log.flags
+            event_name: lr.log.event_name.clone()
+            service_name: lr.log.service_name.clone()
+        })
+    }
+
+    for i in 0..staged.metric_refs.len() {
+        let mr: view PreStagedMetricRef = staged.metric_refs.items.get(i)
+        used_res.insert(mr.res_local_id)
+        used_sc.insert(mr.sc_local_id)
+        add_accepted(mut outcomes, mr.caller_idx, mr.accepted_points)
+    }
+
+    add_used_contexts(batches, staged.res_refs.view_of(), staged.sc_refs.view_of(), used_res, used_sc, mut plan_builder, mut search_plan_ns)
+
+    let tp_items = std.perf.now_ns()
+    for i in 0..staged.spans.len() {
+        let sr: view PreStagedSpanRef = staged.spans.items.get(i)
+        if existing_keys.contains(sr.key) {
+            continue
+        }
+        let batch: view SignalBatch = batches[sr.caller_idx]
+        if batch is .Traces(traces) {
+            if traces.resource_spans_at(sr.ri) is .Some(rs) {
+                if rs.scope_spans_at(sr.si) is .Some(ss) {
+                    if ss.span_at(sr.pi) is .Some(sp) {
+                        plan_builder.add_span(sr.res_id, sr.sc_id, sp, sr.ev_ids.view_of(), sr.lk_ids.view_of())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..staged.logs.len() {
+        let lr: view PreStagedLogRef = staged.logs.items.get(i)
+        let batch: view SignalBatch = batches[lr.caller_idx]
+        if batch is .Logs(logs_b) {
+            if logs_b.resource_logs_at(lr.ri) is .Some(rl) {
+                if rl.scope_logs_at(lr.si) is .Some(sl) {
+                    if sl.log_record_at(lr.li) is .Some(rec) {
+                        plan_builder.add_log(lr.res_id, lr.sc_id, lr.log_id, rec)
+                    }
+                }
+            }
+        }
+    }
+    let pt_cursor: u64 = 0
+    let ex_cursor: u64 = 0
+    for i in 0..staged.metric_refs.len() {
+        let mr: view PreStagedMetricRef = staged.metric_refs.items.get(i)
+        let mrec: view StagedMetricRecord = staged.metric_records.items.get(i)
+        let rec_id = ids.EntityUuid.from_uuid(mrec.record_id_str) catch {
+            _ => fail Error { message: "invalid staged metric record_id" }
+        }
+        let m_id = ids.EntityUuid.from_uuid(mrec.id_str) catch {
+            _ => fail Error { message: "invalid staged metric id" }
+        }
+        let batch: view SignalBatch = batches[mr.caller_idx]
+        if batch is .Metrics(metrics_b) {
+            if metrics_b.resource_metrics_at(mr.ri) is .Some(rm) {
+                if rm.scope_metrics_at(mr.si) is .Some(sm) {
+                    if sm.metric_at(mr.mi) is .Some(m) {
+                        plan_builder.add_metric_record(mr.res_id, mr.sc_id, m_id, rec_id, m)
+                        for p in 0..mr.accepted_points {
+                            let pt_row: view StagedMetricPoint = staged.metric_points.items.get(pt_cursor + p)
+                            let pt_id = mr.point_ids.items.get(p)
+                            let src_idx = mr.point_src_indices.items.get(p)
+                            let ex_n = pt_row.exemplar_count.to_u64()
+                            match m.kind() {
+                                .Gauge | .Sum => {
+                                    if m.number_point_at(src_idx) is .Some(dp) {
+                                        for e in 0..ex_n {
+                                            let ex_row: view StagedExemplar = staged.exemplars.items.get(ex_cursor + e)
+                                            let ex_id = ids.EntityUuid.from_uuid(ex_row.id_str) catch {
+                                                _ => fail Error { message: "invalid staged exemplar id" }
+                                            }
+                                            if dp.exemplar_at(ex_row.exemplar_ordinal.to_u64()) is .Some(ex) {
+                                                plan_builder.add_exemplar(m_id, pt_id, ex_id, ex.filtered_attributes())
+                                            }
+                                        }
+                                        plan_builder.add_metric_point_with_contexts(mr.res_id, mr.sc_id, m_id, rec_id, pt_id, dp.attributes())
+                                    }
+                                }
+                                .Histogram => {
+                                    if m.histogram_point_at(src_idx) is .Some(dp) {
+                                        for e in 0..ex_n {
+                                            let ex_row: view StagedExemplar = staged.exemplars.items.get(ex_cursor + e)
+                                            let ex_id = ids.EntityUuid.from_uuid(ex_row.id_str) catch {
+                                                _ => fail Error { message: "invalid staged exemplar id" }
+                                            }
+                                            if dp.exemplar_at(ex_row.exemplar_ordinal.to_u64()) is .Some(ex) {
+                                                plan_builder.add_exemplar(m_id, pt_id, ex_id, ex.filtered_attributes())
+                                            }
+                                        }
+                                        plan_builder.add_metric_point_with_contexts(mr.res_id, mr.sc_id, m_id, rec_id, pt_id, dp.attributes())
+                                    }
+                                }
+                                .ExponentialHistogram => {
+                                    if m.exp_histogram_point_at(src_idx) is .Some(dp) {
+                                        for e in 0..ex_n {
+                                            let ex_row: view StagedExemplar = staged.exemplars.items.get(ex_cursor + e)
+                                            let ex_id = ids.EntityUuid.from_uuid(ex_row.id_str) catch {
+                                                _ => fail Error { message: "invalid staged exemplar id" }
+                                            }
+                                            if dp.exemplar_at(ex_row.exemplar_ordinal.to_u64()) is .Some(ex) {
+                                                plan_builder.add_exemplar(m_id, pt_id, ex_id, ex.filtered_attributes())
+                                            }
+                                        }
+                                        plan_builder.add_metric_point_with_contexts(mr.res_id, mr.sc_id, m_id, rec_id, pt_id, dp.attributes())
+                                    }
+                                }
+                                .Summary => {}
+                            }
+                            ex_cursor += ex_n
+                        }
+                        pt_cursor += mr.accepted_points
+                    }
+                }
+            }
+        }
+    }
+    search_plan_ns += std.perf.now_ns() - tp_items
+
+    let t_write_start = std.perf.now_ns()
+    if spans_out.len() > 0 || logs_out.len() > 0 || staged.metric_records.len() > 0 {
+        let ctx_out = ContextStager {
+            res_map: Map.new<ids.EntityUuid, u32>()
+            sc_map: Map.new<ids.EntityUuid, u32>()
+            res_rows: []
+            sc_rows: []
+            next_res: 0
+            next_sc: 0
+        }
+        for i in 0..staged.res_rows.len() {
+            if used_res.contains(i.to_u32()) {
+                let r: view StagedResource = staged.res_rows.items.get(i)
+                ctx_out.res_rows.push(StagedResource {
+                    local_id: r.local_id
+                    id_str: r.id_str.clone()
+                    payload_id_str: r.payload_id_str.clone()
+                    schema_url: r.schema_url.clone()
+                    attrs_blob: r.attrs_blob.clone()
+                    dropped: r.dropped
+                })
+            }
+        }
+        for i in 0..staged.sc_rows.len() {
+            if used_sc.contains(i.to_u32()) {
+                let sc: view StagedScope = staged.sc_rows.items.get(i)
+                ctx_out.sc_rows.push(StagedScope {
+                    local_id: sc.local_id
+                    id_str: sc.id_str.clone()
+                    name: sc.name.clone()
+                    version: sc.version.clone()
+                    schema_url: sc.schema_url.clone()
+                    attrs_blob: sc.attrs_blob.clone()
+                    dropped: sc.dropped
+                })
+            }
+        }
+        flush_context_tables(ctx_out, conn, true)?
+        if spans_out.len() > 0 {
+            flush_staged_spans(conn, spans_out, events_out, links_out, true)?
+        }
+        if logs_out.len() > 0 {
+            flush_staged_logs(conn, logs_out, true)?
+        }
+        if staged.metric_records.len() > 0 {
+            flush_staged_metrics(conn, staged.metric_records, staged.metric_points, staged.exemplars, true)?
+        }
+    }
+    let signal_write_ns = std.perf.now_ns() - t_write_start
+
+    let t_plan_finish = std.perf.now_ns()
+    let plan = plan_builder.finish()
+    search_plan_ns += std.perf.now_ns() - t_plan_finish
+
+    let total_accepted: u64 = 0
+    let total_rejected: u64 = 0
+    for ci in 0..outcomes.len() {
+        let co = outcomes.items.get(ci)
+        total_accepted += co.accepted
+        total_rejected += co.rejected
+    }
+
+    (
+        move plan,
+        total_accepted,
+        total_rejected,
+        move outcomes,
+        StageTimings {
+            variant_encode_ns: variant_encode_ns
+            signal_write_ns: signal_write_ns
+            search_plan_ns: search_plan_ns
+            search_write_ns: 0
+            commit_ns: 0
+        }
+    )
+}
+
+pub fn SessionOpenTx.write_mixed_batch(
+    move tx: SessionOpenTx
+    batches: [SignalBatch]
+) -> Result<SessionWrittenTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let SessionOpenTx { conn, commits, rollbacks } = tx
+    let res = try { write_mixed_batch_inner(conn, batches, true)? }
+    match res {
+        .Err(e) => {
+            let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+            .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }, move e))
+        }
+        .Ok((plan, accepted, rejected, outcomes, timings)) => .Ok(SessionWrittenTx {
+            conn: move conn
+            commits: commits
+            rollbacks: rollbacks
+            plan: move plan
+            accepted: accepted
+            rejected: rejected
+            caller_outcomes: move outcomes
+            timings: timings
+        })
+    }
+}
+
+priv fn write_prepared_tx(
+    move tx: SessionOpenTx
+    batches: [SignalBatch]
+    move staged: PreparedMixedBatch
+) -> Result<SessionWrittenTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb } {
+    let SessionOpenTx { conn, commits, rollbacks } = tx
+    let res = try { write_prepared_mixed_inner(conn, batches, move staged)? }
+    match res {
+        .Err(e) => {
+            let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+            .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }, move e))
+        }
+        .Ok((plan, accepted, rejected, outcomes, timings)) => .Ok(SessionWrittenTx {
+            conn: move conn
+            commits: commits
+            rollbacks: rollbacks
+            plan: move plan
+            accepted: accepted
+            rejected: rejected
+            caller_outcomes: move outcomes
+            timings: timings
+        })
+    }
+}
+
+pub fn SessionWrittenTx.write_search_index(
+    move tx: SessionWrittenTx
+) -> Result<SessionIndexedTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb } {
+    let SessionWrittenTx { conn, commits, rollbacks, plan, accepted, rejected, caller_outcomes, timings } = tx
+    let t0 = std.perf.now_ns()
+    let res = try { write_search_plan(conn, plan, true)? }
+    let search_write_ns = std.perf.now_ns() - t0
+    match res {
+        .Err(e) => {
+            let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+            .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }, move e))
+        }
+        .Ok(_) => .Ok(SessionIndexedTx {
+            conn: move conn
+            commits: commits
+            rollbacks: rollbacks
+            accepted: accepted
+            rejected: rejected
+            caller_outcomes: move caller_outcomes
+            timings: StageTimings {
+                variant_encode_ns: timings.variant_encode_ns
+                signal_write_ns: timings.signal_write_ns
+                search_plan_ns: timings.search_plan_ns
+                search_write_ns: search_write_ns
+                commit_ns: timings.commit_ns
+            }
+        })
+    }
+}
+
+pub fn SessionIndexedTx.commit_batch(
+    move tx: SessionIndexedTx
+) -> Result<(WriterSession, MixedBatchReport), (WriterSession, Error)> needs { duckdb_sys.DuckDb } {
+    let SessionIndexedTx { conn, commits, rollbacks, accepted, rejected, caller_outcomes, timings } = tx
+    let t0 = std.perf.now_ns()
+    let res = try { conn_exec(conn, "COMMIT")? }
+    let commit_ns = std.perf.now_ns() - t0
+    match res {
+        .Err(e) => {
+            let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+            .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }, move e))
+        }
+        .Ok(_) => .Ok((
+            WriterSession { conn: move conn, commits: commits + 1, rollbacks: rollbacks },
+            MixedBatchReport {
+                outcomes: move caller_outcomes
+                accepted: accepted
+                rejected: rejected
+                timings: StageTimings {
+                    variant_encode_ns: timings.variant_encode_ns
+                    signal_write_ns: timings.signal_write_ns
+                    search_plan_ns: timings.search_plan_ns
+                    search_write_ns: timings.search_write_ns
+                    commit_ns: commit_ns
+                }
+            }
+        ))
+    }
+}
+
+// Pure pre-transaction staging + single-pass set-based dedupe + ONE atomic commit.
+// Always executes at most 1 DuckDB transaction with 0 rollbacks on bad/duplicate items.
+pub fn WriterSession.write_mixed_staged(
+    move sess: WriterSession
+    batches: [SignalBatch]
+) -> (WriterSession, Result<MixedBatchReport, Error>) needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let staged = match try { prestage_mixed_batch(batches)? } {
+        .Ok(st) => st
+        .Err(e) => return (move sess, .Err(move e))
+    }
+    if staged.spans.is_empty() && staged.logs.is_empty() && staged.metric_records.is_empty() {
+        let total_rejected: u64 = 0
+        for i in 0..staged.outcomes.len() {
+            total_rejected += staged.outcomes.items.get(i).rejected
+        }
+        return (
+            move sess,
+            .Ok(MixedBatchReport {
+                outcomes: move staged.outcomes
+                accepted: 0
+                rejected: total_rejected
+                timings: StageTimings {
+                    variant_encode_ns: staged.variant_encode_ns
+                    signal_write_ns: 0
+                    search_plan_ns: staged.search_plan_ns
+                    search_write_ns: 0
+                    commit_ns: 0
+                }
+            })
+        )
+    }
+
+    let tx0 = match WriterSession.begin_tx(move sess) {
+        .Ok(t) => t
+        .Err((s_back, e)) => return (move s_back, .Err(move e))
+    }
+    let tx1 = match write_prepared_tx(move tx0, batches, move staged) {
+        .Ok(t) => t
+        .Err((s_back, e)) => return (move s_back, .Err(move e))
+    }
+    let tx2 = match SessionWrittenTx.write_search_index(move tx1) {
+        .Ok(t) => t
+        .Err((s_back, e)) => return (move s_back, .Err(move e))
+    }
+    match SessionIndexedTx.commit_batch(move tx2) {
+        .Ok((s_back, rep)) => (move s_back, .Ok(move rep))
+        .Err((s_back, e)) => (move s_back, .Err(move e))
+    }
+}

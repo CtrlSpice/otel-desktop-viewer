@@ -567,3 +567,495 @@ test "profiles 2000 spans, 2000 logs, and 2000 metric datapoints" {
         std.sys.Stdio.eprintln("peak_rss_bytes=${rss}")
     }
 }
+
+test "mixed multi-caller batch commits atomically with per-caller outcomes" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0xabcdu64, 0x1234u64)?
+        // Caller 0: 2 new spans (span_id 1 and 2)
+        let c0 = build_rich_traces(policy, tid, test_span_id(1)?, test_span_id(2)?)?
+
+        // Caller 1: 1 duplicate of Caller 0 (span_id 1) + 1 new span (span_id 3)
+        let sp_dup = redaction.RawSpanBuilder.new("dup-from-caller-1")
+        sp_dup.set_trace_id(.Some(tid))
+        sp_dup.set_span_id(.Some(test_span_id(1)?))
+        let sp_new = redaction.RawSpanBuilder.new("new-from-caller-1")
+        sp_new.set_trace_id(.Some(tid))
+        sp_new.set_span_id(.Some(test_span_id(3)?))
+        let ss1 = redaction.RawScopeSpansBuilder.new(sample_scope("checkout.tracer", "1.0.0"), "https://otel.dev/scope")
+        ss1.push_span(sp_dup.build())
+        ss1.push_span(sp_new.build())
+        let rs1 = redaction.RawResourceSpansBuilder.new(sample_resource("checkout", "env", "prod"), "https://otel.dev/res")
+        rs1.push_scope_spans(ss1.build())
+        let tb1 = redaction.TraceBatchBuilder.new()
+        tb1.push_resource_spans(rs1.build())
+        let c1 = policy.redact_traces(tb1.build())
+
+        // Caller 2: 2 logs
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ids.TimestampNs.from_u64(1700000000000000100u64))
+        l1.set_severity(9, "INFO")
+        l1.set_body(redaction.RawValue.str_val("caller 2 log one"))
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ids.TimestampNs.from_u64(1700000000000000200u64))
+        l2.set_severity(13, "WARN")
+        l2.set_body(redaction.RawValue.str_val("caller 2 log two"))
+        let sl2 = redaction.RawScopeLogsBuilder.new(sample_scope("log.svc", "1.0"))
+        sl2.push_log_record(l1.build())
+        sl2.push_log_record(l2.build())
+        let rl2 = redaction.RawResourceLogsBuilder.new(sample_resource("logger", "", ""))
+        rl2.push_scope_logs(sl2.build())
+        let lb2 = redaction.LogBatchBuilder.new()
+        lb2.push_resource_logs(rl2.build())
+        let c2 = policy.redact_logs(lb2.build())
+
+        // Caller 3: 1 Gauge metric + 1 Summary metric (rejected)
+        let gp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000300u64), .Double(7.5))
+        let gm = redaction.RawMetricBuilder.new("mixed.gauge", "Gauge", "1").build_gauge([gp.build()])
+        let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000400u64), 3, 9.0)
+        let summ = redaction.RawMetricBuilder.new("mixed.summary", "Summary", "1").build_summary([sum_dp.build()])
+        let sm3 = redaction.RawScopeMetricsBuilder.new(sample_scope("metrics.svc", "1.0"))
+        sm3.push_metric(gm)
+        sm3.push_metric(summ)
+        let rm3 = redaction.RawResourceMetricsBuilder.new(sample_resource("metrics-app", "", ""))
+        rm3.push_scope_metrics(sm3.build())
+        let mb3 = redaction.MetricBatchBuilder.new()
+        mb3.push_resource_metrics(rm3.build())
+        let c3 = policy.redact_metrics(mb3.build())
+
+        let batches: Vec<SignalBatch> = [
+            .Traces(move c0),
+            .Traces(move c1),
+            .Logs(move c2),
+            .Metrics(move c3),
+        ]
+
+        let tx0 = s.begin_ingest()?
+        let tx1 = tx0.write_mixed_batch(batches.view_of())?
+        let tx2 = tx1.write_search_index()?
+        let rep = tx2.commit_batch()?
+
+        assert rep.accepted == 6
+        assert rep.rejected == 2
+        assert rep.outcomes.len() == 4
+        assert rep.outcomes.items.get(0) == CallerOutcome { accepted: 2, rejected: 0 }
+        assert rep.outcomes.items.get(1) == CallerOutcome { accepted: 1, rejected: 1 }
+        assert rep.outcomes.items.get(2) == CallerOutcome { accepted: 2, rejected: 0 }
+        assert rep.outcomes.items.get(3) == CallerOutcome { accepted: 1, rejected: 1 }
+
+        let counts = s.table_counts()?
+        assert counts.spans == 3
+        assert counts.logs == 2
+        assert counts.metric_records == 1
+        assert counts.metric_points == 1
+        assert store_query_str(s, "select name from spans where span_id = 1")? == .Some("POST /checkout")
+        assert store_query_str(s, "select name from spans where span_id = 3")? == .Some("new-from-caller-1")
+        let dup_postings = store_query_u64(s, "select count(*) from (select signal, root_id, token_id, count(*) as c from search_token_postings group by signal, root_id, token_id having c > 1)")?
+        assert dup_postings == .Some(0u64)
+    }
+}
+
+test "persistent WriterSession matches Store.ingest_* across 50 consecutive transactions and logs speedup" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s_fresh = Store.open_memory(ddl)?
+        defer Store.close(move s_fresh)
+        let s_sess = Store.open_memory(ddl)?
+        defer Store.close(move s_sess)
+
+        let n_tx: u64 = 50
+        let t_fresh_0 = std.perf.now_ns()
+        for i in 1..(n_tx + 1) {
+            if i % 3 == 0 {
+                let lr = redaction.RawLogRecordBuilder.new()
+                lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64 + i))
+                lr.set_severity(9, "INFO")
+                lr.set_body(redaction.RawValue.str_val("log-${i}"))
+                let sl = redaction.RawScopeLogsBuilder.new(sample_scope("log.svc", "1.0"))
+                sl.push_log_record(lr.build())
+                let rl = redaction.RawResourceLogsBuilder.new(sample_resource("svc-log", "env", "prod"))
+                rl.push_scope_logs(sl.build())
+                let lb = redaction.LogBatchBuilder.new()
+                lb.push_resource_logs(rl.build())
+                let _ = s_fresh.ingest_logs(policy.redact_logs(lb.build()))?
+            } else if i % 3 == 1 {
+                let sp = redaction.RawSpanBuilder.new("op-${i}")
+                sp.set_trace_id(.Some(test_trace_id(50, i)?))
+                sp.set_span_id(.Some(test_span_id(i)?))
+                sp.set_times(ids.TimestampNs.from_u64(1000 + i), ids.TimestampNs.from_u64(2000 + i))
+                let ss = redaction.RawScopeSpansBuilder.new(sample_scope("sp.svc", "1.0"))
+                ss.push_span(sp.build())
+                let rs = redaction.RawResourceSpansBuilder.new(sample_resource("svc-span", "env", "prod"))
+                rs.push_scope_spans(ss.build())
+                let tb = redaction.TraceBatchBuilder.new()
+                tb.push_resource_spans(rs.build())
+                let _ = s_fresh.ingest_traces(policy.redact_traces(tb.build()))?
+            } else {
+                let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(3000 + i), .Double(i.to_f64()))
+                let m = redaction.RawMetricBuilder.new("m.gauge", "g", "1").build_gauge([dp.build()])
+                let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("m.svc", "1.0"))
+                sm.push_metric(m)
+                let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("svc-met", "env", "prod"))
+                rm.push_scope_metrics(sm.build())
+                let mb = redaction.MetricBatchBuilder.new()
+                mb.push_resource_metrics(rm.build())
+                let _ = s_fresh.ingest_metrics(policy.redact_metrics(mb.build()))?
+            }
+        }
+        let fresh_ns = std.perf.now_ns() - t_fresh_0
+
+        let sess_batches: Vec<SignalBatch> = []
+        for i in 1..(n_tx + 1) {
+            let batch: SignalBatch = if i % 3 == 0 {
+                let lr = redaction.RawLogRecordBuilder.new()
+                lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64 + i))
+                lr.set_severity(9, "INFO")
+                lr.set_body(redaction.RawValue.str_val("log-${i}"))
+                let sl = redaction.RawScopeLogsBuilder.new(sample_scope("log.svc", "1.0"))
+                sl.push_log_record(lr.build())
+                let rl = redaction.RawResourceLogsBuilder.new(sample_resource("svc-log", "env", "prod"))
+                rl.push_scope_logs(sl.build())
+                let lb = redaction.LogBatchBuilder.new()
+                lb.push_resource_logs(rl.build())
+                .Logs(policy.redact_logs(lb.build()))
+            } else if i % 3 == 1 {
+                let sp = redaction.RawSpanBuilder.new("op-${i}")
+                sp.set_trace_id(.Some(test_trace_id(50, i)?))
+                sp.set_span_id(.Some(test_span_id(i)?))
+                sp.set_times(ids.TimestampNs.from_u64(1000 + i), ids.TimestampNs.from_u64(2000 + i))
+                let ss = redaction.RawScopeSpansBuilder.new(sample_scope("sp.svc", "1.0"))
+                ss.push_span(sp.build())
+                let rs = redaction.RawResourceSpansBuilder.new(sample_resource("svc-span", "env", "prod"))
+                rs.push_scope_spans(ss.build())
+                let tb = redaction.TraceBatchBuilder.new()
+                tb.push_resource_spans(rs.build())
+                .Traces(policy.redact_traces(tb.build()))
+            } else {
+                let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(3000 + i), .Double(i.to_f64()))
+                let m = redaction.RawMetricBuilder.new("m.gauge", "g", "1").build_gauge([dp.build()])
+                let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("m.svc", "1.0"))
+                sm.push_metric(m)
+                let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("svc-met", "env", "prod"))
+                rm.push_scope_metrics(sm.build())
+                let mb = redaction.MetricBatchBuilder.new()
+                mb.push_resource_metrics(rm.build())
+                .Metrics(policy.redact_metrics(mb.build()))
+            }
+            sess_batches.push(move batch)
+        }
+
+        let sess = Store.open_writer(s_sess)?
+        let t_sess_0 = std.perf.now_ns()
+        for i in 0..sess_batches.len() {
+            let (next_sess, res) = WriterSession.write_mixed_staged(move sess, sess_batches.view_of()[i..(i + 1)])
+            sess = move next_sess
+            match res {
+                .Ok(rep) => {
+                    assert rep.accepted == 1
+                    assert rep.rejected == 0
+                }
+                .Err(e) => {
+                    WriterSession.close(move sess)
+                    fail e
+                }
+            }
+        }
+        let sess_ns = std.perf.now_ns() - t_sess_0
+        assert sess.commit_count() == n_tx
+        assert sess.rollback_count() == 0
+
+        // Rollback on SessionOpenTx leaves zero leaked rows for subsequent commits.
+        let r_tx = match WriterSession.begin_tx(move sess) {
+            .Ok(t) => t
+            .Err((s_back, e)) => {
+                WriterSession.close(move s_back)
+                fail e
+            }
+        }
+        sess = SessionOpenTx.rollback(move r_tx)
+        assert sess.rollback_count() == 1
+        WriterSession.close(move sess)
+
+        let c_fresh = s_fresh.table_counts()?
+        let c_sess = s_sess.table_counts()?
+        assert c_fresh == c_sess
+
+        let fresh_ms = fresh_ns / 1_000_000u64
+        let sess_ms = sess_ns / 1_000_000u64
+        std.sys.Stdio.eprintln("50_tx_parity: fresh_ms=${fresh_ms} session_ms=${sess_ms} spans=${c_sess.spans} logs=${c_sess.logs} metrics=${c_sess.metric_points}")
+    }
+}
+
+test "pre-tx staging and set-based dedupe commit mixed duplicates and summary in 1 tx with 0 rollbacks" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0x7777u64, 0x8888u64)?
+        // Pre-seed span 1 in DB so Caller 0 hits a real DB collision.
+        let pre_sp = redaction.RawSpanBuilder.new("already-in-db")
+        pre_sp.set_trace_id(.Some(tid))
+        pre_sp.set_span_id(.Some(test_span_id(1)?))
+        let pre_ss = redaction.RawScopeSpansBuilder.new(sample_scope("pre", "1.0"))
+        pre_ss.push_span(pre_sp.build())
+        let pre_rs = redaction.RawResourceSpansBuilder.new(sample_resource("pre-svc", "", ""))
+        pre_rs.push_scope_spans(pre_ss.build())
+        let pre_tb = redaction.TraceBatchBuilder.new()
+        pre_tb.push_resource_spans(pre_rs.build())
+        let pre_rep = s.ingest_traces(policy.redact_traces(pre_tb.build()))?
+        assert pre_rep.accepted == 1
+
+        // Caller 0: span 1 (DB collision, unique orphan-svc resource!) + span 2 (new) + span 2 (intra-batch dup)
+        let sp_db_dup = redaction.RawSpanBuilder.new("db-dup-dropped")
+        sp_db_dup.set_trace_id(.Some(tid))
+        sp_db_dup.set_span_id(.Some(test_span_id(1)?))
+        let rs_orphan = redaction.RawResourceSpansBuilder.new(sample_resource("orphan-svc", "", ""))
+        let ss_orphan = redaction.RawScopeSpansBuilder.new(sample_scope("orphan.sc", "1.0"))
+        ss_orphan.push_span(sp_db_dup.build())
+        rs_orphan.push_scope_spans(ss_orphan.build())
+
+        let sp2a = redaction.RawSpanBuilder.new("span-2-winner")
+        sp2a.set_trace_id(.Some(tid))
+        sp2a.set_span_id(.Some(test_span_id(2)?))
+        let sp2b = redaction.RawSpanBuilder.new("span-2-intra-dup")
+        sp2b.set_trace_id(.Some(tid))
+        sp2b.set_span_id(.Some(test_span_id(2)?))
+        let ss_c0 = redaction.RawScopeSpansBuilder.new(sample_scope("c0.sc", "1.0"))
+        ss_c0.push_span(sp2a.build())
+        ss_c0.push_span(sp2b.build())
+        let rs_c0 = redaction.RawResourceSpansBuilder.new(sample_resource("c0-svc", "", ""))
+        rs_c0.push_scope_spans(ss_c0.build())
+        let tb0 = redaction.TraceBatchBuilder.new()
+        tb0.push_resource_spans(rs_orphan.build())
+        tb0.push_resource_spans(rs_c0.build())
+        let c0 = policy.redact_traces(tb0.build())
+
+        // Caller 1: span 2 (cross-caller dup of Caller 0) + span 3 (new)
+        let sp2c = redaction.RawSpanBuilder.new("span-2-caller-1-dup")
+        sp2c.set_trace_id(.Some(tid))
+        sp2c.set_span_id(.Some(test_span_id(2)?))
+        let sp3 = redaction.RawSpanBuilder.new("span-3-winner")
+        sp3.set_trace_id(.Some(tid))
+        sp3.set_span_id(.Some(test_span_id(3)?))
+        let ss_c1 = redaction.RawScopeSpansBuilder.new(sample_scope("c1.sc", "1.0"))
+        ss_c1.push_span(sp2c.build())
+        ss_c1.push_span(sp3.build())
+        let rs_c1 = redaction.RawResourceSpansBuilder.new(sample_resource("c1-svc", "", ""))
+        rs_c1.push_scope_spans(ss_c1.build())
+        let tb1 = redaction.TraceBatchBuilder.new()
+        tb1.push_resource_spans(rs_c1.build())
+        let c1 = policy.redact_traces(tb1.build())
+
+        // Caller 2: 2 logs
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ids.TimestampNs.from_u64(100))
+        l1.set_severity(9, "INFO")
+        l1.set_body(redaction.RawValue.str_val("log one"))
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ids.TimestampNs.from_u64(200))
+        l2.set_severity(13, "WARN")
+        l2.set_body(redaction.RawValue.str_val("log two"))
+        let sl2 = redaction.RawScopeLogsBuilder.new(sample_scope("c2.sc", "1.0"))
+        sl2.push_log_record(l1.build())
+        sl2.push_log_record(l2.build())
+        let rl2 = redaction.RawResourceLogsBuilder.new(sample_resource("c2-svc", "", ""))
+        rl2.push_scope_logs(sl2.build())
+        let lb2 = redaction.LogBatchBuilder.new()
+        lb2.push_resource_logs(rl2.build())
+        let c2 = policy.redact_logs(lb2.build())
+
+        // Caller 3: 1 Gauge + 1 unsupported Summary (rejected in memory before BEGIN TRANSACTION)
+        let gp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(300), .Double(5.5))
+        let gm = redaction.RawMetricBuilder.new("staged.gauge", "g", "1").build_gauge([gp.build()])
+        let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(400), 2, 7.0)
+        let summ = redaction.RawMetricBuilder.new("staged.summary", "s", "1").build_summary([sum_dp.build()])
+        let sm3 = redaction.RawScopeMetricsBuilder.new(sample_scope("c3.sc", "1.0"))
+        sm3.push_metric(gm)
+        sm3.push_metric(summ)
+        let rm3 = redaction.RawResourceMetricsBuilder.new(sample_resource("c3-svc", "", ""))
+        rm3.push_scope_metrics(sm3.build())
+        let mb3 = redaction.MetricBatchBuilder.new()
+        mb3.push_resource_metrics(rm3.build())
+        let c3 = policy.redact_metrics(mb3.build())
+
+        let batches: Vec<SignalBatch> = [
+            .Traces(move c0),
+            .Traces(move c1),
+            .Logs(move c2),
+            .Metrics(move c3),
+        ]
+
+        let sess = Store.open_writer(s)?
+        let (sess_done, res) = WriterSession.write_mixed_staged(move sess, batches.view_of())
+        let commits = sess_done.commit_count()
+        let rollbacks = sess_done.rollback_count()
+        WriterSession.close(move sess_done)
+
+        assert commits == 1
+        assert rollbacks == 0
+        let rep = res?
+        assert rep.accepted == 5
+        assert rep.rejected == 4
+        assert rep.outcomes.items.get(0) == CallerOutcome { accepted: 1, rejected: 2 }
+        assert rep.outcomes.items.get(1) == CallerOutcome { accepted: 1, rejected: 1 }
+        assert rep.outcomes.items.get(2) == CallerOutcome { accepted: 2, rejected: 0 }
+        assert rep.outcomes.items.get(3) == CallerOutcome { accepted: 1, rejected: 1 }
+
+        let counts = s.table_counts()?
+        assert counts.spans == 3
+        assert counts.logs == 2
+        assert counts.metric_records == 1
+        assert counts.metric_points == 1
+        assert store_query_str(s, "select name from spans where span_id = 1")? == .Some("already-in-db")
+        assert store_query_str(s, "select name from spans where span_id = 2")? == .Some("span-2-winner")
+        assert store_query_str(s, "select name from spans where span_id = 3")? == .Some("span-3-winner")
+        assert store_query_u64(s, "select count(*) from search_services where name = 'orphan-svc'")? == .Some(0u64)
+        let dup_postings = store_query_u64(s, "select count(*) from (select signal, root_id, token_id, count(*) as c from search_token_postings group by signal, root_id, token_id having c > 1)")?
+        assert dup_postings == .Some(0u64)
+    }
+}
+
+test "PreStagedMetricRef preserves exact source point indices for search indexing" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+
+        let attrs0 = redaction.RawMapBuilder.new()
+        attrs0.put_str("point.tag", "rejected-point-zero")
+        let dp0 = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1000), .Double(1.0))
+        dp0.with_attributes(attrs0.into_raw())
+
+        let attrs1 = redaction.RawMapBuilder.new()
+        attrs1.put_str("point.tag", "accepted-point-one")
+        let dp1 = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(2000), .Double(2.0))
+        dp1.with_attributes(attrs1.into_raw())
+
+        let gm = redaction.RawMetricBuilder.new("src.idx.gauge", "g", "1").build_gauge([dp0.build(), dp1.build()])
+        let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("idx.sc", "1.0"))
+        sm.push_metric(gm)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("idx-svc", "", ""))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let batches: Vec<SignalBatch> = [.Metrics(policy.redact_metrics(mb.build()))]
+
+        let staged = prestage_mixed_batch(batches.view_of())?
+        assert staged.metric_refs.len() == 1
+        let mref = staged.metric_refs.items.get(0)
+        assert mref.accepted_points == 2
+        assert mref.point_ids.len() == 2
+        assert mref.point_src_indices.len() == 2
+        assert mref.point_src_indices.items.get(0) == 0u64
+        assert mref.point_src_indices.items.get(1) == 1u64
+
+        // Simulate point 0 having been rejected during pre-staging while point 1 kept dense point_ordinal = 0.
+        let kept_pt_id = mref.point_ids.items.get(1)
+        let kept_pt_row = staged.metric_points.items.get(1)
+        let patched_pt = StagedMetricPoint {
+            id_str: kept_pt_row.id_str.clone()
+            record_id_str: kept_pt_row.record_id_str.clone()
+            point_ordinal: 0u32
+            metric_id_str: kept_pt_row.metric_id_str.clone()
+            resource_id_str: kept_pt_row.resource_id_str.clone()
+            timestamp: kept_pt_row.timestamp
+            start_time: kept_pt_row.start_time
+            flags: kept_pt_row.flags
+            double_value: kept_pt_row.double_value
+            int_value: kept_pt_row.int_value
+            value_type: match kept_pt_row.value_type { .Some(s) => .Some(s.clone()), .None => .None }
+            count: kept_pt_row.count
+            sum: kept_pt_row.sum
+            min: kept_pt_row.min
+            max: kept_pt_row.max
+            bucket_counts: .None
+            explicit_bounds: .None
+            scale: kept_pt_row.scale
+            zero_count: kept_pt_row.zero_count
+            zero_threshold: kept_pt_row.zero_threshold
+            positive_bucket_offset: kept_pt_row.positive_bucket_offset
+            positive_bucket_counts: .None
+            negative_bucket_offset: kept_pt_row.negative_bucket_offset
+            negative_bucket_counts: .None
+            attrs_blob: kept_pt_row.attrs_blob.clone()
+            attribute_key: kept_pt_row.attribute_key.clone()
+            exemplar_count: 0u32
+        }
+        let patched_ref = PreStagedMetricRef {
+            caller_idx: mref.caller_idx
+            ri: mref.ri
+            si: mref.si
+            mi: mref.mi
+            res_local_id: mref.res_local_id
+            sc_local_id: mref.sc_local_id
+            res_id: mref.res_id
+            sc_id: mref.sc_id
+            accepted_points: 1u64
+            point_ids: [kept_pt_id]
+            point_src_indices: [1u64]
+        }
+        let patched_staged = PreparedMixedBatch {
+            only_logs: staged.only_logs
+            candidate_keys: move staged.candidate_keys
+            res_rows: move staged.res_rows
+            res_refs: move staged.res_refs
+            sc_rows: move staged.sc_rows
+            sc_refs: move staged.sc_refs
+            spans: move staged.spans
+            events: move staged.events
+            links: move staged.links
+            logs: move staged.logs
+            metric_refs: [move patched_ref]
+            metric_records: move staged.metric_records
+            metric_points: [move patched_pt]
+            exemplars: []
+            outcomes: move staged.outcomes
+            variant_encode_ns: staged.variant_encode_ns
+            search_plan_ns: staged.search_plan_ns
+        }
+
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let sess = Store.open_writer(s)?
+        let tx0 = match WriterSession.begin_tx(move sess) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx1 = match write_prepared_tx(move tx0, batches.view_of(), move patched_staged) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx2 = match SessionWrittenTx.write_search_index(move tx1) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let (sess_done, rep) = match SessionIndexedTx.commit_batch(move tx2) {
+            .Ok((sb, r)) => (move sb, move r)
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        WriterSession.close(move sess_done)
+        assert rep.accepted == 1
+
+        // Search index must contain point 1's attribute value and NOT point 0's rejected value.
+        assert store_query_u64(s, "select count(*) from search_values where value = 'accepted-point-one'")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from search_values where value = 'rejected-point-zero'")? == .Some(0u64)
+    }
+}

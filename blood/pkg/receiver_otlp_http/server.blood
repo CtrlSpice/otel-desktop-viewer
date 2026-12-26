@@ -1,0 +1,841 @@
+namespace receiver_otlp_http
+
+/// Runtime configuration for the modular OTLP/HTTP ingest receiver.
+@derive(Copy, Eq, Show)
+pub struct ServerConfig {
+    pub max_body_bytes: u64 = 33_554_432u64
+    pub max_decompressed_bytes: u64 = 67_108_864u64
+    pub worker_count: u64 = 16u64
+    pub idle_ms: u64 = 10_000u64
+    pub profile: bool = false
+}
+
+priv const ROUTE_HEALTHZ: u32 = 1u32
+priv const ROUTE_TRACES: u32 = 2u32
+priv const ROUTE_LOGS: u32 = 3u32
+priv const ROUTE_METRICS: u32 = 4u32
+
+priv const DECOMPRESS_STEP_BYTES: u64 = 65_536u64
+priv const ACCEPT_QUEUE_CAP: u64 = 64u64
+priv const MIN_WORKERS: u64 = 1u64
+priv const MAX_WORKERS: u64 = 32u64
+priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64
+priv const RECV_STEP_BYTES: u64 = 65_536u64
+priv const ACCEPT_TOKEN: u64 = 1u64
+priv const CONN_TOKEN: u64 = 1u64
+
+@derive(Copy, Eq)
+priv enum SignalKind {
+    Traces
+    Logs
+    Metrics
+}
+
+@derive(Copy, Eq)
+priv enum ContentEncoding {
+    Identity
+    Gzip
+}
+
+@derive(Copy, Eq)
+priv enum WireFormat {
+    Json
+    Protobuf
+}
+
+priv fn signal_name(kind: SignalKind) -> str {
+    match kind {
+        .Traces => "traces"
+        .Logs => "logs"
+        .Metrics => "metrics"
+    }
+}
+
+priv fn rejected_json_field(kind: SignalKind) -> str {
+    match kind {
+        .Traces => "rejectedSpans"
+        .Logs => "rejectedLogRecords"
+        .Metrics => "rejectedDataPoints"
+    }
+}
+
+priv fn encoding_name(fmt: WireFormat) -> str {
+    match fmt {
+        .Json => "json"
+        .Protobuf => "protobuf"
+    }
+}
+
+priv fn clamp_worker_count(requested: u64) -> u64 {
+    if requested < MIN_WORKERS {
+        MIN_WORKERS
+    } else if requested > MAX_WORKERS {
+        MAX_WORKERS
+    } else {
+        requested
+    }
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+priv fn proto_response(status: u16, move body: Vec<u8>) -> http.Response {
+    http.Response.bytes(status, move body).with_content_type("application/x-protobuf")
+}
+
+priv fn sink_error_response(err: ingest.SinkError) -> http.Response {
+    match err {
+        ingest.SinkError.Overloaded { retry_after_secs } => {
+            let body = http.Response.error_json(503u16, "overloaded", "telemetry sink overloaded")
+            body.with_header("Retry-After", "${retry_after_secs}")
+        }
+        ingest.SinkError.ShuttingDown => {
+            let body = http.Response.error_json(503u16, "shutting_down", "telemetry sink shutting down")
+            body.with_header("Retry-After", "1")
+        }
+        ingest.SinkError.Storage { message } => {
+            http.Response.error_json(500u16, "store_error", message)
+        }
+    }
+}
+
+priv fn parse_content_encoding(raw: Option<str>) -> ContentEncoding fails { http.Response } {
+    let .Some(value) = raw else {
+        return .Identity
+    }
+    let trimmed: [u8] = std.bytes.trim_ascii(value)
+    if trimmed.len == 0 || std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "identity") {
+        return .Identity
+    }
+    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "gzip") {
+        return .Gzip
+    }
+    fail http.Response.error_json(415u16, "unsupported_content_encoding", "unsupported Content-Encoding header")
+}
+
+priv fn parse_content_type(raw: Option<str>) -> WireFormat fails { http.Response } {
+    let .Some(value) = raw else {
+        fail http.Response.error_json(415u16, "unsupported_media_type", "missing Content-Type header")
+    }
+    let bytes: [u8] = value
+    let end: u64 = bytes.len
+    for i in 0..bytes.len {
+        if bytes[i] == ';' {
+            end = i
+            break
+        }
+    }
+    let media: [u8] = std.bytes.trim_ascii(bytes[0..end])
+    if std.bytes.eq_ignore_ascii_case(media, 0, media.len, "application/json") {
+        return .Json
+    }
+    if std.bytes.eq_ignore_ascii_case(media, 0, media.len, "application/x-protobuf") {
+        return .Protobuf
+    }
+    fail http.Response.error_json(415u16, "unsupported_media_type", "unsupported Content-Type header")
+}
+
+priv fn gzip_error_response(err: std.compress.gzip.Error) -> http.Response {
+    match err {
+        std.compress.gzip.Error.OutputTooLarge => http.Response.error_json(
+            413u16,
+            "decompressed_body_too_large",
+            "decompressed request body exceeds configured limit",
+        )
+        std.compress.gzip.Error.BadMagic => http.Response.error_json(400u16, "invalid_gzip", "invalid gzip header")
+        std.compress.gzip.Error.Truncated => http.Response.error_json(400u16, "invalid_gzip", "truncated gzip stream")
+        std.compress.gzip.Error.ChecksumMismatch => http.Response.error_json(
+            400u16,
+            "invalid_gzip",
+            "gzip checksum mismatch",
+        )
+        std.compress.gzip.Error.Corrupt => http.Response.error_json(400u16, "invalid_gzip", "corrupt gzip stream")
+    }
+}
+
+priv fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Vec<u8> fails { http.Response } {
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out })
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < input.len {
+        let (consumed, emitted) = dec.push_bounded(input[pos..input.len], DECOMPRESS_STEP_BYTES, mut out) catch {
+            e => fail gzip_error_response(e)
+        }
+        if consumed == 0 && emitted == 0 && !dec.is_finished() {
+            fail http.Response.error_json(400u16, "invalid_gzip", "corrupt gzip stream")
+        }
+        pos += consumed
+        if dec.is_finished() && pos == input.len {
+            break
+        }
+        if consumed == 0 && dec.is_finished() {
+            break
+        }
+    }
+    let _tail = dec.finish(mut out) catch {
+        e => fail gzip_error_response(e)
+    }
+    out
+}
+
+priv fn partial_success_message(decode_rejected: u64, sink_rejected: u64) -> str {
+    let total = decode_rejected + sink_rejected
+    if total == 0 {
+        return ""
+    }
+    if decode_rejected > 0 && sink_rejected > 0 {
+        return "dropped ${decode_rejected} malformed records and ${sink_rejected} unsupported records"
+    }
+    if decode_rejected > 0 {
+        return "dropped ${decode_rejected} malformed records"
+    }
+    "dropped ${sink_rejected} unsupported records"
+}
+
+priv fn emit_profile_line(
+    kind: SignalKind,
+    fmt: WireFormat,
+    body_bytes: u64,
+    decompress_ns: u64,
+    decode_ns: u64,
+    report: ingest.SubmitReport,
+    total_rejected: u64,
+    total_ns: u64,
+) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"signal\":\"")
+    out.push_str(signal_name(kind))
+    out.push_str("\",\"encoding\":\"")
+    out.push_str(encoding_name(fmt))
+    out.push_str("\",\"body_bytes\":")
+    out.push_u64(body_bytes)
+    out.push_str(",\"decompress_ns\":")
+    out.push_u64(decompress_ns)
+    out.push_str(",\"decode_ns\":")
+    out.push_u64(decode_ns)
+    out.push_str(",\"redact_ns\":")
+    out.push_u64(report.redact_ns)
+    out.push_str(",\"variant_encode_ns\":")
+    out.push_u64(report.variant_encode_ns)
+    out.push_str(",\"signal_write_ns\":")
+    out.push_u64(report.signal_write_ns)
+    out.push_str(",\"search_plan_ns\":")
+    out.push_u64(report.search_plan_ns)
+    out.push_str(",\"search_write_ns\":")
+    out.push_u64(report.search_write_ns)
+    out.push_str(",\"commit_ns\":")
+    out.push_u64(report.commit_ns)
+    out.push_str(",\"total_ns\":")
+    out.push_u64(total_ns)
+    out.push_str(",\"accepted\":")
+    out.push_u64(report.accepted)
+    out.push_str(",\"rejected\":")
+    out.push_u64(total_rejected)
+    out.push_str(",\"coalesced_requests\":")
+    out.push_u64(report.coalesced_requests)
+    out.push_str(",\"commit_seq\":")
+    out.push_u64(report.commit_seq)
+    out.push_byte('}')
+    std.sys.Stdio.eprintln(out.into_str_lossy())
+}
+
+priv fn build_ingest_response(
+    kind: SignalKind,
+    fmt: WireFormat,
+    decode_rejected: u64,
+    sink_rejected: u64,
+) -> http.Response {
+    let total_rejected = decode_rejected + sink_rejected
+    let msg = partial_success_message(decode_rejected, sink_rejected)
+    match fmt {
+        .Json => {
+            let body = encode_partial_success_json(rejected_json_field(kind), total_rejected, msg)
+            json_response(200u16, move body)
+        }
+        .Protobuf => {
+            let body = encode_partial_success_proto(total_rejected, msg)
+            proto_response(200u16, move body)
+        }
+    }
+}
+
+priv fn process_traces(
+    payload: [u8],
+    fmt: WireFormat,
+) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
+    let t_dec = std.perf.now_ns()
+    let DecodedTraces { batch, rejected } = match fmt {
+        .Json => decode_traces_json(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+        .Protobuf => decode_traces_proto(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+    }
+    let decode_ns = std.perf.now_ns() - t_dec
+
+    let report = ingest.TelemetrySink.submit_traces(move batch) catch {
+        e => fail sink_error_response(e)
+    }
+    (rejected, decode_ns, report)
+}
+
+priv fn process_logs(
+    payload: [u8],
+    fmt: WireFormat,
+) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
+    let t_dec = std.perf.now_ns()
+    let DecodedLogs { batch, rejected } = match fmt {
+        .Json => decode_logs_json(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+        .Protobuf => decode_logs_proto(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+    }
+    let decode_ns = std.perf.now_ns() - t_dec
+
+    let report = ingest.TelemetrySink.submit_logs(move batch) catch {
+        e => fail sink_error_response(e)
+    }
+    (rejected, decode_ns, report)
+}
+
+priv fn process_metrics(
+    payload: [u8],
+    fmt: WireFormat,
+) -> (u64, u64, ingest.SubmitReport) needs { ingest.TelemetrySink } fails { http.Response } {
+    let t_dec = std.perf.now_ns()
+    let DecodedMetrics { batch, rejected } = match fmt {
+        .Json => decode_metrics_json(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+        .Protobuf => decode_metrics_proto(payload) catch {
+            e => fail http.Response.error_json(400u16, "decode_error", e.message)
+        }
+    }
+    let decode_ns = std.perf.now_ns() - t_dec
+
+    let report = ingest.TelemetrySink.submit_metrics(move batch) catch {
+        e => fail sink_error_response(e)
+    }
+    (rejected, decode_ns, report)
+}
+
+priv fn handle_healthz() -> http.Response needs { ingest.HealthProbe } {
+    let ver = ingest.HealthProbe.schema_version() catch {
+        e => return sink_error_response(e)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"schemaVersion\":")
+    if ver < 0 {
+        out.push_byte('-')
+        out.push_u64((0i64 - ver).to_u64())
+    } else {
+        out.push_u64(ver.to_u64())
+    }
+    out.push_byte('}')
+    json_response(200u16, out.into_str_lossy())
+}
+
+priv fn dispatch_payload(
+    kind: SignalKind,
+    payload: [u8],
+    fmt: WireFormat,
+    body_bytes: u64,
+    decompress_ns: u64,
+    t_start: u64,
+    profile: bool,
+) -> http.Response needs { ingest.TelemetrySink, std.sys.Stdio } {
+    let outcome = try {
+        let (decode_rejected, decode_ns, report) = match kind {
+            .Traces => process_traces(payload, fmt)?
+            .Logs => process_logs(payload, fmt)?
+            .Metrics => process_metrics(payload, fmt)?
+        }
+        let total_rejected = decode_rejected + report.rejected
+        if profile {
+            let total_ns = std.perf.now_ns() - t_start
+            emit_profile_line(kind, fmt, body_bytes, decompress_ns, decode_ns, report, total_rejected, total_ns)
+        }
+        build_ingest_response(kind, fmt, decode_rejected, report.rejected)
+    }
+    match outcome {
+        .Ok(resp) => resp
+        .Err(err_resp) => err_resp
+    }
+}
+
+priv fn handle_ingest(
+    req: http.Request,
+    kind: SignalKind,
+    config: ServerConfig,
+) -> http.Response needs { ingest.TelemetrySink, std.sys.Stdio } {
+    let t_start = std.perf.now_ns()
+    let raw_body: [u8] = req.body_bytes()
+    let body_bytes: u64 = raw_body.len
+    if body_bytes > config.max_body_bytes {
+        return http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit")
+    }
+
+    let encoding = parse_content_encoding(req.header("content-encoding")) catch {
+        err_resp => return err_resp
+    }
+    let fmt = parse_content_type(req.header("content-type")) catch {
+        err_resp => return err_resp
+    }
+
+    match encoding {
+        .Identity => dispatch_payload(kind, raw_body, fmt, body_bytes, 0u64, t_start, config.profile)
+        .Gzip => {
+            let t_decomp = std.perf.now_ns()
+            let decompressed = decompress_gzip_bounded(raw_body, config.max_decompressed_bytes) catch {
+                err_resp => return err_resp
+            }
+            let decompress_ns = std.perf.now_ns() - t_decomp
+            dispatch_payload(
+                kind,
+                decompressed.view_of(),
+                fmt,
+                body_bytes,
+                decompress_ns,
+                t_start,
+                config.profile,
+            )
+        }
+    }
+}
+
+/// Modular OTLP/HTTP v1 receiver application layer.
+///
+/// Decodes wire payloads directly into linear `redaction.Unredacted*` batches and submits
+/// them to `ingest.TelemetrySink` without touching `redaction.Policy`, `store`, or DuckDB.
+pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, ingest.HealthProbe, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(http.Method.Post, "/v1/traces", ROUTE_TRACES)?
+        b.add(http.Method.Post, "/v1/logs", ROUTE_LOGS)?
+        b.add(http.Method.Post, "/v1/metrics", ROUTE_METRICS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        match req.route_id() {
+            ROUTE_HEALTHZ => handle_healthz()
+            ROUTE_TRACES => handle_ingest(req, SignalKind.Traces, config)
+            ROUTE_LOGS => handle_ingest(req, SignalKind.Logs, config)
+            ROUTE_METRICS => handle_ingest(req, SignalKind.Metrics, config)
+            _ => http.Response.error_json(404u16, "not_found", "route not found")
+        }
+    }
+}
+
+priv fn poll_interest_for(want: http.Interest) -> std.sys.Interest {
+    match want {
+        http.Interest.Read => std.sys.Interest.of(.Readable)
+        http.Interest.Write => std.sys.Interest.of(.Writable)
+        http.Interest.Nothing => std.sys.Interest.empty()
+    }
+}
+
+priv fn drive_service(mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) needs { http.App } {
+    if closing {
+        http.received_service_closing(mut conn, router, http_cfg, now)
+    } else {
+        http.received_service(mut conn, router, http_cfg, now)
+    }
+}
+
+priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> bool needs { http.App, std.sys.Net } {
+    loop {
+        if !(http.interest(conn) is http.Interest.Write) {
+            return true
+        }
+        if conn.tx.len() <= conn.sent {
+            http.wrote(mut conn, 0u64, http_cfg, now.ms)
+            if http.interest(conn) is http.Interest.Read && conn.owed() {
+                drive_service(mut conn, router, http_cfg, now, closing)
+                continue
+            }
+            return true
+        }
+        let send_res = try {
+            std.sys.Net.send_from(fd, conn.tx, conn.sent)?
+        }
+        match send_res {
+            .Ok(sent_n) => {
+                http.wrote(mut conn, sent_n, http_cfg, now.ms)
+                if sent_n == 0u64 {
+                    return true
+                }
+                if http.interest(conn) is http.Interest.Read && conn.owed() {
+                    drive_service(mut conn, router, http_cfg, now, closing)
+                    continue
+                }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
+                    return true
+                }
+                conn.hung_up()
+                return false
+            }
+        }
+    }
+}
+
+priv fn read_conn_rx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> bool needs { http.App, std.sys.Net } {
+    loop {
+        if !(http.interest(conn) is http.Interest.Read) {
+            return true
+        }
+        let recv_res = try {
+            std.sys.Net.recv_upto(fd, mut conn.rx, RECV_STEP_BYTES)?
+        }
+        match recv_res {
+            .Ok(0u64) => {
+                conn.hung_up()
+                return false
+            }
+            .Ok(_n) => {
+                drive_service(mut conn, router, http_cfg, now, closing)
+                if !flush_conn_tx(fd, mut conn, router, http_cfg, now, closing) {
+                    return false
+                }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    return true
+                }
+                if e.is_interrupted() {
+                    continue
+                }
+                conn.hung_up()
+                return false
+            }
+        }
+    }
+}
+
+priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.shutdown_write(fd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn serve_one_conn(
+    move fd: std.os.Fd,
+    stop: std.tasks.CancelToken,
+    router: http.Router,
+    http_cfg: http.Config,
+) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    let date_cache = http.DateCache.new()
+    let conn = http.Conn.open(http_cfg, date_cache.now().ms)
+
+    let poll_res = try { std.sys.Poll.open()? }
+    let .Ok(poll) = poll_res else {
+        return
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    let token = std.sys.Token { raw: CONN_TOKEN }
+    let cur_interest = std.sys.Interest.of(.Readable)
+    let reg_res = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), token, cur_interest)? }
+    if reg_res is .Err(_) {
+        return
+    }
+
+    let half_closed = false
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    loop {
+        let stopping = stop.is_cancelled()
+
+        match conn.phase() {
+            http.Phase.Closed => break
+            http.Phase.Closing { .. } => {
+                if !half_closed {
+                    if !try_shutdown_write(fd) {
+                        conn.hung_up()
+                        break
+                    }
+                    half_closed = true
+                }
+                if stopping {
+                    break
+                }
+            }
+            http.Phase.Reading { .. } => {
+                if stopping && !conn.owed() && conn.rx.len() == conn.at {
+                    break
+                }
+            }
+            _ => {}
+        }
+
+        let want = http.interest(conn)
+        if want is http.Interest.Nothing {
+            break
+        }
+        let next_interest = poll_interest_for(want)
+        if next_interest != cur_interest {
+            let mod_res = try { std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, next_interest)? }
+            if mod_res is .Err(_) {
+                break
+            }
+            cur_interest = next_interest
+        }
+
+        events.clear()
+        let wait_res = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_TIMEOUT_NS))? }
+        if wait_res is .Err(e) {
+            if e.is_interrupted() {
+                continue
+            }
+            break
+        }
+
+        let now = date_cache.now()
+        let stopping = stop.is_cancelled()
+
+        if events.len() > 0u64 {
+            let ev = events[0u64]
+            if ev.error {
+                conn.hung_up()
+                break
+            }
+            let alive = match http.interest(conn) {
+                http.Interest.Read => read_conn_rx(fd, mut conn, router, http_cfg, now, stopping)
+                http.Interest.Write => flush_conn_tx(fd, mut conn, router, http_cfg, now, stopping)
+                http.Interest.Nothing => false
+            }
+            if !alive {
+                break
+            }
+            if ev.hangup && conn.phase() is http.Phase.Closing { .. } {
+                conn.hung_up()
+                break
+            }
+        }
+
+        if conn.phase() is http.Phase.Closing { .. } && !half_closed {
+            if !try_shutdown_write(fd) {
+                conn.hung_up()
+                break
+            }
+            half_closed = true
+            if stopping {
+                break
+            }
+        }
+
+        http.tick(mut conn, http_cfg, now)
+        if conn.phase() is http.Phase.Closed {
+            break
+        }
+    }
+}
+
+priv fn worker_loop(
+    rx: std.sync.Receiver<std.os.Fd>,
+    stop: std.tasks.CancelToken,
+    config: ServerConfig,
+    http_cfg: http.Config,
+) needs { ingest.TelemetrySink, ingest.HealthProbe, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { OtlpApp(config) } {
+        let router_res = try { http.compile_app()? }
+        let .Ok(router) = router_res else {
+            return
+        }
+        loop {
+            if stop.is_cancelled() {
+                break
+            }
+            match std.sync.Receiver.recv_timeout(rx, POLL_TIMEOUT_NS) {
+                .Ok(client_fd) => {
+                    serve_one_conn(move client_fd, stop, router, http_cfg)
+                }
+                .Err(std.sync.RecvTimeoutError.Timeout) => continue
+                .Err(std.sync.RecvTimeoutError.Closed) => break
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AcceptAction {
+    Done
+    RetryNow
+    Backoff
+    Fatal
+}
+
+priv fn classify_accept_error(e: std.sys.IoError) -> AcceptAction {
+    if e.kind is std.sys.IoKind.WouldBlock {
+        return .Done
+    }
+    if e.is_interrupted() {
+        return .RetryNow
+    }
+    match e.kind {
+        std.sys.IoKind.Other { code } => {
+            if code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.EPROTO {
+                return .RetryNow
+            }
+            if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM {
+                return .Backoff
+            }
+            .Fatal
+        }
+        _ => .Fatal
+    }
+}
+
+priv fn run_accept_loop(
+    listener: std.os.Fd,
+    move sink: std.sync.Sink<std.os.Fd>,
+    stop: std.tasks.CancelToken,
+) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    defer {
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+    }
+
+    let poll_res = try { std.sys.Poll.open()? }
+    let poll = match poll_res {
+        .Ok(p) => p
+        .Err(err) => return .Some(err)
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    let reg_res = try {
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: ACCEPT_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    if reg_res is .Err(err) {
+        return .Some(err)
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let fatal_err: Option<std.sys.IoError> = .None
+    let closed_early = false
+    while !stop.is_cancelled() && !closed_early {
+        events.clear()
+        let wait_res = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_TIMEOUT_NS))? }
+        if wait_res is .Err(e) {
+            if e.is_interrupted() {
+                continue
+            }
+            fatal_err = .Some(e)
+            break
+        }
+        if stop.is_cancelled() {
+            break
+        }
+        loop {
+            let acc_res = try { std.sys.Net.accept_nonblocking(listener)? }
+            match acc_res {
+                .Ok(client_fd) => {
+                    let nb_res = try { std.sys.Net.set_nonblocking(client_fd, true)? }
+                    if nb_res is .Err(_) {
+                        std.sys.Net.close_quiet(move client_fd)
+                        continue
+                    }
+                    match std.sync.Sink.try_send(sink, move client_fd) {
+                        .Ok(_) => {}
+                        .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item)
+                        .Err(std.sync.SendError.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            closed_early = true
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    match classify_accept_error(e) {
+                        .Done => break
+                        .RetryNow => continue
+                        .Backoff => {
+                            let backoff_flag = std.sync.WaitFlag.new()
+                            let _ = backoff_flag.wait_timeout(POLL_TIMEOUT_NS)
+                            std.sync.WaitFlag.close(move backoff_flag)
+                            break
+                        }
+                        .Fatal => {
+                            fatal_err = .Some(e)
+                            closed_early = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fatal_err
+}
+
+/// Runs a portable, multi-worker HTTP/1.1 OTLP receiver on `listener` until `stop` is cancelled.
+///
+/// Dispatches accepted sockets across a bounded channel to `clamp(config.worker_count, 1, 32)`
+/// concurrent worker tasks under `std.tasks.Tasks`, each driving Blood's sans-I/O `http.Conn`.
+/// Does not close `listener`.
+pub fn serve(
+    listener: std.os.Fd,
+    stop: std.tasks.CancelToken,
+    config: ServerConfig,
+) needs {
+    ingest.TelemetrySink
+    ingest.HealthProbe
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Stdio
+    std.tasks.Tasks
+} fails {
+    std.sys.IoError
+    http.RouteConflict
+} {
+    // Fail fast on route conflicts before spawning workers.
+    let _preflight = provide { OtlpApp(config) } {
+        http.compile_app()?
+    }
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let http_cfg = http.Config {
+        max_body: config.max_body_bytes
+        idle_ms: config.idle_ms
+    }
+    let workers = clamp_worker_count(config.worker_count)
+    let ch = std.sync.Channel.new<std.os.Fd>(ACCEPT_QUEUE_CAP)
+    let sink = std.sync.Channel.sink<std.os.Fd>(ch)
+
+    let accept_err = std.sync.Channel.with_receiver<std.os.Fd, Option<std.sys.IoError>>(ch, |rx: std.sync.Receiver<std.os.Fd>| -> Option<std.sys.IoError> {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..workers {
+                let t = fork {
+                    worker_loop(rx, stop, config, http_cfg)
+                }
+                tasks.push_linear(move t)
+            }
+            let err = run_accept_loop(listener, move sink, stop)
+            for t in move tasks {
+                std.tasks.Task.join_ok<()>(move t)
+            }
+            err
+        }
+    })
+
+    std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| {
+        std.sys.Net.close_quiet(move fd)
+    })
+
+    if accept_err is .Some(err) {
+        fail err
+    }
+}

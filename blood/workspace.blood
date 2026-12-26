@@ -6,7 +6,10 @@ Workspace {
         "pkg/redaction"
         "pkg/variant"
         "pkg/searchindex"
+        "pkg/ingest"
         "pkg/store"
+        "pkg/coalescer"
+        "pkg/receiver_otlp_http"
         "app/otel_blood_ingest"
     ]
     grants: [

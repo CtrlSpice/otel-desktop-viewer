@@ -3,10 +3,11 @@ Package {
     entry: "otel_blood_ingest.main"
     deps: [
         Dep { name: "duckdb_sys", allow_ffi: true }
-        Dep { name: "ids" }
         Dep { name: "redaction" }
+        Dep { name: "ingest" }
         Dep { name: "store", allow_ffi: true }
+        Dep { name: "coalescer", allow_ffi: true }
+        Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "proto", source: .Blood }
     ]
 }

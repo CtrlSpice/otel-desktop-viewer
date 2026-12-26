@@ -55,13 +55,16 @@ priv struct StagedLink {
 priv fn load_existing_span_keys(
     conn: duckdb_sys.Connection
     candidate_keys: Vec<SpanKey>
+    precreated_temps: bool
 ) -> Set<SpanKey> needs { duckdb_sys.DuckDb } fails { Error } {
     let existing = Set.new<SpanKey>()
     if candidate_keys.is_empty() {
         return existing
     }
-    conn_exec(
+    clear_or_create_temp(
         conn
+        precreated_temps
+        "stage_span_keys"
         "create or replace temp table stage_span_keys (trace_id varchar, span_id ubigint)"
     )?
     let app = conn_appender_create(conn, "temp", "stage_span_keys")?
@@ -111,16 +114,10 @@ priv fn load_existing_span_keys(
     }
 }
 
-priv fn write_traces_inner(
-    conn: duckdb_sys.Connection
+priv fn collect_span_candidates(
     traces: redaction.RedactedTraces
-) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
-    let t_total_start = std.perf.now_ns()
-    let variant_encode_ns: u64 = 0
-    let search_plan_ns: u64 = 0
-
-    // Collect candidate span keys once to probe existing rows in spans.
-    let candidate_keys: Vec<SpanKey> = []
+    mut candidate_keys: Vec<SpanKey>
+) {
     for ri in 0..traces.resource_spans_len() {
         let .Some(rs) = traces.resource_spans_at(ri) else { continue }
         for si in 0..rs.scope_spans_len() {
@@ -137,18 +134,23 @@ priv fn write_traces_inner(
             }
         }
     }
+}
 
-    let existing_keys = load_existing_span_keys(conn, candidate_keys)?
-    let seen_keys = Set.new<SpanKey>()
-    let ctx_stager = make_context_stager()
-    let enc = variant.Encoder.new()
-    let vbuf = variant.EncodedVariantBuf.new()
-    let ugen = make_uuid_gen()
-    let plan_builder = searchindex.PlanBuilder.new(false)
-
-    let spans_buf: Vec<StagedSpan> = []
-    let events_buf: Vec<StagedEvent> = []
-    let links_buf: Vec<StagedLink> = []
+priv fn stage_traces_into(
+    traces: redaction.RedactedTraces
+    existing_keys: Set<SpanKey>
+    mut seen_keys: Set<SpanKey>
+    mut ctx_stager: ContextStager
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut spans_buf: Vec<StagedSpan>
+    mut events_buf: Vec<StagedEvent>
+    mut links_buf: Vec<StagedLink>
+    mut variant_encode_ns: u64
+    mut search_plan_ns: u64
+) -> (u64, u64) needs { std.sys.Random } fails { Error } {
     let accepted: u64 = 0
     let rejected: u64 = 0
 
@@ -316,134 +318,205 @@ priv fn write_traces_inner(
             }
         }
     }
+    (accepted, rejected)
+}
+
+priv fn flush_staged_spans(
+    conn: duckdb_sys.Connection
+    spans_buf: Vec<StagedSpan>
+    events_buf: Vec<StagedEvent>
+    links_buf: Vec<StagedLink>
+    precreated_temps: bool
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    clear_or_create_temp(
+        conn
+        precreated_temps
+        "stage_spans"
+        "create or replace temp table stage_spans (trace_id varchar, trace_state varchar, span_id ubigint, parent_span_id ubigint, flags uinteger, name varchar, kind integer, start_time ubigint, end_time ubigint, res_local_id uinteger, sc_local_id uinteger, attributes blob, dropped_attrs uinteger, dropped_events uinteger, dropped_links uinteger, status_code integer, status_message varchar, service_name varchar)"
+    )?
+    let sapp = conn_appender_create(conn, "temp", "stage_spans")?
+    let sfill = try {
+        for i in 0..spans_buf.len() {
+            let s: view StagedSpan = spans_buf.items.get(i)
+            sapp.begin_row() catch { e => fail map_db_err(e) }
+            sapp.append_str(s.trace_uuid) catch { e => fail map_db_err(e) }
+            sapp.append_str(s.trace_state) catch { e => fail map_db_err(e) }
+            sapp.append_u64(s.span_id) catch { e => fail map_db_err(e) }
+            match s.parent_span_id {
+                .Some(pid) => sapp.append_u64(pid) catch { e => fail map_db_err(e) }
+                .None => sapp.append_null() catch { e => fail map_db_err(e) }
+            }
+            sapp.append_u32(s.flags) catch { e => fail map_db_err(e) }
+            sapp.append_str(s.name) catch { e => fail map_db_err(e) }
+            sapp.append_i32(s.kind) catch { e => fail map_db_err(e) }
+            sapp.append_u64(s.start_time) catch { e => fail map_db_err(e) }
+            sapp.append_u64(s.end_time) catch { e => fail map_db_err(e) }
+            sapp.append_u32(s.res_local_id) catch { e => fail map_db_err(e) }
+            sapp.append_u32(s.sc_local_id) catch { e => fail map_db_err(e) }
+            sapp.append_blob(s.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+            sapp.append_u32(s.dropped_attrs) catch { e => fail map_db_err(e) }
+            sapp.append_u32(s.dropped_events) catch { e => fail map_db_err(e) }
+            sapp.append_u32(s.dropped_links) catch { e => fail map_db_err(e) }
+            sapp.append_i32(s.status_code) catch { e => fail map_db_err(e) }
+            sapp.append_str(s.status_message) catch { e => fail map_db_err(e) }
+            sapp.append_str(s.service_name) catch { e => fail map_db_err(e) }
+            sapp.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match sfill {
+        .Err(e) => {
+            app_close_quiet(move sapp)
+            fail e
+        }
+        .Ok(_) => app_close(move sapp)?
+    }
+
+    if events_buf.len() > 0 {
+        clear_or_create_temp(
+            conn
+            precreated_temps
+            "stage_events"
+            "create or replace temp table stage_events (id varchar, trace_id varchar, span_id ubigint, name varchar, timestamp ubigint, attributes blob, dropped_attrs uinteger, ordinal uinteger)"
+        )?
+        let eapp = conn_appender_create(conn, "temp", "stage_events")?
+        let efill = try {
+            for i in 0..events_buf.len() {
+                let ev: view StagedEvent = events_buf.items.get(i)
+                eapp.begin_row() catch { e => fail map_db_err(e) }
+                eapp.append_str(ev.id_str) catch { e => fail map_db_err(e) }
+                eapp.append_str(ev.trace_uuid) catch { e => fail map_db_err(e) }
+                eapp.append_u64(ev.span_id) catch { e => fail map_db_err(e) }
+                eapp.append_str(ev.name) catch { e => fail map_db_err(e) }
+                eapp.append_u64(ev.timestamp) catch { e => fail map_db_err(e) }
+                eapp.append_blob(ev.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+                eapp.append_u32(ev.dropped_attrs) catch { e => fail map_db_err(e) }
+                eapp.append_u32(ev.ordinal) catch { e => fail map_db_err(e) }
+                eapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match efill {
+            .Err(e) => {
+                app_close_quiet(move eapp)
+                fail e
+            }
+            .Ok(_) => app_close(move eapp)?
+        }
+    }
+
+    if links_buf.len() > 0 {
+        clear_or_create_temp(
+            conn
+            precreated_temps
+            "stage_links"
+            "create or replace temp table stage_links (id varchar, trace_id varchar, span_id ubigint, linked_trace_id varchar, linked_span_id ubigint, trace_state varchar, attributes blob, dropped_attrs uinteger, flags uinteger, ordinal uinteger)"
+        )?
+        let lapp = conn_appender_create(conn, "temp", "stage_links")?
+        let lfill = try {
+            for i in 0..links_buf.len() {
+                let lk: view StagedLink = links_buf.items.get(i)
+                lapp.begin_row() catch { e => fail map_db_err(e) }
+                lapp.append_str(lk.id_str) catch { e => fail map_db_err(e) }
+                lapp.append_str(lk.trace_uuid) catch { e => fail map_db_err(e) }
+                lapp.append_u64(lk.span_id) catch { e => fail map_db_err(e) }
+                match lk.linked_trace_uuid {
+                    .Some(ltid) => lapp.append_str(ltid) catch { e => fail map_db_err(e) }
+                    .None => lapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                match lk.linked_span_id {
+                    .Some(lsid) => lapp.append_u64(lsid) catch { e => fail map_db_err(e) }
+                    .None => lapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                lapp.append_str(lk.trace_state) catch { e => fail map_db_err(e) }
+                lapp.append_blob(lk.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+                lapp.append_u32(lk.dropped_attrs) catch { e => fail map_db_err(e) }
+                lapp.append_u32(lk.flags) catch { e => fail map_db_err(e) }
+                lapp.append_u32(lk.ordinal) catch { e => fail map_db_err(e) }
+                lapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match lfill {
+            .Err(e) => {
+                app_close_quiet(move lapp)
+                fail e
+            }
+            .Ok(_) => app_close(move lapp)?
+        }
+    }
+
+    let events_expr = if events_buf.len() > 0 {
+        "coalesce(ev.events, []::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[])"
+    } else {
+        "[]::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[]"
+    }
+    let links_expr = if links_buf.len() > 0 {
+        "coalesce(lk.links, []::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[])"
+    } else {
+        "[]::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[]"
+    }
+    let events_join = if events_buf.len() > 0 {
+        " left join (select trace_id, span_id, list(struct_pack(id := id::uuid, name := name, timestamp := timestamp, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, ordinal := ordinal) order by ordinal) as events from stage_events group by trace_id, span_id) ev on ev.trace_id = s.trace_id and ev.span_id = s.span_id"
+    } else {
+        ""
+    }
+    let links_join = if links_buf.len() > 0 {
+        " left join (select trace_id, span_id, list(struct_pack(id := id::uuid, linked_trace_id := linked_trace_id::uuid, linked_span_id := linked_span_id, trace_state := trace_state, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, flags := flags, ordinal := ordinal) order by ordinal) as links from stage_links group by trace_id, span_id) lk on lk.trace_id = s.trace_id and lk.span_id = s.span_id"
+    } else {
+        ""
+    }
+    conn_exec(
+        conn
+        "insert into spans select s.trace_id::uuid, s.trace_state, s.span_id, s.parent_span_id, s.flags, s.name, s.kind, s.start_time, s.end_time, {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(s.attributes), s.dropped_attrs, s.dropped_events, s.dropped_links, s.status_code, s.status_message, s.service_name, ${events_expr}, ${links_expr} from stage_spans s join stage_resources r on r.local_id = s.res_local_id join stage_scopes sc on sc.local_id = s.sc_local_id${events_join}${links_join}"
+    )?
+}
+
+priv fn write_traces_inner(
+    conn: duckdb_sys.Connection
+    traces: redaction.RedactedTraces
+) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let variant_encode_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+
+    let candidate_keys: Vec<SpanKey> = []
+    collect_span_candidates(traces, mut candidate_keys)
+    let existing_keys = load_existing_span_keys(conn, candidate_keys, false)?
+    let seen_keys = Set.new<SpanKey>()
+    let ctx_stager = make_context_stager()
+    let enc = variant.Encoder.new()
+    let vbuf = variant.EncodedVariantBuf.new()
+    let ugen = make_uuid_gen()
+    let plan_builder = searchindex.PlanBuilder.new(false)
+
+    let spans_buf: Vec<StagedSpan> = []
+    let events_buf: Vec<StagedEvent> = []
+    let links_buf: Vec<StagedLink> = []
+    let (accepted, rejected) = stage_traces_into(
+        traces
+        existing_keys
+        mut seen_keys
+        mut ctx_stager
+        mut enc
+        mut vbuf
+        mut ugen
+        mut plan_builder
+        mut spans_buf
+        mut events_buf
+        mut links_buf
+        mut variant_encode_ns
+        mut search_plan_ns
+    )?
 
     let t_write_start = std.perf.now_ns()
     if accepted > 0 {
         let write_res = try {
-            flush_context_tables(ctx_stager, conn)?
-
-            conn_exec(
-                conn
-                "create or replace temp table stage_spans (trace_id varchar, trace_state varchar, span_id ubigint, parent_span_id ubigint, flags uinteger, name varchar, kind integer, start_time ubigint, end_time ubigint, res_local_id uinteger, sc_local_id uinteger, attributes blob, dropped_attrs uinteger, dropped_events uinteger, dropped_links uinteger, status_code integer, status_message varchar, service_name varchar)"
-            )?
-            let sapp = conn_appender_create(conn, "temp", "stage_spans")?
-            let sfill = try {
-                for i in 0..spans_buf.len() {
-                    let s: view StagedSpan = spans_buf.items.get(i)
-                    sapp.begin_row() catch { e => fail map_db_err(e) }
-                    sapp.append_str(s.trace_uuid) catch { e => fail map_db_err(e) }
-                    sapp.append_str(s.trace_state) catch { e => fail map_db_err(e) }
-                    sapp.append_u64(s.span_id) catch { e => fail map_db_err(e) }
-                    match s.parent_span_id {
-                        .Some(pid) => sapp.append_u64(pid) catch { e => fail map_db_err(e) }
-                        .None => sapp.append_null() catch { e => fail map_db_err(e) }
-                    }
-                    sapp.append_u32(s.flags) catch { e => fail map_db_err(e) }
-                    sapp.append_str(s.name) catch { e => fail map_db_err(e) }
-                    sapp.append_i32(s.kind) catch { e => fail map_db_err(e) }
-                    sapp.append_u64(s.start_time) catch { e => fail map_db_err(e) }
-                    sapp.append_u64(s.end_time) catch { e => fail map_db_err(e) }
-                    sapp.append_u32(s.res_local_id) catch { e => fail map_db_err(e) }
-                    sapp.append_u32(s.sc_local_id) catch { e => fail map_db_err(e) }
-                    sapp.append_blob(s.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-                    sapp.append_u32(s.dropped_attrs) catch { e => fail map_db_err(e) }
-                    sapp.append_u32(s.dropped_events) catch { e => fail map_db_err(e) }
-                    sapp.append_u32(s.dropped_links) catch { e => fail map_db_err(e) }
-                    sapp.append_i32(s.status_code) catch { e => fail map_db_err(e) }
-                    sapp.append_str(s.status_message) catch { e => fail map_db_err(e) }
-                    sapp.append_str(s.service_name) catch { e => fail map_db_err(e) }
-                    sapp.end_row() catch { e => fail map_db_err(e) }
-                }
-            }
-            match sfill {
-                .Err(e) => {
-                    app_close_quiet(move sapp)
-                    fail e
-                }
-                .Ok(_) => app_close(move sapp)?
-            }
-
-            conn_exec(
-                conn
-                "create or replace temp table stage_events (id varchar, trace_id varchar, span_id ubigint, name varchar, timestamp ubigint, attributes blob, dropped_attrs uinteger, ordinal uinteger)"
-            )?
-            if events_buf.len() > 0 {
-                let eapp = conn_appender_create(conn, "temp", "stage_events")?
-                let efill = try {
-                    for i in 0..events_buf.len() {
-                        let ev: view StagedEvent = events_buf.items.get(i)
-                        eapp.begin_row() catch { e => fail map_db_err(e) }
-                        eapp.append_str(ev.id_str) catch { e => fail map_db_err(e) }
-                        eapp.append_str(ev.trace_uuid) catch { e => fail map_db_err(e) }
-                        eapp.append_u64(ev.span_id) catch { e => fail map_db_err(e) }
-                        eapp.append_str(ev.name) catch { e => fail map_db_err(e) }
-                        eapp.append_u64(ev.timestamp) catch { e => fail map_db_err(e) }
-                        eapp.append_blob(ev.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-                        eapp.append_u32(ev.dropped_attrs) catch { e => fail map_db_err(e) }
-                        eapp.append_u32(ev.ordinal) catch { e => fail map_db_err(e) }
-                        eapp.end_row() catch { e => fail map_db_err(e) }
-                    }
-                }
-                match efill {
-                    .Err(e) => {
-                        app_close_quiet(move eapp)
-                        fail e
-                    }
-                    .Ok(_) => app_close(move eapp)?
-                }
-            }
-
-            conn_exec(
-                conn
-                "create or replace temp table stage_links (id varchar, trace_id varchar, span_id ubigint, linked_trace_id varchar, linked_span_id ubigint, trace_state varchar, attributes blob, dropped_attrs uinteger, flags uinteger, ordinal uinteger)"
-            )?
-            if links_buf.len() > 0 {
-                let lapp = conn_appender_create(conn, "temp", "stage_links")?
-                let lfill = try {
-                    for i in 0..links_buf.len() {
-                        let lk: view StagedLink = links_buf.items.get(i)
-                        lapp.begin_row() catch { e => fail map_db_err(e) }
-                        lapp.append_str(lk.id_str) catch { e => fail map_db_err(e) }
-                        lapp.append_str(lk.trace_uuid) catch { e => fail map_db_err(e) }
-                        lapp.append_u64(lk.span_id) catch { e => fail map_db_err(e) }
-                        match lk.linked_trace_uuid {
-                            .Some(ltid) => lapp.append_str(ltid) catch { e => fail map_db_err(e) }
-                            .None => lapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        match lk.linked_span_id {
-                            .Some(lsid) => lapp.append_u64(lsid) catch { e => fail map_db_err(e) }
-                            .None => lapp.append_null() catch { e => fail map_db_err(e) }
-                        }
-                        lapp.append_str(lk.trace_state) catch { e => fail map_db_err(e) }
-                        lapp.append_blob(lk.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-                        lapp.append_u32(lk.dropped_attrs) catch { e => fail map_db_err(e) }
-                        lapp.append_u32(lk.flags) catch { e => fail map_db_err(e) }
-                        lapp.append_u32(lk.ordinal) catch { e => fail map_db_err(e) }
-                        lapp.end_row() catch { e => fail map_db_err(e) }
-                    }
-                }
-                match lfill {
-                    .Err(e) => {
-                        app_close_quiet(move lapp)
-                        fail e
-                    }
-                    .Ok(_) => app_close(move lapp)?
-                }
-            }
-
-            conn_exec(
-                conn
-                "insert into spans select s.trace_id::uuid, s.trace_state, s.span_id, s.parent_span_id, s.flags, s.name, s.kind, s.start_time, s.end_time, {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(s.attributes), s.dropped_attrs, s.dropped_events, s.dropped_links, s.status_code, s.status_message, s.service_name, coalesce(ev.events, []::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[]), coalesce(lk.links, []::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[]) from stage_spans s join stage_resources r on r.local_id = s.res_local_id join stage_scopes sc on sc.local_id = s.sc_local_id left join (select trace_id, span_id, list(struct_pack(id := id::uuid, name := name, timestamp := timestamp, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, ordinal := ordinal) order by ordinal) as events from stage_events group by trace_id, span_id) ev on ev.trace_id = s.trace_id and ev.span_id = s.span_id left join (select trace_id, span_id, list(struct_pack(id := id::uuid, linked_trace_id := linked_trace_id::uuid, linked_span_id := linked_span_id, trace_state := trace_state, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, flags := flags, ordinal := ordinal) order by ordinal) as links from stage_links group by trace_id, span_id) lk on lk.trace_id = s.trace_id and lk.span_id = s.span_id"
-            )?
+            flush_context_tables(ctx_stager, conn, false)?
+            flush_staged_spans(conn, spans_buf, events_buf, links_buf, false)?
         }
         match write_res {
             .Err(e) => fail e
             .Ok(_) => {}
         }
     }
-    let write_end = std.perf.now_ns()
-    let total_write_ns = write_end - t_write_start
-    let _ = write_end - t_total_start
+    let total_write_ns = std.perf.now_ns() - t_write_start
 
     let t_plan_finish = std.perf.now_ns()
     let plan = plan_builder.finish()
@@ -479,6 +552,7 @@ pub fn OpenTx.write_traces(
             plan: move plan
             accepted: accepted
             rejected: rejected
+            caller_outcomes: [CallerOutcome { accepted: accepted, rejected: rejected }]
             timings: timings
         }
     }

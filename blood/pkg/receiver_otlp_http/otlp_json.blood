@@ -1,4 +1,4 @@
-namespace otel_blood_ingest
+namespace receiver_otlp_http
 
 /// Failure reported when an OTLP JSON or Protobuf payload cannot be decoded.
 @derive(Eq, Show)

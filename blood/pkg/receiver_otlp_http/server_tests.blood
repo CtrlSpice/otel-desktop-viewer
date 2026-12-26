@@ -1,0 +1,838 @@
+namespace receiver_otlp_http
+
+priv const FAKE_MODE_OK: u64 = 0u64
+priv const FAKE_MODE_OVERLOADED: u64 = 1u64
+priv const FAKE_MODE_SHUTTING_DOWN: u64 = 2u64
+priv const FAKE_MODE_STORAGE_ERR: u64 = 3u64
+
+priv struct FakeSinkState {
+    priv traces_calls: std.sync.Atomic<u64>
+    priv logs_calls: std.sync.Atomic<u64>
+    priv metrics_calls: std.sync.Atomic<u64>
+    priv spans_seen: std.sync.Atomic<u64>
+    priv logs_seen: std.sync.Atomic<u64>
+    priv points_seen: std.sync.Atomic<u64>
+    priv in_flight: std.sync.Atomic<u64>
+    priv max_in_flight: std.sync.Atomic<u64>
+    priv mode: std.sync.Atomic<u64>
+    priv retry_after_secs: std.sync.Atomic<u64>
+    priv report_rejected: std.sync.Atomic<u64>
+    priv pause_ns: u64
+    priv pause: std.sync.WaitFlag
+    priv policy: redaction.Policy
+}
+
+priv fn fake_sink_state_new(pause_ns: u64) -> FakeSinkState fails { redaction.PolicyError } {
+    FakeSinkState {
+        traces_calls: std.sync.Atomic.new(0u64)
+        logs_calls: std.sync.Atomic.new(0u64)
+        metrics_calls: std.sync.Atomic.new(0u64)
+        spans_seen: std.sync.Atomic.new(0u64)
+        logs_seen: std.sync.Atomic.new(0u64)
+        points_seen: std.sync.Atomic.new(0u64)
+        in_flight: std.sync.Atomic.new(0u64)
+        max_in_flight: std.sync.Atomic.new(0u64)
+        mode: std.sync.Atomic.new(FAKE_MODE_OK)
+        retry_after_secs: std.sync.Atomic.new(1u64)
+        report_rejected: std.sync.Atomic.new(0u64)
+        pause_ns: pause_ns
+        pause: std.sync.WaitFlag.new()
+        policy: redaction.Policy.default()?
+    }
+}
+
+priv fn fake_sink_state_drop(move st: FakeSinkState) {
+    let FakeSinkState { pause, .. } = move st
+    std.sync.WaitFlag.close(move pause)
+}
+
+priv struct FakeSinkHandle {
+    priv inner: std.sync.Shared<FakeSinkState>
+}
+
+priv fn FakeSinkHandle.new(pause_ns: u64) -> FakeSinkHandle fails { redaction.PolicyError } {
+    FakeSinkHandle {
+        inner: std.sync.Shared.new<FakeSinkState>(fake_sink_state_new(pause_ns)?)
+    }
+}
+
+priv fn FakeSinkHandle.share(h: FakeSinkHandle) -> FakeSinkHandle {
+    FakeSinkHandle {
+        inner: std.sync.Shared.share<FakeSinkState>(h.inner)
+    }
+}
+
+priv fn FakeSinkHandle.release(move h: FakeSinkHandle) {
+    let FakeSinkHandle { inner } = move h
+    std.sync.Shared.release_with<FakeSinkState>(move inner, |move st: FakeSinkState| {
+        fake_sink_state_drop(move st)
+    })
+}
+
+priv fn FakeSinkHandle.set_mode(h: FakeSinkHandle, mode: u64, retry_after_secs: u64) {
+    std.sync.Shared.with<FakeSinkState, ()>(h.inner, |st: FakeSinkState| {
+        st.retry_after_secs.store(retry_after_secs, std.sync.Ordering.Release)
+        st.mode.store(mode, std.sync.Ordering.Release)
+    })
+}
+
+priv fn FakeSinkHandle.set_report_rejected(h: FakeSinkHandle, n: u64) {
+    std.sync.Shared.with<FakeSinkState, ()>(h.inner, |st: FakeSinkState| {
+        st.report_rejected.store(n, std.sync.Ordering.Release)
+    })
+}
+
+priv fn FakeSinkHandle.traces_calls(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.traces_calls.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.logs_calls(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.logs_calls.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.metrics_calls(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.metrics_calls.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.spans_seen(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.spans_seen.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.logs_seen(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.logs_seen.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.points_seen(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.points_seen.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.max_in_flight(h: FakeSinkHandle) -> u64 {
+    std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
+        st.max_in_flight.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn record_max_in_flight(max_atom: std.sync.Atomic<u64>, cur: u64) {
+    let prev = max_atom.load(std.sync.Ordering.Acquire)
+    while cur > prev {
+        let (seen, won) = max_atom.compare_exchange(prev, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won {
+            break
+        }
+        prev = seen
+    }
+}
+
+priv fn check_fake_mode(st: FakeSinkState) fails { ingest.SinkError } {
+    let mode = st.mode.load(std.sync.Ordering.Acquire)
+    if mode == FAKE_MODE_OVERLOADED {
+        let secs = st.retry_after_secs.load(std.sync.Ordering.Acquire).to_u32()
+        fail ingest.SinkError.Overloaded { retry_after_secs: secs }
+    }
+    if mode == FAKE_MODE_SHUTTING_DOWN {
+        fail ingest.SinkError.ShuttingDown
+    }
+    if mode == FAKE_MODE_STORAGE_ERR {
+        fail ingest.SinkError.Storage { message: "fake storage failure" }
+    }
+}
+
+priv fn make_fake_report(accepted: u64, rejected: u64) -> ingest.SubmitReport {
+    ingest.SubmitReport {
+        accepted: accepted
+        rejected: rejected
+        redact_ns: 11u64
+        variant_encode_ns: 22u64
+        signal_write_ns: 33u64
+        search_plan_ns: 44u64
+        search_write_ns: 55u64
+        commit_ns: 66u64
+        coalesced_requests: 2u64
+        commit_seq: 9u64
+    }
+}
+
+priv fn fake_count_traces(policy: redaction.Policy, move batch: redaction.UnredactedTraces) -> u64 {
+    count_spans(policy.redact_traces(move batch))
+}
+
+priv fn fake_count_logs(policy: redaction.Policy, move batch: redaction.UnredactedLogs) -> u64 {
+    count_logs(policy.redact_logs(move batch))
+}
+
+priv fn fake_count_metrics(policy: redaction.Policy, move batch: redaction.UnredactedMetrics) -> u64 {
+    count_datapoints(policy.redact_metrics(move batch))
+}
+
+priv layer FakeSink(h: FakeSinkHandle): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with<FakeSinkState, redaction.Policy>(h.inner, |st: FakeSinkState| -> redaction.Policy {
+            st.policy.clone()
+        })
+        let accepted = fake_count_traces(policy, move batch)
+        std.sync.Shared.with<FakeSinkState, Result<ingest.SubmitReport, ingest.SinkError>>(h.inner, |st: FakeSinkState| -> Result<ingest.SubmitReport, ingest.SinkError> {
+            let cur = st.in_flight.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            record_max_in_flight(st.max_in_flight, cur)
+            defer {
+                let _ = st.in_flight.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+            }
+            if st.pause_ns > 0u64 {
+                let _ = st.pause.wait_timeout(st.pause_ns)
+            }
+            let _ = st.traces_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let mode_res = try { check_fake_mode(st)? }
+            if mode_res is .Err(e) {
+                return .Err(e)
+            }
+            let _ = st.spans_seen.fetch_add(accepted, std.sync.Ordering.AcqRel)
+            let rej = st.report_rejected.load(std.sync.Ordering.Acquire)
+            .Ok(make_fake_report(accepted, rej))
+        })?
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with<FakeSinkState, redaction.Policy>(h.inner, |st: FakeSinkState| -> redaction.Policy {
+            st.policy.clone()
+        })
+        let accepted = fake_count_logs(policy, move batch)
+        std.sync.Shared.with<FakeSinkState, Result<ingest.SubmitReport, ingest.SinkError>>(h.inner, |st: FakeSinkState| -> Result<ingest.SubmitReport, ingest.SinkError> {
+            let _ = st.logs_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let mode_res = try { check_fake_mode(st)? }
+            if mode_res is .Err(e) {
+                return .Err(e)
+            }
+            let _ = st.logs_seen.fetch_add(accepted, std.sync.Ordering.AcqRel)
+            let rej = st.report_rejected.load(std.sync.Ordering.Acquire)
+            .Ok(make_fake_report(accepted, rej))
+        })?
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with<FakeSinkState, redaction.Policy>(h.inner, |st: FakeSinkState| -> redaction.Policy {
+            st.policy.clone()
+        })
+        let accepted = fake_count_metrics(policy, move batch)
+        std.sync.Shared.with<FakeSinkState, Result<ingest.SubmitReport, ingest.SinkError>>(h.inner, |st: FakeSinkState| -> Result<ingest.SubmitReport, ingest.SinkError> {
+            let _ = st.metrics_calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            let mode_res = try { check_fake_mode(st)? }
+            if mode_res is .Err(e) {
+                return .Err(e)
+            }
+            let _ = st.points_seen.fetch_add(accepted, std.sync.Ordering.AcqRel)
+            let rej = st.report_rejected.load(std.sync.Ordering.Acquire)
+            .Ok(make_fake_report(accepted, rej))
+        })?
+    }
+}
+
+priv layer FakeHealth(h: FakeSinkHandle, version: i64): ingest.HealthProbe {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        let mode_res = std.sync.Shared.with<FakeSinkState, Result<(), ingest.SinkError>>(h.inner, |st: FakeSinkState| -> Result<(), ingest.SinkError> {
+            try { check_fake_mode(st)? }
+        })
+        mode_res?
+        version
+    }
+}
+
+priv fn read_small_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../testdata/otlp/small/${name}"
+    if std.sys.Fs.exists(p1)? {
+        let raw = std.sys.Fs.read_regular_bounded(p1, 16_777_216u64)?
+        return raw.into_vec()
+    }
+    let p2 = "../../../testdata/otlp/small/${name}"
+    let raw = std.sys.Fs.read_regular_bounded(p2, 16_777_216u64)?
+    raw.into_vec()
+}
+
+priv fn make_proto_traces_batch(include_invalid: bool) -> Vec<u8> {
+    let tid: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]
+    let sid: [u8; 8] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+    let zero_tid: [u8; 16] = [0; 16]
+    let zero_sid: [u8; 8] = [0; 8]
+
+    let w = proto.Writer.new()
+    let rs = w.begin_message(1)
+    let res = w.begin_message(1)
+    write_kv_str(mut w, 1, "service.name", "proto-svc")
+    w.end_message(1, res)
+    let ss = w.begin_message(2)
+    let sp = w.begin_message(2)
+    w.bytes(1, tid)
+    w.bytes(2, sid)
+    w.string(5, "GET /proto")
+    w.fixed64(7, 1_791_359_760_000_000_000u64)
+    w.fixed64(8, 1_791_359_760_010_000_000u64)
+    w.end_message(2, sp)
+    if include_invalid {
+        let bad1 = w.begin_message(2)
+        w.bytes(1, zero_tid)
+        w.bytes(2, sid)
+        w.string(5, "bad-trace")
+        w.end_message(2, bad1)
+        let bad2 = w.begin_message(2)
+        w.bytes(1, tid)
+        w.bytes(2, zero_sid)
+        w.string(5, "bad-span")
+        w.end_message(2, bad2)
+    }
+    w.end_message(2, ss)
+    w.end_message(1, rs)
+    w.finish()
+}
+
+priv fn make_proto_logs_batch() -> Vec<u8> {
+    let w = proto.Writer.new()
+    let rl = w.begin_message(1)
+    let res = w.begin_message(1)
+    write_kv_str(mut w, 1, "service.name", "proto-svc")
+    w.end_message(1, res)
+    let sl = w.begin_message(2)
+    let lr = w.begin_message(2)
+    w.fixed64(1, 1_791_359_760_000_000_000u64)
+    w.enum_i32(2, 9)
+    w.string(3, "INFO")
+    let body = w.begin_message(5)
+    w.string(1, "proto log ok")
+    w.end_message(5, body)
+    w.end_message(2, lr)
+    w.end_message(2, sl)
+    w.end_message(1, rl)
+    w.finish()
+}
+
+priv fn make_proto_metrics_batch() -> Vec<u8> {
+    let w = proto.Writer.new()
+    let rm = w.begin_message(1)
+    let res = w.begin_message(1)
+    write_kv_str(mut w, 1, "service.name", "proto-svc")
+    w.end_message(1, res)
+    let sm = w.begin_message(2)
+    let m = w.begin_message(2)
+    w.string(1, "proto.requests")
+    let g = w.begin_message(5)
+    let dp = w.begin_message(1)
+    w.fixed64(3, 1_791_359_760_000_000_000u64)
+    w.present_double(4, 42.0)
+    w.end_message(1, dp)
+    w.end_message(5, g)
+    w.end_message(2, m)
+    w.end_message(2, sm)
+    w.end_message(1, rm)
+    w.finish()
+}
+
+priv fn decode_rejected_from_proto_resp(bytes: [u8]) -> i64 fails { proto.Error } {
+    let r = proto.Reader.new(bytes, proto.Options.standard())?
+    let rejected: i64 = 0
+    while r.next(bytes)? is .Some(f) {
+        if f.number() == 1 {
+            let ps = r.child(bytes, f)?
+            while ps.next(bytes)? is .Some(pf) {
+                if pf.number() == 1 {
+                    rejected = ps.int64(bytes, pf)?
+                }
+            }
+        }
+    }
+    rejected
+}
+
+test "healthz returns 200 OK and maps SinkError cleanly" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let ok_res = http.call_req(http.TestReq.get("/healthz"))
+        assert ok_res.status == 200u16
+        assert ok_res.content_type() == .Some("application/json")
+        assert ok_res.body_text()? == "{\"status\":\"ok\",\"schemaVersion\":30}"
+
+        sink.set_mode(FAKE_MODE_OVERLOADED, 3u64)
+        let ov_res = http.call_req(http.TestReq.get("/healthz"))
+        assert ov_res.status == 503u16
+        assert ov_res.header("retry-after") == .Some("3")
+
+        sink.set_mode(FAKE_MODE_SHUTTING_DOWN, 9u64)
+        let sd_res = http.call_req(http.TestReq.get("/healthz"))
+        assert sd_res.status == 503u16
+        assert sd_res.header("retry-after") == .Some("1")
+
+        sink.set_mode(FAKE_MODE_STORAGE_ERR, 0u64)
+        let st_res = http.call_req(http.TestReq.get("/healthz"))
+        assert st_res.status == 500u16
+    }
+}
+
+test "POST small JSON fixtures plain and gzip deliver exact batch counts to TelemetrySink" {
+    provide { std.sys.Host } {
+        let traces_raw = read_small_fixture("traces.json")?
+        let logs_raw = read_small_fixture("logs.json")?
+        let metrics_raw = read_small_fixture("metrics.json")?
+        let http_cfg = http.Config { max_body: 33_554_432u64 }
+
+        let sink = FakeSinkHandle.new(0u64)?
+        defer sink.release()
+        provide {
+            FakeSink(sink)
+            FakeHealth(sink, 30i64)
+            OtlpApp(ServerConfig {})
+        } {
+            let r1 = http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .body_bytes(traces_raw.view_of()),
+                http_cfg,
+            )
+            assert r1.status == 200u16
+            assert r1.content_type() == .Some("application/json")
+            assert r1.body_text()? == "{}"
+
+            let r2 = http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .body_bytes(logs_raw.view_of()),
+                http_cfg,
+            )
+            assert r2.status == 200u16
+            assert r2.body_text()? == "{}"
+
+            let r3 = http.call_req(
+                http.TestReq.post("/v1/metrics")
+                    .header("Content-Type", "application/json")
+                    .body_bytes(metrics_raw.view_of()),
+                http_cfg,
+            )
+            assert r3.status == 200u16
+            assert r3.body_text()? == "{}"
+
+            let traces_gz = std.compress.gzip.compress(traces_raw.view_of())
+            let logs_gz = std.compress.gzip.compress(logs_raw.view_of())
+            let metrics_gz = std.compress.gzip.compress(metrics_raw.view_of())
+
+            assert http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", " GZIP ")
+                    .body_bytes(traces_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip")
+                    .body_bytes(logs_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/metrics")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip")
+                    .body_bytes(metrics_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+        }
+        assert sink.traces_calls() == 2u64
+        assert sink.logs_calls() == 2u64
+        assert sink.metrics_calls() == 2u64
+        assert sink.spans_seen() == 96u64
+        assert sink.logs_seen() == 80u64
+        assert sink.points_seen() == 192u64
+    }
+}
+
+test "POST protobuf and gzipped protobuf return application/x-protobuf" {
+    let tr = make_proto_traces_batch(false)
+    let lg = make_proto_logs_batch()
+    let mt = make_proto_metrics_batch()
+    let tr_gz = std.compress.gzip.compress(tr.view_of())
+
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let r1 = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(tr_gz.view_of()),
+        )
+        assert r1.status == 200u16
+        assert r1.content_type() == .Some("application/x-protobuf")
+        assert r1.body.len() == 0u64
+
+        let r2 = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(lg.view_of()),
+        )
+        assert r2.status == 200u16
+        assert r2.content_type() == .Some("application/x-protobuf")
+
+        let r3 = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(mt.view_of()),
+        )
+        assert r3.status == 200u16
+        assert r3.content_type() == .Some("application/x-protobuf")
+    }
+    assert sink.spans_seen() == 1u64
+    assert sink.logs_seen() == 1u64
+    assert sink.points_seen() == 1u64
+}
+
+test "partial success sums decode_rejected and sink report rejected in JSON and Protobuf" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    sink.set_report_rejected(3u64)
+
+    let bad_json: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"ok\"},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"1112131415161719\",\"name\":\"zero-tid\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000000\",\"name\":\"zero-sid\"}]}]}]}"
+    let bad_pb = make_proto_traces_batch(true)
+
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let rj = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(bad_json),
+        )
+        assert rj.status == 200u16
+        assert rj.body_text()?.contains("\"rejectedSpans\":\"5\"")
+
+        let rp = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(bad_pb.view_of()),
+        )
+        assert rp.status == 200u16
+        assert rp.content_type() == .Some("application/x-protobuf")
+        assert decode_rejected_from_proto_resp(rp.body.view_of())? == 5i64
+    }
+    assert sink.spans_seen() == 2u64
+}
+
+test "SinkError maps Overloaded to 503 with Retry-After, ShuttingDown to 503, and Storage to 500" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let valid_json: str = "{\"resourceSpans\":[]}"
+
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        sink.set_mode(FAKE_MODE_OVERLOADED, 1u64)
+        let r_ov = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(valid_json),
+        )
+        assert r_ov.status == 503u16
+        assert r_ov.header("retry-after") == .Some("1")
+        assert r_ov.body_text()?.contains("\"overloaded\"")
+
+        sink.set_mode(FAKE_MODE_SHUTTING_DOWN, 9u64)
+        let r_sd = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceLogs\":[]}"),
+        )
+        assert r_sd.status == 503u16
+        assert r_sd.header("retry-after") == .Some("1")
+        assert r_sd.body_text()?.contains("\"shutting_down\"")
+
+        sink.set_mode(FAKE_MODE_STORAGE_ERR, 0u64)
+        let r_st = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceMetrics\":[]}"),
+        )
+        assert r_st.status == 500u16
+        assert r_st.body_text()?.contains("\"store_error\"")
+    }
+}
+
+test "profile mode emits JSONL with sink timings, coalesced_requests, and commit_seq" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let cfg = ServerConfig { profile: true }
+    let traces_json: str = "{\"resourceSpans\":[]}"
+    let captured = provide {
+        std.sys.Stdio.Capture
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        let r = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(traces_json),
+        )
+        assert r.status == 200u16
+        std.sys.Stdio.CaptureControl.stderr_text()?
+    }
+    assert captured.contains("\"signal\":\"traces\"")
+    assert captured.contains("\"encoding\":\"json\"")
+    assert captured.contains("\"redact_ns\":11")
+    assert captured.contains("\"variant_encode_ns\":22")
+    assert captured.contains("\"signal_write_ns\":33")
+    assert captured.contains("\"search_plan_ns\":44")
+    assert captured.contains("\"search_write_ns\":55")
+    assert captured.contains("\"commit_ns\":66")
+    assert captured.contains("\"coalesced_requests\":2")
+    assert captured.contains("\"commit_seq\":9")
+}
+
+test "error responses cover 415, 413 raw and gzip bomb, 400 without reflection, 404, and 405" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let cfg = ServerConfig {
+        max_body_bytes: 256u64
+        max_decompressed_bytes: 512u64
+        worker_count: 4u64
+        idle_ms: 10_000u64
+        profile: false
+    }
+    let http_cfg = http.Config { max_body: 65_536u64 }
+
+    let big_plain: Vec<u8> = []
+    for _ in 0..4096 {
+        big_plain.push('a')
+    }
+    let bomb_gz = std.compress.gzip.compress(big_plain.view_of())
+    assert bomb_gz.len() <= 256u64
+
+    let over_raw: Vec<u8> = []
+    for _ in 0..300 {
+        over_raw.push('x')
+    }
+    let bad_gz: [u8; 4] = [0x1f, 0x8b, 0x08, 0x00]
+    let bad_pb: [u8; 2] = [0x0a, 0xff]
+
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "text/plain")
+                .body_text("{}"),
+            http_cfg,
+        ).status == 415u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "br")
+                .body_text("{}"),
+            http_cfg,
+        ).status == 415u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_bytes(over_raw.view_of()),
+            http_cfg,
+        ).status == 413u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(bomb_gz.view_of()),
+            http_cfg,
+        ).status == 413u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text("{bad"),
+            http_cfg,
+        ).status == 400u16
+
+        let secret_enum_resp = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"kind\":\"sk-proj-secret12345678901234567890\"}]}]}]}"),
+            http_cfg,
+        )
+        assert secret_enum_resp.status == 400u16
+        let secret_enum_body: str = std.bytes.to_str(secret_enum_resp.body.view_of())?
+        assert !secret_enum_body.contains("sk-proj-")
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(bad_pb),
+            http_cfg,
+        ).status == 400u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(bad_gz),
+            http_cfg,
+        ).status == 400u16
+
+        assert http.call_req(http.TestReq.get("/nope"), http_cfg).status == 404u16
+        assert http.call_req(http.TestReq.get("/v1/traces"), http_cfg).status == 405u16
+    }
+}
+
+priv fn send_post_traces_tcp(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let body: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"tcp-ok\"}]}]}]}"
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(body)
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
+    }
+    resp.into_str_lossy()
+}
+
+test "serve handles 8 concurrent TCP clients across multiple workers and stops cleanly" {
+    let sink = FakeSinkHandle.new(30_000_000u64)?
+    defer sink.release()
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 8u64
+        idle_ms: 5_000u64
+        profile: false
+    }
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+
+        let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move ok_count)
+
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        scope {
+            let srv_task = fork {
+                serve(listener, stop_tok, cfg) catch {
+                    std.sys.IoError { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(1u64, std.sync.Ordering.Release)
+                        })
+                    }
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(2u64, std.sync.Ordering.Release)
+                        })
+                    }
+                }
+            }
+
+            let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..8u64 {
+                let t = fork {
+                    let res = try { send_post_traces_tcp(port)? }
+                    if res is .Ok(text) {
+                        if text.starts_with("HTTP/1.1 200 OK\r\n") {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a: std.sync.Atomic<u64>| {
+                                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            })
+                        }
+                    }
+                }
+                clients.push_linear(move t)
+            }
+
+            for t in move clients {
+                std.tasks.Task.join_ok<()>(move t)
+            }
+
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        let got_ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ok_count, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        assert got_ok == 8u64
+        assert sink.traces_calls() == 8u64
+        assert sink.spans_seen() == 8u64
+        assert sink.max_in_flight() >= 2u64
+    }
+}
+
+test "classify_accept_error separates Done, RetryNow, Backoff, and Fatal errors" {
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.WouldBlock, "accept")) == AcceptAction.Done
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EINTR }, "accept")) == AcceptAction.RetryNow
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ECONNABORTED }, "accept")) == AcceptAction.RetryNow
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ECONNRESET }, "accept")) == AcceptAction.RetryNow
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EPROTO }, "accept")) == AcceptAction.RetryNow
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EMFILE }, "accept")) == AcceptAction.Backoff
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ENFILE }, "accept")) == AcceptAction.Backoff
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ENOBUFS }, "accept")) == AcceptAction.Backoff
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.ENOMEM }, "accept")) == AcceptAction.Backoff
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Other { code: std.os.EBADF }, "accept")) == AcceptAction.Fatal
+    assert classify_accept_error(std.sys.io(std.sys.IoKind.Invalid, "accept")) == AcceptAction.Fatal
+}

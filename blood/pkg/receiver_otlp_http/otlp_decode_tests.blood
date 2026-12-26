@@ -1,7 +1,12 @@
-namespace otel_blood_ingest
+namespace receiver_otlp_http
 
 priv fn read_fixture_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 16_777_216)?
+    if std.sys.Fs.exists(path)? {
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 16_777_216)?
+        return raw.into_vec()
+    }
+    let alt = "../../${path}"
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(alt, 16_777_216)?
     raw.into_vec()
 }
 
