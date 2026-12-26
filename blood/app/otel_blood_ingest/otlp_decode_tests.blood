@@ -1,0 +1,940 @@
+namespace otel_blood_ingest
+
+priv fn read_fixture_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 16_777_216)?
+    raw.into_vec()
+}
+
+priv fn count_spans(t: redaction.RedactedTraces) -> u64 {
+    let total: u64 = 0
+    for i in 0..t.resource_spans_len() {
+        if t.resource_spans_at(i) is .Some(rs) {
+            for j in 0..rs.scope_spans_len() {
+                if rs.scope_spans_at(j) is .Some(ss) {
+                    total += ss.spans_len()
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn count_logs(l: redaction.RedactedLogs) -> u64 {
+    let total: u64 = 0
+    for i in 0..l.resource_logs_len() {
+        if l.resource_logs_at(i) is .Some(rl) {
+            for j in 0..rl.scope_logs_len() {
+                if rl.scope_logs_at(j) is .Some(sl) {
+                    total += sl.log_records_len()
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn count_datapoints(m: redaction.RedactedMetrics) -> u64 {
+    let total: u64 = 0
+    for i in 0..m.resource_metrics_len() {
+        if m.resource_metrics_at(i) is .Some(rm) {
+            for j in 0..rm.scope_metrics_len() {
+                if rm.scope_metrics_at(j) is .Some(sm) {
+                    for k in 0..sm.metrics_len() {
+                        if sm.metric_at(k) is .Some(metric) {
+                            total += metric.number_points_len()
+                                + metric.histogram_points_len()
+                                + metric.exp_histogram_points_len()
+                                + metric.summary_points_len()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn assert_f64_same_bits(a: f64, b: f64) {
+    assert a.to_bits() == b.to_bits()
+}
+
+priv fn assert_opt_f64_same_bits(a: Option<f64>, b: Option<f64>) {
+    match (a, b) {
+        (.None, .None) => {}
+        (.Some(x), .Some(y)) => assert_f64_same_bits(x, y)
+        _ => assert false
+    }
+}
+
+priv fn assert_number_value_eq(a: redaction.NumberValue, b: redaction.NumberValue) {
+    match (a, b) {
+        (redaction.NumberValue.Empty, redaction.NumberValue.Empty) => {}
+        (redaction.NumberValue.Int(x), redaction.NumberValue.Int(y)) => assert x == y
+        (redaction.NumberValue.Double(x), redaction.NumberValue.Double(y)) => assert_f64_same_bits(x, y)
+        _ => assert false
+    }
+}
+
+priv fn assert_redacted_value_eq(a: redaction.RedactedValue, b: redaction.RedactedValue) fails { NotFound } {
+    assert a.kind() == b.kind()
+    match a.kind() {
+        redaction.ValueKind.Empty => {}
+        redaction.ValueKind.Bool => assert a.as_bool() == b.as_bool()
+        redaction.ValueKind.Int => assert a.as_int() == b.as_int()
+        redaction.ValueKind.Double => assert_opt_f64_same_bits(a.as_double(), b.as_double())
+        redaction.ValueKind.Str => {
+            let sa: view str = a.as_str().get()?
+            let sb: view str = b.as_str().get()?
+            assert sa == sb
+        }
+        redaction.ValueKind.Bytes => {
+            let ba: [u8] = a.as_bytes().get()?
+            let bb: [u8] = b.as_bytes().get()?
+            assert ba.len == bb.len
+            for i in 0..ba.len {
+                assert ba[i] == bb[i]
+            }
+        }
+        redaction.ValueKind.Array => {
+            assert a.array_len() == b.array_len()
+            for i in 0..a.array_len() {
+                let va: view redaction.RedactedValue = a.array_at(i).get()?
+                let vb: view redaction.RedactedValue = b.array_at(i).get()?
+                assert_redacted_value_eq(va, vb)?
+            }
+        }
+        redaction.ValueKind.Map => {
+            let .Some(ma) = a.as_map() else { fail NotFound {} }
+            let .Some(mb) = b.as_map() else { fail NotFound {} }
+            assert_redacted_map_eq(ma, mb)?
+        }
+    }
+}
+
+priv fn assert_redacted_map_eq(a: redaction.RedactedMap, b: redaction.RedactedMap) fails { NotFound } {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a.key_at(i) == b.key_at(i)
+        assert_redacted_value_eq(a.value_at(i), b.value_at(i))?
+    }
+}
+
+priv fn assert_resource_eq(a: redaction.RedactedResource, b: redaction.RedactedResource) fails { NotFound } {
+    assert a.dropped_attributes_count() == b.dropped_attributes_count()
+    assert_redacted_map_eq(a.attributes(), b.attributes())?
+}
+
+priv fn assert_scope_eq(a: redaction.RedactedScope, b: redaction.RedactedScope) fails { NotFound } {
+    assert a.name() == b.name()
+    assert a.version() == b.version()
+    assert a.dropped_attributes_count() == b.dropped_attributes_count()
+    assert_redacted_map_eq(a.attributes(), b.attributes())?
+}
+
+priv fn assert_exemplar_eq(a: redaction.RedactedExemplar, b: redaction.RedactedExemplar) fails { NotFound } {
+    assert a.time_unix_nano() == b.time_unix_nano()
+    assert a.trace_id() == b.trace_id()
+    assert a.span_id() == b.span_id()
+    assert_number_value_eq(a.value(), b.value())
+    assert_redacted_map_eq(a.filtered_attributes(), b.filtered_attributes())?
+}
+
+priv fn assert_traces_eq(a: redaction.RedactedTraces, b: redaction.RedactedTraces) fails { NotFound } {
+    assert a.resource_spans_len() == b.resource_spans_len()
+    for i in 0..a.resource_spans_len() {
+        let ra: view redaction.RedactedResourceSpans = a.resource_spans_at(i).get()?
+        let rb: view redaction.RedactedResourceSpans = b.resource_spans_at(i).get()?
+        assert ra.schema_url() == rb.schema_url()
+        assert_resource_eq(ra.resource(), rb.resource())?
+        assert ra.scope_spans_len() == rb.scope_spans_len()
+        for j in 0..ra.scope_spans_len() {
+            let ssa: view redaction.RedactedScopeSpans = ra.scope_spans_at(j).get()?
+            let ssb: view redaction.RedactedScopeSpans = rb.scope_spans_at(j).get()?
+            assert ssa.schema_url() == ssb.schema_url()
+            assert_scope_eq(ssa.scope(), ssb.scope())?
+            assert ssa.spans_len() == ssb.spans_len()
+            for k in 0..ssa.spans_len() {
+                let sa: view redaction.RedactedSpan = ssa.span_at(k).get()?
+                let sb: view redaction.RedactedSpan = ssb.span_at(k).get()?
+                assert sa.trace_id() == sb.trace_id()
+                assert sa.span_id() == sb.span_id()
+                assert sa.parent_span_id() == sb.parent_span_id()
+                assert sa.trace_state() == sb.trace_state()
+                assert sa.name() == sb.name()
+                assert sa.kind() == sb.kind()
+                assert sa.start_time_unix_nano() == sb.start_time_unix_nano()
+                assert sa.end_time_unix_nano() == sb.end_time_unix_nano()
+                assert sa.dropped_attributes_count() == sb.dropped_attributes_count()
+                assert sa.dropped_events_count() == sb.dropped_events_count()
+                assert sa.dropped_links_count() == sb.dropped_links_count()
+                assert sa.status_code() == sb.status_code()
+                assert sa.status_message() == sb.status_message()
+                assert sa.flags() == sb.flags()
+                assert_redacted_map_eq(sa.attributes(), sb.attributes())?
+                assert sa.events_len() == sb.events_len()
+                for e in 0..sa.events_len() {
+                    let ea: view redaction.RedactedEvent = sa.event_at(e).get()?
+                    let eb: view redaction.RedactedEvent = sb.event_at(e).get()?
+                    assert ea.name() == eb.name()
+                    assert ea.time_unix_nano() == eb.time_unix_nano()
+                    assert ea.dropped_attributes_count() == eb.dropped_attributes_count()
+                    assert_redacted_map_eq(ea.attributes(), eb.attributes())?
+                }
+                assert sa.links_len() == sb.links_len()
+                for l in 0..sa.links_len() {
+                    let la: view redaction.RedactedLink = sa.link_at(l).get()?
+                    let lb: view redaction.RedactedLink = sb.link_at(l).get()?
+                    assert la.trace_id() == lb.trace_id()
+                    assert la.span_id() == lb.span_id()
+                    assert la.trace_state() == lb.trace_state()
+                    assert la.dropped_attributes_count() == lb.dropped_attributes_count()
+                    assert la.flags() == lb.flags()
+                    assert_redacted_map_eq(la.attributes(), lb.attributes())?
+                }
+            }
+        }
+    }
+}
+
+priv fn assert_logs_eq(a: redaction.RedactedLogs, b: redaction.RedactedLogs) fails { NotFound } {
+    assert a.resource_logs_len() == b.resource_logs_len()
+    for i in 0..a.resource_logs_len() {
+        let ra: view redaction.RedactedResourceLogs = a.resource_logs_at(i).get()?
+        let rb: view redaction.RedactedResourceLogs = b.resource_logs_at(i).get()?
+        assert ra.schema_url() == rb.schema_url()
+        assert_resource_eq(ra.resource(), rb.resource())?
+        assert ra.scope_logs_len() == rb.scope_logs_len()
+        for j in 0..ra.scope_logs_len() {
+            let sla: view redaction.RedactedScopeLogs = ra.scope_logs_at(j).get()?
+            let slb: view redaction.RedactedScopeLogs = rb.scope_logs_at(j).get()?
+            assert sla.schema_url() == slb.schema_url()
+            assert_scope_eq(sla.scope(), slb.scope())?
+            assert sla.log_records_len() == slb.log_records_len()
+            for k in 0..sla.log_records_len() {
+                let la: view redaction.RedactedLogRecord = sla.log_record_at(k).get()?
+                let lb: view redaction.RedactedLogRecord = slb.log_record_at(k).get()?
+                assert la.time_unix_nano() == lb.time_unix_nano()
+                assert la.observed_time_unix_nano() == lb.observed_time_unix_nano()
+                assert la.severity_number() == lb.severity_number()
+                assert la.severity_text() == lb.severity_text()
+                assert la.dropped_attributes_count() == lb.dropped_attributes_count()
+                assert la.flags() == lb.flags()
+                assert la.trace_id() == lb.trace_id()
+                assert la.span_id() == lb.span_id()
+                assert la.event_name() == lb.event_name()
+                assert_redacted_value_eq(la.body(), lb.body())?
+                assert_redacted_map_eq(la.attributes(), lb.attributes())?
+            }
+        }
+    }
+}
+
+priv fn assert_metrics_eq(a: redaction.RedactedMetrics, b: redaction.RedactedMetrics) fails { NotFound } {
+    assert a.resource_metrics_len() == b.resource_metrics_len()
+    for i in 0..a.resource_metrics_len() {
+        let ra: view redaction.RedactedResourceMetrics = a.resource_metrics_at(i).get()?
+        let rb: view redaction.RedactedResourceMetrics = b.resource_metrics_at(i).get()?
+        assert ra.schema_url() == rb.schema_url()
+        assert_resource_eq(ra.resource(), rb.resource())?
+        assert ra.scope_metrics_len() == rb.scope_metrics_len()
+        for j in 0..ra.scope_metrics_len() {
+            let sma: view redaction.RedactedScopeMetrics = ra.scope_metrics_at(j).get()?
+            let smb: view redaction.RedactedScopeMetrics = rb.scope_metrics_at(j).get()?
+            assert sma.schema_url() == smb.schema_url()
+            assert_scope_eq(sma.scope(), smb.scope())?
+            assert sma.metrics_len() == smb.metrics_len()
+            for k in 0..sma.metrics_len() {
+                let ma: view redaction.RedactedMetric = sma.metric_at(k).get()?
+                let mb: view redaction.RedactedMetric = smb.metric_at(k).get()?
+                assert ma.name() == mb.name()
+                assert ma.description() == mb.description()
+                assert ma.unit() == mb.unit()
+                assert ma.kind() == mb.kind()
+                assert ma.aggregation_temporality() == mb.aggregation_temporality()
+                assert ma.is_monotonic() == mb.is_monotonic()
+                assert_redacted_map_eq(ma.metadata(), mb.metadata())?
+
+                assert ma.number_points_len() == mb.number_points_len()
+                for p in 0..ma.number_points_len() {
+                    let pa: view redaction.RedactedNumberPoint = ma.number_point_at(p).get()?
+                    let pb: view redaction.RedactedNumberPoint = mb.number_point_at(p).get()?
+                    assert pa.start_time_unix_nano() == pb.start_time_unix_nano()
+                    assert pa.time_unix_nano() == pb.time_unix_nano()
+                    assert pa.flags() == pb.flags()
+                    assert_number_value_eq(pa.value(), pb.value())
+                    assert_redacted_map_eq(pa.attributes(), pb.attributes())?
+                    assert pa.exemplars_len() == pb.exemplars_len()
+                    for e in 0..pa.exemplars_len() {
+                        let .Some(ea) = pa.exemplar_at(e) else { fail NotFound {} }
+                        let .Some(eb) = pb.exemplar_at(e) else { fail NotFound {} }
+                        assert_exemplar_eq(ea, eb)?
+                    }
+                }
+
+                assert ma.histogram_points_len() == mb.histogram_points_len()
+                for p in 0..ma.histogram_points_len() {
+                    let pa: view redaction.RedactedHistogramPoint = ma.histogram_point_at(p).get()?
+                    let pb: view redaction.RedactedHistogramPoint = mb.histogram_point_at(p).get()?
+                    assert pa.start_time_unix_nano() == pb.start_time_unix_nano()
+                    assert pa.time_unix_nano() == pb.time_unix_nano()
+                    assert pa.count() == pb.count()
+                    assert_opt_f64_same_bits(pa.sum(), pb.sum())
+                    assert_opt_f64_same_bits(pa.min(), pb.min())
+                    assert_opt_f64_same_bits(pa.max(), pb.max())
+                    assert pa.flags() == pb.flags()
+                    let bca: [u64] = pa.bucket_counts()
+                    let bcb: [u64] = pb.bucket_counts()
+                    assert bca.len == bcb.len
+                    for idx in 0..bca.len {
+                        assert bca[idx] == bcb[idx]
+                    }
+                    let eba: [f64] = pa.explicit_bounds()
+                    let ebb: [f64] = pb.explicit_bounds()
+                    assert eba.len == ebb.len
+                    for idx in 0..eba.len {
+                        assert_f64_same_bits(eba[idx], ebb[idx])
+                    }
+                    assert_redacted_map_eq(pa.attributes(), pb.attributes())?
+                    assert pa.exemplars_len() == pb.exemplars_len()
+                    for e in 0..pa.exemplars_len() {
+                        let .Some(ea) = pa.exemplar_at(e) else { fail NotFound {} }
+                        let .Some(eb) = pb.exemplar_at(e) else { fail NotFound {} }
+                        assert_exemplar_eq(ea, eb)?
+                    }
+                }
+
+                assert ma.exp_histogram_points_len() == mb.exp_histogram_points_len()
+                for p in 0..ma.exp_histogram_points_len() {
+                    let pa: view redaction.RedactedExpHistogramPoint = ma.exp_histogram_point_at(p).get()?
+                    let pb: view redaction.RedactedExpHistogramPoint = mb.exp_histogram_point_at(p).get()?
+                    assert pa.start_time_unix_nano() == pb.start_time_unix_nano()
+                    assert pa.time_unix_nano() == pb.time_unix_nano()
+                    assert pa.count() == pb.count()
+                    assert_opt_f64_same_bits(pa.sum(), pb.sum())
+                    assert pa.scale() == pb.scale()
+                    assert pa.zero_count() == pb.zero_count()
+                    assert_f64_same_bits(pa.zero_threshold(), pb.zero_threshold())
+                    assert pa.positive_offset() == pb.positive_offset()
+                    assert pa.negative_offset() == pb.negative_offset()
+                    assert_opt_f64_same_bits(pa.min(), pb.min())
+                    assert_opt_f64_same_bits(pa.max(), pb.max())
+                    assert pa.flags() == pb.flags()
+                    let pba: [u64] = pa.positive_buckets()
+                    let pbb: [u64] = pb.positive_buckets()
+                    assert pba.len == pbb.len
+                    for idx in 0..pba.len {
+                        assert pba[idx] == pbb[idx]
+                    }
+                    let nba: [u64] = pa.negative_buckets()
+                    let nbb: [u64] = pb.negative_buckets()
+                    assert nba.len == nbb.len
+                    for idx in 0..nba.len {
+                        assert nba[idx] == nbb[idx]
+                    }
+                    assert_redacted_map_eq(pa.attributes(), pb.attributes())?
+                    assert pa.exemplars_len() == pb.exemplars_len()
+                    for e in 0..pa.exemplars_len() {
+                        let .Some(ea) = pa.exemplar_at(e) else { fail NotFound {} }
+                        let .Some(eb) = pb.exemplar_at(e) else { fail NotFound {} }
+                        assert_exemplar_eq(ea, eb)?
+                    }
+                }
+
+                assert ma.summary_points_len() == mb.summary_points_len()
+                for p in 0..ma.summary_points_len() {
+                    let pa: view redaction.RedactedSummaryPoint = ma.summary_point_at(p).get()?
+                    let pb: view redaction.RedactedSummaryPoint = mb.summary_point_at(p).get()?
+                    assert pa.start_time_unix_nano() == pb.start_time_unix_nano()
+                    assert pa.time_unix_nano() == pb.time_unix_nano()
+                    assert pa.count() == pb.count()
+                    assert_f64_same_bits(pa.sum(), pb.sum())
+                    assert pa.flags() == pb.flags()
+                    let qa: [redaction.QuantileValue] = pa.quantile_values()
+                    let qb: [redaction.QuantileValue] = pb.quantile_values()
+                    assert qa.len == qb.len
+                    for idx in 0..qa.len {
+                        assert_f64_same_bits(qa[idx].quantile(), qb[idx].quantile())
+                        assert_f64_same_bits(qa[idx].value(), qb[idx].value())
+                    }
+                    assert_redacted_map_eq(pa.attributes(), pb.attributes())?
+                }
+            }
+        }
+    }
+}
+
+priv fn write_kv_str(mut w: proto.Writer, field: proto.FieldNumber, key: str, val: str) {
+    let p: u64 = w.begin_message(field)
+    w.string(1, key)
+    let vp: u64 = w.begin_message(2)
+    w.string(1, val)
+    w.end_message(2, vp)
+    w.end_message(field, p)
+}
+
+priv fn write_kv_int(mut w: proto.Writer, field: proto.FieldNumber, key: str, val: i64) {
+    let p: u64 = w.begin_message(field)
+    w.string(1, key)
+    let vp: u64 = w.begin_message(2)
+    w.int64(3, val)
+    w.end_message(2, vp)
+    w.end_message(field, p)
+}
+
+priv fn write_kv_bool(mut w: proto.Writer, field: proto.FieldNumber, key: str, val: bool) {
+    let p: u64 = w.begin_message(field)
+    w.string(1, key)
+    let vp: u64 = w.begin_message(2)
+    w.present_bool(2, val)
+    w.end_message(2, vp)
+    w.end_message(field, p)
+}
+
+priv fn write_kv_double(mut w: proto.Writer, field: proto.FieldNumber, key: str, val: f64) {
+    let p: u64 = w.begin_message(field)
+    w.string(1, key)
+    let vp: u64 = w.begin_message(2)
+    w.present_double(4, val)
+    w.end_message(2, vp)
+    w.end_message(field, p)
+}
+
+priv fn write_kv_bytes(mut w: proto.Writer, field: proto.FieldNumber, key: str, val: [u8]) {
+    let p: u64 = w.begin_message(field)
+    w.string(1, key)
+    let vp: u64 = w.begin_message(2)
+    w.present_bytes(7, val)
+    w.end_message(2, vp)
+    w.end_message(field, p)
+}
+
+// --- Fixture tests ---
+
+test "decode_traces_json parses small fixture with exact counts and fields" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let body: Vec<u8> = provide { std.sys.Host } {
+        read_fixture_bytes("../testdata/otlp/small/traces.json")?
+    }
+    let DecodedTraces { batch, rejected } = decode_traces_json(body.view_of())?
+    assert rejected == 0
+    let redacted: redaction.RedactedTraces = policy.redact_traces(move batch)
+    assert count_spans(redacted) == 48
+
+    let rs0: view redaction.RedactedResourceSpans = redacted.resource_spans_at(0).get()?
+    let ss0: view redaction.RedactedScopeSpans = rs0.scope_spans_at(0).get()?
+    let sp0: view redaction.RedactedSpan = ss0.span_at(0).get()?
+    assert sp0.name() == "POST /api/v2/orders"
+    assert sp0.kind() == 2
+    assert sp0.start_time_unix_nano().as_u64() == 1_791_359_760_000_000_000
+    assert sp0.end_time_unix_nano().as_u64() == 1_791_359_760_200_000_000
+    assert sp0.trace_id().get()?.to_hex() == "00000000000000000000000000000001"
+    assert sp0.span_id().get()?.to_hex() == "0000000000000001"
+    assert sp0.parent_span_id() == .None
+    assert sp0.attributes().last_str("http.request.method").get()? == "POST"
+}
+
+test "decode_logs_json parses small fixture with exact counts and fields" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let body: Vec<u8> = provide { std.sys.Host } {
+        read_fixture_bytes("../testdata/otlp/small/logs.json")?
+    }
+    let DecodedLogs { batch, rejected } = decode_logs_json(body.view_of())?
+    assert rejected == 0
+    let redacted: redaction.RedactedLogs = policy.redact_logs(move batch)
+    assert count_logs(redacted) == 40
+
+    let rl0: view redaction.RedactedResourceLogs = redacted.resource_logs_at(0).get()?
+    let sl0: view redaction.RedactedScopeLogs = rl0.scope_logs_at(0).get()?
+    let lr0: view redaction.RedactedLogRecord = sl0.log_record_at(0).get()?
+    assert lr0.time_unix_nano().as_u64() == 1_791_359_760_200_000_000
+    assert lr0.observed_time_unix_nano().as_u64() == 1_791_359_760_200_500_000
+    assert lr0.severity_number() == 9
+    assert lr0.severity_text() == "INFO"
+    assert lr0.body().as_str().get()? == "POST /api/v2/orders returned 200"
+    assert lr0.trace_id().get()?.to_hex() == "00000000000000000000000000000001"
+    assert lr0.span_id().get()?.to_hex() == "0000000000000001"
+}
+
+test "decode_metrics_json parses small fixture with exact counts and kinds" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let body: Vec<u8> = provide { std.sys.Host } {
+        read_fixture_bytes("../testdata/otlp/small/metrics.json")?
+    }
+    let DecodedMetrics { batch, rejected } = decode_metrics_json(body.view_of())?
+    assert rejected == 0
+    let redacted: redaction.RedactedMetrics = policy.redact_metrics(move batch)
+    assert count_datapoints(redacted) == 96
+
+    let rm0: view redaction.RedactedResourceMetrics = redacted.resource_metrics_at(0).get()?
+    let sm0: view redaction.RedactedScopeMetrics = rm0.scope_metrics_at(0).get()?
+    assert sm0.metrics_len() == 4
+    assert sm0.metric_at(0).get()?.kind() == redaction.RedactedMetricKind.Gauge
+    assert sm0.metric_at(1).get()?.kind() == redaction.RedactedMetricKind.Sum
+    assert sm0.metric_at(1).get()?.aggregation_temporality() == 2
+    assert sm0.metric_at(1).get()?.is_monotonic()
+    assert sm0.metric_at(2).get()?.kind() == redaction.RedactedMetricKind.Histogram
+    assert sm0.metric_at(2).get()?.aggregation_temporality() == 1
+    assert sm0.metric_at(3).get()?.kind() == redaction.RedactedMetricKind.ExponentialHistogram
+    assert sm0.metric_at(3).get()?.aggregation_temporality() == 2
+}
+
+// --- JSON edge cases ---
+
+test "decode_traces_json handles BOM, snake_case, enums, precision, base64, unknown fields, and partial success" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let json_text: str = "\u{feff}{\"unknownRoot\":{\"nested\":[1,2,3]},\"resource_spans\":[{\"resource\":{\"attributes\":[{\"key\":\"exact\",\"value\":{\"int_value\":9007199254740993}},{\"key\":\"min\",\"value\":{\"intValue\":\"-9223372036854775808\"}},{\"key\":\"max\",\"value\":{\"intValue\":\"9223372036854775807\"}},{\"key\":\"nan\",\"value\":{\"doubleValue\":\"NaN\"}},{\"key\":\"inf\",\"value\":{\"doubleValue\":\"Infinity\"}},{\"key\":\"ninf\",\"value\":{\"doubleValue\":\"-Infinity\"}},{\"key\":\"raw\",\"value\":{\"bytesValue\":\"AQID\"}},{\"key\":\"empty\",\"value\":{}},{\"key\":\"arr\",\"value\":{\"arrayValue\":{\"values\":[{\"boolValue\":true},{\"stringValue\":\"hi\"}]}}},{\"key\":\"kv\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"inner\",\"value\":{\"intValue\":\"42\"}}]}}}]},\"scope_spans\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},\"spans\":[{\"trace_id\":\"AAECAwQFBgcICQoLDA0ODw==\",\"span_id\":\"AAECAwQFBgc=\",\"parent_span_id\":\"0000000000000000\",\"name\":\"valid\",\"kind\":\"SPAN_KIND_SERVER\",\"start_time_unix_nano\":9007199254740993,\"end_time_unix_nano\":\"9007199254740999\",\"status\":{\"code\":\"STATUS_CODE_ERROR\",\"message\":\"boom\"},\"unknownSpan\":true},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"0000000000000002\",\"name\":\"zero-trace\"},{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000000\",\"name\":\"zero-span\"},{\"traceId\":\"not-valid\",\"spanId\":\"0000000000000003\",\"name\":\"bad-trace\"},{\"spanId\":\"0000000000000004\",\"name\":\"missing-trace\"}]}]}]}"
+
+    let DecodedTraces { batch, rejected } = decode_traces_json(json_text)?
+    assert rejected == 4
+    let redacted: redaction.RedactedTraces = policy.redact_traces(move batch)
+    assert count_spans(redacted) == 1
+
+    let rs: view redaction.RedactedResourceSpans = redacted.resource_spans_at(0).get()?
+    let attrs: view redaction.RedactedMap = rs.resource().attributes()
+    assert attrs.value_at(0).as_int() == .Some(9_007_199_254_740_993)
+    assert attrs.value_at(1).as_int() == .Some(std.i64.MIN)
+    assert attrs.value_at(2).as_int() == .Some(std.i64.MAX)
+    assert std.f64.is_nan(attrs.value_at(3).as_double().get()?)
+    assert attrs.value_at(4).as_double().get()? == std.f64.INFINITY
+    assert attrs.value_at(5).as_double().get()? == std.f64.NEG_INFINITY
+    let raw_bytes: [u8] = attrs.value_at(6).as_bytes().get()?
+    assert raw_bytes.len == 3 && raw_bytes[0] == 1 && raw_bytes[1] == 2 && raw_bytes[2] == 3
+    assert attrs.value_at(7).kind() == redaction.ValueKind.Empty
+    assert attrs.value_at(8).array_len() == 2
+    assert attrs.value_at(9).as_map().get()?.value_at(0).as_int() == .Some(42)
+
+    let sp: view redaction.RedactedSpan = rs.scope_spans_at(0).get()?.span_at(0).get()?
+    assert sp.trace_id().get()?.to_hex() == "000102030405060708090a0b0c0d0e0f"
+    assert sp.span_id().get()?.to_hex() == "0001020304050607"
+    assert sp.parent_span_id() == .None
+    assert sp.kind() == 2
+    assert sp.status_code() == 2
+    assert sp.status_message() == "boom"
+    assert sp.start_time_unix_nano().as_u64() == 9_007_199_254_740_993
+    assert sp.end_time_unix_nano().as_u64() == 9_007_199_254_740_999
+}
+
+test "decode_logs_json handles enum severity names and malformed id partial success" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let json_text: str = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"100\",\"severityNumber\":\"SEVERITY_NUMBER_FATAL4\",\"traceId\":\"\",\"spanId\":\"0000000000000000\",\"eventName\":\"ev\",\"body\":{\"stringValue\":\"ok\"}},{\"timeUnixNano\":\"101\",\"traceId\":\"bad-hex\",\"body\":{\"stringValue\":\"skip\"}},{\"timeUnixNano\":\"102\",\"spanId\":\"zzzz\",\"body\":{\"stringValue\":\"skip2\"}}]}]}]}"
+    let DecodedLogs { batch, rejected } = decode_logs_json(json_text)?
+    assert rejected == 2
+    let redacted: redaction.RedactedLogs = policy.redact_logs(move batch)
+    assert count_logs(redacted) == 1
+    let lr: view redaction.RedactedLogRecord = redacted.resource_logs_at(0).get()?.scope_logs_at(0).get()?.log_record_at(0).get()?
+    assert lr.severity_number() == 24
+    assert lr.trace_id() == .None
+    assert lr.span_id() == .None
+    assert lr.event_name() == "ev"
+}
+
+test "decode_metrics_json rejects fractional uint64 and trailing tokens" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let bad_ts: str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":1.5,\"asDouble\":2}]}}]}]}]}"
+    let failed: bool = false
+    let decoded: DecodedMetrics = decode_metrics_json(bad_ts) catch { DecodeError { .. } => {
+        failed = true
+        DecodedMetrics { batch: redaction.MetricBatchBuilder.new().build(), rejected: 0 }
+    } }
+    let DecodedMetrics { batch, rejected: _ } = move decoded
+    let _redacted: redaction.RedactedMetrics = policy.redact_metrics(move batch)
+    assert failed
+}
+
+test "decode_traces_json rejects trailing garbage after object" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let trailing: str = "{\"resourceSpans\":[]} extra"
+    let failed: bool = false
+    let decoded: DecodedTraces = decode_traces_json(trailing) catch { DecodeError { .. } => {
+        failed = true
+        DecodedTraces { batch: redaction.TraceBatchBuilder.new().build(), rejected: 0 }
+    } }
+    let DecodedTraces { batch, rejected: _ } = move decoded
+    let _redacted: redaction.RedactedTraces = policy.redact_traces(move batch)
+    assert failed
+}
+
+test "decode_metrics_json accepts exact int64 asInt and enum temporality names" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let json_text: str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"c\",\"sum\":{\"aggregationTemporality\":\"AGGREGATION_TEMPORALITY_DELTA\",\"isMonotonic\":true,\"dataPoints\":[{\"timeUnixNano\":\"9007199254740993\",\"asInt\":9007199254740993}]}}]}]}]}"
+    let DecodedMetrics { batch, rejected } = decode_metrics_json(json_text)?
+    assert rejected == 0
+    let redacted: redaction.RedactedMetrics = policy.redact_metrics(move batch)
+    let m: view redaction.RedactedMetric = redacted.resource_metrics_at(0).get()?.scope_metrics_at(0).get()?.metric_at(0).get()?
+    assert m.aggregation_temporality() == 1
+    assert m.is_monotonic()
+    let dp: view redaction.RedactedNumberPoint = m.number_point_at(0).get()?
+    assert dp.time_unix_nano().as_u64() == 9_007_199_254_740_993
+    assert_number_value_eq(dp.value(), redaction.NumberValue.Int(9_007_199_254_740_993))
+}
+
+// --- Protobuf vs JSON parity tests ---
+
+test "decode_traces_proto matches decode_traces_json exactly and skips bad span ids" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let tid: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]
+    let sid: [u8; 8] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+    let pid: [u8; 8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]
+    let zero_tid: [u8; 16] = [0; 16]
+    let bad_sid: [u8; 4] = [1, 2, 3, 4]
+    let raw_b: [u8; 3] = [1, 2, 3]
+
+    let w: proto.Writer = proto.Writer.new()
+    let rs_p: u64 = w.begin_message(1)
+    let res_p: u64 = w.begin_message(1)
+    write_kv_str(mut w, 1, "service.name", "checkout")
+    write_kv_int(mut w, 1, "order.id", 9_007_199_254_740_993)
+    write_kv_bool(mut w, 1, "ok", true)
+    write_kv_double(mut w, 1, "ratio", 2.5)
+    write_kv_bytes(mut w, 1, "raw", raw_b)
+    w.uint32(2, 3)
+    w.end_message(1, res_p)
+
+    let ss_p: u64 = w.begin_message(2)
+    let sc_p: u64 = w.begin_message(1)
+    w.string(1, "tracer")
+    w.string(2, "1.2.3")
+    w.end_message(1, sc_p)
+
+    // Valid span with event, link, status, flags, and an unknown field (99).
+    let sp_p: u64 = w.begin_message(2)
+    w.bytes(1, tid)
+    w.bytes(2, sid)
+    w.string(3, "k=v")
+    w.bytes(4, pid)
+    w.string(5, "POST /pay")
+    w.enum_i32(6, 2)
+    w.fixed64(7, 9_007_199_254_740_993)
+    w.fixed64(8, 9_007_199_254_741_000)
+    write_kv_str(mut w, 9, "env", "prod")
+    w.uint32(10, 1)
+    let ev_p: u64 = w.begin_message(11)
+    w.fixed64(1, 9_007_199_254_740_995)
+    w.string(2, "charged")
+    write_kv_int(mut w, 3, "cents", 500)
+    w.uint32(4, 2)
+    w.end_message(11, ev_p)
+    w.uint32(12, 4)
+    let lk_p: u64 = w.begin_message(13)
+    w.bytes(1, tid)
+    w.bytes(2, pid)
+    w.string(3, "lk=1")
+    write_kv_bool(mut w, 4, "batch", true)
+    w.uint32(5, 5)
+    w.fixed32(6, 257)
+    w.end_message(13, lk_p)
+    w.uint32(14, 6)
+    let st_p: u64 = w.begin_message(15)
+    w.string(2, "declined")
+    w.enum_i32(3, 2)
+    w.end_message(15, st_p)
+    w.fixed32(16, 513)
+    w.string(99, "ignored-unknown")
+    w.end_message(2, sp_p)
+
+    // Rejected span: all-zero trace_id.
+    let bad1: u64 = w.begin_message(2)
+    w.bytes(1, zero_tid)
+    w.bytes(2, sid)
+    w.end_message(2, bad1)
+
+    // Rejected span: wrong-length span_id.
+    let bad2: u64 = w.begin_message(2)
+    w.bytes(1, tid)
+    w.bytes(2, bad_sid)
+    w.end_message(2, bad2)
+
+    w.string(3, "https://scope.schema")
+    w.end_message(2, ss_p)
+    w.string(3, "https://res.schema")
+    w.end_message(1, rs_p)
+    let proto_bytes: Vec<u8> = w.finish()
+
+    let json_text: str = "{\"resourceSpans\":[{\"schemaUrl\":\"https://res.schema\",\"resource\":{\"droppedAttributesCount\":3,\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout\"}},{\"key\":\"order.id\",\"value\":{\"intValue\":\"9007199254740993\"}},{\"key\":\"ok\",\"value\":{\"boolValue\":true}},{\"key\":\"ratio\",\"value\":{\"doubleValue\":2.5}},{\"key\":\"raw\",\"value\":{\"bytesValue\":\"AQID\"}}]},\"scopeSpans\":[{\"schemaUrl\":\"https://scope.schema\",\"scope\":{\"name\":\"tracer\",\"version\":\"1.2.3\"},\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"parentSpanId\":\"2122232425262728\",\"traceState\":\"k=v\",\"name\":\"POST /pay\",\"kind\":\"SPAN_KIND_SERVER\",\"startTimeUnixNano\":\"9007199254740993\",\"endTimeUnixNano\":\"9007199254741000\",\"attributes\":[{\"key\":\"env\",\"value\":{\"stringValue\":\"prod\"}}],\"droppedAttributesCount\":1,\"events\":[{\"timeUnixNano\":\"9007199254740995\",\"name\":\"charged\",\"attributes\":[{\"key\":\"cents\",\"value\":{\"intValue\":\"500\"}}],\"droppedAttributesCount\":2}],\"droppedEventsCount\":4,\"links\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"2122232425262728\",\"traceState\":\"lk=1\",\"attributes\":[{\"key\":\"batch\",\"value\":{\"boolValue\":true}}],\"droppedAttributesCount\":5,\"flags\":257}],\"droppedLinksCount\":6,\"status\":{\"code\":\"STATUS_CODE_ERROR\",\"message\":\"declined\"},\"flags\":513}]}]}]}"
+
+    let DecodedTraces { batch: pb_batch, rejected: pb_rej } = decode_traces_proto(proto_bytes.view_of())?
+    let pb_redacted: redaction.RedactedTraces = policy.redact_traces(move pb_batch)
+    let DecodedTraces { batch: js_batch, rejected: js_rej } = decode_traces_json(json_text)?
+    let js_redacted: redaction.RedactedTraces = policy.redact_traces(move js_batch)
+    assert pb_rej == 2
+    assert js_rej == 0
+    assert_traces_eq(pb_redacted, js_redacted)?
+}
+
+test "decode_logs_proto matches decode_logs_json exactly" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let tid: [u8; 16] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]
+    let sid: [u8; 8] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+
+    let w: proto.Writer = proto.Writer.new()
+    let rl_p: u64 = w.begin_message(1)
+    let sl_p: u64 = w.begin_message(2)
+    let lr_p: u64 = w.begin_message(2)
+    w.fixed64(1, 9_007_199_254_740_993)
+    w.enum_i32(2, 17)
+    w.string(3, "ERROR")
+    let body_p: u64 = w.begin_message(5)
+    let kv_p: u64 = w.begin_message(6)
+    write_kv_str(mut w, 1, "msg", "failed")
+    write_kv_int(mut w, 1, "neg", std.i64.MIN)
+    w.end_message(6, kv_p)
+    w.end_message(5, body_p)
+    write_kv_str(mut w, 6, "component", "payments")
+    w.uint32(7, 2)
+    w.fixed32(8, 1)
+    w.bytes(9, tid)
+    w.bytes(10, sid)
+    w.fixed64(11, 9_007_199_254_740_999)
+    w.string(12, "payment.failed")
+    w.end_message(2, lr_p)
+    w.end_message(2, sl_p)
+    w.end_message(1, rl_p)
+    let proto_bytes: Vec<u8> = w.finish()
+
+    let json_text: str = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"9007199254740993\",\"observedTimeUnixNano\":\"9007199254740999\",\"severityNumber\":\"SEVERITY_NUMBER_ERROR\",\"severityText\":\"ERROR\",\"body\":{\"kvlistValue\":{\"values\":[{\"key\":\"msg\",\"value\":{\"stringValue\":\"failed\"}},{\"key\":\"neg\",\"value\":{\"intValue\":\"-9223372036854775808\"}}]}},\"attributes\":[{\"key\":\"component\",\"value\":{\"stringValue\":\"payments\"}}],\"droppedAttributesCount\":2,\"flags\":1,\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"eventName\":\"payment.failed\"}]}]}]}"
+
+    let DecodedLogs { batch: pb_batch, rejected: pb_rej } = decode_logs_proto(proto_bytes.view_of())?
+    let pb_redacted: redaction.RedactedLogs = policy.redact_logs(move pb_batch)
+    let DecodedLogs { batch: js_batch, rejected: js_rej } = decode_logs_json(json_text)?
+    let js_redacted: redaction.RedactedLogs = policy.redact_logs(move js_batch)
+    assert pb_rej == 0
+    assert js_rej == 0
+    assert_logs_eq(pb_redacted, js_redacted)?
+}
+
+test "decode_metrics_proto matches decode_metrics_json across all 5 metric types and packed/unpacked fields" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let tid: [u8; 16] = [0xaa; 16]
+    let sid: [u8; 8] = [0xbb; 8]
+
+    let w: proto.Writer = proto.Writer.new()
+    let rm_p: u64 = w.begin_message(1)
+    let sm_p: u64 = w.begin_message(2)
+
+    // 1. Gauge with double exemplar.
+    let m1: u64 = w.begin_message(2)
+    w.string(1, "g")
+    w.string(2, "gauge desc")
+    w.string(3, "1")
+    let g_p: u64 = w.begin_message(5)
+    let gdp: u64 = w.begin_message(1)
+    w.fixed64(2, 10)
+    w.fixed64(3, 20)
+    w.present_double(4, 3.5)
+    let ex_p: u64 = w.begin_message(5)
+    w.fixed64(2, 20)
+    w.present_double(3, 3.5)
+    w.bytes(4, sid)
+    w.bytes(5, tid)
+    write_kv_str(mut w, 7, "ex", "yes")
+    w.end_message(5, ex_p)
+    w.uint32(8, 1)
+    w.end_message(1, gdp)
+    w.end_message(5, g_p)
+    write_kv_str(mut w, 12, "meta", "m")
+    w.end_message(2, m1)
+
+    // 2. Sum with exact > 2^53 sfixed64 as_int and int exemplar.
+    let m2: u64 = w.begin_message(2)
+    w.string(1, "s")
+    let s_p: u64 = w.begin_message(7)
+    let sdp: u64 = w.begin_message(1)
+    w.fixed64(3, 30)
+    w.present_sfixed64(6, 9_007_199_254_740_993)
+    let ex2: u64 = w.begin_message(5)
+    w.fixed64(2, 30)
+    w.present_sfixed64(6, std.i64.MAX)
+    w.end_message(5, ex2)
+    w.end_message(1, sdp)
+    w.enum_i32(2, 2)
+    w.bool(3, true)
+    w.end_message(7, s_p)
+    w.end_message(2, m2)
+
+    // 3. Histogram with UNPACKED bucket_counts & explicit_bounds and present sum=0.0, absent min/max.
+    let m3: u64 = w.begin_message(2)
+    w.string(1, "h")
+    let h_p: u64 = w.begin_message(9)
+    let hdp: u64 = w.begin_message(1)
+    w.fixed64(3, 40)
+    w.fixed64(4, 3)
+    w.present_double(5, 0.0)
+    w.fixed64(6, 1)
+    w.fixed64(6, 2)
+    w.present_double(7, 0.5)
+    w.end_message(1, hdp)
+    w.enum_i32(2, 1)
+    w.end_message(9, h_p)
+    w.end_message(2, m3)
+
+    // 4. ExponentialHistogram with negative zigzag scale/offset and PACKED positive buckets / UNPACKED negative buckets.
+    let m4: u64 = w.begin_message(2)
+    w.string(1, "eh")
+    let eh_p: u64 = w.begin_message(10)
+    let ehdp: u64 = w.begin_message(1)
+    w.fixed64(3, 50)
+    w.fixed64(4, 5)
+    w.present_double(5, 1.25)
+    w.sint32(6, -2)
+    w.fixed64(7, 1)
+    let pos_p: u64 = w.begin_message(8)
+    w.sint32(1, -3)
+    let pos_counts: [u64; 2] = [2, 1]
+    w.packed_uint64(2, pos_counts)
+    w.end_message(8, pos_p)
+    let neg_p: u64 = w.begin_message(9)
+    w.sint32(1, 1)
+    w.uint64(2, 1)
+    w.end_message(9, neg_p)
+    w.present_double(12, 0.1)
+    w.present_double(13, 0.9)
+    w.present_double(14, 0.01)
+    w.end_message(1, ehdp)
+    w.enum_i32(2, 2)
+    w.end_message(10, eh_p)
+    w.end_message(2, m4)
+
+    // 5. Summary with quantiles.
+    let m5: u64 = w.begin_message(2)
+    w.string(1, "sm")
+    let smm_p: u64 = w.begin_message(11)
+    let smdp: u64 = w.begin_message(1)
+    w.fixed64(3, 60)
+    w.fixed64(4, 10)
+    w.present_double(5, 12.5)
+    let q_p: u64 = w.begin_message(6)
+    w.present_double(1, 0.99)
+    w.present_double(2, 4.2)
+    w.end_message(6, q_p)
+    w.end_message(1, smdp)
+    w.end_message(11, smm_p)
+    w.end_message(2, m5)
+
+    w.end_message(2, sm_p)
+    w.end_message(1, rm_p)
+    let proto_bytes: Vec<u8> = w.finish()
+
+    let json_text: str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"g\",\"description\":\"gauge desc\",\"unit\":\"1\",\"metadata\":[{\"key\":\"meta\",\"value\":{\"stringValue\":\"m\"}}],\"gauge\":{\"dataPoints\":[{\"startTimeUnixNano\":\"10\",\"timeUnixNano\":\"20\",\"asDouble\":3.5,\"flags\":1,\"exemplars\":[{\"timeUnixNano\":\"20\",\"asDouble\":3.5,\"traceId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"spanId\":\"bbbbbbbbbbbbbbbb\",\"filteredAttributes\":[{\"key\":\"ex\",\"value\":{\"stringValue\":\"yes\"}}]}]}]}},{\"name\":\"s\",\"sum\":{\"aggregationTemporality\":\"AGGREGATION_TEMPORALITY_CUMULATIVE\",\"isMonotonic\":true,\"dataPoints\":[{\"timeUnixNano\":\"30\",\"asInt\":\"9007199254740993\",\"exemplars\":[{\"timeUnixNano\":\"30\",\"asInt\":\"9223372036854775807\"}]}]}},{\"name\":\"h\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[{\"timeUnixNano\":\"40\",\"count\":\"3\",\"sum\":0.0,\"bucketCounts\":[\"1\",\"2\"],\"explicitBounds\":[0.5]}]}},{\"name\":\"eh\",\"exponentialHistogram\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"timeUnixNano\":\"50\",\"count\":\"5\",\"sum\":1.25,\"scale\":-2,\"zeroCount\":\"1\",\"zeroThreshold\":0.01,\"min\":0.1,\"max\":0.9,\"positive\":{\"offset\":-3,\"bucketCounts\":[\"2\",\"1\"]},\"negative\":{\"offset\":1,\"bucketCounts\":[\"1\"]}}]}},{\"name\":\"sm\",\"summary\":{\"dataPoints\":[{\"timeUnixNano\":\"60\",\"count\":\"10\",\"sum\":12.5,\"quantileValues\":[{\"quantile\":0.99,\"value\":4.2}]}]}}]}]}]}"
+
+    let DecodedMetrics { batch: pb_batch, rejected: pb_rej } = decode_metrics_proto(proto_bytes.view_of())?
+    let pb_redacted: redaction.RedactedMetrics = policy.redact_metrics(move pb_batch)
+    let DecodedMetrics { batch: js_batch, rejected: js_rej } = decode_metrics_json(json_text)?
+    let js_redacted: redaction.RedactedMetrics = policy.redact_metrics(move js_batch)
+    assert pb_rej == 0
+    assert js_rej == 0
+    assert_metrics_eq(pb_redacted, js_redacted)?
+}
+
+// --- Partial success encoders ---
+
+test "encode_partial_success_json encodes empty on zero and escapes error message" {
+    assert encode_partial_success_json("rejectedSpans", 0, "ignored") == "{}"
+    let encoded: str = encode_partial_success_json("rejectedSpans", 3, "bad \"id\"\nline\\2")
+    assert encoded == "{\"partialSuccess\":{\"rejectedSpans\":\"3\",\"errorMessage\":\"bad \\\"id\\\"\\nline\\\\2\"}}"
+}
+
+test "encode_partial_success_proto encodes empty on zero and exact wire format on non-zero" {
+    assert encode_partial_success_proto(0, "ignored").len() == 0
+    let bytes: Vec<u8> = encode_partial_success_proto(7, "skipped invalid spans")
+    let data: [u8] = bytes.view_of()
+    let r: proto.Reader = proto.Reader.new(data, proto.Options.standard())?
+    let f1: proto.Field = r.next(data)?.get()?
+    assert f1.number() == 1
+    assert f1.wire() == proto.WireType.LengthDelimited
+    assert r.next(data)? == .None
+
+    let sub: proto.Reader = r.child(data, f1)?
+    let sf1: proto.Field = sub.next(data)?.get()?
+    assert sf1.number() == 1
+    assert sub.int64(data, sf1)? == 7
+    let sf2: proto.Field = sub.next(data)?.get()?
+    assert sf2.number() == 2
+    assert sub.string(data, sf2)? == "skipped invalid spans"
+    assert sub.next(data)? == .None
+}
+
+// --- Audit regression tests ---
+
+test "decode_logs_proto decodes payloads larger than 4 MiB" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let big_len: u64 = 4_718_592u64
+    let big_body = std.bytes.Bytes.new()
+    for _i in 0..big_len {
+        big_body.push_byte('x')
+    }
+    let big_str: str = big_body.into_str_lossy()
+
+    let w: proto.Writer = proto.Writer.new()
+    let rl_p: u64 = w.begin_message(1)
+    let sl_p: u64 = w.begin_message(2)
+    let lr_p: u64 = w.begin_message(2)
+    w.fixed64(1, 1_791_359_760_000_000_000u64)
+    w.enum_i32(2, 9)
+    let body_p: u64 = w.begin_message(5)
+    w.string(1, big_str)
+    w.end_message(5, body_p)
+    w.end_message(2, lr_p)
+    w.end_message(2, sl_p)
+    w.end_message(1, rl_p)
+    let proto_bytes: Vec<u8> = w.finish()
+    assert proto_bytes.len() > 4_194_304u64
+
+    let DecodedLogs { batch, rejected } = decode_logs_proto(proto_bytes.view_of())?
+    assert rejected == 0
+    let redacted: redaction.RedactedLogs = policy.redact_logs(move batch)
+    assert count_logs(redacted) == 1
+    let lr: view redaction.RedactedLogRecord = redacted.resource_logs_at(0).get()?.scope_logs_at(0).get()?.log_record_at(0).get()?
+    let body_s: view str = lr.body().as_str().get()?
+    assert body_s.len == big_len
+}
+
+test "decode_oneof_json ignores explicit null branches in AnyValue, Exemplar, and NumberDataPoint" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+
+    let log_json: str = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"100\",\"body\":{\"stringValue\":\"ok\",\"boolValue\":null}},{\"timeUnixNano\":\"101\",\"body\":{\"stringValue\":null}}]}]}]}"
+    let DecodedLogs { batch: l_batch, rejected: l_rej } = decode_logs_json(log_json)?
+    assert l_rej == 0
+    let l_redacted: redaction.RedactedLogs = policy.redact_logs(move l_batch)
+    let sl: view redaction.RedactedScopeLogs = l_redacted.resource_logs_at(0).get()?.scope_logs_at(0).get()?
+    assert sl.log_record_at(0).get()?.body().as_str().get()? == "ok"
+    assert sl.log_record_at(1).get()?.body().kind() == redaction.ValueKind.Empty
+
+    let metric_json: str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"10\",\"asInt\":\"42\",\"asDouble\":null,\"exemplars\":[{\"timeUnixNano\":\"10\",\"asInt\":\"7\",\"asDouble\":null},{\"timeUnixNano\":\"11\",\"asInt\":null}]},{\"timeUnixNano\":\"11\",\"asInt\":null}]}}]}]}]}"
+    let DecodedMetrics { batch: m_batch, rejected: m_rej } = decode_metrics_json(metric_json)?
+    assert m_rej == 0
+    let m_redacted: redaction.RedactedMetrics = policy.redact_metrics(move m_batch)
+    let m: view redaction.RedactedMetric = m_redacted.resource_metrics_at(0).get()?.scope_metrics_at(0).get()?.metric_at(0).get()?
+    let dp0: view redaction.RedactedNumberPoint = m.number_point_at(0).get()?
+    assert_number_value_eq(dp0.value(), redaction.NumberValue.Int(42))
+    assert_number_value_eq(dp0.exemplar_at(0).get()?.value(), redaction.NumberValue.Int(7))
+    assert_number_value_eq(dp0.exemplar_at(1).get()?.value(), redaction.NumberValue.Empty)
+    let dp1: view redaction.RedactedNumberPoint = m.number_point_at(1).get()?
+    assert_number_value_eq(dp1.value(), redaction.NumberValue.Empty)
+}
+
+test "parse_double_json accepts quoted finite doubles and rejects whitespace, overflow, and junk" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+    let ok_json: str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1\",\"asDouble\":\"1.5\"},{\"timeUnixNano\":\"2\",\"asDouble\":\"-1e-3\"}]}}]}]}]}"
+    let DecodedMetrics { batch, rejected } = decode_metrics_json(ok_json)?
+    assert rejected == 0
+    let redacted: redaction.RedactedMetrics = policy.redact_metrics(move batch)
+    let m: view redaction.RedactedMetric = redacted.resource_metrics_at(0).get()?.scope_metrics_at(0).get()?.metric_at(0).get()?
+    assert_number_value_eq(m.number_point_at(0).get()?.value(), redaction.NumberValue.Double(1.5))
+    assert_number_value_eq(m.number_point_at(1).get()?.value(), redaction.NumberValue.Double(-1e-3))
+
+    let bad_inputs: [str; 3] = [
+        "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1\",\"asDouble\":\" 1.5\"}]}}]}]}]}",
+        "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1\",\"asDouble\":\"1e999\"}]}}]}]}]}",
+        "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1\",\"asDouble\":\"not-a-number\"}]}}]}]}]}",
+    ]
+    for i in 0..bad_inputs.len {
+        let failed: bool = false
+        let decoded: DecodedMetrics = decode_metrics_json(bad_inputs[i]) catch { DecodeError { .. } => {
+            failed = true
+            DecodedMetrics { batch: redaction.MetricBatchBuilder.new().build(), rejected: 0 }
+        } }
+        let DecodedMetrics { batch: b, rejected: _ } = move decoded
+        let _r: redaction.RedactedMetrics = policy.redact_metrics(move b)
+        assert failed
+    }
+}

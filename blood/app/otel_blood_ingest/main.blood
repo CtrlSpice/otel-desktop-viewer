@@ -1,0 +1,332 @@
+namespace otel_blood_ingest
+
+priv const DEFAULT_LISTEN: str = "127.0.0.1:4318"
+priv const DEFAULT_DDL_DIR: str = "../desktopexporter/internal/store/queries/ddl"
+priv const FALLBACK_DDL_DIR: str = "desktopexporter/internal/store/queries/ddl"
+priv const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432u64
+priv const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+priv const DRAIN_TIMEOUT_MS: u64 = 2000u64
+
+@derive(Eq, Show)
+priv struct CliError {
+    message: str
+}
+
+priv struct CliOptions {
+    db_path: str
+    policy_path: Option<str>
+    listen: str
+    ddl_dir: Option<str>
+    max_body_bytes: u64
+    profile: bool
+    help: bool
+}
+
+priv fn cli_err(msg: str) -> CliError {
+    CliError { message: msg.clone() }
+}
+
+priv fn usage_text() -> str {
+    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--profile]"
+}
+
+priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
+    let bytes: [u8] = s
+    if bytes.len == 0 {
+        fail cli_err("invalid integer for ${flag}")
+    }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c < '0' || c > '9' {
+            fail cli_err("invalid integer for ${flag}: ${s}")
+        }
+    }
+    let at: u64 = 0
+    let val = std.bytes.parse_u64(bytes, 10u8, mut at) catch {
+        _ => fail cli_err("invalid integer for ${flag}: ${s}")
+    }
+    if at != bytes.len {
+        fail cli_err("invalid integer for ${flag}: ${s}")
+    }
+    val
+}
+
+priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    let bytes: [u8] = raw
+    let colon: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == ':' {
+            colon = .Some(i)
+        }
+    }
+    let .Some(idx) = colon else {
+        fail cli_err("invalid --listen address (expected host:port): ${raw}")
+    }
+    let host_bytes: [u8] = bytes[0..idx]
+    let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
+    let port_str = std.bytes.to_str(port_bytes) catch {
+        _ => fail cli_err("invalid port in --listen: ${raw}")
+    }
+    let port_u64 = parse_u64_strict(port_str, "--listen")?
+    if port_u64 > 65_535u64 {
+        fail cli_err("port out of range in --listen: ${raw}")
+    }
+    let port = port_u64.to_u16()
+
+    if host_bytes.len == 0 {
+        let ip = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+        return ("0.0.0.0", std.sys.SocketAddr.v4(ip, port))
+    }
+    if std.bytes.eq_ignore_ascii_case(host_bytes, 0, host_bytes.len, "localhost") {
+        let ip = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+        return ("127.0.0.1", std.sys.SocketAddr.v4(ip, port))
+    }
+    let host_str = std.bytes.to_str(host_bytes) catch {
+        _ => fail cli_err("invalid host in --listen: ${raw}")
+    }
+    let ip = std.sys.Ipv4Addr.parse(host_str) catch {
+        _ => fail cli_err("invalid IPv4 host in --listen: ${raw}")
+    }
+    (ip.text(), std.sys.SocketAddr.v4(ip, port))
+}
+
+priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    if i + 1 >= args.len {
+        fail cli_err("missing value for ${flag}")
+    }
+    i += 1
+    args[i].clone()
+}
+
+priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
+    let db_path: str = ""
+    let policy_path: Option<str> = .None
+    let listen: str = DEFAULT_LISTEN
+    let ddl_dir: Option<str> = .None
+    let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    let profile: bool = false
+    let help: bool = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--db" {
+            db_path = next_flag_value(args, mut i, "--db")?
+        } else if arg == "--policy" {
+            policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
+        } else if arg == "--listen" {
+            listen = next_flag_value(args, mut i, "--listen")?
+        } else if arg == "--ddl-dir" {
+            ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+        } else if arg == "--max-body-bytes" {
+            let v = next_flag_value(args, mut i, "--max-body-bytes")?
+            max_body_bytes = parse_u64_strict(v, "--max-body-bytes")?
+            if max_body_bytes == 0 {
+                fail cli_err("--max-body-bytes must be greater than zero")
+            }
+        } else if arg == "--profile" {
+            profile = true
+        } else {
+            fail cli_err("unknown argument: ${arg}")
+        }
+        i += 1
+    }
+
+    if !help {
+        if db_path.is_empty() {
+            fail cli_err("missing required flag --db <path>")
+        }
+        if db_path == ":memory:" {
+            fail cli_err("--db cannot be :memory:")
+        }
+    }
+
+    CliOptions {
+        db_path: move db_path
+        policy_path: move policy_path
+        listen: move listen
+        ddl_dir: move ddl_dir
+        max_body_bytes: max_body_bytes
+        profile: profile
+        help: help
+    }
+}
+
+priv fn resolve_ddl_dir(explicit: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if explicit is .Some(p) {
+        if p.is_empty() {
+            fail cli_err("--ddl-dir cannot be empty")
+        }
+        return p.clone()
+    }
+    let has_default = std.sys.Fs.exists("${DEFAULT_DDL_DIR}/tables/_order") catch {
+        std.sys.IoError { .. } => false
+    }
+    if has_default {
+        return DEFAULT_DDL_DIR
+    }
+    let has_fallback = std.sys.Fs.exists("${FALLBACK_DDL_DIR}/tables/_order") catch {
+        std.sys.IoError { .. } => false
+    }
+    if has_fallback {
+        return FALLBACK_DDL_DIR
+    }
+    DEFAULT_DDL_DIR
+}
+
+priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sys.Fs } fails { CliError } {
+    match policy_path {
+        .None => redaction.Policy.default() catch {
+            e => fail cli_err("failed to load built-in redaction policy: ${e}")
+        }
+        .Some(path) => {
+            let yaml = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: err_path } => fail cli_err("failed to read policy file ${err_path}: ${kind}")
+                std.Malformed { at } => fail cli_err("invalid UTF-8 in policy file ${path} at byte ${at}")
+            }
+            redaction.Policy.with_yaml_overlay(yaml) catch {
+                e => fail cli_err("invalid policy overlay ${path}: ${e}")
+            }
+        }
+    }
+}
+
+priv fn run_server() -> u8 needs {
+    duckdb_sys.DuckDb
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+} {
+    let args = std.os.args()
+    let opts = parse_args(args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 1u8
+        }
+    }
+    if opts.help {
+        std.sys.Stdio.eprintln(usage_text())
+        return 0u8
+    }
+
+    let (host_str, listen_addr) = parse_listen_addr(opts.listen) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let ddl_dir = resolve_ddl_dir(opts.ddl_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let policy = load_policy(opts.policy_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+
+    let max_decompressed = if opts.max_body_bytes > DEFAULT_MAX_DECOMPRESSED_BYTES {
+        opts.max_body_bytes
+    } else {
+        DEFAULT_MAX_DECOMPRESSED_BYTES
+    }
+    let server_cfg = ServerConfig {
+        max_body_bytes: opts.max_body_bytes
+        max_decompressed_bytes: max_decompressed
+        profile: opts.profile
+    }
+
+    let db = store.Store.open(opts.db_path, ddl_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to open store: ${e.message}")
+            return 1u8
+        }
+    }
+
+    let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        e => {
+            store.Store.close(move db)
+            std.sys.Stdio.eprintln("error: failed to listen on ${opts.listen}: ${e}")
+            return 1u8
+        }
+    }
+    let nb = try { std.sys.Net.set_nonblocking(listener, true)? }
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        store.Store.close(move db)
+        std.sys.Stdio.eprintln("error: failed to set listener non-blocking: ${e}")
+        return 1u8
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            store.Store.close(move db)
+            std.sys.Stdio.eprintln("error: failed to read bound port: ${e}")
+            return 1u8
+        }
+    }
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            store.Store.close(move db)
+            std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
+            return 1u8
+        }
+    }
+
+    std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${opts.db_path})")
+
+    let serve_opts = http.ServeOptions {
+        config: http.Config { max_body: server_cfg.max_body_bytes }
+        drain_ms: DRAIN_TIMEOUT_MS
+    }
+
+    let serve_err: Option<str> = .None
+    provide {
+        store.IngestStore.Live(db)
+        store.ReadStore.Live(db)
+        OtlpApp(policy, server_cfg)
+    } {
+        http.serve_on_signals(listener, signals, serve_opts) { _ => http.TickAction.Continue } catch {
+            std.sys.IoError { kind, path } => serve_err = .Some("${kind}: ${path}")
+            http.RouteConflict.Duplicate { path, .. } => serve_err = .Some("duplicate route: ${path}")
+            http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => serve_err = .Some("ambiguous route: ${first_path} vs ${second_path}")
+            http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => serve_err = .Some("ambiguous route: ${first_path} vs ${second_path}")
+            http.RouteConflict.DuplicateRouteId { id } => serve_err = .Some("duplicate route id: ${id}")
+            http.RouteConflict.InvalidPattern { path, reason, .. } => serve_err = .Some("invalid route ${path}: ${reason}")
+            http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => serve_err = .Some("route backtrack limit exceeded (${worst_visits} > ${limit})")
+        }
+    }
+
+    let _sig_closed = try { std.sys.Signals.close(move signals)? }
+    std.sys.Net.close_quiet(move listener)
+    let _ckpt = try { db.checkpoint()? }
+    store.Store.close(move db)
+
+    match serve_err {
+        .None => 0u8
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("error: server failed: ${msg}")
+            1u8
+        }
+    }
+}
+
+/// Entrypoint for the Collector-free OTLP/HTTP ingest server binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host, duckdb_sys.DuckDbLive } {
+        run_server()
+    }
+}

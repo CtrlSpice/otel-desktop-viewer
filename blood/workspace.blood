@@ -7,5 +7,11 @@ Workspace {
         "pkg/variant"
         "pkg/searchindex"
         "pkg/store"
+        "app/otel_blood_ingest"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

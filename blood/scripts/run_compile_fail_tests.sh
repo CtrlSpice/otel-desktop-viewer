@@ -46,6 +46,9 @@ fi
 if [ -d "$ROOT/pkg/store" ]; then
   copy_pkg "pkg/store"
 fi
+if [ -d "$ROOT/app/otel_blood_ingest" ]; then
+  copy_pkg "app/otel_blood_ingest"
+fi
 
 cat > "$WS/workspace.blood" <<EOF
 Workspace {
@@ -53,6 +56,11 @@ Workspace {
     members: [
 $(printf "%b" "$MEMBERS")
         "probe"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 EOF
