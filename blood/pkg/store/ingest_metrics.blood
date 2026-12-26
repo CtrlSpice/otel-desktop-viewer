@@ -681,10 +681,6 @@ priv fn write_metrics_inner(
                 )?
             }
         }
-        drop_temp_table(conn, "stage_exemplars")
-        drop_temp_table(conn, "stage_metric_points")
-        drop_temp_table(conn, "stage_metric_records")
-        drop_context_tables(conn)
         match write_res {
             .Err(e) => fail e
             .Ok(_) => {}

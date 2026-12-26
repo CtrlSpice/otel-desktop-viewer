@@ -78,47 +78,34 @@ priv fn load_existing_span_keys(
     match fill {
         .Err(e) => {
             app_close_quiet(move app)
-            drop_temp_table(conn, "stage_span_keys")
             fail e
         }
-        .Ok(_) => {
-            app_close(move app) catch { e => {
-                drop_temp_table(conn, "stage_span_keys")
-                fail e
-            } }
-        }
+        .Ok(_) => app_close(move app)?
     }
 
-    let qres = try {
-        let rs = conn_query(
-            conn
-            "select s.trace_id::varchar, s.span_id from spans s join stage_span_keys k on s.trace_id = k.trace_id::uuid and s.span_id = k.span_id"
-        )?
-        let read_res = try {
-            for row in 0..rs.row_count() {
-                if rs.is_null(0, row) || rs.is_null(1, row) {
-                    continue
-                }
-                let tid_str = rs.get_str(0, row) catch { e => fail map_db_err(e) }
-                let sid = rs.get_u64(1, row)
-                let tid = ids.TraceId.from_uuid(tid_str) catch {
-                    _ => fail Error { message: "invalid trace UUID read from spans: ${tid_str}" }
-                }
-                existing.insert(SpanKey {
-                    trace_hi: tid.hi()
-                    trace_lo: tid.lo()
-                    span_id: sid
-                })
+    let rs = conn_query(
+        conn
+        "select s.trace_id::varchar, s.span_id from spans s join stage_span_keys k on s.trace_id = k.trace_id::uuid and s.span_id = k.span_id"
+    )?
+    let read_res = try {
+        for row in 0..rs.row_count() {
+            if rs.is_null(0, row) || rs.is_null(1, row) {
+                continue
             }
-        }
-        duckdb_sys.ResultSet.destroy(move rs)
-        match read_res {
-            .Err(e) => fail e
-            .Ok(_) => {}
+            let tid_str = rs.get_str(0, row) catch { e => fail map_db_err(e) }
+            let sid = rs.get_u64(1, row)
+            let tid = ids.TraceId.from_uuid(tid_str) catch {
+                _ => fail Error { message: "invalid trace UUID read from spans: ${tid_str}" }
+            }
+            existing.insert(SpanKey {
+                trace_hi: tid.hi()
+                trace_lo: tid.lo()
+                span_id: sid
+            })
         }
     }
-    drop_temp_table(conn, "stage_span_keys")
-    match qres {
+    duckdb_sys.ResultSet.destroy(move rs)
+    match read_res {
         .Err(e) => fail e
         .Ok(_) => existing
     }
@@ -449,10 +436,6 @@ priv fn write_traces_inner(
                 "insert into spans select s.trace_id::uuid, s.trace_state, s.span_id, s.parent_span_id, s.flags, s.name, s.kind, s.start_time, s.end_time, {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(s.attributes), s.dropped_attrs, s.dropped_events, s.dropped_links, s.status_code, s.status_message, s.service_name, coalesce(ev.events, []::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[]), coalesce(lk.links, []::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[]) from stage_spans s join stage_resources r on r.local_id = s.res_local_id join stage_scopes sc on sc.local_id = s.sc_local_id left join (select trace_id, span_id, list(struct_pack(id := id::uuid, name := name, timestamp := timestamp, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, ordinal := ordinal) order by ordinal) as events from stage_events group by trace_id, span_id) ev on ev.trace_id = s.trace_id and ev.span_id = s.span_id left join (select trace_id, span_id, list(struct_pack(id := id::uuid, linked_trace_id := linked_trace_id::uuid, linked_span_id := linked_span_id, trace_state := trace_state, attributes := variant_bytes_to_variant(attributes), dropped_attributes_count := dropped_attrs, flags := flags, ordinal := ordinal) order by ordinal) as links from stage_links group by trace_id, span_id) lk on lk.trace_id = s.trace_id and lk.span_id = s.span_id"
             )?
         }
-        drop_temp_table(conn, "stage_links")
-        drop_temp_table(conn, "stage_events")
-        drop_temp_table(conn, "stage_spans")
-        drop_context_tables(conn)
         match write_res {
             .Err(e) => fail e
             .Ok(_) => {}

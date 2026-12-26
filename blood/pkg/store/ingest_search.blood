@@ -1,19 +1,5 @@
 namespace store
 
-priv fn drop_search_tables(conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
-    drop_temp_table(conn, "stream_services")
-    drop_temp_table(conn, "stream_existing_root_tokens")
-    drop_temp_table(conn, "stream_root_tokens")
-    drop_temp_table(conn, "stream_root_tokens_raw")
-    drop_temp_table(conn, "stream_tokens")
-    drop_temp_table(conn, "stream_links")
-    drop_temp_table(conn, "stream_values")
-    drop_temp_table(conn, "stream_paths")
-    drop_temp_table(conn, "stream_added_owners")
-    drop_temp_table(conn, "stream_new_refs")
-    drop_temp_table(conn, "stream_owners")
-}
-
 priv fn write_search_plan(
     conn: duckdb_sys.Connection
     plan: searchindex.BatchPlan
@@ -212,19 +198,24 @@ priv fn write_search_plan(
                     conn
                     "create or replace temp table stream_root_tokens as select distinct r.signal, r.root_id::uuid as root_id, t.id as token_id from stream_root_tokens_raw r join search_tokens t on t.token_hash = r.token_hash and t.token = r.token where r.signal not in (0::utinyint, 1::utinyint) or exists (select 1 from stream_added_owners o where o.signal = '' and ((o.owner = 'resource' and r.signal = 0::utinyint) or (o.owner = 'scope' and r.signal = 1::utinyint)) and try_cast(o.record_key as uuid) = r.root_id::uuid)"
                 )?
-                let existing_filter = if plan.append_only_logs {
-                    " where signal in (2::utinyint, 4::utinyint, 5::utinyint)"
+                if plan.append_only_logs {
+                    // For append-only log batches, stream_root_tokens only contains newly inserted
+                    // resource/scope contexts (signals 0/1) and fresh log UUIDs (signal 3), so no
+                    // pre-existing rows can match in search_token_postings.
+                    conn_exec(
+                        conn
+                        "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s"
+                    )?
                 } else {
-                    ""
+                    conn_exec(
+                        conn
+                        "create or replace temp table stream_existing_root_tokens as select distinct p.signal, p.root_id, p.token_id from search_token_postings p join (select distinct signal, root_id from stream_root_tokens) r on r.signal = p.signal and r.root_id = p.root_id"
+                    )?
+                    conn_exec(
+                        conn
+                        "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s where not exists (select 1 from stream_existing_root_tokens e where e.signal = s.signal and e.root_id = s.root_id and e.token_id = s.token_id)"
+                    )?
                 }
-                conn_exec(
-                    conn
-                    "create or replace temp table stream_existing_root_tokens as select distinct p.signal, p.root_id, p.token_id from search_token_postings p join (select distinct signal, root_id from stream_root_tokens${existing_filter}) r on r.signal = p.signal and r.root_id = p.root_id"
-                )?
-                conn_exec(
-                    conn
-                    "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s where not exists (select 1 from stream_existing_root_tokens e where e.signal = s.signal and e.root_id = s.root_id and e.token_id = s.token_id)"
-                )?
             }
         }
 
@@ -266,7 +257,6 @@ priv fn write_search_plan(
             )?
         }
     }
-    drop_search_tables(conn)
     match res {
         .Err(e) => fail e
         .Ok(_) => {}
