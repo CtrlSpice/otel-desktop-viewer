@@ -142,7 +142,10 @@ function verifyPackageLock(
 
 const frontend = fileURLToPath(new URL('../', import.meta.url))
 const desktop = resolve(frontend, '..', '..', '..', 'desktop')
+const desktopOnly = process.argv.includes('--desktop-only')
 const requireDesktop = process.argv.includes('--require-desktop')
 
-verifyPackageLock('frontend', frontend, true)
-verifyPackageLock('desktop', desktop, requireDesktop)
+if (!desktopOnly) {
+  verifyPackageLock('frontend', frontend, true)
+}
+verifyPackageLock('desktop', desktop, desktopOnly || requireDesktop)
