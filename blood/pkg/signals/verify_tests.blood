@@ -1,0 +1,264 @@
+namespace signals
+
+priv fn draw_nonzero_span_id(mut t: std.Tape, pool_size: u64) -> ids.SpanId fails { ids.InvalidSpanId } {
+    let raw = match t.pick(4u64) {
+        0u64 => t.uint_span(1u64, pool_size)
+        1u64 => t.uint_span(1u64, 4u64)
+        2u64 => std.u64.MAX - t.pick(4u64)
+        _ => {
+            let v = std.Draw.draw<u64>(mut t)
+            if v == 0u64 { 1u64 } else { v }
+        }
+    }
+    ids.SpanId.from_u64(raw)?
+}
+
+priv fn draw_arbitrary_span_graph(mut t: std.Tape) -> Vec<SpanNodeInput> fails { ids.InvalidSpanId } {
+    let n = t.pick(24u64)
+    let pool_size = if n < 2u64 { 2u64 } else { n }
+    let out: Vec<SpanNodeInput> = Vec.with_capacity<SpanNodeInput>(n)
+    let drawn_ids: Vec<ids.SpanId> = Vec.with_capacity<ids.SpanId>(n)
+
+    for _ in 0u64..n {
+        let sid = draw_nonzero_span_id(mut t, pool_size)?
+        drawn_ids.push(sid)
+    }
+
+    for i in 0u64..n {
+        let sid = drawn_ids[i]
+        let pid: Option<ids.SpanId> = match t.pick(6u64) {
+            0u64 => .None
+            1u64 => .Some(sid)
+            2u64 => .Some(drawn_ids[(i + 1u64) % n])
+            3u64 => .Some(drawn_ids[t.pick(n)])
+            4u64 => .Some(draw_nonzero_span_id(mut t, pool_size + 8u64)?)
+            _ => if i > 0u64 { .Some(drawn_ids[i - 1u64]) } else { .None }
+        }
+        let s_ns = t.uint_span(0u64, 1_000_000u64)
+        let e_ns = match t.pick(4u64) {
+            0u64 => if s_ns > 500u64 { s_ns - t.pick(500u64) } else { 0u64 }
+            1u64 => s_ns
+            _ => s_ns + t.uint_span(0u64, 10_000u64)
+        }
+        let status = match t.pick(4u64) {
+            0u64 => SpanStatus.from_raw(0i32, "ignored")
+            1u64 => SpanStatus.from_raw(1i32, "must be dropped")
+            2u64 => SpanStatus.from_raw(2i32, "err")
+            _ => SpanStatus.from_raw(99i32, "unknown")
+        }
+        out.push(SpanNodeInput {
+            span_id: sid
+            parent_span_id: pid
+            interval: SpanInterval.new(ids.TimestampNs.from_u64(s_ns), ids.TimestampNs.from_u64(e_ns))
+            status: move status
+        })
+    }
+    out
+}
+
+priv fn check_trace_tree_invariants(inputs: [SpanNodeInput]) -> bool {
+    let n = inputs.len
+    let tree = build_trace_tree(inputs)
+    if tree.len() != n {
+        return false
+    }
+    if n == 0u64 {
+        return tree.is_empty() && tree.error_count() == 0u64 && tree.next_error(.None).is_none()
+    }
+
+    let seen_input: Vec<bool> = Vec.filled<bool>(n, false)
+    let expected_errors: Vec<u32> = []
+    let nodes = tree.nodes()
+    let expected_salvaged: u64 = 0u64
+    let expected_cuts: u64 = 0u64
+
+    for i in 0u64..n {
+        let node = nodes[i]
+        let in_ix = node.input_ix().to_u64()
+        if in_ix >= n || seen_input[in_ix] {
+            return false
+        }
+        seen_input[in_ix] = true
+        if node.span_id() != inputs[in_ix].span_id {
+            return false
+        }
+        if node.depth().to_u64() >= n {
+            return false
+        }
+        if node.is_salvaged() {
+            expected_salvaged += 1u64
+        }
+        if node.is_cycle_cut() {
+            expected_cuts += 1u64
+        }
+        if node.status().is_error() {
+            expected_errors.push(i.to_u32())
+        }
+        match node.parent_link() {
+            .Root | .MissingParent { .. } | .CycleCut { .. } => {
+                if node.depth() != 0u32 {
+                    return false
+                }
+            }
+            .Attached { parent_ix } => {
+                if parent_ix.to_u64() >= i {
+                    return false
+                }
+                if node.depth() != nodes[parent_ix.to_u64()].depth() + 1u32 {
+                    return false
+                }
+            }
+        }
+        let anc = tree.ancestors(i.to_u32())
+        if anc.len() != node.depth().to_u64() {
+            return false
+        }
+        let prev_idx = i.to_u32()
+        for k in 0u64..anc.len() {
+            if anc[k] >= prev_idx {
+                return false
+            }
+            prev_idx = anc[k]
+        }
+    }
+
+    if tree.salvaged_count() != expected_salvaged || tree.cycle_cut_count() != expected_cuts {
+        return false
+    }
+    if tree.error_indices() != expected_errors.view_of() {
+        return false
+    }
+
+    // Verify `[` / `]` error navigation determinism and wrapping round-trips.
+    let err_len = expected_errors.len()
+    if err_len == 0u64 {
+        if tree.next_error(.None).is_some()
+            || tree.prev_error(.None).is_some()
+            || tree.next_error_wrapping(.None).is_some()
+            || tree.prev_error_wrapping(.None).is_some() {
+            return false
+        }
+    } else {
+        if tree.next_error(.None) != .Some(expected_errors[0u64]) {
+            return false
+        }
+        if tree.prev_error_wrapping(.None) != .Some(expected_errors[err_len - 1u64]) {
+            return false
+        }
+        let cur = expected_errors[0u64]
+        for step in 0u64..err_len {
+            if tree.error_position(cur) != .Some(step.to_u32()) {
+                return false
+            }
+            let .Some(nxt) = tree.next_error_wrapping(.Some(cur)) else {
+                return false
+            }
+            let expected_nxt = expected_errors[(step + 1u64) % err_len]
+            if nxt != expected_nxt {
+                return false
+            }
+            let .Some(back) = tree.prev_error_wrapping(.Some(nxt)) else {
+                return false
+            }
+            if back != cur {
+                return false
+            }
+            cur = nxt
+        }
+    }
+
+    // Determinism: rebuilding on identical input yields identical TraceTree.
+    let rebuilt = build_trace_tree(inputs)
+    rebuilt == tree
+}
+
+priv fn check_interval_invariants(start: u64, raw_end: u64) -> bool {
+    let iv = SpanInterval.new(ids.TimestampNs.from_u64(start), ids.TimestampNs.from_u64(raw_end))
+    if iv.start().as_u64() > iv.end().as_u64() {
+        return false
+    }
+    if iv.was_clamped() != (raw_end < start) {
+        return false
+    }
+    if iv.was_clamped() {
+        iv.duration_ns() == 0u64 && iv.skew_ns() == start - raw_end && iv.raw_end().as_u64() == raw_end
+    } else {
+        iv.duration_ns() == raw_end - start && iv.skew_ns() == 0u64
+    }
+}
+
+priv fn check_severity_and_span_link(n1: i32, n2: i32, has_trace: bool, has_span: bool) -> bool {
+    let s1 = Severity.from_number_clamped(n1)
+    let s2 = Severity.from_number_clamped(n2)
+    let c1 = s1.number()
+    let c2 = s2.number()
+    if c1 > 24u8 || c2 > 24u8 || s1.band() > 6u8 || s2.band() > 6u8 {
+        return false
+    }
+    if (s1 < s2) != (c1 < c2) {
+        return false
+    }
+    if s1.is_error() != (c1 >= 17u8) {
+        return false
+    }
+    let tid: Option<ids.TraceId> = if has_trace {
+        let .Ok(v) = try ids.TraceId.from_parts(0u64, 1u64) else { return false }
+        .Some(v)
+    } else {
+        .None
+    }
+    let sid: Option<ids.SpanId> = if has_span {
+        let .Ok(v) = try ids.SpanId.from_u64(1u64) else { return false }
+        .Some(v)
+    } else {
+        .None
+    }
+    let res = try SpanLink.from_optional(tid, sid)
+    match (has_trace, has_span) {
+        (false, true) => res is .Err(InvalidSpanLink.OrphanSpanId { .. })
+        (false, false) => res is .Ok(.None)
+        (true, false) => res is .Ok(.Some(_))
+        (true, true) => res is .Ok(.Some(_))
+    }
+}
+
+// --- Property tests ---
+
+test "property: build_trace_tree is cycle-free, total, and deterministic on arbitrary graphs" {
+    verify.property(.{ name: "signals_trace_tree_acyclic", seed: 201u64, trials: 256u64 }) { mut t =>
+        let .Ok(graph) = try draw_arbitrary_span_graph(mut t) else { return false }
+        check_trace_tree_invariants(graph.view_of())
+    }
+}
+
+test "property: SpanInterval never underflows and records clock skew accurately" {
+    verify.property(.{ name: "signals_span_interval", seed: 202u64, trials: 256u64 }) { mut t =>
+        let s = std.Draw.draw<u64>(mut t)
+        let e = std.Draw.draw<u64>(mut t)
+        check_interval_invariants(s, e)
+    }
+}
+
+test "property: Severity total order and SpanLink orphan rejection hold across full domain" {
+    verify.property(.{ name: "signals_severity_and_link", seed: 203u64, trials: 256u64 }) { mut t =>
+        let n1 = t.uint_span(0u64, 40u64).to_i32() - 8i32
+        let n2 = t.uint_span(0u64, 40u64).to_i32() - 8i32
+        check_severity_and_span_link(n1, n2, t.bool(), t.bool())
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: build_trace_tree adversarial graphs" (_seed: u64, mut t: std.Tape) {
+    let graph = draw_arbitrary_span_graph(mut t)?
+    assert check_trace_tree_invariants(graph.view_of())
+}
+
+test "fuzz: SpanInterval, Severity, and SpanLink invariants" (_seed: u64, mut t: std.Tape) {
+    let s = std.Draw.draw<u64>(mut t)
+    let e = std.Draw.draw<u64>(mut t)
+    assert check_interval_invariants(s, e)
+    let n1 = t.uint_span(0u64, 40u64).to_i32() - 8i32
+    let n2 = t.uint_span(0u64, 40u64).to_i32() - 8i32
+    assert check_severity_and_span_link(n1, n2, t.bool(), t.bool())
+}

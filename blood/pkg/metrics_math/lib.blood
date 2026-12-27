@@ -1,0 +1,581 @@
+namespace metrics_math
+
+// --- Canonical OpenTelemetry Metric Vocabulary ---
+
+/// Canonical OpenTelemetry aggregation temporality for reducible metric streams.
+@derive(Copy, Eq, Hash, Show)
+pub enum AggregationTemporality {
+    Delta
+    Cumulative
+}
+
+/// Failure when validating a received OTLP aggregation temporality code.
+@derive(Copy, Eq, Show)
+pub enum InvalidTemporality {
+    Unspecified
+    Unknown { code: i32 }
+}
+
+/// Strictly maps an OTLP `AggregationTemporality` wire code (`1` = Delta, `2` = Cumulative).
+///
+/// Code `0` (`Unspecified`) is rejected at the reduction boundary, matching Go `get_metric_view.sql`
+/// where unspecified histograms cannot be reduced.
+pub fn AggregationTemporality.from_code(code: i32) -> AggregationTemporality fails { InvalidTemporality } {
+    match code {
+        0i32 => fail .Unspecified
+        1i32 => .Delta
+        2i32 => .Cumulative
+        other => fail .Unknown { code: other }
+    }
+}
+
+pub fn AggregationTemporality.code(t: AggregationTemporality) -> i32 {
+    match t {
+        .Delta => 1i32
+        .Cumulative => 2i32
+    }
+}
+
+pub fn AggregationTemporality.label(t: AggregationTemporality) -> str {
+    match t {
+        .Delta => "Delta"
+        .Cumulative => "Cumulative"
+    }
+}
+
+/// Formats any received OTLP aggregation temporality integer identically to `metric_datapoint_view_json.sql`.
+pub fn format_temporality_label(code: i32) -> str {
+    match code {
+        0i32 => "Unspecified"
+        1i32 => "Delta"
+        2i32 => "Cumulative"
+        other => "Unknown ($other)"
+    }
+}
+
+/// Canonical OpenTelemetry metric type discriminator.
+///
+/// Strictly separates signal semantics from UI view tabs (`Heatmap`, `Quantiles`, `Histogram`).
+@derive(Copy, Eq, Hash, Show)
+pub enum MetricType {
+    Gauge
+    Sum { temporality: AggregationTemporality, is_monotonic: bool }
+    Histogram { temporality: AggregationTemporality }
+    ExponentialHistogram { temporality: AggregationTemporality }
+    Summary
+}
+
+pub fn MetricType.name(mt: MetricType) -> str {
+    match mt {
+        .Gauge => "Gauge"
+        .Sum { .. } => "Sum"
+        .Histogram { .. } => "Histogram"
+        .ExponentialHistogram { .. } => "ExponentialHistogram"
+        .Summary => "Summary"
+    }
+}
+
+// --- Exact Unsigned 128-bit Count Arithmetic ---
+
+/// Exact zero-allocation unsigned 128-bit integer for merged histogram counts.
+///
+/// Preserves exact totals when summing multiple `u64` bucket vectors whose combined
+/// counts exceed `u64.MAX` (matching DuckDB `HUGEINT` semantics in `#791`), and
+/// projects to IEEE 754 `f64` with exact round-to-nearest-ties-to-even rounding.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Count128 {
+    priv hi: u64
+    priv lo: u64
+}
+
+pub fn Count128.zero() -> Count128 { Count128 { hi: 0u64, lo: 0u64 } }
+
+pub fn Count128.one() -> Count128 { Count128 { hi: 0u64, lo: 1u64 } }
+
+pub fn Count128.from_u64(v: u64) -> Count128 { Count128 { hi: 0u64, lo: v } }
+
+pub fn Count128.from_parts(hi: u64, lo: u64) -> Count128 { Count128 { hi: hi, lo: lo } }
+
+pub fn Count128.hi(c: Count128) -> u64 { c.hi }
+
+pub fn Count128.lo(c: Count128) -> u64 { c.lo }
+
+pub fn Count128.is_zero(c: Count128) -> bool { c.hi == 0u64 && c.lo == 0u64 }
+
+pub fn Count128.to_u64_checked(c: Count128) -> Option<u64> {
+    if c.hi == 0u64 { .Some(c.lo) } else { .None }
+}
+
+pub fn Count128.to_u64_saturating(c: Count128) -> u64 {
+    if c.hi == 0u64 { c.lo } else { std.u64.MAX }
+}
+
+/// Checked 128-bit unsigned addition returning `.None` on overflow past `2^128 - 1`.
+pub fn Count128.checked_add(a: Count128, b: Count128) -> Option<Count128> {
+    let (lo, carry_lo) = std.u64.add_carry(a.lo, b.lo, 0u64)
+    let (hi, carry_hi) = std.u64.add_carry(a.hi, b.hi, carry_lo)
+    if carry_hi != 0u64 {
+        .None
+    } else {
+        .Some(Count128 { hi: hi, lo: lo })
+    }
+}
+
+/// Saturating 128-bit unsigned addition.
+pub fn Count128.saturating_add(a: Count128, b: Count128) -> Count128 {
+    match Count128.checked_add(a, b) {
+        .Some(v) => v
+        .None => Count128 { hi: std.u64.MAX, lo: std.u64.MAX }
+    }
+}
+
+/// Exact 128-bit unsigned subtraction returning `.None` iff `a < b` (never underflows).
+pub fn Count128.checked_sub(a: Count128, b: Count128) -> Option<Count128> {
+    let (lo, borrow_lo) = std.u64.sub_borrow(a.lo, b.lo, 0u64)
+    let (hi, borrow_hi) = std.u64.sub_borrow(a.hi, b.hi, borrow_lo)
+    if borrow_hi != 0u64 {
+        .None
+    } else {
+        .Some(Count128 { hi: hi, lo: lo })
+    }
+}
+
+/// Exact IEEE 754 binary64 conversion (round to nearest, ties to even).
+///
+/// Bit-identical to Go `math/big.Float` (`SetPrec(53).SetMode(ToNearestEven)`)
+/// and DuckDB `hugeint_to_double` across the full unsigned 128-bit domain.
+pub fn Count128.to_f64(c: Count128) -> f64 {
+    if c.hi == 0u64 {
+        return c.lo.to_f64()
+    }
+    let lz = std.u64.leading_zeros(c.hi)
+    let bits = 128u64 - lz
+    let shift = bits - 53u64
+    let sig: u64 = 0u64
+    let round_bit: bool = false
+    let sticky: bool = false
+    if shift < 64u64 {
+        sig = (c.hi << (64u64 - shift)) | (c.lo >> shift)
+        round_bit = ((c.lo >> (shift - 1u64)) & 1u64) != 0u64
+        let low_mask = (1u64 << (shift - 1u64)) - 1u64
+        sticky = (c.lo & low_mask) != 0u64
+    } else if shift == 64u64 {
+        sig = c.hi
+        round_bit = (c.lo >> 63u64) != 0u64
+        sticky = (c.lo & 0x7fff_ffff_ffff_ffffu64) != 0u64
+    } else {
+        let hi_shift = shift - 64u64
+        sig = c.hi >> hi_shift
+        round_bit = ((c.hi >> (hi_shift - 1u64)) & 1u64) != 0u64
+        let hi_low_mask = if hi_shift == 1u64 { 0u64 } else { (1u64 << (hi_shift - 1u64)) - 1u64 }
+        sticky = ((c.hi & hi_low_mask) != 0u64) || (c.lo != 0u64)
+    }
+    let rounded_sig = sig
+    let exp_shift = shift
+    if round_bit && (sticky || (rounded_sig & 1u64) != 0u64) {
+        rounded_sig += 1u64
+        if rounded_sig == (1u64 << 53u64) {
+            rounded_sig = rounded_sig >> 1u64
+            exp_shift += 1u64
+        }
+    }
+    let biased_exp = exp_shift + 52u64 + 1023u64
+    let mantissa = rounded_sig & 0x000f_ffff_ffff_ffffu64
+    std.f64.from_bits((biased_exp << 52u64) | mantissa)
+}
+
+pub fn Count128.to_bigint(c: Count128) -> std.bigint.BigInt {
+    if c.hi == 0u64 {
+        return std.bigint.BigInt.from_u64(c.lo)
+    }
+    let hi_part = std.bigint.BigInt.from_u64(c.hi).shl(64u64)
+    hi_part.add(std.bigint.BigInt.from_u64(c.lo))
+}
+
+pub fn Count128.to_decimal_str(c: Count128) -> str {
+    if c.hi == 0u64 {
+        let n = c.lo
+        "$n"
+    } else {
+        c.to_bigint().to_str()
+    }
+}
+
+// --- Pure Time-Bucket Math & TimeZone Service ---
+
+pub const DAY_NS: i64 = 86_400_000_000_000i64
+
+priv fn clamp_u64_to_i64(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0i64 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a == 0i64 || b == 0i64 {
+        return 0i64
+    }
+    if a > 0i64 && b > 0i64 {
+        if a > std.i64.MAX / b { std.i64.MAX } else { a * b }
+    } else if a < 0i64 && b < 0i64 {
+        if a == std.i64.MIN || b == std.i64.MIN || a < std.i64.MAX / b { std.i64.MAX } else { a * b }
+    } else if a > 0i64 {
+        if b < std.i64.MIN / a { std.i64.MIN } else { a * b }
+    } else {
+        if a < std.i64.MIN / b { std.i64.MIN } else { a * b }
+    }
+}
+
+/// Exact non-negative distance `hi - lo` in `u64` for `lo <= hi`, never overflowing `i64`.
+priv fn i64_dist_u64(lo: i64, hi: i64) -> u64 {
+    if hi <= lo {
+        return 0u64
+    }
+    let bias: u64 = 9_223_372_036_854_775_808u64
+    let lo_u = if lo < 0i64 {
+        bias - (0i64 - (lo + 1i64)).to_u64() - 1u64
+    } else {
+        bias + lo.to_u64()
+    }
+    let hi_u = if hi < 0i64 {
+        bias - (0i64 - (hi + 1i64)).to_u64() - 1u64
+    } else {
+        bias + hi.to_u64()
+    }
+    hi_u - lo_u
+}
+
+/// Mathematical floor division (rounds toward negative infinity) for positive `b`.
+///
+/// Matches `floor_div.sql` for negative bucket indices and pre-epoch timestamps.
+pub fn floor_div_i64(a: i64, b: i64) -> i64 requires b > 0i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && a < 0i64 {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+/// Selects the smallest named time-bucket ladder rung producing at most `target_buckets`
+/// buckets over `span_ns`, matching `bucket_width_ns.sql`.
+///
+/// Returns `.None` when `target_buckets <= 0` or `span_ns <= 0` (reduction disabled).
+pub fn bucket_width_ns(span_ns: i64, target_buckets: i64) -> Option<u64> {
+    if target_buckets <= 0i64 || span_ns <= 0i64 {
+        return .None
+    }
+    let ladder: [i64; 19] = [
+        1_000_000i64           // 1ms
+        10_000_000i64          // 10ms
+        100_000_000i64         // 100ms
+        250_000_000i64         // 250ms
+        500_000_000i64         // 500ms
+        1_000_000_000i64       // 1s
+        5_000_000_000i64       // 5s
+        10_000_000_000i64      // 10s
+        30_000_000_000i64      // 30s
+        60_000_000_000i64      // 1m
+        300_000_000_000i64     // 5m
+        600_000_000_000i64     // 10m
+        900_000_000_000i64     // 15m
+        1_800_000_000_000i64   // 30m
+        3_600_000_000_000i64   // 1h
+        10_800_000_000_000i64  // 3h
+        21_600_000_000_000i64  // 6h
+        43_200_000_000_000i64  // 12h
+        86_400_000_000_000i64  // 1d
+    ]
+    for i in 0u64..19u64 {
+        let w = ladder[i]
+        if span_ns / w <= target_buckets {
+            return .Some(w.to_u64())
+        }
+    }
+    // Past the ladder: whole days, rounded up so the count still fits.
+    let days = (span_ns / DAY_NS) / target_buckets + 1i64
+    let max_days = std.i64.MAX / DAY_NS
+    let clamped_days = if days > max_days { max_days } else { days }
+    .Some((clamped_days * DAY_NS).to_u64())
+}
+
+/// Explicit timezone resolution seam for DST-aware local-time bucket alignment.
+///
+/// Keeping timezone resolution behind a pure Blood `service` lets `pkg/metrics_math`
+/// stay 100% pure (`caps: []`) while callers provide UTC, a fixed offset, a
+/// deterministic DST transition table, or an ICU/OS timezone provider.
+pub service TimeZone {
+    /// Returns the zone's UTC offset in nanoseconds at UTC instant `utc_ns`
+    /// (positive east of UTC, negative west; matches `tz_offset_ns_at.sql`).
+    fn offset_ns_at(utc_ns: i64) -> i64
+    /// Resolves a local wall-clock instant `local_ns` to its UTC instant in nanoseconds
+    /// (matches ICU / `bucket_start_utc.sql` semantics on repeated and skipped times).
+    fn local_to_utc_ns(local_ns: i64) -> i64
+}
+
+/// Pure UTC timezone layer (offset 0 everywhere).
+pub layer TimeZone.Utc: TimeZone {
+    fn offset_ns_at(_utc_ns: i64) -> i64 { 0i64 }
+    fn local_to_utc_ns(local_ns: i64) -> i64 { local_ns }
+}
+
+/// Pure fixed-offset timezone layer (matches zone-less callers passing `tz_offset_ns`).
+pub layer TimeZone.FixedOffset(offset_ns: i64): TimeZone {
+    fn offset_ns_at(_utc_ns: i64) -> i64 { offset_ns }
+    fn local_to_utc_ns(local_ns: i64) -> i64 { sat_sub_i64(local_ns, offset_ns) }
+}
+
+/// One piecewise-constant UTC offset transition taking effect at `utc_ns`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TransitionRule {
+    pub utc_ns: i64
+    pub offset_after_ns: i64
+}
+
+/// Pure deterministic timezone rule table supporting DST fall-back (repeated hours),
+/// spring-forward (skipped hours), half/quarter-hour zones, and date-line jumps.
+///
+/// Resolves ambiguous repeated local times to their first (pre-transition) occurrence
+/// and skipped local times using the pre-transition offset, matching ICU `AT TIME ZONE`.
+@derive(Eq, Show)
+pub struct TransitionTable {
+    priv initial_offset_ns: i64
+    priv rules: Vec<TransitionRule>
+}
+
+priv fn cmp_transition(a: TransitionRule, b: TransitionRule) -> std.Ordering {
+    if a.utc_ns < b.utc_ns {
+        .Less
+    } else if a.utc_ns > b.utc_ns {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn TransitionTable.new(initial_offset_ns: i64, rules: [TransitionRule]) -> TransitionTable {
+    let sorted: Vec<TransitionRule> = Vec.with_capacity<TransitionRule>(rules.len)
+    for i in 0u64..rules.len {
+        sorted.push(rules[i])
+    }
+    if sorted.len() > 1u64 {
+        sorted.sort_by(cmp_transition)
+    }
+    TransitionTable {
+        initial_offset_ns: initial_offset_ns
+        rules: move sorted
+    }
+}
+
+pub fn TransitionTable.offset_ns_at(table: TransitionTable, utc_ns: i64) -> i64 {
+    let off = table.initial_offset_ns
+    for i in 0u64..table.rules.len() {
+        let r = table.rules[i]
+        if utc_ns >= r.utc_ns {
+            off = r.offset_after_ns
+        } else {
+            break
+        }
+    }
+    off
+}
+
+pub fn TransitionTable.local_to_utc_ns(table: TransitionTable, local_ns: i64) -> i64 {
+    let n = table.rules.len()
+    if n == 0u64 {
+        return sat_sub_i64(local_ns, table.initial_offset_ns)
+    }
+
+    // Pass 1: First valid interval `[local_lo, local_hi)` containing `local_ns`.
+    // Picking the earliest interval matches ICU's first-occurrence rule for repeated hours.
+    let cur_off = table.initial_offset_ns
+    for i in 0u64..=n {
+        let has_lo = i > 0u64
+        let has_hi = i < n
+        let cand_utc = sat_sub_i64(local_ns, cur_off)
+        let in_lo = if !has_lo {
+            true
+        } else {
+            cand_utc >= table.rules[i - 1u64].utc_ns
+        }
+        let in_hi = if !has_hi {
+            true
+        } else {
+            cand_utc < table.rules[i].utc_ns
+        }
+        if in_lo && in_hi {
+            return cand_utc
+        }
+        if i < n {
+            cur_off = table.rules[i].offset_after_ns
+        }
+    }
+
+    // Pass 2: `local_ns` fell inside a spring-forward / date-line skipped gap
+    // `[utc_t + off_before, utc_t + off_after)`. Resolve using `off_before` (ICU convention).
+    let prev_off = table.initial_offset_ns
+    for i in 0u64..n {
+        let r = table.rules[i]
+        if r.offset_after_ns > prev_off {
+            let gap_lo = sat_add_i64(r.utc_ns, prev_off)
+            let gap_hi = sat_add_i64(r.utc_ns, r.offset_after_ns)
+            if local_ns >= gap_lo && local_ns < gap_hi {
+                return sat_sub_i64(local_ns, prev_off)
+            }
+        }
+        prev_off = r.offset_after_ns
+    }
+
+    sat_sub_i64(local_ns, prev_off)
+}
+
+/// Pure `TimeZone` layer backed by a `TransitionTable`.
+pub layer TimeZone.Transitions(table: TransitionTable): TimeZone {
+    fn offset_ns_at(utc_ns: i64) -> i64 { table.offset_ns_at(utc_ns) }
+    fn local_to_utc_ns(local_ns: i64) -> i64 { table.local_to_utc_ns(local_ns) }
+}
+
+/// Computes the floored local-time bucket label (nanoseconds) for UTC timestamp `ts`.
+pub fn local_bucket_for_timestamp(
+    ts: ids.TimestampNs
+    width_ns: u64
+) -> i64 needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    let utc = clamp_u64_to_i64(ts.as_u64())
+    let shift = TimeZone.offset_ns_at(utc)
+    let w = width_ns.to_i64()
+    sat_mul_i64(floor_div_i64(sat_add_i64(utc, shift), w), w)
+}
+
+/// Maps a UTC timestamp onto its UTC bucket start instant under the active `TimeZone`.
+///
+/// When `target_buckets == 1`, returns `window_min_ts` so a one-bucket summary covers the
+/// whole window instead of snapping across a ladder boundary.
+pub fn bucket_start_for_timestamp(
+    ts: ids.TimestampNs
+    width_ns: u64
+    target_buckets: u64
+    window_min_ts: ids.TimestampNs
+) -> i64 needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    if target_buckets == 1u64 {
+        return clamp_u64_to_i64(window_min_ts.as_u64())
+    }
+    let local_bucket = local_bucket_for_timestamp(ts, width_ns)
+    TimeZone.local_to_utc_ns(local_bucket)
+}
+
+/// Generates sorted, deduplicated UTC bucket start instants stepping in local time across
+/// `[first_local_ns, last_local_ns]` with stride `width_ns`, matching `scalar_view_spine`.
+pub fn generate_local_bucket_grid(
+    first_local_ns: i64
+    last_local_ns: i64
+    width_ns: u64
+) -> Vec<i64> needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    let out: Vec<i64> = []
+    if last_local_ns < first_local_ns {
+        return out
+    }
+    let w = width_ns.to_i64()
+    let steps = i64_dist_u64(first_local_ns, last_local_ns) / width_ns
+    let cur = first_local_ns
+    let step: u64 = 0u64
+    while step <= steps {
+        let utc = TimeZone.local_to_utc_ns(cur)
+        out.push(utc)
+        if step == steps {
+            break
+        }
+        cur = sat_add_i64(cur, w)
+        step += 1u64
+    }
+    if out.len() > 1u64 {
+        out.sort()
+        let dedup: Vec<i64> = Vec.with_capacity<i64>(out.len())
+        dedup.push(out[0u64])
+        for k in 1u64..out.len() {
+            if out[k] != out[k - 1u64] {
+                dedup.push(out[k])
+            }
+        }
+        return dedup
+    }
+    out
+}
+
+/// Computes the sorted list of UTC bucket starts that can physically receive samples
+/// across `[first_ts_ns, last_ts_ns]` for DST-aware gauge gap detection, matching
+/// `gauge_possible_buckets` in `get_metric_view.sql`.
+///
+/// Entirely skipped local intervals (such as spring-forward hours or Pacific/Apia's skipped
+/// date) fail the round-trip check and are excluded so they never produce false gaps.
+pub fn possible_gauge_buckets(
+    first_ts_ns: i64
+    last_ts_ns: i64
+    distinct_shifts: [i64]
+    width_ns: u64
+) -> Vec<i64> needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    let w = width_ns.to_i64()
+    let candidates: Vec<i64> = []
+    for s_idx in 0u64..distinct_shifts.len {
+        let shift = distinct_shifts[s_idx]
+        let first_local = sat_mul_i64(floor_div_i64(sat_add_i64(first_ts_ns, shift), w), w)
+        let last_local = sat_mul_i64(floor_div_i64(sat_add_i64(last_ts_ns, shift), w), w)
+        if last_local < first_local {
+            continue
+        }
+        let steps = i64_dist_u64(first_local, last_local) / width_ns
+        let bucket_local = first_local
+        let step: u64 = 0u64
+        while step <= steps {
+            let bucket_end_local = sat_add_i64(bucket_local, w)
+            let bucket_start = TimeZone.local_to_utc_ns(bucket_local)
+            let last_ns = sat_sub_i64(TimeZone.local_to_utc_ns(bucket_end_local), 1000i64)
+            let start_local = sat_add_i64(bucket_start, TimeZone.offset_ns_at(bucket_start))
+            let end_local = sat_add_i64(last_ns, TimeZone.offset_ns_at(last_ns))
+            let start_ok = start_local >= bucket_local && start_local < bucket_end_local
+            let end_ok = end_local >= bucket_local && end_local < bucket_end_local
+            if start_ok || end_ok {
+                candidates.push(bucket_start)
+            }
+            if step == steps {
+                break
+            }
+            bucket_local = bucket_end_local
+            step += 1u64
+        }
+    }
+    if candidates.len() > 1u64 {
+        candidates.sort()
+        let dedup: Vec<i64> = Vec.with_capacity<i64>(candidates.len())
+        dedup.push(candidates[0u64])
+        for k in 1u64..candidates.len() {
+            if candidates[k] != candidates[k - 1u64] {
+                dedup.push(candidates[k])
+            }
+        }
+        return dedup
+    }
+    candidates
+}

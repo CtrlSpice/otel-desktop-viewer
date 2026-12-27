@@ -22,6 +22,12 @@ copy_pkg() {
 }
 
 copy_pkg "pkg/ids"
+if [ -d "$ROOT/pkg/signals" ]; then
+  copy_pkg "pkg/signals"
+fi
+if [ -d "$ROOT/pkg/metrics_math" ]; then
+  copy_pkg "pkg/metrics_math"
+fi
 copy_pkg "pkg/redaction"
 copy_pkg "pkg/variant"
 if [ -d "$ROOT/pkg/duckdb_sys" ]; then
@@ -299,6 +305,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice5.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice5.sh"
+fi
+
+# Slice B2 compile-fail proofs for pkg/signals and pkg/metrics_math.
+if [ -f "$ROOT/scripts/compile_fail_slice_b2.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b2.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"
