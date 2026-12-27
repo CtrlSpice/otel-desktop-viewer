@@ -353,6 +353,142 @@ priv fn check_explicit_bounds_rejection(mut t: std.Tape) -> bool {
     (try AlignedHistogram.try_align([p1, p2])) is .Err(MixedExplicitBounds.BoundsMismatch { mismatch_index: 1u64, .. })
 }
 
+priv fn check_cumulative_exp_widening_zero_threshold(mut t: std.Tape) -> bool {
+    let scale = t.uint_span(0u64, 4u64).to_i32()
+    let pos_off = t.uint_span(0u64, 12u64).to_i32() - 6i32
+    let neg_off = t.uint_span(0u64, 12u64).to_i32() - 6i32
+    let pos_u64 = draw_small_counts(mut t, 8u64)
+    let neg_u64 = draw_small_counts(mut t, 8u64)
+    let z0 = t.uint_span(0u64, 50u64)
+    let thresh1 = match t.pick(4u64) {
+        0u64 => 0.0
+        1u64 => 0.25
+        2u64 => 1.0
+        _ => 2.0
+    }
+    let thresh2 = thresh1 + match t.pick(4u64) {
+        0u64 => 1.0
+        1u64 => 2.0
+        2u64 => 4.0
+        _ => 16.0
+    }
+
+    // Fold scrape 1 at thresh1 so scrape 1 is itself a valid OTel cumulative reading.
+    let cut1 = exp_zero_cutoff(thresh1, scale)
+    let (p1_off, p1_c128, p1_fold) = fold_below_cutoff(sum_to_c128_vec(pos_u64.view_of()).view_of(), pos_off.to_i64(), cut1)
+    let (n1_off, n1_c128, n1_fold) = fold_below_cutoff(sum_to_c128_vec(neg_u64.view_of()).view_of(), neg_off.to_i64(), cut1)
+    let z1 = Count128.saturating_add(Count128.saturating_add(Count128.from_u64(z0), p1_fold), n1_fold)
+    let c1 = Count128.saturating_add(
+        Count128.saturating_add(z1, sum_c128_slice(p1_c128.view_of()))
+        sum_c128_slice(n1_c128.view_of())
+    )
+    let p1_u64: Vec<u64> = [p1_c128[i].to_u64_saturating() for i in 0u64..p1_c128.len()]
+    let n1_u64: Vec<u64> = [n1_c128[i].to_u64_saturating() for i in 0u64..n1_c128.len()]
+
+    let scrape1 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(1000u64)
+        ids.TimestampNs.from_u64(100u64)
+        scale
+        c1.to_u64_saturating()
+        .Some(c1.to_f64())
+        z1.to_u64_saturating()
+        thresh1
+        p1_off.to_i32()
+        p1_u64.view_of()
+        n1_off.to_i32()
+        n1_u64.view_of()
+    )
+
+    // Widen zero_threshold from thresh1 to thresh2 and fold scrape 1's buckets below cut2 into zero_count.
+    let cut2 = exp_zero_cutoff(thresh2, scale)
+    let (p2_off, p2_c128, p2_fold) = fold_below_cutoff(p1_c128.view_of(), p1_off, cut2)
+    let (n2_off, n2_c128, n2_fold) = fold_below_cutoff(n1_c128.view_of(), n1_off, cut2)
+    let z2 = Count128.saturating_add(Count128.saturating_add(z1, p2_fold), n2_fold)
+
+    // Optionally add k new observations (half the trials have k == 0, half have k > 0).
+    let add_new = t.bool()
+    let k_zero: u64 = if add_new { t.uint_span(0u64, 15u64) } else { 0u64 }
+    let k_pos: u64 = if add_new { t.uint_span(0u64, 15u64) } else { 0u64 }
+    let k_neg: u64 = if add_new { t.uint_span(0u64, 15u64) } else { 0u64 }
+    let k_total = Count128.from_u64(k_zero + k_pos + k_neg)
+
+    let p2_u64: Vec<u64> = [p2_c128[i].to_u64_saturating() for i in 0u64..p2_c128.len()]
+    let n2_u64: Vec<u64> = [n2_c128[i].to_u64_saturating() for i in 0u64..n2_c128.len()]
+    let p2_off_out = p2_off
+    let n2_off_out = n2_off
+    if k_pos > 0u64 {
+        if p2_u64.is_empty() {
+            p2_off_out = match cut2 { .Some(c) => sat_add_i64(c, 1i64), .None => 0i64 }
+            p2_u64.push(k_pos)
+        } else {
+            p2_u64[0u64] += k_pos
+        }
+    }
+    if k_neg > 0u64 {
+        if n2_u64.is_empty() {
+            n2_off_out = match cut2 { .Some(c) => sat_add_i64(c, 1i64), .None => 0i64 }
+            n2_u64.push(k_neg)
+        } else {
+            n2_u64[0u64] += k_neg
+        }
+    }
+    let z2_final = Count128.saturating_add(z2, Count128.from_u64(k_zero))
+    let c2_final = Count128.saturating_add(c1, k_total)
+
+    let scrape2 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(2000u64)
+        ids.TimestampNs.from_u64(100u64)
+        scale
+        c2_final.to_u64_saturating()
+        .Some(c2_final.to_f64())
+        z2_final.to_u64_saturating()
+        thresh2
+        p2_off_out.to_i32()
+        p2_u64.view_of()
+        n2_off_out.to_i32()
+        n2_u64.view_of()
+    )
+
+    // Verify both align_exp_pair + diff_cumulative_pair AND align_cumulative_scales + diff_cumulative.
+    let .Ok((ap, ac)) = try align_exp_pair(scrape1, scrape2) else { return false }
+    let dp = diff_cumulative_pair(move ap, move ac)
+    if dp.was_reset() || dp.count() != k_total || dp.zero_count() != Count128.from_u64(k_zero) {
+        return false
+    }
+    let dp_mass = Count128.saturating_add(
+        Count128.saturating_add(dp.zero_count(), sum_c128_slice(dp.positive_counts()))
+        sum_c128_slice(dp.negative_counts())
+    )
+    if dp_mass != k_total {
+        return false
+    }
+    if k_total.is_zero() {
+        for i in 0u64..dp.positive_counts().len {
+            if !dp.positive_counts()[i].is_zero() { return false }
+        }
+        for i in 0u64..dp.negative_counts().len {
+            if !dp.negative_counts()[i].is_zero() { return false }
+        }
+    }
+
+    let .Ok(ser) = try align_cumulative_scales([scrape1, scrape2]) else { return false }
+    let ds = diff_cumulative(move ser)
+    if ds.len() != 1u64 {
+        return false
+    }
+    let d0 = ds[0u64]
+    if d0.was_reset() || d0.count() != k_total || d0.zero_count() != Count128.from_u64(k_zero) {
+        return false
+    }
+    let d0_mass = Count128.saturating_add(
+        Count128.saturating_add(d0.zero_count(), sum_c128_slice(d0.positive_counts()))
+        sum_c128_slice(d0.negative_counts())
+    )
+    d0_mass == k_total
+}
+
 // --- Property tests ---
 
 test "property: exponential downscaling and zero-folding conserve exact 128-bit mass" {
@@ -379,6 +515,12 @@ test "property: Count128 arithmetic, floor_div_i64, and explicit bounds mismatch
     }
 }
 
+test "property: cumulative exponential widening zero_threshold never triggers false resets" {
+    verify.property(.{ name: "metrics_cumulative_exp_widening_zt", seed: 305u64, trials: 256u64 }) { mut t =>
+        check_cumulative_exp_widening_zero_threshold(mut t)
+    }
+}
+
 // --- VM fuzz tests ---
 
 test "fuzz: exponential mass conservation and zero folding" (_seed: u64, mut t: std.Tape) {
@@ -391,4 +533,8 @@ test "fuzz: explicit and exponential quantile monotonicity" (_seed: u64, mut t: 
 
 test "fuzz: cumulative exponential stream reset and scale drift" (_seed: u64, mut t: std.Tape) {
     assert check_cumulative_exp_stream(mut t)
+}
+
+test "fuzz: cumulative exponential widening zero_threshold" (_seed: u64, mut t: std.Tape) {
+    assert check_cumulative_exp_widening_zero_threshold(mut t)
 }

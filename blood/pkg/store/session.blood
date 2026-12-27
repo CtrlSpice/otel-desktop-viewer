@@ -137,7 +137,6 @@ pub fn Store.open_writer(
 ) -> WriterSession needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
     let init = try {
-        conn_exec(conn, "set variant_minimum_shredding_size = 0")?
         precreate_temp_tables(conn)?
     }
     match init {

@@ -638,6 +638,18 @@ pub fn LeasedReadHandle.query_readonly(
     h.handle.query_readonly(sql, max_rows)?
 }
 
+pub fn LeasedReadHandle.begin_read_only_tx(
+    h: LeasedReadHandle
+) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.begin_read_only_tx()?
+}
+
+pub fn LeasedReadHandle.end_read_only_tx(
+    h: LeasedReadHandle
+) needs { duckdb_sys.DuckDb } {
+    h.handle.end_read_only_tx()
+}
+
 pub fn LeasedReadHandle.close(move h: LeasedReadHandle) needs { duckdb_sys.DuckDb } {
     let LeasedReadHandle { handle, lease } = h
     store.ReadHandle.close(move handle)

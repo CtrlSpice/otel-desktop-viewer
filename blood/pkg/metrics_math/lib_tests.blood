@@ -845,3 +845,130 @@ test "overflow and boundary hardening: i32.MAX offset fold, scale>=1024 cutoff, 
         assert extreme_cad == .Some(std.i64.MAX)
     }
 }
+
+test "cumulative ExponentialHistogram widening zero_threshold avoids false reset and conserves mass" {
+    // 1. Widening zero_threshold (0.0 -> 2.0) with ZERO new observations folds (1, 2] into zero_count:
+    //    must produce count=0, zero_count=0, all buckets 0, and was_reset=false.
+    let s1 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(10_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        5u64
+        .Some(7.5)
+        0u64
+        0.0
+        0i32
+        [5u64]
+        0i32
+        []
+    )
+    let s2_zero_new = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(20_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        5u64
+        .Some(7.5)
+        5u64
+        2.0
+        0i32
+        []
+        0i32
+        []
+    )
+    let (ap1, ac1) = align_exp_pair(s1, s2_zero_new)?
+    let d_pair0 = diff_cumulative_pair(move ap1, move ac1)
+    assert !d_pair0.was_reset()
+    assert d_pair0.count() == Count128.zero()
+    assert d_pair0.zero_count() == Count128.zero()
+    assert approx_eq(d_pair0.sum() ?? -1.0, 0.0, 1e-12)
+    assert d_pair0.zero_threshold() == 2.0
+    for i in 0u64..d_pair0.positive_counts().len {
+        assert d_pair0.positive_counts()[i].is_zero()
+    }
+    for i in 0u64..d_pair0.negative_counts().len {
+        assert d_pair0.negative_counts()[i].is_zero()
+    }
+
+    let aligned_ser0 = align_cumulative_scales([s1, s2_zero_new])?
+    let diffs_ser0 = diff_cumulative(move aligned_ser0)
+    assert diffs_ser0.len() == 1u64
+    assert !diffs_ser0[0u64].was_reset()
+    assert diffs_ser0[0u64].count() == Count128.zero()
+    assert diffs_ser0[0u64].zero_count() == Count128.zero()
+    for i in 0u64..diffs_ser0[0u64].positive_counts().len {
+        assert diffs_ser0[0u64].positive_counts()[i].is_zero()
+    }
+
+    // 2. Widening zero_threshold (0.0 -> 2.0) WITH k=5 new observations (3 in (2, 4] and 2 in [-4, -2)):
+    //    both positive (1, 2] and negative [-2, -1) buckets fold into zero_count prior to subtraction.
+    let s1_both = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(10_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        9u64
+        .Some(2.0)
+        1u64
+        0.0
+        0i32
+        [5u64]
+        0i32
+        [3u64]
+    )
+    let s2_both_plus_5 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(20_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        14u64
+        .Some(5.0)
+        9u64
+        2.0
+        1i32
+        [3u64]
+        1i32
+        [2u64]
+    )
+    let (ap2, ac2) = align_exp_pair(s1_both, s2_both_plus_5)?
+    let d_pair5 = diff_cumulative_pair(move ap2, move ac2)
+    assert !d_pair5.was_reset()
+    assert d_pair5.count() == Count128.from_u64(5u64)
+    assert d_pair5.zero_count() == Count128.zero()
+    assert d_pair5.positive_offset() == 1i64
+    assert d_pair5.positive_counts() == [Count128.from_u64(3u64)]
+    assert d_pair5.negative_offset() == 1i64
+    assert d_pair5.negative_counts() == [Count128.from_u64(2u64)]
+    let folded5 = fold_zero_threshold(d_pair5)
+    assert folded5.total_bucket_mass() == Count128.from_u64(5u64)
+
+    // 3. Multi-scrape stream combining scale downscaling (scale 1 -> scale 0) AND widening zero_threshold (0.0 -> 2.0 -> 4.0).
+    let m0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.from_u64(1u64),
+        1i32, 6u64, .Some(12.0), 0u64, 0.0, 0i32, [2u64, 2u64, 2u64], 0i32, []
+    )
+    // At scale 0: bucket 0 = 4 (in (1, 2]), bucket 1 = 2 (in (2, 4]). Widen zero_threshold=2.0 -> zero_count=4, bucket 1=5 (+3 new).
+    let m1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.from_u64(1u64),
+        0i32, 9u64, .Some(21.0), 4u64, 2.0, 1i32, [5u64], 0i32, []
+    )
+    // Widen zero_threshold=4.0 -> zero_count=9, bucket 2=4 (+4 new in (4, 8]).
+    let m2 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(30u64), ids.TimestampNs.from_u64(1u64),
+        0i32, 13u64, .Some(45.0), 9u64, 4.0, 2i32, [4u64], 0i32, []
+    )
+    let m_aligned = align_cumulative_scales([m0, m1, m2])?
+    let m_diffs = diff_cumulative(move m_aligned)
+    assert m_diffs.len() == 2u64
+    assert !m_diffs[0u64].was_reset()
+    assert !m_diffs[1u64].was_reset()
+    assert m_diffs[0u64].count() == Count128.from_u64(3u64)
+    assert m_diffs[1u64].count() == Count128.from_u64(4u64)
+    let m_merged = fold_zero_threshold(sum_time_bucket(m_diffs.view_of())?)
+    assert m_merged.count() == Count128.from_u64(7u64)
+    assert m_merged.total_bucket_mass() == Count128.from_u64(7u64)
+    assert m_merged.zero_count() == Count128.from_u64(3u64)
+    assert m_merged.positive_offset() == 2i64
+    assert m_merged.positive_counts() == [Count128.from_u64(4u64)]
+}

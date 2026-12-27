@@ -1371,5 +1371,9 @@ test "reopening legacy v30 DB with Go wire macros purges JSON macros and activat
         assert json_macro_count == .Some(0u64)
         let agg = store_query_str(s2, "select sum_bucket_vectors(v)::varchar from (values ([2::ubigint, 3::ubigint]), ([5::ubigint, 7::ubigint])) t(v)")?
         assert agg == .Some("[7, 10]")
+        // VerifiedV30Db locks configuration with external access disabled and variant shredding disabled globally.
+        assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
+        assert store_query_str(s2, "select current_setting('lock_configuration')::varchar")? == .Some("true")
+        assert store_query_str(s2, "select current_setting('variant_minimum_shredding_size')::varchar")? == .Some("0")
     }
 }

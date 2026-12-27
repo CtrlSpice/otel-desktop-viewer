@@ -356,6 +356,72 @@ test "Engine.Live reads traces, logs, metrics, evals, discover, and read-only SQ
     }
 }
 
+test "Engine.Live reduces cumulative ExponentialHistogram with widening zero_threshold without false reset" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, metrics_math.TimeZone.Utc } {
+        let ddl = test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", ddl)?
+        defer session.Coordinator.close(move coord)
+
+        // Scrape 1 (t=10s): zero_threshold=0.0, 5 samples in (1, 2], count=5
+        let dp1 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+            5u64
+            0i32
+        )
+        dp1.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp1.set_sum(.Some(7.5))
+        dp1.set_zero(0u64, 0.0)
+        dp1.set_positive(0i32, [5u64])
+
+        // Scrape 2 (t=20s): SDK widens zero_threshold=2.0 (folding the 5 samples into zero_count=5)
+        // and records 3 new samples in (2, 4] (offset 1, count=8).
+        let dp2 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64)
+            8u64
+            0i32
+        )
+        dp2.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp2.set_sum(.Some(16.5))
+        dp2.set_zero(5u64, 2.0)
+        dp2.set_positive(1i32, [3u64])
+
+        // Scrape 3 (t=30s): same zero_threshold=2.0, zero new samples (pure idle scrape).
+        let dp3 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_030_000_000_000u64)
+            8u64
+            0i32
+        )
+        dp3.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp3.set_sum(.Some(16.5))
+        dp3.set_zero(5u64, 2.0)
+        dp3.set_positive(1i32, [3u64])
+
+        let exp_m = redaction.RawMetricBuilder.new("cum.exp.widen", "widening zero threshold", "ms")
+            .build_exponential_histogram([dp1.build(), dp2.build(), dp3.build()], 2i32)
+        let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.new("meter", "1.0", redaction.RawMap.empty()))
+        sm.push_metric(exp_m)
+        let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.new(make_raw_map([("service.name", "gateway")])))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let redacted = policy.redact_metrics(mb.build())
+
+        let wl = coord.acquire_write_lease()?
+        let (_rep, _gen) = session.WriteLease.commit_metrics(move wl, redacted)?
+
+        let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+        provide { Engine.Live(shared) } {
+            let det = Engine.get_metric(GetMetricRequest { name: .Some("cum.exp.widen") })?
+            assert det.series.len() == 1u64
+            assert det.series[0u64].reset_count == 0u64
+            assert det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(3u64))
+            assert det.series[0u64].histogram_sum == .Some(9.0)
+        }
+    }
+}
+
 test "Engine.Fixture operates purely in memory without DuckDB or Fs" {
     provide { duckdb_sys.DuckDbLive, std.sys.Host } {
         let ddl = test_ddl_dir()?

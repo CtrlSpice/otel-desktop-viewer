@@ -1524,6 +1524,8 @@ pub fn with_coordinator<R>(
 
 /// TelemetrySink layer forwarding writes through coalescer `Client` and mirroring wire/decode
 /// rejections directly into `session.Coordinator`'s epoch-fenced `RejectionRing`.
+// Blood v0.0.23 requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
+// which linear structs (`Client`, `session.Coordinator`) only satisfy through `Shared<Mutex<...>>`.
 pub layer TelemetrySinkCoord(
     policy: redaction.Policy
     client: std.sync.Shared<std.sync.Mutex<Client>>

@@ -577,6 +577,10 @@ test "query_readonly enforces single read-only statements, blocks writes/escapes
 
         for ok_sql in [
             "with cte as (select count(*) as n from items) select n from cte",
+            "from items limit 5",
+            "(select 42 as answer)",
+            "values (1, 'a'), (2, 'b')",
+            "select 'force_checkpoint()' as s, $$$$pragma_version()$$$$ as t, $$tag$$enable_logging()$$tag$$ as u, E'\\'force_checkpoint()\\'' as v, $$ä$$enable_peg_parser()$$ä$$ as w",
             "describe items",
             "show tables",
             "summarize items",
@@ -587,8 +591,21 @@ test "query_readonly enforces single read-only statements, blocks writes/escapes
             ResultSet.destroy(move rs)
         }
 
-        // Rejected: DDL, DML, COPY, ATTACH, PRAGMA, SET, CALL, EXPLAIN ANALYZE (including nested/commented bypasses), multi-statement, external files
-        let bad_stmts: [str; 16] = [
+        // Verify FROM-first and parenthesized SELECT return exact rows/values
+        {
+            let (fr, _) = conn.query_readonly("from items limit 5", 25u64)?
+            defer ResultSet.destroy(move fr)
+            assert fr.row_count() == 2u64
+            let (pr, _) = conn.query_readonly("(select 42 as answer)", 25u64)?
+            defer ResultSet.destroy(move pr)
+            assert pr.row_count() == 1u64
+            assert pr.get_i64(0, 0) == 42i64
+        }
+
+        // Rejected: DDL, DML, COPY, ATTACH, PRAGMA, SET, CALL, EXPLAIN ANALYZE (including nested/commented bypasses),
+        // side-effecting functions (including E'...' escape-string and UTF-8 dollar-quote lexer desync attempts),
+        // multi-statement, external files
+        let bad_stmts: [str; 30] = [
             "insert into items values (3, null)",
             "delete from items",
             "update items set id = 9",
@@ -600,11 +617,25 @@ test "query_readonly enforces single read-only statements, blocks writes/escapes
             "set enable_external_access = true",
             "call pragma_version()",
             "explain analyze delete from items",
+            "explain (analyze) select 1",
+            "explain/**/analyze select 1",
+            "explain (\"analyze\") select 1",
             "explain /* /* nested */ */ analyze select 1",
             "explain (/* ) */ analyze) select 1",
+            "select * from force_checkpoint()",
+            "select * from \"force_checkpoint\"()",
+            "select * from main.checkpoint()",
+            "select * from enable_logging()",
+            "select * from enable_profiling()",
+            "select * from enable_peg_parser()",
+            "select * from disable_peg_parser()",
+            "select * from pragma_version()",
+            "select * from query('select 1')",
+            "select E'\\'a', * from enable_logging() where 'x' = 'x'",
+            "select e'\\'a', * from query('select 42') where 'x' = 'x'",
+            "select $$ä$$'$$ä$$, * from query('select 42') where 'x' = 'x'",
             "delete from items; select 1",
             "select 1; select 2",
-            "select * from read_csv('/etc/hosts')",
         ]
         for bad in bad_stmts {
             let res = try {
@@ -614,6 +645,13 @@ test "query_readonly enforces single read-only statements, blocks writes/escapes
             if res is .Ok(_) {
                 fail DbError { message: "expected read-only rejection for: ${bad}" }
             }
+        }
+        {
+            let ext_res = try {
+                let (rs, _tr) = conn.query_readonly("select * from read_csv('/etc/hosts')", 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            assert ext_res is .Err(_)
         }
 
         // Regression (Finding #4): duplicate VARIANT column names across self-join preserve both distinct values!
@@ -673,5 +711,46 @@ test "query_readonly enforces single read-only statements, blocks writes/escapes
             }
             assert rejected is .Err(_)
         }
+    }
+}
+
+test "zero-copy vectorized OTel UDFs handle multi-threaded 24k-row scans with inline and heap strings" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        conn.exec("set threads = 4")?
+        // Materialize 24,576 rows (12 full 2,048-row DuckDB DataChunks) mixing:
+        // - <= 12-byte inline duckdb_string_t values ("ok", "hit", short VARIANTs)
+        // - > 12-byte heap-backed duckdb_string_t values (long text + multi-field VARIANTs)
+        // - NULL rows on every 16th row
+        conn.exec(
+            "create table stress_rows as select i, case when i % 16 = 0 then null when i % 2 = 0 then 'ok ' || (i % 7)::varchar else 'service_payment_checkout_payload_heap_row_' || i::varchar end as txt, case when i % 16 = 0 then null::struct(metadata blob, value blob) when i % 2 = 0 then variant_to_parquet_variant(variant_normalize({'k': i::bigint, 'tag': 'short'}::variant))::struct(metadata blob, value blob) else variant_to_parquet_variant(variant_normalize({'k': (i::bigint + 9007199254740000::bigint), 'tag': 'heap_variant_string_exceeding_twelve_bytes_' || i::varchar, 'flag': true}::variant))::struct(metadata blob, value blob) end as vparts from range(24576) t(i)"
+        )?
+
+        // 1. otel_token_mask across 4 threads on mixed inline/heap text + inline/heap VARIANT + NULLs
+        // Even non-null rows (24576/2 - 24576/16 = 10752) match ["ok","short"];
+        // Odd rows (24576/2 = 12288) match ["checkout","exceeding"].
+        let mask_rs = conn.query(
+            "select sum(case when (m & 1::ubigint) <> 0 then 1 else 0 end)::bigint, sum(case when (m & 2::ubigint) <> 0 then 1 else 0 end)::bigint, sum(case when m = 0::ubigint then 1 else 0 end)::bigint from (select otel_token_mask('[[\"ok\",\"short\"],[\"checkout\",\"exceeding\"]]', txt, vparts) as m from stress_rows)"
+        )?
+        defer ResultSet.destroy(move mask_rs)
+        assert mask_rs.get_i64(0, 0) == 10_752i64
+        assert mask_rs.get_i64(1, 0) == 12_288i64
+        assert mask_rs.get_i64(2, 0) == 1_536i64
+
+        // 2. otel_native_object_field + otel_native_text + otel_home_value_text + otel_metric_sort_info
+        // across all 24,576 rows under 4 threads.
+        let agg_rs = conn.query(
+            "with extracted as (select i, vparts, case when vparts is null then null else variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(vparts.metadata, vparts.value, 'tag'))))::struct(metadata blob, value blob) end as tag_parts, case when vparts is null then null else variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(vparts.metadata, vparts.value, 'k'))))::struct(metadata blob, value blob) end as k_parts from stress_rows) select sum(case when otel_native_text(tag_parts.metadata, tag_parts.value) = 'short' then 1 else 0 end)::bigint, sum(case when starts_with(otel_home_value_text(tag_parts.metadata, tag_parts.value), 'heap_variant_string_exceeding_twelve_bytes_') then 1 else 0 end)::bigint, sum(case when (otel_metric_sort_info(k_parts.metadata, k_parts.value)).kind = 'int64' then 1 else 0 end)::bigint, sum(case when tag_parts is null then 1 else 0 end)::bigint from extracted"
+        )?
+        defer ResultSet.destroy(move agg_rs)
+        assert agg_rs.get_i64(0, 0) == 10_752i64
+        assert agg_rs.get_i64(1, 0) == 12_288i64
+        assert agg_rs.get_i64(2, 0) == 23_040i64
+        assert agg_rs.get_i64(3, 0) == 1_536i64
     }
 }

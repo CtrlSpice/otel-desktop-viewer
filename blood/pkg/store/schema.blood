@@ -217,21 +217,23 @@ priv fn apply_pure_columnar_macros(
 priv fn lock_down_external_access(
     conn: duckdb_sys.Connection
 ) needs { duckdb_sys.DuckDb } fails { Error } {
-    let rs = conn_query(conn, "select current_setting('enable_external_access')::boolean")?
-    let enabled = try {
+    let rs = conn_query(conn, "select current_setting('lock_configuration')::boolean")?
+    let locked = try {
         if rs.row_count() == 0 {
-            fail Error { message: "failed to read DuckDB enable_external_access setting" }
+            fail Error { message: "failed to read DuckDB lock_configuration setting" }
         }
         rs.get_bool(0, 0)
     }
     duckdb_sys.ResultSet.destroy(move rs)
-    let is_enabled = match enabled {
+    let is_locked = match locked {
         .Err(e) => fail e
         .Ok(v) => v
     }
-    if is_enabled {
+    if !is_locked {
+        conn_exec(conn, "set global variant_minimum_shredding_size = 0")?
         conn_exec(conn, "set allow_community_extensions = false")?
         conn_exec(conn, "set autoinstall_known_extensions = false")?
         conn_exec(conn, "set enable_external_access = false")?
+        conn_exec(conn, "set lock_configuration = true")?
     }
 }

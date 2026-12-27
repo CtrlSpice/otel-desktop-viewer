@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(duckdb_result) == 48, "duckdb_result ABI size mismatch");
+_Static_assert(sizeof(duckdb_string_t) == 16, "duckdb_string_t ABI size mismatch");
+_Static_assert(sizeof(duckdb_hugeint) == 16, "duckdb_hugeint ABI size mismatch");
+_Static_assert(sizeof(duckdb_list_entry) == 16, "duckdb_list_entry ABI size mismatch");
+
 extern int32_t duckdb_register_static_extensions(void);
 
 static pthread_once_t g_ext_once = PTHREAD_ONCE_INIT;
@@ -197,6 +202,141 @@ uint64_t duckdb_shim_vec_copy_string(duckdb_vector vec, idx_t row, uint8_t *out,
         memcpy(out, sptr, copy);
     }
     return (uint64_t)slen;
+}
+
+// ============================================================================
+// Zero-copy duckdb_string_t byte views for vectorized Blood @c_fn UDFs
+// ============================================================================
+
+static inline const uint8_t *shim_string_view(const void *vec_data, uint64_t row, size_t *out_len) {
+    if (vec_data == NULL) {
+        *out_len = 0;
+        return NULL;
+    }
+    const duckdb_string_t *strs = (const duckdb_string_t *)vec_data;
+    uint32_t slen = duckdb_string_t_length(strs[row]);
+    if (slen == 0) {
+        *out_len = 0;
+        return NULL;
+    }
+    const char *sptr = duckdb_string_t_data((duckdb_string_t *)&strs[row]);
+    if (sptr == NULL) {
+        *out_len = 0;
+        return NULL;
+    }
+    *out_len = (size_t)slen;
+    return (const uint8_t *)sptr;
+}
+
+uint64_t duckdb_shim_string_len(const void *vec_data, uint64_t row) {
+    size_t len = 0;
+    (void)shim_string_view(vec_data, row, &len);
+    return (uint64_t)len;
+}
+
+bool duckdb_shim_string_eq_bytes(const void *vec_data, uint64_t row,
+                                 const uint8_t *other, size_t other_len) {
+    size_t len = 0;
+    const uint8_t *ptr = shim_string_view(vec_data, row, &len);
+    if (len != other_len) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    return other != NULL && memcmp(ptr, other, len) == 0;
+}
+
+uint64_t duckdb_shim_string_copy(const void *vec_data, uint64_t row,
+                                 uint8_t *out, size_t cap) {
+    size_t len = 0;
+    const uint8_t *ptr = shim_string_view(vec_data, row, &len);
+    if (out != NULL && cap > 0 && ptr != NULL && len > 0) {
+        size_t copy = len < cap ? len : cap;
+        memcpy(out, ptr, copy);
+    }
+    return (uint64_t)len;
+}
+
+int32_t duckdb_shim_udf_row_str2(
+    duckdb_function_info info, duckdb_vector output,
+    const void *v0_data, const void *v1_data, uint64_t row,
+    duckdb_shim_row_str2_cb cb) {
+    size_t n0 = 0;
+    size_t n1 = 0;
+    const uint8_t *s0 = shim_string_view(v0_data, row, &n0);
+    const uint8_t *s1 = shim_string_view(v1_data, row, &n1);
+    return cb(info, output, row, s0, n0, s1, n1);
+}
+
+int32_t duckdb_shim_udf_row_str3(
+    duckdb_function_info info, duckdb_vector output,
+    const void *v0_data, const void *v1_data, const void *v2_data,
+    uint64_t row, duckdb_shim_row_str3_cb cb) {
+    size_t n0 = 0;
+    size_t n1 = 0;
+    size_t n2 = 0;
+    const uint8_t *s0 = shim_string_view(v0_data, row, &n0);
+    const uint8_t *s1 = shim_string_view(v1_data, row, &n1);
+    const uint8_t *s2 = shim_string_view(v2_data, row, &n2);
+    return cb(info, output, row, s0, n0, s1, n1, s2, n2);
+}
+
+int32_t duckdb_shim_udf_sort_info_row(
+    duckdb_function_info info, duckdb_vector output,
+    duckdb_vector label_vec, duckdb_vector sig_vec,
+    duckdb_vector kind_vec, duckdb_vector num_vec,
+    const void *meta_data, const void *val_data, uint64_t row,
+    duckdb_shim_sort_info_row_cb cb) {
+    size_t mn = 0;
+    size_t vn = 0;
+    const uint8_t *mp = shim_string_view(meta_data, row, &mn);
+    const uint8_t *vp = shim_string_view(val_data, row, &vn);
+    return cb(info, output, label_vec, sig_vec, kind_vec, num_vec, row, mp, mn, vp, vn);
+}
+
+void duckdb_shim_udf_token_match_text(
+    const uint8_t *word_bytes, size_t word_bytes_len,
+    const uint64_t *word_ends, size_t word_ends_len,
+    uint64_t all_word_mask, uint8_t wide,
+    duckdb_shim_token_match_io *io,
+    uint8_t *wide_hits, size_t wide_hits_len,
+    const void *fields_data, uint64_t row,
+    duckdb_shim_token_text_cb cb) {
+    size_t fn = 0;
+    const uint8_t *fp = shim_string_view(fields_data, row, &fn);
+    if (fn == 0) {
+        return;
+    }
+    cb(word_bytes_len == 0 ? NULL : word_bytes, word_bytes_len,
+       word_ends_len == 0 ? NULL : word_ends, word_ends_len,
+       all_word_mask, wide, io,
+       wide_hits_len == 0 ? NULL : wide_hits, wide_hits_len,
+       fp, fn);
+}
+
+int32_t duckdb_shim_udf_token_match_variant(
+    duckdb_function_info info,
+    const uint8_t *word_bytes, size_t word_bytes_len,
+    const uint64_t *word_ends, size_t word_ends_len,
+    uint64_t all_word_mask, uint8_t wide,
+    duckdb_shim_token_match_io *io,
+    uint8_t *wide_hits, size_t wide_hits_len,
+    const void *meta_data, const void *val_data, uint64_t row,
+    duckdb_shim_token_variant_cb cb) {
+    size_t mn = 0;
+    size_t vn = 0;
+    const uint8_t *mp = shim_string_view(meta_data, row, &mn);
+    const uint8_t *vp = shim_string_view(val_data, row, &vn);
+    if (mn == 0 && vn == 0) {
+        return 0;
+    }
+    return cb(info,
+              word_bytes_len == 0 ? NULL : word_bytes, word_bytes_len,
+              word_ends_len == 0 ? NULL : word_ends, word_ends_len,
+              all_word_mask, wide, io,
+              wide_hits_len == 0 ? NULL : wide_hits, wide_hits_len,
+              mp, mn, vp, vn);
 }
 
 // ============================================================================

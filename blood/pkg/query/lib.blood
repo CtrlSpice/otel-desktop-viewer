@@ -16,8 +16,11 @@ priv fn acquire_lease_shared(
 ///
 /// Every query atomically acquires a linear `session.ReadLease`, converts it into a
 /// lifetime-coupled `session.LeasedReadHandle` (guaranteeing DuckDB disconnect BEFORE
-/// `ReadLease.release`), executes pure columnar SQL (zero `to_json` in SQL), and reduces
+/// `ReadLease.release`), executes multi-statement signal queries inside a single
+/// `BEGIN TRANSACTION READ ONLY` MVCC snapshot (zero `to_json` in SQL), and reduces
 /// traces/logs/metrics through `pkg/signals` and `pkg/metrics_math`.
+// Blood v0.0.23 requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
+// which linear structs (`session.Coordinator`) only satisfy through `Shared<Mutex<...>>`.
 pub layer Engine.Live(
     coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
 ): Engine needs { duckdb_sys.DuckDb, metrics_math.TimeZone } {
@@ -48,6 +51,8 @@ pub layer Engine.Live(
         }
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_discover_telemetry(conn, ep, gen, ver, rej, req)?
     }
 
@@ -57,6 +62,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_search_traces(conn, ep, gen, req)?
     }
 
@@ -66,6 +73,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_get_trace(conn, ep, gen, req)?
     }
 
@@ -75,6 +84,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_search_logs(conn, ep, gen, req)?
     }
 
@@ -84,6 +95,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_get_log(conn, ep, gen, log_id)?
     }
 
@@ -93,6 +106,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_search_metrics(conn, ep, gen, req)?
     }
 
@@ -102,6 +117,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_get_metric(conn, ep, gen, req)?
     }
 
@@ -111,6 +128,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_search_evals(conn, ep, gen, req)?
     }
 
@@ -120,6 +139,8 @@ pub layer Engine.Live(
         let gen = lease.commit_gen()
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
         defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
         live_get_eval(conn, ep, gen, req)?
     }
 

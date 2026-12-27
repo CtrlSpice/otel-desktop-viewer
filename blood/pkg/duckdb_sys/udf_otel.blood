@@ -26,6 +26,88 @@ priv fn f64_ptr_read(data: std.ffi.MutPtr<u8>, row: u64) -> f64 needs { std.Unsa
 // 1. otel_token_mask(spec VARCHAR, fields VARCHAR, VARIADIC parts STRUCT(metadata BLOB, value BLOB)) -> UBIGINT
 // ----------------------------------------------------------------------------
 
+@c_fn("duckdb_blood_udf_token_match_text_row")
+priv fn udf_token_match_text_row(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: u8
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    data: [u8]
+) {
+    let tok_buf: [u8; 256] = [0u8; 256]
+    tms_match_text_bytes_raw(
+        word_bytes
+        word_ends
+        all_word_mask
+        wide != 0u8
+        mut io
+        mut wide_hits
+        mut tok_buf
+        data
+    )
+}
+
+@c_fn("duckdb_blood_udf_token_match_variant_row")
+priv fn udf_token_match_variant_row(
+    info: RawFuncInfo
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: u8
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    meta: [u8]
+    val: [u8]
+) -> i32 {
+    provide { RawDuckDb } {
+        let vm = match parse_variant_meta(meta) {
+            .Ok(m) => m
+            .Err(e) => {
+                set_udf_error(info, e)
+                return 1i32
+            }
+        }
+        let tok_buf: [u8; 256] = [0u8; 256]
+        match tms_match_variant_at_raw(
+            word_bytes
+            word_ends
+            all_word_mask
+            wide != 0u8
+            mut io
+            mut wide_hits
+            mut tok_buf
+            meta
+            vm
+            val
+            0u64
+            false
+            0u64
+        ) {
+            .Ok(_) => 0i32
+            .Err(e) => {
+                set_udf_error(info, e)
+                1i32
+            }
+        }
+    }
+}
+
+priv fn copy_spec_into(
+    spec_data: std.ffi.MutPtr<u8>
+    row: u64
+    spec_len: u64
+    mut dst: Vec<u8>
+) needs { RawDuckDb } {
+    dst.clear()
+    if spec_len == 0u64 {
+        return
+    }
+    dst = Vec.filled<u8>(spec_len, 0u8)
+    let _ = RawDuckDb.string_copy(spec_data, row, mut dst.items.slice_mut(0u64, spec_len))
+}
+
 @c_fn("duckdb_blood_udf_token_mask")
 priv fn udf_token_mask(info: RawFuncInfo, input: RawChunk, output: RawVector) {
     provide { RawDuckDb, std.Unsafe } {
@@ -56,21 +138,20 @@ priv fn udf_token_mask(info: RawFuncInfo, input: RawChunk, output: RawVector) {
         let fields_data_opt = RawDuckDb.vector_get_data(fields_vec)
 
         // Chunk-local spec cache (lock-free & race-free across DuckDB worker threads).
+        // Only copied on cache miss (typically once per 2,048-row DataChunk).
         let cached_spec: Vec<u8> = []
         let has_cached: bool = false
         let cached_ct: CompiledTerms = CompiledTerms {
-            words: []
+            word_bytes: []
+            word_ends: []
             all_word_mask: 0u64
             terms: []
             wide: false
             empty: true
         }
-
-        let spec_buf: Vec<u8> = []
-        let fields_buf: Vec<u8> = []
-        let meta_buf: Vec<u8> = []
-        let val_buf: Vec<u8> = []
         let st: TermMatchState = term_match_state_new()
+        let text_cb = RawDuckDb.udf_token_match_text_row_fn()
+        let var_cb = RawDuckDb.udf_token_match_variant_row_fn()
 
         for r in 0..row_count {
             if !vec_row_valid(spec_vec, r) {
@@ -78,23 +159,24 @@ priv fn udf_token_mask(info: RawFuncInfo, input: RawChunk, output: RawVector) {
                 continue
             }
             let .Some(spec_data) = spec_data_opt else {
+                set_udf_error(info, "otel_token_mask: missing spec vector data")
+                return
+            }
+            let spec_len: u64 = RawDuckDb.string_len(spec_data, r)
+            if spec_len == 0u64 {
                 u64_ptr_write(out_data, r, 0u64)
                 continue
             }
-            read_duckdb_string_into(spec_data, r, mut spec_buf)
-            if spec_buf.is_empty() {
-                u64_ptr_write(out_data, r, 0u64)
-                continue
-            }
-            if !has_cached || !bytes_eq(cached_spec.view_of(), spec_buf.view_of()) {
-                match compile_token_spec(spec_buf.view_of()) {
+            if !has_cached || !RawDuckDb.string_eq_bytes(spec_data, r, cached_spec.view_of()) {
+                copy_spec_into(spec_data, r, spec_len, mut cached_spec)
+                match compile_token_spec(cached_spec.view_of()) {
                     .Ok(ct) => {
-                        cached_spec.clear()
-                        cached_spec.push_bytes(spec_buf.view_of())
                         cached_ct = move ct
                         has_cached = true
                     }
                     .Err(e) => {
+                        has_cached = false
+                        cached_spec.clear()
                         set_udf_error(info, e)
                         return
                     }
@@ -106,58 +188,67 @@ priv fn udf_token_mask(info: RawFuncInfo, input: RawChunk, output: RawVector) {
             }
 
             tms_reset(mut st, cached_ct)
+            let wide_u8: u8 = if cached_ct.wide { 1u8 } else { 0u8 }
+            let wide_len: u64 = st.wide_hits.len()
+
             if vec_row_valid(fields_vec, r) {
-                if fields_data_opt is .Some(fields_data) {
-                    read_duckdb_string_into(fields_data, r, mut fields_buf)
-                    if !fields_buf.is_empty() {
-                        tms_match_text_bytes(mut st, cached_ct, fields_buf.view_of())
-                    }
+                let .Some(fields_data) = fields_data_opt else {
+                    set_udf_error(info, "otel_token_mask: missing fields vector data")
+                    return
                 }
+                RawDuckDb.udf_token_match_text(
+                    cached_ct.word_bytes.view_of()
+                    cached_ct.word_ends.view_of()
+                    cached_ct.all_word_mask
+                    wide_u8
+                    mut st.io
+                    mut st.wide_hits.items.slice_mut(0u64, wide_len)
+                    fields_data
+                    r
+                    text_cb
+                )
             }
 
             let c: u64 = 2u64
-            while c < col_count && st.rem > 0u64 {
+            while c < col_count && st.io.rem > 0u64 {
                 if RawDuckDb.data_chunk_get_vector(input, c) is .Some(struct_vec) {
                     if vec_row_valid(struct_vec, r) {
-                        meta_buf.clear()
-                        val_buf.clear()
+                        let mdata_opt: Option<std.ffi.MutPtr<u8>> = .None
+                        let vdata_opt: Option<std.ffi.MutPtr<u8>> = .None
                         if RawDuckDb.struct_vector_get_child(struct_vec, 0u64) is .Some(meta_vec) {
                             if vec_row_valid(meta_vec, r) {
-                                if RawDuckDb.vector_get_data(meta_vec) is .Some(mdata) {
-                                    read_duckdb_string_into(mdata, r, mut meta_buf)
+                                let .Some(mdata) = RawDuckDb.vector_get_data(meta_vec) else {
+                                    set_udf_error(info, "otel_token_mask: missing variant metadata vector data")
+                                    return
                                 }
+                                mdata_opt = .Some(mdata)
                             }
                         }
                         if RawDuckDb.struct_vector_get_child(struct_vec, 1u64) is .Some(val_vec) {
                             if vec_row_valid(val_vec, r) {
-                                if RawDuckDb.vector_get_data(val_vec) is .Some(vdata) {
-                                    read_duckdb_string_into(vdata, r, mut val_buf)
+                                let .Some(vdata) = RawDuckDb.vector_get_data(val_vec) else {
+                                    set_udf_error(info, "otel_token_mask: missing variant value vector data")
+                                    return
                                 }
+                                vdata_opt = .Some(vdata)
                             }
                         }
-                        if !meta_buf.is_empty() || !val_buf.is_empty() {
-                            let vm = match parse_variant_meta(meta_buf.view_of()) {
-                                .Ok(m) => m
-                                .Err(e) => {
-                                    set_udf_error(info, e)
-                                    return
-                                }
-                            }
-                            match tms_match_variant_at(
-                                mut st
-                                cached_ct
-                                meta_buf.view_of()
-                                vm
-                                val_buf.view_of()
-                                0u64
-                                false
-                                0u64
-                            ) {
-                                .Ok(_) => {}
-                                .Err(e) => {
-                                    set_udf_error(info, e)
-                                    return
-                                }
+                        if mdata_opt.is_some() || vdata_opt.is_some() {
+                            let rc: i32 = RawDuckDb.udf_token_match_variant(
+                                info
+                                cached_ct.word_bytes.view_of()
+                                cached_ct.word_ends.view_of()
+                                cached_ct.all_word_mask
+                                wide_u8
+                                mut st.io
+                                mut st.wide_hits.items.slice_mut(0u64, wide_len)
+                                mdata_opt
+                                vdata_opt
+                                r
+                                var_cb
+                            )
+                            if rc != 0i32 {
+                                return
                             }
                         }
                     }
@@ -193,8 +284,8 @@ priv fn udf_go_float_text(info: RawFuncInfo, input: RawChunk, output: RawVector)
                 continue
             }
             let .Some(in_data) = in_data_opt else {
-                vec_set_row_invalid(output, r)
-                continue
+                set_udf_error(info, "otel_go_float_text: missing input vector data")
+                return
             }
             let x: f64 = f64_ptr_read(in_data, r)
             out_str.clear()
@@ -209,9 +300,32 @@ priv fn udf_go_float_text(info: RawFuncInfo, input: RawChunk, output: RawVector)
 // 3. otel_native_text(metadata BLOB, value BLOB) -> VARCHAR
 // ----------------------------------------------------------------------------
 
+@c_fn("duckdb_blood_udf_native_text_row")
+priv fn udf_native_text_row(
+    info: RawFuncInfo
+    output: RawVector
+    row: u64
+    meta: [u8]
+    val: [u8]
+) -> i32 {
+    provide { RawDuckDb } {
+        match variant_native_text(meta, val) {
+            .Ok(text) => {
+                assign_vec_str(output, row, text)
+                vec_set_row_valid(output, row)
+                0i32
+            }
+            .Err(e) => {
+                set_udf_error(info, e)
+                1i32
+            }
+        }
+    }
+}
+
 @c_fn("duckdb_blood_udf_native_text")
 priv fn udf_native_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
-    provide { RawDuckDb, std.Unsafe } {
+    provide { RawDuckDb } {
         let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
         if row_count == 0u64 {
             return
@@ -226,8 +340,7 @@ priv fn udf_native_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
         }
         let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
         let val_data_opt = RawDuckDb.vector_get_data(val_vec)
-        let meta_buf: Vec<u8> = []
-        let val_buf: Vec<u8> = []
+        let row_cb = RawDuckDb.udf_native_text_row_fn()
 
         for r in 0..row_count {
             if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
@@ -235,20 +348,11 @@ priv fn udf_native_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
                 continue
             }
             let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
-                vec_set_row_invalid(output, r)
-                continue
+                set_udf_error(info, "otel_native_text: missing input vector data")
+                return
             }
-            read_duckdb_string_into(mdata, r, mut meta_buf)
-            read_duckdb_string_into(vdata, r, mut val_buf)
-            match variant_native_text(meta_buf.view_of(), val_buf.view_of()) {
-                .Ok(text) => {
-                    assign_vec_str(output, r, text)
-                    vec_set_row_valid(output, r)
-                }
-                .Err(e) => {
-                    set_udf_error(info, e)
-                    return
-                }
+            if RawDuckDb.udf_row_str2(info, output, mdata, vdata, r, row_cb) != 0i32 {
+                return
             }
         }
     }
@@ -258,9 +362,33 @@ priv fn udf_native_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
 // 4. otel_native_object_field(metadata BLOB, value BLOB, key VARCHAR) -> BLOB
 // ----------------------------------------------------------------------------
 
+@c_fn("duckdb_blood_udf_native_object_field_row")
+priv fn udf_native_object_field_row(
+    info: RawFuncInfo
+    output: RawVector
+    row: u64
+    meta: [u8]
+    val: [u8]
+    key: [u8]
+) -> i32 {
+    provide { RawDuckDb } {
+        match variant_object_field(meta, val, key) {
+            .Ok(child_bytes) => {
+                assign_vec_bytes(output, row, child_bytes.view_of())
+                vec_set_row_valid(output, row)
+                0i32
+            }
+            .Err(e) => {
+                set_udf_error(info, e)
+                1i32
+            }
+        }
+    }
+}
+
 @c_fn("duckdb_blood_udf_native_object_field")
 priv fn udf_native_object_field(info: RawFuncInfo, input: RawChunk, output: RawVector) {
-    provide { RawDuckDb, std.Unsafe } {
+    provide { RawDuckDb } {
         let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
         if row_count == 0u64 {
             return
@@ -280,9 +408,7 @@ priv fn udf_native_object_field(info: RawFuncInfo, input: RawChunk, output: RawV
         let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
         let val_data_opt = RawDuckDb.vector_get_data(val_vec)
         let key_data_opt = RawDuckDb.vector_get_data(key_vec)
-        let meta_buf: Vec<u8> = []
-        let val_buf: Vec<u8> = []
-        let key_buf: Vec<u8> = []
+        let row_cb = RawDuckDb.udf_native_object_field_row_fn()
 
         for r in 0..row_count {
             if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) || !vec_row_valid(key_vec, r) {
@@ -290,21 +416,11 @@ priv fn udf_native_object_field(info: RawFuncInfo, input: RawChunk, output: RawV
                 continue
             }
             let (.Some(mdata), .Some(vdata), .Some(kdata)) = (meta_data_opt, val_data_opt, key_data_opt) else {
-                vec_set_row_invalid(output, r)
-                continue
+                set_udf_error(info, "otel_native_object_field: missing input vector data")
+                return
             }
-            read_duckdb_string_into(mdata, r, mut meta_buf)
-            read_duckdb_string_into(vdata, r, mut val_buf)
-            read_duckdb_string_into(kdata, r, mut key_buf)
-            match variant_object_field(meta_buf.view_of(), val_buf.view_of(), key_buf.view_of()) {
-                .Ok(child_bytes) => {
-                    assign_vec_bytes(output, r, child_bytes.view_of())
-                    vec_set_row_valid(output, r)
-                }
-                .Err(e) => {
-                    set_udf_error(info, e)
-                    return
-                }
+            if RawDuckDb.udf_row_str3(info, output, mdata, vdata, kdata, r, row_cb) != 0i32 {
+                return
             }
         }
     }
@@ -314,9 +430,32 @@ priv fn udf_native_object_field(info: RawFuncInfo, input: RawChunk, output: RawV
 // 5. otel_home_value_text(metadata BLOB, value BLOB) -> VARCHAR
 // ----------------------------------------------------------------------------
 
+@c_fn("duckdb_blood_udf_home_value_text_row")
+priv fn udf_home_value_text_row(
+    info: RawFuncInfo
+    output: RawVector
+    row: u64
+    meta: [u8]
+    val: [u8]
+) -> i32 {
+    provide { RawDuckDb } {
+        match variant_home_value_text(meta, val) {
+            .Ok(text) => {
+                assign_vec_str(output, row, text)
+                vec_set_row_valid(output, row)
+                0i32
+            }
+            .Err(e) => {
+                set_udf_error(info, e)
+                1i32
+            }
+        }
+    }
+}
+
 @c_fn("duckdb_blood_udf_home_value_text")
 priv fn udf_home_value_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
-    provide { RawDuckDb, std.Unsafe } {
+    provide { RawDuckDb } {
         let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
         if row_count == 0u64 {
             return
@@ -331,8 +470,7 @@ priv fn udf_home_value_text(info: RawFuncInfo, input: RawChunk, output: RawVecto
         }
         let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
         let val_data_opt = RawDuckDb.vector_get_data(val_vec)
-        let meta_buf: Vec<u8> = []
-        let val_buf: Vec<u8> = []
+        let row_cb = RawDuckDb.udf_home_value_text_row_fn()
 
         for r in 0..row_count {
             if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
@@ -340,20 +478,11 @@ priv fn udf_home_value_text(info: RawFuncInfo, input: RawChunk, output: RawVecto
                 continue
             }
             let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
-                vec_set_row_invalid(output, r)
-                continue
+                set_udf_error(info, "otel_home_value_text: missing input vector data")
+                return
             }
-            read_duckdb_string_into(mdata, r, mut meta_buf)
-            read_duckdb_string_into(vdata, r, mut val_buf)
-            match variant_home_value_text(meta_buf.view_of(), val_buf.view_of()) {
-                .Ok(text) => {
-                    assign_vec_str(output, r, text)
-                    vec_set_row_valid(output, r)
-                }
-                .Err(e) => {
-                    set_udf_error(info, e)
-                    return
-                }
+            if RawDuckDb.udf_row_str2(info, output, mdata, vdata, r, row_cb) != 0i32 {
+                return
             }
         }
     }
@@ -364,9 +493,50 @@ priv fn udf_home_value_text(info: RawFuncInfo, input: RawChunk, output: RawVecto
 //    -> STRUCT(label VARCHAR, signature VARCHAR, kind VARCHAR, numericKey BLOB)
 // ----------------------------------------------------------------------------
 
+@c_fn("duckdb_blood_udf_metric_sort_info_row")
+priv fn udf_metric_sort_info_row(
+    info: RawFuncInfo
+    output: RawVector
+    label_vec: RawVector
+    sig_vec: RawVector
+    kind_vec: RawVector
+    num_vec: RawVector
+    row: u64
+    meta: [u8]
+    val: [u8]
+) -> i32 {
+    provide { RawDuckDb } {
+        match variant_metric_sort_info(meta, val) {
+            .Ok(res) => {
+                vec_set_row_valid(output, row)
+                assign_vec_str(label_vec, row, res.label)
+                vec_set_row_valid(label_vec, row)
+                assign_vec_str(sig_vec, row, res.signature)
+                vec_set_row_valid(sig_vec, row)
+                assign_vec_str(kind_vec, row, res.kind)
+                vec_set_row_valid(kind_vec, row)
+                match res.numeric_key {
+                    .Some(key) => {
+                        assign_vec_bytes(num_vec, row, key.view_of())
+                        vec_set_row_valid(num_vec, row)
+                    }
+                    .None => {
+                        vec_set_row_invalid(num_vec, row)
+                    }
+                }
+                0i32
+            }
+            .Err(e) => {
+                set_udf_error(info, e)
+                1i32
+            }
+        }
+    }
+}
+
 @c_fn("duckdb_blood_udf_metric_sort_info")
 priv fn udf_metric_sort_info(info: RawFuncInfo, input: RawChunk, output: RawVector) {
-    provide { RawDuckDb, std.Unsafe } {
+    provide { RawDuckDb } {
         let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
         if row_count == 0u64 {
             return
@@ -398,8 +568,7 @@ priv fn udf_metric_sort_info(info: RawFuncInfo, input: RawChunk, output: RawVect
 
         let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
         let val_data_opt = RawDuckDb.vector_get_data(val_vec)
-        let meta_buf: Vec<u8> = []
-        let val_buf: Vec<u8> = []
+        let row_cb = RawDuckDb.udf_metric_sort_info_row_fn()
 
         for r in 0..row_count {
             if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
@@ -411,34 +580,22 @@ priv fn udf_metric_sort_info(info: RawFuncInfo, input: RawChunk, output: RawVect
                 continue
             }
             let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
-                vec_set_row_invalid(output, r)
-                continue
+                set_udf_error(info, "otel_metric_sort_info: missing input vector data")
+                return
             }
-            read_duckdb_string_into(mdata, r, mut meta_buf)
-            read_duckdb_string_into(vdata, r, mut val_buf)
-            match variant_metric_sort_info(meta_buf.view_of(), val_buf.view_of()) {
-                .Ok(res) => {
-                    vec_set_row_valid(output, r)
-                    assign_vec_str(label_vec, r, res.label)
-                    vec_set_row_valid(label_vec, r)
-                    assign_vec_str(sig_vec, r, res.signature)
-                    vec_set_row_valid(sig_vec, r)
-                    assign_vec_str(kind_vec, r, res.kind)
-                    vec_set_row_valid(kind_vec, r)
-                    match res.numeric_key {
-                        .Some(key) => {
-                            assign_vec_bytes(num_vec, r, key.view_of())
-                            vec_set_row_valid(num_vec, r)
-                        }
-                        .None => {
-                            vec_set_row_invalid(num_vec, r)
-                        }
-                    }
-                }
-                .Err(e) => {
-                    set_udf_error(info, e)
-                    return
-                }
+            if RawDuckDb.udf_sort_info_row(
+                info
+                output
+                label_vec
+                sig_vec
+                kind_vec
+                num_vec
+                mdata
+                vdata
+                r
+                row_cb
+            ) != 0i32 {
+                return
             }
         }
     }

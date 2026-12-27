@@ -1784,11 +1784,18 @@ priv struct CompiledTerm {
 }
 
 priv struct CompiledTerms {
-    words: Vec<Vec<u8>>
+    word_bytes: Vec<u8>
+    word_ends: Vec<u64>
     all_word_mask: u64
     terms: Vec<CompiledTerm>
     wide: bool
     empty: bool
+}
+
+priv fn word_slice_at(word_bytes: [u8], word_ends: [u64], idx: u64) -> [u8] from { word_bytes } {
+    let start: u64 = if idx == 0u64 { 0u64 } else { word_ends[idx - 1u64] }
+    let end: u64 = word_ends[idx]
+    word_bytes[start..end]
 }
 
 priv fn skip_json_ws(src: [u8], pos: u64) -> u64 {
@@ -1919,7 +1926,7 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
         if tail != spec.len {
             return .Err("otel_token_mask invalid spec: trailing tokens after null")
         }
-        return .Ok(CompiledTerms { words: [], all_word_mask: 0u64, terms: [], wide: false, empty: true })
+        return .Ok(CompiledTerms { word_bytes: [], word_ends: [], all_word_mask: 0u64, terms: [], wide: false, empty: true })
     }
     if i >= spec.len || spec[i] != '[' {
         return .Err("otel_token_mask invalid spec: expected '['")
@@ -1993,7 +2000,8 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
     }
 
     let limit: u64 = if raw_terms.len() < MAX_MASK_TERMS { raw_terms.len() } else { MAX_MASK_TERMS }
-    let words: Vec<Vec<u8>> = []
+    let word_bytes: Vec<u8> = []
+    let word_ends: Vec<u64> = []
     let terms: Vec<CompiledTerm> = Vec.with_capacity<CompiledTerm>(limit)
     let has_active: bool = false
 
@@ -2019,8 +2027,9 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
         for wi in 0..tw.len() {
             let w: Vec<u8> = tw.items.get(wi).clone()
             let found_w: Option<u64> = .None
-            for existing in 0..words.len() {
-                if bytes_eq(words.items.get(existing).view_of(), w.view_of()) {
+            for existing in 0..word_ends.len() {
+                let ew: [u8] = word_slice_at(word_bytes.view_of(), word_ends.view_of(), existing)
+                if bytes_eq(ew, w.view_of()) {
                     found_w = .Some(existing)
                     break
                 }
@@ -2028,8 +2037,9 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
             let idx: u64 = match found_w {
                 .Some(k) => k
                 .None => {
-                    let next_idx: u64 = words.len()
-                    words.push(move w)
+                    let next_idx: u64 = word_ends.len()
+                    word_bytes.push_bytes(w.view_of())
+                    word_ends.push(word_bytes.len())
                     next_idx
                 }
             }
@@ -2038,17 +2048,18 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
         terms.push(CompiledTerm { word_bits: 0u64, word_idxs: move idxs, empty: false })
     }
 
-    if !has_active || words.is_empty() {
-        return .Ok(CompiledTerms { words: [], all_word_mask: 0u64, terms: move terms, wide: false, empty: true })
+    if !has_active || word_ends.is_empty() {
+        return .Ok(CompiledTerms { word_bytes: [], word_ends: [], all_word_mask: 0u64, terms: move terms, wide: false, empty: true })
     }
 
-    let wide: bool = words.len() > 64u64
+    let word_count: u64 = word_ends.len()
+    let wide: bool = word_count > 64u64
     let all_word_mask: u64 = 0u64
     if !wide {
-        all_word_mask = if words.len() == 64u64 {
+        all_word_mask = if word_count == 64u64 {
             std.u64.MAX
         } else {
-            (1u64 << words.len()) - 1u64
+            (1u64 << word_count) - 1u64
         }
         for ti in 0..terms.len() {
             let ct: CompiledTerm = terms.items.get(ti).clone()
@@ -2064,7 +2075,8 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
     }
 
     .Ok(CompiledTerms {
-        words: move words
+        word_bytes: move word_bytes
+        word_ends: move word_ends
         all_word_mask
         terms: move terms
         wide
@@ -2073,32 +2085,29 @@ priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
 }
 
 priv struct TermMatchState {
-    matched: u64
-    wide_hits: Vec<bool>
-    rem: u64
-    tok_buf: [u8; 256]
+    io: TokenMatchIO
+    wide_hits: Vec<u8>
 }
 
 priv fn term_match_state_new() -> TermMatchState {
     TermMatchState {
-        matched: 0u64
+        io: TokenMatchIO { matched: 0u64, rem: 0u64 }
         wide_hits: []
-        rem: 0u64
-        tok_buf: [0u8; 256]
     }
 }
 
 priv fn tms_reset(mut s: TermMatchState, ct: CompiledTerms) {
-    s.matched = 0u64
+    s.io.matched = 0u64
     if ct.empty {
-        s.rem = 0u64
+        s.io.rem = 0u64
         return
     }
-    s.rem = ct.words.len()
+    let word_count: u64 = ct.word_ends.len()
+    s.io.rem = word_count
     if ct.wide {
         s.wide_hits.clear()
-        for _ in 0..ct.words.len() {
-            s.wide_hits.push(false)
+        for _ in 0..word_count {
+            s.wide_hits.push(0u8)
         }
     }
 }
@@ -2111,7 +2120,7 @@ priv fn tms_mask(s: TermMatchState, ct: CompiledTerms) -> u64 {
     if !ct.wide {
         for i in 0..ct.terms.len() {
             let term: CompiledTerm = ct.terms.items.get(i).clone()
-            if !term.empty && (s.matched & term.word_bits) == term.word_bits {
+            if !term.empty && (s.io.matched & term.word_bits) == term.word_bits {
                 out = out | (1u64 << i)
             }
         }
@@ -2124,7 +2133,7 @@ priv fn tms_mask(s: TermMatchState, ct: CompiledTerms) -> u64 {
         }
         let ok: bool = for k in 0..term.word_idxs.len() {
             let idx: u64 = term.word_idxs.items.get(k)
-            if idx >= s.wide_hits.len() || !s.wide_hits.items.get(idx) {
+            if idx >= s.wide_hits.len() || s.wide_hits.items.get(idx) == 0u8 {
                 break false
             }
         } else {
@@ -2137,61 +2146,89 @@ priv fn tms_mask(s: TermMatchState, ct: CompiledTerms) -> u64 {
     out
 }
 
-priv fn tms_match_token_bytes(mut s: TermMatchState, ct: CompiledTerms, tok: [u8]) {
-    if tok.len == 0u64 || s.rem == 0u64 {
+priv fn tms_match_token_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    tok: [u8]
+) {
+    if tok.len == 0u64 || io.rem == 0u64 {
         return
     }
-    if !ct.wide {
-        let rem_mask: u64 = ct.all_word_mask & (s.matched ^ std.u64.MAX)
+    if !wide {
+        let rem_mask: u64 = all_word_mask & (io.matched ^ std.u64.MAX)
         while rem_mask != 0u64 {
             let idx: u64 = std.u64.trailing_zeros(rem_mask)
             rem_mask = rem_mask & ((1u64 << idx) ^ std.u64.MAX)
-            let w: [u8] = ct.words.items.get(idx).view_of()
+            let w: [u8] = word_slice_at(word_bytes, word_ends, idx)
             let hit: bool = if w.len < 3u64 {
                 bytes_eq(tok, w)
             } else {
                 bytes_contains(tok, w)
             }
             if hit {
-                s.matched = s.matched | (1u64 << idx)
-                s.rem -= 1u64
+                io.matched = io.matched | (1u64 << idx)
+                io.rem -= 1u64
             }
         }
         return
     }
-    for idx in 0..ct.words.len() {
-        if s.wide_hits.items.get(idx) {
+    for idx in 0..word_ends.len {
+        if idx >= wide_hits.len || wide_hits[idx] != 0u8 {
             continue
         }
-        let w: [u8] = ct.words.items.get(idx).view_of()
+        let w: [u8] = word_slice_at(word_bytes, word_ends, idx)
         let hit: bool = if w.len < 3u64 {
             bytes_eq(tok, w)
         } else {
             bytes_contains(tok, w)
         }
         if hit {
-            s.wide_hits.items.set(idx, true)
-            s.rem -= 1u64
-            if s.rem == 0u64 {
+            wide_hits[idx] = 1u8
+            io.rem -= 1u64
+            if io.rem == 0u64 {
                 return
             }
         }
     }
 }
 
-priv fn tms_match_ascii_span(mut s: TermMatchState, ct: CompiledTerms, data: [u8], start: u64, end: u64) {
+priv fn tms_match_ascii_span_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+    start: u64
+    end: u64
+) {
     let raw_len: u64 = end - start
     let n: u64 = if raw_len > MAX_TOKEN_BYTES { MAX_TOKEN_BYTES } else { raw_len }
     for k in 0..n {
         let c: u8 = data[start + k]
-        s.tok_buf[k] = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        tok_buf[k] = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
     }
-    let slice: [u8] = s.tok_buf[0..n]
-    tms_match_token_bytes(mut s, ct, slice)
+    let slice: [u8] = tok_buf[0..n]
+    tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, slice)
 }
 
-priv fn tms_match_ascii_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u8]) {
-    if data.len == 0u64 || s.rem == 0u64 {
+priv fn tms_match_ascii_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+) {
+    if data.len == 0u64 || io.rem == 0u64 {
         return
     }
     let i: u64 = 0u64
@@ -2211,8 +2248,8 @@ priv fn tms_match_ascii_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u
             }
             i += 1u64
         }
-        tms_match_ascii_span(mut s, ct, data, start, i)
-        if s.rem == 0u64 {
+        tms_match_ascii_span_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data, start, i)
+        if io.rem == 0u64 {
             return
         }
         if has_punct {
@@ -2228,8 +2265,8 @@ priv fn tms_match_ascii_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u
                 while j < i && ascii_class_of(data[j]) == CLS_PLAIN {
                     j += 1u64
                 }
-                tms_match_ascii_span(mut s, ct, data, p_start, j)
-                if s.rem == 0u64 {
+                tms_match_ascii_span_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data, p_start, j)
+                if io.rem == 0u64 {
                     return
                 }
             }
@@ -2237,12 +2274,20 @@ priv fn tms_match_ascii_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u
     }
 }
 
-priv fn tms_match_utf8_text(mut s: TermMatchState, ct: CompiledTerms, text: str) {
+priv fn tms_match_utf8_text_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    text: str
+) {
     let lower: str = std.text.lower(text)
     let b: [u8] = lower
     let n: u64 = b.len
     let i: u64 = 0u64
-    while i < n && s.rem > 0u64 {
+    while i < n && io.rem > 0u64 {
         while i < n {
             let c: u8 = b[i]
             if c < 0x80u8 {
@@ -2288,14 +2333,14 @@ priv fn tms_match_utf8_text(mut s: TermMatchState, ct: CompiledTerms, text: str)
             i
         }
         if tok_end > start {
-            tms_match_token_bytes(mut s, ct, b[start..tok_end])
+            tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, b[start..tok_end])
         }
-        if s.rem == 0u64 {
+        if io.rem == 0u64 {
             return
         }
         if has_punct {
             let j: u64 = start
-            while j < i && s.rem > 0u64 {
+            while j < i && io.rem > 0u64 {
                 while j < i {
                     let c: u8 = b[j]
                     if c < 0x80u8 {
@@ -2336,9 +2381,9 @@ priv fn tms_match_utf8_text(mut s: TermMatchState, ct: CompiledTerms, text: str)
                     j
                 }
                 if p_end > p_start {
-                    tms_match_token_bytes(mut s, ct, b[p_start..p_end])
+                    tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, b[p_start..p_end])
                 }
-                if s.rem == 0u64 {
+                if io.rem == 0u64 {
                     return
                 }
             }
@@ -2346,8 +2391,17 @@ priv fn tms_match_utf8_text(mut s: TermMatchState, ct: CompiledTerms, text: str)
     }
 }
 
-priv fn tms_match_text_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u8]) {
-    if data.len == 0u64 || s.rem == 0u64 {
+priv fn tms_match_text_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+) {
+    if data.len == 0u64 || io.rem == 0u64 {
         return
     }
     let is_ascii: bool = for i in 0..data.len {
@@ -2358,21 +2412,26 @@ priv fn tms_match_text_bytes(mut s: TermMatchState, ct: CompiledTerms, data: [u8
         true
     }
     if is_ascii {
-        tms_match_ascii_bytes(mut s, ct, data)
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data)
         return
     }
     let text = std.text.from_utf8_slice(data) catch {
         std.Malformed { .. } => {
-            tms_match_ascii_bytes(mut s, ct, data)
+            tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data)
             return
         }
     }
-    tms_match_utf8_text(mut s, ct, text)
+    tms_match_utf8_text_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, text)
 }
 
-priv fn tms_match_variant_at(
-    mut s: TermMatchState
-    ct: CompiledTerms
+priv fn tms_match_variant_at_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
     meta: [u8]
     vm: VariantMeta
     val: [u8]
@@ -2380,7 +2439,7 @@ priv fn tms_match_variant_at(
     include_root: bool
     depth: u64
 ) -> Result<(), str> {
-    if s.rem == 0u64 {
+    if io.rem == 0u64 {
         return .Ok(())
     }
     if depth > VAR_MAX_DEPTH {
@@ -2397,7 +2456,7 @@ priv fn tms_match_variant_at(
         if 1u64 + slen > val.len - pos {
             return .Err("variant: truncated short string")
         }
-        tms_match_text_bytes(mut s, ct, val[(pos + 1u64)..(pos + 1u64 + slen)])
+        tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, val[(pos + 1u64)..(pos + 1u64 + slen)])
         return .Ok(())
     }
     if basic == VAR_BASIC_ARRAY {
@@ -2406,14 +2465,14 @@ priv fn tms_match_variant_at(
             .Err(e) => return .Err(e)
         }
         for i in 0..arr.num_elements {
-            if s.rem == 0u64 {
+            if io.rem == 0u64 {
                 break
             }
             let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
                 .Ok(v) => v
                 .Err(e) => return .Err(e)
             }
-            match tms_match_variant_at(mut s, ct, meta, vm, val, arr.data_start + off, true, depth + 1u64) {
+            match tms_match_variant_at_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, meta, vm, val, arr.data_start + off, true, depth + 1u64) {
                 .Ok(_) => {}
                 .Err(e) => return .Err(e)
             }
@@ -2426,7 +2485,7 @@ priv fn tms_match_variant_at(
             .Err(e) => return .Err(e)
         }
         for i in 0..obj.num_elements {
-            if s.rem == 0u64 {
+            if io.rem == 0u64 {
                 break
             }
             let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
@@ -2438,8 +2497,8 @@ priv fn tms_match_variant_at(
                 .Err(e) => return .Err(e)
             }
             if key.len > 0u64 {
-                tms_match_text_bytes(mut s, ct, key)
-                if s.rem == 0u64 {
+                tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, key)
+                if io.rem == 0u64 {
                     break
                 }
             }
@@ -2447,7 +2506,7 @@ priv fn tms_match_variant_at(
                 .Ok(v) => v
                 .Err(e) => return .Err(e)
             }
-            match tms_match_variant_at(mut s, ct, meta, vm, val, obj.data_start + off, true, depth + 1u64) {
+            match tms_match_variant_at_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, meta, vm, val, obj.data_start + off, true, depth + 1u64) {
                 .Ok(_) => {}
                 .Err(e) => return .Err(e)
             }
@@ -2457,18 +2516,18 @@ priv fn tms_match_variant_at(
     if vh == VAR_PRIM_NULL {
         if include_root {
             let null_bytes: [u8] = "null"
-            tms_match_token_bytes(mut s, ct, null_bytes)
+            tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, null_bytes)
         }
         return .Ok(())
     }
     if vh == VAR_PRIM_TRUE {
         let t_bytes: [u8] = "true"
-        tms_match_token_bytes(mut s, ct, t_bytes)
+        tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, t_bytes)
         return .Ok(())
     }
     if vh == VAR_PRIM_FALSE {
         let f_bytes: [u8] = "false"
-        tms_match_token_bytes(mut s, ct, f_bytes)
+        tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, f_bytes)
         return .Ok(())
     }
     if vh == VAR_PRIM_INT8 || vh == VAR_PRIM_INT16 || vh == VAR_PRIM_INT32 || vh == VAR_PRIM_INT64 {
@@ -2484,14 +2543,14 @@ priv fn tms_match_variant_at(
         let num_str: str = ""
         std.text.push_i64(mut num_str, n)
         let nb: [u8] = num_str
-        tms_match_ascii_bytes(mut s, ct, nb)
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, nb)
         return .Ok(())
     }
     if vh == VAR_PRIM_DOUBLE {
         let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let fs: str = format_go_float_g(d)
         let fb: [u8] = fs
-        tms_match_ascii_bytes(mut s, ct, fb)
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, fb)
         return .Ok(())
     }
     if vh == VAR_PRIM_BINARY {
@@ -2504,7 +2563,7 @@ priv fn tms_match_variant_at(
             let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
             std.enc.push_base64(mut b64, bs, bs.len, std.enc.Base64.Standard)
             let bb: [u8] = b64
-            tms_match_ascii_bytes(mut s, ct, bb)
+            tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, bb)
         }
         return .Ok(())
     }
@@ -2513,7 +2572,7 @@ priv fn tms_match_variant_at(
         if 5u64 + slen > val.len - pos {
             return .Err("variant: truncated string")
         }
-        tms_match_text_bytes(mut s, ct, val[(pos + 5u64)..(pos + 5u64 + slen)])
+        tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, val[(pos + 5u64)..(pos + 5u64 + slen)])
         return .Ok(())
     }
     .Err("unsupported catalogue native type")
@@ -2532,15 +2591,40 @@ pub fn eval_token_mask(spec: [u8], fields: [u8], meta: [u8], val: [u8]) -> Resul
     }
     let st: TermMatchState = term_match_state_new()
     tms_reset(mut st, ct)
+    let tok_buf: [u8; 256] = [0u8; 256]
+    let wide_len: u64 = st.wide_hits.len()
     if fields.len > 0u64 {
-        tms_match_text_bytes(mut st, ct, fields)
+        tms_match_text_bytes_raw(
+            ct.word_bytes.view_of()
+            ct.word_ends.view_of()
+            ct.all_word_mask
+            ct.wide
+            mut st.io
+            mut st.wide_hits.items.slice_mut(0u64, wide_len)
+            mut tok_buf
+            fields
+        )
     }
-    if st.rem > 0u64 && (meta.len > 0u64 || val.len > 0u64) {
+    if st.io.rem > 0u64 && (meta.len > 0u64 || val.len > 0u64) {
         let vm: VariantMeta = match parse_variant_meta(meta) {
             .Ok(m) => m
             .Err(e) => return .Err(e)
         }
-        match tms_match_variant_at(mut st, ct, meta, vm, val, 0u64, false, 0u64) {
+        match tms_match_variant_at_raw(
+            ct.word_bytes.view_of()
+            ct.word_ends.view_of()
+            ct.all_word_mask
+            ct.wide
+            mut st.io
+            mut st.wide_hits.items.slice_mut(0u64, wide_len)
+            mut tok_buf
+            meta
+            vm
+            val
+            0u64
+            false
+            0u64
+        ) {
             .Ok(_) => {}
             .Err(e) => return .Err(e)
         }

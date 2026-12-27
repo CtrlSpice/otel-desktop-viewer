@@ -13,8 +13,8 @@ priv fn epoch_initial(db_name: str) -> Epoch {
 }
 
 priv fn epoch_advance(prev: Epoch, next_db_name: str) -> Epoch {
-    let next_id: u64 = if prev.id == std.u64.MAX { 1u64 } else { prev.id + 1u64 }
-    Epoch { id: next_id, db_name: next_db_name.clone() }
+    assert prev.id < std.u64.MAX
+    Epoch { id: prev.id + 1u64, db_name: next_db_name.clone() }
 }
 
 pub fn Epoch.id(e: Epoch) -> u64 {
@@ -66,26 +66,25 @@ pub fn EpochFence.matches(f: EpochFence, epoch: Epoch, commit_gen: CommitGen) ->
     f.epoch_id == epoch.id && f.commit_gen == commit_gen
 }
 
+priv struct EpochCacheEntry<T> {
+    epoch_id: u64
+    db_name: str
+    commit_gen: CommitGen
+    value: T
+}
+
 /// Epoch- and CommitGen-fenced single-slot frame cache (for MCP Arrow / UI query frames).
 /// Guarantees stale-epoch or stale-commit-gen lookups ALWAYS miss, and slow writers from
 /// an older epoch or commit generation can never overwrite a newer epoch's cache state.
 pub struct EpochCache<T> {
-    priv has_entry: bool
-    priv entry_epoch_id: u64
-    priv entry_db_name: str
-    priv entry_commit_gen: CommitGen
-    priv entry_value: Option<T>
+    priv entry: Option<EpochCacheEntry<T>>
     priv high_water_epoch: u64
     priv high_water_gen: u64
 }
 
 pub fn EpochCache.new<T>() -> EpochCache<T> {
     EpochCache {
-        has_entry: false
-        entry_epoch_id: 0u64
-        entry_db_name: ""
-        entry_commit_gen: commit_gen_initial()
-        entry_value: .None
+        entry: .None
         high_water_epoch: 0u64
         high_water_gen: 0u64
     }
@@ -107,11 +106,12 @@ pub fn EpochCache.put<T>(
     }
     cache.high_water_epoch = epoch.id
     cache.high_water_gen = commit_gen.gen
-    cache.has_entry = true
-    cache.entry_epoch_id = epoch.id
-    cache.entry_db_name = epoch.db_name.clone()
-    cache.entry_commit_gen = commit_gen
-    cache.entry_value = .Some(move value)
+    cache.entry = .Some(EpochCacheEntry {
+        epoch_id: epoch.id
+        db_name: epoch.db_name.clone()
+        commit_gen: commit_gen
+        value: move value
+    })
     true
 }
 
@@ -122,18 +122,18 @@ pub fn EpochCache.get<T: std.Clone>(
     current_epoch: Epoch
     current_gen: CommitGen
 ) -> Option<T> {
-    if !cache.has_entry {
-        return .None
-    }
-    if cache.entry_epoch_id != current_epoch.id
-        || cache.entry_db_name != current_epoch.db_name
-        || cache.entry_commit_gen != current_gen
-    {
-        return .None
-    }
-    match cache.entry_value {
-        .Some(v) => .Some(v.clone())
+    match cache.entry {
         .None => .None
+        .Some(e) => {
+            if e.epoch_id != current_epoch.id
+                || e.db_name != current_epoch.db_name
+                || e.commit_gen != current_gen
+            {
+                .None
+            } else {
+                .Some(e.value.clone())
+            }
+        }
     }
 }
 
@@ -151,17 +151,16 @@ pub fn EpochCache.invalidate_for_epoch<T>(
     if next_epoch.id == cache.high_water_epoch && next_gen.gen < cache.high_water_gen {
         return
     }
-    cache.has_entry = false
-    cache.entry_epoch_id = 0u64
-    cache.entry_db_name = ""
-    cache.entry_commit_gen = commit_gen_initial()
-    cache.entry_value = .None
+    cache.entry = .None
     cache.high_water_epoch = next_epoch.id
     cache.high_water_gen = next_gen.gen
 }
 
 pub fn EpochCache.cached_epoch_id<T>(cache: EpochCache<T>) -> Option<u64> {
-    if cache.has_entry { .Some(cache.entry_epoch_id) } else { .None }
+    match cache.entry {
+        .Some(e) => .Some(e.epoch_id)
+        .None => .None
+    }
 }
 
 /// Strictly monotonic epoch and commit-generation sequence for pure in-memory fixtures and
@@ -198,7 +197,10 @@ pub fn EpochSequence.advance_commit(mut s: EpochSequence) -> CommitGen {
 }
 
 pub fn EpochCache.cached_commit_gen<T>(cache: EpochCache<T>) -> Option<CommitGen> {
-    if cache.has_entry { .Some(cache.entry_commit_gen) } else { .None }
+    match cache.entry {
+        .Some(e) => .Some(e.commit_gen)
+        .None => .None
+    }
 }
 
 /// Lifecycle notification emitted to active MCP/UI subscribers on drain start, switch, commit, retention, clear, and close.

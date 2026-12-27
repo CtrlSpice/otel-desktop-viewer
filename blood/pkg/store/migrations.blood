@@ -577,8 +577,10 @@ pub fn UpgradePendingDb.upgrade_to_v30(
         }
     }
 
-    let _ = cleanup_exec(conn, "reset threads")
-    let _ = cleanup_exec(conn, "reset preserve_insertion_order")
+    if mig_res is .Err(_) {
+        let _ = cleanup_exec(conn, "reset threads")
+        let _ = cleanup_exec(conn, "reset preserve_insertion_order")
+    }
     duckdb_sys.Connection.disconnect(move conn)
 
     match mig_res {

@@ -37,8 +37,6 @@ priv const DUCKDB_STATEMENT_TYPE_SELECT: u32 = 1
 priv const DUCKDB_STATEMENT_TYPE_EXPLAIN: u32 = 4
 
 priv const MAX_APPEND_LIST_ELEMS: u64 = 16_384u64
-priv const DUCKDB_STRING_INLINE_MAX: u64 = 12u64
-priv const DUCKDB_STRING_T_SIZE: u64 = 16u64
 
 // Opaque handle wrappers for DuckDB C API pointer handles (`typedef struct _duckdb_* *duckdb_*`).
 @repr(transparent) @derive(Copy)
@@ -150,6 +148,12 @@ priv struct RawListEntry {
     length: u64
 }
 
+@repr(C) @derive(Copy)
+priv struct TokenMatchIO {
+    matched: u64
+    rem: u64
+}
+
 priv fn keep<T>(_v: T) {}
 
 // Direct bindings to duckdb.h plus minimal C-shim helpers for static extension init,
@@ -165,21 +169,89 @@ priv shareable extern service RawDuckDb {
     fn vec_read_hugeint(vec: RawVector, ty: u32, dec_internal: u32, row: u64, mut out: RawHugeInt) = "duckdb_shim_vec_read_hugeint"
     fn vec_read_list_entry(vec: RawVector, row: u64, mut out: RawListEntry) = "duckdb_shim_vec_read_list_entry"
     fn vec_copy_string(vec: RawVector, row: u64, mut out: [u8]) -> u64 = "duckdb_shim_vec_copy_string"
+    fn string_len(vec_data: std.ffi.MutPtr<u8>, row: u64) -> u64 = "duckdb_shim_string_len"
+    fn string_eq_bytes(vec_data: std.ffi.MutPtr<u8>, row: u64, other: [u8]) -> bool = "duckdb_shim_string_eq_bytes"
+    fn string_copy(vec_data: std.ffi.MutPtr<u8>, row: u64, mut out: [u8]) -> u64 = "duckdb_shim_string_copy"
+    fn udf_row_str2(
+        info: RawFuncInfo
+        output: RawVector
+        v0_data: std.ffi.MutPtr<u8>
+        v1_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_row_str2"
+    fn udf_row_str3(
+        info: RawFuncInfo
+        output: RawVector
+        v0_data: std.ffi.MutPtr<u8>
+        v1_data: std.ffi.MutPtr<u8>
+        v2_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_row_str3"
+    fn udf_sort_info_row(
+        info: RawFuncInfo
+        output: RawVector
+        label_vec: RawVector
+        sig_vec: RawVector
+        kind_vec: RawVector
+        num_vec: RawVector
+        meta_data: std.ffi.MutPtr<u8>
+        val_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, RawVector, RawVector, RawVector, RawVector, u64, [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_sort_info_row"
+    fn udf_token_match_text(
+        word_bytes: [u8]
+        word_ends: [u64]
+        all_word_mask: u64
+        wide: u8
+        mut io: TokenMatchIO
+        mut wide_hits: [u8]
+        fields_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn([u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8]) -> ()>
+    ) = "duckdb_shim_udf_token_match_text"
+    fn udf_token_match_variant(
+        info: RawFuncInfo
+        word_bytes: [u8]
+        word_ends: [u64]
+        all_word_mask: u64
+        wide: u8
+        mut io: TokenMatchIO
+        mut wide_hits: [u8]
+        meta_data: Option<std.ffi.MutPtr<u8>>
+        val_data: Option<std.ffi.MutPtr<u8>>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, [u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_token_match_variant"
     fn register_sum_bucket_vectors(conn: RawConn) -> i32 = "duckdb_shim_register_sum_bucket_vectors"
 
-    // Blood @c_fn callback addresses for the 6 vectorized DataChunk scalar UDFs
+    // Blood @c_fn callback addresses for the 6 vectorized DataChunk scalar UDFs & zero-copy row helpers
     @c_symbol("duckdb_blood_udf_token_mask")
     fn udf_token_mask_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_token_match_text_row")
+    fn udf_token_match_text_row_fn() -> std.ffi.CFn<fn([u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8]) -> ()>
+    @c_symbol("duckdb_blood_udf_token_match_variant_row")
+    fn udf_token_match_variant_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, [u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8], [u8]) -> i32>
     @c_symbol("duckdb_blood_udf_go_float_text")
     fn udf_go_float_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
     @c_symbol("duckdb_blood_udf_native_text")
     fn udf_native_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_native_text_row")
+    fn udf_native_text_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
     @c_symbol("duckdb_blood_udf_native_object_field")
     fn udf_native_object_field_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_native_object_field_row")
+    fn udf_native_object_field_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8], [u8]) -> i32>
     @c_symbol("duckdb_blood_udf_home_value_text")
     fn udf_home_value_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_home_value_text_row")
+    fn udf_home_value_text_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
     @c_symbol("duckdb_blood_udf_metric_sort_info")
     fn udf_metric_sort_info_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_metric_sort_info_row")
+    fn udf_metric_sort_info_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, RawVector, RawVector, RawVector, RawVector, u64, [u8], [u8]) -> i32>
 
     // Memory & error helpers
     fn free(ptr: std.ffi.MutPtr<u8>) = "duckdb_free"
@@ -418,36 +490,6 @@ priv fn vec_set_row_invalid(vec: RawVector, row: u64) needs { RawDuckDb } {
 priv fn vec_set_row_valid(vec: RawVector, row: u64) needs { RawDuckDb } {
     if RawDuckDb.vector_get_validity(vec) is .Some(mask) {
         RawDuckDb.validity_set_row_valid(mask, row)
-    }
-}
-
-// Reads DuckDB's 16-byte duckdb_string_t at `row` (handling both <=12B inline and >12B pointer).
-priv fn read_duckdb_string_into(
-    data: std.ffi.MutPtr<u8>
-    row: u64
-    mut out: Vec<u8>
-) needs { std.Unsafe } {
-    out.clear()
-    let base: std.ffi.Ptr<u8> = std.ffi.Ptr.as_const<u8>(data).byte_add<u8>(row * DUCKDB_STRING_T_SIZE)
-    let slen: u64 = std.ffi.Ptr.from_raw<u32>(base.raw()).read<u32>().to_u64()
-    if slen == 0u64 {
-        return
-    }
-    out.reserve(slen)
-    if slen <= DUCKDB_STRING_INLINE_MAX {
-        let inline_ptr: std.ffi.Ptr<u8> = base.byte_add<u8>(4u64)
-        for i in 0..slen {
-            out.push(inline_ptr.read_at<u8>(i))
-        }
-    } else {
-        let str_addr: u64 = std.ffi.Ptr.from_raw<u64>(base.byte_add<u8>(8u64).raw()).read<u64>()
-        if str_addr == 0u64 {
-            return
-        }
-        let heap_ptr: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(str_addr)
-        for i in 0..slen {
-            out.push(heap_ptr.read_at<u8>(i))
-        }
     }
 }
 

@@ -658,6 +658,18 @@ pub fn ReadHandle.query_readonly(
     h.conn.query_readonly(sql, max_rows)?
 }
 
+pub fn ReadHandle.begin_read_only_tx(
+    h: ReadHandle
+) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.exec("begin transaction read only")?
+}
+
+pub fn ReadHandle.end_read_only_tx(
+    h: ReadHandle
+) needs { duckdb_sys.DuckDb } {
+    let _rolled_back = cleanup_exec(h.conn, "rollback")
+}
+
 pub fn ReadHandle.close(move h: ReadHandle) needs { duckdb_sys.DuckDb } {
     let ReadHandle { conn } = h
     duckdb_sys.Connection.disconnect(move conn)
@@ -705,6 +717,8 @@ priv fn count_table(
 pub fn Store.table_counts(s: Store) -> TableCounts needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
     let res = try {
+        conn_exec(conn, "begin transaction read only")?
+        defer { let _ = cleanup_exec(conn, "rollback") }
         TableCounts {
             spans: count_table(conn, "spans")?
             logs: count_table(conn, "logs")?
@@ -800,7 +814,6 @@ priv fn store_query_str(
 pub fn Store.begin_ingest(s: Store) -> OpenTx needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
     let res = try {
-        conn_exec(conn, "set variant_minimum_shredding_size = 0")?
         conn_exec(conn, "BEGIN TRANSACTION")?
     }
     match res {
