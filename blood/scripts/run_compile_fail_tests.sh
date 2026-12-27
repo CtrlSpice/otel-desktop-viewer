@@ -58,6 +58,9 @@ fi
 if [ -d "$ROOT/pkg/store" ]; then
   copy_pkg "pkg/store"
 fi
+if [ -d "$ROOT/pkg/session" ]; then
+  copy_pkg "pkg/session"
+fi
 if [ -d "$ROOT/pkg/coalescer" ]; then
   copy_pkg "pkg/coalescer"
 fi
@@ -311,6 +314,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b2.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b2.sh"
+fi
+
+# Slice B3 compile-fail proofs for pkg/store migrations and pkg/session.
+if [ -f "$ROOT/scripts/compile_fail_slice_b3.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b3.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

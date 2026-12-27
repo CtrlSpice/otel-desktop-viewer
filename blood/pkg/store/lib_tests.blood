@@ -137,21 +137,37 @@ test "schema v30 init on memory and file DB with reopen and wrong version check"
         assert s2.schema_version()? == 30
         assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
 
-        // Wrong schema version fails cleanly.
-        let bad_path = tmp.join("bad.duckdb")?
-        let raw_db = duckdb_sys.Database.open(bad_path)?
+        // Unsupported legacy (< 27) and future (> 30) schema versions fail cleanly.
+        let legacy_path = tmp.join("legacy26.duckdb")?
+        let raw_db = duckdb_sys.Database.open(legacy_path)?
         defer duckdb_sys.Database.close(move raw_db)
         let raw_conn = duckdb_sys.Connection.connect(raw_db)?
         defer duckdb_sys.Connection.disconnect(move raw_conn)
-        raw_conn.exec("create table schema_meta (version integer); insert into schema_meta values (29)")?
+        raw_conn.exec("create table schema_meta (version integer); insert into schema_meta values (26)")?
 
-        let wrong = try {
-            let s3 = Store.open(bad_path, ddl)?
+        let wrong_legacy = try {
+            let s3 = Store.open(legacy_path, ddl)?
             Store.close(move s3)
         }
-        match wrong {
+        match wrong_legacy {
             .Ok(_) => assert false
-            .Err(e) => assert e.message.contains("29")
+            .Err(e) => assert e.message.contains("26")
+        }
+
+        let future_path = tmp.join("future31.duckdb")?
+        let fut_db = duckdb_sys.Database.open(future_path)?
+        defer duckdb_sys.Database.close(move fut_db)
+        let fut_conn = duckdb_sys.Connection.connect(fut_db)?
+        defer duckdb_sys.Connection.disconnect(move fut_conn)
+        fut_conn.exec("create table schema_meta (version integer); insert into schema_meta values (31)")?
+
+        let wrong_future = try {
+            let sf = Store.open(future_path, ddl)?
+            Store.close(move sf)
+        }
+        match wrong_future {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("31")
         }
 
         // Malformed schema_meta column type (BIGINT instead of INTEGER) fails cleanly.

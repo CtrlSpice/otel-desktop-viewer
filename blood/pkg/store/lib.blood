@@ -73,6 +73,7 @@ pub struct TableCounts {
 // Opaque store handle with no raw Database or Connection escape hatches.
 pub linear struct Store {
     priv db: duckdb_sys.Database
+    priv path: str
 }
 
 // Linear typestate transaction pipeline: OpenTx -> SignalWrittenTx -> IndexedTx -> IngestReport.
@@ -597,23 +598,10 @@ pub fn Store.open(
     path: str
     ddl_dir: str
 ) -> Store needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
-    let db = duckdb_sys.Database.open(path) catch { e => fail map_db_err(e) }
-    let init = try {
-        let conn = duckdb_sys.Connection.connect(db) catch { e => fail map_db_err(e) }
-        let res = try { init_schema_v30(conn, ddl_dir)? }
-        duckdb_sys.Connection.disconnect(move conn)
-        match res {
-            .Err(e) => fail e
-            .Ok(_) => {}
-        }
+    let verified = open_verified_v30(path, ddl_dir) catch {
+        e => fail e.to_store_error()
     }
-    match init {
-        .Err(e) => {
-            duckdb_sys.Database.close(move db)
-            fail e
-        }
-        .Ok(_) => Store { db: move db }
-    }
+    VerifiedV30Db.into_store(move verified)
 }
 
 pub fn Store.open_memory(
@@ -622,14 +610,22 @@ pub fn Store.open_memory(
     Store.open(":memory:", ddl_dir)?
 }
 
+pub fn Store.path(s: Store) -> str {
+    s.path.clone()
+}
+
+pub fn Store.is_in_memory(s: Store) -> bool {
+    is_memory_path(s.path)
+}
+
 pub fn Store.close(move s: Store) needs { duckdb_sys.DuckDb } {
-    let Store { db } = s
+    let Store { db, path: _ } = s
     duckdb_sys.Database.close(move db)
 }
 
 pub fn Store.checkpoint(s: Store) needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
-    let res = try { conn_exec(conn, "CHECKPOINT")? }
+    let res = try { conn_exec(conn, "checkpoint")? }
     duckdb_sys.Connection.disconnect(move conn)
     match res {
         .Err(e) => fail e

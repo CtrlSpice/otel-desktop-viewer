@@ -2388,3 +2388,159 @@ pub fn eval_token_mask(spec: [u8], fields: [u8], meta: [u8], val: [u8]) -> Resul
     }
     .Ok(tms_mask(st, ct))
 }
+
+priv fn collect_variant_texts_at(
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    include_root: bool
+    depth: u64
+    mut out: Vec<str>
+) -> Result<(), str> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: maximum nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        if slen > 0u64 {
+            let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+                std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+            }
+            out.push(move s)
+        }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..arr.num_elements {
+            let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match collect_variant_texts_at(meta, vm, val, arr.data_start + off, true, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..obj.num_elements {
+            let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let key: str = match meta_key_str(meta, vm, id) {
+                .Ok(k) => k
+                .Err(e) => return .Err(e)
+            }
+            if !key.is_empty() {
+                out.push(move key)
+            }
+            let off: u64 = match read_le_uint(val, obj.offset_start + i * obj.offset_size, obj.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match collect_variant_texts_at(meta, vm, val, obj.data_start + off, true, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_NULL {
+        if include_root {
+            out.push("null")
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_TRUE {
+        out.push("true")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_FALSE {
+        out.push("false")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT8 || vh == VAR_PRIM_INT16 || vh == VAR_PRIM_INT32 || vh == VAR_PRIM_INT64 {
+        let n: i64 = if vh == VAR_PRIM_INT8 {
+            match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT16 {
+            match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT32 {
+            match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        let num_str: str = ""
+        std.text.push_i64(mut num_str, n)
+        out.push(move num_str)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.push(format_go_float_g(d))
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        if blen > 0u64 {
+            let b64: str = ""
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut b64, bs, bs.len, std.enc.Base64.Standard)
+            out.push(move b64)
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        if slen > 0u64 {
+            let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+                std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+            }
+            out.push(move s)
+        }
+        return .Ok(())
+    }
+    .Err("unsupported catalogue native type")
+}
+
+/// Recursively extracts indexable object keys and primitive scalar texts from a Parquet VARIANT payload.
+pub fn variant_collect_texts(
+    meta: [u8]
+    val: [u8]
+    include_root: bool
+    mut out: Vec<str>
+) -> Result<(), str> {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return .Ok(())
+    }
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    collect_variant_texts_at(meta, vm, val, 0u64, include_root, 0u64, mut out)
+}

@@ -1,0 +1,21 @@
+namespace session
+
+/// Convenience helper invoking `session.Catalog.list_databases` through the active effect layer.
+pub fn catalog_list() -> DatabaseList needs { Catalog } fails { Error } {
+    Catalog.list_databases()?
+}
+
+/// Convenience helper invoking `session.Catalog.create_database` through the active effect layer.
+pub fn catalog_create(raw_name: str) -> DatabaseList needs { Catalog } fails { Error } {
+    Catalog.create_database(raw_name)?
+}
+
+/// Convenience helper invoking `session.Catalog.open_database` through the active effect layer.
+pub fn catalog_open(name: str) -> DatabaseList needs { Catalog } fails { Error } {
+    Catalog.open_database(name)?
+}
+
+/// Convenience helper invoking `session.Catalog.delete_database` through the active effect layer.
+pub fn catalog_delete(name: str) -> DatabaseList needs { Catalog } fails { Error } {
+    Catalog.delete_database(name)?
+}

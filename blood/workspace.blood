@@ -10,6 +10,7 @@ Workspace {
         "pkg/searchindex"
         "pkg/ingest"
         "pkg/store"
+        "pkg/session"
         "pkg/coalescer"
         "pkg/receiver_otlp_http"
         "app/otel_blood_ingest"
