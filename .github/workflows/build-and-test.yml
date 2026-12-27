@@ -2,8 +2,14 @@ name: Build and Test
 
 on:
   pull_request:
+    paths-ignore:
+      - 'blood/**'
+      - '.github/workflows/blood.yml'
   push:
     branches: [main]
+    paths-ignore:
+      - 'blood/**'
+      - '.github/workflows/blood.yml'
   workflow_dispatch:
 
 permissions:
@@ -100,7 +106,7 @@ jobs:
                 continue
               fi
               case "$f" in
-                docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|.github/FUNDING.yml|.github/secret_scanning.yml|.github/CODEOWNERS|.github/dependabot.yml)
+                blood/*|docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|.github/FUNDING.yml|.github/secret_scanning.yml|.github/CODEOWNERS|.github/dependabot.yml)
                   continue
                   ;;
               esac

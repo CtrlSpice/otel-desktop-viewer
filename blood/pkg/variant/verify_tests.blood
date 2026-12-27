@@ -1,0 +1,239 @@
+namespace variant
+
+priv fn read_var_uint_le(b: [u8], at: u64, nbytes: u8) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nbytes.to_u64() {
+        v = v | (b[at + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    v
+}
+
+priv fn validate_metadata_invariants(meta: [u8]) -> bool {
+    if meta.len < 3u64 { return false }
+    let header: u8 = meta[0]
+    if (header & 0x0Fu8) != VARIANT_VERSION { return false }
+    let sorted: bool = (header & 0x10u8) != 0u8
+    let offset_size: u8 = ((header >> 6) & 0x03u8) + 1u8
+    let os: u64 = offset_size.to_u64()
+    if meta.len < 1u64 + os + os { return false }
+    let dict_len: u64 = read_var_uint_le(meta, 1u64, offset_size)
+    let offsets_start: u64 = 1u64 + os
+    let strings_start: u64 = offsets_start + (dict_len + 1u64) * os
+    if meta.len < strings_start { return false }
+    let prev_off: u64 = read_var_uint_le(meta, offsets_start, offset_size)
+    if prev_off != 0u64 { return false }
+    let total_str_bytes: u64 = meta.len - strings_start
+    for i in 0..dict_len {
+        let next_off: u64 = read_var_uint_le(meta, offsets_start + (i + 1u64) * os, offset_size)
+        if next_off < prev_off || next_off > total_str_bytes { return false }
+        if sorted && i > 0u64 {
+            let pp_off: u64 = read_var_uint_le(meta, offsets_start + (i - 1u64) * os, offset_size)
+            let prev_key: [u8] = meta[strings_start + pp_off..strings_start + prev_off]
+            let cur_key: [u8] = meta[strings_start + prev_off..strings_start + next_off]
+            if std.bytes.cmp(prev_key, cur_key) != .Less {
+                return false
+            }
+        }
+        prev_off = next_off
+    }
+    prev_off == total_str_bytes
+}
+
+priv fn gen_i64(mut t: std.Tape) -> i64 {
+    match t.pick(6u64) {
+        0u64 => 0
+        1u64 => std.i64.MIN
+        2u64 => std.i64.MAX
+        3u64 => 9_007_199_254_740_993
+        4u64 => -9_007_199_254_740_993
+        _ => t.int_span(-100_000, 100_000)
+    }
+}
+
+priv fn gen_finite_f64(mut t: std.Tape) -> f64 {
+    match t.pick(4u64) {
+        0u64 => 0.0
+        1u64 => -1.5
+        2u64 => 3.141592653589793
+        _ => t.int_span(-10_000, 10_000).to_f64() / 16.0
+    }
+}
+
+priv fn gen_raw_string(mut t: std.Tape) -> str {
+    match t.pick(3u64) {
+        0u64 => t.ascii(63u64)
+        1u64 => {
+            let base: str = t.ascii(40u64)
+            let out: str = base
+            out.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            out
+        }
+        _ => t.utf8(32u64)
+    }
+}
+
+priv fn gen_key(mut t: std.Tape) -> str {
+    match t.pick(8u64) {
+        0u64 => "alpha"
+        1u64 => "beta"
+        2u64 => "gamma"
+        3u64 => "delta"
+        4u64 => "a.b"
+        5u64 => "z.last"
+        6u64 => "service.name"
+        _ => t.ascii(16u64)
+    }
+}
+
+priv fn gen_raw_value(mut t: std.Tape, depth: u64) -> redaction.RawValue {
+    let kind: u64 = if depth == 0u64 { t.pick(6u64) } else { t.pick(8u64) }
+    match kind {
+        0u64 => redaction.RawValue.empty()
+        1u64 => redaction.RawValue.bool_val(t.bool())
+        2u64 => redaction.RawValue.int_val(gen_i64(mut t))
+        3u64 => redaction.RawValue.double_val(gen_finite_f64(mut t))
+        4u64 => redaction.RawValue.str_owned(gen_raw_string(mut t))
+        5u64 => redaction.RawValue.bytes_val(std.draw.bytes(mut t, 32u64))
+        6u64 => {
+            let n: u64 = t.uint_span(0u64, 4u64)
+            let items: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(n)
+            for _i in 0..n {
+                items.push(gen_raw_value(mut t, depth - 1u64))
+            }
+            redaction.RawValue.array(move items)
+        }
+        _ => redaction.RawValue.map(gen_raw_map_builder(mut t, depth - 1u64).into_raw())
+    }
+}
+
+priv fn gen_raw_map_builder(mut t: std.Tape, depth: u64) -> redaction.RawMapBuilder {
+    let n: u64 = t.uint_span(0u64, 6u64)
+    let b: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(n)
+    for _i in 0..n {
+        let key: str = gen_key(mut t)
+        let val: redaction.RawValue = gen_raw_value(mut t, depth)
+        b.put(key, move val)
+    }
+    b
+}
+
+priv fn check_map_encoding_invariants(
+    p: redaction.Policy,
+    mut enc: Encoder,
+    mut out: EncodedVariantBuf,
+    mut t: std.Tape,
+) -> bool {
+    let mb: redaction.RawMapBuilder = gen_raw_map_builder(mut t, 3u64)
+    let rm: redaction.RedactedMap = p.redact_map(mb.build())
+    let .Ok(()) = try enc.encode_map_into(rm, mut out) else { return false }
+    let .Ok(owned) = try enc.encode_map(rm) else { return false }
+    if !std.bytes.eq(out.metadata(), owned.metadata()) { return false }
+    if !std.bytes.eq(out.value(), owned.value()) { return false }
+    if out.value().len == 0u64 { return false }
+    validate_metadata_invariants(out.metadata())
+}
+
+priv fn check_value_encoding_invariants(
+    p: redaction.Policy,
+    mut enc: Encoder,
+    mut out: EncodedVariantBuf,
+    mut t: std.Tape,
+) -> bool {
+    let rv_raw: redaction.RawValue = gen_raw_value(mut t, 3u64)
+    let rv: redaction.RedactedValue = p.redact_value(redaction.RawValue.into_unredacted(move rv_raw))
+    let .Ok(()) = try enc.encode_value_into(rv, mut out) else { return false }
+    if out.value().len == 0u64 { return false }
+    validate_metadata_invariants(out.metadata())
+}
+
+priv fn make_big_string(size: u64) -> str fails { std.Malformed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        out.push_byte('a' + (i % 26u64).to_u8())
+        i += 1u64
+    }
+    out.to_str()?
+}
+
+// --- Property tests ---
+
+test "property: encode_map_into matches encode_map with valid sorted metadata" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+    verify.property(.{ name: "variant_map_parity", seed: 301u64, trials: 100u64 }) { mut t =>
+        check_map_encoding_invariants(p, mut enc, mut out, mut t)
+    }
+}
+
+test "property: encode_value_into succeeds on bounded nested trees" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+    verify.property(.{ name: "variant_value_trees", seed: 302u64, trials: 100u64 }) { mut t =>
+        check_value_encoding_invariants(p, mut enc, mut out, mut t)
+    }
+}
+
+test "variant sheds oversized >64 KiB scratch buffers on reset and subsequent small map" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+
+    let spike_mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(1u64)
+    spike_mb.put("payload", redaction.RawValue.str_owned(make_big_string(70_000u64)?))
+    let spike_rm: redaction.RedactedMap = p.redact_map(spike_mb.build())
+    enc.encode_map_into(spike_rm, mut out)?
+    assert out.value_len() > MAX_RETAINED_SCRATCH_BYTES
+
+    out.reset()
+    let small_mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(1u64)
+    small_mb.put_str("k", "v")
+    let small_rm: redaction.RedactedMap = p.redact_map(small_mb.build())
+    enc.encode_map_into(small_rm, mut out)?
+
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+}
+
+// --- VM fuzz tests ---
+// Note: compiling redaction.Policy.default() exceeds the VM's 64 MiB byte cap,
+// so VM fuzz tests exercise Encoder internals directly (without Policy.default()),
+// while the native verify.property tests above run full sealed RedactedMap/RedactedValue flows.
+
+test "fuzz: variant encoder wire parity and metadata invariants" (_seed: u64, mut t: std.Tape) {
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+    let nkeys: u64 = t.uint_span(0u64, 12u64)
+    let keys: Vec<str> = []
+    for _i in 0..nkeys {
+        keys.push(gen_key(mut t))
+    }
+    let nints: u64 = t.uint_span(1u64, 6u64)
+    let ints: Vec<i64> = []
+    for _i in 0..nints {
+        ints.push(gen_i64(mut t))
+    }
+    let nstrs: u64 = t.uint_span(0u64, 4u64)
+    let strs: Vec<str> = []
+    for _i in 0..nstrs {
+        strs.push(gen_raw_string(mut t))
+    }
+    let owned: EncodedVariant = encoder_fuzz_primitives(mut enc, keys, ints, strs, mut out)?
+    assert std.bytes.eq(out.metadata(), owned.metadata())
+    assert std.bytes.eq(out.value(), owned.value())
+    assert out.value().len > 0u64
+    assert validate_metadata_invariants(out.metadata())
+    let _hs: u8 = variant_short_string_header(t.uint_span(0u64, MAX_SHORT_STRING))
+    let _ha: u8 = variant_array_header(t.bool(), t.uint_span(1u64, 4u64).to_u8())
+    let _ho: u8 = variant_object_header(t.bool(), t.uint_span(1u64, 4u64).to_u8(), t.uint_span(1u64, 4u64).to_u8())
+    enc.reset_scratch()
+    out.reset()
+    assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.val_cap() <= MAX_RETAINED_SCRATCH_BYTES
+    assert enc.dict_cap() <= MAX_RETAINED_SCRATCH_BYTES
+}

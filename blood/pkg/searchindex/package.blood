@@ -1,0 +1,8 @@
+Package {
+    name: "searchindex"
+    caps: []
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "redaction" }
+    ]
+}

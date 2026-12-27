@@ -1,0 +1,11 @@
+Package {
+    name: "store"
+    deps: [
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "ids" }
+        Dep { name: "ingest" }
+        Dep { name: "redaction" }
+        Dep { name: "variant" }
+        Dep { name: "searchindex" }
+    ]
+}

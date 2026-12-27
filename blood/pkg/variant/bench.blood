@@ -1,0 +1,150 @@
+namespace variant
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn bench_policy() -> Option<redaction.Policy> {
+    match try redaction.Policy.default() {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+priv fn build_flat_span_map(p: redaction.Policy) -> redaction.RedactedMap {
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(15)
+    mb.put_str("http.request.method", "POST")
+    mb.put_str("url.scheme", "https")
+    mb.put_str("url.path", "/api/v2/checkout/orders/confirm")
+    mb.put_str(
+        "url.full",
+        "https://checkout.internal.example.com/api/v2/checkout/orders/confirm?currency=CAD&region=ca-central-1",
+    )
+    mb.put_int("http.response.status_code", 200)
+    mb.put_int("http.request.body.size", 4096)
+    mb.put_int("http.response.body.size", 18432)
+    mb.put_str("network.protocol.version", "1.1")
+    mb.put_str("server.address", "checkout.internal.example.com")
+    mb.put_int("server.port", 443)
+    mb.put_str("user_agent.original", "otel-desktop-viewer-bench/1.0 (Macintosh; arm64)")
+    mb.put_double("checkout.latency_ratio", 0.425)
+    mb.put_bool("checkout.retry", false)
+    mb.put_str("rpc.system", "http")
+    let fp: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
+    mb.put_bytes("trace.fingerprint", move fp)
+    p.redact_map(mb.build())
+}
+
+priv fn build_nested_genai_map(p: redaction.Policy) -> redaction.RedactedMap {
+    let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(8)
+    mb.put_str("gen_ai.system", "anthropic")
+    mb.put_str("gen_ai.request.model", "claude-sonnet-4-6")
+    mb.put_int("gen_ai.usage.input_tokens", 12840)
+    mb.put_int("gen_ai.usage.output_tokens", 1620)
+    mb.put_double("gen_ai.request.temperature", 0.2)
+    mb.put_bool("gen_ai.response.cached", true)
+
+    let suffix: str = repeat_str("telemetry context ", 6)
+    let msgs: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(4)
+    for i in 0..4 {
+        let msg: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(2)
+        if i % 2 == 0 {
+            msg.put_str("role", "user")
+        } else {
+            msg.put_str("role", "assistant")
+        }
+        let parts: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(2)
+        let text_part: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(2)
+        text_part.put_str("type", "text")
+        let content: str = "Message $i: "
+        content.push(suffix)
+        text_part.put("content", redaction.RawValue.str_owned(move content))
+        parts.push(redaction.RawValue.map(text_part.into_raw()))
+        if i == 1 {
+            let tool_part: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(4)
+            tool_part.put_str("type", "tool_call")
+            tool_part.put_str("id", "call_01")
+            tool_part.put_str("name", "search_spans")
+            let args: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(3)
+            args.put_str("service", "checkout")
+            args.put_int("limit", 50)
+            let tags: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(2)
+            tags.push(redaction.RawValue.str_val("http"))
+            tags.push(redaction.RawValue.str_val("error"))
+            args.put("tags", redaction.RawValue.array(move tags))
+            tool_part.put("arguments", redaction.RawValue.map(args.into_raw()))
+            parts.push(redaction.RawValue.map(tool_part.into_raw()))
+        }
+        msg.put("parts", redaction.RawValue.array(move parts))
+        msgs.push(redaction.RawValue.map(msg.into_raw()))
+    }
+    mb.put("gen_ai.input.messages", redaction.RawValue.array(move msgs))
+
+    let meta: redaction.RawMapBuilder = redaction.RawMapBuilder.with_capacity(3)
+    meta.put_str("stop_reason", "end_turn")
+    meta.put_int("latency_ms", 842)
+    meta.put_empty("optional_note")
+    mb.put("gen_ai.response.metadata", redaction.RawValue.map(meta.into_raw()))
+
+    p.redact_map(mb.build())
+}
+
+pub fn bench_variant_flat_alloc(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let m: redaction.RedactedMap = build_flat_span_map(p)
+    let acc: u64 = 0
+    while b.step() {
+        match try encode_map(m) {
+            .Ok(ev) => acc = acc.wrapping_add(ev.len())
+            .Err(_) => return 0
+        }
+    }
+    acc
+}
+
+pub fn bench_variant_flat_reused(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let m: redaction.RedactedMap = build_flat_span_map(p)
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.with_capacity(1024)
+    let acc: u64 = 0
+    while b.step() {
+        match try enc.encode_map_into(m, mut out) {
+            .Ok(_) => acc = acc.wrapping_add(out.len())
+            .Err(_) => return 0
+        }
+    }
+    acc
+}
+
+pub fn bench_variant_nested_alloc(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let m: redaction.RedactedMap = build_nested_genai_map(p)
+    let acc: u64 = 0
+    while b.step() {
+        match try encode_map(m) {
+            .Ok(ev) => acc = acc.wrapping_add(ev.len())
+            .Err(_) => return 0
+        }
+    }
+    acc
+}
+
+pub fn bench_variant_nested_reused(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let m: redaction.RedactedMap = build_nested_genai_map(p)
+    let enc: Encoder = Encoder.new()
+    let out: EncodedVariantBuf = EncodedVariantBuf.with_capacity(2048)
+    let acc: u64 = 0
+    while b.step() {
+        match try enc.encode_map_into(m, mut out) {
+            .Ok(_) => acc = acc.wrapping_add(out.len())
+            .Err(_) => return 0
+        }
+    }
+    acc
+}

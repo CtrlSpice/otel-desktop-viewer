@@ -1,0 +1,125 @@
+name: Blood
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood.yml'
+      - 'go.mod'
+      - 'go.sum'
+  push:
+    branches: [main]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood.yml'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BLOOD_VERSION: '0.0.23'
+      BLOOD_SHA256: '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'
+      BLOOD_JOBS: '2'
+      CGO_ENABLED: '1'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26'
+
+      - name: Verify Clang toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood/toolchains
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain_dir="${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          if [[ ! -x "${toolchain_dir}/blood" || ! -s "${toolchain_dir}/std-store/sysroot.k2" ]]; then
+            archive="${RUNNER_TEMP}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              -o "$archive"
+            echo "${BLOOD_SHA256}  ${archive}" | sha256sum --check -
+            rm -rf "$toolchain_dir"
+            mkdir -p "$toolchain_dir"
+            tar -xzf "$archive" -C "$toolchain_dir"
+            chmod +x "${toolchain_dir}/blood"
+            rm -f "$archive"
+          fi
+          mkdir -p "${HOME}/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "${HOME}/.blood/default"
+          ln -sfn "../default/blood" "${HOME}/.blood/bin/blood"
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+
+      - name: Cache Blood locked packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/package.lock') }}
+
+      - name: Fetch locked Blood packages
+        working-directory: blood
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Cache vendored DuckDB static libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: blood/pkg/duckdb_sys/vendor/duckdb
+          key: blood-duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+
+      - name: Vendor DuckDB static libraries
+        shell: bash
+        run: make -C blood vendor-duckdb
+
+      - name: Check Blood workspace
+        shell: bash
+        run: make -C blood check
+
+      - name: Lint Blood workspace
+        shell: bash
+        run: make -C blood lint
+
+      - name: Verify Blood proofs, fuzzers, and guards
+        shell: bash
+        run: make -C blood verify
+
+      - name: Run Blood compile-fail proofs
+        shell: bash
+        run: make -C blood test-compile-fail
+
+      - name: Run Blood differential oracle tests
+        shell: bash
+        run: make -C blood test-oracle

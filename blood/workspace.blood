@@ -1,0 +1,20 @@
+Workspace {
+    toolchain: "0.0.23"
+    members: [
+        "pkg/duckdb_sys"
+        "pkg/ids"
+        "pkg/redaction"
+        "pkg/variant"
+        "pkg/searchindex"
+        "pkg/ingest"
+        "pkg/store"
+        "pkg/coalescer"
+        "pkg/receiver_otlp_http"
+        "app/otel_blood_ingest"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
