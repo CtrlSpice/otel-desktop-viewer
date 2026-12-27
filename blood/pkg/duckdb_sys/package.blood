@@ -1,7 +1,8 @@
 Package {
     name: "duckdb_sys"
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
-        symbols: ["duckdb_shim_*"]
+        symbols: ["duckdb_*"]
         common: Link {
             c_sources: [
                 "vendor/duckdb/static_extension_loader.c"

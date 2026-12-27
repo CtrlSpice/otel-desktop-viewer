@@ -5,10 +5,13 @@ package oracle
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+
+	_ "github.com/duckdb/duckdb-go/v2"
 )
 
 const oracleQueryLimit uint64 = 1_000_000
@@ -512,6 +515,150 @@ func defaultTableSpecs() []tableSpec {
 			Normalize: canonicalRows,
 		},
 	}
+}
+
+// expectedPureBloodMacros is the exact set of pure relational, time-bucket,
+// Stage-A histogram pre-reduction, and typed VARIANT scan macros allowed in
+// Blood's .duckdb catalog (zero JSON-wrapping, wire-hex, or preview macros).
+var expectedPureBloodMacros = []string{
+	"attribute_native_field",
+	"bucket_start_utc",
+	"bucket_width_ns",
+	"diff_bucket_vectors",
+	"downscale_exp_buckets",
+	"epoch_ns",
+	"exp_zero_cutoff",
+	"floor_div",
+	"fold_below_cutoff",
+	"metric_points_for",
+	"otel_search_text",
+	"otel_type_kind",
+	"otel_value_kind",
+	"otel_value_text",
+	"otel_value_text_parts",
+	"pad_left_to_offset",
+	"tz_offset_ns_at",
+	"uuid_list",
+	"zero_fold",
+}
+
+// checkBloodPureCatalog opens the pristine Blood-created DuckDB file READ_ONLY
+// before the Go viewer touches it and verifies:
+// (1) ZERO JSON-wrapping / wire-shaping / preview macros exist in the catalog,
+// (2) the exact 19 pure columnar macros are installed (and legacy scalar
+// sum_bucket_vectors is absent so Blood's streaming C aggregate takes over).
+func checkBloodPureCatalog(ctx context.Context, bloodDB string) []tableCheck {
+	db, err := sql.Open("duckdb", bloodDB+"?access_mode=READ_ONLY")
+	if err != nil {
+		return []tableCheck{{
+			Name:   "blood_pure_catalog_open",
+			Pass:   false,
+			Detail: fmt.Sprintf("open blood db read-only: %v", err),
+		}}
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx, `
+		select distinct function_name, coalesce(macro_definition, '')
+		from duckdb_functions()
+		where database_name = current_database()
+		  and schema_name = 'main'
+		  and function_type in ('macro', 'table_macro')
+		  and internal = false
+		order by 1, 2
+	`)
+	if err != nil {
+		return []tableCheck{{
+			Name:   "blood_pure_catalog_query",
+			Pass:   false,
+			Detail: fmt.Sprintf("query duckdb_functions(): %v", err),
+		}}
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var forbidden []string
+	for rows.Next() {
+		var name, def string
+		if scanErr := rows.Scan(&name, &def); scanErr != nil {
+			return []tableCheck{{
+				Name:   "blood_pure_catalog_scan",
+				Pass:   false,
+				Detail: fmt.Sprintf("scan duckdb_functions(): %v", scanErr),
+			}}
+		}
+		seen[name] = true
+		lowerDef := strings.ToLower(def)
+		if strings.Contains(lowerDef, "to_json") ||
+			strings.Contains(lowerDef, "json_object") ||
+			strings.Contains(lowerDef, "json_array") ||
+			strings.Contains(lowerDef, "json_merge_patch") ||
+			strings.Contains(lowerDef, "json_extract") ||
+			strings.Contains(lowerDef, "otel_wire_json") ||
+			strings.Contains(lowerDef, "otel_otlp_json") ||
+			strings.HasSuffix(name, "_json") ||
+			strings.HasSuffix(name, "_wire") ||
+			strings.Contains(name, "preview") ||
+			name == "attribute_document" ||
+			name == "attribute_entries" ||
+			name == "attribute_native_entries" ||
+			name == "span_link_summaries" ||
+			name == "sum_bucket_vectors" {
+			forbidden = append(forbidden, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return []tableCheck{{
+			Name:   "blood_pure_catalog_rows",
+			Pass:   false,
+			Detail: fmt.Sprintf("iterate duckdb_functions(): %v", err),
+		}}
+	}
+
+	gotNames := make([]string, 0, len(seen))
+	for name := range seen {
+		gotNames = append(gotNames, name)
+	}
+	sort.Strings(gotNames)
+
+	checks := make([]tableCheck, 0, 2)
+	if len(forbidden) > 0 {
+		sort.Strings(forbidden)
+		checks = append(checks, tableCheck{
+			Name:   "blood_pure_catalog_zero_wire_macros",
+			BlRows: len(forbidden),
+			Pass:   false,
+			Detail: fmt.Sprintf("found forbidden JSON/wire macros in Blood catalog: %v", forbidden),
+		})
+	} else {
+		checks = append(checks, tableCheck{
+			Name:   "blood_pure_catalog_zero_wire_macros",
+			GoRows: 0,
+			BlRows: 0,
+			Pass:   true,
+		})
+	}
+
+	wantJoined := strings.Join(expectedPureBloodMacros, ",")
+	gotJoined := strings.Join(gotNames, ",")
+	if wantJoined != gotJoined {
+		checks = append(checks, tableCheck{
+			Name:   "blood_pure_catalog_kept_macros",
+			GoRows: len(expectedPureBloodMacros),
+			BlRows: len(gotNames),
+			Pass:   false,
+			Detail: fmt.Sprintf("pure macro set mismatch\n  WANT (%d): %s\n  GOT  (%d): %s",
+				len(expectedPureBloodMacros), wantJoined, len(gotNames), gotJoined),
+		})
+	} else {
+		checks = append(checks, tableCheck{
+			Name:   "blood_pure_catalog_kept_macros",
+			GoRows: len(expectedPureBloodMacros),
+			BlRows: len(gotNames),
+			Pass:   true,
+		})
+	}
+	return checks
 }
 
 func compareDatabases(ctx context.Context, goSrv, bloodSrv *viewerServer) ([]tableCheck, error) {

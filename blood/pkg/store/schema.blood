@@ -137,6 +137,136 @@ priv fn apply_ddl_dir(
     }
 }
 
+// Pure relational, time-bucket, and Stage-A pre-reduction SQL macro files kept verbatim.
+// Zero JSON-wrapping, wire-hex, or post-reduction UI preview macros are installed.
+// Dependency order matters: exp_zero_cutoff precedes zero_fold; floor_div precedes downscale_exp_buckets.
+priv fn kept_pure_macro_files() -> Vec<str> {
+    [
+        "floor_div.sql"
+        "tz_offset_ns_at.sql"
+        "bucket_start_utc.sql"
+        "bucket_width_ns.sql"
+        "exp_zero_cutoff.sql"
+        "downscale_exp_buckets.sql"
+        "fold_below_cutoff.sql"
+        "zero_fold.sql"
+        "pad_left_to_offset.sql"
+        "diff_bucket_vectors.sql"
+        "uuid_list.sql"
+        "epoch_ns.sql"
+    ]
+}
+
+// Pure typed-column VARIANT scan/filter helpers backed by vectorized Blood UDFs
+// (otel_native_text and otel_native_object_field), omitting their legacy JSON siblings.
+priv fn pure_variant_macro_ddls() -> Vec<str> {
+    [
+        "create or replace macro otel_value_text_parts(parts) as (otel_native_text(parts.metadata, parts.value))"
+        "create or replace macro otel_value_text(value) as (otel_value_text_parts(variant_to_parquet_variant(variant_normalize(value))::struct(metadata blob, value blob)))"
+        "create or replace macro otel_search_text(value) as (case when variant_typeof(value) = 'VARIANT_NULL' then 'null' when value is null then null else otel_value_text(value) end)"
+        "create or replace macro otel_type_kind(type_name) as (case when type_name = 'VARIANT_NULL' then 'empty' when type_name = 'VARCHAR' then 'string' when starts_with(type_name, 'INT') then 'int64' when type_name = 'DOUBLE' then 'double' when starts_with(type_name, 'BOOL') then 'bool' when type_name = 'BLOB' then 'bytes' when starts_with(type_name, 'ARRAY') then 'array' when starts_with(type_name, 'OBJECT') then 'map' else error('unsupported OTel VARIANT type') end)"
+        "create or replace macro otel_value_kind(value) as (otel_type_kind(variant_typeof(value)))"
+        "create or replace macro attribute_native_field(parts, key) as (variant_bytes_to_variant(otel_native_object_field(parts.metadata, parts.value, key)))"
+    ]
+}
+
+// Legacy JSON-wrapping, wire-shaping, and post-reduction scalar macros purged from Blood catalogs.
+priv fn purged_scalar_macros() -> Vec<str> {
+    [
+        "otel_value_json_parts"
+        "otel_value_json"
+        "attr_frame"
+        "attr_id"
+        "attribute_document"
+        "trace_id_wire"
+        "span_id_wire"
+        "hugeint_to_double"
+        "interp_linear"
+        "interp_loglin"
+        "hist_buckets"
+        "exp_pos_buckets"
+        "exp_neg_buckets"
+        "exp_zero_bucket"
+        "exp_buckets"
+        "sum_bucket_vectors"
+        "body_preview_item"
+        "body_preview"
+        "native_body_preview_parts"
+        "native_body_preview"
+        "native_column_preview_parts"
+        "native_column_preview"
+        "log_data_json"
+        "log_column_values"
+        "double_wire_json"
+        "otlp_double_json"
+        "otlp_value_parts"
+        "otlp_value"
+        "otlp_attributes"
+        "otlp_resource"
+        "otlp_scope"
+        "otlp_document_text"
+        "metric_datapoint_view_json"
+        "exemplar_json"
+        "metric_series_view_json"
+        "series_stats_json"
+        "event_json"
+        "link_json"
+        "span_data_json"
+        "bucket_extents"
+        "metric_aggregate_bucket_view_json"
+        "samples_from_arrays"
+        "merge_samples"
+        "histogram_quantile"
+    ]
+}
+
+// Legacy JSON-wrapping table macros purged from Blood catalogs.
+priv fn purged_table_macros() -> Vec<str> {
+    [
+        "attribute_entries"
+        "attribute_native_entries"
+        "span_link_summaries"
+    ]
+}
+
+priv fn purge_wire_macros(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let table_macros = purged_table_macros()
+    for i in 0..table_macros.len() {
+        let name = table_macros.items.get(i).clone()
+        conn_exec(conn, "drop macro table if exists ${name}")?
+    }
+    let scalar_macros = purged_scalar_macros()
+    for i in 0..scalar_macros.len() {
+        let name = scalar_macros.items.get(i).clone()
+        conn_exec(conn, "drop macro if exists ${name}")?
+    }
+}
+
+priv fn apply_pure_columnar_macros(
+    conn: duckdb_sys.Connection
+    ddl_dir: str
+) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let macros_dir = std.path.join(ddl_dir, "macros")
+    let files = kept_pure_macro_files()
+    for i in 0..files.len() {
+        let filename = files.items.get(i).clone()
+        let sql_path = std.path.join(macros_dir, filename)
+        let sql = read_file_text(sql_path)?
+        conn.exec(sql) catch {
+            e => fail Error { message: "apply pure macro macros/${filename}: ${e.message}" }
+        }
+    }
+    let variant_ddls = pure_variant_macro_ddls()
+    for i in 0..variant_ddls.len() {
+        let sql = variant_ddls.items.get(i).clone()
+        conn.exec(sql) catch {
+            e => fail Error { message: "apply pure variant macro #${i}: ${e.message}" }
+        }
+    }
+}
+
 priv fn lock_down_external_access(
     conn: duckdb_sys.Connection
 ) needs { duckdb_sys.DuckDb } fails { Error } {
@@ -163,16 +293,44 @@ priv fn init_schema_v30(
     conn: duckdb_sys.Connection
     ddl_dir: str
 ) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
-    conn.register_otel_udf_stubs() catch { e => fail map_db_err(e) }
     conn_exec(conn, "set variant_minimum_shredding_size = 0")?
     let already_init = verify_existing_schema(conn)?
-    if !already_init {
+    if already_init {
+        // Drop legacy SQL macros (including Go's scalar sum_bucket_vectors) BEFORE
+        // registering the streaming C aggregate `sum_bucket_vectors` and 6 vectorized UDFs.
+        conn_exec(conn, "BEGIN TRANSACTION")?
+        let purged = try {
+            purge_wire_macros(conn)?
+            conn_exec(conn, "COMMIT")?
+        }
+        match purged {
+            .Err(e) => {
+                let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+                fail e
+            }
+            .Ok(_) => {}
+        }
+        conn.register_otel_udfs() catch { e => fail map_db_err(e) }
+        conn_exec(conn, "BEGIN TRANSACTION")?
+        let refreshed = try {
+            apply_pure_columnar_macros(conn, ddl_dir)?
+            conn_exec(conn, "COMMIT")?
+        }
+        match refreshed {
+            .Err(e) => {
+                let _rolled_back = cleanup_exec(conn, "ROLLBACK")
+                fail e
+            }
+            .Ok(_) => {}
+        }
+    } else {
+        conn.register_otel_udfs() catch { e => fail map_db_err(e) }
         conn_exec(conn, "BEGIN TRANSACTION")?
         let applied = try {
             apply_ddl_dir(conn, ddl_dir, "types", true)?
             apply_ddl_dir(conn, ddl_dir, "tables", false)?
             apply_ddl_dir(conn, ddl_dir, "indexes", false)?
-            apply_ddl_dir(conn, ddl_dir, "macros", false)?
+            apply_pure_columnar_macros(conn, ddl_dir)?
             conn_exec(conn, "create table if not exists schema_meta (version integer)")?
             conn_exec(conn, "insert into schema_meta (version) values (${SCHEMA_VERSION})")?
             conn_exec(conn, "COMMIT")?

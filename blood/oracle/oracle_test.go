@@ -127,6 +127,9 @@ func TestOracleDifferential(t *testing.T) {
 				t.Fatalf("blood ingest failed for %s: %v", c.name, err)
 			}
 
+			// Verify pristine Blood catalog on disk BEFORE Go viewer opens bloodDB.
+			catalogChecks := checkBloodPureCatalog(ctx, bloodDB)
+
 			goSrv, err := startViewerServer(ctx, goBin, goDB)
 			if err != nil {
 				t.Fatalf("open go db with viewer: %v", err)
@@ -148,7 +151,7 @@ func TestOracleDifferential(t *testing.T) {
 				t.Fatalf("compareCLICommands failed: %v", err)
 			}
 
-			allChecks := append(dbChecks, cliChecks...)
+			allChecks := append(append(catalogChecks, dbChecks...), cliChecks...)
 			passed, failed := 0, 0
 			for _, chk := range allChecks {
 				if chk.Pass {
@@ -249,6 +252,8 @@ func TestOracleConcurrentDemo(t *testing.T) {
 		t.Fatalf("blood concurrent demo failed: %v", err)
 	}
 
+	catalogChecks := checkBloodPureCatalog(ctx, blConcDB)
+
 	goSrv, err := startViewerServer(ctx, goBin, goConcDB)
 	if err != nil {
 		t.Fatalf("open go concurrent db with viewer: %v", err)
@@ -270,7 +275,7 @@ func TestOracleConcurrentDemo(t *testing.T) {
 		t.Fatalf("compareCLICommands failed: %v", err)
 	}
 
-	allChecks := append(dbChecks, cliChecks...)
+	allChecks := append(append(catalogChecks, dbChecks...), cliChecks...)
 	passed, failed := 0, 0
 	for _, chk := range allChecks {
 		if chk.Pass {

@@ -1,0 +1,194 @@
+namespace duckdb_sys
+
+priv fn cmp_byte_vecs(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return std.Ordering.Less
+        }
+        if a[i] > b[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if a.len < b.len {
+        std.Ordering.Less
+    } else if a.len > b.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn draw_biased_i64(mut t: std.Tape) -> i64 {
+    match t.pick(8u64) {
+        0u64 => std.i64.MIN
+        1u64 => std.i64.MAX
+        2u64 => 0i64
+        3u64 => -1i64
+        4u64 => 1i64
+        5u64 => 9_007_199_254_740_993i64
+        6u64 => -9_007_199_254_740_993i64
+        _ => std.Draw.draw<i64>(mut t)
+    }
+}
+
+priv fn draw_biased_f64(mut t: std.Tape) -> f64 {
+    match t.pick(10u64) {
+        0u64 => 0.0
+        1u64 => std.f64.from_bits(NEG_ZERO_BITS)
+        2u64 => std.f64.from_bits(POS_INF_BITS)
+        3u64 => std.f64.from_bits(NEG_INF_BITS)
+        4u64 => std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        5u64 => std.f64.from_bits(1u64)
+        6u64 => std.f64.from_bits(NEG_ZERO_BITS | 1u64)
+        7u64 => 1.7976931348623157e308
+        8u64 => -1.7976931348623157e308
+        _ => std.f64.from_bits(std.Draw.draw<u64>(mut t))
+    }
+}
+
+priv fn check_i64_sort_order(a: i64, b: i64) -> bool {
+    let ka: Vec<u8> = metric_numeric_sort_key_i64(a)
+    let kb: Vec<u8> = metric_numeric_sort_key_i64(b)
+    let got = cmp_byte_vecs(ka.view_of(), kb.view_of())
+    let want = if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+    got == want
+}
+
+priv fn check_f64_sort_order(a: f64, b: f64) -> bool {
+    let ba: u64 = std.f64.to_bits(a)
+    let bb: u64 = std.f64.to_bits(b)
+    let na: bool = is_nan_bits(ba)
+    let nb: bool = is_nan_bits(bb)
+    let ka: Vec<u8> = metric_numeric_sort_key_f64(a)
+    let kb: Vec<u8> = metric_numeric_sort_key_f64(b)
+    let got = cmp_byte_vecs(ka.view_of(), kb.view_of())
+    if na && nb {
+        return got == std.Ordering.Equal
+    }
+    if na {
+        return got == std.Ordering.Greater
+    }
+    if nb {
+        return got == std.Ordering.Less
+    }
+    let want = if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+    got == want
+}
+
+priv fn check_variant_decoders_crash_free(meta: [u8], val: [u8], key: [u8], spec: [u8], fields: [u8]) -> bool {
+    let _t = variant_native_text(meta, val)
+    let _f = variant_object_field(meta, val, key)
+    let _h = variant_home_value_text(meta, val)
+    let _m = variant_metric_sort_info(meta, val)
+    let _k = eval_token_mask(spec, fields, meta, val)
+    true
+}
+
+test "property: metric numeric sort keys preserve exact i64 total order" {
+    assert check_i64_sort_order(std.i64.MIN, -9_007_199_254_740_993i64)
+    assert check_i64_sort_order(9_007_199_254_740_992i64, 9_007_199_254_740_993i64)
+    assert check_i64_sort_order(9_007_199_254_740_993i64, std.i64.MAX)
+    verify.property(.{ name: "metric_sort_key_i64_order", seed: 201u64, trials: 256u64 }) { mut t =>
+        let a: i64 = draw_biased_i64(mut t)
+        let b: i64 = draw_biased_i64(mut t)
+        check_i64_sort_order(a, b)
+    }
+}
+
+test "property: metric numeric sort keys preserve exact f64 total order with NaN last" {
+    assert check_f64_sort_order(std.f64.from_bits(NEG_INF_BITS), -1.7976931348623157e308)
+    assert check_f64_sort_order(1.7976931348623157e308, std.f64.from_bits(POS_INF_BITS))
+    assert check_f64_sort_order(std.f64.from_bits(POS_INF_BITS), std.f64.from_bits(0x7ff8_0000_0000_0000u64))
+    assert check_f64_sort_order(std.f64.from_bits(NEG_ZERO_BITS), 0.0)
+    verify.property(.{ name: "metric_sort_key_f64_order", seed: 202u64, trials: 256u64 }) { mut t =>
+        let a: f64 = draw_biased_f64(mut t)
+        let b: f64 = draw_biased_f64(mut t)
+        check_f64_sort_order(a, b)
+    }
+}
+
+test "property: mixed int64 and float64 exact precision keys never conflate 2^53+1 with 2^53" {
+    let k_even: Vec<u8> = metric_numeric_sort_key_i64(9_007_199_254_740_992i64)
+    let k_odd: Vec<u8> = metric_numeric_sort_key_i64(9_007_199_254_740_993i64)
+    let k_f64: Vec<u8> = metric_numeric_sort_key_f64(9_007_199_254_740_992.0)
+    assert cmp_byte_vecs(k_even.view_of(), k_f64.view_of()) == std.Ordering.Equal
+    assert cmp_byte_vecs(k_f64.view_of(), k_odd.view_of()) == std.Ordering.Less
+}
+
+test "property: variant UDF decoders and token matcher never trap on arbitrary bytes" {
+    verify.property(.{ name: "variant_udf_crash_free", seed: 203u64, trials: 256u64 }) { mut t =>
+        let meta: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let val: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let key: Vec<u8> = std.draw.bytes(mut t, 24u64)
+        let spec: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let fields: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        check_variant_decoders_crash_free(
+            meta.view_of()
+            val.view_of()
+            key.view_of()
+            spec.view_of()
+            fields.view_of()
+        )
+    }
+}
+
+test "property: format_go_float_g produces non-empty ASCII for every f64 bit pattern" {
+    assert format_go_float_g(0.87654321) == "0.87654321"
+    assert format_go_float_g(1234567.875) == "1.234567875e+06"
+    assert format_go_float_g(0.0001) == "0.0001"
+    assert format_go_float_g(0.00001) == "1e-05"
+    verify.property(.{ name: "go_float_g_ascii", seed: 204u64, trials: 256u64 }) { mut t =>
+        let x: f64 = draw_biased_f64(mut t)
+        let s: str = format_go_float_g(x)
+        let b: [u8] = s
+        if b.len == 0u64 {
+            return false
+        }
+        for i in 0..b.len {
+            if b[i] >= 128u8 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "property: combined variant UDF decoders and numeric sort keys across 512 random inputs" {
+    verify.property(.{ name: "variant_udf_combined_512", seed: 205u64, trials: 512u64 }) { mut t =>
+        let a: i64 = draw_biased_i64(mut t)
+        let b: i64 = draw_biased_i64(mut t)
+        if !check_i64_sort_order(a, b) {
+            return false
+        }
+        let fa: f64 = draw_biased_f64(mut t)
+        let fb: f64 = draw_biased_f64(mut t)
+        if !check_f64_sort_order(fa, fb) {
+            return false
+        }
+        let meta: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let val: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let key: Vec<u8> = std.draw.bytes(mut t, 24u64)
+        let spec: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        let fields: Vec<u8> = std.draw.bytes(mut t, 64u64)
+        check_variant_decoders_crash_free(
+            meta.view_of()
+            val.view_of()
+            key.view_of()
+            spec.view_of()
+            fields.view_of()
+        )
+    }
+}

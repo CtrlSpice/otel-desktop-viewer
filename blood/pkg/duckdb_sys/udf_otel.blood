@@ -1,0 +1,677 @@
+namespace duckdb_sys
+
+// Vectorized 2,048-row DataChunk scalar UDFs implemented directly in Blood
+// (`@c_fn` callbacks attached automatically to foreign DuckDB worker threads).
+
+priv fn set_udf_error(info: RawFuncInfo, msg: str) needs { RawDuckDb } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(msg) catch {
+            std.Malformed { .. } => c"OTel scalar UDF error"
+        }
+        RawDuckDb.scalar_function_set_error(info, cs)
+    }
+}
+
+priv fn u64_ptr_write(data: std.ffi.MutPtr<u8>, row: u64, val: u64) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(data.raw())
+    p.write_at<u64>(row, val)
+}
+
+priv fn f64_ptr_read(data: std.ffi.MutPtr<u8>, row: u64) -> f64 needs { std.Unsafe } {
+    let p: std.ffi.Ptr<f64> = std.ffi.Ptr.from_raw<f64>(data.raw())
+    p.read_at<f64>(row)
+}
+
+// ----------------------------------------------------------------------------
+// 1. otel_token_mask(spec VARCHAR, fields VARCHAR, VARIADIC parts STRUCT(metadata BLOB, value BLOB)) -> UBIGINT
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_token_mask")
+priv fn udf_token_mask(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let col_count: u64 = RawDuckDb.data_chunk_get_column_count(input)
+        let .Some(out_data) = RawDuckDb.vector_get_data(output) else {
+            set_udf_error(info, "otel_token_mask: missing output vector data")
+            return
+        }
+        if col_count < 2u64 {
+            for r in 0..row_count {
+                u64_ptr_write(out_data, r, 0u64)
+            }
+            return
+        }
+        let .Some(spec_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_token_mask: missing spec vector")
+            return
+        }
+        let .Some(fields_vec) = RawDuckDb.data_chunk_get_vector(input, 1u64) else {
+            set_udf_error(info, "otel_token_mask: missing fields vector")
+            return
+        }
+        let spec_data_opt = RawDuckDb.vector_get_data(spec_vec)
+        let fields_data_opt = RawDuckDb.vector_get_data(fields_vec)
+
+        // Chunk-local spec cache (lock-free & race-free across DuckDB worker threads).
+        let cached_spec: Vec<u8> = []
+        let has_cached: bool = false
+        let cached_ct: CompiledTerms = CompiledTerms {
+            words: []
+            all_word_mask: 0u64
+            terms: []
+            wide: false
+            empty: true
+        }
+
+        let spec_buf: Vec<u8> = []
+        let fields_buf: Vec<u8> = []
+        let meta_buf: Vec<u8> = []
+        let val_buf: Vec<u8> = []
+        let st: TermMatchState = term_match_state_new()
+
+        for r in 0..row_count {
+            if !vec_row_valid(spec_vec, r) {
+                u64_ptr_write(out_data, r, 0u64)
+                continue
+            }
+            let .Some(spec_data) = spec_data_opt else {
+                u64_ptr_write(out_data, r, 0u64)
+                continue
+            }
+            read_duckdb_string_into(spec_data, r, mut spec_buf)
+            if spec_buf.is_empty() {
+                u64_ptr_write(out_data, r, 0u64)
+                continue
+            }
+            if !has_cached || !bytes_eq(cached_spec.view_of(), spec_buf.view_of()) {
+                match compile_token_spec(spec_buf.view_of()) {
+                    .Ok(ct) => {
+                        cached_spec.clear()
+                        cached_spec.push_bytes(spec_buf.view_of())
+                        cached_ct = move ct
+                        has_cached = true
+                    }
+                    .Err(e) => {
+                        set_udf_error(info, e)
+                        return
+                    }
+                }
+            }
+            if cached_ct.empty {
+                u64_ptr_write(out_data, r, 0u64)
+                continue
+            }
+
+            tms_reset(mut st, cached_ct)
+            if vec_row_valid(fields_vec, r) {
+                if fields_data_opt is .Some(fields_data) {
+                    read_duckdb_string_into(fields_data, r, mut fields_buf)
+                    if !fields_buf.is_empty() {
+                        tms_match_text_bytes(mut st, cached_ct, fields_buf.view_of())
+                    }
+                }
+            }
+
+            let c: u64 = 2u64
+            while c < col_count && st.rem > 0u64 {
+                if RawDuckDb.data_chunk_get_vector(input, c) is .Some(struct_vec) {
+                    if vec_row_valid(struct_vec, r) {
+                        meta_buf.clear()
+                        val_buf.clear()
+                        if RawDuckDb.struct_vector_get_child(struct_vec, 0u64) is .Some(meta_vec) {
+                            if vec_row_valid(meta_vec, r) {
+                                if RawDuckDb.vector_get_data(meta_vec) is .Some(mdata) {
+                                    read_duckdb_string_into(mdata, r, mut meta_buf)
+                                }
+                            }
+                        }
+                        if RawDuckDb.struct_vector_get_child(struct_vec, 1u64) is .Some(val_vec) {
+                            if vec_row_valid(val_vec, r) {
+                                if RawDuckDb.vector_get_data(val_vec) is .Some(vdata) {
+                                    read_duckdb_string_into(vdata, r, mut val_buf)
+                                }
+                            }
+                        }
+                        if !meta_buf.is_empty() || !val_buf.is_empty() {
+                            let vm = match parse_variant_meta(meta_buf.view_of()) {
+                                .Ok(m) => m
+                                .Err(e) => {
+                                    set_udf_error(info, e)
+                                    return
+                                }
+                            }
+                            match tms_match_variant_at(
+                                mut st
+                                cached_ct
+                                meta_buf.view_of()
+                                vm
+                                val_buf.view_of()
+                                0u64
+                                false
+                                0u64
+                            ) {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    set_udf_error(info, e)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+                c += 1u64
+            }
+
+            u64_ptr_write(out_data, r, tms_mask(st, cached_ct))
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. otel_go_float_text(value DOUBLE) -> VARCHAR
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_go_float_text")
+priv fn udf_go_float_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let .Some(in_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_go_float_text: missing input vector")
+            return
+        }
+        let in_data_opt = RawDuckDb.vector_get_data(in_vec)
+        let out_str: str = ""
+        for r in 0..row_count {
+            if !vec_row_valid(in_vec, r) {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            let .Some(in_data) = in_data_opt else {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            let x: f64 = f64_ptr_read(in_data, r)
+            out_str.clear()
+            push_go_float_g(mut out_str, x)
+            assign_vec_str(output, r, out_str)
+            vec_set_row_valid(output, r)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. otel_native_text(metadata BLOB, value BLOB) -> VARCHAR
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_native_text")
+priv fn udf_native_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let .Some(meta_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_native_text: missing metadata vector")
+            return
+        }
+        let .Some(val_vec) = RawDuckDb.data_chunk_get_vector(input, 1u64) else {
+            set_udf_error(info, "otel_native_text: missing value vector")
+            return
+        }
+        let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
+        let val_data_opt = RawDuckDb.vector_get_data(val_vec)
+        let meta_buf: Vec<u8> = []
+        let val_buf: Vec<u8> = []
+
+        for r in 0..row_count {
+            if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            read_duckdb_string_into(mdata, r, mut meta_buf)
+            read_duckdb_string_into(vdata, r, mut val_buf)
+            match variant_native_text(meta_buf.view_of(), val_buf.view_of()) {
+                .Ok(text) => {
+                    assign_vec_str(output, r, text)
+                    vec_set_row_valid(output, r)
+                }
+                .Err(e) => {
+                    set_udf_error(info, e)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. otel_native_object_field(metadata BLOB, value BLOB, key VARCHAR) -> BLOB
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_native_object_field")
+priv fn udf_native_object_field(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let .Some(meta_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_native_object_field: missing metadata vector")
+            return
+        }
+        let .Some(val_vec) = RawDuckDb.data_chunk_get_vector(input, 1u64) else {
+            set_udf_error(info, "otel_native_object_field: missing value vector")
+            return
+        }
+        let .Some(key_vec) = RawDuckDb.data_chunk_get_vector(input, 2u64) else {
+            set_udf_error(info, "otel_native_object_field: missing key vector")
+            return
+        }
+        let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
+        let val_data_opt = RawDuckDb.vector_get_data(val_vec)
+        let key_data_opt = RawDuckDb.vector_get_data(key_vec)
+        let meta_buf: Vec<u8> = []
+        let val_buf: Vec<u8> = []
+        let key_buf: Vec<u8> = []
+
+        for r in 0..row_count {
+            if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) || !vec_row_valid(key_vec, r) {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            let (.Some(mdata), .Some(vdata), .Some(kdata)) = (meta_data_opt, val_data_opt, key_data_opt) else {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            read_duckdb_string_into(mdata, r, mut meta_buf)
+            read_duckdb_string_into(vdata, r, mut val_buf)
+            read_duckdb_string_into(kdata, r, mut key_buf)
+            match variant_object_field(meta_buf.view_of(), val_buf.view_of(), key_buf.view_of()) {
+                .Ok(child_bytes) => {
+                    assign_vec_bytes(output, r, child_bytes.view_of())
+                    vec_set_row_valid(output, r)
+                }
+                .Err(e) => {
+                    set_udf_error(info, e)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. otel_home_value_text(metadata BLOB, value BLOB) -> VARCHAR
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_home_value_text")
+priv fn udf_home_value_text(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let .Some(meta_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_home_value_text: missing metadata vector")
+            return
+        }
+        let .Some(val_vec) = RawDuckDb.data_chunk_get_vector(input, 1u64) else {
+            set_udf_error(info, "otel_home_value_text: missing value vector")
+            return
+        }
+        let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
+        let val_data_opt = RawDuckDb.vector_get_data(val_vec)
+        let meta_buf: Vec<u8> = []
+        let val_buf: Vec<u8> = []
+
+        for r in 0..row_count {
+            if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            read_duckdb_string_into(mdata, r, mut meta_buf)
+            read_duckdb_string_into(vdata, r, mut val_buf)
+            match variant_home_value_text(meta_buf.view_of(), val_buf.view_of()) {
+                .Ok(text) => {
+                    assign_vec_str(output, r, text)
+                    vec_set_row_valid(output, r)
+                }
+                .Err(e) => {
+                    set_udf_error(info, e)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. otel_metric_sort_info(metadata BLOB, value BLOB)
+//    -> STRUCT(label VARCHAR, signature VARCHAR, kind VARCHAR, numericKey BLOB)
+// ----------------------------------------------------------------------------
+
+@c_fn("duckdb_blood_udf_metric_sort_info")
+priv fn udf_metric_sort_info(info: RawFuncInfo, input: RawChunk, output: RawVector) {
+    provide { RawDuckDb, std.Unsafe } {
+        let row_count: u64 = RawDuckDb.data_chunk_get_size(input)
+        if row_count == 0u64 {
+            return
+        }
+        let .Some(meta_vec) = RawDuckDb.data_chunk_get_vector(input, 0u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing metadata vector")
+            return
+        }
+        let .Some(val_vec) = RawDuckDb.data_chunk_get_vector(input, 1u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing value vector")
+            return
+        }
+        let .Some(label_vec) = RawDuckDb.struct_vector_get_child(output, 0u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing label child vector")
+            return
+        }
+        let .Some(sig_vec) = RawDuckDb.struct_vector_get_child(output, 1u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing signature child vector")
+            return
+        }
+        let .Some(kind_vec) = RawDuckDb.struct_vector_get_child(output, 2u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing kind child vector")
+            return
+        }
+        let .Some(num_vec) = RawDuckDb.struct_vector_get_child(output, 3u64) else {
+            set_udf_error(info, "otel_metric_sort_info: missing numericKey child vector")
+            return
+        }
+
+        let meta_data_opt = RawDuckDb.vector_get_data(meta_vec)
+        let val_data_opt = RawDuckDb.vector_get_data(val_vec)
+        let meta_buf: Vec<u8> = []
+        let val_buf: Vec<u8> = []
+
+        for r in 0..row_count {
+            if !vec_row_valid(meta_vec, r) || !vec_row_valid(val_vec, r) {
+                vec_set_row_invalid(output, r)
+                vec_set_row_invalid(label_vec, r)
+                vec_set_row_invalid(sig_vec, r)
+                vec_set_row_invalid(kind_vec, r)
+                vec_set_row_invalid(num_vec, r)
+                continue
+            }
+            let (.Some(mdata), .Some(vdata)) = (meta_data_opt, val_data_opt) else {
+                vec_set_row_invalid(output, r)
+                continue
+            }
+            read_duckdb_string_into(mdata, r, mut meta_buf)
+            read_duckdb_string_into(vdata, r, mut val_buf)
+            match variant_metric_sort_info(meta_buf.view_of(), val_buf.view_of()) {
+                .Ok(res) => {
+                    vec_set_row_valid(output, r)
+                    assign_vec_str(label_vec, r, res.label)
+                    vec_set_row_valid(label_vec, r)
+                    assign_vec_str(sig_vec, r, res.signature)
+                    vec_set_row_valid(sig_vec, r)
+                    assign_vec_str(kind_vec, r, res.kind)
+                    vec_set_row_valid(kind_vec, r)
+                    match res.numeric_key {
+                        .Some(key) => {
+                            assign_vec_bytes(num_vec, r, key.view_of())
+                            vec_set_row_valid(num_vec, r)
+                        }
+                        .None => {
+                            vec_set_row_invalid(num_vec, r)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    set_udf_error(info, e)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Registration of all 6 real vectorized scalar UDFs + C aggregate sum_bucket_vectors
+// ============================================================================
+
+priv fn make_simple_logical_type(ty: u32) -> RawLogicalType needs { RawDuckDb } fails { DbError } {
+    match RawDuckDb.create_logical_type(ty) {
+        .Some(lt) => lt
+        .None => fail DbError { message: "out of memory allocating DuckDB logical type" }
+    }
+}
+
+priv fn make_variant_parts_struct_type() -> RawLogicalType needs { RawDuckDb } fails { DbError } {
+    let t0 = make_simple_logical_type(DUCKDB_TYPE_BLOB)?
+    let t1 = make_simple_logical_type(DUCKDB_TYPE_BLOB) catch {
+        e => {
+            destroy_lt(t0)
+            fail e
+        }
+    }
+    let types: [RawLogicalType; 2] = [t0, t1]
+    let n0: std.ffi.CStr = c"metadata"
+    let n1: std.ffi.CStr = c"value"
+    let names: [u64; 2] = [n0.as_ptr(), n1.as_ptr()]
+    let st_opt = RawDuckDb.create_struct_type(types, names, 2u64)
+    destroy_lt(t0)
+    destroy_lt(t1)
+    match st_opt {
+        .Some(st) => st
+        .None => fail DbError { message: "failed to create variant parts struct logical type" }
+    }
+}
+
+priv fn make_metric_sort_info_struct_type() -> RawLogicalType needs { RawDuckDb } fails { DbError } {
+    let t0 = make_simple_logical_type(DUCKDB_TYPE_VARCHAR)?
+    let t1 = make_simple_logical_type(DUCKDB_TYPE_VARCHAR) catch {
+        e => {
+            destroy_lt(t0)
+            fail e
+        }
+    }
+    let t2 = make_simple_logical_type(DUCKDB_TYPE_VARCHAR) catch {
+        e => {
+            destroy_lt(t0)
+            destroy_lt(t1)
+            fail e
+        }
+    }
+    let t3 = make_simple_logical_type(DUCKDB_TYPE_BLOB) catch {
+        e => {
+            destroy_lt(t0)
+            destroy_lt(t1)
+            destroy_lt(t2)
+            fail e
+        }
+    }
+    let types: [RawLogicalType; 4] = [t0, t1, t2, t3]
+    let n0: std.ffi.CStr = c"label"
+    let n1: std.ffi.CStr = c"signature"
+    let n2: std.ffi.CStr = c"kind"
+    let n3: std.ffi.CStr = c"numericKey"
+    let names: [u64; 4] = [n0.as_ptr(), n1.as_ptr(), n2.as_ptr(), n3.as_ptr()]
+    let st_opt = RawDuckDb.create_struct_type(types, names, 4u64)
+    destroy_lt(t0)
+    destroy_lt(t1)
+    destroy_lt(t2)
+    destroy_lt(t3)
+    match st_opt {
+        .Some(st) => st
+        .None => fail DbError { message: "failed to create metric sort info struct logical type" }
+    }
+}
+
+priv fn register_scalar_udf_types(
+    conn: RawConn
+    name: std.ffi.CStr
+    label: str
+    params: [u32]
+    varargs: Option<RawLogicalType>
+    ret_type: RawLogicalType
+    special_nulls: bool
+    cb: std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+) needs { RawDuckDb } fails { DbError } {
+    let .Some(sf) = RawDuckDb.create_scalar_function() else {
+        fail DbError { message: "out of memory allocating scalar UDF ${label}" }
+    }
+    RawDuckDb.scalar_function_set_name(sf, name)
+    for i in 0..params.len {
+        let lt = RawDuckDb.create_logical_type(params[i])
+        match lt {
+            .Some(t) => {
+                RawDuckDb.scalar_function_add_parameter(sf, t)
+                destroy_lt(t)
+            }
+            .None => {
+                destroy_sf(sf)
+                fail DbError { message: "out of memory allocating parameter type for ${label}" }
+            }
+        }
+    }
+    if varargs is .Some(va) {
+        RawDuckDb.scalar_function_set_varargs(sf, va)
+    }
+    RawDuckDb.scalar_function_set_return_type(sf, ret_type)
+    if special_nulls {
+        RawDuckDb.scalar_function_set_special_handling(sf)
+    }
+    RawDuckDb.scalar_function_set_function(sf, cb)
+    let rc: i32 = RawDuckDb.register_scalar_function(conn, sf)
+    destroy_sf(sf)
+    if rc != DUCKDB_SUCCESS {
+        fail DbError { message: "failed to register scalar UDF: ${label}" }
+    }
+}
+
+priv fn register_all_otel_udfs(conn: RawConn) needs { RawDuckDb } fails { DbError } {
+    let varchar_t = make_simple_logical_type(DUCKDB_TYPE_VARCHAR)?
+    let blob_t = make_simple_logical_type(DUCKDB_TYPE_BLOB) catch {
+        e => {
+            destroy_lt(varchar_t)
+            fail e
+        }
+    }
+    let ubig_t = make_simple_logical_type(DUCKDB_TYPE_UBIGINT) catch {
+        e => {
+            destroy_lt(varchar_t)
+            destroy_lt(blob_t)
+            fail e
+        }
+    }
+    let parts_t = make_variant_parts_struct_type() catch {
+        e => {
+            destroy_lt(varchar_t)
+            destroy_lt(blob_t)
+            destroy_lt(ubig_t)
+            fail e
+        }
+    }
+    let sort_info_t = make_metric_sort_info_struct_type() catch {
+        e => {
+            destroy_lt(varchar_t)
+            destroy_lt(blob_t)
+            destroy_lt(ubig_t)
+            destroy_lt(parts_t)
+            fail e
+        }
+    }
+
+    let reg = try {
+        // 1. otel_token_mask(spec VARCHAR, fields VARCHAR, VARIADIC STRUCT(metadata BLOB, value BLOB)) -> UBIGINT
+        register_scalar_udf_types(
+            conn
+            c"otel_token_mask"
+            "otel_token_mask"
+            [DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR]
+            .Some(parts_t)
+            ubig_t
+            true
+            RawDuckDb.udf_token_mask_fn()
+        )?
+        // 2. otel_go_float_text(value DOUBLE) -> VARCHAR
+        register_scalar_udf_types(
+            conn
+            c"otel_go_float_text"
+            "otel_go_float_text"
+            [DUCKDB_TYPE_DOUBLE]
+            .None
+            varchar_t
+            true
+            RawDuckDb.udf_go_float_text_fn()
+        )?
+        // 3. otel_native_text(metadata BLOB, value BLOB) -> VARCHAR
+        register_scalar_udf_types(
+            conn
+            c"otel_native_text"
+            "otel_native_text"
+            [DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB]
+            .None
+            varchar_t
+            false
+            RawDuckDb.udf_native_text_fn()
+        )?
+        // 4. otel_native_object_field(metadata BLOB, value BLOB, key VARCHAR) -> BLOB
+        register_scalar_udf_types(
+            conn
+            c"otel_native_object_field"
+            "otel_native_object_field"
+            [DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB, DUCKDB_TYPE_VARCHAR]
+            .None
+            blob_t
+            false
+            RawDuckDb.udf_native_object_field_fn()
+        )?
+        // 5. otel_home_value_text(metadata BLOB, value BLOB) -> VARCHAR
+        register_scalar_udf_types(
+            conn
+            c"otel_home_value_text"
+            "otel_home_value_text"
+            [DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB]
+            .None
+            varchar_t
+            false
+            RawDuckDb.udf_home_value_text_fn()
+        )?
+        // 6. otel_metric_sort_info(metadata BLOB, value BLOB) -> STRUCT(label, signature, kind, numericKey)
+        register_scalar_udf_types(
+            conn
+            c"otel_metric_sort_info"
+            "otel_metric_sort_info"
+            [DUCKDB_TYPE_BLOB, DUCKDB_TYPE_BLOB]
+            .None
+            sort_info_t
+            false
+            RawDuckDb.udf_metric_sort_info_fn()
+        )?
+        // 7. Streaming C aggregate sum_bucket_vectors(HUGEINT[] | UBIGINT[] | BIGINT[] | INTEGER[]) -> HUGEINT[]
+        if RawDuckDb.register_sum_bucket_vectors(conn) != 0 {
+            fail DbError { message: "failed to register C aggregate UDF: sum_bucket_vectors" }
+        }
+    }
+
+    destroy_lt(varchar_t)
+    destroy_lt(blob_t)
+    destroy_lt(ubig_t)
+    destroy_lt(parts_t)
+    destroy_lt(sort_info_t)
+
+    match reg {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}

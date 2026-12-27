@@ -292,3 +292,205 @@ test "C list appenders reject oversized list counts cleanly without leaking or c
         assert r2 is .Err(_)
     }
 }
+
+test "vectorized otel_token_mask handles inline/heap strings, NULLs, variadic structs, and parallel workers" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        let spec = "[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]"
+        let stmt = conn.prepare("select otel_token_mask(?, 'alpha root')")?
+        defer Statement.destroy(move stmt)
+        stmt.bind_str(1, spec)?
+        let r0 = stmt.query()?
+        defer ResultSet.destroy(move r0)
+        assert r0.get_u64(0, 0) == 1u64
+
+        // Variadic VARIANT struct + NULL fields + nested object match
+        let q1 = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]', null, (variant_to_parquet_variant(variant_normalize(('{\"http\":\"ok\",\"nested\":{\"k\":\"timeout\"}}'::json)::variant)))::struct(metadata blob, value blob))"
+        )?
+        assert q1 == .Some(8u64)
+
+        // Multiple variadic arguments with an interleaved NULL struct
+        let q2 = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]', 'alpha', null::struct(metadata blob, value blob), (variant_to_parquet_variant(variant_normalize(('{\"tag\":\"beta-long-heap-string-over-twelve-bytes\"}'::json)::variant)))::struct(metadata blob, value blob))"
+        )?
+        assert q2 == .Some(7u64)
+
+        // All NULL arguments return 0 (SpecialNullHandling); inner null matches Go [][]string
+        let q_null = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"]]', null, null::struct(metadata blob, value blob))"
+        )?
+        assert q_null == .Some(0u64)
+        let q_null_spec = conn.query_u64("select otel_token_mask(null, 'alpha')")?
+        assert q_null_spec == .Some(0u64)
+        let q_inner_null = conn.query_u64("select otel_token_mask('[[\"alpha\", null], [\"alpha\"]]', 'alpha')")?
+        assert q_inner_null == .Some(2u64)
+        assert conn.query_str("select make_timestamp_ns(-1::bigint)")? == .Some("1969-12-31 23:59:59.999999999")
+        assert conn.query_str("select make_timestamp_ns(1000000005::bigint)")? == .Some("1970-01-01 00:00:01.000000005")
+
+        // Multi-chunk (>2,048 rows) + parallel threads = 4 mixing <=12B inline and >12B heap strings + NULL rows
+        conn.exec("set threads = 4")?
+        let par_hits = conn.query_u64(
+            "select count(*) from range(6000) t(i) where (otel_token_mask('[[\"timeout\"],[\"short\"]]', case when i % 300 = 0 then 'alpha timeout payload exceeding twelve bytes' when i % 300 = 1 then 'short' when i % 300 = 2 then null else 'other_non_matching_entry_exceeding_twelve_bytes' end) & 3::ubigint) <> 0::ubigint"
+        )?
+        assert par_hits == .Some(40u64)
+
+        // Malformed JSON spec surfaces a DuckDB execution error
+        let bad = try { conn.query_u64("select otel_token_mask('not-json', 'alpha')")? }
+        assert bad is .Err(_)
+    }
+}
+
+test "vectorized otel_go_float_text formats finite, non-finite, and NULL values across multi-row chunks" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        assert conn.query_str("select otel_go_float_text(0.87654321::double)")? == .Some("0.87654321")
+        assert conn.query_str("select otel_go_float_text(1234567.875::double)")? == .Some("1.234567875e+06")
+        assert conn.query_str("select otel_go_float_text('NaN'::double)")? == .Some("NaN")
+        assert conn.query_str("select otel_go_float_text('Infinity'::double)")? == .Some("+Inf")
+        assert conn.query_str("select otel_go_float_text('-Infinity'::double)")? == .Some("-Inf")
+        assert conn.query_str("select otel_go_float_text(-(0.0::double))")? == .Some("-0")
+        let neg0_stmt = conn.prepare("select otel_go_float_text(?)")?
+        defer Statement.destroy(move neg0_stmt)
+        neg0_stmt.bind_f64(1, std.f64.from_bits(NEG_ZERO_BITS))?
+        let neg0_res = neg0_stmt.query()?
+        defer ResultSet.destroy(move neg0_res)
+        assert neg0_res.get_str(0, 0)? == "-0"
+        assert conn.query_str("select otel_go_float_text(null::double)")? == .None
+
+        // Span multiple 2,048-row chunks with mixed NULL and non-NULL rows
+        let cnt = conn.query_u64(
+            "select count(*) from range(3000) t(i) where otel_go_float_text(case when i % 10 = 0 then null::double else (i::double + 0.5) end) is not null"
+        )?
+        assert cnt == .Some(2700u64)
+    }
+}
+
+test "vectorized otel_native_text, otel_native_object_field, otel_home_value_text, and otel_metric_sort_info match Go" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        // otel_native_text on strings (inline <=12B & heap >12B), numbers, arrays, maps, and NULLs
+        let t_str = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize('hello-long-heap-string'::varchar::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_str == .Some("hello-long-heap-string")
+
+        let t_map = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"z\":9007199254740993,\"a\":\"<>&\"}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_map == .Some("{\"a\":\"<>&\",\"z\":9007199254740993}")
+
+        let t_nan_arr = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(['NaN'::double]::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_nan_arr == .Some("")
+
+        let t_null = conn.query_str("select otel_native_text(null::blob, null::blob)")?
+        assert t_null == .None
+
+        // otel_native_object_field dynamic key extraction (including inline & >12B keys and roundtrip into variant)
+        let extracted = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"short\":\"ok\",\"long_key_exceeding_12\":\"nested_value_exceeding_12\"}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_text((variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(v.metadata, v.value, 'long_key_exceeding_12'))))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(v.metadata, v.value, 'long_key_exceeding_12'))))::struct(metadata blob, value blob)).value) from p"
+        )?
+        assert extracted == .Some("nested_value_exceeding_12")
+
+        // Missing key raises a clean SQL error
+        let missing = try {
+            conn.query_str(
+                "with p as (select variant_to_parquet_variant(variant_normalize(('{\"a\":1}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_object_field(v.metadata, v.value, 'nope')::varchar from p"
+            )?
+        }
+        assert missing is .Err(_)
+
+        // otel_home_value_text exact Copy spelling
+        let home_arr = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"k\":[9007199254740993,null]}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_arr == .Some("{\n  \"k\": [\n    9007199254740993,\n    null\n  ]\n}")
+
+        let home_exp = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(1e-7::double::variant))::struct(metadata blob, value blob) as v) select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_exp == .Some("1e-7")
+
+        // otel_metric_sort_info exact mixed int64 / double ordering and NULL numericKey for strings
+        let ordered = conn.query_str(
+            "with vals(tag, v) as (values ('str', 'abc'::varchar::variant), ('nan', 'NaN'::double::variant), ('inf', 'Infinity'::double::variant), ('odd', 9007199254740993::bigint::variant), ('even', 9007199254740992::bigint::variant), ('ninf', '-Infinity'::double::variant), ('zero', 0::bigint::variant)), infos as (select tag, otel_metric_sort_info((variant_to_parquet_variant(variant_normalize(v))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(v))::struct(metadata blob, value blob)).value) as info from vals) select string_agg(tag, ',' order by (info.numericKey is null) asc, info.numericKey asc) from infos"
+        )?
+        assert ordered == .Some("ninf,zero,even,odd,inf,nan,str")
+    }
+}
+
+test "C aggregate sum_bucket_vectors handles mismatched lengths, NULLs, HUGEINT totals, parallel combine, and 16384 cap" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        // Unequal lengths, NULL rows, and NULL elements inside lists
+        let mixed = conn.query_str(
+            "select sum_bucket_vectors(v)::varchar from (values ([1, 2, 3]::ubigint[]), (null::ubigint[]), ([4, null]::ubigint[]), ([10, 20, 30, 40]::ubigint[])) t(v)"
+        )?
+        assert mixed == .Some("[15, 22, 33, 40]")
+
+        // All-NULL group returns NULL; empty-list group returns []
+        assert conn.query_str("select sum_bucket_vectors(v)::varchar from (values (null::ubigint[]), (null::ubigint[])) t(v)")? == .None
+        assert conn.query_str("select sum_bucket_vectors(v)::varchar from (values ([]::ubigint[]), (null::ubigint[])) t(v)")? == .Some("[]")
+
+        // Exact HUGEINT totals above uint64_max (no 64-bit overflow)
+        let huge = conn.query_str(
+            "select sum_bucket_vectors(v)::varchar from (values ([18446744073709551615::ubigint]), ([18446744073709551615::ubigint])) t(v)"
+        )?
+        assert huge == .Some("[36893488147419103230]")
+
+        // Parallel GROUP BY across 5,000 rows (exercises multi-thread update, combine, and finalize with offset)
+        conn.exec("set threads = 4")?
+        let grp_rs = conn.query(
+            "select g, sum_bucket_vectors([1::ubigint, (g + 1)::ubigint, 2::ubigint])::varchar from (select i % 5 as g from range(5000) t(i)) group by g order by g"
+        )?
+        defer ResultSet.destroy(move grp_rs)
+        assert grp_rs.row_count() == 5u64
+        assert grp_rs.get_str(1, 0)? == "[1000, 1000, 2000]"
+        assert grp_rs.get_str(1, 4)? == "[1000, 5000, 2000]"
+
+        // Exact 16,384 bucket boundary succeeds (including constant vector input); 16,385 fails cleanly with safety cap error
+        let ok_cap = conn.query_u64(
+            "select len(sum_bucket_vectors(list_transform(range(0, 16384), lambda x: 1::bigint))) from range(2)"
+        )?
+        assert ok_cap == .Some(16_384u64)
+
+        let over_cap = try {
+            conn.query_str("select sum_bucket_vectors(list_transform(range(0, 16385), lambda x: 1::bigint))::varchar from range(1)")?
+        }
+        match over_cap {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("16384")
+        }
+
+        // HUGEINT signed overflow is rejected cleanly without UB
+        let overflow = try {
+            conn.query_str("select sum_bucket_vectors(v)::varchar from (values ([170141183460469231731687303715884105727::hugeint]), ([1::hugeint])) t(v)")?
+        }
+        match overflow {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("overflow")
+        }
+    }
+}
