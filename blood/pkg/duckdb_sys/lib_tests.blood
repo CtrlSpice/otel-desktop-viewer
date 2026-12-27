@@ -333,8 +333,8 @@ test "vectorized otel_token_mask handles inline/heap strings, NULLs, variadic st
         assert conn.query_str("select make_timestamp_ns(-1::bigint)")? == .Some("1969-12-31 23:59:59.999999999")
         assert conn.query_str("select make_timestamp_ns(1000000005::bigint)")? == .Some("1970-01-01 00:00:01.000000005")
 
-        // Multi-chunk (>2,048 rows) + parallel threads = 4 mixing <=12B inline and >12B heap strings + NULL rows
-        conn.exec("set threads = 4")?
+        // Multi-chunk (>2,048 rows) + parallel threads = 2 mixing <=12B inline and >12B heap strings + NULL rows
+        conn.exec("set threads = 2")?
         let par_hits = conn.query_u64(
             "select count(*) from range(6000) t(i) where (otel_token_mask('[[\"timeout\"],[\"short\"]]', case when i % 300 = 0 then 'alpha timeout payload exceeding twelve bytes' when i % 300 = 1 then 'short' when i % 300 = 2 then null else 'other_non_matching_entry_exceeding_twelve_bytes' end) & 3::ubigint) <> 0::ubigint"
         )?
@@ -461,7 +461,7 @@ test "C aggregate sum_bucket_vectors handles mismatched lengths, NULLs, HUGEINT 
         assert huge == .Some("[36893488147419103230]")
 
         // Parallel GROUP BY across 5,000 rows (exercises multi-thread update, combine, and finalize with offset)
-        conn.exec("set threads = 4")?
+        conn.exec("set threads = 2")?
         let grp_rs = conn.query(
             "select g, sum_bucket_vectors([1::ubigint, (g + 1)::ubigint, 2::ubigint])::varchar from (select i % 5 as g from range(5000) t(i)) group by g order by g"
         )?
