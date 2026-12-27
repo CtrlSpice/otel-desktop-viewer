@@ -1,0 +1,240 @@
+namespace mcp_server
+
+/// Sealed token bound to a specific `(session.Epoch, session.CommitGen, handle_id)` tuple.
+/// Private fields prevent external callers from forging an epoch-scoped cache token.
+@derive(Eq, Show)
+pub struct EpochFrameToken {
+    priv epoch_id: u64
+    priv commit_gen: u64
+    priv handle_id: str
+}
+
+pub fn EpochFrameToken.epoch_id(t: EpochFrameToken) -> u64 {
+    t.epoch_id
+}
+
+pub fn EpochFrameToken.commit_gen(t: EpochFrameToken) -> u64 {
+    t.commit_gen
+}
+
+pub fn EpochFrameToken.handle_id(t: EpochFrameToken) -> str {
+    t.handle_id.clone()
+}
+
+pub fn EpochFrameToken.wire_id(t: EpochFrameToken) -> str {
+    "ep${t.epoch_id}_g${t.commit_gen}_${t.handle_id}"
+}
+
+priv fn parse_wire_token(wire: str) -> Option<(u64, u64, str)> {
+    let bytes: [u8] = wire
+    if bytes.len < 6u64 || bytes[0u64] != 'e' || bytes[1u64] != 'p' {
+        return .None
+    }
+    let idx: u64 = 2u64
+    let ep: u64 = 0u64
+    let ep_digits: u64 = 0u64
+    while idx < bytes.len && bytes[idx] >= '0' && bytes[idx] <= '9' {
+        let d = (bytes[idx] - '0').to_u64()
+        if ep > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        ep = ep * 10u64 + d
+        ep_digits += 1u64
+        idx += 1u64
+    }
+    if ep_digits == 0u64 || idx + 2u64 >= bytes.len || bytes[idx] != '_' || bytes[idx + 1u64] != 'g' {
+        return .None
+    }
+    idx += 2u64
+    let gen: u64 = 0u64
+    let gen_digits: u64 = 0u64
+    while idx < bytes.len && bytes[idx] >= '0' && bytes[idx] <= '9' {
+        let d = (bytes[idx] - '0').to_u64()
+        if gen > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        gen = gen * 10u64 + d
+        gen_digits += 1u64
+        idx += 1u64
+    }
+    if gen_digits == 0u64 || idx + 1u64 >= bytes.len || bytes[idx] != '_' {
+        return .None
+    }
+    idx += 1u64
+    let rest_bytes: Vec<u8> = Vec.with_capacity<u8>(bytes.len - idx)
+    while idx < bytes.len {
+        let b = bytes[idx]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return .None
+        }
+        rest_bytes.push(b)
+        idx += 1u64
+    }
+    if rest_bytes.is_empty() {
+        return .None
+    }
+    let handle = std.bytes.to_str(rest_bytes.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((ep, gen, handle))
+}
+
+@derive(Eq, Show)
+pub enum FrameLookup {
+    Hit { payload: str }
+    StaleEpoch { token_epoch: u64, current_epoch: u64, current_db: str }
+    StaleGeneration { token_gen: u64, current_gen: u64 }
+    NotFound
+    Malformed
+}
+
+@derive(Eq, Show)
+priv struct CachedFrameEntry {
+    id: str
+    payload: str
+    byte_len: u64
+}
+
+@derive(Eq, Show)
+priv struct CachedFrameStore {
+    entries: Vec<CachedFrameEntry>
+    total_bytes: u64
+}
+
+priv fn CachedFrameStore.empty() -> CachedFrameStore {
+    CachedFrameStore {
+        entries: []
+        total_bytes: 0u64
+    }
+}
+
+/// Epoch- and CommitGen-fenced MCP frame cache backed by `session.EpochCache`.
+///
+/// Fixes Go's cross-database `arrowCache` leak by construction: any active database switch
+/// (`Epoch(N) -> Epoch(N+1)`) or telemetry mutation (`CommitGen`) invalidates prior handles,
+/// returning `.StaleEpoch` or `.StaleGeneration` deterministically.
+pub struct FrameCache {
+    priv inner: session.EpochCache<CachedFrameStore>
+    priv max_items: u64
+    priv max_bytes: u64
+    priv next_seq: u64
+}
+
+pub fn FrameCache.new(max_items: u64, max_bytes: u64) -> FrameCache {
+    let items = if max_items == 0u64 { 32u64 } else { max_items }
+    let bytes = if max_bytes == 0u64 { 4_194_304u64 } else { max_bytes }
+    FrameCache {
+        inner: session.EpochCache.new<CachedFrameStore>()
+        max_items: items
+        max_bytes: bytes
+        next_seq: 1u64
+    }
+}
+
+pub fn FrameCache.put(
+    mut c: FrameCache
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    payload: str
+) -> Result<EpochFrameToken, str> {
+    let sz = payload.len()
+    if sz > c.max_bytes {
+        return .Err("frame size ${sz} bytes exceeds cache limit of ${c.max_bytes} bytes")
+    }
+    let handle_id = "frame_${c.next_seq}"
+    c.next_seq += 1u64
+
+    let store = match c.inner.get(epoch.clone(), commit_gen) {
+        .Some(existing) => existing
+        .None => CachedFrameStore.empty()
+    }
+    store.entries.push(CachedFrameEntry {
+        id: handle_id.clone()
+        payload: payload.clone()
+        byte_len: sz
+    })
+    store.total_bytes += sz
+
+    // Bounded FIFO eviction when item count or total byte budget is exceeded.
+    let drop_n: u64 = 0u64
+    let remaining_items = store.entries.len()
+    let remaining_bytes = store.total_bytes
+    while drop_n < store.entries.len() && (remaining_items > c.max_items || remaining_bytes > c.max_bytes) {
+        remaining_bytes -= store.entries[drop_n].byte_len
+        remaining_items -= 1u64
+        drop_n += 1u64
+    }
+    if drop_n > 0u64 {
+        let kept: Vec<CachedFrameEntry> = Vec.with_capacity<CachedFrameEntry>(store.entries.len() - drop_n)
+        for i in drop_n..store.entries.len() {
+            kept.push(store.entries[i].clone())
+        }
+        store.entries = move kept
+        store.total_bytes = remaining_bytes
+    }
+
+    let stored = c.inner.put(epoch.clone(), commit_gen, move store)
+    if !stored {
+        return .Err("stale session epoch: refusing to cache frame for older epoch ${epoch.id()}")
+    }
+    .Ok(EpochFrameToken {
+        epoch_id: epoch.id()
+        commit_gen: commit_gen.value()
+        handle_id: move handle_id
+    })
+}
+
+pub fn FrameCache.get_by_wire(
+    c: FrameCache
+    wire_token: str
+    current_epoch: session.Epoch
+    current_gen: session.CommitGen
+) -> FrameLookup {
+    let .Some((tok_epoch, tok_gen, handle_id)) = parse_wire_token(wire_token) else {
+        return .Malformed
+    }
+    if tok_epoch != current_epoch.id() {
+        return .StaleEpoch {
+            token_epoch: tok_epoch
+            current_epoch: current_epoch.id()
+            current_db: current_epoch.db_name()
+        }
+    }
+    if tok_gen != current_gen.value() {
+        return .StaleGeneration {
+            token_gen: tok_gen
+            current_gen: current_gen.value()
+        }
+    }
+    let .Some(store) = c.inner.get(current_epoch, current_gen) else {
+        return .NotFound
+    }
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].id == handle_id {
+            return .Hit { payload: store.entries[i].payload.clone() }
+        }
+    }
+    .NotFound
+}
+
+pub fn FrameCache.get_by_token(
+    c: FrameCache
+    token: EpochFrameToken
+    current_epoch: session.Epoch
+    current_gen: session.CommitGen
+) -> FrameLookup {
+    c.get_by_wire(token.wire_id(), current_epoch, current_gen)
+}
+
+pub fn FrameCache.invalidate_for_epoch(
+    mut c: FrameCache
+    next_epoch: session.Epoch
+    next_gen: session.CommitGen
+) {
+    c.inner.invalidate_for_epoch(next_epoch, next_gen)
+}
+
+pub fn FrameCache.cached_epoch_id(c: FrameCache) -> Option<u64> {
+    c.inner.cached_epoch_id()
+}

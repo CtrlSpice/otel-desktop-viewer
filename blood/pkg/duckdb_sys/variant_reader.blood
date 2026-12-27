@@ -989,6 +989,165 @@ priv fn push_as_raw_json(
     .Err("non-OTel VARIANT type")
 }
 
+priv fn push_variant_json_node(
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    depth: u64
+    mut out: str
+) -> Result<(), str> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: nesting depth exceeds limit")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        push_go_json_str_no_html(mut out, s)
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        out.push("[")
+        for i in 0..arr.num_elements {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let elem_off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if elem_off > val.len - arr.data_start {
+                return .Err("variant: array element offset out of bounds")
+            }
+            match push_variant_json_node(meta, vm, val, arr.data_start + elem_off, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        out.push("]")
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        let entries: Vec<ObjEntry> = match sorted_object_entries(meta, vm, val, obj) {
+            .Ok(es) => es
+            .Err(e) => return .Err(e)
+        }
+        out.push("{")
+        for i in 0..entries.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let e: ObjEntry = entries.items.get(i).clone()
+            push_go_json_str_no_html(mut out, e.key)
+            out.push(":")
+            match push_variant_json_node(meta, vm, val, e.val_pos, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e2) => return .Err(e2)
+            }
+        }
+        out.push("}")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_NULL {
+        out.push("null")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_TRUE {
+        out.push("true")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_FALSE {
+        out.push("false")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT8 {
+        let n: i64 = match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT16 {
+        let n: i64 = match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT32 {
+        let n: i64 = match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT64 {
+        let n: i64 = match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        push_es6_float(mut out, d, true)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        out.push("\"")
+        if blen > 0u64 {
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut out, bs, bs.len, std.enc.Base64.Standard)
+        }
+        out.push("\"")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        push_go_json_str_no_html(mut out, s)
+        return .Ok(())
+    }
+    .Err("non-OTel VARIANT type")
+}
+
+/// Formats a Parquet VARIANT `(metadata, value)` pair into valid JSON strictly at the outer
+/// display edge (MCP/CLI), preserving exact 64-bit integers and quoting non-finite floats.
+pub fn variant_to_json(meta: [u8], val: [u8]) -> Result<str, str> {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return .Ok("null")
+    }
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let out: str = ""
+    match push_variant_json_node(meta, vm, val, 0u64, 0u64, mut out) {
+        .Ok(_) => .Ok(move out)
+        .Err(e) => .Err(e)
+    }
+}
+
 pub fn variant_native_text(meta: [u8], val: [u8]) -> Result<str, str> {
     let vm: VariantMeta = match parse_variant_meta(meta) {
         .Ok(m) => m

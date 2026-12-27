@@ -126,11 +126,33 @@ priv fn replace_active_store(
     }
 }
 
+priv fn drop_writer_slot(move ws_opt: Option<store.WriterSession>) needs { duckdb_sys.DuckDb } {
+    match ws_opt {
+        .Some(ws) => store.WriterSession.close(move ws)
+        .None => {}
+    }
+}
+
+priv fn close_cached_writer(
+    writer_slot: std.sync.Shared<std.sync.Mutex<Option<store.WriterSession>>>
+) needs { duckdb_sys.DuckDb } {
+    std.sync.Shared.with_mutex(writer_slot) { mut slot =>
+        let prev = std.Option.take(mut slot)
+        match prev {
+            .Some(ws) => store.WriterSession.close(move ws)
+            .None => {}
+        }
+    }
+}
+
 /// Shareable linear coordinator owning the active DuckDB `Store`, strictly monotonic
 /// `session.Epoch`, `CommitGen`, `RejectionRing`, subscriber notifications, and
 /// 3-phase fenced epoch switches.
+///
+/// Strict lock hierarchy: `switch_lock -> writer_slot -> state`.
 pub linear struct Coordinator {
     priv state: std.sync.Shared<std.sync.Mutex<CoordState>>
+    priv writer_slot: std.sync.Shared<std.sync.Mutex<Option<store.WriterSession>>>
     priv switch_lock: std.sync.Shared<std.sync.Mutex<u8>>
     priv ddl_dir: str
 }
@@ -147,6 +169,7 @@ pub linear struct ReadLease {
 /// Must be consumed by committing or aborting; while held, switches drain cleanly behind it.
 pub linear struct WriteLease {
     priv state: std.sync.Shared<std.sync.Mutex<CoordState>>
+    priv writer_slot: std.sync.Shared<std.sync.Mutex<Option<store.WriterSession>>>
     priv epoch: Epoch
 }
 
@@ -180,6 +203,7 @@ pub fn Coordinator.from_verified(
     }
     Coordinator {
         state: std.sync.Shared.new_mutex(move st)
+        writer_slot: std.sync.Shared.new_mutex<Option<store.WriterSession>>(.None)
         switch_lock: std.sync.Shared.new_mutex(0u8)
         ddl_dir: ddl_dir.clone()
     }
@@ -211,6 +235,7 @@ priv fn coord_new_conformance(
     }
     Coordinator {
         state: std.sync.Shared.new_mutex(move st)
+        writer_slot: std.sync.Shared.new_mutex<Option<store.WriterSession>>(.None)
         switch_lock: std.sync.Shared.new_mutex(0u8)
         ddl_dir: ""
     }
@@ -257,6 +282,7 @@ pub fn Coordinator.open_pinned(
 pub fn Coordinator.share(c: Coordinator) -> Coordinator {
     Coordinator {
         state: std.sync.Shared.share(c.state)
+        writer_slot: std.sync.Shared.share(c.writer_slot)
         switch_lock: std.sync.Shared.share(c.switch_lock)
         ddl_dir: c.ddl_dir.clone()
     }
@@ -264,19 +290,21 @@ pub fn Coordinator.share(c: Coordinator) -> Coordinator {
 
 /// Releases one handle without closing the coordinator unless it is the final handle.
 pub fn Coordinator.release(move c: Coordinator) needs { duckdb_sys.DuckDb } {
-    let Coordinator { state, switch_lock, ddl_dir: _ } = c
+    let Coordinator { state, writer_slot, switch_lock, ddl_dir: _ } = c
+    // Release writer_slot before state so any cached WriterSession disconnects before Database.close.
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
     std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
     std.sync.Shared.release_mutex(move switch_lock)
 }
 
 /// Drains active leases/writes, closes the underlying DuckDB handle, notifies subscribers,
 /// and releases this coordinator handle.
-/// Acquires `switch_lock` first (strict lock hierarchy `switch_lock -> state`) so concurrent
-/// switches, creates, lists, or deletes can never hijack a closing drain or act on a closed DB.
+/// Acquires `switch_lock` first (strict lock hierarchy `switch_lock -> writer_slot -> state`)
+/// so concurrent switches, creates, lists, or deletes can never hijack a closing drain.
 pub fn Coordinator.close(move c: Coordinator) needs { duckdb_sys.DuckDb } {
     std.sync.Shared.with_mutex(c.switch_lock) { mut _sw =>
         loop {
-            let wait_opt: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(c.state) { mut st =>
+            let step: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(c.state) { mut st =>
                 if st.phase is .Closed {
                     return Option.None
                 }
@@ -286,19 +314,7 @@ pub fn Coordinator.close(move c: Coordinator) needs { duckdb_sys.DuckDb } {
                     notify_subscribers(mut st, Event.DrainStarted { epoch_id: eid })
                 }
                 if coord_is_drained(st) && !(st.phase is .Switching) {
-                    st.phase = CoordPhase.Closed
-                    st.store_attached = false
-                    let final_id = st.epoch.id()
-                    let old_store = std.Option.take(mut st.active_store)
-                    match old_store {
-                        .Some(s) => {
-                            let _ck = checkpoint_best_effort(s)
-                            store.Store.close(move s)
-                        }
-                        .None => {}
-                    }
-                    notify_subscribers(mut st, Event.Closed { final_epoch_id: final_id })
-                    wake_all_drain_waiters(mut st)
+                    st.phase = CoordPhase.Switching
                     Option.None
                 } else {
                     let ch = std.sync.Channel.new<()>(1u64)
@@ -306,12 +322,31 @@ pub fn Coordinator.close(move c: Coordinator) needs { duckdb_sys.DuckDb } {
                     Option.Some(move ch)
                 }
             }
-            match wait_opt {
+            match step {
                 .None => break
                 .Some(ch) => {
                     let _woke = wait_drain_signal(ch)
                     std.sync.Channel.release(move ch)
                 }
+            }
+        }
+        // Close cached WriterSession while drained and in Switching before closing active_store.
+        close_cached_writer(c.writer_slot)
+        std.sync.Shared.with_mutex(c.state) { mut st =>
+            if !(st.phase is .Closed) {
+                st.phase = CoordPhase.Closed
+                st.store_attached = false
+                let final_id = st.epoch.id()
+                let old_store = std.Option.take(mut st.active_store)
+                match old_store {
+                    .Some(s) => {
+                        let _ck = checkpoint_best_effort(s)
+                        store.Store.close(move s)
+                    }
+                    .None => {}
+                }
+                notify_subscribers(mut st, Event.Closed { final_epoch_id: final_id })
+                wake_all_drain_waiters(mut st)
             }
         }
     }
@@ -366,6 +401,17 @@ pub fn Coordinator.record_rejection(c: Coordinator, sample: ingest.RejectionSamp
     }
 }
 
+pub fn Coordinator.record_rejections(c: Coordinator, sample: ingest.RejectionSample, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.phase is .Running {
+            st.rejection_ring.push_many(sample, count)
+        }
+    }
+}
+
 pub fn Coordinator.rejection_snapshot(c: Coordinator) -> ingest.RejectionSnapshot {
     std.sync.Shared.with_mutex(c.state) { mut st => st.rejection_ring.snapshot() }
 }
@@ -388,34 +434,45 @@ pub fn Coordinator.subscribe(c: Coordinator) -> std.sync.Channel<Event> {
 // Linear ReadLease & WriteLease Acquisition and Execution
 // ============================================================================
 
-/// Acquires a linear `ReadLease` pinned to the current `session.Epoch`.
-/// Rejected with `SwitchingEpoch` while a switch is draining or executing, and `Closed` once closed.
-pub fn Coordinator.acquire_read_lease(
+/// Acquires a linear `ReadLease` AND its matching `(active_path, mode, rejection_snapshot)`
+/// atomically under a single `CoordState` lock acquisition (preventing torn snapshots across
+/// concurrent database switches).
+pub fn Coordinator.acquire_read_lease_with_meta(
     c: Coordinator
-) -> ReadLease fails { Error } {
-    let res: Result<(Epoch, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+) -> (ReadLease, str, CatalogMode, ingest.RejectionSnapshot) fails { Error } {
+    let res: Result<(Epoch, CommitGen, str, CatalogMode, ingest.RejectionSnapshot), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
         match st.phase {
             .Running => {
                 if !st.store_attached {
                     Result.Err(Error.Closed)
                 } else {
                     st.active_readers += 1u64
-                    Result.Ok((st.epoch.clone(), st.commit_gen))
+                    Result.Ok((st.epoch.clone(), st.commit_gen, st.active_path.clone(), st.mode, st.rejection_ring.snapshot()))
                 }
             }
             .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
             .Closed => Result.Err(Error.Closed)
         }
     }
-    let (epoch, gen) = match res {
-        .Ok(v) => v
+    let (epoch, gen, path, mode, rej) = match move res {
+        .Ok(tuple) => move tuple
         .Err(e) => fail e
     }
-    ReadLease {
+    let lease = ReadLease {
         state: std.sync.Shared.share(c.state)
         epoch: move epoch
         commit_gen: gen
     }
+    (move lease, move path, mode, move rej)
+}
+
+/// Acquires a linear `ReadLease` pinned to the current `session.Epoch`.
+/// Rejected with `SwitchingEpoch` while a switch is draining or executing, and `Closed` once closed.
+pub fn Coordinator.acquire_read_lease(
+    c: Coordinator
+) -> ReadLease fails { Error } {
+    let (lease, _path, _mode, _rej) = c.acquire_read_lease_with_meta()?
+    move lease
 }
 
 pub fn ReadLease.epoch(l: ReadLease) -> Epoch {
@@ -510,6 +567,83 @@ pub fn ReadLease.size_bytes(l: ReadLease) -> u64 needs { duckdb_sys.DuckDb, std.
     }
 }
 
+/// Linear read-only DuckDB connection handle coupled to its owning `ReadLease`.
+///
+/// Consuming `ReadLease` via `ReadLease.into_read_handle` makes it compile-time impossible to
+/// release the `ReadLease` (and allow `Store.close`) while the underlying DuckDB connection is
+/// still open: `LeasedReadHandle.close` unconditionally disconnects `store.ReadHandle` FIRST
+/// and releases `ReadLease` SECOND.
+pub linear struct LeasedReadHandle {
+    priv handle: store.ReadHandle
+    priv lease: ReadLease
+}
+
+/// Converts a live `ReadLease` into a `LeasedReadHandle`, acquiring the coordinator mutex only
+/// long enough to open the connection. Releases `l` automatically if opening fails.
+pub fn ReadLease.into_read_handle(
+    move l: ReadLease
+) -> LeasedReadHandle needs { duckdb_sys.DuckDb } fails { Error } {
+    let handle_res: Result<store.ReadHandle, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.open_read_handle()? } {
+                .Ok(h) => Result.Ok(move h)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match move handle_res {
+        .Ok(h) => LeasedReadHandle { handle: move h, lease: move l }
+        .Err(e) => {
+            ReadLease.release(move l)
+            fail e
+        }
+    }
+}
+
+pub fn LeasedReadHandle.epoch(h: LeasedReadHandle) -> Epoch {
+    h.lease.epoch()
+}
+
+pub fn LeasedReadHandle.commit_gen(h: LeasedReadHandle) -> CommitGen {
+    h.lease.commit_gen()
+}
+
+pub fn LeasedReadHandle.prepare(
+    h: LeasedReadHandle
+    sql: str
+) -> duckdb_sys.Statement needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.prepare(sql)?
+}
+
+pub fn LeasedReadHandle.query(
+    h: LeasedReadHandle
+    sql: str
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query(sql)?
+}
+
+pub fn LeasedReadHandle.query_u64(
+    h: LeasedReadHandle
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query_u64(sql)?
+}
+
+pub fn LeasedReadHandle.query_readonly(
+    h: LeasedReadHandle
+    sql: str
+    max_rows: u64
+) -> (duckdb_sys.ResultSet, bool) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query_readonly(sql, max_rows)?
+}
+
+pub fn LeasedReadHandle.close(move h: LeasedReadHandle) needs { duckdb_sys.DuckDb } {
+    let LeasedReadHandle { handle, lease } = h
+    store.ReadHandle.close(move handle)
+    ReadLease.release(move lease)
+}
+
 /// Releases a linear `ReadLease`, waking any pending database switch once all readers & writers drain.
 pub fn ReadLease.release(move l: ReadLease) needs { duckdb_sys.DuckDb } {
     let ReadLease { state, epoch: _, commit_gen: _ } = l
@@ -549,6 +683,7 @@ pub fn Coordinator.acquire_write_lease(
     }
     WriteLease {
         state: std.sync.Shared.share(c.state)
+        writer_slot: std.sync.Shared.share(c.writer_slot)
         epoch: move epoch
     }
 }
@@ -577,7 +712,7 @@ pub fn WriteLease.commit_traces(
     move l: WriteLease
     traces: redaction.RedactedTraces
 ) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
-    let WriteLease { state, epoch: _ } = l
+    let WriteLease { state, writer_slot, epoch: _ } = l
     let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
         let r: Result<store.IngestReport, store.Error> = match st.active_store {
             .Some(s) => try { s.ingest_traces(traces)? }
@@ -594,6 +729,7 @@ pub fn WriteLease.commit_traces(
             }
         }
     }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
     std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
     match res {
         .Ok(v) => v
@@ -605,7 +741,7 @@ pub fn WriteLease.commit_logs(
     move l: WriteLease
     logs: redaction.RedactedLogs
 ) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
-    let WriteLease { state, epoch: _ } = l
+    let WriteLease { state, writer_slot, epoch: _ } = l
     let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
         let r: Result<store.IngestReport, store.Error> = match st.active_store {
             .Some(s) => try { s.ingest_logs(logs)? }
@@ -622,6 +758,7 @@ pub fn WriteLease.commit_logs(
             }
         }
     }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
     std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
     match res {
         .Ok(v) => v
@@ -633,7 +770,7 @@ pub fn WriteLease.commit_metrics(
     move l: WriteLease
     metrics: redaction.RedactedMetrics
 ) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
-    let WriteLease { state, epoch: _ } = l
+    let WriteLease { state, writer_slot, epoch: _ } = l
     let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
         let r: Result<store.IngestReport, store.Error> = match st.active_store {
             .Some(s) => try { s.ingest_metrics(metrics)? }
@@ -650,6 +787,71 @@ pub fn WriteLease.commit_metrics(
             }
         }
     }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Commits a coalesced mixed batch using the epoch's warm `WriterSession` without holding
+/// `CoordState`'s mutex during DuckDB execution, so concurrent `ReadLease` queries never block.
+pub fn WriteLease.commit_mixed_staged(
+    move l: WriteLease
+    batches: [store.SignalBatch]
+) -> (store.MixedBatchReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let res: Result<(store.MixedBatchReport, CommitGen), Error> = std.sync.Shared.with_mutex(writer_slot) { mut slot =>
+        let ws_opt = std.Option.take(mut slot)
+        let opened_ws: Result<(store.WriterSession, ingest.SessionEpoch), Error> = match move ws_opt {
+            .Some(ws) => {
+                let ie = std.sync.Shared.with_mutex(state) { mut st => st.ingest_epoch }
+                Result.Ok((move ws, ie))
+            }
+            .None => std.sync.Shared.with_mutex(state) { mut st =>
+                match st.active_store {
+                    .Some(s) => match try { store.Store.open_writer(s)? } {
+                        .Ok(ws) => Result.Ok((move ws, st.ingest_epoch))
+                        .Err(e) => Result.Err(Error.Storage { message: e.message })
+                    }
+                    .None => Result.Err(Error.Closed)
+                }
+            }
+        }
+        match move opened_ws {
+            .Err(e) => {
+                let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+                Result.Err(e)
+            }
+            .Ok((ws, ie)) => {
+                let batch_ring = ingest.RejectionRing.new(ie)
+                let (next_ws, commit_res) = store.WriterSession.write_mixed_staged_with_ring(
+                    move ws
+                    batches
+                    mut batch_ring
+                )
+                let prev_ws = std.mem.replace(mut slot, .Some(move next_ws))
+                drop_writer_slot(move prev_ws)
+                match commit_res {
+                    .Ok(report) => {
+                        let gen = std.sync.Shared.with_mutex(state) { mut st =>
+                            if batch_ring.total_rejected() > 0u64 && st.ingest_epoch == ie {
+                                st.rejection_ring.merge_from(batch_ring)
+                            }
+                            finish_write_lease_locked(mut st, true)
+                        }
+                        Result.Ok((report, gen))
+                    }
+                    .Err(e) => {
+                        let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+                        Result.Err(Error.Storage { message: e.message })
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
     std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
     match res {
         .Ok(v) => v
@@ -658,8 +860,9 @@ pub fn WriteLease.commit_metrics(
 }
 
 pub fn WriteLease.abort(move l: WriteLease) needs { duckdb_sys.DuckDb } {
-    let WriteLease { state, epoch: _ } = l
+    let WriteLease { state, writer_slot, epoch: _ } = l
     let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
     std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
 }
 
@@ -1022,7 +1225,7 @@ pub fn Coordinator.clear_all(c: Coordinator) -> (store.ClearReport, CommitGen) n
 
 priv fn fence_and_take_store_for_switch(
     c: Coordinator
-) -> (store.Store, str, Epoch) fails { Error } {
+) -> (store.Store, str, Epoch) needs { duckdb_sys.DuckDb } fails { Error } {
     // Phase 1a: Atomically enter `DrainingSwitch` ONLY from `Running` (never hijack an existing drain).
     let init_res: Result<Option<std.sync.Channel<()>>, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
         match st.phase {
@@ -1084,7 +1287,9 @@ priv fn fence_and_take_store_for_switch(
         }
     }
 
-    // Phase 2: Transition DrainingSwitch -> Switching and extract the active Store handle.
+    // Phase 2: Close any warm WriterSession before detaching active_store, then transition
+    // DrainingSwitch -> Switching and extract the active Store handle.
+    close_cached_writer(c.writer_slot)
     let take_res: Result<(store.Store, str, Epoch), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
         match st.phase {
             .Closed => Result.Err(Error.Closed)

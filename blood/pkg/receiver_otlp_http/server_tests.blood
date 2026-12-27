@@ -1474,3 +1474,164 @@ test "OtlpApp returns 413 on budget overflow, 400 on invalid UTF-8, and records 
         assert snap.recent.items.get(2) == ingest.RejectionSample.BudgetExceeded { signal: .Traces }
     }
 }
+
+priv layer FakeMcpOk: McpEndpoint {
+    fn enabled() -> bool { true }
+    fn handle(req: http.Request) -> http.Response {
+        if req.method() == http.Method.Delete {
+            return http.Response.no_content()
+        }
+        http.Response.text(200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")
+            .with_content_type("application/json")
+    }
+}
+
+priv fn send_post_mcp_tcp(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(body)
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
+    }
+    resp.into_str_lossy()
+}
+
+test "Trap 6 cleared: 40 slowloris peers sending partial headers never starve 4-worker OTLP and MCP requests" {
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 4u64
+        max_conns: 128u64
+        idle_ms: 4_000u64
+        read_progress_ms: 400u64
+        write_ms: 5_000u64
+        drain_ms: 300u64
+        profile: false
+    }
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        FakeMcpOk
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let dc = http.DateCache.new()
+        let fast_elapsed_ms: u64 = 0u64
+        let trace_ok: bool = false
+        let health_ok: bool = false
+        let mcp_ok: bool = false
+        let slowloris_evicted: bool = false
+
+        let test_res = scope {
+            let srv_task = fork {
+                serve_with_mcp(listener, stop_tok, cfg) catch {
+                    std.sys.IoError { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(1u64, std.sync.Ordering.Release)
+                        })
+                    }
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(2u64, std.sync.Ordering.Release)
+                        })
+                    }
+                }
+            }
+
+            let slow_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            let body_res = try {
+                // Open 40 slowloris connections (10x worker_count=4) sending partial headers without \r\n\r\n.
+                for _ in 0u64..40u64 {
+                    let sfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    let sres = try { std.sys.Net.send(sfd, "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")? }
+                    if sres is .Err(e) {
+                        std.sys.Net.close_quiet(move sfd)
+                        fail e
+                    }
+                    slow_fds.push_linear(move sfd)
+                }
+
+                // While all 40 slowloris sockets stay open and stalled, fast /healthz, /v1/traces,
+                // and /mcp requests must complete immediately without starvation.
+                let t0 = dc.now().ms
+                let h_resp = send_get_healthz_tcp(port)?
+                let t_resp = send_post_traces_tcp(port)?
+                let m_resp = send_post_mcp_tcp(port)?
+                fast_elapsed_ms = dc.now().ms - t0
+                health_ok = h_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                trace_ok = t_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                mcp_ok = m_resp.starts_with("HTTP/1.1 200 OK\r\n") && m_resp.contains("\"ok\":true")
+
+                // Confirm read_progress_ms (400ms) evicts a stalled slowloris connection cleanly
+                // by blocking directly on recv_upto until the reactor closes or replies 408.
+                let probe_fd = match try { slow_fds.pop_linear()? } {
+                    .Ok(f) => move f
+                    .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "slow_fds")
+                }
+                let evict_buf = std.bytes.Bytes.new()
+                let r = try { std.sys.Net.recv_upto(probe_fd, mut evict_buf, 1024u64)? }
+                std.sys.Net.close_quiet(move probe_fd)
+                match r {
+                    .Ok(0u64) => slowloris_evicted = true
+                    .Ok(_) => {
+                        let s = evict_buf.into_str_lossy()
+                        slowloris_evicted = s.starts_with("HTTP/1.1 408 ") || s.contains("close")
+                    }
+                    .Err(_) => slowloris_evicted = true
+                }
+            }
+
+            for fd in move slow_fds {
+                std.sys.Net.close_quiet(move fd)
+            }
+
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            body_res
+        }
+        test_res?
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        assert health_ok
+        assert trace_ok
+        assert mcp_ok
+        assert fast_elapsed_ms < 1_000u64
+        assert slowloris_evicted
+    }
+}

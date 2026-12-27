@@ -138,26 +138,63 @@ pub fn EpochCache.get<T: std.Clone>(
 }
 
 /// Drops any cached entry and advances the cache high-water fence to `(next_epoch, next_gen)`.
+/// Ignores stale regression calls whose `(next_epoch, next_gen)` trails the high-water mark so
+/// a late worker finishing from an older epoch can never wipe a newer epoch's cached frames.
 pub fn EpochCache.invalidate_for_epoch<T>(
     mut cache: EpochCache<T>
     next_epoch: Epoch
     next_gen: CommitGen
 ) {
+    if next_epoch.id < cache.high_water_epoch {
+        return
+    }
+    if next_epoch.id == cache.high_water_epoch && next_gen.gen < cache.high_water_gen {
+        return
+    }
     cache.has_entry = false
     cache.entry_epoch_id = 0u64
     cache.entry_db_name = ""
     cache.entry_commit_gen = commit_gen_initial()
     cache.entry_value = .None
-    if next_epoch.id > cache.high_water_epoch {
-        cache.high_water_epoch = next_epoch.id
-        cache.high_water_gen = next_gen.gen
-    } else if next_epoch.id == cache.high_water_epoch && next_gen.gen > cache.high_water_gen {
-        cache.high_water_gen = next_gen.gen
-    }
+    cache.high_water_epoch = next_epoch.id
+    cache.high_water_gen = next_gen.gen
 }
 
 pub fn EpochCache.cached_epoch_id<T>(cache: EpochCache<T>) -> Option<u64> {
     if cache.has_entry { .Some(cache.entry_epoch_id) } else { .None }
+}
+
+/// Strictly monotonic epoch and commit-generation sequence for pure in-memory fixtures and
+/// conformance state machines (cannot forge arbitrary IDs or regress backwards).
+pub struct EpochSequence {
+    priv epoch: Epoch
+    priv commit_gen: CommitGen
+}
+
+pub fn EpochSequence.new(initial_db_name: str) -> EpochSequence {
+    EpochSequence {
+        epoch: epoch_initial(initial_db_name)
+        commit_gen: commit_gen_initial()
+    }
+}
+
+pub fn EpochSequence.epoch(s: EpochSequence) -> Epoch {
+    s.epoch.clone()
+}
+
+pub fn EpochSequence.commit_gen(s: EpochSequence) -> CommitGen {
+    s.commit_gen
+}
+
+pub fn EpochSequence.advance_db(mut s: EpochSequence, next_db_name: str) -> Epoch {
+    s.epoch = epoch_advance(s.epoch, next_db_name)
+    s.commit_gen = commit_gen_initial()
+    s.epoch.clone()
+}
+
+pub fn EpochSequence.advance_commit(mut s: EpochSequence) -> CommitGen {
+    s.commit_gen = commit_gen_next(s.commit_gen)
+    s.commit_gen
 }
 
 pub fn EpochCache.cached_commit_gen<T>(cache: EpochCache<T>) -> Option<CommitGen> {

@@ -1178,6 +1178,440 @@ pub fn with_coalescer<R>(
     (move res, move returned_store)
 }
 
+priv fn execute_coord_read(coord: session.Coordinator, move op: ReadOp) needs { duckdb_sys.DuckDb } {
+    let lease_res = try { coord.acquire_read_lease()? }
+    match move lease_res {
+        .Err(e) => {
+            let se = match e {
+                session.Error.SwitchingEpoch { .. } => store.Error { message: "database switch in progress", overloaded: true, shutting_down: false }
+                session.Error.Closed => shutting_down_error()
+                other => store.Error { message: "${other}" }
+            }
+            consume_read_err(move op, se)
+        }
+        .Ok(lease) => {
+            match move op {
+                .SchemaVersion { reply } => {
+                    let r = try { lease.schema_version()? }
+                    session.ReadLease.release(move lease)
+                    match r {
+                        .Ok(v) => resolve_typed_reply(move reply, .Ok(v))
+                        .Err(e) => resolve_typed_reply(move reply, .Err(store.Error { message: "${e}" }))
+                    }
+                }
+                .TableCounts { reply } => {
+                    let r = try { lease.table_counts()? }
+                    session.ReadLease.release(move lease)
+                    match r {
+                        .Ok(v) => resolve_typed_reply(move reply, .Ok(v))
+                        .Err(e) => resolve_typed_reply(move reply, .Err(store.Error { message: "${e}" }))
+                    }
+                }
+                .TraceCount { reply } => {
+                    let r = try { lease.trace_count()? }
+                    session.ReadLease.release(move lease)
+                    match r {
+                        .Ok(v) => resolve_typed_reply(move reply, .Ok(v))
+                        .Err(e) => resolve_typed_reply(move reply, .Err(store.Error { message: "${e}" }))
+                    }
+                }
+                .ServiceNames { reply } => {
+                    let r = try { lease.service_names()? }
+                    session.ReadLease.release(move lease)
+                    match r {
+                        .Ok(v) => resolve_typed_reply(move reply, .Ok(v))
+                        .Err(e) => resolve_typed_reply(move reply, .Err(store.Error { message: "${e}" }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn flush_pending_coord(
+    coord: session.Coordinator
+    stats: FlusherStats
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut pending_bytes: u64
+) needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let n_reqs = pending_batches.len()
+    if n_reqs == 0 {
+        return
+    }
+    let lease_res = try { coord.acquire_write_lease()? }
+    let commit_res: Result<store.MixedBatchReport, store.Error> = match move lease_res {
+        .Err(session.Error.SwitchingEpoch { .. }) => Result.Err(store.Error {
+            message: "database switch in progress"
+            overloaded: true
+            shutting_down: false
+        })
+        .Err(session.Error.Closed) => Result.Err(shutting_down_error())
+        .Err(other) => Result.Err(store.Error { message: "${other}" })
+        .Ok(wlease) => {
+            match try { session.WriteLease.commit_mixed_staged(move wlease, pending_batches.view_of())? } {
+                .Ok((report, _gen)) => Result.Ok(report)
+                .Err(session.Error.Closed) => Result.Err(shutting_down_error())
+                .Err(other) => Result.Err(store.Error { message: "${other}" })
+            }
+        }
+    }
+    pending_batches.clear()
+    pending_items = 0
+    pending_bytes = 0
+
+    match commit_res {
+        .Ok(report) => {
+            let seq = std.sync.Shared.with(stats.commit_count) { a => a.fetch_add(1, .AcqRel) } + 1
+            let _ = std.sync.Shared.with(stats.coalesced_requests) { a => a.fetch_add(n_reqs, .AcqRel) }
+            while pending_meta.len() > 0 {
+                let idx = pending_meta.len() - 1
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                let co = report.outcomes.items.get(idx)
+                PendingReply.resolve(
+                    move reply
+                    .Ok(CommitOutcome {
+                        accepted: co.accepted
+                        rejected: co.rejected
+                        timings: report.timings
+                        coalesced_requests: n_reqs
+                        commit_seq: seq
+                    })
+                )
+            }
+        }
+        .Err(err) => {
+            while pending_meta.len() > 0 {
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                PendingReply.resolve(
+                    move reply
+                    .Err(store.Error { message: err.message.clone(), overloaded: err.overloaded, shutting_down: err.shutting_down })
+                )
+            }
+        }
+    }
+}
+
+priv fn drain_ready_msgs_coord(
+    coord: session.Coordinator
+    rx: std.sync.Channel<FlusherMsg>
+    max_batch_items: u64
+    max_batch_bytes: u64
+    mut shutting_down: bool
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut pending_bytes: u64
+    mut overflow: Vec<WriteJob>
+) needs { duckdb_sys.DuckDb } {
+    loop {
+        if overflow.len() > 0 {
+            break
+        }
+        match rx.try_recv() {
+            .Ok(.Submit { job }) => {
+                if !pending_batches.is_empty()
+                    && exceeds_batch_cap(
+                        pending_items
+                        pending_bytes
+                        job.item_count
+                        job.byte_count
+                        max_batch_items
+                        max_batch_bytes
+                    )
+                {
+                    overflow.push_linear(move job)
+                    break
+                }
+                push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+            }
+            .Ok(.Read { op }) => {
+                execute_coord_read(coord, move op)
+            }
+            .Ok(.Shutdown) => {
+                shutting_down = true
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                shutting_down = true
+                break
+            }
+        }
+    }
+}
+
+priv fn run_flusher_coord(
+    coord: session.Coordinator
+    rx: std.sync.Channel<FlusherMsg>
+    move stats: FlusherStats
+    max_batch_items: u64
+    max_batch_bytes: u64
+) needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let shutting_down: bool = false
+    let pending_batches: Vec<store.SignalBatch> = []
+    let pending_meta: Vec<PendingMeta> = Vec.new_linear()
+    let pending_items: u64 = 0
+    let pending_bytes: u64 = 0
+    let overflow: Vec<WriteJob> = Vec.new_linear()
+
+    loop {
+        if pending_batches.is_empty() && overflow.len() > 0 {
+            match try { overflow.pop_linear()? } {
+                .Ok(ov) => push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                .Err(_) => {}
+            }
+        }
+
+        while pending_batches.is_empty() {
+            if shutting_down {
+                break
+            }
+            let msg = rx.recv() catch {
+                std.sync.ChannelClosed { .. } => {
+                    shutting_down = true
+                    break
+                }
+            }
+            match msg {
+                .Submit { job } => {
+                    push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                }
+                .Read { op } => {
+                    execute_coord_read(coord, move op)
+                }
+                .Shutdown => {
+                    shutting_down = true
+                }
+            }
+        }
+
+        if pending_batches.is_empty() && shutting_down {
+            break
+        }
+
+        drain_ready_msgs_coord(
+            coord
+            rx
+            max_batch_items
+            max_batch_bytes
+            mut shutting_down
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut pending_bytes
+            mut overflow
+        )
+
+        flush_pending_coord(
+            coord
+            stats
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut pending_bytes
+        )
+    }
+
+    while overflow.len() > 0 {
+        match try { overflow.pop_linear()? } {
+            .Ok(ov) => {
+                push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                flush_pending_coord(
+                    coord
+                    stats
+                    mut pending_batches
+                    mut pending_meta
+                    mut pending_items
+                    mut pending_bytes
+                )
+            }
+            .Err(_) => break
+        }
+    }
+
+    std.Vec.drain_with(move overflow) { move job =>
+        let WriteJob { permit, reply, .. } = job
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    std.Vec.drain_with(move pending_meta) { move meta =>
+        let PendingMeta { permit, reply } = meta
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    release_flusher_stats(move stats)
+}
+
+priv fn close_coord_channel(move ch: std.sync.Channel<session.Coordinator>) needs { duckdb_sys.DuckDb } {
+    std.sync.Channel.close_drain(move ch) { move c => session.Coordinator.release(move c) }
+}
+
+/// Runs the zero-timer write coalescer against an epoch-fenced `session.Coordinator`.
+/// Allows concurrent `ReadLease` queries (MCP/UI/healthz) while coalescing OTLP writes
+/// through warm `WriteLease.commit_mixed_staged` batches that drain cleanly across DB switches.
+@inline
+pub fn with_coordinator<R>(
+    coord: session.Coordinator
+    config: QueueConfig
+    body: |Client| -> R from { body } fails E
+) -> R needs { duckdb_sys.DuckDb, std.sys.Random, std.tasks.Tasks } fails { E } {
+    let ch = std.sync.Channel.unbounded<FlusherMsg>()
+    let sink = ch.sink()
+    let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items, config.max_queued_bytes))
+    let commit_count = std.sync.Shared.new_atomic<u64>(0)
+    let coalesced_requests = std.sync.Shared.new_atomic<u64>(0)
+    let rejection_ring = std.sync.Shared.new_mutex(ingest.RejectionRing.new(ingest.SessionEpoch.initial()))
+    let closed = std.sync.Shared.new_atomic<bool>(false)
+
+    let client = Client {
+        sink: move sink
+        permit_state: std.sync.Shared.share(permit_state)
+        admit_timeout_ms: config.admit_timeout_ms
+        commit_count: std.sync.Shared.share(commit_count)
+        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+        rejection_ring: std.sync.Shared.share(rejection_ring)
+        closed: move closed
+    }
+
+    let coord_ch = std.sync.Channel.new<session.Coordinator>(1u64)
+    let coord_handle = session.Coordinator.share(coord)
+    match coord_ch.try_send(move coord_handle) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => session.Coordinator.release(move item)
+        .Err(.Closed { item }) => session.Coordinator.release(move item)
+    }
+
+    defer std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
+    defer std.sync.Shared.release_atomic(move commit_count)
+    defer std.sync.Shared.release_atomic(move coalesced_requests)
+    defer std.sync.Shared.release_mutex_with(move rejection_ring) { move _ => {} }
+    defer close_msg_channel(move ch)
+    defer close_coord_channel(move coord_ch)
+
+    scope {
+        let flusher = fork {
+            let got = try { coord_ch.recv()? }
+            match move got {
+                .Ok(c_owned) => {
+                    let stats = FlusherStats {
+                        commit_count: std.sync.Shared.share(commit_count)
+                        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+                        rejection_ring: std.sync.Shared.share(rejection_ring)
+                    }
+                    run_flusher_coord(c_owned, ch, move stats, config.max_batch_items, config.max_batch_bytes)
+                    session.Coordinator.release(move c_owned)
+                }
+                .Err(_) => {}
+            }
+        }
+        defer shutdown_and_join(move client, move flusher)
+        body(client)?
+    }
+}
+
+/// TelemetrySink layer forwarding writes through coalescer `Client` and mirroring wire/decode
+/// rejections directly into `session.Coordinator`'s epoch-fenced `RejectionRing`.
+pub layer TelemetrySinkCoord(
+    policy: redaction.Policy
+    client: std.sync.Shared<std.sync.Mutex<Client>>
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_traces(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_traces(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_logs(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_logs(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_metrics(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_metrics(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejection(sample) }
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        if count == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejections(sample, count) }
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+/// HealthProbe layer reading schema version directly via a concurrent `ReadLease` on
+/// `session.Coordinator` (never queued behind the writer channel — clears Trap 6 `/healthz` queueing!).
+pub layer HealthProbeCoord(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.HealthProbe needs { duckdb_sys.DuckDb } {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        let lease_res = std.sync.Shared.with_mutex(coord) { mut cur =>
+            try { cur.acquire_read_lease()? }
+        }
+        match move lease_res {
+            .Err(session.Error.SwitchingEpoch { .. }) => fail .Overloaded { retry_after_secs: 1u32 }
+            .Err(session.Error.Closed) => fail .ShuttingDown
+            .Err(other) => fail .Storage { message: "${other}" }
+            .Ok(lease) => {
+                let ver = try { lease.schema_version()? }
+                session.ReadLease.release(move lease)
+                match ver {
+                    .Ok(v) => v
+                    .Err(session.Error.Closed) => fail .ShuttingDown
+                    .Err(other) => fail .Storage { message: "${other}" }
+                }
+            }
+        }
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.rejection_snapshot() }
+    }
+}
+
 pub layer IngestStoreCoalesced(client: Client): store.IngestStore {
     fn ingest_traces(traces: redaction.RedactedTraces) -> store.IngestReport fails { store.Error } {
         let out = client.submit_traces(traces.clone())?

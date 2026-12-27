@@ -5,6 +5,36 @@ pub struct DbError {
     pub message: str
 }
 
+/// Strongly-typed columnar cell value decoded from a DuckDB `ResultSet` without lossy JSON-in-SQL.
+@derive(Eq, Show)
+pub enum CellValue {
+    Null
+    Bool(bool)
+    Int64(i64)
+    UInt64(u64)
+    Int128 { upper: i64, lower: u64 }
+    UInt128 { upper: u64, lower: u64 }
+    Float64(f64)
+    Decimal(str)
+    Text(str)
+    Blob(Vec<u8>)
+    Uuid { hi: u64, lo: u64 }
+    Variant { metadata: Vec<u8>, value: Vec<u8> }
+    Formatted(str)
+}
+
+pub fn format_u128_dec(hi: u64, lo: u64) -> str {
+    let out: str = ""
+    push_u128_dec(mut out, hi, lo)
+    out
+}
+
+pub fn format_i128_dec(upper: i64, lower: u64) -> str {
+    let out: str = ""
+    push_i128_dec(mut out, upper, lower)
+    out
+}
+
 @derive(Copy, Eq, Show)
 pub enum ColType {
     Bool
@@ -337,7 +367,7 @@ priv fn format_vector_cell(
         push_u128_dec(mut out, h.upper.to_u64(), h.lower)
         return
     }
-    if ty == DUCKDB_TYPE_VARCHAR || ty == DUCKDB_TYPE_BLOB {
+    if ty == DUCKDB_TYPE_VARCHAR {
         let buf: Vec<u8> = read_vec_bytes(vec, idx)
         if !buf.is_empty() {
             let s = std.text.from_utf8_slice(buf.view_of()) catch {
@@ -345,6 +375,18 @@ priv fn format_vector_cell(
             }
             out.push(s)
         }
+        return
+    }
+    if ty == DUCKDB_TYPE_BLOB {
+        let buf: Vec<u8> = read_vec_bytes(vec, idx)
+        out.push("0x")
+        for i in 0u64..buf.len() {
+            std.text.push_hex_u64(mut out, buf[i].to_u64(), 2)
+        }
+        return
+    }
+    if ty == DUCKDB_TYPE_VARIANT {
+        out.push("<variant>")
         return
     }
     if ty == DUCKDB_TYPE_UUID {
@@ -432,6 +474,77 @@ priv fn format_vector_cell(
         out.push("]")
         return
     }
+    if ty == DUCKDB_TYPE_STRUCT {
+        let .Some(slt) = RawDuckDb.vector_get_column_type(vec) else {
+            return
+        }
+        let child_count = RawDuckDb.struct_type_child_count(slt)
+        out.push("{")
+        for i in 0..child_count {
+            if i > 0u64 {
+                out.push(", ")
+            }
+            let cname = take_duckdb_err_opt(RawDuckDb.struct_type_child_name(slt, i), "")
+            out.push(cname)
+            out.push(": ")
+            match RawDuckDb.struct_vector_get_child(vec, i) {
+                .None => out.push("NULL")
+                .Some(child) => {
+                    if !vec_row_valid(child, idx) {
+                        out.push("NULL")
+                    } else {
+                        let cty: u32 = DUCKDB_TYPE_INVALID
+                        let cscale: u8 = 0u8
+                        let cinternal: u32 = DUCKDB_TYPE_INVALID
+                        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+                            cty = RawDuckDb.get_type_id(clt)
+                            if cty == DUCKDB_TYPE_DECIMAL {
+                                cscale = RawDuckDb.decimal_scale(clt)
+                                cinternal = RawDuckDb.decimal_internal_type(clt)
+                            }
+                            destroy_lt(clt)
+                        }
+                        format_vector_cell(child, cty, cscale, cinternal, idx, mut out)?
+                    }
+                }
+            }
+        }
+        destroy_lt(slt)
+        out.push("}")
+        return
+    }
+}
+
+priv fn duckdb_type_name(ty: u32) -> str {
+    if ty == DUCKDB_TYPE_BOOLEAN { return "BOOLEAN" }
+    if ty == DUCKDB_TYPE_TINYINT { return "TINYINT" }
+    if ty == DUCKDB_TYPE_SMALLINT { return "SMALLINT" }
+    if ty == DUCKDB_TYPE_INTEGER { return "INTEGER" }
+    if ty == DUCKDB_TYPE_BIGINT { return "BIGINT" }
+    if ty == DUCKDB_TYPE_UTINYINT { return "UTINYINT" }
+    if ty == DUCKDB_TYPE_USMALLINT { return "USMALLINT" }
+    if ty == DUCKDB_TYPE_UINTEGER { return "UINTEGER" }
+    if ty == DUCKDB_TYPE_UBIGINT { return "UBIGINT" }
+    if ty == DUCKDB_TYPE_FLOAT { return "FLOAT" }
+    if ty == DUCKDB_TYPE_DOUBLE { return "DOUBLE" }
+    if ty == DUCKDB_TYPE_TIMESTAMP { return "TIMESTAMP" }
+    if ty == DUCKDB_TYPE_DATE { return "DATE" }
+    if ty == DUCKDB_TYPE_TIME { return "TIME" }
+    if ty == DUCKDB_TYPE_HUGEINT { return "HUGEINT" }
+    if ty == DUCKDB_TYPE_VARCHAR { return "VARCHAR" }
+    if ty == DUCKDB_TYPE_BLOB { return "BLOB" }
+    if ty == DUCKDB_TYPE_DECIMAL { return "DECIMAL" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_S { return "TIMESTAMP_S" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_MS { return "TIMESTAMP_MS" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_NS { return "TIMESTAMP_NS" }
+    if ty == DUCKDB_TYPE_LIST { return "LIST" }
+    if ty == DUCKDB_TYPE_STRUCT { return "STRUCT" }
+    if ty == DUCKDB_TYPE_UUID { return "UUID" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_TZ { return "TIMESTAMPTZ" }
+    if ty == DUCKDB_TYPE_UHUGEINT { return "UHUGEINT" }
+    if ty == DUCKDB_TYPE_VARIANT { return "VARIANT" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_TZ_NS { return "TIMESTAMPTZ_NS" }
+    "UNKNOWN"
 }
 
 // ============================================================================
@@ -459,9 +572,11 @@ pub linear struct ResultSet {
     priv chunk_row_starts: Vec<u64>
     priv row_count: u64
     priv col_count: u64
+    priv col_names: Vec<str>
     priv col_types: Vec<u32>
     priv col_dec_scale: Vec<u8>
     priv col_dec_internal: Vec<u32>
+    priv col_is_variant_parts: Vec<bool>
 }
 
 priv fn destroy_chunks(mut chunks: Vec<RawChunk>) needs { RawDuckDb } {
@@ -491,17 +606,24 @@ priv fn drain_result_discard(mut raw: RawResult) needs { RawDuckDb } fails { DbE
     RawDuckDb.destroy_result(mut raw)
 }
 
-priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } fails { DbError } {
+priv fn materialize_result_bounded(
+    mut raw: RawResult
+    max_rows: Option<u64>
+) -> (ResultSet, bool) needs { RawDuckDb } fails { DbError } {
     if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
         let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB query failed")
         RawDuckDb.destroy_result(mut raw)
         fail DbError { message: msg }
     }
     let col_count: u64 = RawDuckDb.column_count(mut raw)
+    let col_names: Vec<str> = Vec.with_capacity<str>(col_count)
     let col_types: Vec<u32> = Vec.with_capacity<u32>(col_count)
     let col_dec_scale: Vec<u8> = Vec.with_capacity<u8>(col_count)
     let col_dec_internal: Vec<u32> = Vec.with_capacity<u32>(col_count)
+    let col_is_variant_parts: Vec<bool> = Vec.filled<bool>(col_count, false)
     for c in 0..col_count {
+        let cname = cstr_to_owned_or(RawDuckDb.column_name(mut raw, c), "")
+        col_names.push(move cname)
         let ty: u32 = RawDuckDb.column_type(mut raw, c)
         col_types.push(ty)
         let sc: u8 = 0u8
@@ -519,6 +641,7 @@ priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } 
     let chunks: Vec<RawChunk> = []
     let chunk_row_starts: Vec<u64> = []
     let row_count: u64 = 0u64
+    let truncated: bool = false
     loop {
         match RawDuckDb.fetch_chunk(mut raw) {
             .None => break
@@ -528,9 +651,25 @@ priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } 
                     destroy_chunk(ch)
                     continue
                 }
-                chunks.push(ch)
-                chunk_row_starts.push(row_count)
-                row_count += sz
+                if max_rows is .Some(lim) {
+                    if row_count >= lim {
+                        truncated = true
+                        destroy_chunk(ch)
+                        break
+                    }
+                    chunks.push(ch)
+                    chunk_row_starts.push(row_count)
+                    if sz > lim - row_count {
+                        row_count = lim
+                        truncated = true
+                        break
+                    }
+                    row_count += sz
+                } else {
+                    chunks.push(ch)
+                    chunk_row_starts.push(row_count)
+                    row_count += sz
+                }
             }
         }
     }
@@ -541,15 +680,194 @@ priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } 
         fail DbError { message: msg }
     }
     RawDuckDb.destroy_result(mut raw)
-    ResultSet {
-        chunks: move chunks
-        chunk_row_starts: move chunk_row_starts
-        row_count
-        col_count
-        col_types: move col_types
-        col_dec_scale: move col_dec_scale
-        col_dec_internal: move col_dec_internal
+    (
+        ResultSet {
+            chunks: move chunks
+            chunk_row_starts: move chunk_row_starts
+            row_count
+            col_count
+            col_names: move col_names
+            col_types: move col_types
+            col_dec_scale: move col_dec_scale
+            col_dec_internal: move col_dec_internal
+            col_is_variant_parts: move col_is_variant_parts
+        },
+        truncated
+    )
+}
+
+priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } fails { DbError } {
+    let (rs, _trunc) = materialize_result_bounded(mut raw, .None)?
+    move rs
+}
+
+priv fn skip_sql_ws_and_comments(b: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    loop {
+        while i < b.len && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+            i += 1u64
+        }
+        if i + 1u64 < b.len && b[i] == '-' && b[i + 1u64] == '-' {
+            i += 2u64
+            while i < b.len && b[i] != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < b.len && b[i] == '/' && b[i + 1u64] == '*' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < b.len && depth > 0u64 {
+                if i + 1u64 < b.len && b[i] == '/' && b[i + 1u64] == '*' {
+                    depth += 1u64
+                    i += 2u64
+                } else if i + 1u64 < b.len && b[i] == '*' && b[i + 1u64] == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        break
     }
+    i
+}
+
+priv fn is_sql_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn sql_has_readonly_leading_keyword(sql: str) -> bool {
+    let b: [u8] = sql
+    let i = skip_sql_ws_and_comments(b, 0u64)
+    if i >= b.len {
+        return false
+    }
+    if b[i] == '(' {
+        return true
+    }
+    let start = i
+    while i < b.len && is_sql_ident_byte(b[i]) {
+        i += 1u64
+    }
+    if i == start {
+        return false
+    }
+    std.bytes.eq_ignore_ascii_case(b, start, i, "select")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "with")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "describe")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "desc")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "show")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "summarize")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "explain")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "from")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "values")
+}
+
+priv fn sql_is_explain_analyze(sql: str) -> bool {
+    let b: [u8] = sql
+    let i = skip_sql_ws_and_comments(b, 0u64)
+    if i + 7u64 > b.len || !std.bytes.eq_ignore_ascii_case(b, i, i + 7u64, "explain") {
+        return false
+    }
+    if i + 7u64 < b.len && is_sql_ident_byte(b[i + 7u64]) {
+        return false
+    }
+    i = skip_sql_ws_and_comments(b, i + 7u64)
+    if i + 7u64 <= b.len && std.bytes.eq_ignore_ascii_case(b, i, i + 7u64, "analyze") {
+        if i + 7u64 == b.len || !is_sql_ident_byte(b[i + 7u64]) {
+            return true
+        }
+    }
+    // Reject EXPLAIN (ANALYZE ...) option syntax safely across nested comments and quoted strings.
+    if i < b.len && b[i] == '(' {
+        let j = i + 1u64
+        let paren_depth: u64 = 1u64
+        while j < b.len && paren_depth > 0u64 {
+            j = skip_sql_ws_and_comments(b, j)
+            if j >= b.len {
+                break
+            }
+            let c = b[j]
+            if c == '(' {
+                paren_depth += 1u64
+                j += 1u64
+                continue
+            }
+            if c == ')' {
+                paren_depth -= 1u64
+                j += 1u64
+                continue
+            }
+            if c == '\'' || c == '"' {
+                let q = c
+                j += 1u64
+                while j < b.len {
+                    if b[j] == q {
+                        if j + 1u64 < b.len && b[j + 1u64] == q {
+                            j += 2u64
+                            continue
+                        }
+                        j += 1u64
+                        break
+                    }
+                    j += 1u64
+                }
+                continue
+            }
+            if is_sql_ident_byte(c) {
+                let start = j
+                while j < b.len && is_sql_ident_byte(b[j]) {
+                    j += 1u64
+                }
+                if std.bytes.eq_ignore_ascii_case(b, start, j, "analyze") {
+                    return true
+                }
+                continue
+            }
+            j += 1u64
+        }
+    }
+    false
+}
+
+priv fn quote_ident(name: str) -> str {
+    let esc = name.replace("\"", "\"\"")
+    "\"${esc}\""
+}
+
+priv fn read_variant_struct_parts(vec: RawVector, idx: u64) -> Option<(Vec<u8>, Vec<u8>)> needs { RawDuckDb } {
+    let .Some(meta_vec) = RawDuckDb.struct_vector_get_child(vec, 0u64) else {
+        return .None
+    }
+    let .Some(val_vec) = RawDuckDb.struct_vector_get_child(vec, 1u64) else {
+        return .None
+    }
+    if !vec_row_valid(meta_vec, idx) || !vec_row_valid(val_vec, idx) {
+        return .None
+    }
+    let meta = read_vec_bytes(meta_vec, idx)
+    let val = read_vec_bytes(val_vec, idx)
+    .Some((move meta, move val))
+}
+
+priv fn exec_raw_discard_quiet(conn: RawConn, sql: str) needs { RawDuckDb } {
+    let res: RawResult = raw_result_zeroed()
+    let rc: i32 = provide { std.mem.Arena } {
+        let c_sql = std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => return }
+        RawDuckDb.query(conn, c_sql, mut res)
+    }
+    if rc == DUCKDB_SUCCESS {
+        loop {
+            match RawDuckDb.fetch_chunk(mut res) {
+                .None => break
+                .Some(ch) => destroy_chunk(ch)
+            }
+        }
+    }
+    RawDuckDb.destroy_result(mut res)
 }
 
 priv fn locate_cell(res: ResultSet, col: u64, row: u64) -> Option<(RawVector, u64)> needs { RawDuckDb } {
@@ -587,7 +905,7 @@ priv fn read_cell_i64(res: ResultSet, col: u64, row: u64) -> i64 needs { RawDuck
 // Public DuckDb service & DuckDb.Live layer
 // ============================================================================
 
-pub service DuckDb {
+pub shareable service DuckDb {
     fn open(path: str) -> Database fails { DbError }
     fn close(move db: Database)
     fn connect(db: Database) -> Connection fails { DbError }
@@ -595,10 +913,13 @@ pub service DuckDb {
 
     fn exec(conn: Connection, sql: str) fails { DbError }
     fn query(conn: Connection, sql: str) -> ResultSet fails { DbError }
+    fn query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) fails { DbError }
 
     fn res_destroy(move res: ResultSet)
     fn res_row_count(res: ResultSet) -> u64
     fn res_col_count(res: ResultSet) -> u64
+    fn res_col_name(res: ResultSet, col: u64) -> str
+    fn res_col_type_name(res: ResultSet, col: u64) -> str
     fn res_is_null(res: ResultSet, col: u64, row: u64) -> bool
     fn res_get_str(res: ResultSet, col: u64, row: u64) -> str fails { DbError }
     fn res_get_blob(res: ResultSet, col: u64, row: u64) -> Vec<u8>
@@ -606,6 +927,13 @@ pub service DuckDb {
     fn res_get_u64(res: ResultSet, col: u64, row: u64) -> u64
     fn res_get_f64(res: ResultSet, col: u64, row: u64) -> f64
     fn res_get_bool(res: ResultSet, col: u64, row: u64) -> bool
+    fn res_get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)>
+    fn res_get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)>
+    fn res_get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)>
+    fn res_get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64>
+    fn res_get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64>
+    fn res_get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)>
+    fn res_get_cell(res: ResultSet, col: u64, row: u64) -> CellValue fails { DbError }
 
     fn prepare(conn: Connection, sql: str) -> Statement fails { DbError }
     fn stmt_destroy(move stmt: Statement)
@@ -754,15 +1082,263 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
         materialize_result(mut res)?
     }
 
+    fn query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let trimmed = sql.trim()
+        if trimmed.is_empty() || !sql_has_readonly_leading_keyword(trimmed) {
+            fail DbError { message: "query rejected: SQL must be a single read-only SELECT, WITH, SHOW, DESCRIBE, SUMMARIZE, or EXPLAIN statement" }
+        }
+        if sql_is_explain_analyze(trimmed) {
+            fail DbError { message: "query rejected: EXPLAIN ANALYZE is not allowed in read-only mode" }
+        }
+
+        // Parse statement boundaries without executing anything.
+        let extracted_opt: Option<RawExtracted> = .None
+        let stmt_count: u64 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(trimmed)?
+            RawDuckDb.extract_statements(conn.raw, c_sql, mut extracted_opt)
+        }
+        if stmt_count == 0u64 {
+            let msg = match extracted_opt {
+                .Some(ex) => cstr_to_owned_or(RawDuckDb.extract_statements_error(ex), "failed to parse SQL statement")
+                .None => "failed to parse SQL statement"
+            }
+            if extracted_opt is .Some(_) {
+                RawDuckDb.destroy_extracted(mut extracted_opt)
+            }
+            fail DbError { message: msg }
+        }
+        if stmt_count != 1u64 {
+            if extracted_opt is .Some(_) {
+                RawDuckDb.destroy_extracted(mut extracted_opt)
+            }
+            fail DbError { message: "query rejected: only a single read-only SQL statement is allowed (got ${stmt_count})" }
+        }
+        let .Some(extracted) = extracted_opt else {
+            fail DbError { message: "duckdb_extract_statements returned null handle" }
+        }
+
+        // Open a strictly read-only transaction before preparing/executing.
+        let begin_res: RawResult = raw_result_zeroed()
+        let begin_rc: i32 = RawDuckDb.query(conn.raw, c"begin transaction read only", mut begin_res)
+        if begin_rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut begin_res), "failed to begin read-only transaction")
+            RawDuckDb.destroy_result(mut begin_res)
+            RawDuckDb.destroy_extracted(mut extracted_opt)
+            fail DbError { message: msg }
+        }
+        let drain_begin = try { drain_result_discard(mut begin_res)? }
+        if drain_begin is .Err(e) {
+            RawDuckDb.destroy_extracted(mut extracted_opt)
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail e
+        }
+
+        // Self-defending external-access lockdown check: refuse read-only SQL if the underlying
+        // DuckDB instance still permits filesystem / network reads.
+        {
+            let ext_res: RawResult = raw_result_zeroed()
+            let ext_rc: i32 = RawDuckDb.query(conn.raw, c"select current_setting('enable_external_access')::boolean", mut ext_res)
+            if ext_rc == DUCKDB_SUCCESS {
+                let ext_rs = materialize_result(mut ext_res) catch {
+                    e => {
+                        RawDuckDb.destroy_extracted(mut extracted_opt)
+                        exec_raw_discard_quiet(conn.raw, "rollback")
+                        fail e
+                    }
+                }
+                let ext_enabled = ext_rs.row_count > 0u64 && read_cell_i64(ext_rs, 0u64, 0u64) != 0i64
+                let ResultSet { chunks: ext_chunks, .. } = ext_rs
+                destroy_chunks(mut ext_chunks)
+                if ext_enabled {
+                    RawDuckDb.destroy_extracted(mut extracted_opt)
+                    exec_raw_discard_quiet(conn.raw, "rollback")
+                    fail DbError { message: "query rejected: enable_external_access must be false for read-only queries" }
+                }
+            } else {
+                RawDuckDb.destroy_result(mut ext_res)
+            }
+        }
+
+        let stmt_opt: Option<RawStmt> = .None
+        let prep_rc: i32 = RawDuckDb.prepare_extracted_statement(conn.raw, extracted, 0u64, mut stmt_opt)
+        RawDuckDb.destroy_extracted(mut extracted_opt)
+        if prep_rc != DUCKDB_SUCCESS {
+            let err = match stmt_opt {
+                .Some(s) => {
+                    let e = stmt_error(s, "duckdb_prepare_extracted_statement failed")
+                    RawDuckDb.destroy_prepare(mut stmt_opt)
+                    e
+                }
+                .None => DbError { message: "duckdb_prepare_extracted_statement failed" }
+            }
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail err
+        }
+        let .Some(stmt) = stmt_opt else {
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail DbError { message: "prepare_extracted_statement returned null handle" }
+        }
+
+        let stmt_type: u32 = RawDuckDb.prepared_statement_type(stmt)
+        if stmt_type != DUCKDB_STATEMENT_TYPE_SELECT && stmt_type != DUCKDB_STATEMENT_TYPE_EXPLAIN {
+            RawDuckDb.destroy_prepare(mut stmt_opt)
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail DbError { message: "query rejected: only read-only SELECT, WITH, SHOW, DESCRIBE, SUMMARIZE, or EXPLAIN statements are allowed" }
+        }
+
+        // Inspect prepared statement column types BEFORE executing so queries returning VARIANT
+        // execute exactly ONCE via unique positional aliases (`from query($1) as _q(_c0, _c1, ...)`),
+        // preserving duplicate output column names and eliminating double execution.
+        let prep_col_count: u64 = if stmt_type == DUCKDB_STATEMENT_TYPE_SELECT {
+            RawDuckDb.prepared_statement_column_count(stmt)
+        } else {
+            0u64
+        }
+        let orig_names: Vec<str> = Vec.with_capacity<str>(prep_col_count)
+        let orig_types: Vec<u32> = Vec.with_capacity<u32>(prep_col_count)
+        let has_variant = false
+        for c in 0u64..prep_col_count {
+            let cname = take_duckdb_err_opt(RawDuckDb.prepared_statement_column_name(stmt, c), "col_${c}")
+            let cty = RawDuckDb.prepared_statement_column_type(stmt, c)
+            if cty == DUCKDB_TYPE_VARIANT {
+                has_variant = true
+            }
+            orig_names.push(move cname)
+            orig_types.push(cty)
+        }
+
+        if has_variant {
+            RawDuckDb.destroy_prepare(mut stmt_opt)
+
+            let proj = std.bytes.Bytes.new()
+            proj.push_str("select ")
+            for c in 0u64..orig_names.len() {
+                if c > 0u64 {
+                    proj.push_str(", ")
+                }
+                let qn = quote_ident(orig_names.items.get(c).clone())
+                if orig_types.items.get(c) == DUCKDB_TYPE_VARIANT {
+                    proj.push_str("variant_to_parquet_variant(variant_normalize(_q._c")
+                    proj.push_u64(c)
+                    proj.push_str("))::struct(metadata blob, value blob) as ")
+                    proj.push_str(qn)
+                } else {
+                    proj.push_str("_q._c")
+                    proj.push_u64(c)
+                    proj.push_str(" as ")
+                    proj.push_str(qn)
+                }
+            }
+            proj.push_str(" from query($1) as _q(")
+            for c in 0u64..orig_names.len() {
+                if c > 0u64 {
+                    proj.push_str(", ")
+                }
+                proj.push_str("_c")
+                proj.push_u64(c)
+            }
+            proj.push_str(") limit ")
+            let fetch_lim = if max_rows == std.u64.MAX { max_rows } else { max_rows + 1u64 }
+            proj.push_u64(fetch_lim)
+
+            let wrap_stmt_opt: Option<RawStmt> = .None
+            let wrap_prep_rc: i32 = provide { std.mem.Arena } {
+                let c_wrap = to_cstr(proj.into_str_lossy()) catch {
+                    e => {
+                        exec_raw_discard_quiet(conn.raw, "rollback")
+                        fail e
+                    }
+                }
+                RawDuckDb.prepare(conn.raw, c_wrap, mut wrap_stmt_opt)
+            }
+            if wrap_prep_rc != DUCKDB_SUCCESS {
+                let err = match wrap_stmt_opt {
+                    .Some(ws) => {
+                        let e = stmt_error(ws, "failed to prepare variant projection")
+                        RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+                        e
+                    }
+                    .None => DbError { message: "failed to prepare variant projection" }
+                }
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail err
+            }
+            let .Some(wstmt) = wrap_stmt_opt else {
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail DbError { message: "null variant projection statement" }
+            }
+            let sql_bytes: [u8] = trimmed
+            let bind_rc = if sql_bytes.len == 0u64 {
+                let dummy: [u8; 1] = [0u8]
+                RawDuckDb.bind_varchar_length(wstmt, 1u64, dummy, 0u64)
+            } else {
+                RawDuckDb.bind_varchar_length(wstmt, 1u64, sql_bytes, sql_bytes.len)
+            }
+            if bind_rc != DUCKDB_SUCCESS {
+                let e = stmt_error(wstmt, "failed to bind query text")
+                RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail e
+            }
+            let wres: RawResult = raw_result_zeroed()
+            let wexec_rc = RawDuckDb.execute_prepared(wstmt, mut wres)
+            RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+            if wexec_rc != DUCKDB_SUCCESS {
+                let msg = cstr_to_owned_or(RawDuckDb.result_error(mut wres), "variant projection failed")
+                RawDuckDb.destroy_result(mut wres)
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail DbError { message: msg }
+            }
+            let (wrs, wtrunc) = materialize_result_bounded(mut wres, .Some(max_rows)) catch {
+                e => {
+                    exec_raw_discard_quiet(conn.raw, "rollback")
+                    fail e
+                }
+            }
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            for c in 0u64..orig_types.len() {
+                if c < wrs.col_is_variant_parts.len() && orig_types.items.get(c) == DUCKDB_TYPE_VARIANT {
+                    wrs.col_is_variant_parts[c] = true
+                }
+            }
+            return (move wrs, wtrunc)
+        }
+
+        let raw_res: RawResult = raw_result_zeroed()
+        let exec_rc: i32 = RawDuckDb.execute_prepared(stmt, mut raw_res)
+        RawDuckDb.destroy_prepare(mut stmt_opt)
+        if exec_rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut raw_res), "read-only query execution failed")
+            RawDuckDb.destroy_result(mut raw_res)
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail DbError { message: msg }
+        }
+
+        let (rs, truncated) = materialize_result_bounded(mut raw_res, .Some(max_rows)) catch {
+            e => {
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail e
+            }
+        }
+
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        (move rs, truncated)
+    }
+
     fn res_destroy(move res: ResultSet) {
         let ResultSet {
             chunks
             chunk_row_starts: _
             row_count: _
             col_count: _
+            col_names: _
             col_types: _
             col_dec_scale: _
             col_dec_internal: _
+            col_is_variant_parts: _
         } = res
         destroy_chunks(mut chunks)
     }
@@ -773,6 +1349,23 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
 
     fn res_col_count(res: ResultSet) -> u64 {
         res.col_count
+    }
+
+    fn res_col_name(res: ResultSet, col: u64) -> str {
+        if col >= res.col_count {
+            return ""
+        }
+        res.col_names.items.get(col).clone()
+    }
+
+    fn res_col_type_name(res: ResultSet, col: u64) -> str {
+        if col >= res.col_count {
+            return "UNKNOWN"
+        }
+        if res.col_is_variant_parts.items.get(col) {
+            return "VARIANT"
+        }
+        duckdb_type_name(res.col_types.items.get(col))
     }
 
     fn res_is_null(res: ResultSet, col: u64, row: u64) -> bool {
@@ -847,6 +1440,235 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
 
     fn res_get_bool(res: ResultSet, col: u64, row: u64) -> bool {
         read_cell_i64(res, col, row) != 0i64
+    }
+
+    fn res_get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return .None
+        }
+        if !vec_row_valid(vec, idx) {
+            return .None
+        }
+        let ty = res.col_types.items.get(col)
+        if ty != DUCKDB_TYPE_UUID {
+            return .None
+        }
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        let hi: u64 = h.upper.to_u64() ^ 0x8000_0000_0000_0000u64
+        .Some((hi, h.lower))
+    }
+
+    fn res_get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return .None
+        }
+        if !vec_row_valid(vec, idx) {
+            return .None
+        }
+        let ty = res.col_types.items.get(col)
+        if ty == DUCKDB_TYPE_UHUGEINT {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            return .Some((h.upper.to_u64(), h.lower))
+        }
+        if ty == DUCKDB_TYPE_HUGEINT {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            if h.upper < 0i64 {
+                return .None
+            }
+            return .Some((h.upper.to_u64(), h.lower))
+        }
+        if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+            || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+        {
+            return .Some((0u64, RawDuckDb.vec_read_u64(vec, ty, idx)))
+        }
+        if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+            || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+        {
+            let v = RawDuckDb.vec_read_i64(vec, ty, idx)
+            if v < 0i64 {
+                return .None
+            }
+            return .Some((0u64, v.to_u64()))
+        }
+        .None
+    }
+
+    fn res_get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return .None
+        }
+        if !vec_row_valid(vec, idx) {
+            return .None
+        }
+        let ty = res.col_types.items.get(col)
+        if ty == DUCKDB_TYPE_HUGEINT {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            return .Some((h.upper, h.lower))
+        }
+        if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+            || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+        {
+            let v = RawDuckDb.vec_read_i64(vec, ty, idx)
+            let upper: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+            return .Some((upper, v.to_u64()))
+        }
+        if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+            || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+        {
+            return .Some((0i64, RawDuckDb.vec_read_u64(vec, ty, idx)))
+        }
+        .None
+    }
+
+    fn res_get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return []
+        }
+        if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_LIST {
+            return []
+        }
+        let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+        RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+        let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+            return []
+        }
+        let cty: u32 = DUCKDB_TYPE_UBIGINT
+        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+            cty = RawDuckDb.get_type_id(clt)
+            destroy_lt(clt)
+        }
+        let out: Vec<u64> = Vec.with_capacity<u64>(entry.length)
+        for i in 0u64..entry.length {
+            let cidx = entry.offset + i
+            if !vec_row_valid(child, cidx) {
+                out.push(0u64)
+            } else {
+                out.push(RawDuckDb.vec_read_u64(child, cty, cidx))
+            }
+        }
+        out
+    }
+
+    fn res_get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return []
+        }
+        if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_LIST {
+            return []
+        }
+        let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+        RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+        let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+            return []
+        }
+        let cty: u32 = DUCKDB_TYPE_DOUBLE
+        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+            cty = RawDuckDb.get_type_id(clt)
+            destroy_lt(clt)
+        }
+        let out: Vec<f64> = Vec.with_capacity<f64>(entry.length)
+        for i in 0u64..entry.length {
+            let cidx = entry.offset + i
+            if !vec_row_valid(child, cidx) {
+                out.push(0.0)
+            } else {
+                out.push(RawDuckDb.vec_read_f64(child, cty, 0u8, 0u32, cidx))
+            }
+        }
+        out
+    }
+
+    fn res_get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return .None
+        }
+        if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_STRUCT {
+            return .None
+        }
+        read_variant_struct_parts(vec, idx)
+    }
+
+    fn res_get_cell(res: ResultSet, col: u64, row: u64) -> CellValue fails { DbError } {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else {
+            return .Null
+        }
+        if !vec_row_valid(vec, idx) {
+            return .Null
+        }
+        let ty = res.col_types.items.get(col)
+        if res.col_is_variant_parts.items.get(col) && ty == DUCKDB_TYPE_STRUCT {
+            match read_variant_struct_parts(vec, idx) {
+                .Some((meta, val)) => return CellValue.Variant { metadata: move meta, value: move val }
+                .None => return .Null
+            }
+        }
+        if ty == DUCKDB_TYPE_BOOLEAN {
+            return .Bool(RawDuckDb.vec_read_i64(vec, ty, idx) != 0i64)
+        }
+        if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+            || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+        {
+            return .Int64(RawDuckDb.vec_read_i64(vec, ty, idx))
+        }
+        if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+            || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+        {
+            return .UInt64(RawDuckDb.vec_read_u64(vec, ty, idx))
+        }
+        if ty == DUCKDB_TYPE_HUGEINT {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            return CellValue.Int128 { upper: h.upper, lower: h.lower }
+        }
+        if ty == DUCKDB_TYPE_UHUGEINT {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            return CellValue.UInt128 { upper: h.upper.to_u64(), lower: h.lower }
+        }
+        if ty == DUCKDB_TYPE_FLOAT || ty == DUCKDB_TYPE_DOUBLE {
+            return .Float64(RawDuckDb.vec_read_f64(vec, ty, 0u8, 0u32, idx))
+        }
+        if ty == DUCKDB_TYPE_DECIMAL {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, res.col_dec_internal.items.get(col), idx, mut h)
+            let dec: str = ""
+            push_decimal_str(mut dec, h.upper, h.lower, res.col_dec_scale.items.get(col))
+            return .Decimal(move dec)
+        }
+        if ty == DUCKDB_TYPE_UUID {
+            let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+            RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+            let hi: u64 = h.upper.to_u64() ^ 0x8000_0000_0000_0000u64
+            return CellValue.Uuid { hi, lo: h.lower }
+        }
+        if ty == DUCKDB_TYPE_VARCHAR {
+            let buf: Vec<u8> = read_vec_bytes(vec, idx)
+            if buf.is_empty() {
+                return .Text("")
+            }
+            let s = std.text.from_utf8_slice(buf.view_of()) catch {
+                std.Malformed { .. } => return .Blob(move buf)
+            }
+            return .Text(move s)
+        }
+        if ty == DUCKDB_TYPE_BLOB {
+            return .Blob(read_vec_bytes(vec, idx))
+        }
+        let out: str = ""
+        format_vector_cell(
+            vec
+            ty
+            res.col_dec_scale.items.get(col)
+            res.col_dec_internal.items.get(col)
+            idx
+            mut out
+        )?
+        .Formatted(move out)
     }
 
     fn prepare(conn: Connection, sql: str) -> Statement fails { DbError } {
@@ -1343,6 +2165,14 @@ pub fn ResultSet.col_count(res: ResultSet) -> u64 needs { DuckDb } {
     DuckDb.res_col_count(res)
 }
 
+pub fn ResultSet.col_name(res: ResultSet, col: u64) -> str needs { DuckDb } {
+    DuckDb.res_col_name(res, col)
+}
+
+pub fn ResultSet.col_type_name(res: ResultSet, col: u64) -> str needs { DuckDb } {
+    DuckDb.res_col_type_name(res, col)
+}
+
 pub fn ResultSet.is_null(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
     DuckDb.res_is_null(res, col, row)
 }
@@ -1369,6 +2199,34 @@ pub fn ResultSet.get_f64(res: ResultSet, col: u64, row: u64) -> f64 needs { Duck
 
 pub fn ResultSet.get_bool(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
     DuckDb.res_get_bool(res, col, row)
+}
+
+pub fn ResultSet.get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { DuckDb } {
+    DuckDb.res_get_uuid_parts(res, col, row)
+}
+
+pub fn ResultSet.get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { DuckDb } {
+    DuckDb.res_get_u128_parts(res, col, row)
+}
+
+pub fn ResultSet.get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)> needs { DuckDb } {
+    DuckDb.res_get_i128_parts(res, col, row)
+}
+
+pub fn ResultSet.get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64> needs { DuckDb } {
+    DuckDb.res_get_u64_list(res, col, row)
+}
+
+pub fn ResultSet.get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64> needs { DuckDb } {
+    DuckDb.res_get_f64_list(res, col, row)
+}
+
+pub fn ResultSet.get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)> needs { DuckDb } {
+    DuckDb.res_get_variant_parts(res, col, row)
+}
+
+pub fn ResultSet.get_cell(res: ResultSet, col: u64, row: u64) -> CellValue needs { DuckDb } fails { DbError } {
+    DuckDb.res_get_cell(res, col, row)?
 }
 
 pub fn ResultSet.destroy(move res: ResultSet) needs { DuckDb } {
@@ -1513,6 +2371,10 @@ pub fn Connection.exec(conn: Connection, sql: str) needs { DuckDb } fails { DbEr
 
 pub fn Connection.query(conn: Connection, sql: str) -> ResultSet needs { DuckDb } fails { DbError } {
     DuckDb.query(conn, sql)?
+}
+
+pub fn Connection.query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) needs { DuckDb } fails { DbError } {
+    DuckDb.query_readonly(conn, sql, max_rows)?
 }
 
 pub fn Connection.query_i64(conn: Connection, sql: str) -> Option<i64> needs { DuckDb } fails { DbError } {

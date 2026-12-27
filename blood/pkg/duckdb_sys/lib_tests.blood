@@ -494,3 +494,184 @@ test "C aggregate sum_bucket_vectors handles mismatched lengths, NULLs, HUGEINT 
         }
     }
 }
+
+test "pure columnar ResultSet getters read UUID, UHUGEINT, HUGEINT, LIST, VARIANT parts, and exact cells" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let rs = conn.query(
+            "select '01020304-0506-0708-090a-0b0c0d0e0f10'::uuid as tid, 9007199254740993::bigint as big_i, 18446744073709551615::ubigint as big_u, 340282366920938463463374607431768211455::uhugeint as u128_max, (-170141183460469231731687303715884105727)::hugeint as i128_min, [10::ubigint, 20::ubigint, 30::ubigint] as bcounts, [0.5::double, 1.5::double] as bbounds, variant_to_parquet_variant(variant_normalize({'k': 9007199254740993::bigint, 'nan': 'NaN'::double, 's': 'hi \"quote\"'}::variant))::struct(metadata blob, value blob) as vparts"
+        )?
+        defer ResultSet.destroy(move rs)
+
+        assert rs.row_count() == 1u64
+        assert rs.col_count() == 8u64
+        assert rs.col_name(0) == "tid"
+        assert rs.col_type_name(0) == "UUID"
+        assert rs.col_name(1) == "big_i"
+        assert rs.col_type_name(1) == "BIGINT"
+        assert rs.col_type_name(3) == "UHUGEINT"
+
+        assert rs.get_uuid_parts(0, 0) == .Some((0x0102_0304_0506_0708u64, 0x090a_0b0c_0d0e_0f10u64))
+        assert rs.get_i64(1, 0) == 9_007_199_254_740_993i64
+        assert rs.get_u64(2, 0) == 18_446_744_073_709_551_615u64
+        assert rs.get_u128_parts(3, 0) == .Some((std.u64.MAX, std.u64.MAX))
+        assert format_u128_dec(std.u64.MAX, std.u64.MAX) == "340282366920938463463374607431768211455"
+        let .Some((i128_hi, i128_lo)) = rs.get_i128_parts(4, 0) else { assert false }
+        assert format_i128_dec(i128_hi, i128_lo) == "-170141183460469231731687303715884105727"
+        assert rs.get_u64_list(5, 0) == [10u64, 20u64, 30u64]
+        assert rs.get_f64_list(6, 0) == [0.5, 1.5]
+
+        let .Some((meta, val)) = rs.get_variant_parts(7, 0) else { assert false }
+        let json_res = variant_to_json(meta.view_of(), val.view_of())
+        match json_res {
+            .Ok(j) => {
+                assert j.contains("\"k\":9007199254740993")
+                assert j.contains("\"nan\":\"NaN\"")
+                assert j.contains("\"s\":\"hi \\\"quote\\\"\"")
+            }
+            .Err(_) => assert false
+        }
+
+        assert rs.get_cell(1, 0)? == CellValue.Int64(9_007_199_254_740_993i64)
+        assert rs.get_cell(2, 0)? == CellValue.UInt64(18_446_744_073_709_551_615u64)
+        assert rs.get_cell(0, 0)? == CellValue.Uuid { hi: 0x0102_0304_0506_0708u64, lo: 0x090a_0b0c_0d0e_0f10u64 }
+    }
+}
+
+test "query_readonly enforces single read-only statements, blocks writes/escapes, and bounds rows" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table items (id bigint, payload variant)")?
+        conn.exec("insert into items values (9007199254740993, {'ok': true, 'x': 42}::variant), (2, {'ok': false}::variant)")?
+        conn.exec("set allow_community_extensions = false")?
+        conn.exec("set autoinstall_known_extensions = false")?
+        conn.exec("set enable_external_access = false")?
+
+        // Allowed: SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE, EXPLAIN
+        {
+            let (r1, t1) = conn.query_readonly("select id, payload from items order by id desc", 1u64)?
+            defer ResultSet.destroy(move r1)
+            assert r1.row_count() == 1u64
+            assert t1
+            assert r1.col_name(0) == "id"
+            assert r1.col_type_name(1) == "VARIANT"
+            assert r1.get_cell(0, 0)? == CellValue.Int64(9_007_199_254_740_993i64)
+            match r1.get_cell(1, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":true,\"x\":42}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+
+        for ok_sql in [
+            "with cte as (select count(*) as n from items) select n from cte",
+            "describe items",
+            "show tables",
+            "summarize items",
+            "explain select count(*) from items",
+        ] {
+            let (rs, _tr) = conn.query_readonly(ok_sql, 25u64)?
+            assert rs.col_count() >= 1u64
+            ResultSet.destroy(move rs)
+        }
+
+        // Rejected: DDL, DML, COPY, ATTACH, PRAGMA, SET, CALL, EXPLAIN ANALYZE (including nested/commented bypasses), multi-statement, external files
+        let bad_stmts: [str; 16] = [
+            "insert into items values (3, null)",
+            "delete from items",
+            "update items set id = 9",
+            "create table hacked(x int)",
+            "drop table items",
+            "copy items to '/tmp/evil.csv'",
+            "attach '/tmp/evil.duckdb' as evil",
+            "pragma version",
+            "set enable_external_access = true",
+            "call pragma_version()",
+            "explain analyze delete from items",
+            "explain /* /* nested */ */ analyze select 1",
+            "explain (/* ) */ analyze) select 1",
+            "delete from items; select 1",
+            "select 1; select 2",
+            "select * from read_csv('/etc/hosts')",
+        ]
+        for bad in bad_stmts {
+            let res = try {
+                let (rs, _tr) = conn.query_readonly(bad, 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            if res is .Ok(_) {
+                fail DbError { message: "expected read-only rejection for: ${bad}" }
+            }
+        }
+
+        // Regression (Finding #4): duplicate VARIANT column names across self-join preserve both distinct values!
+        {
+            let (dup_rs, dup_tr) = conn.query_readonly(
+                "select a.payload, b.payload from items a join items b on a.id <> b.id where a.id > b.id"
+                25u64
+            )?
+            defer ResultSet.destroy(move dup_rs)
+            assert !dup_tr
+            assert dup_rs.row_count() == 1u64
+            assert dup_rs.col_name(0) == "payload"
+            assert dup_rs.col_name(1) == "payload"
+            match dup_rs.get_cell(0, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":true,\"x\":42}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+            match dup_rs.get_cell(1, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":false}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+
+        // Regression (Finding #4): non-UTF-8 BLOB inside STRUCT formats cleanly as hex without UTF-8 failure.
+        {
+            let (brs, _) = conn.query_readonly("select {'raw': '\\xFF\\xFE'::blob} as s", 25u64)?
+            defer ResultSet.destroy(move brs)
+            assert brs.row_count() == 1u64
+            match brs.get_cell(0, 0)? {
+                CellValue.Formatted(txt) => assert txt.contains("0xfffe")
+                _ => assert false
+            }
+        }
+
+        // Verify zero mutations occurred and connection remains healthy
+        assert conn.query_u64("select count(*) from items")? == .Some(2u64)
+
+        // Regression (Finding #5): query_readonly is self-defending even on an unprotected Database.open_memory!
+        {
+            let open_db = Database.open_memory()?
+            defer Database.close(move open_db)
+            let open_conn = Connection.connect(open_db)?
+            defer Connection.disconnect(move open_conn)
+            let rejected = try {
+                let (rs, _) = open_conn.query_readonly("select 1", 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            assert rejected is .Err(_)
+        }
+    }
+}

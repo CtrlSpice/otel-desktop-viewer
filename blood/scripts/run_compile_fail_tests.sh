@@ -61,6 +61,12 @@ fi
 if [ -d "$ROOT/pkg/session" ]; then
   copy_pkg "pkg/session"
 fi
+if [ -d "$ROOT/pkg/query" ]; then
+  copy_pkg "pkg/query"
+fi
+if [ -d "$ROOT/pkg/mcp_server" ]; then
+  copy_pkg "pkg/mcp_server"
+fi
 if [ -d "$ROOT/pkg/coalescer" ]; then
   copy_pkg "pkg/coalescer"
 fi
@@ -320,6 +326,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b3.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b3.sh"
+fi
+
+# Slice B4 compile-fail proofs for QueryEngine, EpochFrameToken, and ReadHandle boundaries.
+if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b4.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

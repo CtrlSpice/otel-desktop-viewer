@@ -618,6 +618,51 @@ pub fn Store.is_in_memory(s: Store) -> bool {
     is_memory_path(s.path)
 }
 
+/// Linear scoped read-only connection handle opened from `Store` without exposing `Store.db`
+/// or any write/DDL capability. Must be closed via `ReadHandle.close`.
+pub linear struct ReadHandle {
+    priv conn: duckdb_sys.Connection
+}
+
+pub fn Store.open_read_handle(s: Store) -> ReadHandle needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    ReadHandle { conn: move conn }
+}
+
+pub fn ReadHandle.prepare(
+    h: ReadHandle
+    sql: str
+) -> duckdb_sys.Statement needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.prepare(sql)?
+}
+
+pub fn ReadHandle.query(
+    h: ReadHandle
+    sql: str
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query(sql)?
+}
+
+pub fn ReadHandle.query_u64(
+    h: ReadHandle
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query_u64(sql)?
+}
+
+pub fn ReadHandle.query_readonly(
+    h: ReadHandle
+    sql: str
+    max_rows: u64
+) -> (duckdb_sys.ResultSet, bool) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query_readonly(sql, max_rows)?
+}
+
+pub fn ReadHandle.close(move h: ReadHandle) needs { duckdb_sys.DuckDb } {
+    let ReadHandle { conn } = h
+    duckdb_sys.Connection.disconnect(move conn)
+}
+
 pub fn Store.close(move s: Store) needs { duckdb_sys.DuckDb } {
     let Store { db, path: _ } = s
     duckdb_sys.Database.close(move db)

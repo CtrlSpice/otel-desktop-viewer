@@ -327,7 +327,7 @@ pub fn bucket_width_ns(span_ns: i64, target_buckets: i64) -> Option<u64> {
 /// Keeping timezone resolution behind a pure Blood `service` lets `pkg/metrics_math`
 /// stay 100% pure (`caps: []`) while callers provide UTC, a fixed offset, a
 /// deterministic DST transition table, or an ICU/OS timezone provider.
-pub service TimeZone {
+pub shareable service TimeZone {
     /// Returns the zone's UTC offset in nanoseconds at UTC instant `utc_ns`
     /// (positive east of UTC, negative west; matches `tz_offset_ns_at.sql`).
     fn offset_ns_at(utc_ns: i64) -> i64

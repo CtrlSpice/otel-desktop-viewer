@@ -26,10 +26,15 @@ priv const DUCKDB_TYPE_TIMESTAMP_S: u32 = 20
 priv const DUCKDB_TYPE_TIMESTAMP_MS: u32 = 21
 priv const DUCKDB_TYPE_TIMESTAMP_NS: u32 = 22
 priv const DUCKDB_TYPE_LIST: u32 = 24
+priv const DUCKDB_TYPE_STRUCT: u32 = 25
 priv const DUCKDB_TYPE_UUID: u32 = 27
 priv const DUCKDB_TYPE_TIMESTAMP_TZ: u32 = 31
 priv const DUCKDB_TYPE_UHUGEINT: u32 = 32
+priv const DUCKDB_TYPE_VARIANT: u32 = 41
 priv const DUCKDB_TYPE_TIMESTAMP_TZ_NS: u32 = 42
+
+priv const DUCKDB_STATEMENT_TYPE_SELECT: u32 = 1
+priv const DUCKDB_STATEMENT_TYPE_EXPLAIN: u32 = 4
 
 priv const MAX_APPEND_LIST_ELEMS: u64 = 16_384u64
 priv const DUCKDB_STRING_INLINE_MAX: u64 = 12u64
@@ -53,6 +58,11 @@ priv struct RawConfig {
 
 @repr(transparent) @derive(Copy)
 priv struct RawStmt {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawExtracted {
     priv raw: u64
 }
 
@@ -193,8 +203,28 @@ priv shareable extern service RawDuckDb {
     fn destroy_result(mut res: RawResult) = "duckdb_destroy_result"
     fn result_error(mut res: RawResult) -> Option<std.ffi.CStr> = "duckdb_result_error"
     fn column_count(mut res: RawResult) -> u64 = "duckdb_column_count"
+    fn column_name(mut res: RawResult, col: u64) -> Option<std.ffi.CStr> = "duckdb_column_name"
     fn column_type(mut res: RawResult, col: u64) -> u32 = "duckdb_column_type"
     fn column_logical_type(mut res: RawResult, col: u64) -> Option<RawLogicalType> = "duckdb_column_logical_type"
+
+    // Statement extraction & type introspection (parse without executing)
+    fn extract_statements(
+        conn: RawConn
+        query: std.ffi.CStr
+        mut out_extracted: Option<RawExtracted>
+    ) -> u64 = "duckdb_extract_statements"
+    fn prepare_extracted_statement(
+        conn: RawConn
+        extracted: RawExtracted
+        index: u64
+        mut out_stmt: Option<RawStmt>
+    ) -> i32 = "duckdb_prepare_extracted_statement"
+    fn extract_statements_error(extracted: RawExtracted) -> Option<std.ffi.CStr> = "duckdb_extract_statements_error"
+    fn destroy_extracted(mut extracted: Option<RawExtracted>) = "duckdb_destroy_extracted"
+    fn prepared_statement_type(stmt: RawStmt) -> u32 = "duckdb_prepared_statement_type"
+    fn prepared_statement_column_count(stmt: RawStmt) -> u64 = "duckdb_prepared_statement_column_count"
+    fn prepared_statement_column_name(stmt: RawStmt, col_idx: u64) -> Option<std.ffi.MutPtr<u8>> = "duckdb_prepared_statement_column_name"
+    fn prepared_statement_column_type(stmt: RawStmt, col_idx: u64) -> u32 = "duckdb_prepared_statement_column_type"
 
     // Data chunks & vectors
     fn destroy_data_chunk(mut chunk: Option<RawChunk>) = "duckdb_destroy_data_chunk"
@@ -221,6 +251,8 @@ priv shareable extern service RawDuckDb {
         member_count: u64
     ) -> Option<RawLogicalType> = "duckdb_create_struct_type"
     fn get_type_id(lt: RawLogicalType) -> u32 = "duckdb_get_type_id"
+    fn struct_type_child_count(lt: RawLogicalType) -> u64 = "duckdb_struct_type_child_count"
+    fn struct_type_child_name(lt: RawLogicalType, index: u64) -> Option<std.ffi.MutPtr<u8>> = "duckdb_struct_type_child_name"
     fn decimal_scale(lt: RawLogicalType) -> u8 = "duckdb_decimal_scale"
     fn decimal_internal_type(lt: RawLogicalType) -> u32 = "duckdb_decimal_internal_type"
     fn destroy_logical_type(mut lt: Option<RawLogicalType>) = "duckdb_destroy_logical_type"

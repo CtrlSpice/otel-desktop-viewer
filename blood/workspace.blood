@@ -11,6 +11,8 @@ Workspace {
         "pkg/ingest"
         "pkg/store"
         "pkg/session"
+        "pkg/query"
+        "pkg/mcp_server"
         "pkg/coalescer"
         "pkg/receiver_otlp_http"
         "app/otel_blood_ingest"
