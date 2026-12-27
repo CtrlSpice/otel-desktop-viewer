@@ -389,12 +389,19 @@ priv fn run_server() -> u8 needs {
             return 1u8
         }
     }
-    let policy = load_policy(opts.policy_path) catch {
+    let policy_raw = load_policy(opts.policy_path) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.message}")
             return 1u8
         }
     }
+    let policy_key = std.crypto.SipKey.random() catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to initialize SipHash key: ${e}")
+            return 1u8
+        }
+    }
+    let policy = policy_raw.with_sip_key(policy_key)
 
     let max_decompressed = if opts.max_body_bytes > DEFAULT_MAX_DECOMPRESSED_BYTES {
         opts.max_body_bytes

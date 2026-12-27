@@ -491,12 +491,14 @@ priv linear enum FlusherMsg {
 priv linear struct FlusherStats {
     commit_count: std.sync.Shared<std.sync.Atomic<u64>>
     coalesced_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    rejection_ring: std.sync.Shared<std.sync.Mutex<ingest.RejectionRing>>
 }
 
 priv fn release_flusher_stats(move st: FlusherStats) {
-    let FlusherStats { commit_count, coalesced_requests } = st
+    let FlusherStats { commit_count, coalesced_requests, rejection_ring } = st
     std.sync.Shared.release_atomic(move commit_count)
     std.sync.Shared.release_atomic(move coalesced_requests)
+    std.sync.Shared.release_mutex_with(move rejection_ring) { move _ => {} }
 }
 
 // Shareable linear handle to the zero-timer coalescer flusher task.
@@ -506,6 +508,7 @@ pub linear struct Client {
     priv admit_timeout_ms: u64
     priv commit_count: std.sync.Shared<std.sync.Atomic<u64>>
     priv coalesced_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    priv rejection_ring: std.sync.Shared<std.sync.Mutex<ingest.RejectionRing>>
     priv closed: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
@@ -516,6 +519,7 @@ pub fn Client.share(c: Client) -> Client {
         admit_timeout_ms: c.admit_timeout_ms
         commit_count: std.sync.Shared.share(c.commit_count)
         coalesced_requests: std.sync.Shared.share(c.coalesced_requests)
+        rejection_ring: std.sync.Shared.share(c.rejection_ring)
         closed: std.sync.Shared.share(c.closed)
     }
 }
@@ -527,12 +531,14 @@ pub fn Client.release(move c: Client) {
         admit_timeout_ms: _,
         commit_count,
         coalesced_requests,
+        rejection_ring,
         closed,
     } = c
     std.sync.Sink.release(move sink)
     std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
     std.sync.Shared.release_atomic(move commit_count)
     std.sync.Shared.release_atomic(move coalesced_requests)
+    std.sync.Shared.release_mutex_with(move rejection_ring) { move _ => {} }
     std.sync.Shared.release_atomic(move closed)
 }
 
@@ -550,6 +556,25 @@ pub fn Client.queued_items(c: Client) -> u64 {
 
 pub fn Client.queued_bytes(c: Client) -> u64 {
     std.sync.Shared.with_mutex(c.permit_state) { mut st => st.queued_bytes }
+}
+
+pub fn Client.record_rejection(c: Client, sample: ingest.RejectionSample) {
+    std.sync.Shared.with_mutex(c.rejection_ring) { mut ring => ring.push(sample) }
+}
+
+pub fn Client.record_rejections(c: Client, sample: ingest.RejectionSample, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(c.rejection_ring) { mut ring => ring.push_many(sample, count) }
+}
+
+pub fn Client.rejection_snapshot(c: Client) -> ingest.RejectionSnapshot {
+    std.sync.Shared.with_mutex(c.rejection_ring) { mut ring => ring.snapshot() }
+}
+
+pub fn Client.reset_rejections_for_epoch(c: Client, next: ingest.SessionEpoch) {
+    std.sync.Shared.with_mutex(c.rejection_ring) { mut ring => ring.reset_for_epoch(next) }
 }
 
 priv fn batch_approx_bytes(batch: store.SignalBatch) -> u64 {
@@ -802,13 +827,26 @@ priv fn flush_pending(
     if n_reqs == 0 {
         return move sess
     }
-    let (next_sess, commit_res) = store.WriterSession.write_mixed_staged(move sess, pending_batches.view_of())
+    let epoch = std.sync.Shared.with_mutex(stats.rejection_ring) { mut r => r.epoch() }
+    let batch_ring = ingest.RejectionRing.new(epoch)
+    let (next_sess, commit_res) = store.WriterSession.write_mixed_staged_with_ring(
+        move sess
+        pending_batches.view_of()
+        mut batch_ring
+    )
     pending_batches.clear()
     pending_items = 0
     pending_bytes = 0
 
     match commit_res {
         .Ok(report) => {
+            if batch_ring.total_rejected() > 0u64 {
+                std.sync.Shared.with_mutex(stats.rejection_ring) { mut r =>
+                    if r.epoch() == epoch {
+                        r.merge_from(batch_ring)
+                    }
+                }
+            }
             let seq = std.sync.Shared.with(stats.commit_count) { a => a.fetch_add(1, .AcqRel) } + 1
             let _ = std.sync.Shared.with(stats.coalesced_requests) { a => a.fetch_add(n_reqs, .AcqRel) }
             while pending_meta.len() > 0 {
@@ -1070,6 +1108,7 @@ pub fn with_coalescer<R>(
     let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items, config.max_queued_bytes))
     let commit_count = std.sync.Shared.new_atomic<u64>(0)
     let coalesced_requests = std.sync.Shared.new_atomic<u64>(0)
+    let rejection_ring = std.sync.Shared.new_mutex(ingest.RejectionRing.new(ingest.SessionEpoch.initial()))
     let closed = std.sync.Shared.new_atomic<bool>(false)
 
     let client = Client {
@@ -1078,6 +1117,7 @@ pub fn with_coalescer<R>(
         admit_timeout_ms: config.admit_timeout_ms
         commit_count: std.sync.Shared.share(commit_count)
         coalesced_requests: std.sync.Shared.share(coalesced_requests)
+        rejection_ring: std.sync.Shared.share(rejection_ring)
         closed: move closed
     }
 
@@ -1100,6 +1140,7 @@ pub fn with_coalescer<R>(
     defer std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
     defer std.sync.Shared.release_atomic(move commit_count)
     defer std.sync.Shared.release_atomic(move coalesced_requests)
+    defer std.sync.Shared.release_mutex_with(move rejection_ring) { move _ => {} }
     defer close_msg_channel(move ch)
     defer close_init_channel(move init_in)
     defer close_store_channel(move s_out)
@@ -1113,6 +1154,7 @@ pub fn with_coalescer<R>(
                     let stats = FlusherStats {
                         commit_count: std.sync.Shared.share(commit_count)
                         coalesced_requests: std.sync.Shared.share(coalesced_requests)
+                        rejection_ring: std.sync.Shared.share(rejection_ring)
                     }
                     let done_sess = run_flusher(db, move sess, ch, move stats, config.max_batch_items, config.max_batch_bytes)
                     store.WriterSession.close(move done_sess)
@@ -1247,6 +1289,17 @@ pub layer TelemetrySinkLive(policy: redaction.Policy, client: std.sync.Shared<st
             .Err(e) => fail map_sink_error(e)
         }
     }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        if count == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejections(sample, count) }
+    }
 }
 
 pub layer HealthProbeLive(client: std.sync.Shared<std.sync.Mutex<Client>>): ingest.HealthProbe {
@@ -1258,5 +1311,9 @@ pub layer HealthProbeLive(client: std.sync.Shared<std.sync.Mutex<Client>>): inge
             .Ok(v) => v
             .Err(e) => fail map_sink_error(e)
         }
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.rejection_snapshot() }
     }
 }

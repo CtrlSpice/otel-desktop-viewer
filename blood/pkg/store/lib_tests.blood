@@ -946,7 +946,8 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
         mb.push_resource_metrics(rm.build())
         let batches: Vec<SignalBatch> = [.Metrics(policy.redact_metrics(mb.build()))]
 
-        let staged = prestage_mixed_batch(batches.view_of())?
+        let ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+        let staged = prestage_mixed_batch(batches.view_of(), mut ring)?
         assert staged.metric_refs.len() == 1
         let mref = staged.metric_refs.items.get(0)
         assert mref.accepted_points == 2
@@ -1002,6 +1003,7 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
         }
         let patched_staged = PreparedMixedBatch {
             only_logs: staged.only_logs
+            sip_key: staged.sip_key
             candidate_keys: move staged.candidate_keys
             res_rows: move staged.res_rows
             res_refs: move staged.res_refs
@@ -1030,7 +1032,7 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
                 fail e
             }
         }
-        let tx1 = match write_prepared_tx(move tx0, batches.view_of(), move patched_staged) {
+        let tx1 = match write_prepared_tx(move tx0, batches.view_of(), move patched_staged, mut ring) {
             .Ok(t) => t
             .Err((sb, e)) => {
                 WriterSession.close(move sb)
@@ -1057,5 +1059,167 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
         // Search index must contain point 1's attribute value and NOT point 0's rejected value.
         assert store_query_u64(s, "select count(*) from search_values where value = 'accepted-point-one'")? == .Some(1u64)
         assert store_query_u64(s, "select count(*) from search_values where value = 'rejected-point-zero'")? == .Some(0u64)
+    }
+}
+
+priv fn total_session_temp_rows(sess: WriterSession) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let tables: [str; 21] = [
+        "stage_resources",
+        "stage_scopes",
+        "stage_span_keys",
+        "stage_spans",
+        "stage_events",
+        "stage_links",
+        "stage_logs",
+        "stage_metric_records",
+        "stage_metric_points",
+        "stage_exemplars",
+        "stream_owners",
+        "stream_new_refs",
+        "stream_added_owners",
+        "stream_paths",
+        "stream_values",
+        "stream_links",
+        "stream_tokens",
+        "stream_root_tokens_raw",
+        "stream_root_tokens",
+        "stream_existing_root_tokens",
+        "stream_services",
+    ]
+    let total: u64 = 0u64
+    for i in 0..tables.len {
+        let n = conn_query_u64(sess.conn, "select count(*) from ${tables[i]}")? ?? 0u64
+        total += n
+    }
+    total
+}
+
+test "WriterSession clears touched TEMP tables after commit_batch and rollback and records typed rejections" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0x55u64, 0x66u64)?
+        let sid1 = test_span_id(101)?
+        let sid2 = test_span_id(102)?
+        let traces = build_rich_traces(policy, tid, sid1, sid2)?
+
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(1700000000000000100u64))
+        lr.set_body(redaction.RawValue.str_val("temp clear log"))
+        let sl = redaction.RawScopeLogsBuilder.new(sample_scope("temp.log", "1.0"))
+        sl.push_log_record(lr.build())
+        let rl = redaction.RawResourceLogsBuilder.new(sample_resource("temp-svc", "", ""))
+        rl.push_scope_logs(sl.build())
+        let lb = redaction.LogBatchBuilder.new()
+        lb.push_resource_logs(rl.build())
+        let logs = policy.redact_logs(lb.build())
+
+        let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(500), 1, 2.0)
+        let summ = redaction.RawMetricBuilder.new("legacy.sum", "s", "1").build_summary([sum_dp.build()])
+        let g_dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(500), .Double(3.0))
+        let gauge = redaction.RawMetricBuilder.new("ok.gauge", "g", "1").build_gauge([g_dp.build()])
+        let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("temp.met", "1.0"))
+        sm.push_metric(summ)
+        sm.push_metric(gauge)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("temp-svc", "", ""))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let metrics = policy.redact_metrics(mb.build())
+
+        let sess = Store.open_writer(s)?
+        let ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+        let batches: Vec<SignalBatch> = [
+            .Traces(traces.clone()),
+            .Logs(move logs),
+            .Metrics(move metrics),
+        ]
+        let (sess1, res1) = WriterSession.write_mixed_staged_with_ring(move sess, batches.view_of(), mut ring)
+        let rep1 = match res1 {
+            .Ok(r) => r
+            .Err(e) => {
+                WriterSession.close(move sess1)
+                fail e
+            }
+        }
+        assert rep1.accepted == 4u64
+        assert rep1.rejected == 1u64
+        let t1_rows = match try { total_session_temp_rows(sess1)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess1)
+                fail e
+            }
+        }
+        assert t1_rows == 0u64
+        assert ring.total_rejected() == 1u64
+        assert ring.counts().unsupported_summary == 1u64
+
+        // Re-submitting the same traces triggers DB duplicate detection into the in-memory ring with 0 temp rows left.
+        let dup_batches: Vec<SignalBatch> = [.Traces(traces.clone())]
+        let (sess2, res2) = WriterSession.write_mixed_staged_with_ring(move sess1, dup_batches.view_of(), mut ring)
+        let rep2 = match res2 {
+            .Ok(r) => r
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        assert rep2.accepted == 0u64
+        assert rep2.rejected == 2u64
+        let t2_rows = match try { total_session_temp_rows(sess2)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        assert t2_rows == 0u64
+        assert ring.total_rejected() == 3u64
+        assert ring.counts().duplicate_span == 2u64
+
+        // Explicit rollback on SessionWrittenTx and SessionIndexedTx also leaves 0 TEMP rows.
+        let fresh_traces = match try { build_rich_traces(policy, test_trace_id(0x77u64, 0x88u64)?, test_span_id(201)?, test_span_id(202)?)? } {
+            .Ok(tr) => tr
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        let rb_batches: Vec<SignalBatch> = [.Traces(move fresh_traces)]
+        let tx0 = match WriterSession.begin_tx(move sess2) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx1 = match SessionOpenTx.write_mixed_batch(move tx0, rb_batches.view_of()) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx2 = match SessionWrittenTx.write_search_index(move tx1) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let sess3 = SessionIndexedTx.rollback(move tx2)
+        let t3_rows = match try { total_session_temp_rows(sess3)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess3)
+                fail e
+            }
+        }
+        WriterSession.close(move sess3)
+        assert t3_rows == 0u64
     }
 }

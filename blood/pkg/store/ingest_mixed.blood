@@ -4,6 +4,7 @@ priv fn write_mixed_batch_inner(
     conn: duckdb_sys.Connection
     batches: [SignalBatch]
     precreated_temps: bool
+    mut touched: u32
 ) -> (searchindex.BatchPlan, u64, u64, Vec<CallerOutcome>, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
     let search_plan_ns: u64 = 0
@@ -24,13 +25,14 @@ priv fn write_mixed_batch_inner(
         }
     }
 
-    let existing_keys = load_existing_span_keys(conn, candidate_keys, precreated_temps)?
-    let seen_keys = Set.new<SpanKey>()
-    let ctx_stager = make_context_stager()
-    let enc = variant.Encoder.new()
-    let vbuf = variant.EncodedVariantBuf.new()
     let ugen = make_uuid_gen()
-    let plan_builder = searchindex.PlanBuilder.new(only_logs)
+    let sip_key = next_sip_key(mut ugen)?
+    let existing_keys = load_existing_span_keys(conn, candidate_keys, precreated_temps, sip_key, mut touched)?
+    let seen_keys = std.SecureMap.with_key<SpanKey, u8>(sip_key)
+    let ctx_stager = make_context_stager(sip_key)
+    let enc = variant.Encoder.with_sip_key(sip_key)
+    let vbuf = variant.EncodedVariantBuf.new()
+    let plan_builder = searchindex.PlanBuilder.with_options(only_logs, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
     let spans_buf: Vec<StagedSpan> = []
     let events_buf: Vec<StagedEvent> = []
@@ -106,15 +108,15 @@ priv fn write_mixed_batch_inner(
     let t_write_start = std.perf.now_ns()
     if spans_buf.len() > 0 || logs_buf.len() > 0 || rec_buf.len() > 0 {
         let write_res = try {
-            flush_context_tables(ctx_stager, conn, precreated_temps)?
+            flush_context_tables(ctx_stager, conn, precreated_temps, mut touched)?
             if spans_buf.len() > 0 {
-                flush_staged_spans(conn, spans_buf, events_buf, links_buf, precreated_temps)?
+                flush_staged_spans(conn, spans_buf, events_buf, links_buf, precreated_temps, mut touched)?
             }
             if logs_buf.len() > 0 {
-                flush_staged_logs(conn, logs_buf, precreated_temps)?
+                flush_staged_logs(conn, logs_buf, precreated_temps, mut touched)?
             }
             if rec_buf.len() > 0 {
-                flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, precreated_temps)?
+                flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, precreated_temps, mut touched)?
             }
         }
         match write_res {
@@ -148,7 +150,8 @@ pub fn OpenTx.write_mixed_batch(
     batches: [SignalBatch]
 ) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let OpenTx { conn } = tx
-    let res = try { write_mixed_batch_inner(conn, batches, false)? }
+    let touched: u32 = 0u32
+    let res = try { write_mixed_batch_inner(conn, batches, false, mut touched)? }
     match res {
         .Err(e) => {
             rollback_and_disconnect(move conn)

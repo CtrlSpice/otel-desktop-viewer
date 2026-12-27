@@ -1122,3 +1122,49 @@ test "approx_bytes covers traces, logs, and all metric kinds monotonically" {
     let mix_bytes: u64 = p.redact_metrics(mb_mix.build()).approx_bytes()
     assert mix_bytes > empty_mt.approx_bytes() + 512u64
 }
+
+test "IngestBudget validates bounds and enforces builder item, node, depth, and bucket caps" {
+    let def: IngestBudget = IngestBudget.default()
+    assert def.max_items() == DEFAULT_MAX_ITEMS
+    assert def.max_nodes() == DEFAULT_MAX_NODES
+    assert def.max_depth() == MAX_VALUE_DEPTH
+    assert def.max_buckets() == DEFAULT_MAX_BUCKETS
+    assert def.max_tokens_per_owner() == DEFAULT_MAX_TOKENS_PER_OWNER
+
+    assert (try IngestBudget.new(0, 10, 4, 10, 10)) == .Err(.ZeroMaxItems)
+    assert (try IngestBudget.new(10, 0, 4, 10, 10)) == .Err(.ZeroMaxNodes)
+    assert (try IngestBudget.new(10, 10, 0, 10, 10)) == .Err(.ZeroMaxDepth)
+    assert (try IngestBudget.new(10, 10, MAX_VALUE_DEPTH + 1, 10, 10)) == .Err(.DepthExceedsHardLimit { max: MAX_VALUE_DEPTH })
+    assert (try IngestBudget.new(10, 10, 4, 0, 10)) == .Err(.ZeroMaxBuckets)
+    assert (try IngestBudget.new(10, 10, 4, DEFAULT_MAX_BUCKETS + 1, 10)) == .Err(.BucketsExceedHardLimit { max: DEFAULT_MAX_BUCKETS })
+    assert (try IngestBudget.new(10, 10, 4, 10, 0)) == .Err(.ZeroMaxTokensPerOwner)
+
+    let tight: IngestBudget = IngestBudget.new(2, 50, 4, 3, 16)?
+
+    // Item cap enforced by TraceBatchBuilder.try_push_resource_spans.
+    let ss: RawScopeSpansBuilder = RawScopeSpansBuilder.new(RawScope.empty())
+    ss.push_span(RawSpanBuilder.new("s1").build())
+    ss.push_span(RawSpanBuilder.new("s2").build())
+    ss.push_span(RawSpanBuilder.new("s3").build())
+    let rs: RawResourceSpansBuilder = RawResourceSpansBuilder.new(RawResource.empty())
+    rs.push_scope_spans(ss.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.with_budget(tight)
+    assert (try tb.try_push_resource_spans(rs.build())) == .Err(.MaxItemsExceeded { limit: 2 })
+
+    // Bucket cap enforced by RawHistogramPointBuilder.try_set_buckets and RawExpHistogramPointBuilder.
+    let tr: BudgetTracker = BudgetTracker.new(tight)
+    let hp: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ids.TimestampNs.zero(), 1)
+    assert (try hp.try_set_buckets(mut tr, [1u64, 2u64, 3u64, 4u64], [])) == .Err(.MaxBucketsExceeded { limit: 3 })
+    let ehp: RawExpHistogramPointBuilder = RawExpHistogramPointBuilder.new(ids.TimestampNs.zero(), 1, 0)
+    assert (try ehp.try_set_positive(mut tr, 0, [1u64, 2u64, 3u64, 4u64])) == .Err(.MaxBucketsExceeded { limit: 3 })
+
+    // Depth > MAX_VALUE_DEPTH in redact_value and approx_bytes terminates cleanly without stack overflow.
+    let deep: RawValue = RawValue.str_val("Bearer secret_token_value")
+    for _ in 0..40 {
+        let items: Vec<RawValue> = [move deep]
+        deep = RawValue.array(move items)
+    }
+    let p: Policy = Policy.default()?
+    let red: RedactedValue = p.redact_value(RawValue.into_unredacted(move deep))
+    assert red.approx_bytes() > 0u64
+}

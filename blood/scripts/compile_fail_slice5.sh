@@ -3,6 +3,7 @@
 SLICE5_DEPS='        Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "ids" }
         Dep { name: "redaction" }
+        Dep { name: "searchindex" }
         Dep { name: "ingest" }
         Dep { name: "store", allow_ffi: true }
         Dep { name: "coalescer", allow_ffi: true }'
@@ -69,6 +70,14 @@ pub fn valid_writer_session(
 
 pub fn valid_sink_submit(move raw: redaction.UnredactedTraces) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     ingest.TelemetrySink.submit_traces(move raw)?
+}
+
+pub fn valid_step_a_opaque_handles() -> (redaction.IngestBudget, ingest.SessionEpoch, searchindex.PathId) fails { redaction.BudgetConfigError } {
+    let budget = redaction.IngestBudget.new(1000u64, 5000u64, 16u64, 256u64, 512u64)?
+    let epoch = ingest.SessionEpoch.initial().next()
+    let arena = searchindex.PathArena.new()
+    let pid = arena.root_str("attributes")
+    (budget, epoch, pid)
 }
 '
 
@@ -149,5 +158,35 @@ run_negative "sink_rejects_redacted_bypass" "type_mismatch|UnredactedTraces|Reda
 
 pub fn bypass_sink_type(move red: redaction.RedactedTraces) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     ingest.TelemetrySink.submit_traces(move red)?
+}
+'
+
+# 34. Forging IngestBudget directly bypasses budget validation and must fail privacy check.
+run_negative "forge_ingest_budget" "privacy_violation|private|sealed" "$SLICE5_DEPS" 'namespace probe
+
+pub fn forge_budget() -> redaction.IngestBudget {
+    redaction.IngestBudget {
+        max_items: 0,
+        max_nodes: 0,
+        max_depth: 0,
+        max_buckets: 0,
+        max_tokens_per_owner: 0,
+    }
+}
+'
+
+# 35. Forging SessionEpoch directly bypasses monotonic epoch generation and must fail privacy check.
+run_negative "forge_session_epoch" "privacy_violation|private|sealed" "$SLICE5_DEPS" 'namespace probe
+
+pub fn forge_epoch() -> ingest.SessionEpoch {
+    ingest.SessionEpoch { id: 0u64 }
+}
+'
+
+# 36. Forging PathId directly bypasses PathArena interning and must fail privacy check.
+run_negative "forge_path_id" "privacy_violation|private|sealed" "$SLICE5_DEPS" 'namespace probe
+
+pub fn forge_path_id() -> searchindex.PathId {
+    searchindex.PathId { idx: 0u32 }
 }
 '

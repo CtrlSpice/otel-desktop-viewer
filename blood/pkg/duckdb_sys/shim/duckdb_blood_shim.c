@@ -1175,12 +1175,14 @@ static duckdb_logical_type make_logical_type(uint8_t code) {
             return duckdb_create_logical_type(DUCKDB_TYPE_BLOB);
         case DUCKDB_SHIM_COL_LIST_UBIGINT: {
             duckdb_logical_type elem = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
+            if (elem == NULL) return NULL;
             duckdb_logical_type list = duckdb_create_list_type(elem);
             duckdb_destroy_logical_type(&elem);
             return list;
         }
         case DUCKDB_SHIM_COL_LIST_DOUBLE: {
             duckdb_logical_type elem = duckdb_create_logical_type(DUCKDB_TYPE_DOUBLE);
+            if (elem == NULL) return NULL;
             duckdb_logical_type list = duckdb_create_list_type(elem);
             duckdb_destroy_logical_type(&elem);
             return list;
@@ -1481,13 +1483,23 @@ int32_t duckdb_shim_append_blob(uint64_t app_handle, const uint8_t *ptr, size_t 
                             "duckdb_append_blob failed");
 }
 
+#define DUCKDB_SHIM_MAX_LIST_ELEMS ((size_t)16384)
+
 int32_t duckdb_shim_append_u64_list(uint64_t app_handle, const uint64_t *vals, size_t count) {
     clear_err();
     if (app_handle == 0 || (count > 0 && vals == NULL)) {
         set_err("invalid arguments to duckdb_shim_append_u64_list");
         return -1;
     }
+    if (count > DUCKDB_SHIM_MAX_LIST_ELEMS) {
+        set_err("u64 list element count exceeds maximum allowed buckets");
+        return -1;
+    }
     duckdb_logical_type elem_type = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
+    if (elem_type == NULL) {
+        set_err("out of memory allocating UBIGINT logical type");
+        return -1;
+    }
     duckdb_value dummy = NULL;
     duckdb_value *items = &dummy;
     if (count > 0) {
@@ -1499,6 +1511,15 @@ int32_t duckdb_shim_append_u64_list(uint64_t app_handle, const uint64_t *vals, s
         }
         for (size_t i = 0; i < count; i++) {
             items[i] = duckdb_create_uint64(vals[i]);
+            if (items[i] == NULL) {
+                for (size_t j = 0; j < i; j++) {
+                    duckdb_destroy_value(&items[j]);
+                }
+                free(items);
+                duckdb_destroy_logical_type(&elem_type);
+                set_err("duckdb_create_uint64 returned NULL");
+                return -1;
+            }
         }
     }
     duckdb_value list = duckdb_create_list_value(elem_type, items, (idx_t)count);
@@ -1525,7 +1546,15 @@ int32_t duckdb_shim_append_f64_list(uint64_t app_handle, const double *vals, siz
         set_err("invalid arguments to duckdb_shim_append_f64_list");
         return -1;
     }
+    if (count > DUCKDB_SHIM_MAX_LIST_ELEMS) {
+        set_err("f64 list element count exceeds maximum allowed buckets");
+        return -1;
+    }
     duckdb_logical_type elem_type = duckdb_create_logical_type(DUCKDB_TYPE_DOUBLE);
+    if (elem_type == NULL) {
+        set_err("out of memory allocating DOUBLE logical type");
+        return -1;
+    }
     duckdb_value dummy = NULL;
     duckdb_value *items = &dummy;
     if (count > 0) {
@@ -1537,6 +1566,15 @@ int32_t duckdb_shim_append_f64_list(uint64_t app_handle, const double *vals, siz
         }
         for (size_t i = 0; i < count; i++) {
             items[i] = duckdb_create_double(vals[i]);
+            if (items[i] == NULL) {
+                for (size_t j = 0; j < i; j++) {
+                    duckdb_destroy_value(&items[j]);
+                }
+                free(items);
+                duckdb_destroy_logical_type(&elem_type);
+                set_err("duckdb_create_double returned NULL");
+                return -1;
+            }
         }
     }
     duckdb_value list = duckdb_create_list_value(elem_type, items, (idx_t)count);
@@ -1608,10 +1646,20 @@ static int32_t register_stub_udf(duckdb_connection conn, const char *name,
     duckdb_scalar_function_set_name(fn, name);
     for (size_t i = 0; i < arg_count; i++) {
         duckdb_logical_type lt = duckdb_create_logical_type(arg_types[i]);
+        if (lt == NULL) {
+            duckdb_destroy_scalar_function(&fn);
+            set_err("out of memory allocating scalar UDF parameter logical type");
+            return -1;
+        }
         duckdb_scalar_function_add_parameter(fn, lt);
         duckdb_destroy_logical_type(&lt);
     }
     duckdb_logical_type rt = duckdb_create_logical_type(ret_type);
+    if (rt == NULL) {
+        duckdb_destroy_scalar_function(&fn);
+        set_err("out of memory allocating scalar UDF return logical type");
+        return -1;
+    }
     duckdb_scalar_function_set_return_type(fn, rt);
     duckdb_destroy_logical_type(&rt);
     duckdb_scalar_function_set_function(fn, otel_udf_stub_error);

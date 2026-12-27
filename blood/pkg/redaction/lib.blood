@@ -9,6 +9,158 @@ pub const MAX_CUSTOM_PATTERNS: u64 = 64
 // Maximum UTF-8 byte length permitted for a single trimmed custom pattern.
 pub const MAX_CUSTOM_PATTERN_LENGTH: u64 = 256
 
+// Defense-in-depth recursion cap for nested AnyValue/Map/Array trees.
+pub const MAX_VALUE_DEPTH: u64 = 32u64
+
+// Generous default structural limits for wire decoding and batch construction.
+pub const DEFAULT_MAX_ITEMS: u64 = 100_000u64
+pub const DEFAULT_MAX_NODES: u64 = 500_000u64
+pub const DEFAULT_MAX_DEPTH: u64 = MAX_VALUE_DEPTH
+pub const DEFAULT_MAX_BUCKETS: u64 = 16_384u64
+pub const DEFAULT_MAX_TOKENS_PER_OWNER: u64 = 8_192u64
+
+/// Configuration validation failure when constructing a custom `IngestBudget`.
+@derive(Copy, Eq, Show)
+pub enum BudgetConfigError {
+    ZeroMaxItems
+    ZeroMaxNodes
+    ZeroMaxDepth
+    DepthExceedsHardLimit { max: u64 }
+    ZeroMaxBuckets
+    BucketsExceedHardLimit { max: u64 }
+    ZeroMaxTokensPerOwner
+}
+
+/// Runtime structural budget violation during wire decoding or batch construction.
+@derive(Copy, Eq, Show)
+pub enum BudgetError {
+    MaxItemsExceeded { limit: u64 }
+    MaxNodesExceeded { limit: u64 }
+    MaxDepthExceeded { limit: u64 }
+    MaxBucketsExceeded { limit: u64 }
+}
+
+/// Sealed structural ingest budget enforced at wire decoders and `Raw*` batch builders.
+/// Private fields prevent external callers from forging zero or unbounded limits.
+@derive(Copy, Eq, Show)
+pub struct IngestBudget {
+    priv max_items: u64
+    priv max_nodes: u64
+    priv max_depth: u64
+    priv max_buckets: u64
+    priv max_tokens_per_owner: u64
+}
+
+pub fn IngestBudget.default() -> IngestBudget {
+    IngestBudget {
+        max_items: DEFAULT_MAX_ITEMS
+        max_nodes: DEFAULT_MAX_NODES
+        max_depth: DEFAULT_MAX_DEPTH
+        max_buckets: DEFAULT_MAX_BUCKETS
+        max_tokens_per_owner: DEFAULT_MAX_TOKENS_PER_OWNER
+    }
+}
+
+pub fn IngestBudget.new(
+    max_items: u64
+    max_nodes: u64
+    max_depth: u64
+    max_buckets: u64
+    max_tokens_per_owner: u64
+) -> IngestBudget fails { BudgetConfigError } {
+    if max_items == 0u64 {
+        fail .ZeroMaxItems
+    }
+    if max_nodes == 0u64 {
+        fail .ZeroMaxNodes
+    }
+    if max_depth == 0u64 {
+        fail .ZeroMaxDepth
+    }
+    if max_depth > MAX_VALUE_DEPTH {
+        fail .DepthExceedsHardLimit { max: MAX_VALUE_DEPTH }
+    }
+    if max_buckets == 0u64 {
+        fail .ZeroMaxBuckets
+    }
+    if max_buckets > DEFAULT_MAX_BUCKETS {
+        fail .BucketsExceedHardLimit { max: DEFAULT_MAX_BUCKETS }
+    }
+    if max_tokens_per_owner == 0u64 {
+        fail .ZeroMaxTokensPerOwner
+    }
+    IngestBudget {
+        max_items: max_items
+        max_nodes: max_nodes
+        max_depth: max_depth
+        max_buckets: max_buckets
+        max_tokens_per_owner: max_tokens_per_owner
+    }
+}
+
+pub fn IngestBudget.max_items(b: IngestBudget) -> u64 { b.max_items }
+pub fn IngestBudget.max_nodes(b: IngestBudget) -> u64 { b.max_nodes }
+pub fn IngestBudget.max_depth(b: IngestBudget) -> u64 { b.max_depth }
+pub fn IngestBudget.max_buckets(b: IngestBudget) -> u64 { b.max_buckets }
+pub fn IngestBudget.max_tokens_per_owner(b: IngestBudget) -> u64 { b.max_tokens_per_owner }
+
+/// Stateful counter enforcing an `IngestBudget` incrementally during decode or batch assembly.
+@derive(Copy, Eq, Show)
+pub struct BudgetTracker {
+    priv budget: IngestBudget
+    priv items: u64
+    priv nodes: u64
+}
+
+pub fn BudgetTracker.new(budget: IngestBudget) -> BudgetTracker {
+    BudgetTracker { budget: budget, items: 0u64, nodes: 0u64 }
+}
+
+pub fn BudgetTracker.budget(t: BudgetTracker) -> IngestBudget { t.budget }
+pub fn BudgetTracker.items_used(t: BudgetTracker) -> u64 { t.items }
+pub fn BudgetTracker.nodes_used(t: BudgetTracker) -> u64 { t.nodes }
+
+pub fn BudgetTracker.charge_item(mut t: BudgetTracker) fails { BudgetError } {
+    if t.items >= t.budget.max_items {
+        fail .MaxItemsExceeded { limit: t.budget.max_items }
+    }
+    t.items += 1u64
+}
+
+pub fn BudgetTracker.charge_node(mut t: BudgetTracker) fails { BudgetError } {
+    if t.nodes >= t.budget.max_nodes {
+        fail .MaxNodesExceeded { limit: t.budget.max_nodes }
+    }
+    t.nodes += 1u64
+}
+
+pub fn BudgetTracker.charge_nodes(mut t: BudgetTracker, count: u64) fails { BudgetError } {
+    if count > t.budget.max_nodes || t.nodes > t.budget.max_nodes - count {
+        fail .MaxNodesExceeded { limit: t.budget.max_nodes }
+    }
+    t.nodes += count
+}
+
+pub fn BudgetTracker.check_depth(t: BudgetTracker, depth: u64) fails { BudgetError } {
+    if depth > t.budget.max_depth {
+        fail .MaxDepthExceeded { limit: t.budget.max_depth }
+    }
+}
+
+pub fn BudgetTracker.check_buckets(mut t: BudgetTracker, bucket_len: u64) fails { BudgetError } {
+    if bucket_len > t.budget.max_buckets {
+        fail .MaxBucketsExceeded { limit: t.budget.max_buckets }
+    }
+    t.charge_nodes(bucket_len)?
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x52u8, 0x65u8, 0x64u8,
+        0x61u8, 0x63u8, 0x74u8, 0x53u8, 0x69u8, 0x70u8, 0x4bu8, 0x31u8,
+    ])
+}
+
 // Built-in redaction policy verbatim from internal/redaction/policy.yaml.
 pub const DEFAULT_POLICY_YAML: str = r#"# Built-in secret redaction rules embedded by internal/redaction.
 processors:
@@ -706,15 +858,106 @@ pub fn RawResourceSpansBuilder.build(move b: RawResourceSpansBuilder) -> RawReso
     }
 }
 
+priv fn charge_raw_entries_budget(
+    mut tracker: BudgetTracker,
+    entries: Vec<RawEntry>,
+    depth: u64,
+) fails { BudgetError } {
+    tracker.check_depth(depth)?
+    for i in 0..entries.len() {
+        tracker.charge_node()?
+        let e: view RawEntry = entries.items.get(i)
+        charge_raw_value_budget(mut tracker, e.value, depth)?
+    }
+}
+
+priv fn charge_raw_value_budget(
+    mut tracker: BudgetTracker,
+    val: RawValue,
+    depth: u64,
+) fails { BudgetError } {
+    tracker.check_depth(depth)?
+    tracker.charge_node()?
+    match val.repr {
+        RawValueRepr.Array(items) => {
+            let next_depth = depth + 1u64
+            tracker.check_depth(next_depth)?
+            for i in 0..items.len() {
+                let item: view RawValue = items.items.get(i)
+                charge_raw_value_budget(mut tracker, item, next_depth)?
+            }
+        }
+        RawValueRepr.Map(entries) => {
+            let next_depth = depth + 1u64
+            charge_raw_entries_budget(mut tracker, entries, next_depth)?
+        }
+        RawValueRepr.Empty
+        | RawValueRepr.Bool(_)
+        | RawValueRepr.Int(_)
+        | RawValueRepr.Double(_)
+        | RawValueRepr.Str(_)
+        | RawValueRepr.Bytes(_) => {}
+    }
+}
+
+priv fn charge_raw_exemplars_budget(
+    mut tracker: BudgetTracker,
+    exemplars: Vec<RawExemplar>,
+) fails { BudgetError } {
+    for i in 0..exemplars.len() {
+        tracker.charge_item()?
+        tracker.charge_node()?
+        let ex: view RawExemplar = exemplars.items.get(i)
+        charge_raw_entries_budget(mut tracker, ex.filtered_attributes, 1u64)?
+    }
+}
+
 pub struct TraceBatchBuilder {
     priv resource_spans: Vec<RawResourceSpans>
+    priv tracker: BudgetTracker
 }
 
 pub fn TraceBatchBuilder.new() -> TraceBatchBuilder {
-    TraceBatchBuilder { resource_spans: [] }
+    TraceBatchBuilder { resource_spans: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn TraceBatchBuilder.with_budget(budget: IngestBudget) -> TraceBatchBuilder {
+    TraceBatchBuilder { resource_spans: [], tracker: BudgetTracker.new(budget) }
 }
 
 pub fn TraceBatchBuilder.push_resource_spans(mut b: TraceBatchBuilder, move rs: RawResourceSpans) {
+    b.resource_spans.push(move rs)
+}
+
+pub fn TraceBatchBuilder.try_push_resource_spans(
+    mut b: TraceBatchBuilder,
+    move rs: RawResourceSpans,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rs.resource.attributes, 1u64)?
+    for si in 0..rs.scope_spans.len() {
+        b.tracker.charge_node()?
+        let ss: view RawScopeSpans = rs.scope_spans.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, ss.scope.attributes, 1u64)?
+        for pi in 0..ss.spans.len() {
+            b.tracker.charge_item()?
+            b.tracker.charge_node()?
+            let sp: view RawSpan = ss.spans.items.get(pi)
+            charge_raw_entries_budget(mut b.tracker, sp.attributes, 1u64)?
+            for ei in 0..sp.events.len() {
+                b.tracker.charge_item()?
+                b.tracker.charge_node()?
+                let ev: view RawEvent = sp.events.items.get(ei)
+                charge_raw_entries_budget(mut b.tracker, ev.attributes, 1u64)?
+            }
+            for li in 0..sp.links.len() {
+                b.tracker.charge_item()?
+                b.tracker.charge_node()?
+                let lk: view RawLink = sp.links.items.get(li)
+                charge_raw_entries_budget(mut b.tracker, lk.attributes, 1u64)?
+            }
+        }
+    }
     b.resource_spans.push(move rs)
 }
 
@@ -862,13 +1105,39 @@ pub fn RawResourceLogsBuilder.build(move b: RawResourceLogsBuilder) -> RawResour
 
 pub struct LogBatchBuilder {
     priv resource_logs: Vec<RawResourceLogs>
+    priv tracker: BudgetTracker
 }
 
 pub fn LogBatchBuilder.new() -> LogBatchBuilder {
-    LogBatchBuilder { resource_logs: [] }
+    LogBatchBuilder { resource_logs: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn LogBatchBuilder.with_budget(budget: IngestBudget) -> LogBatchBuilder {
+    LogBatchBuilder { resource_logs: [], tracker: BudgetTracker.new(budget) }
 }
 
 pub fn LogBatchBuilder.push_resource_logs(mut b: LogBatchBuilder, move rl: RawResourceLogs) {
+    b.resource_logs.push(move rl)
+}
+
+pub fn LogBatchBuilder.try_push_resource_logs(
+    mut b: LogBatchBuilder,
+    move rl: RawResourceLogs,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rl.resource.attributes, 1u64)?
+    for si in 0..rl.scope_logs.len() {
+        b.tracker.charge_node()?
+        let sl: view RawScopeLogs = rl.scope_logs.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, sl.scope.attributes, 1u64)?
+        for li in 0..sl.log_records.len() {
+            b.tracker.charge_item()?
+            b.tracker.charge_node()?
+            let lr: view RawLogRecord = sl.log_records.items.get(li)
+            charge_raw_value_budget(mut b.tracker, lr.body, 0u64)?
+            charge_raw_entries_budget(mut b.tracker, lr.attributes, 1u64)?
+        }
+    }
     b.resource_logs.push(move rl)
 }
 
@@ -1013,6 +1282,18 @@ pub fn RawHistogramPointBuilder.set_buckets(
     b.explicit_bounds = move explicit_bounds
 }
 
+pub fn RawHistogramPointBuilder.try_set_buckets(
+    mut b: RawHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    move bucket_counts: Vec<u64>,
+    move explicit_bounds: Vec<f64>,
+) fails { BudgetError } {
+    tracker.check_buckets(bucket_counts.len())?
+    tracker.check_buckets(explicit_bounds.len())?
+    b.bucket_counts = move bucket_counts
+    b.explicit_bounds = move explicit_bounds
+}
+
 pub fn RawHistogramPointBuilder.set_min_max(mut b: RawHistogramPointBuilder, min: Option<f64>, max: Option<f64>) {
     b.min = min
     b.max = max
@@ -1112,11 +1393,33 @@ pub fn RawExpHistogramPointBuilder.set_positive(
     b.positive_buckets = move buckets
 }
 
+pub fn RawExpHistogramPointBuilder.try_set_positive(
+    mut b: RawExpHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    offset: i32,
+    move buckets: Vec<u64>,
+) fails { BudgetError } {
+    tracker.check_buckets(buckets.len())?
+    b.positive_offset = offset
+    b.positive_buckets = move buckets
+}
+
 pub fn RawExpHistogramPointBuilder.set_negative(
     mut b: RawExpHistogramPointBuilder,
     offset: i32,
     move buckets: Vec<u64>,
 ) {
+    b.negative_offset = offset
+    b.negative_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.try_set_negative(
+    mut b: RawExpHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    offset: i32,
+    move buckets: Vec<u64>,
+) fails { BudgetError } {
+    tracker.check_buckets(buckets.len())?
     b.negative_offset = offset
     b.negative_buckets = move buckets
 }
@@ -1356,13 +1659,79 @@ pub fn RawResourceMetricsBuilder.build(move b: RawResourceMetricsBuilder) -> Raw
 
 pub struct MetricBatchBuilder {
     priv resource_metrics: Vec<RawResourceMetrics>
+    priv tracker: BudgetTracker
 }
 
 pub fn MetricBatchBuilder.new() -> MetricBatchBuilder {
-    MetricBatchBuilder { resource_metrics: [] }
+    MetricBatchBuilder { resource_metrics: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn MetricBatchBuilder.with_budget(budget: IngestBudget) -> MetricBatchBuilder {
+    MetricBatchBuilder { resource_metrics: [], tracker: BudgetTracker.new(budget) }
 }
 
 pub fn MetricBatchBuilder.push_resource_metrics(mut b: MetricBatchBuilder, move rm: RawResourceMetrics) {
+    b.resource_metrics.push(move rm)
+}
+
+pub fn MetricBatchBuilder.try_push_resource_metrics(
+    mut b: MetricBatchBuilder,
+    move rm: RawResourceMetrics,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rm.resource.attributes, 1u64)?
+    for si in 0..rm.scope_metrics.len() {
+        b.tracker.charge_node()?
+        let sm: view RawScopeMetrics = rm.scope_metrics.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, sm.scope.attributes, 1u64)?
+        for mi in 0..sm.metrics.len() {
+            b.tracker.charge_node()?
+            let m: view RawMetric = sm.metrics.items.get(mi)
+            charge_raw_entries_budget(mut b.tracker, m.metadata, 1u64)?
+            match m.data {
+                RawMetricData.Gauge { data_points } | RawMetricData.Sum { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawNumberPoint = data_points.items.get(pi)
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.Histogram { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawHistogramPoint = data_points.items.get(pi)
+                        b.tracker.check_buckets(dp.bucket_counts.len())?
+                        b.tracker.check_buckets(dp.explicit_bounds.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.ExponentialHistogram { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawExpHistogramPoint = data_points.items.get(pi)
+                        b.tracker.check_buckets(dp.positive_buckets.len())?
+                        b.tracker.check_buckets(dp.negative_buckets.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.Summary { data_points } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawSummaryPoint = data_points.items.get(pi)
+                        b.tracker.charge_nodes(dp.quantile_values.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                    }
+                }
+            }
+        }
+    }
     b.resource_metrics.push(move rm)
 }
 
@@ -2002,8 +2371,11 @@ priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
     }
 }
 
-pub fn RedactedValue.approx_bytes(v: RedactedValue) -> u64 {
+priv fn value_approx_bytes_at(v: RedactedValue, depth: u64) -> u64 {
     let total: u64 = 16u64
+    if depth > MAX_VALUE_DEPTH {
+        return total
+    }
     match v.inner {
         ValueRepr.Empty => total
         ValueRepr.Bool(_) => saturating_add_u64(total, 1u64)
@@ -2014,23 +2386,34 @@ pub fn RedactedValue.approx_bytes(v: RedactedValue) -> u64 {
         ValueRepr.Array(items) => {
             for i in 0..items.len() {
                 let item: view RedactedValue = items.items.get(i)
-                total = saturating_add_u64(total, RedactedValue.approx_bytes(item))
+                total = saturating_add_u64(total, value_approx_bytes_at(item, depth + 1u64))
             }
             total
         }
-        ValueRepr.Map(m) => saturating_add_u64(total, RedactedMap.approx_bytes(m))
+        ValueRepr.Map(m) => saturating_add_u64(total, map_approx_bytes_at(m, depth + 1u64))
     }
 }
 
-pub fn RedactedMap.approx_bytes(m: RedactedMap) -> u64 {
+priv fn map_approx_bytes_at(m: RedactedMap, depth: u64) -> u64 {
     let total: u64 = 16u64
+    if depth > MAX_VALUE_DEPTH {
+        return total
+    }
     for i in 0..m.entries.len() {
         let e: view RedactedEntry = m.entries.items.get(i)
         total = saturating_add_u64(total, 24u64)
         total = saturating_add_u64(total, e.key.len())
-        total = saturating_add_u64(total, RedactedValue.approx_bytes(e.value))
+        total = saturating_add_u64(total, value_approx_bytes_at(e.value, depth))
     }
     total
+}
+
+pub fn RedactedValue.approx_bytes(v: RedactedValue) -> u64 {
+    value_approx_bytes_at(v, 0u64)
+}
+
+pub fn RedactedMap.approx_bytes(m: RedactedMap) -> u64 {
+    map_approx_bytes_at(m, 0u64)
 }
 
 pub fn RedactedResource.approx_bytes(r: RedactedResource) -> u64 {
@@ -2757,6 +3140,7 @@ pub struct Policy {
     priv value_patterns: Vec<regex.Matcher>
     priv builtin_key_count: u64
     priv builtin_value_count: u64
+    priv sip_key: std.crypto.SipKey
 }
 
 priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
@@ -2770,6 +3154,19 @@ priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
         value_patterns: move value_patterns,
         builtin_key_count: 0,
         builtin_value_count: 0,
+        sip_key: default_sip_key(),
+    }
+}
+
+pub fn Policy.with_sip_key(p: Policy, key: std.crypto.SipKey) -> Policy {
+    Policy {
+        key_exprs: p.key_exprs.clone(),
+        value_exprs: p.value_exprs.clone(),
+        key_patterns: p.key_patterns.clone(),
+        value_patterns: p.value_patterns.clone(),
+        builtin_key_count: p.builtin_key_count,
+        builtin_value_count: p.builtin_value_count,
+        sip_key: key,
     }
 }
 
@@ -2810,6 +3207,7 @@ pub fn Policy.with_custom_rules(
         value_patterns: move value_patterns,
         builtin_key_count: base.builtin_key_count,
         builtin_value_count: base.builtin_value_count,
+        sip_key: base.sip_key,
     }
 }
 
@@ -3080,9 +3478,9 @@ priv struct KeyRenameEntry {
     value: RedactedValue
 }
 
-priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: RedactScratch) -> RedactedMap {
+priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: RedactScratch, depth: u64) -> RedactedMap {
     let n: u64 = raw_entries.len()
-    if n == 0 {
+    if n == 0 || depth > MAX_VALUE_DEPTH {
         return RedactedMap { entries: [] }
     }
     // 1. Redact values and prepare sorted key indices.
@@ -3094,7 +3492,7 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
         let val: RedactedValue = if p.is_blocked_key(key) {
             RedactedValue { inner: ValueRepr.Str(MASK) }
         } else {
-            redact_raw_value(p, move value, mut sc)
+            redact_raw_value(p, move value, mut sc, depth)
         }
         entries.push(RedactedEntry { key: move key, value: move val })
         sorted_idx.push(i)
@@ -3112,10 +3510,10 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
         cmp_str_bytes(ka, kb)
     })
 
-    // 3. Mask keys and detect changes.
+    // 3. Mask keys and detect changes (SipHash-seeded tables prevent HashDoS on untrusted keys).
     let masked_keys: Vec<str> = Vec.with_capacity<str>(n)
-    let counts: Map<str, u64> = Map.new<str, u64>()
-    let used: Set<str> = Set.new<str>()
+    let counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(p.sip_key)
+    let used: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(p.sip_key)
     let has_change: bool = false
     for s in 0..n {
         let idx: u64 = sorted_idx.items.get(s)
@@ -3123,17 +3521,17 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
         match redact_str_raw(p, k, mut sc) {
             .Some(rk) => {
                 if rk == k {
-                    used.insert(k.clone())
+                    used.insert(k.clone(), 1u8)
                     masked_keys.push(move k)
                 } else {
-                    let prev: u64 = counts.lookup(rk) ?? 0
+                    let prev: u64 = counts.get_cloned_str(rk) ?? 0
                     counts.insert(rk.clone(), prev + 1)
                     masked_keys.push(move rk)
                     has_change = true
                 }
             }
             .None => {
-                used.insert(k.clone())
+                used.insert(k.clone(), 1u8)
                 masked_keys.push(move k)
             }
         }
@@ -3143,7 +3541,7 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
     }
 
     // 4. Resolve unique deterministic masked names in sorted key order.
-    let seq: Map<str, u64> = Map.new<str, u64>()
+    let seq: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(p.sip_key)
     let new_names: Vec<str> = Vec.filled<str>(n, "")
     let is_renamed: Vec<bool> = Vec.filled<bool>(n, false)
     for s in 0..n {
@@ -3155,18 +3553,18 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
             continue
         }
         is_renamed.items.set(idx, true)
-        let c: u64 = counts.lookup(rk) ?? 0
-        if c == 1 && !used.contains(rk) {
-            used.insert(rk.clone())
+        let c: u64 = counts.get_cloned_str(rk) ?? 0
+        if c == 1 && !used.contains_str(rk) {
+            used.insert(rk.clone(), 1u8)
             new_names.items.set(idx, move rk)
             continue
         }
-        let num: u64 = (seq.lookup(rk) ?? 0) + 1
+        let num: u64 = (seq.get_cloned_str(rk) ?? 0) + 1
         loop {
             let cand: str = "$rk ($num)"
-            if !used.contains(cand) {
+            if !used.contains_str(cand) {
                 seq.insert(rk.clone(), num)
-                used.insert(cand.clone())
+                used.insert(cand.clone(), 1u8)
                 new_names.items.set(idx, move cand)
                 break
             }
@@ -3202,7 +3600,10 @@ priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: Redac
     RedactedMap { entries: move out }
 }
 
-priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch) -> RedactedValue {
+priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch, depth: u64) -> RedactedValue {
+    if depth > MAX_VALUE_DEPTH {
+        return RedactedValue { inner: ValueRepr.Str(MASK) }
+    }
     let repr: ValueRepr = match raw.repr {
         RawValueRepr.Empty => ValueRepr.Empty
         RawValueRepr.Bool(b) => ValueRepr.Bool(b)
@@ -3221,14 +3622,22 @@ priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch) -
             }
         }
         RawValueRepr.Array(items) => {
-            let out: Vec<RedactedValue> = Vec.with_capacity<RedactedValue>(items.len())
-            items.drain_with(|move item: RawValue| {
-                out.push(redact_raw_value(p, move item, mut sc))
-            })
-            ValueRepr.Array(move out)
+            if depth >= MAX_VALUE_DEPTH {
+                ValueRepr.Str(MASK)
+            } else {
+                let out: Vec<RedactedValue> = Vec.with_capacity<RedactedValue>(items.len())
+                items.drain_with(|move item: RawValue| {
+                    out.push(redact_raw_value(p, move item, mut sc, depth + 1u64))
+                })
+                ValueRepr.Array(move out)
+            }
         }
         RawValueRepr.Map(entries) => {
-            ValueRepr.Map(redact_entries(p, move entries, mut sc))
+            if depth >= MAX_VALUE_DEPTH {
+                ValueRepr.Str(MASK)
+            } else {
+                ValueRepr.Map(redact_entries(p, move entries, mut sc, depth + 1u64))
+            }
         }
     }
     RedactedValue { inner: move repr }
@@ -3236,7 +3645,7 @@ priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch) -
 
 priv fn redact_resource(p: Policy, move raw: RawResource, mut sc: RedactScratch) -> RedactedResource {
     RedactedResource {
-        attributes: redact_entries(p, move raw.attributes, mut sc),
+        attributes: redact_entries(p, move raw.attributes, mut sc, 1u64),
         dropped_attributes_count: raw.dropped_attributes_count,
     }
 }
@@ -3245,7 +3654,7 @@ priv fn redact_scope(p: Policy, move raw: RawScope, mut sc: RedactScratch) -> Re
     RedactedScope {
         name: move raw.name,
         version: move raw.version,
-        attributes: redact_entries(p, move raw.attributes, mut sc),
+        attributes: redact_entries(p, move raw.attributes, mut sc, 1u64),
         dropped_attributes_count: raw.dropped_attributes_count,
     }
 }
@@ -3259,7 +3668,7 @@ priv fn redact_exemplars(
     raw_list.drain_with(|move ex: RawExemplar| {
         let RawExemplar { filtered_attributes, time_unix_nano, value, trace_id, span_id } = move ex
         out.push(RedactedExemplar {
-            filtered_attributes: redact_entries(p, move filtered_attributes, mut sc),
+            filtered_attributes: redact_entries(p, move filtered_attributes, mut sc, 1u64),
             time_unix_nano,
             value,
             trace_id,
@@ -3278,7 +3687,7 @@ priv fn redact_number_points(
     raw_list.drain_with(|move dp: RawNumberPoint| {
         let RawNumberPoint { attributes, start_time_unix_nano, time_unix_nano, value, exemplars, flags } = move dp
         out.push(RedactedNumberPoint {
-            attributes: redact_entries(p, move attributes, mut sc),
+            attributes: redact_entries(p, move attributes, mut sc, 1u64),
             start_time_unix_nano,
             time_unix_nano,
             value,
@@ -3304,13 +3713,13 @@ pub fn Policy.redact_text(p: Policy, move raw: UnredactedText) -> RedactedText {
 pub fn Policy.redact_value(p: Policy, move raw: UnredactedValue) -> RedactedValue {
     let sc: RedactScratch = RedactScratch.new()
     let UnredactedValue { raw: rv } = move raw
-    redact_raw_value(p, move rv, mut sc)
+    redact_raw_value(p, move rv, mut sc, 0u64)
 }
 
 pub fn Policy.redact_map(p: Policy, move raw: UnredactedMap) -> RedactedMap {
     let sc: RedactScratch = RedactScratch.new()
     let UnredactedMap { raw: entries } = move raw
-    redact_entries(p, move entries, mut sc)
+    redact_entries(p, move entries, mut sc, 1u64)
 }
 
 pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTraces {
@@ -3345,7 +3754,7 @@ pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTr
                     status_message: raw_status_msg,
                     flags,
                 } = move span
-                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc)
+                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc, 1u64)
                 let status_message: str = if raw_status_msg.is_empty() {
                     move raw_status_msg
                 } else {
@@ -3365,7 +3774,7 @@ pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTr
                     out_events.push(RedactedEvent {
                         name: move ev_name,
                         time_unix_nano: ev_ts,
-                        attributes: redact_entries(p, move ev_attrs, mut sc),
+                        attributes: redact_entries(p, move ev_attrs, mut sc, 1u64),
                         dropped_attributes_count: ev_dropped,
                     })
                 })
@@ -3383,7 +3792,7 @@ pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTr
                         trace_id: lk_tid,
                         span_id: lk_sid,
                         trace_state: move lk_ts,
-                        attributes: redact_entries(p, move lk_attrs, mut sc),
+                        attributes: redact_entries(p, move lk_attrs, mut sc, 1u64),
                         dropped_attributes_count: lk_dropped,
                         flags: lk_flags,
                     })
@@ -3449,8 +3858,8 @@ pub fn Policy.redact_logs(p: Policy, move raw: UnredactedLogs) -> RedactedLogs {
                     span_id,
                     event_name,
                 } = move lr
-                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc)
-                let body: RedactedValue = redact_raw_value(p, move raw_body, mut sc)
+                let attrs: RedactedMap = redact_entries(p, move attributes, mut sc, 1u64)
+                let body: RedactedValue = redact_raw_value(p, move raw_body, mut sc, 0u64)
                 out_lrs.push(RedactedLogRecord {
                     time_unix_nano,
                     observed_time_unix_nano,
@@ -3496,7 +3905,7 @@ pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> Redacted
             let out_metrics: Vec<RedactedMetric> = Vec.with_capacity<RedactedMetric>(metrics.len())
             metrics.drain_with(|move metric: RawMetric| {
                 let RawMetric { name, description, unit, metadata: raw_meta, data: raw_data } = move metric
-                let metadata: RedactedMap = redact_entries(p, move raw_meta, mut sc)
+                let metadata: RedactedMap = redact_entries(p, move raw_meta, mut sc, 1u64)
                 let data: MetricData = match raw_data {
                     RawMetricData.Gauge { data_points } => {
                         MetricData.Gauge {
@@ -3529,7 +3938,7 @@ pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> Redacted
                                 flags,
                             } = move dp
                             out_pts.push(RedactedHistogramPoint {
-                                attributes: redact_entries(p, move attributes, mut sc),
+                                attributes: redact_entries(p, move attributes, mut sc, 1u64),
                                 start_time_unix_nano,
                                 time_unix_nano,
                                 count,
@@ -3571,7 +3980,7 @@ pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> Redacted
                                 flags,
                             } = move dp
                             out_pts.push(RedactedExpHistogramPoint {
-                                attributes: redact_entries(p, move attributes, mut sc),
+                                attributes: redact_entries(p, move attributes, mut sc, 1u64),
                                 start_time_unix_nano,
                                 time_unix_nano,
                                 count,
@@ -3609,7 +4018,7 @@ pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> Redacted
                                 flags,
                             } = move dp
                             out_pts.push(RedactedSummaryPoint {
-                                attributes: redact_entries(p, move attributes, mut sc),
+                                attributes: redact_entries(p, move attributes, mut sc, 1u64),
                                 start_time_unix_nano,
                                 time_unix_nano,
                                 count,

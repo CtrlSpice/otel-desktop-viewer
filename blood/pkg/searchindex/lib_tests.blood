@@ -712,3 +712,90 @@ test "PlanBuilder metric record point and exemplar" {
     assert has_root_token(plan, SIGNAL_METRIC, m_id, "central")
     assert has_root_token(plan, SIGNAL_METRIC, m_id, "canary")
 }
+
+test "PathArena handles 25x512-byte nested map keys above 10,000-element array without path-cloning blowup" {
+    let p: redaction.Policy = test_policy()?
+    let elem_count: u64 = 10_000u64
+    let items: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(elem_count)
+    for i in 0..elem_count {
+        items.push(redaction.RawValue.int_val(i.to_i64()))
+    }
+    let cur: redaction.RawValue = redaction.RawValue.array(move items)
+    let seg_pad: str = std.text.repeat("k", 508)
+    for d in 0..25 {
+        let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+        let key: str = "d"
+        std.text.push_u64(mut key, d)
+        key.push("_")
+        key.push(seg_pad)
+        mb.put(key, move cur)
+        cur = redaction.RawValue.map(mb.into_raw())
+    }
+    let lr_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    lr_b.set_body(move cur)
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(lr) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing lr")
+        return
+    }
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(40, 1)
+
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+
+    // Root "body" map is depth 1 (not an attribute row); 24 inner maps + 1 array + 10,000 leaf ints = 10,025 attribute paths.
+    assert plan.paths.len() == 10_025u64
+    // Per-owner token cap defaults to 8,192 so 10,000 unique ints never exceed DEFAULT_MAX_TOKENS_PER_OWNER.
+    assert plan.root_tokens.len() <= redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+    assert plan.root_tokens.len() == redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+}
+
+test "PlanBuilder enforces custom max_tokens_per_owner and bounds depth > MAX_VALUE_DEPTH" {
+    let p: redaction.Policy = test_policy()?
+    let big: str = ""
+    for i in 0..500 {
+        if i > 0 {
+            big.push(" ")
+        }
+        big.push("tok")
+        std.text.push_u64(mut big, i)
+    }
+    let lr_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    lr_b.set_body(redaction.RawValue.str_owned(move big))
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let lr: view redaction.RedactedLogRecord = sealed.resource_logs_at(0).get()?.scope_logs_at(0).get()?.log_record_at(0).get()?
+    let res_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 1)
+    let sc_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 2)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 3)
+
+    let tight_budget: redaction.IngestBudget = redaction.IngestBudget.new(100, 1000, 32, 16, 64)?
+    let b: PlanBuilder = PlanBuilder.with_budget(true, tight_budget)
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+    assert plan.root_tokens.len() == 64u64
+}

@@ -226,6 +226,58 @@ priv fn cleanup_exec(conn: duckdb_sys.Connection, sql: str) -> bool needs { duck
     }
 }
 
+priv const TEMP_STAGE_RESOURCES: u32 = 1u32 << 0u32
+priv const TEMP_STAGE_SCOPES: u32 = 1u32 << 1u32
+priv const TEMP_STAGE_SPAN_KEYS: u32 = 1u32 << 2u32
+priv const TEMP_STAGE_SPANS: u32 = 1u32 << 3u32
+priv const TEMP_STAGE_EVENTS: u32 = 1u32 << 4u32
+priv const TEMP_STAGE_LINKS: u32 = 1u32 << 5u32
+priv const TEMP_STAGE_LOGS: u32 = 1u32 << 6u32
+priv const TEMP_STAGE_METRIC_RECORDS: u32 = 1u32 << 7u32
+priv const TEMP_STAGE_METRIC_POINTS: u32 = 1u32 << 8u32
+priv const TEMP_STAGE_EXEMPLARS: u32 = 1u32 << 9u32
+priv const TEMP_STREAM_OWNERS: u32 = 1u32 << 10u32
+priv const TEMP_STREAM_NEW_REFS: u32 = 1u32 << 11u32
+priv const TEMP_STREAM_ADDED_OWNERS: u32 = 1u32 << 12u32
+priv const TEMP_STREAM_PATHS: u32 = 1u32 << 13u32
+priv const TEMP_STREAM_VALUES: u32 = 1u32 << 14u32
+priv const TEMP_STREAM_LINKS: u32 = 1u32 << 15u32
+priv const TEMP_STREAM_TOKENS: u32 = 1u32 << 16u32
+priv const TEMP_STREAM_ROOT_TOKENS_RAW: u32 = 1u32 << 17u32
+priv const TEMP_STREAM_ROOT_TOKENS: u32 = 1u32 << 18u32
+priv const TEMP_STREAM_EXISTING_ROOT_TOKENS: u32 = 1u32 << 19u32
+priv const TEMP_STREAM_SERVICES: u32 = 1u32 << 20u32
+
+priv fn cleanup_touched_temps(
+    conn: duckdb_sys.Connection
+    touched: u32
+) needs { duckdb_sys.DuckDb } {
+    if touched == 0u32 {
+        return
+    }
+    if (touched & TEMP_STAGE_RESOURCES) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_resources") }
+    if (touched & TEMP_STAGE_SCOPES) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_scopes") }
+    if (touched & TEMP_STAGE_SPAN_KEYS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_span_keys") }
+    if (touched & TEMP_STAGE_SPANS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_spans") }
+    if (touched & TEMP_STAGE_EVENTS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_events") }
+    if (touched & TEMP_STAGE_LINKS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_links") }
+    if (touched & TEMP_STAGE_LOGS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_logs") }
+    if (touched & TEMP_STAGE_METRIC_RECORDS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_metric_records") }
+    if (touched & TEMP_STAGE_METRIC_POINTS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_metric_points") }
+    if (touched & TEMP_STAGE_EXEMPLARS) != 0u32 { let _ = cleanup_exec(conn, "delete from stage_exemplars") }
+    if (touched & TEMP_STREAM_OWNERS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_owners") }
+    if (touched & TEMP_STREAM_NEW_REFS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_new_refs") }
+    if (touched & TEMP_STREAM_ADDED_OWNERS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_added_owners") }
+    if (touched & TEMP_STREAM_PATHS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_paths") }
+    if (touched & TEMP_STREAM_VALUES) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_values") }
+    if (touched & TEMP_STREAM_LINKS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_links") }
+    if (touched & TEMP_STREAM_TOKENS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_tokens") }
+    if (touched & TEMP_STREAM_ROOT_TOKENS_RAW) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_root_tokens_raw") }
+    if (touched & TEMP_STREAM_ROOT_TOKENS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_root_tokens") }
+    if (touched & TEMP_STREAM_EXISTING_ROOT_TOKENS) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_existing_root_tokens") }
+    if (touched & TEMP_STREAM_SERVICES) != 0u32 { let _ = cleanup_exec(conn, "delete from stream_services") }
+}
+
 priv fn rollback_and_disconnect(move conn: duckdb_sys.Connection) needs { duckdb_sys.DuckDb } {
     let _rolled_back = cleanup_exec(conn, "ROLLBACK")
     duckdb_sys.Connection.disconnect(move conn)
@@ -270,10 +322,31 @@ priv fn next_uuid(mut g: UuidGen) -> ids.EntityUuid needs { std.sys.Random } fai
     ids.EntityUuid.from_parts(hi, lo)
 }
 
+priv fn next_sip_key(mut g: UuidGen) -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    if g.pos + 16 > g.buf.len() {
+        let chunk = std.sys.Random.bytes(4096) catch {
+            e => fail Error { message: "random bytes failed: ${e}" }
+        }
+        if chunk.len() < 16 {
+            fail Error { message: "random source returned fewer than 16 bytes" }
+        }
+        g.buf = move chunk
+        g.pos = 0
+    }
+    let slice = g.buf.view_range(g.pos, g.pos + 16)
+    g.pos += 16
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        raw[i] = slice[i]
+    }
+    std.crypto.SipKey.from_bytes(raw)
+}
+
 // Per-batch resource and scope staging so each distinct context encodes its VARIANT once.
 priv struct ContextStager {
-    res_map: Map<ids.EntityUuid, u32>
-    sc_map: Map<ids.EntityUuid, u32>
+    sip_key: std.crypto.SipKey
+    res_map: std.SecureMap<ids.EntityUuid, u32>
+    sc_map: std.SecureMap<ids.EntityUuid, u32>
     res_rows: Vec<StagedResource>
     sc_rows: Vec<StagedScope>
     next_res: u32
@@ -299,10 +372,11 @@ priv struct StagedScope {
     dropped: u32
 }
 
-priv fn make_context_stager() -> ContextStager {
+priv fn make_context_stager(sip_key: std.crypto.SipKey) -> ContextStager {
     ContextStager {
-        res_map: Map.new<ids.EntityUuid, u32>()
-        sc_map: Map.new<ids.EntityUuid, u32>()
+        sip_key: sip_key
+        res_map: std.SecureMap.with_key<ids.EntityUuid, u32>(sip_key)
+        sc_map: std.SecureMap.with_key<ids.EntityUuid, u32>(sip_key)
         res_rows: []
         sc_rows: []
         next_res: 0
@@ -318,9 +392,9 @@ priv fn intern_resource(
     mut vbuf: variant.EncodedVariantBuf
     mut variant_encode_ns: u64
 ) -> (u32, ids.EntityUuid, ids.EntityUuid) fails { Error } {
-    let payload_id = searchindex.resource_payload_id(res.attributes(), res.dropped_attributes_count())
+    let payload_id = searchindex.resource_payload_id_with_key(res.attributes(), res.dropped_attributes_count(), st.sip_key)
     let res_id = searchindex.resource_id(payload_id, schema_url)
-    if st.res_map.lookup(res_id) is .Some(local_id) {
+    if st.res_map.get_cloned(res_id) is .Some(local_id) {
         return (local_id, res_id, payload_id)
     }
     let t0 = std.perf.now_ns()
@@ -350,14 +424,15 @@ priv fn intern_scope(
     mut vbuf: variant.EncodedVariantBuf
     mut variant_encode_ns: u64
 ) -> (u32, ids.EntityUuid) fails { Error } {
-    let sc_id = searchindex.scope_id(
+    let sc_id = searchindex.scope_id_with_key(
         sc.name()
         sc.version()
         schema_url
         sc.attributes()
         sc.dropped_attributes_count()
+        st.sip_key
     )
-    if st.sc_map.lookup(sc_id) is .Some(local_id) {
+    if st.sc_map.get_cloned(sc_id) is .Some(local_id) {
         return (local_id, sc_id)
     }
     let t0 = std.perf.now_ns()
@@ -380,11 +455,42 @@ priv fn intern_scope(
     (local_id, sc_id)
 }
 
+priv fn append_staged_resource_row(
+    rapp: duckdb_sys.Appender
+    r: view StagedResource
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    rapp.begin_row() catch { e => fail map_db_err(e) }
+    rapp.append_u32(r.local_id) catch { e => fail map_db_err(e) }
+    rapp.append_str(r.id_str) catch { e => fail map_db_err(e) }
+    rapp.append_str(r.payload_id_str) catch { e => fail map_db_err(e) }
+    rapp.append_str(r.schema_url) catch { e => fail map_db_err(e) }
+    rapp.append_blob(r.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    rapp.append_u32(r.dropped) catch { e => fail map_db_err(e) }
+    rapp.end_row() catch { e => fail map_db_err(e) }
+}
+
+priv fn append_staged_scope_row(
+    sapp: duckdb_sys.Appender
+    sc: view StagedScope
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    sapp.begin_row() catch { e => fail map_db_err(e) }
+    sapp.append_u32(sc.local_id) catch { e => fail map_db_err(e) }
+    sapp.append_str(sc.id_str) catch { e => fail map_db_err(e) }
+    sapp.append_str(sc.name) catch { e => fail map_db_err(e) }
+    sapp.append_str(sc.version) catch { e => fail map_db_err(e) }
+    sapp.append_str(sc.schema_url) catch { e => fail map_db_err(e) }
+    sapp.append_blob(sc.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    sapp.append_u32(sc.dropped) catch { e => fail map_db_err(e) }
+    sapp.end_row() catch { e => fail map_db_err(e) }
+}
+
 priv fn flush_context_tables(
     st: ContextStager
     conn: duckdb_sys.Connection
     precreated_temps: bool
+    mut touched: u32
 ) needs { duckdb_sys.DuckDb } fails { Error } {
+    touched = touched | TEMP_STAGE_RESOURCES
     clear_or_create_temp(
         conn
         precreated_temps
@@ -394,15 +500,7 @@ priv fn flush_context_tables(
     let rapp = conn_appender_create(conn, "temp", "stage_resources")?
     let rfill = try {
         for i in 0..st.res_rows.len() {
-            let r: view StagedResource = st.res_rows.items.get(i)
-            rapp.begin_row() catch { e => fail map_db_err(e) }
-            rapp.append_u32(r.local_id) catch { e => fail map_db_err(e) }
-            rapp.append_str(r.id_str) catch { e => fail map_db_err(e) }
-            rapp.append_str(r.payload_id_str) catch { e => fail map_db_err(e) }
-            rapp.append_str(r.schema_url) catch { e => fail map_db_err(e) }
-            rapp.append_blob(r.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-            rapp.append_u32(r.dropped) catch { e => fail map_db_err(e) }
-            rapp.end_row() catch { e => fail map_db_err(e) }
+            append_staged_resource_row(rapp, st.res_rows.items.get(i))?
         }
     }
     match rfill {
@@ -413,6 +511,7 @@ priv fn flush_context_tables(
         .Ok(_) => app_close(move rapp)?
     }
 
+    touched = touched | TEMP_STAGE_SCOPES
     clear_or_create_temp(
         conn
         precreated_temps
@@ -422,16 +521,65 @@ priv fn flush_context_tables(
     let sapp = conn_appender_create(conn, "temp", "stage_scopes")?
     let sfill = try {
         for i in 0..st.sc_rows.len() {
-            let sc: view StagedScope = st.sc_rows.items.get(i)
-            sapp.begin_row() catch { e => fail map_db_err(e) }
-            sapp.append_u32(sc.local_id) catch { e => fail map_db_err(e) }
-            sapp.append_str(sc.id_str) catch { e => fail map_db_err(e) }
-            sapp.append_str(sc.name) catch { e => fail map_db_err(e) }
-            sapp.append_str(sc.version) catch { e => fail map_db_err(e) }
-            sapp.append_str(sc.schema_url) catch { e => fail map_db_err(e) }
-            sapp.append_blob(sc.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-            sapp.append_u32(sc.dropped) catch { e => fail map_db_err(e) }
-            sapp.end_row() catch { e => fail map_db_err(e) }
+            append_staged_scope_row(sapp, st.sc_rows.items.get(i))?
+        }
+    }
+    match sfill {
+        .Err(e) => {
+            app_close_quiet(move sapp)
+            fail e
+        }
+        .Ok(_) => app_close(move sapp)?
+    }
+}
+
+priv fn flush_used_context_tables(
+    res_rows: [StagedResource]
+    used_res: [bool]
+    sc_rows: [StagedScope]
+    used_sc: [bool]
+    conn: duckdb_sys.Connection
+    precreated_temps: bool
+    mut touched: u32
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    touched = touched | TEMP_STAGE_RESOURCES
+    clear_or_create_temp(
+        conn
+        precreated_temps
+        "stage_resources"
+        "create or replace temp table stage_resources (local_id uinteger, id varchar, payload_id varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+    let rapp = conn_appender_create(conn, "temp", "stage_resources")?
+    let rfill = try {
+        for i in 0..res_rows.len {
+            if !used_res[i] {
+                continue
+            }
+            append_staged_resource_row(rapp, res_rows[i])?
+        }
+    }
+    match rfill {
+        .Err(e) => {
+            app_close_quiet(move rapp)
+            fail e
+        }
+        .Ok(_) => app_close(move rapp)?
+    }
+
+    touched = touched | TEMP_STAGE_SCOPES
+    clear_or_create_temp(
+        conn
+        precreated_temps
+        "stage_scopes"
+        "create or replace temp table stage_scopes (local_id uinteger, id varchar, name varchar, version varchar, schema_url varchar, attributes blob, dropped uinteger)"
+    )?
+    let sapp = conn_appender_create(conn, "temp", "stage_scopes")?
+    let sfill = try {
+        for i in 0..sc_rows.len {
+            if !used_sc[i] {
+                continue
+            }
+            append_staged_scope_row(sapp, sc_rows[i])?
         }
     }
     match sfill {
@@ -643,7 +791,8 @@ pub fn SignalWrittenTx.write_search_index(
 ) -> IndexedTx needs { duckdb_sys.DuckDb } fails { Error } {
     let SignalWrittenTx { conn, plan, accepted, rejected, caller_outcomes, timings } = tx
     let t0 = std.perf.now_ns()
-    let res = try { write_search_plan(conn, plan, false)? }
+    let touched: u32 = 0u32
+    let res = try { write_search_plan(conn, plan, false, mut touched)? }
     let search_write_ns = std.perf.now_ns() - t0
     match res {
         .Err(e) => {

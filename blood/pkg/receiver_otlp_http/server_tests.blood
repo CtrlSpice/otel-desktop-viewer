@@ -21,6 +21,7 @@ priv struct FakeSinkState {
     priv pause_ns: u64
     priv pause: std.sync.WaitFlag
     priv policy: redaction.Policy
+    priv rejections: std.sync.Mutex<ingest.RejectionRing>
 }
 
 priv fn fake_sink_state_new(pause_ns: u64) -> FakeSinkState fails { redaction.PolicyError } {
@@ -40,12 +41,14 @@ priv fn fake_sink_state_new(pause_ns: u64) -> FakeSinkState fails { redaction.Po
         pause_ns: pause_ns
         pause: std.sync.WaitFlag.new()
         policy: redaction.Policy.default()?
+        rejections: std.sync.Mutex.new(ingest.RejectionRing.new(ingest.SessionEpoch.initial()))
     }
 }
 
 priv fn fake_sink_state_drop(move st: FakeSinkState) {
-    let FakeSinkState { pause, .. } = move st
+    let FakeSinkState { pause, rejections, .. } = move st
     std.sync.WaitFlag.close(move pause)
+    let _ring = std.sync.Mutex.into_inner(move rejections)
 }
 
 priv struct FakeSinkHandle {
@@ -129,6 +132,14 @@ priv fn FakeSinkHandle.points_seen(h: FakeSinkHandle) -> u64 {
 priv fn FakeSinkHandle.max_in_flight(h: FakeSinkHandle) -> u64 {
     std.sync.Shared.with<FakeSinkState, u64>(h.inner, |st: FakeSinkState| -> u64 {
         st.max_in_flight.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn FakeSinkHandle.rejection_snapshot(h: FakeSinkHandle) -> ingest.RejectionSnapshot {
+    std.sync.Shared.with<FakeSinkState, ingest.RejectionSnapshot>(h.inner, |st: FakeSinkState| -> ingest.RejectionSnapshot {
+        st.rejections.with(|mut ring: ingest.RejectionRing| -> ingest.RejectionSnapshot {
+            ring.snapshot()
+        })
     })
 }
 
@@ -243,6 +254,22 @@ priv layer FakeSink(h: FakeSinkHandle): ingest.TelemetrySink {
             .Ok(make_fake_report(accepted, rej))
         })?
     }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with<FakeSinkState, ()>(h.inner, |st: FakeSinkState| {
+            st.rejections.with(|mut ring: ingest.RejectionRing| {
+                ring.push(sample)
+            })
+        })
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with<FakeSinkState, ()>(h.inner, |st: FakeSinkState| {
+            st.rejections.with(|mut ring: ingest.RejectionRing| {
+                ring.push_many(sample, count)
+            })
+        })
+    }
 }
 
 priv layer FakeHealth(h: FakeSinkHandle, version: i64): ingest.HealthProbe {
@@ -253,6 +280,10 @@ priv layer FakeHealth(h: FakeSinkHandle, version: i64): ingest.HealthProbe {
         })
         mode_res?
         version
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        h.rejection_snapshot()
     }
 }
 
@@ -1392,4 +1423,54 @@ test "idle keep-alive conn shrinks oversized rx/tx and preserves pipelined burst
 
     assert sink.spans_seen() == 3u64
     assert sink.health_calls() == 2u64
+}
+
+test "OtlpApp returns 413 on budget overflow, 400 on invalid UTF-8, and records typed RejectionSamples" {
+    let tight_budget = redaction.IngestBudget.new(2u64, 100u64, 4u64, 4u64, 64u64)?
+    let cfg = ServerConfig { budget: tight_budget }
+    let sink = FakeSinkHandle.new(0u64)?
+    defer sink.release()
+
+    provide {
+        std.sys.Host
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        // 3 spans exceeds tight max_items=2 -> 413 + BudgetExceeded sample.
+        let over_items_json: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"2112131415161718\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"3112131415161718\"}]}]}]}"
+        let r_budget = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(over_items_json),
+        )
+        assert r_budget.status == 413u16
+
+        // Invalid UTF-8 JSON -> 400 + InvalidUtf8 sample.
+        let bad_utf8: [u8; 7] = ['{', '"', 'a', '"', ':', 0xFFu8, '}']
+        let r_utf8 = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/json")
+                .body_bytes(bad_utf8),
+        )
+        assert r_utf8.status == 400u16
+
+        // Malformed JSON -> 400 + MalformedWire sample.
+        let r_bad = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/json")
+                .body_text("{not-json"),
+        )
+        assert r_bad.status == 400u16
+
+        let snap = ingest.HealthProbe.rejection_snapshot()?
+        assert snap.total_rejected == 3u64
+        assert snap.counts.budget_exceeded == 1u64
+        assert snap.counts.invalid_utf8 == 1u64
+        assert snap.counts.malformed_wire == 1u64
+        assert snap.recent.len() == 3u64
+        assert snap.recent.items.get(0) == ingest.RejectionSample.MalformedWire { signal: .Metrics }
+        assert snap.recent.items.get(1) == ingest.RejectionSample.InvalidUtf8 { signal: .Logs }
+        assert snap.recent.items.get(2) == ingest.RejectionSample.BudgetExceeded { signal: .Traces }
+    }
 }

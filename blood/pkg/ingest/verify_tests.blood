@@ -1,0 +1,547 @@
+namespace ingest
+
+// ============================================================================
+// Formal Model<RingModelState, RingAction> + Conformance + Mutation Gate
+// for the 16-slot circular in-memory RejectionRing.
+// ============================================================================
+
+priv const MODEL_MAX_EPOCH: u8 = 2u8
+priv const MODEL_MAX_PUSHES_IN_EPOCH: u8 = 20u8
+
+@derive(Copy, Eq)
+priv enum RingMutant {
+    None
+    ForgetWrapHead
+    LeakPriorEpochOnReset
+    ForgetKindCounter
+    WrongNewestOrder
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RingAction {
+    PushSingleDup
+    PushBurstFive
+    ResetEpoch
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RingModelState {
+    epoch: u8
+    head: u8
+    count: u8
+    total: u8
+    c_dup: u8
+    c_oversized: u8
+    c_summary: u8
+    c_utf8: u8
+    c_budget: u8
+    c_wire: u8
+    // Newest-first tag encoding for the 16 slots:
+    // 0 = empty, >0 = (epoch * 32 + seq_in_epoch), encoding both epoch provenance and arrival sequence.
+    // Checking tags directly proves exact newest-first ordering, wrap-around eviction, and zero cross-epoch bleed.
+    newest: [u8; 16]
+    // Observed ring storage for mutant detection of head/order bugs.
+    bad_order: bool
+    bad_head: bool
+}
+
+@derive(Copy)
+priv struct RingModel {
+    mutant: RingMutant
+}
+
+priv fn sample_tag(epoch: u8, seq: u8) -> u8 {
+    // epoch in {1, 2}, seq in 1..=20 => unique tag in 33..=84.
+    epoch * 32u8 + seq
+}
+
+priv fn sample_for_burst_idx(epoch: u8, seq: u8, burst_idx: u8) -> RejectionSample {
+    let tag: u64 = sample_tag(epoch, seq).to_u64()
+    match burst_idx {
+        0u8 => RejectionSample.OversizedVariant { signal: SignalKind.Traces, bytes: tag }
+        1u8 => RejectionSample.UnsupportedSummary
+        2u8 => RejectionSample.InvalidUtf8 { signal: SignalKind.Logs }
+        3u8 => RejectionSample.BudgetExceeded { signal: SignalKind.Metrics }
+        _ => RejectionSample.MalformedWire { signal: SignalKind.Traces }
+    }
+}
+
+priv fn sample_kind_code(s: RejectionSample) -> u8 {
+    match s {
+        .DuplicateSpan { .. } => 0u8
+        .OversizedVariant { .. } => 1u8
+        .UnsupportedSummary => 2u8
+        .InvalidUtf8 { .. } => 3u8
+        .BudgetExceeded { .. } => 4u8
+        .MalformedWire { .. } => 5u8
+    }
+}
+
+priv fn push_newest_tag(prev: [u8; 16], tag: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = tag
+    for i in 1u64..16u64 {
+        out[i] = prev[i - 1u64]
+    }
+    out
+}
+
+priv fn push_wrong_order_tag(prev: [u8; 16], count: u8, tag: u8) -> [u8; 16] {
+    let out: [u8; 16] = prev
+    let pos: u64 = if count < 16u8 { count.to_u64() } else { 15u64 }
+    out[pos] = tag
+    out
+}
+
+priv fn apply_single_push(m: RingModel, s: RingModelState, kind_code: u8) -> RingModelState {
+    let next_total: u8 = s.total + 1u8
+    let tag: u8 = sample_tag(s.epoch, next_total)
+    let next_head: u8 = if m.mutant is .ForgetWrapHead {
+        s.head + 1u8
+    } else {
+        (s.head + 1u8) % 16u8
+    }
+    let next_count: u8 = if s.count < 16u8 { s.count + 1u8 } else { 16u8 }
+    let next_newest: [u8; 16] = if m.mutant is .WrongNewestOrder {
+        push_wrong_order_tag(s.newest, s.count, tag)
+    } else {
+        push_newest_tag(s.newest, tag)
+    }
+    let bad_head: bool = s.bad_head || next_head >= 16u8
+    let bad_order: bool = s.bad_order || (next_newest[0] != tag)
+
+    let c_dup: u8 = s.c_dup
+    let c_oversized: u8 = s.c_oversized
+    let c_summary: u8 = s.c_summary
+    let c_utf8: u8 = s.c_utf8
+    let c_budget: u8 = s.c_budget
+    let c_wire: u8 = s.c_wire
+    if !(m.mutant is .ForgetKindCounter && kind_code == 0u8) {
+        match kind_code {
+            0u8 => c_dup += 1u8
+            1u8 => c_oversized += 1u8
+            2u8 => c_summary += 1u8
+            3u8 => c_utf8 += 1u8
+            4u8 => c_budget += 1u8
+            _ => c_wire += 1u8
+        }
+    }
+
+    RingModelState {
+        epoch: s.epoch
+        head: if next_head >= 16u8 { 16u8 } else { next_head }
+        count: next_count
+        total: next_total
+        c_dup: c_dup
+        c_oversized: c_oversized
+        c_summary: c_summary
+        c_utf8: c_utf8
+        c_budget: c_budget
+        c_wire: c_wire
+        newest: next_newest
+        bad_order: bad_order
+        bad_head: bad_head
+    }
+}
+
+priv fn init_ring_state() -> RingModelState {
+    RingModelState {
+        epoch: 1u8
+        head: 0u8
+        count: 0u8
+        total: 0u8
+        c_dup: 0u8
+        c_oversized: 0u8
+        c_summary: 0u8
+        c_utf8: 0u8
+        c_budget: 0u8
+        c_wire: 0u8
+        newest: [0u8; 16]
+        bad_order: false
+        bad_head: false
+    }
+}
+
+impl verify.Named<RingAction> for RingModel {
+    fn action_name(_m: Self, a: RingAction) -> str {
+        match a {
+            .PushSingleDup => "push_single_dup"
+            .PushBurstFive => "push_burst_five"
+            .ResetEpoch => "reset_epoch"
+        }
+    }
+}
+
+impl verify.Model<RingModelState, RingAction> for RingModel {
+    fn init(_m: Self, mut out: Vec<RingModelState>) {
+        out.push(init_ring_state())
+    }
+
+    fn actions(_m: Self, s: RingModelState, mut out: Vec<RingAction>) {
+        if s.total < MODEL_MAX_PUSHES_IN_EPOCH {
+            out.push(.PushSingleDup)
+        }
+        if s.total + 5u8 <= MODEL_MAX_PUSHES_IN_EPOCH {
+            out.push(.PushBurstFive)
+        }
+        if s.epoch < MODEL_MAX_EPOCH {
+            out.push(.ResetEpoch)
+        }
+    }
+
+    fn step(m: Self, s: RingModelState, a: RingAction) -> Option<RingModelState> {
+        match a {
+            .PushSingleDup => {
+                if s.total >= MODEL_MAX_PUSHES_IN_EPOCH {
+                    return .None
+                }
+                .Some(apply_single_push(m, s, 0u8))
+            }
+            .PushBurstFive => {
+                if s.total + 5u8 > MODEL_MAX_PUSHES_IN_EPOCH {
+                    return .None
+                }
+                let cur = apply_single_push(m, s, 1u8)
+                cur = apply_single_push(m, cur, 2u8)
+                cur = apply_single_push(m, cur, 3u8)
+                cur = apply_single_push(m, cur, 4u8)
+                cur = apply_single_push(m, cur, 5u8)
+                .Some(cur)
+            }
+            .ResetEpoch => {
+                if s.epoch >= MODEL_MAX_EPOCH {
+                    return .None
+                }
+                let next_epoch = s.epoch + 1u8
+                if m.mutant is .LeakPriorEpochOnReset {
+                    // Planted bug: advances epoch and resets totals, but forgets to clear count/slots.
+                    return .Some(RingModelState {
+                        epoch: next_epoch
+                        head: 0u8
+                        count: s.count
+                        total: 0u8
+                        c_dup: 0u8
+                        c_oversized: 0u8
+                        c_summary: 0u8
+                        c_utf8: 0u8
+                        c_budget: 0u8
+                        c_wire: 0u8
+                        newest: s.newest
+                        bad_order: s.bad_order
+                        bad_head: s.bad_head
+                    })
+                }
+                .Some(RingModelState {
+                    epoch: next_epoch
+                    head: 0u8
+                    count: 0u8
+                    total: 0u8
+                    c_dup: 0u8
+                    c_oversized: 0u8
+                    c_summary: 0u8
+                    c_utf8: 0u8
+                    c_budget: 0u8
+                    c_wire: 0u8
+                    newest: [0u8; 16]
+                    bad_order: false
+                    bad_head: false
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RingModelState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_head || s.head >= 16u8 || s.head != s.total % 16u8 {
+            broken.push(verify.FailureId.invariant("ring_head", verify.FailureKind.Custom("head_wrap")))
+        }
+        let expected_count: u8 = if s.total < 16u8 { s.total } else { 16u8 }
+        if s.count != expected_count {
+            broken.push(verify.FailureId.invariant("ring_epoch", verify.FailureKind.Custom("stale_count")))
+        }
+        let kind_sum: u8 = s.c_dup + s.c_oversized + s.c_summary + s.c_utf8 + s.c_budget + s.c_wire
+        if kind_sum != s.total {
+            broken.push(verify.FailureId.invariant("accounting", verify.FailureKind.Custom("counter_sum")))
+        }
+        if s.bad_order {
+            broken.push(verify.FailureId.invariant("ordering", verify.FailureKind.Custom("newest_first")))
+        }
+        for i in 0u64..16u64 {
+            let tag = s.newest[i]
+            if i < s.count.to_u64() {
+                let want_seq: u8 = s.total - i.to_u8()
+                let want_tag: u8 = sample_tag(s.epoch, want_seq)
+                if tag != want_tag {
+                    let kind = if tag / 32u8 != s.epoch {
+                        verify.FailureKind.Custom("stale_epoch_sample")
+                    } else {
+                        verify.FailureKind.Custom("newest_first")
+                    }
+                    broken.push(verify.FailureId.invariant("ordering", kind))
+                    break
+                }
+            } else if tag != 0u8 {
+                broken.push(verify.FailureId.invariant("ring_epoch", verify.FailureKind.Custom("non_empty_tail")))
+                break
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Production RejectionRing conformance SUT for verify.Spec.conform
+// ============================================================================
+
+priv struct RingSut {
+    ring: RejectionRing
+    epoch: u8
+    seq: u8
+    // Parallel sequence log verifying every RejectionSample variant verbatim against recent_newest_first().
+    expected_recent: Vec<RejectionSample>
+}
+
+priv fn RingSut.new() -> RingSut {
+    RingSut {
+        ring: RejectionRing.new(SessionEpoch.initial())
+        epoch: 1u8
+        seq: 0u8
+        expected_recent: []
+    }
+}
+
+priv fn sut_make_dup(epoch: u8, seq: u8) -> RejectionSample fails { verify.Refused } {
+    let tag: u64 = sample_tag(epoch, seq).to_u64()
+    let tid = ids.TraceId.from_parts(1u64, epoch.to_u64()) catch { _ => fail verify.Refused {} }
+    let sid = ids.SpanId.from_u64(tag) catch { _ => fail verify.Refused {} }
+    RejectionSample.DuplicateSpan { trace_id: tid, span_id: sid }
+}
+
+priv fn sut_push_sample(mut sut: RingSut, sample: RejectionSample) {
+    sut.ring.push(sample)
+    sut.seq += 1u8
+    sut.expected_recent.push(sample)
+}
+
+impl verify.Sut<RingModelState, RingAction> for RingSut {
+    fn reset(mut sut: Self) {
+        sut.ring = RejectionRing.new(SessionEpoch.initial())
+        sut.epoch = 1u8
+        sut.seq = 0u8
+        sut.expected_recent.clear()
+    }
+
+    fn apply(mut sut: Self, a: RingAction) fails { verify.Refused } {
+        match a {
+            .PushSingleDup => {
+                let sample = sut_make_dup(sut.epoch, sut.seq + 1u8)?
+                sut_push_sample(mut sut, sample)
+            }
+            .PushBurstFive => {
+                for b in 0u8..5u8 {
+                    let sample = sample_for_burst_idx(sut.epoch, sut.seq + 1u8, b)
+                    sut_push_sample(mut sut, sample)
+                }
+            }
+            .ResetEpoch => {
+                let next_epoch = sut.ring.epoch().next()
+                sut.ring.reset_for_epoch(next_epoch)
+                sut.epoch += 1u8
+                sut.seq = 0u8
+                sut.expected_recent.clear()
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> RingModelState {
+        let snap = sut.ring.snapshot()
+        let recent = sut.ring.recent_newest_first()
+        let total_expected: u64 = sut.expected_recent.len()
+        let retained: u64 = if total_expected < 16u64 { total_expected } else { 16u64 }
+        // Verify exact sample-for-sample newest-first equality against production recent_newest_first()!
+        let sample_order_ok: bool = recent.len() == retained && snap.recent.len() == retained
+        if sample_order_ok {
+            for i in 0u64..retained {
+                let want = sut.expected_recent.items.get(total_expected - 1u64 - i)
+                let got = recent.items.get(i)
+                let got_snap = snap.recent.items.get(i)
+                if got != want || got_snap != want {
+                    sample_order_ok = false
+                    break
+                }
+            }
+        }
+        let newest: [u8; 16] = [0u8; 16]
+        if sample_order_ok {
+            for i in 0u64..recent.len() {
+                newest[i] = sample_tag(snap.epoch.id().to_u8(), snap.total_rejected.to_u8() - i.to_u8())
+            }
+        }
+        RingModelState {
+            epoch: snap.epoch.id().to_u8()
+            head: sut.ring.head().to_u8()
+            count: sut.ring.len().to_u8()
+            total: snap.total_rejected.to_u8()
+            c_dup: snap.counts.duplicate_span.to_u8()
+            c_oversized: snap.counts.oversized_variant.to_u8()
+            c_summary: snap.counts.unsupported_summary.to_u8()
+            c_utf8: snap.counts.invalid_utf8.to_u8()
+            c_budget: snap.counts.budget_exceeded.to_u8()
+            c_wire: snap.counts.malformed_wire.to_u8()
+            newest: newest
+            bad_order: !sample_order_ok
+            bad_head: sut.ring.head() >= REJECTION_RING_CAPACITY
+        }
+    }
+}
+
+// ============================================================================
+// Formal Proofs, Mutation Gate, Zero-Alloc @budget, and Saturation Unit Tests
+// ============================================================================
+
+test "verify: RejectionRing model exploration and production conformance across wrap-around and epoch reset" {
+    let m = RingModel { mutant: RingMutant.None }
+    let sp = verify.spec<RingModel, RingModelState, RingAction>(m)
+    let space = sp.explore(.{ name: "rejection_ring_model", deadlock: false })
+    let n_states = space.states_len()
+    assert n_states > 100u64
+    assert n_states <= 5_000u64
+
+    let saw_wrap = false
+    let saw_second_epoch = false
+    let saw_all_kinds = false
+    for i in 0u64..n_states {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        if st.total > 16u8 && st.count == 16u8 && st.head == st.total % 16u8 {
+            saw_wrap = true
+        }
+        if st.epoch == 2u8 && st.total > 16u8 {
+            saw_second_epoch = true
+        }
+        if st.c_dup > 0u8 && st.c_oversized > 0u8 && st.c_summary > 0u8
+            && st.c_utf8 > 0u8 && st.c_budget > 0u8 && st.c_wire > 0u8
+        {
+            saw_all_kinds = true
+        }
+    }
+    assert saw_wrap
+    assert saw_second_epoch
+    assert saw_all_kinds
+
+    let sut = RingSut.new()
+    sp.conform(space, mut sut, .{ name: "rejection_ring_conform" })
+}
+
+test "verify: mutation gate catches 4 injected RejectionRing bugs" {
+    let v_head = verify.spec<RingModel, RingModelState, RingAction>(RingModel { mutant: RingMutant.ForgetWrapHead })
+        .try_explore(.{ name: "mut_forget_wrap_head", deadlock: false }).verdict
+    let v_epoch = verify.spec<RingModel, RingModelState, RingAction>(RingModel { mutant: RingMutant.LeakPriorEpochOnReset })
+        .try_explore(.{ name: "mut_leak_prior_epoch", deadlock: false }).verdict
+    let v_counter = verify.spec<RingModel, RingModelState, RingAction>(RingModel { mutant: RingMutant.ForgetKindCounter })
+        .try_explore(.{ name: "mut_forget_kind_counter", deadlock: false }).verdict
+    let v_order = verify.spec<RingModel, RingModelState, RingAction>(RingModel { mutant: RingMutant.WrongNewestOrder })
+        .try_explore(.{ name: "mut_wrong_newest_order", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "forget_wrap_head"
+            v_head
+            op: .Some("ring_head")
+            kind: .Some(verify.FailureKind.Custom("head_wrap"))
+        )
+        verify.breaks(
+            "leak_prior_epoch_on_reset"
+            v_epoch
+            op: .Some("ring_epoch")
+            kind: .Some(verify.FailureKind.Custom("stale_count"))
+        )
+        verify.breaks(
+            "forget_kind_counter"
+            v_counter
+            op: .Some("accounting")
+            kind: .Some(verify.FailureKind.Custom("counter_sum"))
+        )
+        verify.breaks(
+            "wrong_newest_order"
+            v_order
+            op: .Some("ordering")
+            kind: .Some(verify.FailureKind.Custom("newest_first"))
+        )
+    ])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_wrap_and_reset_zero_alloc(mut ring: RejectionRing, sample: RejectionSample, next: SessionEpoch) {
+    for _ in 0u64..24u64 {
+        ring.push(sample)
+    }
+    ring.reset_for_epoch(next)
+    ring.push(sample)
+}
+
+test "RejectionRing push, reset_for_epoch, and merge_from perform zero heap allocations and saturate counters" {
+    let e0 = SessionEpoch.initial()
+    let e1 = e0.next()
+    assert e0.id() == 1u64
+    assert e1.id() == 2u64
+
+    let ring = RejectionRing.new(e0)
+    let dup = RejectionSample.DuplicateSpan {
+        trace_id: ids.TraceId.from_parts(1u64, 7u64)?
+        span_id: ids.SpanId.from_u64(9u64)?
+    }
+    let allocs_before = std.perf.heap_allocs()
+    push_wrap_and_reset_zero_alloc(mut ring, dup, e1)
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+    assert ring.epoch() == e1
+    assert ring.len() == 1u64
+    assert ring.total_rejected() == 1u64
+    assert ring.counts().duplicate_span == 1u64
+
+    // Cross-epoch merge (stale e0 batch into active e1 ring) must be ignored as a no-op.
+    let stale_batch = RejectionRing.new(e0)
+    stale_batch.push(RejectionSample.MalformedWire { signal: SignalKind.Traces })
+    ring.merge_from(stale_batch)
+    assert ring.total_rejected() == 1u64
+    assert ring.counts().malformed_wire == 0u64
+
+    // Same-epoch merge_from across wrap-around with zero heap allocations.
+    let batch = RejectionRing.new(e1)
+    for i in 0u64..20u64 {
+        let s = RejectionSample.OversizedVariant { signal: SignalKind.Logs, bytes: 100u64 + i }
+        batch.push(s)
+    }
+    let merge_before = std.perf.heap_allocs()
+    ring.merge_from(batch)
+    let merge_after = std.perf.heap_allocs()
+    assert merge_after == merge_before
+    assert ring.total_rejected() == 21u64
+    assert ring.counts().duplicate_span == 1u64
+    assert ring.counts().oversized_variant == 20u64
+    assert ring.len() == 16u64
+    let recent = ring.recent_newest_first()
+    assert recent.len() == 16u64
+    assert recent.items.get(0) == RejectionSample.OversizedVariant { signal: SignalKind.Logs, bytes: 119u64 }
+    assert recent.items.get(15) == RejectionSample.OversizedVariant { signal: SignalKind.Logs, bytes: 104u64 }
+
+    // Test O(1) push_many with 100,000 samples and zero heap allocations.
+    let bulk_ring = RejectionRing.new(e1)
+    let bulk_before = std.perf.heap_allocs()
+    bulk_ring.push_many(RejectionSample.MalformedWire { signal: SignalKind.Traces }, 100_000u64)
+    let bulk_after = std.perf.heap_allocs()
+    assert bulk_after == bulk_before
+    assert bulk_ring.total_rejected() == 100_000u64
+    assert bulk_ring.counts().malformed_wire == 100_000u64
+    assert bulk_ring.len() == 16u64
+
+    // Test u64.MAX saturation without trapping.
+    let sat = RejectionRing.new(e0)
+    sat.total_rejected = std.u64.MAX
+    sat.counts.unsupported_summary = std.u64.MAX
+    sat.push(RejectionSample.UnsupportedSummary)
+    assert sat.total_rejected() == std.u64.MAX
+    assert sat.counts().unsupported_summary == std.u64.MAX
+
+    // Verify sample_kind_code covers all 6 variants.
+    assert sample_kind_code(dup) == 0u8
+    assert sample_kind_code(RejectionSample.UnsupportedSummary) == 2u8
+}

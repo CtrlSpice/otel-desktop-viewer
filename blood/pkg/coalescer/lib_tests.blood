@@ -1147,3 +1147,68 @@ test "oversize single request above max_queued_bytes progresses on empty queue a
         assert s2.table_counts()?.spans == 1u64
     }
 }
+
+test "RejectionRing tracks duplicates, Summary metrics, and sink refusals in RAM and resets per epoch" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let tid = test_trace_id(210, 1)?
+        let sid = test_span_id(77)?
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex(Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => Client.release(move c) }
+
+            provide { TelemetrySinkLive(policy, sink_ref), HealthProbeLive(probe_ref) } {
+                let r1 = ingest.TelemetrySink.submit_traces(make_unredacted_traces("ring-svc", tid, [sid]))?
+                assert r1.accepted == 1u64 && r1.rejected == 0u64
+
+                // Second submit with same (tid, sid) is rejected as DuplicateSpan.
+                let r2 = ingest.TelemetrySink.submit_traces(make_unredacted_traces("ring-svc", tid, [sid]))?
+                assert r2.accepted == 0u64 && r2.rejected == 1u64
+
+                // Summary metric is rejected as UnsupportedSummary.
+                let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(100), 2, 5.0)
+                let summ = redaction.RawMetricBuilder.new("ring.sum", "s", "1").build_summary([sum_dp.build()])
+                let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty())
+                sm.push_metric(summ)
+                let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.empty())
+                rm.push_scope_metrics(sm.build())
+                let mb = redaction.MetricBatchBuilder.new()
+                mb.push_resource_metrics(rm.build())
+                let r3 = ingest.TelemetrySink.submit_metrics(mb.build())?
+                assert r3.accepted == 0u64 && r3.rejected == 1u64
+
+                // Receiver-side refusal recorded directly into RAM ring.
+                ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: .Logs })
+
+                let snap = ingest.HealthProbe.rejection_snapshot()?
+                assert snap.epoch == ingest.SessionEpoch.initial()
+                assert snap.total_rejected == 3u64
+                assert snap.counts.duplicate_span == 1u64
+                assert snap.counts.unsupported_summary == 1u64
+                assert snap.counts.budget_exceeded == 1u64
+                assert snap.recent.len() == 3u64
+                assert snap.recent.items.get(0) == ingest.RejectionSample.BudgetExceeded { signal: .Logs }
+                assert snap.recent.items.get(1) == ingest.RejectionSample.UnsupportedSummary
+                assert snap.recent.items.get(2) == ingest.RejectionSample.DuplicateSpan { trace_id: tid, span_id: sid }
+
+                // O(1) epoch reset clears counts and recent samples cleanly.
+                let next_ep = snap.epoch.next()
+                client.reset_rejections_for_epoch(next_ep)
+                let snap2 = ingest.HealthProbe.rejection_snapshot()?
+                assert snap2.epoch == next_ep
+                assert snap2.total_rejected == 0u64
+                assert snap2.recent.is_empty()
+            }
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 1u64
+    }
+}

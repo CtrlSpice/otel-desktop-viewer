@@ -143,7 +143,7 @@ priv fn stage_metrics_into(
         let .Some(rm) = metrics.resource_metrics_at(ri) else { continue }
         let res = rm.resource()
         let res_schema = rm.schema_url().to_owned()
-        let svc_name = searchindex.service_name(res.attributes())
+        let svc_name = searchindex.service_name_with_key(res.attributes(), ctx_stager.sip_key)
         let res_interned: Option<(u32, ids.EntityUuid, ids.EntityUuid)> = .None
 
         for si in 0..rm.scope_metrics_len() {
@@ -256,7 +256,7 @@ priv fn stage_metrics_into(
                             let attrs_blob: Vec<u8> = []
                             attrs_blob.push_bytes(vbuf.as_blob())
                             variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str(dp.attributes())
+                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
 
                             let ex_len = dp.exemplars_len()
                             pts_buf.push(StagedMetricPoint {
@@ -327,7 +327,7 @@ priv fn stage_metrics_into(
                             let attrs_blob: Vec<u8> = []
                             attrs_blob.push_bytes(vbuf.as_blob())
                             variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str(dp.attributes())
+                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
 
                             let bc: Vec<u64> = []
                             let bc_view = dp.bucket_counts()
@@ -409,7 +409,7 @@ priv fn stage_metrics_into(
                             let attrs_blob: Vec<u8> = []
                             attrs_blob.push_bytes(vbuf.as_blob())
                             variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str(dp.attributes())
+                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
 
                             let pos_b: Vec<u64> = []
                             let pos_view = dp.positive_buckets()
@@ -495,7 +495,9 @@ priv fn flush_staged_metrics(
     pts_buf: Vec<StagedMetricPoint>
     ex_buf: Vec<StagedExemplar>
     precreated_temps: bool
+    mut touched: u32
 ) needs { duckdb_sys.DuckDb } fails { Error } {
+    touched = touched | TEMP_STAGE_METRIC_RECORDS
     clear_or_create_temp(
         conn
         precreated_temps
@@ -536,6 +538,7 @@ priv fn flush_staged_metrics(
     )?
 
     if pts_buf.len() > 0 {
+        touched = touched | TEMP_STAGE_METRIC_POINTS
         clear_or_create_temp(
             conn
             precreated_temps
@@ -639,6 +642,7 @@ priv fn flush_staged_metrics(
     }
 
     if ex_buf.len() > 0 {
+        touched = touched | TEMP_STAGE_EXEMPLARS
         clear_or_create_temp(
             conn
             precreated_temps
@@ -695,12 +699,14 @@ priv fn write_metrics_inner(
 ) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
     let search_plan_ns: u64 = 0
+    let touched: u32 = 0u32
 
-    let ctx_stager = make_context_stager()
-    let enc = variant.Encoder.new()
-    let vbuf = variant.EncodedVariantBuf.new()
     let ugen = make_uuid_gen()
-    let plan_builder = searchindex.PlanBuilder.new(false)
+    let sip_key = next_sip_key(mut ugen)?
+    let ctx_stager = make_context_stager(sip_key)
+    let enc = variant.Encoder.with_sip_key(sip_key)
+    let vbuf = variant.EncodedVariantBuf.new()
+    let plan_builder = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
     let rec_buf: Vec<StagedMetricRecord> = []
     let pts_buf: Vec<StagedMetricPoint> = []
@@ -722,8 +728,8 @@ priv fn write_metrics_inner(
     let t_write_start = std.perf.now_ns()
     if rec_buf.len() > 0 {
         let write_res = try {
-            flush_context_tables(ctx_stager, conn, false)?
-            flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, false)?
+            flush_context_tables(ctx_stager, conn, false, mut touched)?
+            flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, false, mut touched)?
         }
         match write_res {
             .Err(e) => fail e

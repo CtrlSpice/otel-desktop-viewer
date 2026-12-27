@@ -4,12 +4,14 @@ priv fn write_search_plan(
     conn: duckdb_sys.Connection
     plan: searchindex.BatchPlan
     precreated_temps: bool
+    mut touched: u32
 ) needs { duckdb_sys.DuckDb } fails { Error } {
     if plan.owners.is_empty() && plan.services.is_empty() {
         return
     }
     let res = try {
         if !plan.owners.is_empty() {
+            touched = touched | TEMP_STREAM_OWNERS
             clear_or_create_temp(
                 conn
                 precreated_temps
@@ -42,6 +44,7 @@ priv fn write_search_plan(
                 .Ok(_) => app_close(move oapp)?
             }
 
+            touched = touched | TEMP_STREAM_NEW_REFS
             populate_derived_temp(
                 conn
                 precreated_temps
@@ -52,6 +55,7 @@ priv fn write_search_plan(
                 conn
                 "insert into search_owners (ref, signal, owner, root_key, record_key, parent_ref, resource_ref, scope_ref, fingerprint) select i.ref, i.signal, i.owner, i.root_key, i.record_key, nullif(i.parent_ref, ''), nullif(i.resource_ref, ''), nullif(i.scope_ref, ''), i.fingerprint from stream_owners i join stream_new_refs nr using(ref) on conflict(ref) do nothing"
             )?
+            touched = touched | TEMP_STREAM_ADDED_OWNERS
             populate_derived_temp(
                 conn
                 precreated_temps
@@ -60,6 +64,7 @@ priv fn write_search_plan(
             )?
 
             if !plan.postings.is_empty() {
+                touched = touched | TEMP_STREAM_PATHS
                 clear_or_create_temp(
                     conn
                     precreated_temps
@@ -91,6 +96,7 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move papp)?
                 }
 
+                touched = touched | TEMP_STREAM_VALUES
                 clear_or_create_temp(
                     conn
                     precreated_temps
@@ -120,6 +126,7 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move vapp)?
                 }
 
+                touched = touched | TEMP_STREAM_LINKS
                 clear_or_create_temp(
                     conn
                     precreated_temps
@@ -152,6 +159,7 @@ priv fn write_search_plan(
             }
 
             if !plan.root_tokens.is_empty() {
+                touched = touched | TEMP_STREAM_TOKENS
                 clear_or_create_temp(
                     conn
                     precreated_temps
@@ -181,6 +189,7 @@ priv fn write_search_plan(
                     .Ok(_) => app_close(move tapp)?
                 }
 
+                touched = touched | TEMP_STREAM_ROOT_TOKENS_RAW
                 clear_or_create_temp(
                     conn
                     precreated_temps
@@ -211,6 +220,7 @@ priv fn write_search_plan(
                     conn
                     "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select i.token_hash, i.token_len, i.sig0, i.sig1, i.sig2, i.sig3, i.token from stream_tokens i where not exists (select 1 from search_tokens t where t.token_hash = i.token_hash and t.token = i.token)"
                 )?
+                touched = touched | TEMP_STREAM_ROOT_TOKENS
                 populate_derived_temp(
                     conn
                     precreated_temps
@@ -226,6 +236,7 @@ priv fn write_search_plan(
                         "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from stream_root_tokens s"
                     )?
                 } else {
+                    touched = touched | TEMP_STREAM_EXISTING_ROOT_TOKENS
                     populate_derived_temp(
                         conn
                         precreated_temps
@@ -241,6 +252,7 @@ priv fn write_search_plan(
         }
 
         if !plan.services.is_empty() {
+            touched = touched | TEMP_STREAM_SERVICES
             clear_or_create_temp(
                 conn
                 precreated_temps

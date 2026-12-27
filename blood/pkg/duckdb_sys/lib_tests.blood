@@ -262,3 +262,33 @@ test "appender_create_query rejects mismatched, excess, comma, and NUL col_names
         }
     }
 }
+
+test "C list appenders reject oversized list counts cleanly without leaking or crashing" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table list_cap (u ubigint[], f double[])")?
+
+        let over_u: Vec<u64> = Vec.filled<u64>(16_385u64, 1u64)
+        let app1 = conn.appender_create("main", "list_cap")?
+        let r1 = try {
+            app1.begin_row()?
+            app1.append_u64_list(over_u.view_of())?
+        }
+        Appender.close_quiet(move app1)
+        assert r1 is .Err(_)
+
+        let over_f: Vec<f64> = Vec.filled<f64>(16_385u64, 1.5)
+        let app2 = conn.appender_create("main", "list_cap")?
+        let r2 = try {
+            app2.begin_row()?
+            app2.append_u64_list([1u64, 2u64])?
+            app2.append_f64_list(over_f.view_of())?
+        }
+        Appender.close_quiet(move app2)
+        assert r2 is .Err(_)
+    }
+}

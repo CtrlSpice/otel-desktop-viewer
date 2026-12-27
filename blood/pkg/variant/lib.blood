@@ -43,11 +43,12 @@ priv const INT32_MIN: i64 = -2147483648
 priv const INT32_MAX: i64 = 2147483647
 priv const U32_MAX: u64 = 4_294_967_295
 
-// Failure returned when an encoded VARIANT exceeds Parquet v1 format bounds.
+// Failure returned when an encoded VARIANT exceeds Parquet v1 format or recursion bounds.
 @derive(Copy, Eq, Show)
 pub enum Error {
     MetadataTooLarge { size: u64 }
     ValueTooLarge { size: u64 }
+    DepthExceeded { max_depth: u64 }
 }
 
 // Sealed Parquet VARIANT v1 blob (`metadata || value`).
@@ -169,7 +170,15 @@ priv struct FieldEntry {
     offset: u64
 }
 
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x56u8, 0x61u8, 0x72u8,
+        0x69u8, 0x61u8, 0x6eu8, 0x74u8, 0x53u8, 0x69u8, 0x70u8, 0x31u8,
+    ])
+}
+
 pub struct Encoder {
+    priv hash_key: std.crypto.SipKey
     priv val_buf: std.bytes.Bytes
     priv dict_bytes: std.bytes.Bytes
     priv dict_spans: Vec<KeySpan>
@@ -182,9 +191,10 @@ pub struct Encoder {
     priv offsets: Vec<u64>
 }
 
-pub fn Encoder.new() -> Encoder {
+pub fn Encoder.with_sip_key(key: std.crypto.SipKey) -> Encoder {
     let dict_table: Vec<u32> = Vec.filled<u32>(64, 0)
     Encoder {
+        hash_key: key,
         val_buf: std.bytes.Bytes.with_capacity(512),
         dict_bytes: std.bytes.Bytes.with_capacity(256),
         dict_spans: Vec.with_capacity<KeySpan>(32),
@@ -196,6 +206,10 @@ pub fn Encoder.new() -> Encoder {
         fields: Vec.with_capacity<FieldEntry>(32),
         offsets: Vec.with_capacity<u64>(32),
     }
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder.with_sip_key(default_sip_key())
 }
 
 pub fn Encoder.val_cap(enc: Encoder) -> u64 {
@@ -316,13 +330,8 @@ priv fn put_var_offset(mut out: std.bytes.Bytes, at: u64, v: u64, nbytes: u8) {
 }
 
 @inline
-@overflow(wrap)
-priv fn hash_bytes(b: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in 0..b.len {
-        h = (h ^ b[i].to_u64()) * 1099511628211
-    }
-    h
+priv fn hash_bytes(key: std.crypto.SipKey, b: [u8]) -> u64 {
+    key.hash13(b)
 }
 
 priv fn truncate_u64_vec(mut v: Vec<u64>, new_len: u64) {
@@ -351,7 +360,7 @@ priv fn Encoder.grow_dict_table(mut enc: Encoder) {
         let sp: KeySpan = spans[i]
         let s: u64 = sp.start.to_u64()
         let key: [u8] = enc.dict_bytes.view_range(s, s + sp.len.to_u64())
-        let slot: u64 = hash_bytes(key) & mask
+        let slot: u64 = hash_bytes(enc.hash_key, key) & mask
         while table_mut[slot] != 0 {
             slot = (slot + 1) & mask
         }
@@ -382,7 +391,7 @@ priv fn Encoder.add_key(mut enc: Encoder, key: [u8]) -> u32 fails { Error } {
         enc.grow_dict_table()
     }
     let mask: u64 = enc.dict_table.len() - 1
-    let slot: u64 = hash_bytes(key) & mask
+    let slot: u64 = hash_bytes(enc.hash_key, key) & mask
     let found: bool = false
     let existing_id: u32 = 0
     loop {
@@ -529,7 +538,10 @@ priv fn Encoder.append_int(mut enc: Encoder, n: i64) {
     }
 }
 
-priv fn Encoder.append_array(mut enc: Encoder, v: redaction.RedactedValue) fails { Error } {
+priv fn Encoder.append_array(mut enc: Encoder, v: redaction.RedactedValue, depth: u64) fails { Error } {
+    if depth >= redaction.MAX_VALUE_DEPTH {
+        fail .DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH }
+    }
     let n: u64 = v.array_len()
     if n == 0 {
         enc.val_buf.push_byte(ARRAY_EMPTY_HEADER)
@@ -543,7 +555,7 @@ priv fn Encoder.append_array(mut enc: Encoder, v: redaction.RedactedValue) fails
     for i in 0..n {
         enc.offsets.push(enc.val_buf.len() - start)
         let .Some(child) = v.array_at(i) else { continue }
-        enc.append_value(child)?
+        enc.append_value(child, depth + 1u64)?
     }
 
     let data_size: u64 = enc.val_buf.len() - start
@@ -578,7 +590,10 @@ priv fn Encoder.append_array(mut enc: Encoder, v: redaction.RedactedValue) fails
     truncate_u64_vec(mut enc.offsets, off_base)
 }
 
-priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap) fails { Error } {
+priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap, depth: u64) fails { Error } {
+    if depth >= redaction.MAX_VALUE_DEPTH {
+        fail .DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH }
+    }
     let n: u64 = m.len()
     if n == 0 {
         enc.val_buf.push_byte(OBJECT_EMPTY_HEADER)
@@ -599,7 +614,7 @@ priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap) fails { E
                 max_id = id
             }
             enc.fields.push(FieldEntry { id, offset: enc.val_buf.len() - start })
-            enc.append_value(m.value_at(i))?
+            enc.append_value(m.value_at(i), depth + 1u64)?
         }
     } else {
         let entry_base: u64 = enc.entry_indices.len()
@@ -649,7 +664,7 @@ priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap) fails { E
                 max_id = id
             }
             enc.fields.push(FieldEntry { id, offset: enc.val_buf.len() - start })
-            enc.append_value(m.value_at(idx))?
+            enc.append_value(m.value_at(idx), depth + 1u64)?
             i += 1
         }
         truncate_u64_vec(mut enc.entry_indices, entry_base)
@@ -682,7 +697,10 @@ priv fn Encoder.append_map(mut enc: Encoder, m: redaction.RedactedMap) fails { E
     truncate_fields(mut enc.fields, field_base)
 }
 
-priv fn Encoder.append_value(mut enc: Encoder, v: redaction.RedactedValue) fails { Error } {
+priv fn Encoder.append_value(mut enc: Encoder, v: redaction.RedactedValue, depth: u64) fails { Error } {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        fail .DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH }
+    }
     match v.kind() {
         .Empty => enc.val_buf.push_byte(PRIM_NULL)
         .Bool => {
@@ -717,7 +735,7 @@ priv fn Encoder.append_value(mut enc: Encoder, v: redaction.RedactedValue) fails
             enc.val_buf.push_u32_le(b.len.to_u32())
             enc.val_buf.push_bytes(b)
         }
-        .Array => enc.append_array(v)?
+        .Array => enc.append_array(v, depth)?
         .Map => {
             let .Some(m) = v.as_map() else {
                 enc.val_buf.push_byte(OBJECT_EMPTY_HEADER)
@@ -725,9 +743,13 @@ priv fn Encoder.append_value(mut enc: Encoder, v: redaction.RedactedValue) fails
                 enc.val_buf.push_byte(0)
                 return
             }
-            enc.append_map(m)?
+            enc.append_map(m, depth)?
         }
     }
+}
+
+priv fn append_value_at_depth(mut enc: Encoder, v: redaction.RedactedValue, depth: u64) fails { Error } {
+    enc.append_value(v, depth)?
 }
 
 priv fn Encoder.metadata_layout(enc: Encoder) -> (u8, u64) fails { Error } {
@@ -827,7 +849,7 @@ pub fn Encoder.encode_value_into(
     enc.reset()
     defer enc.reset()
     let res = try {
-        enc.append_value(v)?
+        enc.append_value(v, 0u64)?
         enc.finish_into(mut out)?
     }
     finalize_encode_into(res, mut out)?
@@ -846,7 +868,7 @@ pub fn Encoder.encode_map_into(
     enc.reset()
     defer enc.reset()
     let res = try {
-        enc.append_map(m)?
+        enc.append_map(m, 0u64)?
         enc.finish_into(mut out)?
     }
     finalize_encode_into(res, mut out)?
@@ -858,7 +880,7 @@ pub fn Encoder.encode_value(
 ) -> EncodedVariant fails { Error } {
     enc.reset()
     defer enc.reset()
-    enc.append_value(v)?
+    enc.append_value(v, 0u64)?
     enc.finish_owned()?
 }
 
@@ -873,7 +895,7 @@ pub fn Encoder.encode_map(
     }
     enc.reset()
     defer enc.reset()
-    enc.append_map(m)?
+    enc.append_map(m, 0u64)?
     enc.finish_owned()?
 }
 
