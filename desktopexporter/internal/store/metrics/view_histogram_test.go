@@ -2204,3 +2204,409 @@ func TestHistogramContributionCumulativeReset(t *testing.T) {
 		})
 	}
 }
+
+func aggWireUint64(t *testing.T, raw any) uint64 {
+	t.Helper()
+	v, ok := raw.(float64)
+	require.True(t, ok, "aggregate count wire value must be a JSON number, got %T", raw)
+	require.Equal(t, math.Trunc(v), v, "aggregate count wire value must be an integer, got %v", v)
+	require.GreaterOrEqual(t, v, 0.0)
+	return uint64(v)
+}
+
+func sumWireBucketCounts(t *testing.T, raw any, decode func(*testing.T, any) uint64) uint64 {
+	t.Helper()
+	if raw == nil {
+		return 0
+	}
+	var total uint64
+	for _, entry := range raw.([]any) {
+		total += decode(t, entry)
+	}
+	return total
+}
+
+func TestExpHistogramCumulativeWideningZeroThreshold(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		points         []expHistTestDP
+		wantCount      uint64
+		wantSum        float64
+		wantZeroCount  uint64
+		wantZeroThresh float64
+		wantPosOffset  float64
+		wantPosCounts  []uint64
+		wantNegOffset  float64
+		wantNegCounts  []uint64
+	}{
+		{
+			name: "zero new observations avoids false reset",
+			points: []expHistTestDP{
+				{
+					timestamp: base.Add(10 * time.Second), scale: 0,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{5},
+					count: 5, sum: 7.5,
+				},
+				{
+					timestamp: base.Add(20 * time.Second), scale: 0,
+					zeroCount: 5, zeroThreshold: 2.0,
+					posOffset: 0, posCounts: nil,
+					count: 5, sum: 7.5,
+				},
+			},
+			wantCount:      0,
+			wantSum:        0,
+			wantZeroCount:  0,
+			wantZeroThresh: 2.0,
+			wantPosOffset:  0,
+			wantPosCounts:  []uint64{},
+			wantNegOffset:  0,
+			wantNegCounts:  []uint64{},
+		},
+		{
+			name: "new positive observations conserve mass",
+			points: []expHistTestDP{
+				{
+					timestamp: base.Add(10 * time.Second), scale: 0,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{5},
+					count: 5, sum: 7.5,
+				},
+				{
+					timestamp: base.Add(20 * time.Second), scale: 0,
+					zeroCount: 5, zeroThreshold: 2.0,
+					posOffset: 1, posCounts: []uint64{3},
+					count: 8, sum: 16.5,
+				},
+			},
+			wantCount:      3,
+			wantSum:        9.0,
+			wantZeroCount:  0,
+			wantZeroThresh: 2.0,
+			wantPosOffset:  1,
+			wantPosCounts:  []uint64{3},
+			wantNegOffset:  0,
+			wantNegCounts:  []uint64{},
+		},
+		{
+			name: "downscale and widened threshold fold positive and negative buckets before diff",
+			points: []expHistTestDP{
+				{
+					timestamp: base.Add(10 * time.Second), scale: 1,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{2, 3},
+					negOffset: 0, negCounts: []uint64{1, 2},
+					count: 8, sum: 2.0,
+				},
+				{
+					timestamp: base.Add(20 * time.Second), scale: 0,
+					zeroCount: 8, zeroThreshold: 2.0,
+					posOffset: 1, posCounts: []uint64{4},
+					negOffset: 1, negCounts: []uint64{1},
+					count: 13, sum: 11.0,
+				},
+			},
+			wantCount:      5,
+			wantSum:        9.0,
+			wantZeroCount:  0,
+			wantZeroThresh: 2.0,
+			wantPosOffset:  1,
+			wantPosCounts:  []uint64{4},
+			wantNegOffset:  1,
+			wantNegCounts:  []uint64{1},
+		},
+		{
+			name: "fine-scale sub-bucket fold before downscale avoids false reset",
+			points: []expHistTestDP{
+				{
+					timestamp: base.Add(10 * time.Second), scale: 1,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{2, 3},
+					count: 5, sum: 7.5,
+				},
+				{
+					timestamp: base.Add(20 * time.Second), scale: 0,
+					zeroCount: 2, zeroThreshold: 1.5,
+					posOffset: 0, posCounts: []uint64{3},
+					count: 5, sum: 7.5,
+				},
+			},
+			wantCount:      0,
+			wantSum:        0,
+			wantZeroCount:  0,
+			wantZeroThresh: 1.5,
+			wantPosOffset:  0,
+			wantPosCounts:  []uint64{0},
+			wantNegOffset:  0,
+			wantNegCounts:  []uint64{},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, ctx := storetest.New(t)
+			fixture := makeExpHistogramFixtureT("exp.widen", pmetric.AggregationTemporalityCumulative, tc.points)
+			require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+				return ingestMetrics(t, ctx, conn, fixture)
+			}))
+			metricID := findMetricRef(t, s, ctx, "exp.widen")
+
+			for _, target := range []int64{1, 100} {
+				raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+					return metrics.GetMetricView(ctx, db, metricID, store.TimeRange{},
+						target, nil, nil, 0, 0, 0, nil, "", nil, 0)
+				})
+				require.NoError(t, err)
+				var view map[string]any
+				require.NoError(t, json.Unmarshal(raw, &view))
+
+				dps := view["timeseries"].([]any)[0].(map[string]any)["datapoints"].([]any)
+				require.Len(t, dps, 1, "targetBuckets=%d", target)
+				agg := view["aggregate"].([]any)
+				require.Len(t, agg, 1, "targetBuckets=%d", target)
+
+				for _, label := range []string{"series", "aggregate"} {
+					got := dps[0].(map[string]any)
+					decodeUint := metricWireUint64
+					if label == "aggregate" {
+						got = agg[0].(map[string]any)
+						decodeUint = aggWireUint64
+					}
+					gotCount := decodeUint(t, got["count"])
+					gotZero := decodeUint(t, got["zeroCount"])
+					assert.Equal(t, tc.wantCount, gotCount, "%s target=%d count", label, target)
+					assert.InDelta(t, tc.wantSum, got["sum"], 1e-9, "%s target=%d sum", label, target)
+					assert.Equal(t, tc.wantZeroCount, gotZero, "%s target=%d zeroCount", label, target)
+					assert.Equal(t, tc.wantZeroThresh, got["zeroThreshold"], "%s target=%d zeroThreshold", label, target)
+					assert.Equal(t, tc.wantPosOffset, got["positiveBucketOffset"], "%s target=%d posOffset", label, target)
+					assert.Equal(t, tc.wantNegOffset, got["negativeBucketOffset"], "%s target=%d negOffset", label, target)
+
+					posRaw, _ := got["positiveBucketCounts"].([]any)
+					require.Len(t, posRaw, len(tc.wantPosCounts), "%s target=%d pos len", label, target)
+					for i, w := range tc.wantPosCounts {
+						assert.Equal(t, w, decodeUint(t, posRaw[i]))
+					}
+					negRaw, _ := got["negativeBucketCounts"].([]any)
+					require.Len(t, negRaw, len(tc.wantNegCounts), "%s target=%d neg len", label, target)
+					for i, w := range tc.wantNegCounts {
+						assert.Equal(t, w, decodeUint(t, negRaw[i]))
+					}
+					assert.Equal(t, gotCount, gotZero+sumWireBucketCounts(t, posRaw, decodeUint)+sumWireBucketCounts(t, negRaw, decodeUint),
+						"%s target=%d mass must be conserved", label, target)
+				}
+			}
+		})
+	}
+}
+
+func TestCumulativeHistogramResetIsAtomicAcrossFields(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("explicit bucket drop with higher total count resets atomically", func(t *testing.T) {
+		t.Parallel()
+		s, ctx := storetest.New(t)
+		fixture := makeHistogramFixtureT("atomic.explicit.bucket.drop", pmetric.AggregationTemporalityCumulative, []histTestDP{
+			{
+				timestamp: base.Add(10 * time.Second),
+				bounds:    []float64{10}, counts: []uint64{8, 0},
+				count: 8, sum: 12.0,
+			},
+			{
+				timestamp: base.Add(20 * time.Second),
+				bounds:    []float64{10}, counts: []uint64{2, 8},
+				count: 10, sum: 40.0,
+			},
+		})
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+			return ingestMetrics(t, ctx, conn, fixture)
+		}))
+		metricID := findMetricRef(t, s, ctx, "atomic.explicit.bucket.drop")
+
+		for _, target := range []int64{1, 100} {
+			raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+				return metrics.GetMetricView(ctx, db, metricID, store.TimeRange{},
+					target, nil, nil, 0, 0, 0, nil, "", nil, 0)
+			})
+			require.NoError(t, err)
+			var view map[string]any
+			require.NoError(t, json.Unmarshal(raw, &view))
+			dp := view["timeseries"].([]any)[0].(map[string]any)["datapoints"].([]any)[0].(map[string]any)
+			gotCount := metricWireUint64(t, dp["count"])
+			assert.Equal(t, uint64(10), gotCount, "target=%d count must reset atomically", target)
+			assert.InDelta(t, 40.0, dp["sum"], 1e-9, "target=%d sum must reset atomically", target)
+			buckets := dp["bucketCounts"].([]any)
+			require.Len(t, buckets, 2)
+			assert.Equal(t, uint64(2), metricWireUint64(t, buckets[0]))
+			assert.Equal(t, uint64(8), metricWireUint64(t, buckets[1]))
+			assert.Equal(t, gotCount, sumWireBucketCounts(t, buckets, metricWireUint64), "count must equal sum of buckets")
+		}
+	})
+
+	t.Run("exponential bucket or zero_count drop with higher total count resets atomically", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			points    []expHistTestDP
+			wantCount uint64
+			wantSum   float64
+			wantZero  uint64
+			wantPos   []uint64
+		}{
+			{
+				name: "positive bucket drop",
+				points: []expHistTestDP{
+					{timestamp: base.Add(10 * time.Second), scale: 0, zeroCount: 0, posCounts: []uint64{8, 0}, count: 8, sum: 12.0},
+					{timestamp: base.Add(20 * time.Second), scale: 0, zeroCount: 0, posCounts: []uint64{2, 8}, count: 10, sum: 40.0},
+				},
+				wantCount: 10, wantSum: 40.0, wantZero: 0, wantPos: []uint64{2, 8},
+			},
+			{
+				name: "zero_count drop",
+				points: []expHistTestDP{
+					{timestamp: base.Add(10 * time.Second), scale: 0, zeroCount: 4, posCounts: []uint64{4}, count: 8, sum: 6.0},
+					{timestamp: base.Add(20 * time.Second), scale: 0, zeroCount: 1, posCounts: []uint64{9}, count: 10, sum: 18.0},
+				},
+				wantCount: 10, wantSum: 18.0, wantZero: 1, wantPos: []uint64{9},
+			},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				s, ctx := storetest.New(t)
+				fixture := makeExpHistogramFixtureT("atomic.exp.drop", pmetric.AggregationTemporalityCumulative, tc.points)
+				require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+					return ingestMetrics(t, ctx, conn, fixture)
+				}))
+				metricID := findMetricRef(t, s, ctx, "atomic.exp.drop")
+
+				raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+					return metrics.GetMetricView(ctx, db, metricID, store.TimeRange{},
+						1, nil, nil, 0, 0, 0, nil, "", nil, 0)
+				})
+				require.NoError(t, err)
+				var view map[string]any
+				require.NoError(t, json.Unmarshal(raw, &view))
+				dp := view["timeseries"].([]any)[0].(map[string]any)["datapoints"].([]any)[0].(map[string]any)
+				gotCount := metricWireUint64(t, dp["count"])
+				gotZero := metricWireUint64(t, dp["zeroCount"])
+				assert.Equal(t, tc.wantCount, gotCount)
+				assert.InDelta(t, tc.wantSum, dp["sum"], 1e-9)
+				assert.Equal(t, tc.wantZero, gotZero)
+				posRaw := dp["positiveBucketCounts"].([]any)
+				require.Len(t, posRaw, len(tc.wantPos))
+				for i, w := range tc.wantPos {
+					assert.Equal(t, w, metricWireUint64(t, posRaw[i]))
+				}
+				assert.Equal(t, gotCount, gotZero+sumWireBucketCounts(t, posRaw, metricWireUint64))
+			})
+		}
+	})
+
+	t.Run("start_time advance resets explicit and exponential histograms atomically", func(t *testing.T) {
+		t.Parallel()
+		for _, exponential := range []bool{false, true} {
+			name := "explicit"
+			if exponential {
+				name = "exponential"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				s, ctx := storetest.New(t)
+				md := pmetric.NewMetrics()
+				rm := md.ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "restart-svc")
+				m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				m.SetName("atomic.start.reset")
+
+				start1 := pcommon.Timestamp(base.UnixNano())
+				start2 := pcommon.Timestamp(base.Add(30 * time.Second).UnixNano())
+				ts1 := pcommon.Timestamp(base.Add(10 * time.Second).UnixNano())
+				ts2 := pcommon.Timestamp(base.Add(40 * time.Second).UnixNano())
+
+				if exponential {
+					eh := m.SetEmptyExponentialHistogram()
+					eh.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+					p1 := eh.DataPoints().AppendEmpty()
+					p1.SetStartTimestamp(start1)
+					p1.SetTimestamp(ts1)
+					p1.SetScale(0)
+					p1.SetZeroCount(1)
+					p1.Positive().SetOffset(0)
+					p1.Positive().BucketCounts().FromRaw([]uint64{2, 3})
+					p1.SetCount(6)
+					p1.SetSum(10.0)
+
+					p2 := eh.DataPoints().AppendEmpty()
+					p2.SetStartTimestamp(start2)
+					p2.SetTimestamp(ts2)
+					p2.SetScale(0)
+					p2.SetZeroCount(2)
+					p2.Positive().SetOffset(0)
+					p2.Positive().BucketCounts().FromRaw([]uint64{4, 5})
+					p2.SetCount(11)
+					p2.SetSum(25.0)
+				} else {
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+					p1 := h.DataPoints().AppendEmpty()
+					p1.SetStartTimestamp(start1)
+					p1.SetTimestamp(ts1)
+					p1.ExplicitBounds().FromRaw([]float64{10})
+					p1.BucketCounts().FromRaw([]uint64{2, 3})
+					p1.SetCount(5)
+					p1.SetSum(10.0)
+
+					p2 := h.DataPoints().AppendEmpty()
+					p2.SetStartTimestamp(start2)
+					p2.SetTimestamp(ts2)
+					p2.ExplicitBounds().FromRaw([]float64{10})
+					p2.BucketCounts().FromRaw([]uint64{4, 5})
+					p2.SetCount(9)
+					p2.SetSum(22.0)
+				}
+
+				require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+					return ingestMetrics(t, ctx, conn, md)
+				}))
+				metricID := findMetricRef(t, s, ctx, "atomic.start.reset")
+
+				raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+					return metrics.GetMetricView(ctx, db, metricID, store.TimeRange{},
+						1, nil, nil, 0, 0, 0, nil, "", nil, 0)
+				})
+				require.NoError(t, err)
+				var view map[string]any
+				require.NoError(t, json.Unmarshal(raw, &view))
+				dp := view["timeseries"].([]any)[0].(map[string]any)["datapoints"].([]any)[0].(map[string]any)
+				gotCount := metricWireUint64(t, dp["count"])
+				if exponential {
+					gotZero := metricWireUint64(t, dp["zeroCount"])
+					assert.Equal(t, uint64(11), gotCount)
+					assert.InDelta(t, 25.0, dp["sum"], 1e-9)
+					assert.Equal(t, uint64(2), gotZero)
+					posRaw := dp["positiveBucketCounts"].([]any)
+					require.Len(t, posRaw, 2)
+					assert.Equal(t, uint64(4), metricWireUint64(t, posRaw[0]))
+					assert.Equal(t, uint64(5), metricWireUint64(t, posRaw[1]))
+					assert.Equal(t, gotCount, gotZero+sumWireBucketCounts(t, posRaw, metricWireUint64))
+				} else {
+					assert.Equal(t, uint64(9), gotCount)
+					assert.InDelta(t, 22.0, dp["sum"], 1e-9)
+					buckets := dp["bucketCounts"].([]any)
+					require.Len(t, buckets, 2)
+					assert.Equal(t, uint64(4), metricWireUint64(t, buckets[0]))
+					assert.Equal(t, uint64(5), metricWireUint64(t, buckets[1]))
+					assert.Equal(t, gotCount, sumWireBucketCounts(t, buckets, metricWireUint64))
+				}
+			})
+		}
+	})
+}

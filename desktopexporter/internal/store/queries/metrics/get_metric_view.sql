@@ -735,22 +735,52 @@
 {{- else}}
 		hist_scaled as (
 			select b.*,
-				-- Cumulative series share one scale because differences cross buckets;
-				-- Delta series align within each bucket.
+				-- Cumulative series share one scale and zero threshold because
+				-- differences cross buckets; Delta series align within each bucket.
 				case when b.aggregation_temporality = 2
 					then min(b.scale) over (partition by b.series_id)
 					else min(b.scale) over (partition by b.series_id, b.bucket_start)
-				end as target_scale
+				end as target_scale,
+				case when b.aggregation_temporality = 2
+					then max(case when isfinite(b.zero_threshold) then b.zero_threshold end)
+						over (partition by b.series_id)
+					else b.zero_threshold
+				end as target_zero_threshold
 			from bucketed_dps b
 			where (select kind from reduction_kind) = 'merge'
 		),
-		hist_downscaled as (
+		-- Fold Cumulative series to their shared zero threshold at each point's
+		-- own scale before downscaling so a widened threshold folds sub-buckets
+		-- into zero_count instead of merging them into a coarser bucket and
+		-- producing a negative bucket delta.
+		hist_pre_folds as (
 			select h.*,
-				downscale_exp_buckets(h.positive_bucket_counts, h.positive_bucket_offset,
-					h.scale - h.target_scale) as pos_d,
-				downscale_exp_buckets(h.negative_bucket_counts, h.negative_bucket_offset,
-					h.scale - h.target_scale) as neg_d
+				case when h.aggregation_temporality = 2
+					then zero_fold(h.positive_bucket_counts, h.positive_bucket_offset,
+						h.target_zero_threshold, h.scale)
+					else {'counts': h.positive_bucket_counts, 'offset': h.positive_bucket_offset::bigint, 'folded': 0::hugeint}
+				end as pos_pf,
+				case when h.aggregation_temporality = 2
+					then zero_fold(h.negative_bucket_counts, h.negative_bucket_offset,
+						h.target_zero_threshold, h.scale)
+					else {'counts': h.negative_bucket_counts, 'offset': h.negative_bucket_offset::bigint, 'folded': 0::hugeint}
+				end as neg_pf
 			from hist_scaled h
+		),
+		hist_downscaled as (
+			select f.* exclude (
+					pos_pf, neg_pf, zero_count, zero_threshold, target_zero_threshold
+				),
+				f.zero_count::hugeint + f.pos_pf.folded + f.neg_pf.folded as zero_count,
+				case when f.aggregation_temporality = 2
+					then coalesce(f.target_zero_threshold, f.zero_threshold)
+					else f.zero_threshold
+				end as zero_threshold,
+				downscale_exp_buckets(f.pos_pf.counts, f.pos_pf.offset,
+					f.scale - f.target_scale) as pos_d,
+				downscale_exp_buckets(f.neg_pf.counts, f.neg_pf.offset,
+					f.scale - f.target_scale) as neg_d
+			from hist_pre_folds f
 		),
 		-- Empty arrays do not influence alignment offsets.
 		hist_aligned as (
@@ -786,6 +816,7 @@
 		-- Previous cumulative reading for interval activity.
 		hist_lagged as (
 			select p.*,
+				lag(p.start_time) over w as prev_start_time,
 				lag(p.count) over w as prev_count,
 				lag(p.sum) over w as prev_sum,
 				lag(p.zero_count) over w as prev_zero_count,
@@ -795,38 +826,51 @@
 			from hist_padded p
 			window w as (partition by p.series_id order by p.timestamp, p.id)
 		),
-		-- Convert Cumulative readings to interval activity. A reset uses the later
-		-- row for every field; the first reading has no interval and is dropped.
-		hist_activity as (
-			select l.* exclude (
-					count, sum, zero_count, bucket_counts, pos_p, neg_p,
-					prev_count, prev_sum, prev_zero_count,
-					prev_bucket_counts, prev_pos_p, prev_neg_p
-				),
-				case when l.aggregation_temporality <> 2 then l.count
-					when l.count < l.prev_count then l.count
-					else l.count - l.prev_count end as count,
-				case when l.aggregation_temporality <> 2 then l.sum
-					when l.count < l.prev_count then l.sum
-					else l.sum - l.prev_sum end as sum,
-				case when l.aggregation_temporality <> 2 then l.zero_count
-					when l.count < l.prev_count then l.zero_count
-					else l.zero_count - l.prev_zero_count end as zero_count,
-				case when l.aggregation_temporality <> 2 then l.bucket_counts
-					else coalesce(
-						diff_bucket_vectors(l.bucket_counts, l.prev_bucket_counts),
-						l.bucket_counts) end as bucket_counts,
-				case when l.aggregation_temporality <> 2 then l.pos_p
-					else coalesce(
-						diff_bucket_vectors(l.pos_p, l.prev_pos_p),
-						l.pos_p) end as pos_p,
-				case when l.aggregation_temporality <> 2 then l.neg_p
-					else coalesce(
-						diff_bucket_vectors(l.neg_p, l.prev_neg_p),
-						l.neg_p) end as neg_p
+		-- Compute bucket diffs once per row so reset detection and activity
+		-- projection agree atomically across count, sum, zero_count, and buckets.
+		hist_diffed as (
+			select l.*,
+				diff_bucket_vectors(l.bucket_counts, l.prev_bucket_counts) as diff_bucket_counts,
+				diff_bucket_vectors(l.pos_p, l.prev_pos_p) as diff_pos_p,
+				diff_bucket_vectors(l.neg_p, l.prev_neg_p) as diff_neg_p
 			from hist_lagged l
 			where l.aggregation_temporality <> 2
 			   or l.prev_count is not null
+		),
+		hist_reset_flags as (
+			select d.*,
+				coalesce(d.aggregation_temporality = 2 and (
+					coalesce(d.prev_start_time > 0 and d.start_time > d.prev_start_time, false)
+					or coalesce(d.count < d.prev_count, false)
+					or coalesce(d.zero_count < d.prev_zero_count, false)
+					or (d.bucket_counts is not null and d.diff_bucket_counts is null)
+					or (d.pos_p is not null and d.diff_pos_p is null)
+					or (d.neg_p is not null and d.diff_neg_p is null)
+				), false) as is_hist_reset
+			from hist_diffed d
+		),
+		-- Convert Cumulative readings to interval activity. A reset uses the later
+		-- row atomically for every field; the first reading has no interval and is dropped.
+		hist_activity as (
+			select l.* exclude (
+					count, sum, zero_count, bucket_counts, pos_p, neg_p,
+					prev_start_time, prev_count, prev_sum, prev_zero_count,
+					prev_bucket_counts, prev_pos_p, prev_neg_p,
+					diff_bucket_counts, diff_pos_p, diff_neg_p, is_hist_reset
+				),
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.count
+					else l.count - l.prev_count end as count,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.sum
+					else l.sum - l.prev_sum end as sum,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.zero_count
+					else l.zero_count - l.prev_zero_count end as zero_count,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.bucket_counts::hugeint[]
+					else l.diff_bucket_counts end as bucket_counts,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.pos_p
+					else l.diff_pos_p end as pos_p,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.neg_p
+					else l.diff_neg_p end as neg_p
+			from hist_reset_flags l
 		),
 {{- end}}
 
