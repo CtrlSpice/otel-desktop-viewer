@@ -35,7 +35,7 @@ priv fn stage_logs_into(
         let .Some(rl) = logs.resource_logs_at(ri) else { continue }
         let res = rl.resource()
         let res_schema = rl.schema_url().to_owned()
-        let svc_name = searchindex.service_name(res.attributes())
+        let svc_name = searchindex.service_name_with_key(res.attributes(), ctx_stager.sip_key)
         let res_interned: Option<(u32, ids.EntityUuid)> = .None
 
         for si in 0..rl.scope_logs_len() {
@@ -129,11 +129,51 @@ priv fn stage_logs_into(
     accepted
 }
 
+priv fn append_staged_log_row(
+    app: duckdb_sys.Appender
+    lr: view StagedLog
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    app.begin_row() catch { e => fail map_db_err(e) }
+    app.append_str(lr.id_str) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.timestamp) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.observed_timestamp) catch { e => fail map_db_err(e) }
+    match lr.trace_uuid {
+        .Some(tid) => app.append_str(tid) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    match lr.span_id {
+        .Some(sid) => app.append_u64(sid) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    app.append_str(lr.severity_text) catch { e => fail map_db_err(e) }
+    app.append_i32(lr.severity_number) catch { e => fail map_db_err(e) }
+    app.append_blob(lr.body_blob.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.res_local_id) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.sc_local_id) catch { e => fail map_db_err(e) }
+    app.append_blob(lr.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.dropped_attrs) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.flags) catch { e => fail map_db_err(e) }
+    app.append_str(lr.event_name) catch { e => fail map_db_err(e) }
+    app.append_str(lr.service_name) catch { e => fail map_db_err(e) }
+    app.end_row() catch { e => fail map_db_err(e) }
+}
+
+priv fn insert_staged_logs_sql(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(
+        conn
+        "insert into logs select l.id::uuid, l.timestamp, l.observed_timestamp, l.trace_id::uuid, l.span_id, l.severity_text, l.severity_number, variant_bytes_to_variant(l.body), {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(l.attributes), l.dropped_attrs, l.flags, l.event_name, l.service_name from stage_logs l join stage_resources r on r.local_id = l.res_local_id join stage_scopes sc on sc.local_id = l.sc_local_id"
+    )?
+}
+
 priv fn flush_staged_logs(
     conn: duckdb_sys.Connection
     logs_buf: Vec<StagedLog>
     precreated_temps: bool
+    mut touched: u32
 ) needs { duckdb_sys.DuckDb } fails { Error } {
+    touched = touched | TEMP_STAGE_LOGS
     clear_or_create_temp(
         conn
         precreated_temps
@@ -144,29 +184,7 @@ priv fn flush_staged_logs(
     let fill = try {
         for i in 0..logs_buf.len() {
             let lr: view StagedLog = logs_buf.items.get(i)
-            app.begin_row() catch { e => fail map_db_err(e) }
-            app.append_str(lr.id_str) catch { e => fail map_db_err(e) }
-            app.append_u64(lr.timestamp) catch { e => fail map_db_err(e) }
-            app.append_u64(lr.observed_timestamp) catch { e => fail map_db_err(e) }
-            match lr.trace_uuid {
-                .Some(tid) => app.append_str(tid) catch { e => fail map_db_err(e) }
-                .None => app.append_null() catch { e => fail map_db_err(e) }
-            }
-            match lr.span_id {
-                .Some(sid) => app.append_u64(sid) catch { e => fail map_db_err(e) }
-                .None => app.append_null() catch { e => fail map_db_err(e) }
-            }
-            app.append_str(lr.severity_text) catch { e => fail map_db_err(e) }
-            app.append_i32(lr.severity_number) catch { e => fail map_db_err(e) }
-            app.append_blob(lr.body_blob.view_of()) catch { e => fail map_db_err(e) }
-            app.append_u32(lr.res_local_id) catch { e => fail map_db_err(e) }
-            app.append_u32(lr.sc_local_id) catch { e => fail map_db_err(e) }
-            app.append_blob(lr.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-            app.append_u32(lr.dropped_attrs) catch { e => fail map_db_err(e) }
-            app.append_u32(lr.flags) catch { e => fail map_db_err(e) }
-            app.append_str(lr.event_name) catch { e => fail map_db_err(e) }
-            app.append_str(lr.service_name) catch { e => fail map_db_err(e) }
-            app.end_row() catch { e => fail map_db_err(e) }
+            append_staged_log_row(app, lr)?
         }
     }
     match fill {
@@ -176,10 +194,7 @@ priv fn flush_staged_logs(
         }
         .Ok(_) => app_close(move app)?
     }
-    conn_exec(
-        conn
-        "insert into logs select l.id::uuid, l.timestamp, l.observed_timestamp, l.trace_id::uuid, l.span_id, l.severity_text, l.severity_number, variant_bytes_to_variant(l.body), {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(l.attributes), l.dropped_attrs, l.flags, l.event_name, l.service_name from stage_logs l join stage_resources r on r.local_id = l.res_local_id join stage_scopes sc on sc.local_id = l.sc_local_id"
-    )?
+    insert_staged_logs_sql(conn)?
 }
 
 priv fn write_logs_inner(
@@ -188,12 +203,14 @@ priv fn write_logs_inner(
 ) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
     let search_plan_ns: u64 = 0
+    let touched: u32 = 0u32
 
-    let ctx_stager = make_context_stager()
-    let enc = variant.Encoder.new()
-    let vbuf = variant.EncodedVariantBuf.new()
     let ugen = make_uuid_gen()
-    let plan_builder = searchindex.PlanBuilder.new(true)
+    let sip_key = next_sip_key(mut ugen)?
+    let ctx_stager = make_context_stager(sip_key)
+    let enc = variant.Encoder.with_sip_key(sip_key)
+    let vbuf = variant.EncodedVariantBuf.new()
+    let plan_builder = searchindex.PlanBuilder.with_options(true, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
     let logs_buf: Vec<StagedLog> = []
     let accepted = stage_logs_into(
@@ -211,8 +228,8 @@ priv fn write_logs_inner(
     let t_write_start = std.perf.now_ns()
     if accepted > 0 {
         let write_res = try {
-            flush_context_tables(ctx_stager, conn, false)?
-            flush_staged_logs(conn, logs_buf, false)?
+            flush_context_tables(ctx_stager, conn, false, mut touched)?
+            flush_staged_logs(conn, logs_buf, false, mut touched)?
         }
         match write_res {
             .Err(e) => fail e

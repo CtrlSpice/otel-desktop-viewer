@@ -26,6 +26,16 @@ priv const NESTED_PREVIEW_LIMIT: u64 = 200
 priv const KEY_PREVIEW_LIMIT: u64 = 32
 priv const BYTES_PREVIEW_RAW_LIMIT: u64 = 36
 
+priv const NO_PARENT_PATH: u32 = 0xFFFF_FFFFu32
+priv const NO_PATH_ROW: u32 = 0xFFFF_FFFFu32
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x51u8, 0x7cu8, 0xc1u8, 0xb7u8, 0x27u8, 0x22u8, 0x0au8, 0x95u8,
+        0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8,
+    ])
+}
+
 // --- Pure byte/string/numeric formatting helpers ---
 
 priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
@@ -411,16 +421,16 @@ pub fn canonical_double(v: f64) -> f64 {
 }
 
 // Returns sorted last-value-wins indices for a RedactedMap, matching Go sort.Strings + LastValues.
-priv fn sorted_unique_map_indices(m: redaction.RedactedMap) -> Vec<u64> {
+priv fn sorted_unique_map_indices(m: redaction.RedactedMap, sip_key: std.crypto.SipKey) -> Vec<u64> {
     let n: u64 = m.len()
     if n == 0 {
         return []
     }
-    let last_pos: Map<str, u64> = Map.new<str, u64>()
+    let last_pos: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(sip_key, n)
     let order_keys: Vec<str> = Vec.with_capacity<str>(n)
     for i in 0..n {
         let k: view str = m.key_at(i)
-        if !last_pos.contains(k) {
+        if !last_pos.contains_str(k) {
             order_keys.push(k.to_owned())
         }
         last_pos.insert(k.to_owned(), i)
@@ -429,14 +439,23 @@ priv fn sorted_unique_map_indices(m: redaction.RedactedMap) -> Vec<u64> {
     let indices: Vec<u64> = Vec.with_capacity<u64>(order_keys.len())
     for i in 0..order_keys.len() {
         let k: view str = order_keys.items.get(i)
-        if last_pos.lookup(k) is .Some(idx) {
+        if last_pos.get_cloned_str(k) is .Some(idx) {
             indices.push(idx)
         }
     }
     indices
 }
 
-priv fn push_canonical_value_json(mut out: str, v: redaction.RedactedValue) {
+priv fn push_canonical_value_json_at(
+    mut out: str,
+    v: redaction.RedactedValue,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        out.push("{\"kind\":\"empty\",\"value\":null}")
+        return
+    }
     match v.kind() {
         redaction.ValueKind.Empty => {
             out.push("{\"kind\":\"empty\",\"value\":null}")
@@ -492,33 +511,37 @@ priv fn push_canonical_value_json(mut out: str, v: redaction.RedactedValue) {
         }
         redaction.ValueKind.Array => {
             out.push("{\"kind\":\"array\",\"value\":[")
-            let count: u64 = v.array_len()
-            for i in 0..count {
-                if i > 0 {
-                    out.push(",")
-                }
-                if v.array_at(i) is .Some(item) {
-                    push_canonical_value_json(mut out, item)
-                } else {
-                    out.push("{\"kind\":\"empty\",\"value\":null}")
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if i > 0 {
+                        out.push(",")
+                    }
+                    if v.array_at(i) is .Some(item) {
+                        push_canonical_value_json_at(mut out, item, depth + 1u64, sip_key)
+                    } else {
+                        out.push("{\"kind\":\"empty\",\"value\":null}")
+                    }
                 }
             }
             out.push("]}")
         }
         redaction.ValueKind.Map => {
             out.push("{\"kind\":\"map\",\"value\":[")
-            if v.as_map() is .Some(m) {
-                let indices: Vec<u64> = sorted_unique_map_indices(m)
-                for i in 0..indices.len() {
-                    if i > 0 {
-                        out.push(",")
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        if i > 0 {
+                            out.push(",")
+                        }
+                        let idx: u64 = indices.items.get(i)
+                        out.push("{\"key\":")
+                        push_go_json_str(mut out, m.key_at(idx))
+                        out.push(",\"value\":")
+                        push_canonical_value_json_at(mut out, m.value_at(idx), depth + 1u64, sip_key)
+                        out.push("}")
                     }
-                    let idx: u64 = indices.items.get(i)
-                    out.push("{\"key\":")
-                    push_go_json_str(mut out, m.key_at(idx))
-                    out.push(",\"value\":")
-                    push_canonical_value_json(mut out, m.value_at(idx))
-                    out.push("}")
                 }
             }
             out.push("]}")
@@ -529,12 +552,20 @@ priv fn push_canonical_value_json(mut out: str, v: redaction.RedactedValue) {
 // Byte-for-byte match to Go util.EncodeValue.
 pub fn encode_canonical_value_json(v: redaction.RedactedValue) -> str {
     let out: str = ""
-    push_canonical_value_json(mut out, v)
+    push_canonical_value_json_at(mut out, v, 0u64, default_sip_key())
     out
 }
 
 // Matches Go pcommon.Value.AsString() with deterministic sorted map keys.
-priv fn push_value_as_string(mut out: str, v: redaction.RedactedValue) {
+priv fn push_value_as_string_at(
+    mut out: str,
+    v: redaction.RedactedValue,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return
+    }
     match v.kind() {
         redaction.ValueKind.Empty => {}
         redaction.ValueKind.Str => {
@@ -570,31 +601,35 @@ priv fn push_value_as_string(mut out: str, v: redaction.RedactedValue) {
         }
         redaction.ValueKind.Array => {
             out.push("[")
-            let count: u64 = v.array_len()
-            for i in 0..count {
-                if i > 0 {
-                    out.push(",")
-                }
-                if v.array_at(i) is .Some(item) {
-                    push_value_as_json_raw(mut out, item)
-                } else {
-                    out.push("null")
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if i > 0 {
+                        out.push(",")
+                    }
+                    if v.array_at(i) is .Some(item) {
+                        push_value_as_json_raw_at(mut out, item, depth + 1u64, sip_key)
+                    } else {
+                        out.push("null")
+                    }
                 }
             }
             out.push("]")
         }
         redaction.ValueKind.Map => {
             out.push("{")
-            if v.as_map() is .Some(m) {
-                let indices: Vec<u64> = sorted_unique_map_indices(m)
-                for i in 0..indices.len() {
-                    if i > 0 {
-                        out.push(",")
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        if i > 0 {
+                            out.push(",")
+                        }
+                        let idx: u64 = indices.items.get(i)
+                        push_go_json_str_no_html(mut out, m.key_at(idx))
+                        out.push(":")
+                        push_value_as_json_raw_at(mut out, m.value_at(idx), depth + 1u64, sip_key)
                     }
-                    let idx: u64 = indices.items.get(i)
-                    push_go_json_str_no_html(mut out, m.key_at(idx))
-                    out.push(":")
-                    push_value_as_json_raw(mut out, m.value_at(idx))
                 }
             }
             out.push("}")
@@ -602,7 +637,16 @@ priv fn push_value_as_string(mut out: str, v: redaction.RedactedValue) {
     }
 }
 
-priv fn push_value_as_json_raw(mut out: str, v: redaction.RedactedValue) {
+priv fn push_value_as_json_raw_at(
+    mut out: str,
+    v: redaction.RedactedValue,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        out.push("null")
+        return
+    }
     match v.kind() {
         redaction.ValueKind.Empty => out.push("null")
         redaction.ValueKind.Str => {
@@ -651,14 +695,14 @@ priv fn push_value_as_json_raw(mut out: str, v: redaction.RedactedValue) {
             }
             out.push("\"")
         }
-        redaction.ValueKind.Array => push_value_as_string(mut out, v)
-        redaction.ValueKind.Map => push_value_as_string(mut out, v)
+        redaction.ValueKind.Array => push_value_as_string_at(mut out, v, depth, sip_key)
+        redaction.ValueKind.Map => push_value_as_string_at(mut out, v, depth, sip_key)
     }
 }
 
 pub fn value_as_string(v: redaction.RedactedValue) -> str {
     let out: str = ""
-    push_value_as_string(mut out, v)
+    push_value_as_string_at(mut out, v, 0u64, default_sip_key())
     out
 }
 
@@ -691,20 +735,26 @@ pub fn attribute_id(key: str, val: redaction.RedactedValue) -> ids.EntityUuid {
 }
 
 // Matches Go ingest.AttributeIdentities: last-value-wins per key, sorted ascending.
-pub fn attribute_identities(m: redaction.RedactedMap) -> Vec<ids.EntityUuid> {
-    let indices: Vec<u64> = sorted_unique_map_indices(m)
+pub fn attribute_identities_with_key(m: redaction.RedactedMap, sip_key: std.crypto.SipKey) -> Vec<ids.EntityUuid> {
+    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
     let out: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(indices.len())
     for i in 0..indices.len() {
         let idx: u64 = indices.items.get(i)
-        out.push(attribute_id(m.key_at(idx), m.value_at(idx)))
+        let encoded: str = ""
+        push_canonical_value_json_at(mut encoded, m.value_at(idx), 0u64, sip_key)
+        out.push(ids.hash_decimal_len_uuid([m.key_at(idx).to_owned(), move encoded]))
     }
     out.sort()
     out
 }
 
+pub fn attribute_identities(m: redaction.RedactedMap) -> Vec<ids.EntityUuid> {
+    attribute_identities_with_key(m, default_sip_key())
+}
+
 // Matches Go nested/metrics.go attribute_key: sorted hyphenated UUIDs joined by ",".
-pub fn attribute_key_str(m: redaction.RedactedMap) -> str {
-    let list: Vec<ids.EntityUuid> = attribute_identities(m)
+pub fn attribute_key_str_with_key(m: redaction.RedactedMap, sip_key: std.crypto.SipKey) -> str {
+    let list: Vec<ids.EntityUuid> = attribute_identities_with_key(m, sip_key)
     let out: str = ""
     for i in 0..list.len() {
         if i > 0 {
@@ -716,10 +766,18 @@ pub fn attribute_key_str(m: redaction.RedactedMap) -> str {
     out
 }
 
+pub fn attribute_key_str(m: redaction.RedactedMap) -> str {
+    attribute_key_str_with_key(m, default_sip_key())
+}
+
 // Matches Go ingest.ResourcePayloadID.
-pub fn resource_payload_id(attrs: redaction.RedactedMap, dropped: u32) -> ids.EntityUuid {
-    let list: Vec<ids.EntityUuid> = attribute_identities(attrs)
+pub fn resource_payload_id_with_key(attrs: redaction.RedactedMap, dropped: u32, sip_key: std.crypto.SipKey) -> ids.EntityUuid {
+    let list: Vec<ids.EntityUuid> = attribute_identities_with_key(attrs, sip_key)
     ids.hash_decimal_len_uuid([uuids_comma_hex(list), u32_decimal(dropped)])
+}
+
+pub fn resource_payload_id(attrs: redaction.RedactedMap, dropped: u32) -> ids.EntityUuid {
+    resource_payload_id_with_key(attrs, dropped, default_sip_key())
 }
 
 // Matches Go ingest.ResourceID.
@@ -728,14 +786,15 @@ pub fn resource_id(payload_id: ids.EntityUuid, schema_url: str) -> ids.EntityUui
 }
 
 // Matches Go ingest.ScopeID.
-pub fn scope_id(
+pub fn scope_id_with_key(
     name: str,
     version: str,
     schema_url: str,
     attrs: redaction.RedactedMap,
     dropped: u32,
+    sip_key: std.crypto.SipKey,
 ) -> ids.EntityUuid {
-    let list: Vec<ids.EntityUuid> = attribute_identities(attrs)
+    let list: Vec<ids.EntityUuid> = attribute_identities_with_key(attrs, sip_key)
     ids.hash_decimal_len_uuid([
         name.clone(),
         version.clone(),
@@ -743,6 +802,16 @@ pub fn scope_id(
         uuids_comma_hex(list),
         u32_decimal(dropped),
     ])
+}
+
+pub fn scope_id(
+    name: str,
+    version: str,
+    schema_url: str,
+    attrs: redaction.RedactedMap,
+    dropped: u32,
+) -> ids.EntityUuid {
+    scope_id_with_key(name, version, schema_url, attrs, dropped, default_sip_key())
 }
 
 // Matches Go nested.MetricIdentity.
@@ -778,15 +847,21 @@ pub fn series_id(m_id: ids.EntityUuid, attr_key: str) -> ids.EntityUuid {
 }
 
 // Matches Go util.LastValue(attrs, "service.name").AsString(), returning "" when absent.
-pub fn service_name(attrs: redaction.RedactedMap) -> str {
+pub fn service_name_with_key(attrs: redaction.RedactedMap, sip_key: std.crypto.SipKey) -> str {
     let i: u64 = attrs.len()
     while i > 0 {
         i -= 1
         if attrs.key_at(i) == "service.name" {
-            return value_as_string(attrs.value_at(i))
+            let out: str = ""
+            push_value_as_string_at(mut out, attrs.value_at(i), 0u64, sip_key)
+            return out
         }
     }
     ""
+}
+
+pub fn service_name(attrs: redaction.RedactedMap) -> str {
+    service_name_with_key(attrs, default_sip_key())
 }
 
 // --- Part B: Exact #786 Tokenizer (texttokens/tokens.go) ---
@@ -818,12 +893,17 @@ priv fn cap_token_bytes(s: str, start: u64, end: u64) -> str {
     s[start..cut].clone()
 }
 
-priv fn push_unique_token(tok: str, mut seen: Set<str>, mut out: Vec<str>) {
-    if tok.is_empty() {
+priv fn push_unique_token_secure(
+    tok: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if tok.is_empty() || out.len() >= max_tokens {
         return
     }
-    if !seen.contains(tok) {
-        seen.insert(tok.clone())
+    if !seen.contains_str(tok) {
+        seen.insert(tok.clone(), 1u8)
         out.push(tok.clone())
     }
 }
@@ -834,12 +914,20 @@ priv struct WordSpan {
     end: u64
 }
 
-priv fn extract_tokens_lower_ascii_into(s: str, mut seen: Set<str>, mut out: Vec<str>) {
+priv fn extract_tokens_lower_ascii_capped(
+    s: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if out.len() >= max_tokens {
+        return
+    }
     let b: [u8] = s
     let n: u64 = b.len
     let mixed: Vec<WordSpan> = []
     let i: u64 = 0
-    while i < n {
+    while i < n && out.len() < max_tokens {
         while i < n && ascii_class_of(b[i]) == CLS_DELIM {
             i += 1
         }
@@ -863,15 +951,18 @@ priv fn extract_tokens_lower_ascii_into(s: str, mut seen: Set<str>, mut out: Vec
         }
         let end: u64 = i
         let tok_end: u64 = if end - start > MAX_TOKEN_BYTES { start + MAX_TOKEN_BYTES } else { end }
-        push_unique_token(s[start..tok_end].clone(), mut seen, mut out)
-        if has_sep && has_plain {
+        push_unique_token_secure(s[start..tok_end].clone(), max_tokens, mut seen, mut out)
+        if has_sep && has_plain && out.len() < max_tokens {
             mixed.push(WordSpan { start, end })
         }
     }
     for m in 0..mixed.len() {
+        if out.len() >= max_tokens {
+            break
+        }
         let sp: WordSpan = mixed.items.get(m)
         let j: u64 = sp.start
-        while j < sp.end {
+        while j < sp.end && out.len() < max_tokens {
             while j < sp.end && ascii_class_of(b[j]) != CLS_PLAIN {
                 j += 1
             }
@@ -883,17 +974,25 @@ priv fn extract_tokens_lower_ascii_into(s: str, mut seen: Set<str>, mut out: Vec
                 j += 1
             }
             let p_end: u64 = if j - p_start > MAX_TOKEN_BYTES { p_start + MAX_TOKEN_BYTES } else { j }
-            push_unique_token(s[p_start..p_end].clone(), mut seen, mut out)
+            push_unique_token_secure(s[p_start..p_end].clone(), max_tokens, mut seen, mut out)
         }
     }
 }
 
-priv fn extract_tokens_utf8_into(lower: str, mut seen: Set<str>, mut out: Vec<str>) {
+priv fn extract_tokens_utf8_capped(
+    lower: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if out.len() >= max_tokens {
+        return
+    }
     let b: [u8] = lower
     let n: u64 = b.len
     let mixed: Vec<WordSpan> = []
     let i: u64 = 0
-    while i < n {
+    while i < n && out.len() < max_tokens {
         while i < n {
             let c: u8 = b[i]
             if c < 0x80 {
@@ -938,15 +1037,18 @@ priv fn extract_tokens_utf8_into(lower: str, mut seen: Set<str>, mut out: Vec<st
             i += dec.len
         }
         let end: u64 = i
-        push_unique_token(cap_token_bytes(lower, start, end), mut seen, mut out)
-        if has_sep && has_plain {
+        push_unique_token_secure(cap_token_bytes(lower, start, end), max_tokens, mut seen, mut out)
+        if has_sep && has_plain && out.len() < max_tokens {
             mixed.push(WordSpan { start, end })
         }
     }
     for m in 0..mixed.len() {
+        if out.len() >= max_tokens {
+            break
+        }
         let sp: WordSpan = mixed.items.get(m)
         let j: u64 = sp.start
-        while j < sp.end {
+        while j < sp.end && out.len() < max_tokens {
             while j < sp.end {
                 let c: u8 = b[j]
                 if c < 0x80 {
@@ -981,14 +1083,18 @@ priv fn extract_tokens_utf8_into(lower: str, mut seen: Set<str>, mut out: Vec<st
                 }
                 j += dec.len
             }
-            push_unique_token(cap_token_bytes(lower, p_start, j), mut seen, mut out)
+            push_unique_token_secure(cap_token_bytes(lower, p_start, j), max_tokens, mut seen, mut out)
         }
     }
 }
 
-// Appends distinct lowercase compound and alphanumeric tokens from text into out.
-pub fn extract_tokens_into(text: str, mut seen: Set<str>, mut out: Vec<str>) {
-    if text.is_empty() {
+priv fn extract_tokens_into_capped(
+    text: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if text.is_empty() || out.len() >= max_tokens {
         return
     }
     let b: [u8] = text
@@ -997,7 +1103,7 @@ pub fn extract_tokens_into(text: str, mut seen: Set<str>, mut out: Vec<str>) {
         let c: u8 = b[i]
         if c >= 0x80 {
             let lowered: str = std.text.lower(text)
-            extract_tokens_utf8_into(lowered, mut seen, mut out)
+            extract_tokens_utf8_capped(lowered, max_tokens, mut seen, mut out)
             return
         }
         if c >= 'A' && c <= 'Z' {
@@ -1006,10 +1112,21 @@ pub fn extract_tokens_into(text: str, mut seen: Set<str>, mut out: Vec<str>) {
     }
     if has_upper {
         let lowered: str = std.text.ascii_lower_str(text)
-        extract_tokens_lower_ascii_into(lowered, mut seen, mut out)
+        extract_tokens_lower_ascii_capped(lowered, max_tokens, mut seen, mut out)
     } else {
-        extract_tokens_lower_ascii_into(text, mut seen, mut out)
+        extract_tokens_lower_ascii_capped(text, max_tokens, mut seen, mut out)
     }
+}
+
+// Appends distinct lowercase compound and alphanumeric tokens from text into out,
+// bounded by `max_tokens` (using SipHash-seeded deduplication).
+pub fn extract_tokens_into_secure(
+    text: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    extract_tokens_into_capped(text, max_tokens, mut seen, mut out)
 }
 
 // Returns distinct lowercase compound and alphanumeric tokens from text.
@@ -1017,9 +1134,9 @@ pub fn extract_tokens(text: str) -> Vec<str> {
     if text.is_empty() {
         return []
     }
-    let seen: Set<str> = Set.new<str>()
+    let seen: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(default_sip_key())
     let out: Vec<str> = []
-    extract_tokens_into(text, mut seen, mut out)
+    extract_tokens_into_capped(text, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, mut seen, mut out)
     out
 }
 
@@ -1132,22 +1249,318 @@ pub struct BatchPlan {
     pub append_only_logs: bool
 }
 
-// --- Internal catalogue entry representation ---
+// --- Opaque 4-byte PathId & parent-pointer PathArena (zero path-vector cloning) ---
 
-priv enum PathSeg {
+/// Opaque 4-byte handle into a `PathArena` identifying a unique JSON path from root.
+@derive(Copy, Eq, Hash, Show)
+pub struct PathId {
+    priv idx: u32
+}
+
+impl std.SipHash for PathId {
+    fn sip_hash(x: PathId, key: std.crypto.SipKey) -> u64 {
+        key.hash13_le(x.idx.to_u64(), 4)
+    }
+}
+
+@derive(Eq)
+priv struct StrChildKey {
+    parent: u32
+    seg: str
+}
+
+impl std.SipHash for StrChildKey {
+    fn sip_hash(x: StrChildKey, key: std.crypto.SipKey) -> u64 {
+        let h_parent: u64 = key.hash13_le(x.parent.to_u64(), 4)
+        let h_seg: u64 = key.hash13(x.seg)
+        std.hash.mix64(h_parent ^ std.hash.mix64(h_seg))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct IdxChildKey {
+    parent: u32
+    idx: u64
+}
+
+impl std.SipHash for IdxChildKey {
+    fn sip_hash(x: IdxChildKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut buf, 0, x.parent.to_u64())
+        std.bytes.store_u64_le_slice(mut buf, 8, x.idx)
+        key.hash13(buf)
+    }
+}
+
+priv enum ArenaSeg {
     Str(str)
     Idx(u64)
 }
 
+priv struct PathNode {
+    parent: u32
+    depth: u32
+    root_doc: bool
+    root_is_metadata: bool
+    root_json_skip: u32
+    seg: ArenaSeg
+}
+
+/// Parent-pointer path arena storing each segment once and caching formatted parent prefixes.
+pub struct PathArena {
+    priv nodes: Vec<PathNode>
+    priv str_children: std.SecureMap<StrChildKey, PathId>
+    priv idx_children: std.SecureMap<IdxChildKey, PathId>
+    priv prefix_cache: std.SecureMap<u32, str>
+}
+
+pub fn PathArena.with_sip_key(sip_key: std.crypto.SipKey) -> PathArena {
+    PathArena {
+        nodes: []
+        str_children: std.SecureMap.with_key<StrChildKey, PathId>(sip_key)
+        idx_children: std.SecureMap.with_key<IdxChildKey, PathId>(sip_key)
+        prefix_cache: std.SecureMap.with_key<u32, str>(sip_key)
+    }
+}
+
+pub fn PathArena.new() -> PathArena {
+    PathArena.with_sip_key(default_sip_key())
+}
+
+pub fn PathArena.len(arena: PathArena) -> u64 {
+    arena.nodes.len()
+}
+
+pub fn PathArena.root_str(mut arena: PathArena, seg: str) -> PathId from {} {
+    let key: StrChildKey = StrChildKey { parent: NO_PARENT_PATH, seg: seg.clone() }
+    if arena.str_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    let root_encoded: str = ""
+    push_go_json_str(mut root_encoded, seg)
+    // Length of `["<root>",` so slicing pjson[root_json_skip..] drops segment 0 in O(1).
+    let root_skip: u32 = (1u64 + root_encoded.len() + 1u64).to_u32()
+    arena.nodes.push(PathNode {
+        parent: NO_PARENT_PATH
+        depth: 1u32
+        root_doc: is_root_document(seg)
+        root_is_metadata: seg == "metadata"
+        root_json_skip: root_skip
+        seg: ArenaSeg.Str(seg.clone())
+    })
+    arena.str_children.insert(StrChildKey { parent: NO_PARENT_PATH, seg: seg.clone() }, id)
+    id
+}
+
+pub fn PathArena.child_str(mut arena: PathArena, parent: PathId, seg: str) -> PathId from {} {
+    let p_idx: u32 = parent.idx
+    let key: StrChildKey = StrChildKey { parent: p_idx, seg: seg.clone() }
+    if arena.str_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let pnode: view PathNode = arena.nodes.items.get(p_idx.to_u64())
+    let next_depth: u32 = pnode.depth + 1u32
+    let root_doc: bool = pnode.root_doc
+    let root_is_metadata: bool = pnode.root_is_metadata
+    let root_skip: u32 = pnode.root_json_skip
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    arena.nodes.push(PathNode {
+        parent: p_idx
+        depth: next_depth
+        root_doc: root_doc
+        root_is_metadata: root_is_metadata
+        root_json_skip: root_skip
+        seg: ArenaSeg.Str(seg.clone())
+    })
+    arena.str_children.insert(StrChildKey { parent: p_idx, seg: seg.clone() }, id)
+    id
+}
+
+pub fn PathArena.child_idx(mut arena: PathArena, parent: PathId, elem_idx: u64) -> PathId from {} {
+    let p_idx: u32 = parent.idx
+    let key: IdxChildKey = IdxChildKey { parent: p_idx, idx: elem_idx }
+    if arena.idx_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let pnode: view PathNode = arena.nodes.items.get(p_idx.to_u64())
+    let next_depth: u32 = pnode.depth + 1u32
+    let root_doc: bool = pnode.root_doc
+    let root_is_metadata: bool = pnode.root_is_metadata
+    let root_skip: u32 = pnode.root_json_skip
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    arena.nodes.push(PathNode {
+        parent: p_idx
+        depth: next_depth
+        root_doc: root_doc
+        root_is_metadata: root_is_metadata
+        root_json_skip: root_skip
+        seg: ArenaSeg.Idx(elem_idx)
+    })
+    arena.idx_children.insert(key, id)
+    id
+}
+
+priv fn push_arena_seg_json(mut out: str, seg: ArenaSeg) {
+    match seg {
+        ArenaSeg.Str(s) => push_go_json_str(mut out, s)
+        ArenaSeg.Idx(idx) => std.text.push_u64(mut out, idx)
+    }
+}
+
+// Ensures formatted prefix without closing ']' (e.g. `["attributes","a","b"`) is cached for `node_idx`.
+priv fn PathArena.ensure_prefix(mut arena: PathArena, node_idx: u32) {
+    if arena.prefix_cache.contains(node_idx) {
+        return
+    }
+    // Collect uncached ancestor chain from node_idx up to root or first cached ancestor.
+    let chain: Vec<u32> = []
+    let cur: u32 = node_idx
+    while cur != NO_PARENT_PATH && !arena.prefix_cache.contains(cur) {
+        chain.push(cur)
+        let n: view PathNode = arena.nodes.items.get(cur.to_u64())
+        cur = n.parent
+    }
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let nid: u32 = chain.items.get(i)
+        let node: view PathNode = arena.nodes.items.get(nid.to_u64())
+        let out: str = ""
+        if node.parent == NO_PARENT_PATH {
+            out.push("[")
+            push_arena_seg_json(mut out, node.seg)
+        } else {
+            if arena.prefix_cache.get_view(node.parent) is .Some(parent_prefix) {
+                out.push(parent_prefix)
+            } else {
+                out.push("[")
+            }
+            out.push(",")
+            push_arena_seg_json(mut out, node.seg)
+        }
+        arena.prefix_cache.insert(nid, move out)
+    }
+}
+
+/// Materializes the canonical Go JSON path string (e.g. `["attributes","a",0]`) for `id`.
+/// Reuses the cached formatted parent prefix so sibling array elements never re-escape ancestors.
+pub fn PathArena.materialize_json(mut arena: PathArena, id: PathId) -> str {
+    let node: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    let parent_idx: u32 = node.parent
+    if parent_idx == NO_PARENT_PATH {
+        let out: str = "["
+        push_arena_seg_json(mut out, node.seg)
+        out.push("]")
+        return out
+    }
+    arena.ensure_prefix(parent_idx)
+    let out: str = ""
+    if arena.prefix_cache.get_view(parent_idx) is .Some(parent_prefix) {
+        out.push(parent_prefix)
+    } else {
+        out.push("[")
+    }
+    out.push(",")
+    let leaf: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    push_arena_seg_json(mut out, leaf.seg)
+    out.push("]")
+    out
+}
+
+priv fn PathArena.key_text_of(arena: PathArena, id: PathId) -> view str {
+    let node: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    if node.depth <= 1u32 {
+        return ""
+    }
+    match node.seg {
+        ArenaSeg.Str(s) => s
+        ArenaSeg.Idx(_) => ""
+    }
+}
+
+priv fn PathArena.build_path_row(
+    arena: PathArena,
+    local_id: u32,
+    pkey: str,
+    owner: str,
+    path_id: PathId,
+    move pjson: str,
+    kind: str,
+    is_attribute: bool,
+) -> PathRow {
+    let node: view PathNode = arena.nodes.items.get(path_id.idx.to_u64())
+    let key_text: str = if node.depth > 1u32 {
+        match node.seg {
+            ArenaSeg.Str(s) => s.clone()
+            ArenaSeg.Idx(_) => ""
+        }
+    } else {
+        ""
+    }
+    let key: str = if node.depth > 1u32 {
+        if node.root_doc {
+            pjson.clone()
+        } else if node.depth == 2u32 {
+            match node.seg {
+                ArenaSeg.Str(s) => s.clone()
+                ArenaSeg.Idx(idx) => {
+                    let s_idx: str = "["
+                    std.text.push_u64(mut s_idx, idx)
+                    s_idx.push("]")
+                    s_idx
+                }
+            }
+        } else {
+            let skip: u64 = node.root_json_skip.to_u64()
+            let rel: str = "["
+            if skip <= pjson.len() {
+                rel.push(pjson[skip..pjson.len()])
+            } else {
+                rel.push("]")
+            }
+            rel
+        }
+    } else {
+        match node.seg {
+            ArenaSeg.Str(s) => s.clone()
+            ArenaSeg.Idx(idx) => {
+                let s_idx: str = ""
+                std.text.push_u64(mut s_idx, idx)
+                s_idx
+            }
+        }
+    }
+    let scope: str = if owner == "metric" && node.root_is_metadata {
+        "metadata"
+    } else {
+        owner.clone()
+    }
+    PathRow {
+        local_id,
+        identity: pkey.clone(),
+        owner: owner.clone(),
+        path_json: move pjson,
+        kind: kind.clone(),
+        key: move key,
+        key_text: move key_text,
+        attribute_scope: move scope,
+        is_attribute: is_attribute,
+    }
+}
+
+// --- Internal catalogue entry representation ---
+
 priv struct CatalogueEntry {
-    path: Vec<PathSeg>
-    path_json: str
+    path_id: PathId
     kind: str
     text: str
     identity: str
     is_container: bool
     is_attribute: bool
-    key_text: str
 }
 
 priv struct CatalogueObject {
@@ -1167,34 +1580,6 @@ priv fn is_root_document(seg: str) -> bool {
     seg == "body" || seg == "input" || seg == "target" || seg == "output"
 }
 
-priv fn clone_path(path: Vec<PathSeg>) -> Vec<PathSeg> {
-    let out: Vec<PathSeg> = Vec.with_capacity<PathSeg>(path.len())
-    for i in 0..path.len() {
-        let seg: view PathSeg = path.items.get(i)
-        match seg {
-            PathSeg.Str(s) => out.push(PathSeg.Str(s.clone()))
-            PathSeg.Idx(idx) => out.push(PathSeg.Idx(idx))
-        }
-    }
-    out
-}
-
-priv fn format_path_json_range(path: Vec<PathSeg>, from: u64) -> str {
-    let out: str = "["
-    for i in from..path.len() {
-        if i > from {
-            out.push(",")
-        }
-        let seg: view PathSeg = path.items.get(i)
-        match seg {
-            PathSeg.Str(s) => push_go_json_str(mut out, s)
-            PathSeg.Idx(idx) => std.text.push_u64(mut out, idx)
-        }
-    }
-    out.push("]")
-    out
-}
-
 priv fn value_kind_str(v: redaction.RedactedValue) -> str {
     match v.kind() {
         redaction.ValueKind.Empty => "empty"
@@ -1210,11 +1595,16 @@ priv fn value_kind_str(v: redaction.RedactedValue) -> str {
 
 priv fn walk_value(
     v: redaction.RedactedValue,
-    move path: Vec<PathSeg>,
-    key_text: str,
+    path_id: PathId,
     include_root: bool,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+    mut arena: PathArena,
     mut entries: Vec<CatalogueEntry>,
 ) -> str from {} {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return ids.hash_le64_len_hex64(["empty"])
+    }
     let kind: str = value_kind_str(v)
     let text: str = ""
     let identity: str = ""
@@ -1268,13 +1658,22 @@ priv fn walk_value(
         redaction.ValueKind.Array => {
             is_container = true
             let parts: Vec<str> = ["array"]
-            let count: u64 = v.array_len()
-            for i in 0..count {
-                if v.array_at(i) is .Some(child) {
-                    let child_path: Vec<PathSeg> = clone_path(path)
-                    child_path.push(PathSeg.Idx(i))
-                    let child_id: str = walk_value(child, move child_path, "", false, mut entries)
-                    parts.push(move child_id)
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if v.array_at(i) is .Some(child) {
+                        let child_pid: PathId = arena.child_idx(path_id, i)
+                        let child_id: str = walk_value(
+                            child,
+                            child_pid,
+                            false,
+                            depth + 1u64,
+                            sip_key,
+                            mut arena,
+                            mut entries,
+                        )
+                        parts.push(move child_id)
+                    }
                 }
             }
             identity = ids.hash_le64_len_hex64(parts)
@@ -1282,125 +1681,94 @@ priv fn walk_value(
         redaction.ValueKind.Map => {
             is_container = true
             let parts: Vec<str> = ["map"]
-            if v.as_map() is .Some(m) {
-                let indices: Vec<u64> = sorted_unique_map_indices(m)
-                for i in 0..indices.len() {
-                    let idx: u64 = indices.items.get(i)
-                    let k: view str = m.key_at(idx)
-                    let k_owned: str = k.to_owned()
-                    let child_path: Vec<PathSeg> = clone_path(path)
-                    child_path.push(PathSeg.Str(k_owned.clone()))
-                    let child_id: str = walk_value(
-                        m.value_at(idx),
-                        move child_path,
-                        k_owned,
-                        false,
-                        mut entries,
-                    )
-                    parts.push(move k_owned)
-                    parts.push(move child_id)
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        let idx: u64 = indices.items.get(i)
+                        let k: view str = m.key_at(idx)
+                        let k_owned: str = k.to_owned()
+                        let child_pid: PathId = arena.child_str(path_id, k_owned)
+                        let child_id: str = walk_value(
+                            m.value_at(idx),
+                            child_pid,
+                            false,
+                            depth + 1u64,
+                            sip_key,
+                            mut arena,
+                            mut entries,
+                        )
+                        parts.push(move k_owned)
+                        parts.push(move child_id)
+                    }
                 }
             }
             identity = ids.hash_le64_len_hex64(parts)
         }
     }
-    let root_doc: bool = false
-    if path.len() > 0 {
-        let first: view PathSeg = path.items.get(0)
-        if first is PathSeg.Str(seg) {
-            root_doc = is_root_document(seg)
-        }
-    }
-    if path.len() > 1 || include_root || root_doc {
-        let is_attr: bool = path.len() > 1
-        let pjson: str = format_path_json_range(path, 0)
+    let node: view PathNode = arena.nodes.items.get(path_id.idx.to_u64())
+    let p_depth: u32 = node.depth
+    let root_doc: bool = node.root_doc
+    if p_depth > 1u32 || include_root || root_doc {
+        let is_attr: bool = p_depth > 1u32
         entries.push(CatalogueEntry {
-            path: move path,
-            path_json: move pjson,
+            path_id: path_id,
             kind: move kind,
             text: move text,
             identity: identity.clone(),
             is_container,
             is_attribute: is_attr,
-            key_text: key_text.clone(),
         })
     }
     identity
 }
 
 // Walks a top-level attribute or metadata RedactedMap without emitting the root map itself.
-priv fn walk_root_map(root: str, m: redaction.RedactedMap, mut entries: Vec<CatalogueEntry>) {
-    let indices: Vec<u64> = sorted_unique_map_indices(m)
+priv fn walk_root_map(
+    root: str,
+    m: redaction.RedactedMap,
+    sip_key: std.crypto.SipKey,
+    mut arena: PathArena,
+    mut entries: Vec<CatalogueEntry>,
+) {
+    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+    if indices.is_empty() {
+        return
+    }
+    let root_pid: PathId = arena.root_str(root)
     for i in 0..indices.len() {
         let idx: u64 = indices.items.get(i)
-        let k: view str = m.key_at(idx)
-        let k_owned: str = k.to_owned()
-        let child_path: Vec<PathSeg> = [PathSeg.Str(root.clone()), PathSeg.Str(k_owned.clone())]
-        let _id: str = walk_value(m.value_at(idx), move child_path, k_owned, false, mut entries)
+        let k: str = m.key_at(idx).to_owned()
+        let child_pid: PathId = arena.child_str(root_pid, k)
+        let _id: str = walk_value(
+            m.value_at(idx),
+            child_pid,
+            false,
+            1u64,
+            sip_key,
+            mut arena,
+            mut entries,
+        )
     }
 }
 
-priv fn push_string_entry(key: str, val: str, kind: str, mut entries: Vec<CatalogueEntry>) {
-    let path: Vec<PathSeg> = [PathSeg.Str(key.clone())]
-    let pjson: str = format_path_json_range(path, 0)
+priv fn push_string_entry(
+    key: str,
+    val: str,
+    kind: str,
+    mut arena: PathArena,
+    mut entries: Vec<CatalogueEntry>,
+) {
+    let pid: PathId = arena.root_str(key)
     let ident: str = ids.hash_le64_len_hex64([kind.clone(), val.clone()])
     entries.push(CatalogueEntry {
-        path: move path,
-        path_json: move pjson,
+        path_id: pid,
         kind: kind.clone(),
         text: val.clone(),
         identity: move ident,
         is_container: false,
         is_attribute: false,
-        key_text: "",
     })
-}
-
-priv fn build_path_row(local_id: u32, pkey: str, owner: str, e: CatalogueEntry) -> PathRow {
-    let key: str = e.key_text.clone()
-    if e.path.len() > 1 {
-        let start_idx: u64 = 1
-        let first: view PathSeg = e.path.items.get(0)
-        if first is PathSeg.Str(seg) && is_root_document(seg) {
-            start_idx = 0
-        }
-        if e.path.len() - start_idx == 1 {
-            let rel: view PathSeg = e.path.items.get(start_idx)
-            match rel {
-                PathSeg.Str(s) => key = s.clone()
-                PathSeg.Idx(_) => key = format_path_json_range(e.path, start_idx)
-            }
-        } else {
-            key = format_path_json_range(e.path, start_idx)
-        }
-    } else if e.path.len() == 1 {
-        let first: view PathSeg = e.path.items.get(0)
-        match first {
-            PathSeg.Str(s) => key = s.clone()
-            PathSeg.Idx(idx) => {
-                key = ""
-                std.text.push_u64(mut key, idx)
-            }
-        }
-    }
-    let scope: str = owner.clone()
-    if owner == "metric" && e.path.len() > 0 {
-        let first: view PathSeg = e.path.items.get(0)
-        if first is PathSeg.Str(seg) && seg == "metadata" {
-            scope = "metadata"
-        }
-    }
-    PathRow {
-        local_id,
-        identity: pkey.clone(),
-        owner: owner.clone(),
-        path_json: e.path_json.clone(),
-        kind: e.kind.clone(),
-        key: move key,
-        key_text: e.key_text.clone(),
-        attribute_scope: move scope,
-        is_attribute: e.is_attribute,
-    }
 }
 
 priv fn posting_signal_code(signal: str, owner: str) -> u8 {
@@ -1501,7 +1869,15 @@ priv fn preview_bytes_quoted(bs: [u8]) -> str {
     out
 }
 
-priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
+priv fn preview_column_value_at(
+    v: redaction.RedactedValue,
+    top: bool,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) -> str {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return "null"
+    }
     match v.kind() {
         redaction.ValueKind.Empty => "null"
         redaction.ValueKind.Str => {
@@ -1564,7 +1940,7 @@ priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
         }
         redaction.ValueKind.Array => {
             let count: u64 = v.array_len()
-            if !top {
+            if !top || depth >= redaction.MAX_VALUE_DEPTH {
                 return "array ($count items)"
             }
             let limit: u64 = if count < 3 { count } else { 3 }
@@ -1574,7 +1950,7 @@ priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
                     out.push(", ")
                 }
                 if v.array_at(i) is .Some(child) {
-                    out.push(preview_column_value(child, false))
+                    out.push(preview_column_value_at(child, false, depth + 1u64, sip_key))
                 } else {
                     out.push("null")
                 }
@@ -1588,9 +1964,9 @@ priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
         }
         redaction.ValueKind.Map => {
             if v.as_map() is .Some(m) {
-                let indices: Vec<u64> = sorted_unique_map_indices(m)
+                let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
                 let count: u64 = indices.len()
-                if !top {
+                if !top || depth >= redaction.MAX_VALUE_DEPTH {
                     return "object ($count fields)"
                 }
                 let limit: u64 = if count < 3 { count } else { 3 }
@@ -1602,7 +1978,7 @@ priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
                     let idx: u64 = indices.items.get(i)
                     out.push(preview_text(m.key_at(idx), KEY_PREVIEW_LIMIT, false))
                     out.push(": ")
-                    out.push(preview_column_value(m.value_at(idx), false))
+                    out.push(preview_column_value_at(m.value_at(idx), false, depth + 1u64, sip_key))
                 }
                 if count > 3 {
                     let extra: u64 = count - 3
@@ -1619,7 +1995,14 @@ priv fn preview_column_value(v: redaction.RedactedValue, top: bool) -> str {
     }
 }
 
-priv fn value_identity_only(v: redaction.RedactedValue) -> str {
+priv fn value_identity_only_at(
+    v: redaction.RedactedValue,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) -> str {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return ids.hash_le64_len_hex64(["empty"])
+    }
     match v.kind() {
         redaction.ValueKind.Empty => ids.hash_le64_len_hex64(["empty"])
         redaction.ValueKind.Str => {
@@ -1660,22 +2043,26 @@ priv fn value_identity_only(v: redaction.RedactedValue) -> str {
         }
         redaction.ValueKind.Array => {
             let parts: Vec<str> = ["array"]
-            let count: u64 = v.array_len()
-            for i in 0..count {
-                if v.array_at(i) is .Some(child) {
-                    parts.push(value_identity_only(child))
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if v.array_at(i) is .Some(child) {
+                        parts.push(value_identity_only_at(child, depth + 1u64, sip_key))
+                    }
                 }
             }
             ids.hash_le64_len_hex64(parts)
         }
         redaction.ValueKind.Map => {
             let parts: Vec<str> = ["map"]
-            if v.as_map() is .Some(m) {
-                let indices: Vec<u64> = sorted_unique_map_indices(m)
-                for i in 0..indices.len() {
-                    let idx: u64 = indices.items.get(i)
-                    parts.push(m.key_at(idx).to_owned())
-                    parts.push(value_identity_only(m.value_at(idx)))
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        let idx: u64 = indices.items.get(i)
+                        parts.push(m.key_at(idx).to_owned())
+                        parts.push(value_identity_only_at(m.value_at(idx), depth + 1u64, sip_key))
+                    }
                 }
             }
             ids.hash_le64_len_hex64(parts)
@@ -1683,7 +2070,11 @@ priv fn value_identity_only(v: redaction.RedactedValue) -> str {
     }
 }
 
-priv fn build_service_row(res_id: ids.EntityUuid, attrs: redaction.RedactedMap) -> ServiceRow {
+priv fn build_service_row(
+    res_id: ids.EntityUuid,
+    attrs: redaction.RedactedMap,
+    sip_key: std.crypto.SipKey,
+) -> ServiceRow {
     let name_idx: Option<u64> = .None
     let ns_idx: Option<u64> = .None
     let i: u64 = attrs.len()
@@ -1707,13 +2098,13 @@ priv fn build_service_row(res_id: ids.EntityUuid, attrs: redaction.RedactedMap) 
     match name_idx {
         .Some(idx) => {
             let v: view redaction.RedactedValue = attrs.value_at(idx)
-            name_ident = value_identity_only(v)
-            name_str = value_as_string(v)
+            name_ident = value_identity_only_at(v, 0u64, sip_key)
+            push_value_as_string_at(mut name_str, v, 0u64, sip_key)
             name_kind = value_kind_str(v)
             if name_kind == "string" {
                 name_preview = preview_text(name_str, PREVIEW_LIMIT, true)
             } else {
-                name_preview = preview_column_value(v, true)
+                name_preview = preview_column_value_at(v, true, 0u64, sip_key)
             }
         }
         .None => {
@@ -1727,13 +2118,13 @@ priv fn build_service_row(res_id: ids.EntityUuid, attrs: redaction.RedactedMap) 
     match ns_idx {
         .Some(idx) => {
             let v: view redaction.RedactedValue = attrs.value_at(idx)
-            ns_ident = value_identity_only(v)
-            ns_str = value_as_string(v)
+            ns_ident = value_identity_only_at(v, 0u64, sip_key)
+            push_value_as_string_at(mut ns_str, v, 0u64, sip_key)
             ns_kind = value_kind_str(v)
             if ns_kind == "string" {
                 ns_preview = preview_text(ns_str, PREVIEW_LIMIT, true)
             } else {
-                ns_preview = preview_column_value(v, true)
+                ns_preview = preview_column_value_at(v, true, 0u64, sip_key)
             }
         }
         .None => {
@@ -1755,11 +2146,65 @@ priv fn build_service_row(res_id: ids.EntityUuid, attrs: redaction.RedactedMap) 
 
 // --- PlanBuilder ---
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq)
 priv struct RootTokenKey {
     signal: u8
     root_id: ids.EntityUuid
     token_local_id: u32
+}
+
+impl std.SipHash for RootTokenKey {
+    fn sip_hash(x: RootTokenKey, key: std.crypto.SipKey) -> u64 {
+        let h_root: u64 = std.SipHash.sip_hash(x.root_id, key)
+        let meta: u64 = (x.signal.to_u64() << 32) | x.token_local_id.to_u64()
+        let h_meta: u64 = key.hash13_le(meta, 8)
+        std.hash.mix64(h_root ^ std.hash.mix64(h_meta))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PathCacheKey {
+    owner_code: u8
+    kind_code: u8
+    path_id: PathId
+}
+
+impl std.SipHash for PathCacheKey {
+    fn sip_hash(x: PathCacheKey, key: std.crypto.SipKey) -> u64 {
+        let packed: u64 = (x.owner_code.to_u64() << 40)
+            | (x.kind_code.to_u64() << 32)
+            | x.path_id.idx.to_u64()
+        key.hash13_le(packed, 8)
+    }
+}
+
+priv struct PathCacheEntry {
+    pkey: str
+    local_id: u32
+}
+
+priv fn owner_code_of(owner: str) -> u8 {
+    if owner == "resource" { 0u8 }
+    else if owner == "scope" { 1u8 }
+    else if owner == "span" { 2u8 }
+    else if owner == "event" { 3u8 }
+    else if owner == "link" { 4u8 }
+    else if owner == "log" { 5u8 }
+    else if owner == "metric" { 6u8 }
+    else if owner == "datapoint" { 7u8 }
+    else if owner == "exemplar" { 8u8 }
+    else { 9u8 }
+}
+
+priv fn kind_code_of(kind: str) -> u8 {
+    if kind == "empty" { 0u8 }
+    else if kind == "string" { 1u8 }
+    else if kind == "bool" { 2u8 }
+    else if kind == "int64" { 3u8 }
+    else if kind == "double" { 4u8 }
+    else if kind == "bytes" { 5u8 }
+    else if kind == "array" { 6u8 }
+    else { 7u8 }
 }
 
 @derive(Copy)
@@ -1770,6 +2215,9 @@ priv struct MetricCtx {
 
 pub struct PlanBuilder {
     priv append_only_logs: bool
+    priv max_tokens_per_owner: u64
+    priv sip_key: std.crypto.SipKey
+    priv path_arena: PathArena
     priv owners: Vec<OwnerRow>
     priv paths: Vec<PathRow>
     priv values: Vec<ValueRow>
@@ -1777,18 +2225,30 @@ pub struct PlanBuilder {
     priv tokens: Vec<TokenRow>
     priv root_tokens: Vec<RootTokenRow>
     priv services: Vec<ServiceRow>
-    priv owner_ids: Map<str, u32>
-    priv path_ids: Map<str, u32>
-    priv value_ids: Map<str, u32>
-    priv token_ids: Map<str, u32>
-    priv root_token_seen: Set<RootTokenKey>
-    priv service_seen: Set<ids.EntityUuid>
-    priv metric_ctxs: Map<ids.EntityUuid, MetricCtx>
+    priv owner_ids: std.SecureMap<str, u32>
+    priv path_cache: std.SecureMap<PathCacheKey, PathCacheEntry>
+    priv value_ids: std.SecureMap<str, u32>
+    priv token_ids: std.SecureMap<str, u32>
+    priv root_token_seen: std.SecureMap<RootTokenKey, u8>
+    priv service_seen: std.SecureMap<ids.EntityUuid, u8>
+    priv metric_ctxs: std.SecureMap<ids.EntityUuid, MetricCtx>
 }
 
-pub fn PlanBuilder.new(append_only_logs: bool) -> PlanBuilder {
+pub fn PlanBuilder.with_options(
+    append_only_logs: bool,
+    max_tokens_per_owner: u64,
+    sip_key: std.crypto.SipKey,
+) -> PlanBuilder {
+    let cap_tokens: u64 = if max_tokens_per_owner == 0u64 {
+        redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+    } else {
+        max_tokens_per_owner
+    }
     PlanBuilder {
         append_only_logs,
+        max_tokens_per_owner: cap_tokens,
+        sip_key,
+        path_arena: PathArena.with_sip_key(sip_key),
         owners: [],
         paths: [],
         values: [],
@@ -1796,58 +2256,104 @@ pub fn PlanBuilder.new(append_only_logs: bool) -> PlanBuilder {
         tokens: [],
         root_tokens: [],
         services: [],
-        owner_ids: Map.new<str, u32>(),
-        path_ids: Map.new<str, u32>(),
-        value_ids: Map.new<str, u32>(),
-        token_ids: Map.new<str, u32>(),
-        root_token_seen: Set.new<RootTokenKey>(),
-        service_seen: Set.new<ids.EntityUuid>(),
-        metric_ctxs: Map.new<ids.EntityUuid, MetricCtx>(),
+        owner_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        path_cache: std.SecureMap.with_key<PathCacheKey, PathCacheEntry>(sip_key),
+        value_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        token_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        root_token_seen: std.SecureMap.with_key<RootTokenKey, u8>(sip_key),
+        service_seen: std.SecureMap.with_key<ids.EntityUuid, u8>(sip_key),
+        metric_ctxs: std.SecureMap.with_key<ids.EntityUuid, MetricCtx>(sip_key),
     }
 }
 
+pub fn PlanBuilder.new(append_only_logs: bool) -> PlanBuilder {
+    PlanBuilder.with_options(
+        append_only_logs,
+        redaction.DEFAULT_MAX_TOKENS_PER_OWNER,
+        default_sip_key(),
+    )
+}
+
+pub fn PlanBuilder.with_budget(
+    append_only_logs: bool,
+    budget: redaction.IngestBudget,
+) -> PlanBuilder {
+    PlanBuilder.with_options(
+        append_only_logs,
+        budget.max_tokens_per_owner(),
+        default_sip_key(),
+    )
+}
+
 priv fn PlanBuilder.add_object(mut b: PlanBuilder, o: CatalogueObject) {
-    if b.owner_ids.contains(o.ref_key) {
+    if b.owner_ids.contains_str(o.ref_key) {
         return
     }
     let owner_local_id: u32 = b.owners.len().to_u32()
     b.owner_ids.insert(o.ref_key.clone(), owner_local_id)
 
     let identities: Vec<str> = Vec.with_capacity<str>(o.entries.len())
-    let seen_pairs: Set<u64> = Set.new<u64>()
-    let tok_seen: Set<str> = Set.new<str>()
+    let seen_pairs: std.SecureMap<u64, u8> = std.SecureMap.with_key<u64, u8>(b.sip_key)
+    let tok_seen: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(b.sip_key)
     let tok_buf: Vec<str> = []
+    let owner_code: u8 = owner_code_of(o.owner)
 
     for i in 0..o.entries.len() {
         let e: view CatalogueEntry = o.entries.items.get(i)
-        let pkey: str = ids.hash_le64_len_hex64([o.owner.clone(), e.path_json.clone(), e.kind.clone()])
+        let cache_key: PathCacheKey = PathCacheKey {
+            owner_code: owner_code
+            kind_code: kind_code_of(e.kind)
+            path_id: e.path_id
+        }
+        let (pkey, path_local_id): (str, u32) = match b.path_cache.get_view(cache_key) {
+            .Some(cached) => (cached.pkey.clone(), cached.local_id)
+            .None => {
+                // Materialize path_json ONCE per unique (owner, PathId, kind) and move into PathRow.
+                let pjson: str = b.path_arena.materialize_json(e.path_id)
+                let computed_pkey: str = ids.hash_le64_len_hex64_3(o.owner, pjson, e.kind)
+                let lid: u32 = if e.is_attribute {
+                    let id: u32 = b.paths.len().to_u32()
+                    b.paths.push(b.path_arena.build_path_row(
+                        id,
+                        computed_pkey,
+                        o.owner,
+                        e.path_id,
+                        move pjson,
+                        e.kind,
+                        e.is_attribute,
+                    ))
+                    id
+                } else {
+                    NO_PATH_ROW
+                }
+                b.path_cache.insert(
+                    cache_key,
+                    PathCacheEntry { pkey: computed_pkey.clone(), local_id: lid },
+                )
+                (move computed_pkey, lid)
+            }
+        }
         let vkey: str = e.identity.clone()
         let pair_id: str = ""
         pair_id.push(pkey)
         pair_id.push(vkey)
         identities.push(move pair_id)
 
-        if !e.key_text.is_empty() {
-            extract_tokens_into(e.key_text, mut tok_seen, mut tok_buf)
-        }
-        if !e.is_container {
-            extract_tokens_into(e.text, mut tok_seen, mut tok_buf)
+        if tok_buf.len() < b.max_tokens_per_owner {
+            let key_text: view str = b.path_arena.key_text_of(e.path_id)
+            if !key_text.is_empty() {
+                extract_tokens_into_capped(key_text, b.max_tokens_per_owner, mut tok_seen, mut tok_buf)
+            }
+            if !e.is_container && tok_buf.len() < b.max_tokens_per_owner {
+                extract_tokens_into_capped(e.text, b.max_tokens_per_owner, mut tok_seen, mut tok_buf)
+            }
         }
 
         if !e.is_attribute {
             continue
         }
 
-        let path_local_id: u32 = match b.path_ids.lookup(pkey) {
-            .Some(existing) => existing
-            .None => {
-                let id: u32 = b.paths.len().to_u32()
-                b.path_ids.insert(pkey.clone(), id)
-                b.paths.push(build_path_row(id, pkey, o.owner, e))
-                id
-            }
-        }
-        let value_local_id: u32 = match b.value_ids.lookup(vkey) {
+        let value_local_id: u32 = match b.value_ids.get_cloned_str(vkey) {
             .Some(existing) => existing
             .None => {
                 let id: u32 = b.values.len().to_u32()
@@ -1868,7 +2374,7 @@ priv fn PlanBuilder.add_object(mut b: PlanBuilder, o: CatalogueObject) {
         }
         let packed: u64 = (path_local_id.to_u64() << 32) | value_local_id.to_u64()
         if !seen_pairs.contains(packed) {
-            seen_pairs.insert(packed)
+            seen_pairs.insert(packed, 1u8)
             b.postings.push(PostingRow {
                 owner_local_id,
                 path_local_id,
@@ -1882,7 +2388,7 @@ priv fn PlanBuilder.add_object(mut b: PlanBuilder, o: CatalogueObject) {
         let root_id: ids.EntityUuid = o.root_uuid
         for t in 0..tok_buf.len() {
             let tok: view str = tok_buf.items.get(t)
-            let tok_local_id: u32 = match b.token_ids.lookup(tok) {
+            let tok_local_id: u32 = match b.token_ids.get_cloned_str(tok) {
                 .Some(existing) => existing
                 .None => {
                     let id: u32 = b.tokens.len().to_u32()
@@ -1907,7 +2413,7 @@ priv fn PlanBuilder.add_object(mut b: PlanBuilder, o: CatalogueObject) {
                 token_local_id: tok_local_id,
             }
             if !b.root_token_seen.contains(rt_key) {
-                b.root_token_seen.insert(rt_key)
+                b.root_token_seen.insert(rt_key, 1u8)
                 let trow: view TokenRow = b.tokens.items.get(tok_local_id.to_u64())
                 b.root_tokens.push(RootTokenRow {
                     signal: sig_code,
@@ -1956,15 +2462,15 @@ pub fn PlanBuilder.add_resource_with_schema(
 ) {
     let key: str = res_id.to_uuid()
     let ref_key: str = "resource:$key"
-    if b.owner_ids.contains(ref_key) {
+    if b.owner_ids.contains_str(ref_key) {
         return
     }
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", res.attributes(), mut entries)
-    push_string_entry("schemaUrl", schema_url, "string", mut entries)
+    walk_root_map("attributes", res.attributes(), b.sip_key, mut b.path_arena, mut entries)
+    push_string_entry("schemaUrl", schema_url, "string", mut b.path_arena, mut entries)
     if !b.service_seen.contains(res_id) {
-        b.service_seen.insert(res_id)
-        b.services.push(build_service_row(res_id, res.attributes()))
+        b.service_seen.insert(res_id, 1u8)
+        b.services.push(build_service_row(res_id, res.attributes(), b.sip_key))
     }
     b.add_object(CatalogueObject {
         ref_key: move ref_key,
@@ -1996,14 +2502,14 @@ pub fn PlanBuilder.add_scope_with_schema(
 ) {
     let key: str = sc_id.to_uuid()
     let ref_key: str = "scope:$key"
-    if b.owner_ids.contains(ref_key) {
+    if b.owner_ids.contains_str(ref_key) {
         return
     }
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", sc.attributes(), mut entries)
-    push_string_entry("name", sc.name().to_owned(), "string", mut entries)
-    push_string_entry("schemaUrl", schema_url, "string", mut entries)
-    push_string_entry("version", sc.version().to_owned(), "string", mut entries)
+    walk_root_map("attributes", sc.attributes(), b.sip_key, mut b.path_arena, mut entries)
+    push_string_entry("name", sc.name().to_owned(), "string", mut b.path_arena, mut entries)
+    push_string_entry("schemaUrl", schema_url, "string", mut b.path_arena, mut entries)
+    push_string_entry("version", sc.version().to_owned(), "string", mut b.path_arena, mut entries)
     b.add_object(CatalogueObject {
         ref_key: move ref_key,
         signal: "",
@@ -2054,17 +2560,17 @@ pub fn PlanBuilder.add_span(
     sc_ref.push(sc_id.to_uuid())
 
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", span.attributes(), mut entries)
-    push_string_entry("kind", span_kind_str(span.kind()), "string", mut entries)
-    push_string_entry("name", span.name().to_owned(), "string", mut entries)
+    walk_root_map("attributes", span.attributes(), b.sip_key, mut b.path_arena, mut entries)
+    push_string_entry("kind", span_kind_str(span.kind()), "string", mut b.path_arena, mut entries)
+    push_string_entry("name", span.name().to_owned(), "string", mut b.path_arena, mut entries)
     if span.parent_span_id() is .Some(pid) {
-        push_string_entry("parentSpanId", pid.to_hex(), "string", mut entries)
+        push_string_entry("parentSpanId", pid.to_hex(), "string", mut b.path_arena, mut entries)
     }
-    push_string_entry("spanId", span_hex, "string", mut entries)
-    push_string_entry("status", status_code_str(span.status_code()), "string", mut entries)
-    push_string_entry("statusMessage", span.status_message().to_owned(), "string", mut entries)
-    push_string_entry("traceId", trace_hex, "string", mut entries)
-    push_string_entry("traceState", span.trace_state().to_owned(), "string", mut entries)
+    push_string_entry("spanId", span_hex, "string", mut b.path_arena, mut entries)
+    push_string_entry("status", status_code_str(span.status_code()), "string", mut b.path_arena, mut entries)
+    push_string_entry("statusMessage", span.status_message().to_owned(), "string", mut b.path_arena, mut entries)
+    push_string_entry("traceId", trace_hex, "string", mut b.path_arena, mut entries)
+    push_string_entry("traceState", span.trace_state().to_owned(), "string", mut b.path_arena, mut entries)
 
     b.add_object(CatalogueObject {
         ref_key: parent_ref.clone(),
@@ -2086,8 +2592,8 @@ pub fn PlanBuilder.add_span(
             let ev_id: ids.EntityUuid = event_ids[i]
             let ev_key: str = ev_id.to_uuid()
             let ev_entries: Vec<CatalogueEntry> = []
-            walk_root_map("attributes", ev.attributes(), mut ev_entries)
-            push_string_entry("name", ev.name().to_owned(), "string", mut ev_entries)
+            walk_root_map("attributes", ev.attributes(), b.sip_key, mut b.path_arena, mut ev_entries)
+            push_string_entry("name", ev.name().to_owned(), "string", mut b.path_arena, mut ev_entries)
             b.add_object(CatalogueObject {
                 ref_key: "span:event:$ev_key",
                 signal: "span",
@@ -2110,14 +2616,14 @@ pub fn PlanBuilder.add_span(
             let lk_id: ids.EntityUuid = link_ids[i]
             let lk_key: str = lk_id.to_uuid()
             let lk_entries: Vec<CatalogueEntry> = []
-            walk_root_map("attributes", lk.attributes(), mut lk_entries)
+            walk_root_map("attributes", lk.attributes(), b.sip_key, mut b.path_arena, mut lk_entries)
             if lk.span_id() is .Some(sid) {
-                push_string_entry("spanId", sid.to_hex(), "string", mut lk_entries)
+                push_string_entry("spanId", sid.to_hex(), "string", mut b.path_arena, mut lk_entries)
             }
             if lk.trace_id() is .Some(tid) {
-                push_string_entry("traceId", tid.to_hex(), "string", mut lk_entries)
+                push_string_entry("traceId", tid.to_hex(), "string", mut b.path_arena, mut lk_entries)
             }
-            push_string_entry("traceState", lk.trace_state().to_owned(), "string", mut lk_entries)
+            push_string_entry("traceState", lk.trace_state().to_owned(), "string", mut b.path_arena, mut lk_entries)
             b.add_object(CatalogueObject {
                 ref_key: "span:link:$lk_key",
                 signal: "span",
@@ -2148,16 +2654,17 @@ pub fn PlanBuilder.add_log(
     sc_ref.push(sc_id.to_uuid())
 
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", log.attributes(), mut entries)
-    let _body_id: str = walk_value(log.body(), [PathSeg.Str("body")], "", false, mut entries)
-    push_string_entry("eventName", log.event_name().to_owned(), "string", mut entries)
-    push_string_entry("severityNumber", i32_decimal(log.severity_number()), "int64", mut entries)
-    push_string_entry("severityText", log.severity_text().to_owned(), "string", mut entries)
+    walk_root_map("attributes", log.attributes(), b.sip_key, mut b.path_arena, mut entries)
+    let body_pid: PathId = b.path_arena.root_str("body")
+    let _body_id: str = walk_value(log.body(), body_pid, false, 0u64, b.sip_key, mut b.path_arena, mut entries)
+    push_string_entry("eventName", log.event_name().to_owned(), "string", mut b.path_arena, mut entries)
+    push_string_entry("severityNumber", i32_decimal(log.severity_number()), "int64", mut b.path_arena, mut entries)
+    push_string_entry("severityText", log.severity_text().to_owned(), "string", mut b.path_arena, mut entries)
     if log.span_id() is .Some(sid) {
-        push_string_entry("spanId", sid.to_hex(), "string", mut entries)
+        push_string_entry("spanId", sid.to_hex(), "string", mut b.path_arena, mut entries)
     }
     if log.trace_id() is .Some(tid) {
-        push_string_entry("traceId", tid.to_hex(), "string", mut entries)
+        push_string_entry("traceId", tid.to_hex(), "string", mut b.path_arena, mut entries)
     }
 
     b.add_object(CatalogueObject {
@@ -2191,10 +2698,10 @@ pub fn PlanBuilder.add_metric_record(
     sc_ref.push(sc_id.to_uuid())
 
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("metadata", m.metadata(), mut entries)
-    push_string_entry("description", m.description().to_owned(), "string", mut entries)
-    push_string_entry("name", m.name().to_owned(), "string", mut entries)
-    push_string_entry("unit", m.unit().to_owned(), "string", mut entries)
+    walk_root_map("metadata", m.metadata(), b.sip_key, mut b.path_arena, mut entries)
+    push_string_entry("description", m.description().to_owned(), "string", mut b.path_arena, mut entries)
+    push_string_entry("name", m.name().to_owned(), "string", mut b.path_arena, mut entries)
+    push_string_entry("unit", m.unit().to_owned(), "string", mut b.path_arena, mut entries)
 
     b.add_object(CatalogueObject {
         ref_key: "metric:record:$rec_key",
@@ -2228,7 +2735,7 @@ pub fn PlanBuilder.add_metric_point_with_contexts(
     sc_ref.push(sc_id.to_uuid())
 
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", attrs, mut entries)
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut entries)
 
     b.add_object(CatalogueObject {
         ref_key: "metric:datapoint:$point_key",
@@ -2253,7 +2760,7 @@ pub fn PlanBuilder.add_metric_point(
 ) {
     let res_ref: str = ""
     let sc_ref: str = ""
-    if b.metric_ctxs.lookup(rec_id) is .Some(ctx) {
+    if b.metric_ctxs.get_cloned(rec_id) is .Some(ctx) {
         res_ref.push("resource:")
         res_ref.push(ctx.res_id.to_uuid())
         sc_ref.push("scope:")
@@ -2263,7 +2770,7 @@ pub fn PlanBuilder.add_metric_point(
     let rec_key: str = rec_id.to_uuid()
     let point_key: str = point_id.to_uuid()
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", attrs, mut entries)
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut entries)
 
     b.add_object(CatalogueObject {
         ref_key: "metric:datapoint:$point_key",
@@ -2290,7 +2797,7 @@ pub fn PlanBuilder.add_exemplar(
     let point_key: str = point_id.to_uuid()
     let ex_key: str = ex_id.to_uuid()
     let entries: Vec<CatalogueEntry> = []
-    walk_root_map("attributes", attrs, mut entries)
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut entries)
 
     b.add_object(CatalogueObject {
         ref_key: "metric:exemplar:$ex_key",

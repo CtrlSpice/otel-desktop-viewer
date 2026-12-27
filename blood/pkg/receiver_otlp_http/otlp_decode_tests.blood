@@ -943,3 +943,121 @@ test "parse_double_json accepts quoted finite doubles and rejects whitespace, ov
         assert failed
     }
 }
+
+test "IngestBudget blocks protobuf 2-byte empty span bomb, packed bucket bombs, deep nesting, and invalid UTF-8" {
+    let policy: redaction.Policy = redaction.Policy.default()?
+
+    // 1. 2-byte empty span bomb (field 2 length 0 repeated 150,000 times inside ScopeSpans -> > DEFAULT_MAX_ITEMS 100,000).
+    let span_bomb = proto.Writer.new()
+    let rs_p = span_bomb.begin_message(1)
+    let ss_p = span_bomb.begin_message(2)
+    for _ in 0..100_050 {
+        let sp_p = span_bomb.begin_message(2)
+        span_bomb.end_message(2, sp_p)
+    }
+    span_bomb.end_message(2, ss_p)
+    span_bomb.end_message(1, rs_p)
+    let bomb_bytes = span_bomb.finish()
+    let bomb_res = try {
+        let DecodedTraces { batch, .. } = decode_traces_proto(bomb_bytes.view_of())?
+        let _r = policy.redact_traces(move batch)
+    }
+    match bomb_res {
+        .Err(e) => assert e.kind == DecodeErrorKind.BudgetExceeded
+        .Ok(_) => assert false
+    }
+
+    // 2. Packed histogram fixed64 bucket bomb (16,385 buckets > DEFAULT_MAX_BUCKETS 16,384) fails before allocation.
+    let h_bomb = proto.Writer.new()
+    let rm_p = h_bomb.begin_message(1)
+    let sm_p = h_bomb.begin_message(2)
+    let m_p = h_bomb.begin_message(2)
+    let h_p = h_bomb.begin_message(9)
+    let dp_p = h_bomb.begin_message(1)
+    let packed_f64 = Vec.filled<u64>(16_385u64, 1u64)
+    h_bomb.packed_fixed64(6, packed_f64.view_of())
+    h_bomb.end_message(1, dp_p)
+    h_bomb.end_message(9, h_p)
+    h_bomb.end_message(2, m_p)
+    h_bomb.end_message(2, sm_p)
+    h_bomb.end_message(1, rm_p)
+    let h_bomb_bytes = h_bomb.finish()
+    let hb_res = try {
+        let DecodedMetrics { batch, .. } = decode_metrics_proto(h_bomb_bytes.view_of())?
+        let _r = policy.redact_metrics(move batch)
+    }
+    match hb_res {
+        .Err(e) => assert e.kind == DecodeErrorKind.BudgetExceeded
+        .Ok(_) => assert false
+    }
+
+    // 3. Packed exponential histogram varint bucket bomb (16,385 1-byte varints > 16,384) fails before allocation.
+    let eh_bomb = proto.Writer.new()
+    let rm2 = eh_bomb.begin_message(1)
+    let sm2 = eh_bomb.begin_message(2)
+    let m2 = eh_bomb.begin_message(2)
+    let eh_p = eh_bomb.begin_message(10)
+    let dp2 = eh_bomb.begin_message(1)
+    let pos_p = eh_bomb.begin_message(8)
+    let packed_u64 = Vec.filled<u64>(16_385u64, 0u64)
+    eh_bomb.packed_uint64(2, packed_u64.view_of())
+    eh_bomb.end_message(8, pos_p)
+    eh_bomb.end_message(1, dp2)
+    eh_bomb.end_message(10, eh_p)
+    eh_bomb.end_message(2, m2)
+    eh_bomb.end_message(2, sm2)
+    eh_bomb.end_message(1, rm2)
+    let eh_bomb_bytes = eh_bomb.finish()
+    let ehb_res = try {
+        let DecodedMetrics { batch, .. } = decode_metrics_proto(eh_bomb_bytes.view_of())?
+        let _r = policy.redact_metrics(move batch)
+    }
+    match ehb_res {
+        .Err(e) => assert e.kind == DecodeErrorKind.BudgetExceeded
+        .Ok(_) => assert false
+    }
+
+    // 4. Deep JSON AnyValue nesting: depth 32 succeeds, depth 33 fails with BudgetExceeded.
+    let nested_32 = std.bytes.Bytes.new()
+    nested_32.push_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":")
+    for _ in 0..32 {
+        nested_32.push_str("{\"arrayValue\":{\"values\":[")
+    }
+    nested_32.push_str("{\"intValue\":\"1\"}")
+    for _ in 0..32 {
+        nested_32.push_str("]}}")
+    }
+    nested_32.push_str("}]}]}]}")
+    let DecodedLogs { batch: ok32_batch, .. } = decode_logs_json(nested_32.view_of())?
+    let _r32 = policy.redact_logs(move ok32_batch)
+
+    let nested_33 = std.bytes.Bytes.new()
+    nested_33.push_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":")
+    for _ in 0..33 {
+        nested_33.push_str("{\"arrayValue\":{\"values\":[")
+    }
+    nested_33.push_str("{\"intValue\":\"1\"}")
+    for _ in 0..33 {
+        nested_33.push_str("]}}")
+    }
+    nested_33.push_str("}]}]}]}")
+    let d33_res = try {
+        let DecodedLogs { batch, .. } = decode_logs_json(nested_33.view_of())?
+        let _r = policy.redact_logs(move batch)
+    }
+    match d33_res {
+        .Err(e) => assert e.kind == DecodeErrorKind.BudgetExceeded
+        .Ok(_) => assert false
+    }
+
+    // 5. Invalid UTF-8 in JSON is classified as InvalidUtf8.
+    let bad_utf8: [u8; 7] = ['{', '"', 'a', '"', ':', 0xFFu8, '}']
+    let utf8_res = try {
+        let DecodedLogs { batch, .. } = decode_logs_json(bad_utf8)?
+        let _r = policy.redact_logs(move batch)
+    }
+    match utf8_res {
+        .Err(e) => assert e.kind == DecodeErrorKind.InvalidUtf8
+        .Ok(_) => assert false
+    }
+}

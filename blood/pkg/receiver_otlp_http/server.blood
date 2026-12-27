@@ -1,13 +1,14 @@
 namespace receiver_otlp_http
 
 /// Runtime configuration for the modular OTLP/HTTP ingest receiver.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ServerConfig {
     pub max_body_bytes: u64 = 33_554_432u64
     pub max_decompressed_bytes: u64 = 67_108_864u64
     pub worker_count: u64 = 16u64
     pub idle_ms: u64 = 10_000u64
     pub profile: bool = false
+    pub budget: redaction.IngestBudget = redaction.IngestBudget.default()
 }
 
 priv const ROUTE_HEALTHZ: u32 = 1u32
@@ -28,13 +29,6 @@ priv const ACCEPT_TOKEN: u64 = 1u64
 priv const CONN_TOKEN: u64 = 1u64
 
 @derive(Copy, Eq)
-priv enum SignalKind {
-    Traces
-    Logs
-    Metrics
-}
-
-@derive(Copy, Eq)
 priv enum ContentEncoding {
     Identity
     Gzip
@@ -46,7 +40,7 @@ priv enum WireFormat {
     Protobuf
 }
 
-priv fn signal_name(kind: SignalKind) -> str {
+priv fn signal_name(kind: ingest.SignalKind) -> str {
     match kind {
         .Traces => "traces"
         .Logs => "logs"
@@ -54,7 +48,7 @@ priv fn signal_name(kind: SignalKind) -> str {
     }
 }
 
-priv fn rejected_json_field(kind: SignalKind) -> str {
+priv fn rejected_json_field(kind: ingest.SignalKind) -> str {
     match kind {
         .Traces => "rejectedSpans"
         .Logs => "rejectedLogRecords"
@@ -197,7 +191,7 @@ priv fn partial_success_message(decode_rejected: u64, sink_rejected: u64) -> str
 }
 
 priv fn emit_profile_line(
-    kind: SignalKind,
+    kind: ingest.SignalKind,
     fmt: WireFormat,
     body_bytes: u64,
     decompress_ns: u64,
@@ -244,7 +238,7 @@ priv fn emit_profile_line(
 }
 
 priv fn build_ingest_response(
-    kind: SignalKind,
+    kind: ingest.SignalKind,
     fmt: WireFormat,
     decode_rejected: u64,
     sink_rejected: u64,
@@ -263,6 +257,26 @@ priv fn build_ingest_response(
     }
 }
 
+priv fn decode_error_response(
+    kind: ingest.SignalKind,
+    err: DecodeError,
+) -> http.Response needs { ingest.TelemetrySink } {
+    match err.kind {
+        DecodeErrorKind.BudgetExceeded => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+            http.Response.error_json(413u16, "budget_exceeded", err.message)
+        }
+        DecodeErrorKind.InvalidUtf8 => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.InvalidUtf8 { signal: kind })
+            http.Response.error_json(400u16, "invalid_utf8", err.message)
+        }
+        DecodeErrorKind.Malformed => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+            http.Response.error_json(400u16, "decode_error", err.message)
+        }
+    }
+}
+
 priv linear enum DecodedPayload {
     Traces(redaction.UnredactedTraces)
     Logs(redaction.UnredactedLogs)
@@ -270,41 +284,42 @@ priv linear enum DecodedPayload {
 }
 
 priv fn decode_payload(
-    kind: SignalKind,
+    kind: ingest.SignalKind,
     payload: [u8],
     fmt: WireFormat,
-) -> (DecodedPayload, u64, u64) fails { http.Response } {
+    budget: redaction.IngestBudget,
+) -> (DecodedPayload, u64, u64) needs { ingest.TelemetrySink } fails { http.Response } {
     let t_dec = std.perf.now_ns()
     let (decoded, rejected): (DecodedPayload, u64) = match kind {
         .Traces => {
             let DecodedTraces { batch, rejected } = match fmt {
-                .Json => decode_traces_json(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Json => decode_traces_json_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
-                .Protobuf => decode_traces_proto(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Protobuf => decode_traces_proto_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
             }
             (.Traces(move batch), rejected)
         }
         .Logs => {
             let DecodedLogs { batch, rejected } = match fmt {
-                .Json => decode_logs_json(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Json => decode_logs_json_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
-                .Protobuf => decode_logs_proto(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Protobuf => decode_logs_proto_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
             }
             (.Logs(move batch), rejected)
         }
         .Metrics => {
             let DecodedMetrics { batch, rejected } = match fmt {
-                .Json => decode_metrics_json(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Json => decode_metrics_json_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
-                .Protobuf => decode_metrics_proto(payload) catch {
-                    e => fail http.Response.error_json(400u16, "decode_error", e.message)
+                .Protobuf => decode_metrics_proto_with_budget(payload, budget) catch {
+                    e => fail decode_error_response(kind, e)
                 }
             }
             (.Metrics(move batch), rejected)
@@ -315,22 +330,32 @@ priv fn decode_payload(
 }
 
 priv fn decompress_and_decode(
-    kind: SignalKind,
+    kind: ingest.SignalKind,
     raw_body: [u8],
     encoding: ContentEncoding,
     fmt: WireFormat,
     max_decompressed_bytes: u64,
-) -> (DecodedPayload, u64, u64, u64) fails { http.Response } {
+    budget: redaction.IngestBudget,
+) -> (DecodedPayload, u64, u64, u64) needs { ingest.TelemetrySink } fails { http.Response } {
     match encoding {
         .Identity => {
-            let (decoded, rejected, decode_ns) = decode_payload(kind, raw_body, fmt)?
+            let (decoded, rejected, decode_ns) = decode_payload(kind, raw_body, fmt, budget)?
             (move decoded, rejected, 0u64, decode_ns)
         }
         .Gzip => {
             let t_decomp = std.perf.now_ns()
-            let decompressed = decompress_gzip_bounded(raw_body, max_decompressed_bytes)?
+            let decompressed = decompress_gzip_bounded(raw_body, max_decompressed_bytes) catch {
+                err_resp => {
+                    if err_resp.status == 413u16 {
+                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+                    } else {
+                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+                    }
+                    fail err_resp
+                }
+            }
             let decompress_ns = std.perf.now_ns() - t_decomp
-            let (decoded, rejected, decode_ns) = decode_payload(kind, decompressed.view_of(), fmt)?
+            let (decoded, rejected, decode_ns) = decode_payload(kind, decompressed.view_of(), fmt, budget)?
             // `decompressed` drops on return here, before `submit_decoded` blocks in `TelemetrySink`.
             (move decoded, rejected, decompress_ns, decode_ns)
         }
@@ -371,13 +396,14 @@ priv fn handle_healthz() -> http.Response needs { ingest.HealthProbe } {
 
 priv fn handle_ingest(
     req: http.Request,
-    kind: SignalKind,
+    kind: ingest.SignalKind,
     config: ServerConfig,
 ) -> http.Response needs { ingest.TelemetrySink, std.sys.Stdio } {
     let t_start = std.perf.now_ns()
     let raw_body: [u8] = req.body_bytes()
     let body_bytes: u64 = raw_body.len
     if body_bytes > config.max_body_bytes {
+        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
         return http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit")
     }
 
@@ -394,8 +420,13 @@ priv fn handle_ingest(
         encoding,
         fmt,
         config.max_decompressed_bytes,
+        config.budget,
     ) catch {
         err_resp => return err_resp
+    }
+
+    if decode_rejected > 0u64 {
+        ingest.TelemetrySink.record_rejections(ingest.RejectionSample.MalformedWire { signal: kind }, decode_rejected)
     }
 
     let report = submit_decoded(move decoded) catch {
@@ -428,9 +459,9 @@ pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, 
         }
         match req.route_id() {
             ROUTE_HEALTHZ => handle_healthz()
-            ROUTE_TRACES => handle_ingest(req, SignalKind.Traces, config)
-            ROUTE_LOGS => handle_ingest(req, SignalKind.Logs, config)
-            ROUTE_METRICS => handle_ingest(req, SignalKind.Metrics, config)
+            ROUTE_TRACES => handle_ingest(req, ingest.SignalKind.Traces, config)
+            ROUTE_LOGS => handle_ingest(req, ingest.SignalKind.Logs, config)
+            ROUTE_METRICS => handle_ingest(req, ingest.SignalKind.Metrics, config)
             _ => http.Response.error_json(404u16, "not_found", "route not found")
         }
     }

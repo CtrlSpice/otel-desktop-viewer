@@ -595,3 +595,41 @@ test "256 KiB payload sheds oversized Encoder and EncodedVariantBuf scratch unde
     assert out.cap() <= MAX_RETAINED_SCRATCH_BYTES
     assert std.bytes.eq(out.as_blob(), [0x01, 0x00, 0x00, 0x02, 0x00, 0x00])
 }
+
+priv fn build_nested_array_val(depth: u64) -> redaction.RawValue {
+    let cur: redaction.RawValue = redaction.RawValue.int_val(7)
+    for _ in 0..depth {
+        let items: Vec<redaction.RawValue> = [move cur]
+        cur = redaction.RawValue.array(move items)
+    }
+    cur
+}
+
+test "Variant encoder accepts depth 32, rejects depth 33 with DepthExceeded, and matches across SipKeys" {
+    let p: redaction.Policy = redaction.Policy.default()?
+    let ok_val: redaction.RedactedValue = redact_val(p, build_nested_array_val(redaction.MAX_VALUE_DEPTH))
+    let enc_a: Encoder = Encoder.new()
+    let enc_b: Encoder = Encoder.with_sip_key(std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]))
+    let ev_a: EncodedVariant = enc_a.encode_value(ok_val)?
+    let ev_b: EncodedVariant = enc_b.encode_value(ok_val)?
+    assert ev_a == ev_b
+
+    // Deep raw value inside an already-constructed RedactedValue must still be capped at depth 32.
+    let flat_map: redaction.RedactedMap = make_nested_otlp_map(p)
+    assert enc_a.encode_map(flat_map)? == enc_b.encode_map(flat_map)?
+
+    // Defense-in-depth: redaction already caps any RedactedMap at MAX_VALUE_DEPTH, and Encoder's
+    // own depth guard rejects any value nested past MAX_VALUE_DEPTH with DepthExceeded.
+    let out: EncodedVariantBuf = EncodedVariantBuf.new()
+    let err_res: Result<(), Error> = try {
+        append_value_at_depth(mut enc_a, ok_val, 1u64)?
+    }
+    assert err_res == .Err(.DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH })
+    let fin_err: Result<(), Error> = try {
+        finalize_encode_into(.Err(.DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH }), mut out)?
+    }
+    assert fin_err == .Err(.DepthExceeded { max_depth: redaction.MAX_VALUE_DEPTH })
+}

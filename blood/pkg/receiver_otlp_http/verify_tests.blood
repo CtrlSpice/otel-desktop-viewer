@@ -571,11 +571,18 @@ priv layer NoopSink(policy: redaction.Policy): ingest.TelemetrySink {
             commit_seq: 1u64
         }
     }
+
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
 }
 
 priv layer NoopHealth: ingest.HealthProbe {
     fn schema_version() -> i64 fails { ingest.SinkError } {
         1i64
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        ingest.RejectionRing.new(ingest.SessionEpoch.initial()).snapshot()
     }
 }
 
@@ -1352,30 +1359,35 @@ test "OTLP Protobuf decoders never trap on arbitrary bytes or structured noise" 
 
 priv fn vm_fuzz_json_items(raw: [u8]) -> bool {
     let trimmed = strip_utf8_bom(raw)
+    let budget = redaction.IngestBudget.default()
     let _span_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let c = std.json.Cursor.new(trimmed)
-        let _ = decode_span_json(c, trimmed)?
+        let _ = decode_span_json(c, trimmed, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _log_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let c = std.json.Cursor.new(trimmed)
-        let _ = decode_log_record_json(c, trimmed)?
+        let _ = decode_log_record_json(c, trimmed, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _metric_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let c = std.json.Cursor.new(trimmed)
-        let _ = decode_metric_json(c, trimmed)?
+        let _ = decode_metric_json(c, trimmed, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _val_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let c = std.json.Cursor.new(trimmed)
-        let _ = decode_any_value_json(c, trimmed)?
+        let _ = decode_any_value_json(c, trimmed, 0u64, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
@@ -1384,31 +1396,36 @@ priv fn vm_fuzz_json_items(raw: [u8]) -> bool {
 }
 
 priv fn vm_fuzz_proto_items(raw: [u8]) -> bool {
-    let opts = proto_options_for(raw.len)
+    let budget = redaction.IngestBudget.default()
+    let opts = proto_options_for(raw.len, budget)
     let _span_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "Span") }
-        let _ = decode_span_proto(mut r, raw)?
+        let _ = decode_span_proto(mut r, raw, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _log_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "LogRecord") }
-        let _ = decode_log_record_proto(mut r, raw)?
+        let _ = decode_log_record_proto(mut r, raw, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _metric_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "Metric") }
-        let _ = decode_metric_proto(mut r, raw)?
+        let _ = decode_metric_proto(mut r, raw, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true
     }
     let _val_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
         let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "AnyValue") }
-        let _ = decode_any_value_proto(mut r, raw)?
+        let _ = decode_any_value_proto(mut r, raw, 0u64, mut tr)?
     } {
         .Ok(()) => true
         .Err(_) => true

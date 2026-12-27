@@ -2,6 +2,8 @@ Package {
     name: "ingest"
     caps: []
     deps: [
+        Dep { name: "ids" }
         Dep { name: "redaction" }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

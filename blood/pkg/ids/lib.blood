@@ -68,6 +68,36 @@ pub struct EntityUuid {
     priv lo: u64
 }
 
+impl std.SipHash for TraceId {
+    fn sip_hash(x: TraceId, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut buf, 0, x.hi)
+        std.bytes.store_u64_le_slice(mut buf, 8, x.lo)
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for SpanId {
+    fn sip_hash(x: SpanId, key: std.crypto.SipKey) -> u64 {
+        key.hash13_le(x.bits, 8)
+    }
+}
+
+impl std.SipHash for TimestampNs {
+    fn sip_hash(x: TimestampNs, key: std.crypto.SipKey) -> u64 {
+        key.hash13_le(x.ns, 8)
+    }
+}
+
+impl std.SipHash for EntityUuid {
+    fn sip_hash(x: EntityUuid, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut buf, 0, x.hi)
+        std.bytes.store_u64_le_slice(mut buf, 8, x.lo)
+        key.hash13(buf)
+    }
+}
+
 // --- Shared pure helpers ---
 
 priv fn load_u64_be(b: [u8], at: u64) -> u64 {
@@ -532,6 +562,25 @@ pub fn hash_le64_len_uuid(parts: Vec<str>) -> EntityUuid {
 /// Exact match to Go `searchindex/write.go` `digest`: full 64 lowercase hex of SHA-256 over `<le64 len><part>`.
 pub fn hash_le64_len_hex64(parts: Vec<str>) -> str {
     std.enc.hex_32(sha256_le64_len(parts))
+}
+
+/// Zero-clone 3-part variant of `hash_le64_len_hex64`.
+pub fn hash_le64_len_hex64_3(a: str, b: str, c: str) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_bytes: [u8; 8] = [0; 8]
+    let pa: [u8] = a
+    std.bytes.store_u64_le_slice(mut len_bytes, 0, pa.len)
+    h.update(len_bytes)
+    h.update(pa)
+    let pb: [u8] = b
+    std.bytes.store_u64_le_slice(mut len_bytes, 0, pb.len)
+    h.update(len_bytes)
+    h.update(pb)
+    let pc: [u8] = c
+    std.bytes.store_u64_le_slice(mut len_bytes, 0, pc.len)
+    h.update(len_bytes)
+    h.update(pc)
+    std.enc.hex_32(h.finish())
 }
 
 /// Pure RFC 1321 MD5 digest delegating to `std.crypto.md5`.
