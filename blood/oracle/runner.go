@@ -1,3 +1,5 @@
+//go:build blood_oracle
+
 package oracle
 
 import (
@@ -45,18 +47,18 @@ type manifestRequest struct {
 }
 
 type bloodProfileLine struct {
-	Signal          string `json:"signal"`
-	Encoding        string `json:"encoding"`
-	BodyBytes       uint64 `json:"body_bytes"`
-	DecompressNS    uint64 `json:"decompress_ns"`
-	DecodeNS        uint64 `json:"decode_ns"`
-	RedactNS        uint64 `json:"redact_ns"`
-	VariantEncodeNS uint64 `json:"variant_encode_ns"`
-	SignalWriteNS   uint64 `json:"signal_write_ns"`
-	SearchPlanNS    uint64 `json:"search_plan_ns"`
-	SearchWriteNS   uint64 `json:"search_write_ns"`
-	CommitNS        uint64 `json:"commit_ns"`
-	TotalNS         uint64 `json:"total_ns"`
+	Signal            string `json:"signal"`
+	Encoding          string `json:"encoding"`
+	BodyBytes         uint64 `json:"body_bytes"`
+	DecompressNS      uint64 `json:"decompress_ns"`
+	DecodeNS          uint64 `json:"decode_ns"`
+	RedactNS          uint64 `json:"redact_ns"`
+	VariantEncodeNS   uint64 `json:"variant_encode_ns"`
+	SignalWriteNS     uint64 `json:"signal_write_ns"`
+	SearchPlanNS      uint64 `json:"search_plan_ns"`
+	SearchWriteNS     uint64 `json:"search_write_ns"`
+	CommitNS          uint64 `json:"commit_ns"`
+	TotalNS           uint64 `json:"total_ns"`
 	Accepted          uint64 `json:"accepted"`
 	Rejected          uint64 `json:"rejected"`
 	CoalescedRequests uint64 `json:"coalesced_requests"`

@@ -1,8 +1,7 @@
-BLOOD ?= /Users/moya/.blood/bin/blood
+ifeq ($(origin BLOOD), undefined)
+BLOOD := $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
+endif
 export BLOOD_JOBS ?= 2
-GOMODCACHE ?= $(shell go env GOMODCACHE 2>/dev/null || echo /Users/moya/go/pkg/mod)
-DUCKDB_LIB_SRC := $(GOMODCACHE)/go.duckdb.org/libduckdb/darwin-arm64@v0.20001.0
-DUCKDB_INC_SRC := $(GOMODCACHE)/github.com/duckdb/duckdb-go-bindings@v0.20001.0/include
 DUCKDB_VENDOR := pkg/duckdb_sys/vendor/duckdb
 DUCKDB_STAMP := $(DUCKDB_VENDOR)/.stamp
 
@@ -10,15 +9,34 @@ DUCKDB_STAMP := $(DUCKDB_VENDOR)/.stamp
 
 vendor-duckdb: $(DUCKDB_STAMP)
 
-$(DUCKDB_STAMP):
-	@mkdir -p $(DUCKDB_VENDOR)
-	@cp -f $(DUCKDB_LIB_SRC)/*.a $(DUCKDB_VENDOR)/
-	@cp -f $(DUCKDB_LIB_SRC)/static_extension_loader.c $(DUCKDB_VENDOR)/
-	@cp -f $(DUCKDB_LIB_SRC)/duckdb_static_extension.h $(DUCKDB_VENDOR)/
-	@cp -f $(DUCKDB_INC_SRC)/duckdb.h $(DUCKDB_VENDOR)/
-	@chmod -R u+w $(DUCKDB_VENDOR)
-	@touch $(DUCKDB_STAMP)
-	@echo "Vendored DuckDB v2.0.1 static libraries into $(DUCKDB_VENDOR)"
+$(DUCKDB_STAMP): ../go.mod
+	@set -eu; \
+	platform="$$(go env GOOS)-$$(go env GOARCH)"; \
+	lib_mod="go.duckdb.org/libduckdb/$${platform}"; \
+	inc_mod="github.com/duckdb/duckdb-go-bindings"; \
+	lib_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$lib_mod")"; \
+	inc_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$inc_mod")"; \
+	stamp_key="$${platform}:$${lib_ver}:$${inc_ver}"; \
+	if [ -f "$(DUCKDB_STAMP)" ] && [ "$$(cat "$(DUCKDB_STAMP)")" = "$$stamp_key" ]; then \
+		touch "$(DUCKDB_STAMP)"; \
+		exit 0; \
+	fi; \
+	lib_src="$$(cd .. && go list -m -f '{{.Dir}}' "$$lib_mod")"; \
+	inc_src="$$(cd .. && go list -m -f '{{.Dir}}' "$$inc_mod")"; \
+	if [ -z "$$lib_src" ] || [ ! -d "$$lib_src" ] || [ -z "$$inc_src" ] || [ ! -d "$$inc_src" ]; then \
+		(cd .. && go mod download "$$lib_mod" "$$inc_mod"); \
+		lib_src="$$(cd .. && go list -m -f '{{.Dir}}' "$$lib_mod")"; \
+		inc_src="$$(cd .. && go list -m -f '{{.Dir}}' "$$inc_mod")"; \
+	fi; \
+	rm -rf "$(DUCKDB_VENDOR)"; \
+	mkdir -p "$(DUCKDB_VENDOR)"; \
+	cp -f "$${lib_src}"/*.a "$(DUCKDB_VENDOR)/"; \
+	cp -f "$${lib_src}/static_extension_loader.c" "$(DUCKDB_VENDOR)/"; \
+	cp -f "$${lib_src}/duckdb_static_extension.h" "$(DUCKDB_VENDOR)/"; \
+	cp -f "$${inc_src}/include/duckdb.h" "$(DUCKDB_VENDOR)/"; \
+	chmod -R u+w "$(DUCKDB_VENDOR)"; \
+	printf '%s\n' "$$stamp_key" > "$(DUCKDB_STAMP)"; \
+	echo "Vendored DuckDB ($${stamp_key}) static libraries into $(DUCKDB_VENDOR)"
 
 check: $(DUCKDB_STAMP)
 	$(BLOOD) check
@@ -41,10 +59,10 @@ build: $(DUCKDB_STAMP)
 	mkdir -p bin && $(BLOOD) build app/otel_blood_ingest -o bin/otel-blood-ingest
 
 test-compile-fail: $(DUCKDB_STAMP)
-	@./scripts/run_compile_fail_tests.sh
+	@BLOOD="$(BLOOD)" ./scripts/run_compile_fail_tests.sh
 
 test-oracle: build
-	cd .. && go test -v -count=1 -timeout=10m ./blood/oracle/...
+	cd .. && CGO_ENABLED=1 go test -tags=blood_oracle -v -count=1 -timeout=10m ./blood/oracle/...
 
 clean:
 	rm -rf .blood bin oracle/out $(DUCKDB_VENDOR)

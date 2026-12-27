@@ -1,3 +1,5 @@
+//go:build blood_oracle
+
 package oracle
 
 import (
@@ -60,13 +62,13 @@ func iv(v string) anyValue {
 }
 
 // buildAdversarialRequests builds a multi-batch adversarial corpus exercising:
-// - Secret redaction matching internal/redaction/policy.yaml (blocked keys, blocked values,
-//   overlapping/adjacent secrets, map key collision disambiguation, blocked key overwriting
-//   int/bool/map values, safe lookalike keys preserved)
-// - > 2^53 64-bit nanosecond timestamps and int64 boundary attributes
-// - Multi-batch same-trace_id spans with overlapping tokens
-// - All 4 metric types (gauge, sum, histogram + exemplar, exponential histogram)
-// - Rich log bodies
+//   - Secret redaction matching internal/redaction/policy.yaml (blocked keys, blocked values,
+//     overlapping/adjacent secrets, map key collision disambiguation, blocked key overwriting
+//     int/bool/map values, safe lookalike keys preserved)
+//   - > 2^53 64-bit nanosecond timestamps and int64 boundary attributes
+//   - Multi-batch same-trace_id spans with overlapping tokens
+//   - All 4 metric types (gauge, sum, histogram + exemplar, exponential histogram)
+//   - Rich log bodies
 func buildAdversarialRequests() ([]otlpRequest, error) {
 	// Nanosecond timestamps clearly above 2^53 (9007199254740992).
 	const (

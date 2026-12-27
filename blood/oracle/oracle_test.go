@@ -1,3 +1,5 @@
+//go:build blood_oracle
+
 package oracle
 
 import (

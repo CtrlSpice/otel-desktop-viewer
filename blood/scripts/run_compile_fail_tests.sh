@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOD="${BLOOD:-/Users/moya/.blood/bin/blood}"
+BLOOD="${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}"
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/blood-compile-fail.XXXXXX")"

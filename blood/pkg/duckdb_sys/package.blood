@@ -29,5 +29,24 @@ Package {
                 "c++"
             ]
         }
+        linux: Link {
+            lib_dirs: ["vendor/duckdb"]
+            libs: [
+                "duckdb_httplib"
+                "duckdb_loadable_extensions"
+                "autocomplete_extension"
+                "core_functions_extension"
+                "icu_extension"
+                "json_extension"
+                "parquet_extension"
+                "tpcds_extension"
+                "tpch_extension"
+                "duckdb_static"
+                "stdc++"
+                "m"
+                "dl"
+            ]
+            ld_flags: ["-pthread"]
+        }
     }
 }
