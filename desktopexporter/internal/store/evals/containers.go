@@ -2175,7 +2175,7 @@ func readBoundedJSONLLine(ctx context.Context, br *bufio.Reader, maxBytes int, a
 
 // streamJSONLines reads newline-delimited JSON objects in bounded chunks with a per-line byte cap.
 // If the first non-empty line is malformed or exceeds maxJSONLLineBytes, it fails the container upfront.
-// If a later line fails while sibling lines are valid, RowFault marks that single line for BisectingWrite.
+// If a later line fails while sibling lines are valid, RowFault marks that single line for upfront row refusal.
 func streamJSONLines(
 	ctx context.Context,
 	r io.Reader,

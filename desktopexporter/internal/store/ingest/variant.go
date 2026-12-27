@@ -3,17 +3,23 @@ package ingest
 import (
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"sort"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/duckdb/duckdb-go/v2"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
+
+// ErrInvalidUTF8 reports an attribute key, string value, or context string
+// containing invalid UTF-8 bytes.
+var ErrInvalidUTF8 = errors.New("invalid UTF-8 string")
 
 const (
 	variantVersion         uint8 = 1
@@ -22,11 +28,13 @@ const (
 
 	// Cap pooled scratch capacities so an unusually large or wide payload does
 	// not keep oversized backing arrays or hash tables pinned in sync.Pool.
-	maxPooledBufCap   = 64 << 10
-	maxPooledDictKeys = 512
-	maxPooledEntries  = 512
-	maxPooledFields   = 512
-	maxPooledOffsets  = 1024
+	maxPooledBufCap      = 64 << 10
+	maxPooledDictKeys    = 512
+	maxPooledEntries     = 512
+	maxPooledFields      = 512
+	maxPooledOffsets     = 1024
+	maxPooledPathDepth   = 64
+	maxPooledDigestParts = 1024
 )
 
 type variantMapEntry struct {
@@ -53,6 +61,9 @@ type variantEncoder struct {
 	entries       []variantMapEntry
 	fields        []variantFieldEntry
 	offsets       []int
+	pathStack     []any
+	digestBuf     []string
+	attrIDs       []duckdb.UUID
 }
 
 var variantEncoderPool = sync.Pool{
@@ -72,7 +83,10 @@ func putVariantEncoder(enc *variantEncoder) {
 		cap(enc.dictKeys) > maxPooledDictKeys ||
 		cap(enc.entries) > maxPooledEntries ||
 		cap(enc.fields) > maxPooledFields ||
-		cap(enc.offsets) > maxPooledOffsets {
+		cap(enc.offsets) > maxPooledOffsets ||
+		cap(enc.pathStack) > maxPooledPathDepth ||
+		cap(enc.digestBuf) > maxPooledDigestParts ||
+		cap(enc.attrIDs) > maxPooledEntries {
 		return
 	}
 	enc.reset()
@@ -89,6 +103,11 @@ func (e *variantEncoder) reset() {
 	e.entries = e.entries[:0]
 	e.fields = e.fields[:0]
 	e.offsets = e.offsets[:0]
+	clear(e.pathStack)
+	e.pathStack = e.pathStack[:0]
+	clear(e.digestBuf)
+	e.digestBuf = e.digestBuf[:0]
+	e.attrIDs = e.attrIDs[:0]
 }
 
 // ValueBytes encodes pdata directly as Parquet Variant metadata followed by its
@@ -104,14 +123,18 @@ func ValueBytes(value pcommon.Value) ([]byte, error) {
 	return enc.finish()
 }
 
+func emptyObjectVariant() []byte {
+	return []byte{
+		variantVersion, 0, 0,
+		variantObjectHeader(false, 1, 1), 0, 0,
+	}
+}
+
 // AttributeBytes encodes an owner's complete map without copying it into another
 // pdata value. Duplicate keys use the last received value, as identity hashing does.
 func AttributeBytes(attributes pcommon.Map) ([]byte, error) {
 	if attributes.Len() == 0 {
-		return []byte{
-			variantVersion, 0, 0,
-			variantObjectHeader(false, 1, 1), 0, 0,
-		}, nil
+		return emptyObjectVariant(), nil
 	}
 	enc := getVariantEncoder()
 	defer putVariantEncoder(enc)
@@ -121,18 +144,21 @@ func AttributeBytes(attributes pcommon.Map) ([]byte, error) {
 	return enc.finish()
 }
 
-func (e *variantEncoder) addKey(key string) uint32 {
+func (e *variantEncoder) addKey(key string) (uint32, error) {
+	if !utf8.ValidString(key) {
+		return 0, fmt.Errorf("%w in attribute key", ErrInvalidUTF8)
+	}
 	if e.dict == nil {
 		e.dict = make(map[string]uint32, 16)
 	}
 	if id, ok := e.dict[key]; ok {
-		return id
+		return id, nil
 	}
 	id := uint32(len(e.dictKeys))
 	e.dict[key] = id
 	e.dictKeys = append(e.dictKeys, key)
 	e.totalDictSize += len(key)
-	return id
+	return id, nil
 }
 
 func (e *variantEncoder) finish() ([]byte, error) {
@@ -166,8 +192,7 @@ func (e *variantEncoder) finish() ([]byte, error) {
 	return out, nil
 }
 
-func (e *variantEncoder) appendMap(attributes pcommon.Map) error {
-	start := len(e.buf)
+func (e *variantEncoder) pushSortedMapEntries(attributes pcommon.Map) (int, int) {
 	entryBase := len(e.entries)
 	e.entries = slices.Grow(e.entries, attributes.Len())
 	for key, value := range attributes.All() {
@@ -202,25 +227,10 @@ func (e *variantEncoder) appendMap(attributes pcommon.Map) error {
 			e.entries = e.entries[:entryBase+write]
 		}
 	}
+	return entryBase, len(e.entries)
+}
 
-	entryEnd := len(e.entries)
-	fieldBase := len(e.fields)
-	e.fields = slices.Grow(e.fields, entryEnd-entryBase)
-	var maxID uint32
-	for i := entryBase; i < entryEnd; i++ {
-		entry := e.entries[i]
-		id := e.addKey(entry.key)
-		if id > maxID {
-			maxID = id
-		}
-		e.fields = append(e.fields, variantFieldEntry{id: id, offset: len(e.buf) - start})
-		if err := e.appendValue(entry.value); err != nil {
-			return err
-		}
-	}
-	clear(e.entries[entryBase:entryEnd])
-	e.entries = e.entries[:entryBase]
-
+func (e *variantEncoder) finishObject(start, fieldBase int, maxID uint32) {
 	fields := e.fields[fieldBase:]
 	sz := len(fields)
 	dataSize := len(e.buf) - start
@@ -246,22 +256,10 @@ func (e *variantEncoder) appendMap(attributes pcommon.Map) error {
 		writeVariantOffset(e.buf[offsetStart+i*int(offsetSize):], field.offset, offsetSize)
 	}
 	writeVariantOffset(e.buf[offsetStart+sz*int(offsetSize):], dataSize, offsetSize)
-
 	e.fields = e.fields[:fieldBase]
-	return nil
 }
 
-func (e *variantEncoder) appendSlice(slice pcommon.Slice) error {
-	start := len(e.buf)
-	offBase := len(e.offsets)
-	e.offsets = slices.Grow(e.offsets, slice.Len())
-	for _, child := range slice.All() {
-		e.offsets = append(e.offsets, len(e.buf)-start)
-		if err := e.appendValue(child); err != nil {
-			return err
-		}
-	}
-
+func (e *variantEncoder) finishArray(start, offBase int) {
 	offsets := e.offsets[offBase:]
 	sz := len(offsets)
 	dataSize := len(e.buf) - start
@@ -284,8 +282,46 @@ func (e *variantEncoder) appendSlice(slice pcommon.Slice) error {
 		writeVariantOffset(e.buf[offsetsStart+i*int(offsetSize):], off, offsetSize)
 	}
 	writeVariantOffset(e.buf[offsetsStart+sz*int(offsetSize):], dataSize, offsetSize)
-
 	e.offsets = e.offsets[:offBase]
+}
+
+func (e *variantEncoder) appendMap(attributes pcommon.Map) error {
+	start := len(e.buf)
+	entryBase, entryEnd := e.pushSortedMapEntries(attributes)
+	fieldBase := len(e.fields)
+	e.fields = slices.Grow(e.fields, entryEnd-entryBase)
+	var maxID uint32
+	for i := entryBase; i < entryEnd; i++ {
+		entry := e.entries[i]
+		id, err := e.addKey(entry.key)
+		if err != nil {
+			return err
+		}
+		if id > maxID {
+			maxID = id
+		}
+		e.fields = append(e.fields, variantFieldEntry{id: id, offset: len(e.buf) - start})
+		if err := e.appendValue(entry.value); err != nil {
+			return err
+		}
+	}
+	clear(e.entries[entryBase:entryEnd])
+	e.entries = e.entries[:entryBase]
+	e.finishObject(start, fieldBase, maxID)
+	return nil
+}
+
+func (e *variantEncoder) appendSlice(slice pcommon.Slice) error {
+	start := len(e.buf)
+	offBase := len(e.offsets)
+	e.offsets = slices.Grow(e.offsets, slice.Len())
+	for _, child := range slice.All() {
+		e.offsets = append(e.offsets, len(e.buf)-start)
+		if err := e.appendValue(child); err != nil {
+			return err
+		}
+	}
+	e.finishArray(start, offBase)
 	return nil
 }
 
@@ -296,6 +332,9 @@ func (e *variantEncoder) appendValue(v pcommon.Value) error {
 		return nil
 	case pcommon.ValueTypeStr:
 		s := v.Str()
+		if !utf8.ValidString(s) {
+			return fmt.Errorf("%w in string value", ErrInvalidUTF8)
+		}
 		if len(s) <= variantMaxShortString {
 			e.buf = append(e.buf, variantShortStringHeader(len(s)))
 			e.buf = append(e.buf, s...)

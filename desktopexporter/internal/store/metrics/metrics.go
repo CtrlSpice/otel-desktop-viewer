@@ -24,18 +24,26 @@ var (
 	ErrMetricsStoreInternal  = errors.New("metrics store internal error")
 )
 
+// PreparedBatch holds validated, pre-encoded Metrics ready to write on a DuckDB connection.
+type PreparedBatch = nested.PreparedMetrics
+
+// Prepare validates and encodes sealed Metrics outside DuckDB's write lock.
+func Prepare(ctx context.Context, sealed redaction.RedactedMetrics) (*PreparedBatch, error) {
+	return nested.PrepareMetrics(ctx, sealed)
+}
+
+// IngestPrepared writes a previously prepared Metrics batch in a single transaction.
+func IngestPrepared(ctx context.Context, conn driver.Conn, prepared *PreparedBatch) (rejected ingest.Rejected, err error) {
+	return nested.IngestPreparedMetrics(ctx, conn, prepared)
+}
+
 // IngestReport reports rejected Metrics while retaining accepted records.
 func IngestReport(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (rejected ingest.Rejected, err error) {
-	if _, err := sealed.Metrics(); err != nil {
+	prepared, err := Prepare(ctx, sealed)
+	if err != nil {
 		return ingest.Rejected{}, err
 	}
-	defer func() {
-		err = ingest.InterruptedContextError(ctx, err)
-		if rejected.Count() == 0 {
-			rejected = ingest.Rejected{}
-		}
-	}()
-	return nested.IngestMetrics(ctx, conn, sealed)
+	return IngestPrepared(ctx, conn, prepared)
 }
 
 // GetMetric returns the exact stored Metric identity and a catalogue of its

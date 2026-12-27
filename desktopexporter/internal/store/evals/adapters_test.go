@@ -105,7 +105,7 @@ func TestHarborSingleTrialAndMultiTrialOrcaBenchAdapters(t *testing.T) {
 	assert.Equal(t, 1, sum1.WrittenResults)
 	assert.Zero(t, sum1.RejectedResults)
 
-	// 2. Multi-trial ORCA-bench job directory with multi-dimensional rewards + 1 corrupt trial isolated by BisectingWrite.
+	// 2. Multi-trial ORCA-bench job directory with multi-dimensional rewards + 1 corrupt trial refused upfront.
 	jobDir := filepath.Join(t.TempDir(), "orca-job-01")
 	tGood := filepath.Join(jobDir, "orca-nav__001")
 	tBad := filepath.Join(jobDir, "orca-broken__002")
@@ -616,7 +616,7 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 		return nil
 	}))
 
-	// 2. Generic JSONL with 2 valid rows and 1 bad row (invalid trace_id + malformed line) isolated via BisectingWrite.
+	// 2. Generic JSONL with 2 valid rows and bad rows (invalid trace_id + malformed line) refused upfront.
 	jsonlPath := filepath.Join(t.TempDir(), "generic.jsonl")
 	require.NoError(t, os.WriteFile(jsonlPath, []byte(
 		`{"case_id":"g1","input":"hello","output":"world","score":1.0,"cost":0.02}`+"\n"+

@@ -2383,3 +2383,137 @@ func TestIngestReportRejectsUnsealedMetrics(t *testing.T) {
 	require.Equal(t, 0, storetest.CountRows(t, s, ctx, `select count(*) from metrics`))
 	require.Equal(t, 0, storetest.CountRows(t, s, ctx, `select count(*) from metric_datapoints`))
 }
+
+func TestIngestPreparedRejectsUnsealedAndDoubleConsume(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	for name, prepared := range map[string]*metrics.PreparedBatch{
+		"nil":      nil,
+		"unsealed": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep, err := metrics.IngestPrepared(canceledCtx, nil, prepared)
+			require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+			assert.Zero(t, rep.Count())
+		})
+	}
+
+	sealed := redactiontest.SealMetrics(t, createTestMetricsPdataN(2))
+	prepared, err := metrics.Prepare(ctx, sealed)
+	require.NoError(t, err)
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		rep, err := metrics.IngestPrepared(ctx, conn, prepared)
+		require.NoError(t, err)
+		assert.Zero(t, rep.Count())
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, storetest.CountRows(t, s, ctx, `select count(*) from metrics`))
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		rep, err := metrics.IngestPrepared(ctx, conn, prepared)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "already consumed")
+		assert.Zero(t, rep.Count())
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, storetest.CountRows(t, s, ctx, `select count(*) from metrics`))
+}
+
+func TestIngestPreparedRejectsInvalidUTF8PerMetric(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	batch := pmetric.NewMetrics()
+	rm := batch.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "utf8-test")
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("scope")
+
+	// Ordinal 0: valid gauge.
+	m0 := sm.Metrics().AppendEmpty()
+	m0.SetName("valid.first")
+	dp0 := m0.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp0.SetTimestamp(100)
+	dp0.SetDoubleValue(1.5)
+	dp0.Attributes().PutStr("ok", "yes")
+	ex0 := dp0.Exemplars().AppendEmpty()
+	ex0.SetTimestamp(100)
+	ex0.SetDoubleValue(1.5)
+	ex0.FilteredAttributes().PutStr("ex", "ok")
+
+	// Ordinal 1: invalid UTF-8 in metric name.
+	m1 := sm.Metrics().AppendEmpty()
+	m1.SetName("bad\xffname")
+	dp1 := m1.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp1.SetTimestamp(200)
+	dp1.SetDoubleValue(2.5)
+
+	// Ordinal 2: valid first datapoint, invalid UTF-8 in second datapoint attribute.
+	m2 := sm.Metrics().AppendEmpty()
+	m2.SetName("partial.invalid")
+	sum := m2.SetEmptySum()
+	dp2a := sum.DataPoints().AppendEmpty()
+	dp2a.SetTimestamp(300)
+	dp2a.SetIntValue(10)
+	dp2a.Attributes().PutStr("ok", "first")
+	dp2b := sum.DataPoints().AppendEmpty()
+	dp2b.SetTimestamp(301)
+	dp2b.SetIntValue(20)
+	dp2b.Attributes().PutStr("bad", "val\xff")
+
+	// Ordinal 3: valid histogram.
+	m3 := sm.Metrics().AppendEmpty()
+	m3.SetName("valid.last")
+	dp3 := m3.SetEmptyHistogram().DataPoints().AppendEmpty()
+	dp3.SetTimestamp(400)
+	dp3.SetCount(3)
+	dp3.SetSum(6)
+
+	// Ordinal 4: invalid resource schema URL with an unsupported Summary metric.
+	badRM := batch.ResourceMetrics().AppendEmpty()
+	badRM.SetSchemaUrl("bad\xffschema")
+	badSM := badRM.ScopeMetrics().AppendEmpty()
+	badSum := badSM.Metrics().AppendEmpty()
+	badSum.SetName("unsupported.under.bad.resource")
+	badSum.SetEmptySummary()
+
+	// Ordinal 5: invalid resource schema URL with a valid Gauge metric.
+	badGauge := badSM.Metrics().AppendEmpty()
+	badGauge.SetName("gauge.under.bad.resource")
+	badGauge.SetEmptyGauge()
+
+	sealed := redactiontest.SealMetrics(t, batch)
+	prepared, err := metrics.Prepare(ctx, sealed)
+	require.NoError(t, err)
+
+	var rejected ingest.Rejected
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		var err error
+		rejected, err = metrics.IngestPrepared(ctx, conn, prepared)
+		return err
+	}))
+
+	require.Equal(t, 4, rejected.Count())
+	assert.Equal(t, 1, rejected.Items[0].Ordinal)
+	assert.ErrorIs(t, rejected.Items[0].Reason, ingest.ErrInvalidUTF8)
+	assert.Equal(t, 2, rejected.Items[1].Ordinal)
+	assert.ErrorIs(t, rejected.Items[1].Reason, ingest.ErrInvalidUTF8)
+	assert.Equal(t, 4, rejected.Items[2].Ordinal)
+	assert.ErrorIs(t, rejected.Items[2].Reason, metrics.ErrUnsupportedMetricType)
+	assert.Equal(t, 5, rejected.Items[3].Ordinal)
+	assert.ErrorIs(t, rejected.Items[3].Reason, ingest.ErrInvalidUTF8)
+
+	ids := metricMetricIDs(t, s, ctx)
+	require.Len(t, ids, 2)
+	assert.Contains(t, ids, "valid.first")
+	assert.Contains(t, ids, "valid.last")
+	assert.NotContains(t, ids, "partial.invalid")
+	require.Equal(t, 2, storetest.CountRows(t, s, ctx, `select count(*) from metric_datapoints`))
+	require.Equal(t, 1, storetest.CountRows(t, s, ctx, `select count(*) from exemplars`))
+}

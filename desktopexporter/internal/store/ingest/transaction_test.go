@@ -135,7 +135,7 @@ func (c failingCommitConn) ExecContext(ctx context.Context, query string, args [
 	return c.exec.ExecContext(ctx, query, args)
 }
 
-func TestInTransaction_BeginAndCommitFaultsMarkNotRowFault(t *testing.T) {
+func TestInTransaction_BeginAndCommitFaultsWrapInternalError(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 
@@ -149,7 +149,6 @@ func TestInTransaction_BeginAndCommitFaultsMarkNotRowFault(t *testing.T) {
 
 		err := ingest.InTransaction(ctx, conn, func() error { return nil })
 		require.ErrorIs(t, err, ingest.ErrIngestInternal)
-		require.ErrorIs(t, err, ingest.ErrNotRowFault)
 		return nil
 	}))
 
@@ -161,7 +160,6 @@ func TestInTransaction_BeginAndCommitFaultsMarkNotRowFault(t *testing.T) {
 		}
 		err := ingest.InTransaction(ctx, wrapped, func() error { return nil })
 		require.ErrorIs(t, err, ingest.ErrIngestInternal)
-		require.ErrorIs(t, err, ingest.ErrNotRowFault)
 		require.ErrorIs(t, err, driver.ErrBadConn)
 		return nil
 	}))

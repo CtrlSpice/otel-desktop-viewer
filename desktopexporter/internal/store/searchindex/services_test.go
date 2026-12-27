@@ -37,23 +37,24 @@ func TestWriteServicesParityDeleteAndReingest(t *testing.T) {
 	resTyped := uuid.MustParse("70000000-0000-4000-8000-000000000006")
 	scopeID := uuid.MustParse("71000000-0000-4000-8000-000000000001")
 
-	scope := map[string]any{
-		"id":         duckdb.UUID(scopeID),
-		"schema_url": "",
-		"name":       "test-scope",
-		"version":    "1.0",
-		"attributes": encodeTestVariantMap(t, map[string]any{}),
+	scope := ScopeContext{
+		ID:        duckdb.UUID(scopeID),
+		SchemaURL: "",
+		Name:      "test-scope",
+		Version:   "1.0",
 	}
 
-	makeRes := func(id uuid.UUID, attrs map[string]any) map[string]any {
-		return map[string]any{
-			"id":         duckdb.UUID(id),
-			"schema_url": "",
-			"attributes": encodeTestVariantMap(t, attrs),
+	makeRes := func(id uuid.UUID, attrs map[string]any) ResourceContext {
+		raw := encodeTestVariantMap(t, attrs)
+		return ResourceContext{
+			ID:         duckdb.UUID(id),
+			SchemaURL:  "",
+			Attributes: raw,
+			Entries:    testCompactEntries(t, "attributes", raw),
 		}
 	}
 
-	resInputs := []map[string]any{
+	resInputs := []ResourceContext{
 		makeRes(resA1, map[string]any{"service.name": "checkout", "service.namespace": "prod", "extra": "one"}),
 		makeRes(resA2, map[string]any{"service.name": "checkout", "service.namespace": "prod", "extra": "two"}),
 		makeRes(resMissing, map[string]any{"host.name": "orphan"}),
@@ -62,11 +63,13 @@ func TestWriteServicesParityDeleteAndReingest(t *testing.T) {
 		makeRes(resTyped, map[string]any{"service.name": int64(42), "service.namespace": true}),
 	}
 
-	writeBatch := func(inputs []map[string]any) {
+	writeBatch := func(inputs []ResourceContext) {
 		var b Batch
 		for i, res := range inputs {
-			resRef, scopeRef, err := b.Contexts(res, scope)
-			require.NoError(t, err)
+			beforeLen := len(res.Entries)
+			resRef, scopeRef := b.RegisterContexts(res, scope)
+			require.Len(t, res.Entries, beforeLen, "RegisterContexts must not mutate caller ResourceContext.Entries")
+			require.Empty(t, scope.Entries, "RegisterContexts must not mutate caller ScopeContext.Entries")
 			logID := uuid.New().String()
 			o := Object{
 				Ref:         "log:log:" + logID,
@@ -77,7 +80,8 @@ func TestWriteServicesParityDeleteAndReingest(t *testing.T) {
 				ResourceRef: resRef,
 				ScopeRef:    scopeRef,
 			}
-			require.NoError(t, o.AddStrings(map[string]any{"severityText": "INFO", "eventName": string(rune('a' + i))}))
+			o.AddStringField("eventName", string(rune('a'+i)))
+			o.AddStringField("severityText", "INFO")
 			b.Add(o)
 		}
 		require.NoError(t, sqlConn.Raw(func(raw any) error {
@@ -136,7 +140,7 @@ func TestWriteServicesParityDeleteAndReingest(t *testing.T) {
 	// Batch 2: add a 3rd resource sharing existing checkoutRef — must skip decoding
 	// search_services while still mapping the new resource_id.
 	resA3 := uuid.MustParse("70000000-0000-4000-8000-000000000007")
-	writeBatch([]map[string]any{
+	writeBatch([]ResourceContext{
 		makeRes(resA3, map[string]any{"service.name": "checkout", "service.namespace": "prod", "extra": "three"}),
 	})
 	require.NoError(t, db.QueryRowContext(ctx, `select count(*) from search_service_resources where service_ref = ?`, checkoutRef).Scan(&resCount))
@@ -154,7 +158,7 @@ func TestWriteServicesParityDeleteAndReingest(t *testing.T) {
 
 	// Batch 3: re-ingest checkout service — stateless check must see it is gone
 	// and re-insert exact identical row.
-	writeBatch([]map[string]any{resInputs[0]})
+	writeBatch([]ResourceContext{resInputs[0]})
 	afterReingest := fetchServices()
 	require.Equal(t, initial, afterReingest)
 	require.NoError(t, db.QueryRowContext(ctx, `select count(*) from search_service_resources where service_ref = ?`, checkoutRef).Scan(&resCount))

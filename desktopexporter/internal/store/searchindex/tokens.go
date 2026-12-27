@@ -461,8 +461,8 @@ func (ts *tokenStage) addObjectTokens(o Object) error {
 				ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, e.KeyText)
 			}
 		}
-		if !e.Container && e.NativeText != nil && *e.NativeText != "" {
-			ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, *e.NativeText)
+		if !e.Container && e.Text != "" {
+			ts.buf = AppendExtractedTokens(ts.buf, ts.tokenSeen, e.Text)
 		}
 	}
 	for _, tok := range ts.buf {
