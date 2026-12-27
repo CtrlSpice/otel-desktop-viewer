@@ -12,7 +12,7 @@ env:
 
 before:
   hooks:
-    - cmd: go mod tidy
+    - cmd: go mod tidy -diff
 
 builds:
   - id: macos_arm64

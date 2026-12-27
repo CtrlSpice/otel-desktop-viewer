@@ -5,19 +5,23 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-permissions:
-  contents: write
-  id-token: write
-  packages: write
-  actions: write
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   build-frontend:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -27,27 +31,44 @@ jobs:
         working-directory: desktopexporter/internal/frontend
       - name: Build embedded frontend
         run: make build-ts
-      - name: Verify embedded frontend matches committed static assets
+      - name: Verify embedded assets match committed files
+        shell: bash
         run: |
-          status="$(git status --porcelain -- desktopexporter/internal/server/static)"
+          set -euo pipefail
+          test -s desktopexporter/internal/server/static/index.html
+          test -s internal/mcpserver/assets/mcp-app.html
+          status="$(git status --porcelain -- desktopexporter/internal/server/static internal/mcpserver/assets/mcp-app.html)"
           if [ -n "$status" ]; then
-            echo "::error::Built frontend static assets differ from committed static/ directory"
+            echo "::error::Built embedded assets differ from committed files"
             printf '%s\n' "$status"
             exit 1
           fi
       - name: Upload embedded frontend
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: embedded-frontend
           path: desktopexporter/internal/server/static/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload embedded MCP app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: embedded-mcp-app
+          path: internal/mcpserver/assets/mcp-app.html
+          if-no-files-found: error
           retention-days: 1
 
   prepare:
     needs: build-frontend
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             build_id: macos_arm64
             goos: darwin
             goarch: arm64
@@ -59,42 +80,55 @@ jobs:
             build_id: linux_arm64
             goos: linux
             goarch: arm64
-          - os: windows-latest
+          - os: windows-2025
             build_id: windows_amd64
             goos: windows
             goarch: amd64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Clear tracked static assets
+          persist-credentials: false
+      - name: Clear tracked embedded assets
         shell: bash
-        run: rm -rf desktopexporter/internal/server/static/*
+        run: |
+          set -euo pipefail
+          rm -rf desktopexporter/internal/server/static/*
+          rm -f internal/mcpserver/assets/mcp-app.html
       - name: Download embedded frontend
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: embedded-frontend
           path: desktopexporter/internal/server/static/
-      - name: Verify embedded frontend matches committed static assets
+      - name: Download embedded MCP app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: embedded-mcp-app
+          path: internal/mcpserver/assets/
+      - name: Verify embedded assets match committed files
         shell: bash
         run: |
-          status="$(git status --porcelain -- desktopexporter/internal/server/static)"
+          set -euo pipefail
+          test -s desktopexporter/internal/server/static/index.html
+          test -s internal/mcpserver/assets/mcp-app.html
+          status="$(git status --porcelain -- desktopexporter/internal/server/static internal/mcpserver/assets/mcp-app.html)"
           if [ -n "$status" ]; then
-            echo "::error::Built frontend static assets differ from committed static/ directory"
+            echo "::error::Built embedded assets differ from committed files"
             printf '%s\n' "$status"
             exit 1
           fi
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
-      - name: Tidy Go module
-        run: go mod tidy
+      - name: Check Go module tidiness
+        run: go mod tidy -diff
       # duckdb-go-bindings' Windows archive requires the C:\mingw64 toolchain (#324).
       - name: Pin the C toolchain cgo uses (Windows)
-        if: matrix.os == 'windows-latest'
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
         run: |
           $bin = 'C:\mingw64\bin'
           if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) {
@@ -104,7 +138,8 @@ jobs:
           echo $bin >> $env:GITHUB_PATH
 
       - name: Verify cgo uses it (Windows)
-        if: matrix.os == 'windows-latest'
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
         run: |
           $actual = (Get-Command gcc -ErrorAction SilentlyContinue).Source
           Write-Host "cgo will use $actual"
@@ -116,17 +151,17 @@ jobs:
 
       - name: Set up Docker Buildx
         if: matrix.goos == 'linux'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry
         if: matrix.goos == 'linux'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Run GoReleaser
         id: goreleaser
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser-pro
           version: v2.19.0
@@ -148,9 +183,12 @@ jobs:
           MACOS_NOTARY_ISSUER_ID: ${{ matrix.goos == 'darwin' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
       - name: Verify GoReleaser partial artifact
         shell: bash
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          dir="dist/${{ matrix.goos }}_${{ matrix.goarch }}"
+          dir="dist/${TARGET_GOOS}_${TARGET_GOARCH}"
           if [[ ! -d "$dir" ]] || [[ -z "$(find "$dir" -type f | head -1)" ]]; then
             echo "::error::GoReleaser did not produce partial artifacts in $dir"
             find dist -type f 2>/dev/null || true
@@ -161,14 +199,18 @@ jobs:
       - name: Verify Linux glibc baseline
         if: matrix.goos == 'linux'
         shell: bash
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
+          target_dir="dist/${TARGET_GOOS}_${TARGET_GOARCH}"
           bins=()
           while IFS= read -r -d '' candidate; do
             bins+=("$candidate")
-          done < <(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f -name 'otel-desktop-viewer' -print0)
+          done < <(find "$target_dir" -type f -name 'otel-desktop-viewer' -print0)
           if [[ ${#bins[@]} -ne 1 ]]; then
-            echo "::error::Expected 1 Linux GoReleaser binary in dist/${{ matrix.goos }}_${{ matrix.goarch }}, found ${#bins[@]}"
+            echo "::error::Expected 1 Linux GoReleaser binary in ${target_dir}, found ${#bins[@]}"
             exit 1
           fi
           bin="${bins[0]}"
@@ -190,9 +232,13 @@ jobs:
       # Tar preserves executable permissions, symlinks and hidden context files.
       - name: Archive GoReleaser context
         shell: bash
-        run: tar -czf "${{ matrix.build_id }}.tar.gz" -C dist "${{ matrix.goos }}_${{ matrix.goarch }}"
+        env:
+          BUILD_ID: ${{ matrix.build_id }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+        run: tar -czf "${BUILD_ID}.tar.gz" -C dist "${TARGET_GOOS}_${TARGET_GOARCH}"
       - name: Upload GoReleaser context
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goreleaser-context-${{ matrix.build_id }}
           path: ${{ matrix.build_id }}.tar.gz
@@ -219,7 +265,7 @@ jobs:
           done
 
       - name: Set up Node for desktop packaging
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -228,6 +274,9 @@ jobs:
       - name: Install desktop dependencies
         run: npm ci
         working-directory: desktop
+
+      - name: Verify desktop lockfile matches node_modules
+        run: node desktopexporter/internal/frontend/scripts/check-lockfile.ts --desktop-only
 
       - name: Stage macOS App Store Connect key for desktop notarization
         if: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
@@ -253,6 +302,8 @@ jobs:
       - name: Package desktop installer
         shell: bash
         env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
           CSC_LINK: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_P12 || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_PASSWORD || '' }}
           APPLE_API_KEY_ID: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_NOTARY_KEY_ID || '' }}
@@ -260,12 +311,13 @@ jobs:
           OTEL_DESKTOP_NOTARIZE: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && '1' || '0' }}
         run: |
           set -euo pipefail
+          target_dir="dist/${TARGET_GOOS}_${TARGET_GOARCH}"
           bins=()
           while IFS= read -r -d '' candidate; do
             bins+=("$candidate")
-          done < <(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f \( -name 'otel-desktop-viewer' -o -name 'otel-desktop-viewer.exe' \) -print0)
+          done < <(find "$target_dir" -type f \( -name 'otel-desktop-viewer' -o -name 'otel-desktop-viewer.exe' \) -print0)
           if [[ ${#bins[@]} -ne 1 ]]; then
-            echo "::error::Expected 1 GoReleaser binary in dist/${{ matrix.goos }}_${{ matrix.goarch }}, found ${#bins[@]}"
+            echo "::error::Expected 1 GoReleaser binary in ${target_dir}, found ${#bins[@]}"
             exit 1
           fi
           export OTEL_DESKTOP_PREBUILT_BINARY="${bins[0]}"
@@ -290,7 +342,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/AuthKey.p8"
 
       - name: Upload desktop installer artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-installer-${{ matrix.build_id }}
           path: |
@@ -307,20 +359,26 @@ jobs:
   release:
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Tag publishing uses the scoped release app token; GITHUB_TOKEN only needs read contents and GHCR push.
+    permissions:
+      contents: read
+      packages: write
     concurrency:
       group: release-publish
       cancel-in-progress: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
       - name: Download GoReleaser contexts from this run
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: goreleaser-context-*
           path: release-contexts
@@ -360,7 +418,7 @@ jobs:
       - name: Generate release app token
         id: release-app-token
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -369,17 +427,17 @@ jobs:
             otel-desktop-viewer
             homebrew-otel-desktop-viewer
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Complete release
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser-pro
           version: v2.19.0
@@ -393,12 +451,12 @@ jobs:
           FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
 
       - name: Set up Node for release publishing
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
       - name: Download desktop installers from this run
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-installer-*
           path: desktop-installers
