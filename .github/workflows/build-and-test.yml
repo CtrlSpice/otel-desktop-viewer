@@ -1,7 +1,10 @@
 name: Build and Test
 
-on: 
+on:
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -9,22 +12,317 @@ permissions:
 # Cancel superseded runs for the same pull request.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_release_config: ${{ steps.classify.outputs.run_release_config }}
+      run_go_checks: ${{ steps.classify.outputs.run_go_checks }}
+      run_build: ${{ steps.classify.outputs.run_build }}
+      build_matrix: ${{ steps.classify.outputs.build_matrix }}
+      run_frontend: ${{ steps.classify.outputs.run_frontend }}
+      run_browser: ${{ steps.classify.outputs.run_browser }}
+      run_desktop: ${{ steps.classify.outputs.run_desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check diff hygiene
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_ref="$BASE_SHA"
+            if [[ -z "$base_ref" ]] || ! git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+              base_ref="HEAD^1"
+            fi
+            git diff --check "${base_ref}...HEAD"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            zero_sha="0000000000000000000000000000000000000000"
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "$zero_sha" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git diff --check "${BEFORE_SHA}..HEAD"
+            fi
+          fi
+
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          linux_matrix='{"include":[{"os":"ubuntu-22.04","goos":"","goarch":"","no_windows_service":""}]}'
+          full_matrix='{"include":[{"os":"ubuntu-22.04","goos":"","goarch":"","no_windows_service":""},{"os":"macos-15","goos":"darwin","goarch":"arm64","no_windows_service":""},{"os":"windows-2025","goos":"","goarch":"","no_windows_service":"0"}]}'
+
+          run_release_config=false
+          run_go_checks=false
+          run_build=false
+          run_frontend=false
+          run_browser=false
+          run_desktop=false
+          cross_os=false
+          run_actionlint=false
+          lint_all_workflows=false
+          changed_workflows=""
+          build_matrix="$linux_matrix"
+
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            run_release_config=true
+            run_go_checks=true
+            run_build=true
+            run_frontend=true
+            run_browser=true
+            run_desktop=true
+            cross_os=true
+            run_actionlint=true
+            build_matrix="$full_matrix"
+          else
+            base_ref="$BASE_SHA"
+            if [[ -z "$base_ref" ]] || ! git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+              base_ref="HEAD^1"
+            fi
+
+            while IFS= read -r f; do
+              [[ -z "$f" ]] && continue
+
+              # Documentation, repository governance, and Dependabot config skip builds.
+              if [[ "$f" != */* && ( "$f" == *.md || "$f" == LICENSE || "$f" == LICENSE.* ) ]]; then
+                continue
+              fi
+              case "$f" in
+                docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|.github/FUNDING.yml|.github/secret_scanning.yml|.github/CODEOWNERS|.github/dependabot.yml)
+                  continue
+                  ;;
+              esac
+
+              case "$f" in
+                *_windows*|*_darwin*|*_unix*|*_linux*)
+                  cross_os=true
+                  ;;
+              esac
+
+              case "$f" in
+                .github/workflows/build-and-test.yml)
+                  run_actionlint=true
+                  run_release_config=true
+                  run_go_checks=true
+                  run_build=true
+                  run_frontend=true
+                  run_browser=true
+                  cross_os=true
+                  changed_workflows+="${changed_workflows:+$'\n'}${f}"
+                  ;;
+                .github/actions/*)
+                  lint_all_workflows=true
+                  run_actionlint=true
+                  run_release_config=true
+                  run_go_checks=true
+                  run_build=true
+                  run_frontend=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+                .github/workflows/release.yml)
+                  # release.yml is excluded until its PowerShell shells and action inputs are updated.
+                  run_release_config=true
+                  ;;
+                .github/workflows/*.yml|.github/workflows/*.yaml)
+                  run_actionlint=true
+                  run_release_config=true
+                  changed_workflows+="${changed_workflows:+$'\n'}${f}"
+                  ;;
+                .github/workflows/*)
+                  run_actionlint=true
+                  run_release_config=true
+                  ;;
+                .github/scripts/*)
+                  run_go_checks=true
+                  run_build=true
+                  cross_os=true
+                  ;;
+                .goreleaser.yaml|Dockerfile|Dockerfile.*|.dockerignore)
+                  run_release_config=true
+                  run_build=true
+                  cross_os=true
+                  ;;
+                Makefile)
+                  run_release_config=true
+                  run_go_checks=true
+                  run_build=true
+                  run_frontend=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+                .nvmrc)
+                  run_frontend=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+                go.mod|go.sum)
+                  run_release_config=true
+                  run_go_checks=true
+                  run_build=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+                main.go|cmd/*|internal/cli/*)
+                  run_go_checks=true
+                  run_build=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+                desktop/*)
+                  run_frontend=true
+                  cross_os=true
+                  ;;
+                desktopexporter/internal/frontend/*|third_party/madoromi/*)
+                  run_frontend=true
+                  run_browser=true
+                  ;;
+                desktopexporter/internal/server/static/*|internal/mcpserver/assets/*)
+                  run_frontend=true
+                  run_go_checks=true
+                  run_build=true
+                  run_browser=true
+                  ;;
+                desktopexporter/*|internal/*|testdata/*)
+                  run_go_checks=true
+                  run_build=true
+                  run_browser=true
+                  ;;
+                skills/*|plugins/*)
+                  run_go_checks=true
+                  run_build=true
+                  ;;
+                *)
+                  run_release_config=true
+                  run_go_checks=true
+                  run_build=true
+                  run_frontend=true
+                  run_browser=true
+                  cross_os=true
+                  ;;
+              esac
+            done < <(git -c core.quotepath=false diff --no-renames --name-only "${base_ref}...HEAD")
+
+            if [[ "$lint_all_workflows" == "true" ]]; then
+              changed_workflows=""
+            fi
+
+            if [[ "$cross_os" == "true" ]]; then
+              build_matrix="$full_matrix"
+              run_desktop=true
+            else
+              build_matrix="$linux_matrix"
+              run_desktop=false
+            fi
+          fi
+
+          {
+            echo "run_release_config=${run_release_config}"
+            echo "run_go_checks=${run_go_checks}"
+            echo "run_build=${run_build}"
+            echo "build_matrix=${build_matrix}"
+            echo "run_frontend=${run_frontend}"
+            echo "run_browser=${run_browser}"
+            echo "run_desktop=${run_desktop}"
+            echo "run_actionlint=${run_actionlint}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$changed_workflows" ]]; then
+            {
+              echo "changed_workflows<<EOF_CHANGED_WORKFLOWS"
+              printf '%s\n' "$changed_workflows"
+              echo "EOF_CHANGED_WORKFLOWS"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "changed_workflows=" >> "$GITHUB_OUTPUT"
+          fi
+
+          {
+            echo "### CI Routing (${EVENT_NAME})"
+            echo ""
+            echo "| Check | Enabled |"
+            echo "| --- | --- |"
+            echo "| actionlint | \`${run_actionlint}\` |"
+            echo "| release-config | \`${run_release_config}\` |"
+            echo "| go-checks | \`${run_go_checks}\` |"
+            echo "| build | \`${run_build}\` (cross-OS: \`${cross_os}\`) |"
+            echo "| frontend-gate & frontend-unit | \`${run_frontend}\` |"
+            echo "| browser & embedded-smoke | \`${run_browser}\` |"
+            echo "| desktop | \`${run_desktop}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lint GitHub Actions workflows
+        if: steps.classify.outputs.run_actionlint == 'true'
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_WORKFLOWS: ${{ steps.classify.outputs.changed_workflows }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/actionlint.tar.gz"
+          bin_dir="${RUNNER_TEMP}/actionlint"
+          mkdir -p "$bin_dir"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check -
+          tar -xzf "$archive" -C "$bin_dir" actionlint
+
+          targets=()
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$CHANGED_WORKFLOWS" ]]; then
+            while IFS= read -r wf; do
+              [[ -z "$wf" ]] && continue
+              [[ "$wf" == ".github/workflows/release.yml" ]] && continue
+              if [[ -f "$wf" ]]; then
+                targets+=("$wf")
+              fi
+            done <<< "$CHANGED_WORKFLOWS"
+          else
+            # release.yml is excluded until its PowerShell shells and action inputs are updated.
+            targets=(
+              .github/workflows/build-and-test.yml
+              .github/workflows/evals-schema-drift.yml
+              .github/workflows/test-go-install.yml
+            )
+          fi
+
+          if (( ${#targets[@]} > 0 )); then
+            "${bin_dir}/actionlint" "${targets[@]}"
+          fi
+
   release-config:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.run_release_config == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-    - uses: actions/checkout@v7
-    - uses: goreleaser/goreleaser-action@v7
-      with:
-        distribution: goreleaser-pro
-        version: v2.19.0
-        # Legacy Docker publishing remains supported by this pinned release.
-        args: check --soft
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser-pro
+          version: v2.19.0
+          # Legacy Docker publishing remains supported by this pinned release.
+          args: check --soft
 
   build:
+    needs: changes
+    if: needs.changes.outputs.run_build == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -34,133 +332,205 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
-        include:
-          - os: windows-latest
-            no_windows_service: 0
-          - os: macos-latest
-            goos: darwin
-            goarch: arm64
+      # Keep ubuntu-22.04 for Linux builds to preserve the GLIBC <= 2.35 baseline.
+      matrix: ${{ fromJSON(needs.changes.outputs.build_matrix) }}
 
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version: '1.26'
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
 
-    # duckdb-go-bindings' Windows archive requires the C:\mingw64 toolchain (#324).
-    - name: Pin the C toolchain cgo uses (Windows)
-      if: matrix.os == 'windows-latest'
-      run: |
-        $bin = 'C:\mingw64\bin'
-        if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) {
-          Write-Host "::error::No gcc at $bin. The windows runner image has shipped one there; if that changed, a toolchain matching duckdb-go-bindings' prebuilt libduckdb_static.a must be installed instead. See #324."
-          exit 1
-        }
-        echo $bin >> $env:GITHUB_PATH
+      # duckdb-go-bindings' Windows archive requires the C:\mingw64 toolchain (#324).
+      - name: Pin the C toolchain cgo uses (Windows)
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
+        run: |
+          $bin = 'C:\mingw64\bin'
+          if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) {
+            Write-Host "::error::No gcc at $bin. The windows runner image has shipped one there, so if that changed a toolchain matching duckdb-go-bindings' prebuilt libduckdb_static.a must be installed instead. See #324."
+            exit 1
+          }
+          echo $bin >> $env:GITHUB_PATH
 
-    - name: Verify cgo uses it (Windows)
-      if: matrix.os == 'windows-latest'
-      run: |
-        $actual = (Get-Command gcc -ErrorAction SilentlyContinue).Source
-        Write-Host "cgo will use $actual"
-        if ($actual -ne 'C:\mingw64\bin\gcc.exe') {
-          Write-Host "::error::cgo would use $actual, not the pinned C:\mingw64 toolchain."
-          exit 1
-        }
-        gcc --version | Select-Object -First 1
+      - name: Verify cgo uses it (Windows)
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
+        run: |
+          $actual = (Get-Command gcc -ErrorAction SilentlyContinue).Source
+          Write-Host "cgo will use $actual"
+          if ($actual -ne 'C:\mingw64\bin\gcc.exe') {
+            Write-Host "::error::cgo would use $actual, not the pinned C:\mingw64 toolchain."
+            exit 1
+          }
+          gcc --version | Select-Object -First 1
 
-    - name: Build
-      run: go build -o otel-desktop-viewer.exe
-      if: matrix.os == 'windows-latest'
+      - name: Build
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
+        run: go build -o otel-desktop-viewer.exe
 
-    - name: Build
-      run: go build -o otel-desktop-viewer
-      if: matrix.os != 'windows-latest'
+      - name: Build
+        if: ${{ !startsWith(matrix.os, 'windows-') }}
+        run: go build -o otel-desktop-viewer
 
-    # Include the internal CLI/Collector and desktopexporter packages.
-    - name: Go Tests
-      run: go test ./...
+      # Include the internal CLI/Collector and desktopexporter packages.
+      - name: Go Tests
+        run: go test ./...
 
-    - name: Windows executable smoke
-      if: matrix.os == 'windows-latest'
-      run: ./.github/scripts/smoke-viewer.ps1 -Executable (Resolve-Path ./otel-desktop-viewer.exe).Path
+      - name: Windows executable smoke
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
+        run: ./.github/scripts/smoke-viewer.ps1 -Executable (Resolve-Path ./otel-desktop-viewer.exe).Path
 
-  # These source checks need neither CGO nor the platform matrix.
+  # These source checks do not need the platform matrix.
   go-checks:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.run_go_checks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version: '1.26'
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
 
-    - name: Format check (gofmt)
-      run: make format-go-check
+      - name: Format check (gofmt)
+        run: make format-go-check
 
-    # Production DuckDB access must remain ordered by Store methods.
-    - name: No unguarded store access outside tests
-      run: |
-        if grep -rn --include='*.go' '\.DB()' desktopexporter/ | grep -v '_test\.go'; then
-          echo "::error::Production code must use Store.WithDBRead/WithDBWrite, not a raw *sql.DB."
-          exit 1
-        fi
+      - name: Vet Go packages
+        env:
+          CGO_ENABLED: 1
+        run: go vet ./...
 
-  frontend:
-    runs-on: ubuntu-latest
+      - name: Check Go module tidiness
+        run: go mod tidy -diff
+
+      # Production DuckDB access must remain ordered by Store methods.
+      - name: No unguarded store access outside tests
+        run: |
+          if grep -rn --include='*.go' '\.DB()' desktopexporter/ | grep -v '_test\.go'; then
+            echo "::error::Production code must use Store.WithDBRead/WithDBWrite, not a raw *sql.DB."
+            exit 1
+          fi
+
+  frontend-gate:
+    needs: changes
+    if: needs.changes.outputs.run_frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: desktopexporter/internal/frontend
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            desktopexporter/internal/frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Verify frontend and desktop lockfiles match node_modules
+        working-directory: ${{ github.workspace }}
+        run: node desktopexporter/internal/frontend/scripts/check-lockfile.ts --require-desktop
+
+      # Fail before the browser jobs if the committed bundle is stale.
+      - name: Built assets are current
+        working-directory: ${{ github.workspace }}
+        run: make build-ts-check
+
+      # The committed parser must match query.grammar.
+      - name: Generated parser matches the grammar
+        run: |
+          npm run generate:grammar
+          git diff --exit-code src/components/shared/Search/codemirror/
+
+      - name: Lint (Oxlint)
+        run: npm run lint
+
+      - name: Type check (svelte-check)
+        run: npm run check
+
+      - name: Type check (Playwright)
+        run: npx tsc --project config/tsconfig.playwright.json
+
+      - name: Format check (Prettier)
+        run: npm run format:check
+
+      - name: Format check (Prettier on desktop package)
+        run: ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
+
+      - name: Lint desktop package (Oxlint and anti-slop)
+        working-directory: ${{ github.workspace }}
+        run: |
+          ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --deny-warnings desktop/src desktop/scripts desktop/test
+          ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --config desktopexporter/internal/frontend/oxlint.anti-slop.config.ts desktop/src desktop/scripts
+
+      - name: Type check desktop package
+        working-directory: desktop
+        run: npm run check
+
+      - name: Run desktop unit tests
+        working-directory: desktop
+        run: npm test
+
+  frontend-unit:
+    needs: changes
+    if: needs.changes.outputs.run_frontend == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
         working-directory: desktopexporter/internal/frontend
 
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Set up Node
-      uses: actions/setup-node@v7
-      with:
-        node-version-file: .nvmrc
-        cache: npm
-        cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
 
-    - name: Install dependencies
-      run: npm ci
+      - name: Install dependencies
+        run: npm ci
 
-    # Fail before the browser jobs if the committed bundle is stale.
-    - name: Built assets are current
-      working-directory: ${{ github.workspace }}
-      run: make build-ts-check
+      - name: Unit tests (Vitest)
+        run: npm test
 
-    # The committed parser must match query.grammar.
-    - name: Generated parser matches the grammar
-      run: |
-        npm run generate:grammar
-        git diff --exit-code src/components/shared/Search/codemirror/
-
-    - name: Lint (Oxlint)
-      run: npm run lint
-
-    - name: Type check (svelte-check)
-      run: npm run check
-
-    - name: Type check (Playwright)
-      run: npx tsc --project config/tsconfig.playwright.json
-
-    - name: Unit tests (Vitest)
-      run: npm test
-
-    - name: Format check (Prettier)
-      run: npm run format:check
+      - name: Native Variant compatibility
+        run: npm run test:variant
 
   browser:
-    needs: frontend
-    runs-on: ubuntu-latest
+    needs: [changes, frontend-gate]
+    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_browser == 'true' && (needs.frontend-gate.result == 'success' || needs.frontend-gate.result == 'skipped') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -170,71 +540,128 @@ jobs:
       run:
         working-directory: desktopexporter/internal/frontend
     steps:
-    - uses: actions/checkout@v7
-    - uses: actions/setup-node@v7
-      with:
-        node-version-file: .nvmrc
-        cache: npm
-        cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
-    - run: npm ci
-    - name: Install Chromium for Playwright
-      timeout-minutes: 15
-      run: npx playwright install --with-deps chromium
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Browser and accessibility tests
-      run: npm run test:a11y -- --shard=${{ matrix.shard }}/5
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
 
-    - name: Upload Playwright artifacts
-      if: ${{ !cancelled() }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: playwright-shard-${{ matrix.shard }}
-        path: |
-          desktopexporter/internal/frontend/playwright-report/
-          desktopexporter/internal/frontend/test-results/
-        if-no-files-found: ignore
-        retention-days: 14
+      - run: npm ci
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          node --input-type=module -e "import { readFileSync } from 'node:fs'; const lock = JSON.parse(readFileSync('package-lock.json', 'utf8')); const version = lock.packages?.['node_modules/playwright-core']?.version ?? lock.packages?.['node_modules/@playwright/test']?.version; if (!version) throw new Error('Playwright version not found in package-lock.json'); console.log('version=' + version);" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Chromium system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        timeout-minutes: 15
+        run: npx playwright install-deps chromium
+
+      - name: Install Chromium for Playwright
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: npx playwright install --with-deps chromium
+
+      - name: Browser and accessibility tests
+        env:
+          PLAYWRIGHT_SHARD: ${{ matrix.shard }}
+        run: npm run test:a11y -- --shard="${PLAYWRIGHT_SHARD}/5"
+
+      - name: Upload Playwright artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-shard-${{ matrix.shard }}
+          path: |
+            desktopexporter/internal/frontend/playwright-report/
+            desktopexporter/internal/frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   embedded-smoke:
-    needs: frontend
-    runs-on: ubuntu-latest
+    needs: [changes, frontend-gate]
+    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_browser == 'true' && (needs.frontend-gate.result == 'success' || needs.frontend-gate.result == 'skipped') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-    - uses: actions/checkout@v7
-    - uses: actions/setup-go@v7
-      with:
-        go-version: '1.26'
-    - uses: actions/setup-node@v7
-      with:
-        node-version-file: .nvmrc
-        cache: npm
-        cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
-    - run: npm ci
-      working-directory: desktopexporter/internal/frontend
-    - name: Native Variant compatibility
-      run: npm run test:variant
-      working-directory: desktopexporter/internal/frontend
-    - name: Install Chromium
-      timeout-minutes: 15
-      run: npx playwright install --with-deps chromium
-      working-directory: desktopexporter/internal/frontend
-    - name: Build executable with committed assets
-      run: go build -o otel-desktop-viewer
-    - name: Exercise embedded UI, ingestion and export
-      run: node desktopexporter/internal/frontend/scripts/smoke-binary.ts ./otel-desktop-viewer
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
+
+      - run: npm ci
+        working-directory: desktopexporter/internal/frontend
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        working-directory: desktopexporter/internal/frontend
+        run: |
+          node --input-type=module -e "import { readFileSync } from 'node:fs'; const lock = JSON.parse(readFileSync('package-lock.json', 'utf8')); const version = lock.packages?.['node_modules/playwright-core']?.version ?? lock.packages?.['node_modules/@playwright/test']?.version; if (!version) throw new Error('Playwright version not found in package-lock.json'); console.log('version=' + version);" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Chromium system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        timeout-minutes: 15
+        working-directory: desktopexporter/internal/frontend
+        run: npx playwright install-deps chromium
+
+      - name: Install Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        working-directory: desktopexporter/internal/frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Build executable with committed assets
+        env:
+          CGO_ENABLED: 1
+        run: go build -o otel-desktop-viewer
+
+      - name: Exercise embedded UI, ingestion and export
+        run: node desktopexporter/internal/frontend/scripts/smoke-binary.ts ./otel-desktop-viewer
 
   desktop:
-    needs: frontend
+    needs: [changes, frontend-gate]
+    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_desktop == 'true' && (needs.frontend-gate.result == 'success' || needs.frontend-gate.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
       CGO_ENABLED: 1
     strategy:
       fail-fast: false
+      # Keep ubuntu-22.04 for Linux packaging to preserve the GLIBC <= 2.35 baseline.
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -251,7 +678,8 @@ jobs:
             desktop/package-lock.json
 
       - name: Pin the C toolchain cgo uses (Windows)
-        if: matrix.os == 'windows-latest'
+        if: startsWith(matrix.os, 'windows-')
+        shell: pwsh
         run: |
           $bin = 'C:\mingw64\bin'
           if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) {
@@ -276,27 +704,12 @@ jobs:
       - name: Verify frontend and desktop lockfiles match node_modules
         run: node desktopexporter/internal/frontend/scripts/check-lockfile.ts --require-desktop
 
-      - name: Format check (Prettier on desktop package)
-        if: startsWith(matrix.os, 'ubuntu-')
-        run: ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
-        working-directory: desktopexporter/internal/frontend
-
-      - name: Lint desktop package (Oxlint and anti-slop)
-        if: startsWith(matrix.os, 'ubuntu-')
-        run: |
-          ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --deny-warnings desktop/src desktop/scripts desktop/test
-          ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --config desktopexporter/internal/frontend/oxlint.anti-slop.config.ts desktop/src desktop/scripts
-
-      - name: Type check desktop package
-        run: npm run check
-        working-directory: desktop
-
       - name: Run desktop unit tests
         run: npm test
         working-directory: desktop
 
       - name: Validate Homebrew cask style
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         shell: bash
         run: |
           set -euo pipefail
@@ -315,7 +728,7 @@ jobs:
         working-directory: desktop
 
       - name: Verify macOS ad-hoc bundle seal
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         run: codesign --verify --deep --strict "desktop/dist/mac-arm64/OTel Desktop Viewer.app"
 
       - name: Run packaged desktop tests (Linux Xvfb)
@@ -328,20 +741,22 @@ jobs:
         run: npm run test:packaged
         working-directory: desktop
 
-      - name: Package release installer
-        run: npm run package
+      - name: Package release installer reusing staged binary
+        run: npm run package:reuse-binary
         working-directory: desktop
 
       - name: Verify packaged installer exists
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          case "${{ matrix.os }}" in
-            macos-latest)
+          case "$MATRIX_OS" in
+            macos-*)
               compgen -G "desktop/dist/OTel-Desktop-Viewer-*-mac-arm64.dmg" > /dev/null
               codesign --verify --deep --strict "desktop/dist/mac-arm64/OTel Desktop Viewer.app"
               ;;
-            windows-latest)
+            windows-*)
               compgen -G "desktop/dist/OTel-Desktop-Viewer-Setup-*-windows-x64.exe" > /dev/null
               ;;
             ubuntu-*)
@@ -358,6 +773,7 @@ jobs:
                   | tail -n 1
               )"
               echo "Highest required GLIBC version in $bin: ${max_glibc:-none}"
+              echo "Highest required GLIBC version in \`$bin\`: \`${max_glibc:-none}\`" >> "$GITHUB_STEP_SUMMARY"
               if [[ -z "$max_glibc" ]]; then
                 echo "::error::Expected dynamic GLIBC version metadata in $bin"
                 exit 1
@@ -366,5 +782,9 @@ jobs:
                 echo "::error::$bin requires GLIBC_${max_glibc} (> GLIBC_2.35)"
                 exit 1
               fi
+              ;;
+            *)
+              echo "::error::Unexpected runner OS: $MATRIX_OS"
+              exit 1
               ;;
           esac
