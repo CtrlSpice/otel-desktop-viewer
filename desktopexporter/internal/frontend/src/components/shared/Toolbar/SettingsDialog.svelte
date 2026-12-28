@@ -70,7 +70,7 @@
     element = $bindable<HTMLDialogElement | null>(null),
     snapshot,
     sessions = null,
-    hideOpenBrowser = false,
+    desktopMode = false,
     saving = false,
     restarting = false,
     sessionsBusy = false,
@@ -89,7 +89,7 @@
     element?: HTMLDialogElement | null
     snapshot: SettingsSnapshot | null
     sessions?: DatabaseList | null
-    hideOpenBrowser?: boolean
+    desktopMode?: boolean
     saving?: boolean
     restarting?: boolean
     sessionsBusy?: boolean
@@ -194,15 +194,16 @@
   const showingFormTab = $derived(showingStartup || showingRedaction)
   const showingAppearance = $derived(activeTab === 'appearance')
 
+  const openBrowserLabel = $derived(
+    desktopMode ? 'Open window on startup' : SETTING_LABELS.openBrowser
+  )
   const anyDirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot
       ? showingRedaction
         ? hasNonDefaultSavedRedaction(snapshot)
-        : hasNonDefaultSavedStartup(snapshot, {
-            ignoreOpenBrowser: hideOpenBrowser,
-          })
+        : hasNonDefaultSavedStartup(snapshot)
       : false
   )
   const redactionNeedsRestart = $derived(
@@ -574,9 +575,7 @@
     const savingRedaction = showingRedaction
     const payload = savingRedaction
       ? buildResetRedactionPayload(previous)
-      : buildResetStartupPayload(previous, {
-          ignoreOpenBrowser: hideOpenBrowser,
-        })
+      : buildResetStartupPayload(previous)
     const resetFields = savingRedaction ? REDACTION_FIELDS : STARTUP_FIELDS
     lastSavedTab = savingRedaction ? 'redaction' : 'startup'
     openHelp = null
@@ -1162,61 +1161,55 @@
           </div>
 
           <div class="settings-group settings-group--compact">
-            {#if !hideOpenBrowser}
-              <div
-                class="settings-row settings-row--check"
-                data-field-row="openBrowser"
-              >
-                <label
-                  class="settings-input-label"
-                  for={fieldID('openBrowser')}
-                >
-                  {SETTING_LABELS.openBrowser}
-                </label>
-                {#if openBrowserRunning}
-                  <span
-                    id={runningID('openBrowser')}
-                    class="settings-running-value"
-                  >
-                    {openBrowserRunning}
-                  </span>
-                {/if}
+            <div
+              class="settings-row settings-row--check"
+              data-field-row="openBrowser"
+            >
+              <label class="settings-input-label" for={fieldID('openBrowser')}>
+                {openBrowserLabel}
+              </label>
+              {#if openBrowserRunning}
                 <span
-                  class="settings-row__control settings-row__check"
-                  class:settings-row__check--dirty={openBrowserDirty}
-                  use:registerControl={'openBrowser'}
+                  id={runningID('openBrowser')}
+                  class="settings-running-value"
                 >
-                  <Checkbox
-                    id={fieldID('openBrowser')}
-                    label={SETTING_LABELS.openBrowser}
-                    checked={draft.openBrowser}
-                    disabled={busy}
-                    describedBy={openBrowserRunning
-                      ? runningID('openBrowser')
-                      : undefined}
-                    onkeydown={event =>
-                      handleCheckboxKeydown('openBrowser', event)}
-                    onchange={checked => {
-                      editDraft(() => {
-                        draft.openBrowser = checked
-                      })
-                    }}
-                  />
-                  {#if openBrowserDirty}
-                    <InlineFieldActions
-                      fieldLabel={SETTING_LABELS.openBrowser}
-                      disabled={busy}
-                      applyDisabled={false}
-                      tooltipPlacement="top"
-                      onDiscard={() => void discardField('openBrowser', true)}
-                      onApply={() => void applyField('openBrowser')}
-                      onEscape={event =>
-                        handleFieldEscape('openBrowser', event)}
-                    />
-                  {/if}
+                  {openBrowserRunning}
                 </span>
-              </div>
-            {/if}
+              {/if}
+              <span
+                class="settings-row__control settings-row__check"
+                class:settings-row__check--dirty={openBrowserDirty}
+                use:registerControl={'openBrowser'}
+              >
+                <Checkbox
+                  id={fieldID('openBrowser')}
+                  label={openBrowserLabel}
+                  checked={draft.openBrowser}
+                  disabled={busy}
+                  describedBy={openBrowserRunning
+                    ? runningID('openBrowser')
+                    : undefined}
+                  onkeydown={event =>
+                    handleCheckboxKeydown('openBrowser', event)}
+                  onchange={checked => {
+                    editDraft(() => {
+                      draft.openBrowser = checked
+                    })
+                  }}
+                />
+                {#if openBrowserDirty}
+                  <InlineFieldActions
+                    fieldLabel={openBrowserLabel}
+                    disabled={busy}
+                    applyDisabled={false}
+                    tooltipPlacement="top"
+                    onDiscard={() => void discardField('openBrowser', true)}
+                    onApply={() => void applyField('openBrowser')}
+                    onEscape={event => handleFieldEscape('openBrowser', event)}
+                  />
+                {/if}
+              </span>
+            </div>
 
             <div
               class="settings-row settings-row--check"
