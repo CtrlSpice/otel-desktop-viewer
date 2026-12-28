@@ -4,10 +4,16 @@ package discovery
 // must be present in the selected trace source; names and timestamps never
 // establish a connection. Service identity includes the namespace and types.
 func (b *Builder) connectionRecords(query Query) string {
+	timeCond := b.timeWindowCondition("s.start_time", query)
+	whereClause := ""
+	if timeCond != "" && timeCond != "true" {
+		whereClause = "\n    where " + timeCond
+	}
 	return `with selected_spans as (
-    select s.*, ` + ServiceIdentity("s.resource") + ` as identity
-    from (select *, start_time as time_ns from ` + source(query.Sources.Spans, "spans") + `) s
-    where ` + b.Predicate(Query{StartTime: query.StartTime, EndTime: query.EndTime}) + `
+    select s.trace_id, s.span_id, s.parent_span_id, s.start_time, s.end_time,
+        s.name, s.status_code, sr.service_ref as identity
+    from ` + source(query.Sources.Spans, "spans") + ` s
+    join search_service_resources sr on sr.resource_id = s.resource.id` + whereClause + `
 ), connections as (
     select p.identity as source, c.identity as target, c.trace_id, c.span_id,
         c.name, c.start_time, c.end_time, c.status_code
