@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -38,7 +39,8 @@ func TestGetLogOTLP(t *testing.T) {
 	s, ctx := storetest.New(t)
 	received := otlpLogFixture()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, received)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, received))
+		return ingestErr
 	}))
 	primaryID := lookupLogRef(t, s, ctx, "primary.event")
 
@@ -124,7 +126,8 @@ func assertLogOTLP(t *testing.T, decoded plog.Logs) {
 func TestValidateLogOTLPRejectsInvalidWireShapes(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, otlpLogFixture())
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, otlpLogFixture()))
+		return ingestErr
 	}))
 	primaryID := lookupLogRef(t, s, ctx, "primary.event")
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -148,7 +151,8 @@ func TestValidateLogOTLPRejectsInvalidWireShapes(t *testing.T) {
 func TestGetLogOTLPBoundLookupAndAbsentCorrelation(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, otlpLogFixture())
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, otlpLogFixture()))
+		return ingestErr
 	}))
 	secondaryID := lookupLogRef(t, s, ctx, "secondary.event")
 
@@ -187,7 +191,8 @@ func TestGetLogOTLPNotFound(t *testing.T) {
 func TestGetLogOTLPRejectsStoredSQLNull(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, otlpLogFixture())
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, otlpLogFixture()))
+		return ingestErr
 	}))
 	primaryID := lookupLogRef(t, s, ctx, "primary.event")
 
@@ -205,7 +210,8 @@ func TestGetLogOTLPRejectsStoredSQLNull(t *testing.T) {
 func TestLogAttributesCannotBecomeSQLNull(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, otlpLogFixture())
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, otlpLogFixture()))
+		return ingestErr
 	}))
 	primaryID := lookupLogRef(t, s, ctx, "primary.event")
 
@@ -413,8 +419,10 @@ func BenchmarkGetLogOTLP(b *testing.B) {
 		deep = deep.AppendEmpty().SetEmptySlice()
 	}
 	deep.AppendEmpty().SetInt(42)
+	sealed := redactiontest.SealLogs(b, data)
 	require.NoError(b, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, sealed)
+		return ingestErr
 	}))
 	logRef := lookupLogRef(b, s, ctx, "benchmark")
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -438,7 +446,8 @@ func TestExportIdentity_LogReingestionDoesNotReplaceNativeReference(t *testing.T
 	ingest := func() {
 		t.Helper()
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return logs.Ingest(ctx, conn, received)
+			_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, received))
+			return ingestErr
 		}))
 	}
 	read := func(ref string) json.RawMessage {

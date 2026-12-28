@@ -1,0 +1,572 @@
+namespace otel_blood_ingest
+
+priv const DEFAULT_LISTEN: str = "127.0.0.1:4318"
+priv const DEFAULT_DDL_DIR: str = "../desktopexporter/internal/store/queries/ddl"
+priv const FALLBACK_DDL_DIR: str = "desktopexporter/internal/store/queries/ddl"
+priv const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432u64
+priv const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+priv const DEFAULT_WORKERS: u64 = 16u64
+priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
+
+@derive(Eq, Show)
+priv struct CliError {
+    message: str
+}
+
+priv struct CliOptions {
+    db_path: str
+    sessions_dir: str
+    policy_path: Option<str>
+    listen: str
+    ddl_dir: Option<str>
+    max_body_bytes: u64
+    max_queued_items: u64
+    max_batch_items: u64
+    max_queued_bytes: u64
+    max_batch_bytes: u64
+    admit_timeout_ms: u64
+    workers: u64
+    profile: bool
+    help: bool
+}
+
+priv fn cli_err(msg: str) -> CliError {
+    CliError { message: msg.clone() }
+}
+
+priv fn usage_text() -> str {
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db> (--db <path> | --sessions-dir <dir>) [options]"
+}
+
+priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
+    let bytes: [u8] = s
+    if bytes.len == 0 {
+        fail cli_err("invalid integer for ${flag}")
+    }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c < '0' || c > '9' {
+            fail cli_err("invalid integer for ${flag}: ${s}")
+        }
+    }
+    let at: u64 = 0
+    let val = std.bytes.parse_u64(bytes, 10u8, mut at) catch {
+        _ => fail cli_err("invalid integer for ${flag}: ${s}")
+    }
+    if at != bytes.len {
+        fail cli_err("invalid integer for ${flag}: ${s}")
+    }
+    val
+}
+
+priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    let bytes: [u8] = raw
+    let colon: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == ':' {
+            colon = .Some(i)
+        }
+    }
+    let .Some(idx) = colon else {
+        fail cli_err("invalid --listen address (expected host:port): ${raw}")
+    }
+    let host_bytes: [u8] = bytes[0..idx]
+    let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
+    let port_str = std.bytes.to_str(port_bytes) catch {
+        _ => fail cli_err("invalid port in --listen: ${raw}")
+    }
+    let port_u64 = parse_u64_strict(port_str, "--listen")?
+    if port_u64 > 65_535u64 {
+        fail cli_err("port out of range in --listen: ${raw}")
+    }
+    let port = port_u64.to_u16()
+
+    if host_bytes.len == 0 {
+        let ip = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+        return ("0.0.0.0", std.sys.SocketAddr.v4(ip, port))
+    }
+    if std.bytes.eq_ignore_ascii_case(host_bytes, 0, host_bytes.len, "localhost") {
+        let ip = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+        return ("127.0.0.1", std.sys.SocketAddr.v4(ip, port))
+    }
+    let host_str = std.bytes.to_str(host_bytes) catch {
+        _ => fail cli_err("invalid host in --listen: ${raw}")
+    }
+    let ip = std.sys.Ipv4Addr.parse(host_str) catch {
+        _ => fail cli_err("invalid IPv4 host in --listen: ${raw}")
+    }
+    (ip.text(), std.sys.SocketAddr.v4(ip, port))
+}
+
+priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    if i + 1 >= args.len {
+        fail cli_err("missing value for ${flag}")
+    }
+    i += 1
+    args[i].clone()
+}
+
+priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let policy_path: Option<str> = .None
+    let listen: str = DEFAULT_LISTEN
+    let ddl_dir: Option<str> = .None
+    let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
+    let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
+    let max_queued_bytes: u64 = coalescer.DEFAULT_MAX_QUEUED_BYTES
+    let max_batch_bytes: u64 = coalescer.DEFAULT_MAX_BATCH_BYTES
+    let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
+    let workers: u64 = DEFAULT_WORKERS
+    let profile: bool = false
+    let help: bool = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--db" {
+            db_path = next_flag_value(args, mut i, "--db")?
+        } else if arg == "--sessions-dir" {
+            sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+        } else if arg == "--policy" {
+            policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
+        } else if arg == "--listen" {
+            listen = next_flag_value(args, mut i, "--listen")?
+        } else if arg == "--ddl-dir" {
+            ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+        } else if arg == "--max-body-bytes" {
+            let v = next_flag_value(args, mut i, "--max-body-bytes")?
+            max_body_bytes = parse_u64_strict(v, "--max-body-bytes")?
+            if max_body_bytes == 0 {
+                fail cli_err("--max-body-bytes must be greater than zero")
+            }
+        } else if arg == "--max-queued-items" {
+            let v = next_flag_value(args, mut i, "--max-queued-items")?
+            max_queued_items = parse_u64_strict(v, "--max-queued-items")?
+        } else if arg == "--max-batch-items" {
+            let v = next_flag_value(args, mut i, "--max-batch-items")?
+            max_batch_items = parse_u64_strict(v, "--max-batch-items")?
+        } else if arg == "--max-queued-bytes" {
+            let v = next_flag_value(args, mut i, "--max-queued-bytes")?
+            max_queued_bytes = parse_u64_strict(v, "--max-queued-bytes")?
+        } else if arg == "--max-batch-bytes" {
+            let v = next_flag_value(args, mut i, "--max-batch-bytes")?
+            max_batch_bytes = parse_u64_strict(v, "--max-batch-bytes")?
+        } else if arg == "--admit-timeout-ms" {
+            let v = next_flag_value(args, mut i, "--admit-timeout-ms")?
+            admit_timeout_ms = parse_u64_strict(v, "--admit-timeout-ms")?
+        } else if arg == "--workers" {
+            let v = next_flag_value(args, mut i, "--workers")?
+            workers = parse_u64_strict(v, "--workers")?
+            if workers == 0 {
+                fail cli_err("--workers must be greater than zero")
+            }
+        } else if arg == "--profile" {
+            profile = true
+        } else {
+            fail cli_err("unknown argument: ${arg}")
+        }
+        i += 1
+    }
+
+    if !help {
+        let _ = resolve_db_target(db_path, sessions_dir)?
+    }
+
+    CliOptions {
+        db_path: move db_path
+        sessions_dir: move sessions_dir
+        policy_path: move policy_path
+        listen: move listen
+        ddl_dir: move ddl_dir
+        max_body_bytes: max_body_bytes
+        max_queued_items: max_queued_items
+        max_batch_items: max_batch_items
+        max_queued_bytes: max_queued_bytes
+        max_batch_bytes: max_batch_bytes
+        admit_timeout_ms: admit_timeout_ms
+        workers: workers
+        profile: profile
+        help: help
+    }
+}
+
+priv fn validate_queue_config(opts: CliOptions) -> coalescer.QueueConfig fails { CliError } {
+    coalescer.QueueConfig.new(
+        opts.max_queued_items
+        opts.max_batch_items
+        opts.max_queued_bytes
+        opts.max_batch_bytes
+        opts.admit_timeout_ms
+    ) catch {
+        coalescer.ConfigError.ZeroMaxQueued => fail cli_err("--max-queued-items must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatch => fail cli_err("--max-batch-items must be greater than zero")
+        coalescer.ConfigError.MaxBatchExceedsQueue => fail cli_err("--max-batch-items cannot exceed --max-queued-items")
+        coalescer.ConfigError.ZeroMaxQueuedBytes => fail cli_err("--max-queued-bytes must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatchBytes => fail cli_err("--max-batch-bytes must be greater than zero")
+        coalescer.ConfigError.MaxBatchBytesExceedsQueue => fail cli_err("--max-batch-bytes cannot exceed --max-queued-bytes")
+    }
+}
+
+priv fn resolve_ddl_dir(explicit: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if explicit is .Some(p) {
+        if p.is_empty() {
+            fail cli_err("--ddl-dir cannot be empty")
+        }
+        return p.clone()
+    }
+    let has_default = std.sys.Fs.exists("${DEFAULT_DDL_DIR}/tables/_order") catch {
+        std.sys.IoError { .. } => false
+    }
+    if has_default {
+        return DEFAULT_DDL_DIR
+    }
+    let has_fallback = std.sys.Fs.exists("${FALLBACK_DDL_DIR}/tables/_order") catch {
+        std.sys.IoError { .. } => false
+    }
+    if has_fallback {
+        return FALLBACK_DDL_DIR
+    }
+    DEFAULT_DDL_DIR
+}
+
+priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sys.Fs } fails { CliError } {
+    match policy_path {
+        .None => redaction.Policy.default() catch {
+            e => fail cli_err("failed to load built-in redaction policy: ${e}")
+        }
+        .Some(path) => {
+            let yaml = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: err_path } => fail cli_err("failed to read policy file ${err_path}: ${kind}")
+                std.Malformed { at } => fail cli_err("invalid UTF-8 in policy file ${path} at byte ${at}")
+            }
+            redaction.Policy.with_yaml_overlay(yaml) catch {
+                e => fail cli_err("invalid policy overlay ${path}: ${e}")
+            }
+        }
+    }
+}
+
+/// Runs the unified non-blocking `http.Reactor` serving OTLP `/v1/traces`, `/v1/logs`,
+/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`.
+priv fn supervise_unified_receiver(
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    policy: redaction.Policy,
+    client: coalescer.Client,
+    coord: session.Coordinator,
+    server_cfg: receiver_otlp_http.ServerConfig,
+) -> Option<str> needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} {
+    let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+    let sink_client = std.sync.Shared.share(shared_client)
+    defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_client) { move c => coalescer.Client.release(move c) }
+
+    let shared_coord = std.sync.Shared.new_mutex<session.Coordinator>(session.Coordinator.share(coord))
+    let sink_coord = std.sync.Shared.share(shared_coord)
+    let probe_coord = std.sync.Shared.share(shared_coord)
+    let query_coord = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
+
+    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+    let mcp_ref = std.sync.Shared.share(mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_ref)
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let stop_tok = cancel_src.token()
+
+    let done_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move done_flag)
+
+    let err_ch = std.sync.Channel.new<str>(1u64)
+    defer std.sync.Channel.release(move err_ch)
+
+    provide {
+        coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
+        coalescer.HealthProbeCoord(probe_coord)
+        query.Engine.Live(query_coord)
+        mcp_server.McpEndpointLive(mcp_ref)
+    } {
+        scope {
+            let srv_task = fork {
+                receiver_otlp_http.serve_with_mcp(listener, stop_tok, server_cfg) catch {
+                    std.sys.IoError { kind, path } => {
+                        let _ = err_ch.try_send("${kind}: ${path}")
+                    }
+                    http.RouteConflict.Duplicate { path, .. } => {
+                        let _ = err_ch.try_send("duplicate route: ${path}")
+                    }
+                    http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => {
+                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
+                    }
+                    http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => {
+                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
+                    }
+                    http.RouteConflict.DuplicateRouteId { id } => {
+                        let _ = err_ch.try_send("duplicate route id: ${id}")
+                    }
+                    http.RouteConflict.InvalidPattern { path, reason, .. } => {
+                        let _ = err_ch.try_send("invalid route ${path}: ${reason}")
+                    }
+                    http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => {
+                        let _ = err_ch.try_send("route backtrack limit exceeded (${worst_visits} > ${limit})")
+                    }
+                }
+                std.sync.Shared.with(done_flag) { a => a.store(true, .Release) }
+            }
+
+            loop {
+                let is_done = std.sync.Shared.with(done_flag) { a => a.load(.Acquire) }
+                if is_done {
+                    break
+                }
+                let sig_res = try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? }
+                match sig_res {
+                    .Ok(.Some(_sig)) => {
+                        cancel_src.cancel()
+                        break
+                    }
+                    .Ok(.None) => continue
+                    .Err(e) => {
+                        if e.is_interrupted() {
+                            continue
+                        }
+                        let _ = err_ch.try_send("signal wait failed: ${e}")
+                        cancel_src.cancel()
+                        break
+                    }
+                }
+            }
+
+            std.tasks.Task.join_ok(move srv_task)
+        }
+    }
+
+    match err_ch.try_recv() {
+        .Ok(msg) => .Some(msg)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_serve(args: [str]) -> u8 needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} {
+    let opts = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 1u8
+        }
+    }
+    if opts.help {
+        std.sys.Stdio.eprintln(usage_text())
+        return 0u8
+    }
+
+    let queue_cfg = validate_queue_config(opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let (host_str, listen_addr) = parse_listen_addr(opts.listen) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let ddl_dir = resolve_ddl_dir(opts.ddl_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let policy_raw = load_policy(opts.policy_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let policy_key = std.crypto.SipKey.random() catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to initialize SipHash key: ${e}")
+            return 1u8
+        }
+    }
+    let policy = policy_raw.with_sip_key(policy_key)
+
+    let max_decompressed = if opts.max_body_bytes > DEFAULT_MAX_DECOMPRESSED_BYTES {
+        opts.max_body_bytes
+    } else {
+        DEFAULT_MAX_DECOMPRESSED_BYTES
+    }
+    let server_cfg = receiver_otlp_http.ServerConfig {
+        max_body_bytes: opts.max_body_bytes
+        max_decompressed_bytes: max_decompressed
+        worker_count: opts.workers
+        profile: opts.profile
+    }
+
+    let target = resolve_db_target(opts.db_path, opts.sessions_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let active_db = coord.active_path()
+
+    let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        e => {
+            session.Coordinator.close(move coord)
+            std.sys.Stdio.eprintln("error: failed to listen on ${opts.listen}: ${e}")
+            return 1u8
+        }
+    }
+    let nb = try { std.sys.Net.set_nonblocking(listener, true)? }
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        session.Coordinator.close(move coord)
+        std.sys.Stdio.eprintln("error: failed to set listener non-blocking: ${e}")
+        return 1u8
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            session.Coordinator.close(move coord)
+            std.sys.Stdio.eprintln("error: failed to read bound port: ${e}")
+            return 1u8
+        }
+    }
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            session.Coordinator.close(move coord)
+            std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
+            return 1u8
+        }
+    }
+
+    std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db})")
+
+    let serve_err = coalescer.with_coordinator(coord, queue_cfg) { client =>
+        supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg)
+    }
+
+    let _sig_closed = try { std.sys.Signals.close(move signals)? }
+    std.sys.Net.close_quiet(move listener)
+    session.Coordinator.close(move coord)
+
+    match serve_err {
+        .None => 0u8
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("error: server failed: ${msg}")
+            1u8
+        }
+    }
+}
+
+priv fn is_read_or_session_subcommand(s: str) -> bool {
+    s == "status"
+        || s == "query"
+        || s == "traces"
+        || s == "logs"
+        || s == "metrics"
+        || s == "evals"
+        || s == "clear"
+        || s == "db"
+}
+
+priv fn run_cli() -> u8 needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} {
+    let args = std.os.args()
+    if args.is_empty() {
+        return run_serve(args.view_of())
+    }
+    let first = args[0u64]
+    if first == "serve" {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return run_serve(rest.view_of())
+    }
+    if first == "mcp" {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return run_mcp_stdio_subcommand(rest.view_of())
+    }
+    if is_read_or_session_subcommand(first) {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        let (code, out, err) = run_subcommand_capture(first, rest.view_of())
+        if !out.is_empty() {
+            std.sys.Stdio.write_out("${out}\n") catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+                    return 1u8
+                }
+            }
+        }
+        if !err.is_empty() {
+            std.sys.Stdio.eprintln(err)
+        }
+        return code
+    }
+    // Preserve default flag-first behavior for `blood/oracle/` compatibility!
+    run_serve(args.view_of())
+}
+
+/// Entrypoint for the Collector-free OTLP/HTTP + MCP server & CLI binary.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.Tasks = std.tasks.PoolTasks
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+    } {
+        run_cli()
+    }
+}

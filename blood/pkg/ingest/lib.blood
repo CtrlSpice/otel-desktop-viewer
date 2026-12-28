@@ -1,0 +1,254 @@
+namespace ingest
+
+/// Fixed slot capacity of the in-memory `RejectionRing`.
+pub const REJECTION_RING_CAPACITY: u64 = 16u64
+
+/// Monotonic session epoch identifier used for O(1) rejection ring resets.
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionEpoch {
+    priv id: u64
+}
+
+pub fn SessionEpoch.initial() -> SessionEpoch {
+    SessionEpoch { id: 1u64 }
+}
+
+pub fn SessionEpoch.next(e: SessionEpoch) -> SessionEpoch {
+    if e.id == std.u64.MAX {
+        SessionEpoch { id: 1u64 }
+    } else {
+        SessionEpoch { id: e.id + 1u64 }
+    }
+}
+
+pub fn SessionEpoch.id(e: SessionEpoch) -> u64 {
+    e.id
+}
+
+/// Telemetry signal discriminator shared across ingest boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub enum SignalKind {
+    Traces
+    Logs
+    Metrics
+}
+
+/// Closed, typed rejection sample that physically cannot hold raw unredacted strings.
+@derive(Copy, Eq, Hash, Show)
+pub enum RejectionSample {
+    DuplicateSpan { trace_id: ids.TraceId, span_id: ids.SpanId }
+    OversizedVariant { signal: SignalKind, bytes: u64 }
+    UnsupportedSummary
+    InvalidUtf8 { signal: SignalKind }
+    BudgetExceeded { signal: SignalKind }
+    MalformedWire { signal: SignalKind }
+}
+
+/// Saturating per-kind rejection counters tracked in memory by `RejectionRing`.
+@derive(Copy, Eq, Show)
+pub struct RejectionCounts {
+    pub duplicate_span: u64
+    pub oversized_variant: u64
+    pub unsupported_summary: u64
+    pub invalid_utf8: u64
+    pub budget_exceeded: u64
+    pub malformed_wire: u64
+}
+
+pub fn RejectionCounts.zero() -> RejectionCounts {
+    RejectionCounts {
+        duplicate_span: 0u64
+        oversized_variant: 0u64
+        unsupported_summary: 0u64
+        invalid_utf8: 0u64
+        budget_exceeded: 0u64
+        malformed_wire: 0u64
+    }
+}
+
+/// Read-only point-in-time snapshot of a `RejectionRing`.
+@derive(Eq, Show)
+pub struct RejectionSnapshot {
+    pub epoch: SessionEpoch
+    pub total_rejected: u64
+    pub counts: RejectionCounts
+    pub recent: Vec<RejectionSample>
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Fixed 16-slot circular in-memory ring of typed rejection samples.
+/// Stores zero unredacted text and requires zero DuckDB writes or heap allocations on push.
+@derive(Eq, Show)
+pub struct RejectionRing {
+    priv slots: [RejectionSample; 16]
+    priv head: u64
+    priv count: u64
+    priv epoch: SessionEpoch
+    priv total_rejected: u64
+    priv counts: RejectionCounts
+}
+
+pub fn RejectionRing.new(epoch: SessionEpoch) -> RejectionRing {
+    RejectionRing {
+        slots: [RejectionSample.UnsupportedSummary; 16]
+        head: 0u64
+        count: 0u64
+        epoch: epoch
+        total_rejected: 0u64
+        counts: RejectionCounts.zero()
+    }
+}
+
+priv fn bump_kind_count_by(mut counts: RejectionCounts, sample: RejectionSample, count: u64) {
+    match sample {
+        .DuplicateSpan { .. } => counts.duplicate_span = saturating_add_u64(counts.duplicate_span, count)
+        .OversizedVariant { .. } => counts.oversized_variant = saturating_add_u64(counts.oversized_variant, count)
+        .UnsupportedSummary => counts.unsupported_summary = saturating_add_u64(counts.unsupported_summary, count)
+        .InvalidUtf8 { .. } => counts.invalid_utf8 = saturating_add_u64(counts.invalid_utf8, count)
+        .BudgetExceeded { .. } => counts.budget_exceeded = saturating_add_u64(counts.budget_exceeded, count)
+        .MalformedWire { .. } => counts.malformed_wire = saturating_add_u64(counts.malformed_wire, count)
+    }
+}
+
+/// Records one typed rejection sample in-place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RejectionRing.push(mut ring: RejectionRing, sample: RejectionSample) {
+    ring.slots[ring.head] = sample
+    ring.head = (ring.head + 1u64) % REJECTION_RING_CAPACITY
+    if ring.count < REJECTION_RING_CAPACITY {
+        ring.count += 1u64
+    }
+    ring.total_rejected = saturating_add_u64(ring.total_rejected, 1u64)
+    bump_kind_count_by(mut ring.counts, sample, 1u64)
+}
+
+/// Records `count` identical typed rejection samples in O(1) time (at most 16 slot writes) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RejectionRing.push_many(mut ring: RejectionRing, sample: RejectionSample, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    let slots_to_write: u64 = if count > REJECTION_RING_CAPACITY { REJECTION_RING_CAPACITY } else { count }
+    for _ in 0u64..slots_to_write {
+        ring.slots[ring.head] = sample
+        ring.head = (ring.head + 1u64) % REJECTION_RING_CAPACITY
+        if ring.count < REJECTION_RING_CAPACITY {
+            ring.count += 1u64
+        }
+    }
+    ring.total_rejected = saturating_add_u64(ring.total_rejected, count)
+    bump_kind_count_by(mut ring.counts, sample, count)
+}
+
+/// Resets the ring in O(1) time for a new session epoch without heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RejectionRing.reset_for_epoch(mut ring: RejectionRing, next: SessionEpoch) {
+    ring.epoch = next
+    ring.head = 0u64
+    ring.count = 0u64
+    ring.total_rejected = 0u64
+    ring.counts = RejectionCounts.zero()
+}
+
+/// Merges a batch-local `RejectionRing` of the same epoch into `dst` in chronological order with zero heap allocations.
+/// Cross-epoch merges (`dst.epoch != src.epoch`) are ignored so stale batches never bleed across epoch resets.
+@budget(max_heap_allocs: 0)
+pub fn RejectionRing.merge_from(mut dst: RejectionRing, src: RejectionRing) {
+    if src.total_rejected == 0u64 || dst.epoch != src.epoch {
+        return
+    }
+    dst.total_rejected = saturating_add_u64(dst.total_rejected, src.total_rejected)
+    dst.counts.duplicate_span = saturating_add_u64(dst.counts.duplicate_span, src.counts.duplicate_span)
+    dst.counts.oversized_variant = saturating_add_u64(dst.counts.oversized_variant, src.counts.oversized_variant)
+    dst.counts.unsupported_summary = saturating_add_u64(dst.counts.unsupported_summary, src.counts.unsupported_summary)
+    dst.counts.invalid_utf8 = saturating_add_u64(dst.counts.invalid_utf8, src.counts.invalid_utf8)
+    dst.counts.budget_exceeded = saturating_add_u64(dst.counts.budget_exceeded, src.counts.budget_exceeded)
+    dst.counts.malformed_wire = saturating_add_u64(dst.counts.malformed_wire, src.counts.malformed_wire)
+
+    let oldest: u64 = (src.head + REJECTION_RING_CAPACITY - src.count) % REJECTION_RING_CAPACITY
+    for i in 0u64..src.count {
+        let src_idx: u64 = (oldest + i) % REJECTION_RING_CAPACITY
+        dst.slots[dst.head] = src.slots[src_idx]
+        dst.head = (dst.head + 1u64) % REJECTION_RING_CAPACITY
+        if dst.count < REJECTION_RING_CAPACITY {
+            dst.count += 1u64
+        }
+    }
+}
+
+pub fn RejectionRing.epoch(ring: RejectionRing) -> SessionEpoch { ring.epoch }
+pub fn RejectionRing.len(ring: RejectionRing) -> u64 { ring.count }
+pub fn RejectionRing.is_empty(ring: RejectionRing) -> bool { ring.count == 0u64 }
+pub fn RejectionRing.head(ring: RejectionRing) -> u64 { ring.head }
+pub fn RejectionRing.total_rejected(ring: RejectionRing) -> u64 { ring.total_rejected }
+pub fn RejectionRing.counts(ring: RejectionRing) -> RejectionCounts { ring.counts }
+
+/// Returns up to 16 retained rejection samples ordered newest-first.
+pub fn RejectionRing.recent_newest_first(ring: RejectionRing) -> Vec<RejectionSample> {
+    let out: Vec<RejectionSample> = Vec.with_capacity<RejectionSample>(ring.count)
+    for i in 0u64..ring.count {
+        let idx: u64 = (ring.head + REJECTION_RING_CAPACITY - 1u64 - i) % REJECTION_RING_CAPACITY
+        out.push(ring.slots[idx])
+    }
+    out
+}
+
+/// Captures an owned read-only snapshot of epoch, totals, per-kind counts, and newest-first samples.
+pub fn RejectionRing.snapshot(ring: RejectionRing) -> RejectionSnapshot {
+    RejectionSnapshot {
+        epoch: ring.epoch
+        total_rejected: ring.total_rejected
+        counts: ring.counts
+        recent: ring.recent_newest_first()
+    }
+}
+
+/// Typed sink failure returned to modular telemetry receivers.
+@derive(Eq, Show)
+pub enum SinkError {
+    Overloaded { retry_after_secs: u32 }
+    ShuttingDown
+    Storage { message: str }
+}
+
+/// Per-caller durable commit summary returned by `TelemetrySink`.
+@derive(Eq, Show)
+pub struct SubmitReport {
+    pub accepted: u64
+    pub rejected: u64
+    pub redact_ns: u64 = 0u64
+    pub variant_encode_ns: u64 = 0u64
+    pub signal_write_ns: u64 = 0u64
+    pub search_plan_ns: u64 = 0u64
+    pub search_write_ns: u64 = 0u64
+    pub commit_ns: u64 = 0u64
+    pub coalesced_requests: u64 = 1u64
+    pub commit_seq: u64 = 0u64
+}
+
+/// Universal modular receiver sink contract.
+///
+/// Accepts ONLY linear `redaction.Unredacted*` batches so receivers never touch
+/// `Policy`, `store`, or `duckdb_sys` and cannot bypass redaction, backpressure,
+/// coalescing, or `BisectingWrite`.
+pub shareable service TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> SubmitReport fails { SinkError }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> SubmitReport fails { SinkError }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> SubmitReport fails { SinkError }
+    fn record_rejection(sample: RejectionSample)
+    fn record_rejections(sample: RejectionSample, count: u64)
+}
+
+/// Minimal read-only health and in-memory rejection diagnostic capability for receiver
+/// `/healthz` and status probes without exposing `store` or `duckdb_sys`.
+pub shareable service HealthProbe {
+    fn schema_version() -> i64 fails { SinkError }
+    fn rejection_snapshot() -> RejectionSnapshot fails { SinkError }
+}

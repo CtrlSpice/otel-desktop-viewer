@@ -58,20 +58,16 @@ func (w *spoolFileWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveEvalsImport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !isAllowedRPCOrigin(r) {
-		writeEvalImportError(w, http.StatusForbidden, "Cross-origin request blocked")
-		return
-	}
-	if s.store == nil {
+	if s.host.store == nil {
 		writeEvalImportError(w, http.StatusServiceUnavailable, "Evaluation store is unavailable")
 		return
 	}
 
-	redactor, err := s.activeRedactor()
+	redactor, err := s.host.activeRedactor()
 	if err != nil {
-		s.logger.Error("loading active redactor for Evals import", zap.Error(err))
+		s.host.logger.Error("loading active redactor for Evals import", zap.Error(err))
 		writeEvalImportError(w, http.StatusInternalServerError, "Could not initialize redactor")
 		return
 	}
@@ -80,7 +76,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 
 	tmpDir, err := os.MkdirTemp("", "otel-evals-import-*")
 	if err != nil {
-		s.logger.Error("creating Evals import temp directory", zap.Error(err))
+		s.host.logger.Error("creating Evals import temp directory", zap.Error(err))
 		writeEvalImportError(w, http.StatusInternalServerError, "Could not prepare import workspace")
 		return
 	}
@@ -100,7 +96,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(spoolErr, errEvalImportSpoolIO) {
-			s.logger.Error("staging Evals import upload", zap.Error(spoolErr))
+			s.host.logger.Error("staging Evals import upload", zap.Error(spoolErr))
 			writeEvalImportError(w, http.StatusInternalServerError, "Could not stage evaluation import upload")
 			return
 		}
@@ -108,7 +104,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary, err := evals.ImportPath(r.Context(), s.store, spoolTarget, redactor, evals.ImportOptions{
+	summary, err := evals.ImportPath(r.Context(), s.host.store, spoolTarget, redactor, evals.ImportOptions{
 		DisplayName: displayName,
 	})
 	if err != nil {
@@ -120,7 +116,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 			writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(err, tmpDir, redactor))
 			return
 		}
-		s.logger.Error("importing evaluation container", zap.Error(err))
+		s.host.logger.Error("importing evaluation container", zap.Error(err))
 		writeEvalImportError(w, http.StatusInternalServerError, "Could not import evaluation container")
 		return
 	}

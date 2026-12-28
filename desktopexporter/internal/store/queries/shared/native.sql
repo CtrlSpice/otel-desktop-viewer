@@ -42,7 +42,9 @@ event_data as (
             version := left(scope.version, 299) || case when length(scope.version) > 300 then '…' else substring(scope.version, 300, 1) end,
             droppedAttributesCount := scope.dropped_attributes_count){{else}}{{template "scope" "scope"}}{{end}} as obj
     from (select distinct scope from tree)
-), ordered_spans as (
+),{{if and .Lightweight .ColumnPreviewParts}} preview_tree as materialized (
+    select t.*, {{.ColumnPreviewParts}} from tree t
+),{{end}} ordered_spans as (
     select struct_pack(spanData := struct_pack(
         traceState := {{if .Lightweight}}left(ts.trace_state, 299) || case when length(ts.trace_state) > 300 then '…' else substring(ts.trace_state, 300, 1) end{{else}}ts.trace_state{{end}}, spanId := span_id_wire(ts.span_id), parentSpanId := span_id_wire(ts.parent_span_id),
         flags := ts.flags, name := ts.name, kindCode := ts.kind,
@@ -55,7 +57,7 @@ event_data as (
         depth := ts.depth, matched := {{.MatchedExpr}}
         {{if .Salvage}}, salvaged := ts.salvaged, cyclePoint := ts.cycle_point{{end}}) as node,
         ts.sort_path
-    from tree ts
+    from {{if and .Lightweight .ColumnPreviewParts}}preview_tree{{else}}tree{{end}} ts
     join resource_data rd on rd.id = ts.resource.id
     join scope_data scd on scd.id = ts.scope.id
     {{.MatchedJoin}}

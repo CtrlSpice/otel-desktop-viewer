@@ -1,0 +1,577 @@
+namespace signals
+
+/// Closed parent relationship for each node in a cycle-free `TraceTree`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ParentLink {
+    /// True root span (`parent_span_id` was absent).
+    Root
+    /// Attached to an ancestor already placed earlier in pre-order (`parent_ix < node_ix`).
+    Attached { parent_ix: u32 }
+    /// Orphan root whose reported `parent_id` does not exist in this trace.
+    MissingParent { parent_id: ids.SpanId }
+    /// Salvaged root whose cycle-closing parent edge was cut deterministically.
+    CycleCut { parent_id: ids.SpanId }
+}
+
+/// Pure input span record consumed by `build_trace_tree`.
+@derive(Eq, Show)
+pub struct SpanNodeInput {
+    pub span_id: ids.SpanId
+    pub parent_span_id: Option<ids.SpanId>
+    pub interval: SpanInterval
+    pub status: SpanStatus
+}
+
+/// One placed node inside a proven cycle-free `TraceTree`.
+///
+/// Fields are private so external callers cannot forge invalid depths or cyclic `parent_ix`.
+@derive(Eq, Show)
+pub struct TraceNode {
+    priv input_ix: u32
+    priv span_id: ids.SpanId
+    priv parent_link: ParentLink
+    priv interval: SpanInterval
+    priv status: SpanStatus
+    priv depth: u32
+    priv salvaged: bool
+}
+
+pub fn TraceNode.input_ix(n: TraceNode) -> u32 { n.input_ix }
+pub fn TraceNode.span_id(n: TraceNode) -> ids.SpanId { n.span_id }
+pub fn TraceNode.parent_link(n: TraceNode) -> ParentLink { n.parent_link }
+pub fn TraceNode.interval(n: TraceNode) -> SpanInterval { n.interval }
+pub fn TraceNode.status(n: TraceNode) -> view SpanStatus { n.status }
+pub fn TraceNode.depth(n: TraceNode) -> u32 { n.depth }
+pub fn TraceNode.is_salvaged(n: TraceNode) -> bool { n.salvaged }
+pub fn TraceNode.is_cycle_cut(n: TraceNode) -> bool {
+    match n.parent_link {
+        .CycleCut { .. } => true
+        _ => false
+    }
+}
+
+/// Proven cycle-free directed acyclic forest built deterministically from arbitrary span inputs.
+///
+/// Invariants guaranteed for all outputs of `build_trace_tree`:
+/// - Every input node is visited exactly once (`nodes.len() == inputs.len()`).
+/// - Every `ParentLink.Attached { parent_ix }` satisfies `parent_ix < node_ix` (zero cycles).
+/// - Every node satisfies `depth < nodes.len()`, with `depth == 0` for non-attached roots and
+///   `depth == nodes[parent_ix].depth + 1` for attached children.
+/// - `error_indices` is strictly sorted in pre-order traversal order.
+@derive(Eq, Show)
+pub struct TraceTree {
+    priv nodes: Vec<TraceNode>
+    priv error_indices: Vec<u32>
+    priv trace_start: Option<ids.TimestampNs>
+    priv trace_end: Option<ids.TimestampNs>
+    priv salvaged_count: u64
+    priv cycle_cut_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct NodeSortKey {
+    input_ix: u32
+    is_orphan: u8
+    start_ns: u64
+    span_bits: u64
+}
+
+@derive(Copy, Eq)
+priv struct DfsFrame {
+    input_ix: u32
+    parent_link: ParentLink
+    depth: u32
+    salvaged: bool
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_span_order(inputs: [SpanNodeInput], a: u32, b: u32) -> std.Ordering {
+    let sa = inputs[a.to_u64()].interval.start().as_u64()
+    let sb = inputs[b.to_u64()].interval.start().as_u64()
+    match cmp_u64(sa, sb) {
+        .Equal => {
+            let ida = inputs[a.to_u64()].span_id.to_u64()
+            let idb = inputs[b.to_u64()].span_id.to_u64()
+            match cmp_u64(ida, idb) {
+                .Equal => cmp_u32(a, b)
+                ord => ord
+            }
+        }
+        ord => ord
+    }
+}
+
+priv fn cmp_root_key(a: NodeSortKey, b: NodeSortKey) -> std.Ordering {
+    if a.is_orphan < b.is_orphan {
+        return .Less
+    }
+    if a.is_orphan > b.is_orphan {
+        return .Greater
+    }
+    match cmp_u64(a.start_ns, b.start_ns) {
+        .Equal => match cmp_u64(a.span_bits, b.span_bits) {
+            .Equal => cmp_u32(a.input_ix, b.input_ix)
+            ord => ord
+        }
+        ord => ord
+    }
+}
+
+priv fn cmp_sibling_key(a: NodeSortKey, b: NodeSortKey) -> std.Ordering {
+    match cmp_u64(a.start_ns, b.start_ns) {
+        .Equal => match cmp_u64(a.span_bits, b.span_bits) {
+            .Equal => cmp_u32(a.input_ix, b.input_ix)
+            ord => ord
+        }
+        ord => ord
+    }
+}
+
+/// Deterministic $O(n \log n)$ non-recursive reducer converting arbitrary spans (including
+/// out-of-order spans, missing parents, self-parents, duplicate `SpanId`s, and multi-hop cycles)
+/// into a proven cycle-free pre-order `TraceTree`.
+pub fn build_trace_tree(inputs: [SpanNodeInput]) -> TraceTree {
+    let n = inputs.len
+    if n == 0u64 {
+        return TraceTree {
+            nodes: []
+            error_indices: []
+            trace_start: .None
+            trace_end: .None
+            salvaged_count: 0u64
+            cycle_cut_count: 0u64
+        }
+    }
+
+    // Fixed deterministic SipHash key so pure tree reduction needs zero Random capability
+    // while resisting hash-flooding DoS on adversarial SpanId graphs.
+    let sip_key = std.crypto.SipKey.from_bytes([
+        0x73u8, 0x69u8, 0x67u8, 0x6eu8, 0x61u8, 0x6cu8, 0x73u8, 0x31u8,
+        0x74u8, 0x72u8, 0x61u8, 0x63u8, 0x65u8, 0x5fu8, 0x74u8, 0x72u8
+    ])
+    let id_to_canonical = std.SecureMap.with_key<ids.SpanId, u32>(sip_key)
+
+    let min_start = inputs[0u64].interval.start().as_u64()
+    let max_end = inputs[0u64].interval.end().as_u64()
+
+    for i in 0u64..n {
+        let ix = i.to_u32()
+        let sp = inputs[i]
+        let st = sp.interval.start().as_u64()
+        let en = sp.interval.end().as_u64()
+        if st < min_start {
+            min_start = st
+        }
+        if en > max_end {
+            max_end = en
+        }
+        match id_to_canonical.get_view(sp.span_id) {
+            .None => id_to_canonical.insert(sp.span_id, ix)
+            .Some(prev_ix) => {
+                if cmp_span_order(inputs, ix, prev_ix) == .Less {
+                    id_to_canonical.insert(sp.span_id, ix)
+                }
+            }
+        }
+    }
+
+    // Resolve each input node's parent into a functional graph on `0..n`.
+    // Self-parents (`parent_span_id == span_id`) always map to `Some(i)` (1-cycle).
+    let resolved_parent: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(n)
+    let children: Vec<Vec<NodeSortKey>> = Vec.with_capacity<Vec<NodeSortKey>>(n)
+    for _ in 0u64..n {
+        children.push([])
+    }
+    let normal_roots: Vec<NodeSortKey> = []
+
+    for i in 0u64..n {
+        let ix = i.to_u32()
+        let sp = inputs[i]
+        let key = NodeSortKey {
+            input_ix: ix
+            is_orphan: 0u8
+            start_ns: sp.interval.start().as_u64()
+            span_bits: sp.span_id.to_u64()
+        }
+        match sp.parent_span_id {
+            .None => {
+                resolved_parent.push(.None)
+                normal_roots.push(key)
+            }
+            .Some(pid) => {
+                if pid == sp.span_id {
+                    resolved_parent.push(.Some(ix))
+                } else {
+                    match id_to_canonical.get_cloned(pid) {
+                        .None => {
+                            resolved_parent.push(.None)
+                            normal_roots.push(NodeSortKey { is_orphan: 1u8, ..key })
+                        }
+                        .Some(p_ix) => {
+                            resolved_parent.push(.Some(p_ix))
+                            children[p_ix.to_u64()].push(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort normal roots: true roots first, then missing-parent orphans, then `(start_ns, span_id, input_ix)`.
+    normal_roots.sort_by(cmp_root_key)
+    for p in 0u64..n {
+        if children[p].len() > 1u64 {
+            children[p].sort_by(cmp_sibling_key)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let out_nodes: Vec<TraceNode> = Vec.with_capacity<TraceNode>(n)
+    let error_indices: Vec<u32> = []
+    let stack: Vec<DfsFrame> = Vec.with_capacity<DfsFrame>(n)
+    let salvaged_count: u64 = 0u64
+    let cycle_cut_count: u64 = 0u64
+
+    // Phase 1: Walk all acyclic trees rooted at true roots and missing-parent orphans.
+    for r in 0u64..normal_roots.len() {
+        let root_ix = normal_roots[r].input_ix
+        if visited[root_ix.to_u64()] {
+            continue
+        }
+        let root_link = match inputs[root_ix.to_u64()].parent_span_id {
+            .None => ParentLink.Root
+            .Some(pid) => ParentLink.MissingParent { parent_id: pid }
+        }
+        stack.push(DfsFrame {
+            input_ix: root_ix
+            parent_link: root_link
+            depth: 0u32
+            salvaged: false
+        })
+        while !stack.is_empty() {
+            let .Ok(frame) = try stack.pop() else { break }
+            let u = frame.input_ix
+            if visited[u.to_u64()] {
+                continue
+            }
+            visited[u.to_u64()] = true
+            let out_ix = out_nodes.len().to_u32()
+            let sp = inputs[u.to_u64()]
+            if sp.status.is_error() {
+                error_indices.push(out_ix)
+            }
+            out_nodes.push(TraceNode {
+                input_ix: u
+                span_id: sp.span_id
+                parent_link: frame.parent_link
+                interval: sp.interval
+                status: sp.status.clone()
+                depth: frame.depth
+                salvaged: frame.salvaged
+            })
+            let ch_len = children[u.to_u64()].len()
+            let ci = ch_len
+            while ci > 0u64 {
+                ci -= 1u64
+                let c_ix = children[u.to_u64()][ci].input_ix
+                if !visited[c_ix.to_u64()] {
+                    stack.push(DfsFrame {
+                        input_ix: c_ix
+                        parent_link: ParentLink.Attached { parent_ix: out_ix }
+                        depth: frame.depth + 1u32
+                        salvaged: frame.salvaged
+                    })
+                }
+            }
+        }
+    }
+
+    // Phase 2: Find the unique directed cycle in each remaining unvisited component,
+    // choose its deterministic earliest member `(start_ns, span_id, input_ix)` as the
+    // `CycleCut` root, and pre-order walk its entire salvaged component without cycles.
+    if out_nodes.len() < n {
+        // 0 = unseen, 1 = on current walk, 2 = resolved
+        let color: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let path: Vec<u32> = []
+        let cycle_roots: Vec<NodeSortKey> = []
+
+        for i in 0u64..n {
+            if visited[i] || color[i] != 0u8 {
+                continue
+            }
+            path.clear()
+            let cur = i.to_u32()
+            loop {
+                if visited[cur.to_u64()] || color[cur.to_u64()] == 2u8 {
+                    break
+                }
+                if color[cur.to_u64()] == 1u8 {
+                    // Found a new cycle starting at `cur` inside `path`.
+                    let start_pos: u64 = 0u64
+                    while start_pos < path.len() && path[start_pos] != cur {
+                        start_pos += 1u64
+                    }
+                    let best = cur
+                    for k in start_pos..path.len() {
+                        let cand = path[k]
+                        if cmp_span_order(inputs, cand, best) == .Less {
+                            best = cand
+                        }
+                    }
+                    let sp_best = inputs[best.to_u64()]
+                    cycle_roots.push(NodeSortKey {
+                        input_ix: best
+                        is_orphan: 0u8
+                        start_ns: sp_best.interval.start().as_u64()
+                        span_bits: sp_best.span_id.to_u64()
+                    })
+                    break
+                }
+                color[cur.to_u64()] = 1u8
+                path.push(cur)
+                match resolved_parent[cur.to_u64()] {
+                    .Some(p_ix) => cur = p_ix
+                    .None => break
+                }
+            }
+            for k in 0u64..path.len() {
+                color[path[k].to_u64()] = 2u8
+            }
+        }
+
+        cycle_roots.sort_by(cmp_sibling_key)
+
+        for r in 0u64..cycle_roots.len() {
+            let cut_ix = cycle_roots[r].input_ix
+            if visited[cut_ix.to_u64()] {
+                continue
+            }
+            let cut_parent_id = match inputs[cut_ix.to_u64()].parent_span_id {
+                .Some(pid) => pid
+                .None => inputs[cut_ix.to_u64()].span_id
+            }
+            cycle_cut_count += 1u64
+            stack.push(DfsFrame {
+                input_ix: cut_ix
+                parent_link: ParentLink.CycleCut { parent_id: cut_parent_id }
+                depth: 0u32
+                salvaged: true
+            })
+            while !stack.is_empty() {
+                let .Ok(frame) = try stack.pop() else { break }
+                let u = frame.input_ix
+                if visited[u.to_u64()] {
+                    continue
+                }
+                visited[u.to_u64()] = true
+                salvaged_count += 1u64
+                let out_ix = out_nodes.len().to_u32()
+                let sp = inputs[u.to_u64()]
+                if sp.status.is_error() {
+                    error_indices.push(out_ix)
+                }
+                out_nodes.push(TraceNode {
+                    input_ix: u
+                    span_id: sp.span_id
+                    parent_link: frame.parent_link
+                    interval: sp.interval
+                    status: sp.status.clone()
+                    depth: frame.depth
+                    salvaged: frame.salvaged
+                })
+                let ch_len = children[u.to_u64()].len()
+                let ci = ch_len
+                while ci > 0u64 {
+                    ci -= 1u64
+                    let c_ix = children[u.to_u64()][ci].input_ix
+                    if !visited[c_ix.to_u64()] {
+                        stack.push(DfsFrame {
+                            input_ix: c_ix
+                            parent_link: ParentLink.Attached { parent_ix: out_ix }
+                            depth: frame.depth + 1u32
+                            salvaged: true
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    TraceTree {
+        nodes: move out_nodes
+        error_indices: move error_indices
+        trace_start: .Some(ids.TimestampNs.from_u64(min_start))
+        trace_end: .Some(ids.TimestampNs.from_u64(max_end))
+        salvaged_count: salvaged_count
+        cycle_cut_count: cycle_cut_count
+    }
+}
+
+pub fn TraceTree.len(tree: TraceTree) -> u64 { tree.nodes.len() }
+
+pub fn TraceTree.is_empty(tree: TraceTree) -> bool { tree.nodes.is_empty() }
+
+pub fn TraceTree.nodes(tree: TraceTree) -> [TraceNode] { tree.nodes.view_of() }
+
+pub fn TraceTree.node_at(tree: TraceTree, ix: u32) -> Option<view TraceNode> {
+    tree.nodes.get_view(ix.to_u64())
+}
+
+pub fn TraceTree.trace_start(tree: TraceTree) -> Option<ids.TimestampNs> { tree.trace_start }
+
+pub fn TraceTree.trace_end(tree: TraceTree) -> Option<ids.TimestampNs> { tree.trace_end }
+
+pub fn TraceTree.salvaged_count(tree: TraceTree) -> u64 { tree.salvaged_count }
+
+pub fn TraceTree.cycle_cut_count(tree: TraceTree) -> u64 { tree.cycle_cut_count }
+
+/// Sorted pre-order indices of all spans with `SpanStatus.Error`.
+pub fn TraceTree.error_indices(tree: TraceTree) -> [u32] { tree.error_indices.view_of() }
+
+pub fn TraceTree.error_count(tree: TraceTree) -> u64 { tree.error_indices.len() }
+
+/// Walks the ancestor chain from `node_ix` up to its tree root (`[parent_ix, grandparent_ix, ...]`).
+///
+/// Guaranteed to terminate in at most `tree.len()` steps because every `Attached` edge
+/// strictly decreases index (`parent_ix < cur`).
+pub fn TraceTree.ancestors(tree: TraceTree, node_ix: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = tree.nodes.len()
+    if node_ix.to_u64() >= n {
+        return out
+    }
+    let cur = node_ix
+    let remaining = n
+    while remaining > 0u64 {
+        remaining -= 1u64
+        match tree.nodes[cur.to_u64()].parent_link {
+            .Attached { parent_ix } => {
+                if parent_ix >= cur {
+                    break
+                }
+                out.push(parent_ix)
+                cur = parent_ix
+            }
+            .Root | .MissingParent { .. } | .CycleCut { .. } => break
+        }
+    }
+    out
+}
+
+/// 0-based position of `selected_ix` in `error_indices` if it is an error span.
+pub fn TraceTree.error_position(tree: TraceTree, selected_ix: u32) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = tree.error_indices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = tree.error_indices[mid]
+        if v == selected_ix {
+            return .Some(mid.to_u32())
+        } else if v < selected_ix {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// `]` next-error step matching `WaterfallView.svelte` (non-wrapping).
+///
+/// Returns the first error index strictly greater than `selected_ix`, or the first error
+/// index when `selected_ix` is `.None`.
+pub fn TraceTree.next_error(tree: TraceTree, selected_ix: Option<u32>) -> Option<u32> {
+    let len = tree.error_indices.len()
+    if len == 0u64 {
+        return .None
+    }
+    let .Some(sel) = selected_ix else {
+        return .Some(tree.error_indices[0u64])
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tree.error_indices[mid] <= sel {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < len {
+        .Some(tree.error_indices[lo])
+    } else {
+        .None
+    }
+}
+
+/// `[` previous-error step matching `WaterfallView.svelte` (non-wrapping).
+///
+/// Returns the largest error index strictly less than `selected_ix`, or `.None` when
+/// `selected_ix` is `.None` or at/before the first error span.
+pub fn TraceTree.prev_error(tree: TraceTree, selected_ix: Option<u32>) -> Option<u32> {
+    let len = tree.error_indices.len()
+    if len == 0u64 {
+        return .None
+    }
+    let .Some(sel) = selected_ix else {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tree.error_indices[mid] < sel {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0u64 {
+        .Some(tree.error_indices[lo - 1u64])
+    } else {
+        .None
+    }
+}
+
+/// `]` next-error step that wraps from the last error back to the first.
+pub fn TraceTree.next_error_wrapping(tree: TraceTree, selected_ix: Option<u32>) -> Option<u32> {
+    if tree.error_indices.is_empty() {
+        return .None
+    }
+    match tree.next_error(selected_ix) {
+        .Some(ix) => .Some(ix)
+        .None => .Some(tree.error_indices[0u64])
+    }
+}
+
+/// `[` previous-error step that wraps from `.None` or the first error to the last.
+pub fn TraceTree.prev_error_wrapping(tree: TraceTree, selected_ix: Option<u32>) -> Option<u32> {
+    let len = tree.error_indices.len()
+    if len == 0u64 {
+        return .None
+    }
+    match tree.prev_error(selected_ix) {
+        .Some(ix) => .Some(ix)
+        .None => .Some(tree.error_indices[len - 1u64])
+    }
+}

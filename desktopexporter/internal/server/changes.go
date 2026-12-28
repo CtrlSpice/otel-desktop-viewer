@@ -8,7 +8,7 @@ import (
 
 // Every connection starts with a snapshot, including reconnects. Revisions are
 // process-local invalidations, not a durable event log or import receipts.
-func (s *Server) changesHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveChanges(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -28,7 +28,7 @@ func (s *Server) changesHandler(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
-		revision, changed, closed := s.store.CommitSnapshot()
+		revision, changed, closed := s.host.store.CommitSnapshot()
 		if closed {
 			return
 		}

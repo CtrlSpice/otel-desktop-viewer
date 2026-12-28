@@ -1,0 +1,10 @@
+Package {
+    name: "signals"
+    caps: []
+    deps: [
+        Dep { name: "ids" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

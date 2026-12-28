@@ -10,6 +10,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
 )
@@ -43,7 +44,8 @@ func TestOwnedBatchPreservesEveryTypedValue(t *testing.T) {
 		}
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		rows, err := db.Query(`select event_name, otel_value_json(body)::varchar,

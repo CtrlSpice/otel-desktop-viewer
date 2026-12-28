@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -453,17 +454,23 @@ func TestMetricHandlersAcceptEveryParameter(t *testing.T) {
 }
 
 func TestMetricNamedParamContracts(t *testing.T) {
-	require.Equal(t, []string{"metricRef"}, MethodParamNames["getMetric"])
-	require.Equal(t, []string{"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"}, MethodParamNames["getMetricSeries"])
+	reg := DefaultRegistry()
+	getParams := func(method string) []string {
+		params, ok := reg.NamedParamNames(method)
+		require.True(t, ok, "method %q should support named params", method)
+		return params
+	}
+	require.Equal(t, []string{"metricRef"}, getParams("getMetric"))
+	require.Equal(t, []string{"metricRef", "seriesRef", "startTime", "endTime", "includeDatapoints"}, getParams("getMetricSeries"))
 	require.Equal(t, []string{
 		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
 		"quantiles", "tzOffsetNs", "viewBuckets", "sparklineBuckets",
 		"selectedSeriesRefs", "tzName", "datapointSeriesRefs", "datapointSeriesLimit",
-	}, MethodParamNames["getMetricView"])
+	}, getParams("getMetricView"))
 	require.Equal(t, []string{
 		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
 		"quantiles", "tzOffsetNs", "viewBuckets", "selectedSeriesRefs", "tzName", "datapointRef",
-	}, MethodParamNames["getMetricAggregateView"])
+	}, getParams("getMetricAggregateView"))
 }
 
 // TestDeleteMetricTakesOneRef verifies that the method takes a bare reference,
@@ -592,8 +599,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		addGauge("svc-b", "us", t1, 300)
 		addGauge("svc-b", "eu", t2, 500)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -635,8 +644,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		dp2.SetTimestamp(1_000_000_000_000)
 		dp2.SetDoubleValue(2)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		_, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", []any{"mixed.metric", nil, nil}))
@@ -669,8 +680,10 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		addHist("svc-b", t1, []uint64{5, 5, 0, 0}, 10, 200)
 		addHist("svc-b", t2, []uint64{2, 6, 2, 0}, 10, 350)
 
+		sealed := redactiontest.SealMetrics(t, md)
 		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
 		}))
 
 		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
@@ -705,4 +718,173 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		assert.Contains(t, parsed.Peaks.MaxQuantiles, "0.99")
 		assert.NotEmpty(t, parsed.Peaks.MaxQuantiles["0.95"].BucketStart)
 	})
+
+	t.Run("datapoint service.name takes precedence over descriptor service", func(t *testing.T) {
+		handler := setupHandlerWithData(t)
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "gateway")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("upstream.calls")
+		sum := m.SetEmptySum()
+		sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		sum.SetIsMonotonic(true)
+		dp := sum.DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(7)
+		dp.Attributes().PutStr("service.name", "upstream")
+		sealed := redactiontest.SealMetrics(t, md)
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
+		}))
+
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "upstream.calls",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		require.Len(t, parsed.Groups, 1)
+		assert.Equal(t, "upstream", parsed.Groups[0].Values["service"])
+	})
+
+	t.Run("DeltaCounterStaggeredServicesSingleSummaryBucket", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		addDelta := func(svc, route string, ts pcommon.Timestamp, val float64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("http.requests.delta")
+			m.SetUnit("1")
+			sum := m.SetEmptySum()
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			sum.SetIsMonotonic(true)
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(val)
+			dp.Attributes().PutStr("route", route)
+		}
+		const (
+			tA1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+			tA2 = pcommon.Timestamp(1_700_000_100_000_000_000 - 1)
+			tB1 = pcommon.Timestamp(1_700_000_005_000_000_000)
+			tB2 = pcommon.Timestamp(1_700_000_105_000_000_000 - 1)
+			tC1 = pcommon.Timestamp(1_700_000_020_000_000_000)
+		)
+		// Decreasing interval counts (10 < 50, 20 < 30) on staggered service min_ts,
+		// plus svc-c with a single Delta datapoint sharing the 105s fleet window [tA1, tB2].
+		addDelta("svc-a", "/checkout", tA1, 50)
+		addDelta("svc-a", "/checkout", tA2, 10)
+		addDelta("svc-b", "/checkout", tB1, 30)
+		addDelta("svc-b", "/checkout", tB2, 20)
+		addDelta("svc-c", "/checkout", tC1, 47.5)
+
+		sealed := redactiontest.SealMetrics(t, md)
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
+		}))
+
+		bySvcRes, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "http.requests.delta",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var bySvc crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(bySvcRes.(json.RawMessage), &bySvc))
+		require.Len(t, bySvc.Groups, 3)
+		wantStart := strconv.FormatUint(uint64(tA1), 10)
+		wantRatesBySvc := map[string]float64{
+			"svc-a": 60.0 / 105.0,
+			"svc-b": 50.0 / 105.0,
+			"svc-c": 47.5 / 105.0,
+		}
+		for _, g := range bySvc.Groups {
+			require.Len(t, g.ScalarBuckets, 1)
+			assert.Equal(t, wantStart, g.ScalarBuckets[0].BucketStart)
+			assert.False(t, g.ScalarBuckets[0].HasReset)
+			require.NotNil(t, g.ScalarBuckets[0].Rate)
+			assert.InDelta(t, wantRatesBySvc[g.Values["service"]], *g.ScalarBuckets[0].Rate, 1e-6)
+		}
+		require.Len(t, bySvc.Totals, 1, "staggered service min_ts must merge into a single 1-bucket fleet total")
+		assert.Equal(t, wantStart, bySvc.Totals[0].BucketStart)
+		assert.False(t, bySvc.Totals[0].HasReset)
+		require.NotNil(t, bySvc.Totals[0].Increase)
+		assert.InDelta(t, 157.5, *bySvc.Totals[0].Increase, 1e-9)
+		require.NotNil(t, bySvc.Totals[0].Rate)
+		assert.InDelta(t, 1.5, *bySvc.Totals[0].Rate, 1e-6)
+
+		byRouteRes, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "http.requests.delta",
+			"groupBy":       []string{"route"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var byRoute crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(byRouteRes.(json.RawMessage), &byRoute))
+		require.Len(t, byRoute.Groups, 1)
+		require.Len(t, byRoute.Groups[0].ScalarBuckets, 1, "cross-service group must merge staggered 1-bucket descriptors into 1 row")
+		assert.Equal(t, wantStart, byRoute.Groups[0].ScalarBuckets[0].BucketStart)
+		require.NotNil(t, byRoute.Groups[0].ScalarBuckets[0].Increase)
+		assert.InDelta(t, 157.5, *byRoute.Groups[0].ScalarBuckets[0].Increase, 1e-9)
+		require.NotNil(t, byRoute.Groups[0].ScalarBuckets[0].Rate)
+		assert.InDelta(t, 1.5, *byRoute.Groups[0].ScalarBuckets[0].Rate, 1e-6)
+	})
+
+	t.Run("SinglePointFleetDeltaCounterEmitsNullRate", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		const t1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+		for _, item := range []struct {
+			svc string
+			val float64
+		}{
+			{"svc-a", 10},
+			{"svc-b", 25},
+		} {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", item.svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("instant.delta.events")
+			sum := m.SetEmptySum()
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			sum.SetIsMonotonic(true)
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetTimestamp(t1)
+			dp.SetDoubleValue(item.val)
+		}
+		sealed := redactiontest.SealMetrics(t, md)
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(ctx, conn, sealed)
+			return err
+		}))
+
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "instant.delta.events",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 1,
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		require.Len(t, parsed.Totals, 1)
+		require.NotNil(t, parsed.Totals[0].Increase)
+		assert.InDelta(t, 35.0, *parsed.Totals[0].Increase, 1e-9)
+		assert.Nil(t, parsed.Totals[0].Rate, "zero-span fleet of single-timestamp delta points must emit null rate")
+	})
+}
+
+func TestMinBucketStartStringAndSortBucketKeys(t *testing.T) {
+	assert.Equal(t, "-5000000000", minBucketStartString([]string{"1700000000000000000", "0", "-5000000000", "-1"}))
+	assert.Equal(t, "0", minBucketStartString([]string{"100", "0", "50"}))
+	assert.Equal(t, "10", minBucketStartString([]string{"", "  ", "10", "20"}))
+
+	keys := []string{"18446744073709551615", "0", "-1", "100", "-5000000000"}
+	sortBucketKeys(keys)
+	assert.Equal(t, []string{"-5000000000", "-1", "0", "100", "18446744073709551615"}, keys)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// 1. Harbor multi-case run with repeated Test case (x3), model/tool/observation steps, and a tool error.
 	harborBatch := evals.ExperimentBatch{
@@ -219,7 +221,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 			},
 		},
 	}
-	harborOut, err := evals.IngestExperiment(ctx, st, harborBatch, nil)
+	harborOut, err := evals.IngestExperiment(ctx, st, harborBatch, red)
 	require.NoError(t, err)
 
 	// 2. Promptfoo all-pass single-execution run with promptVariant.
@@ -245,7 +247,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 			},
 		},
 	}
-	pfOut, err := evals.IngestExperiment(ctx, st, promptfooBatch, nil)
+	pfOut, err := evals.IngestExperiment(ctx, st, promptfooBatch, red)
 	require.NoError(t, err)
 
 	// 3. Inspect AI run with fractional passed = null scores (no pass/fail rule).
@@ -270,7 +272,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 			},
 		},
 	}
-	insOut, err := evals.IngestExperiment(ctx, st, inspectBatch, nil)
+	insOut, err := evals.IngestExperiment(ctx, st, inspectBatch, red)
 	require.NoError(t, err)
 
 	// 4. Summary-only Parquet leaderboard run (0 cases, 0 results, summary_grades only).
@@ -285,7 +287,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 			{Name: ptr("acc"), Score: ptr(0.74), Passed: nil},
 		},
 	}
-	pqOut, err := evals.IngestExperiment(ctx, st, parquetSummaryBatch, nil)
+	pqOut, err := evals.IngestExperiment(ctx, st, parquetSummaryBatch, red)
 	require.NoError(t, err)
 
 	// Verify ListRuns default newest-first order and computed rollups.
@@ -414,7 +416,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 				Grades: []evals.GradeInput{{Name: ptr("reward"), Score: ptr(1.0), Passed: ptr(true)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	harborCompareID := ingest.FormatUUID(harborCompareOut.ExperimentID)
 
@@ -501,6 +503,7 @@ func TestComparableRunsMatchBySourceCaseIDAcrossDistinctInputsAndSameEvaluation(
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	ingestRun := func(evalID, dataset, prompt string) string {
 		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -519,7 +522,7 @@ func TestComparableRunsMatchBySourceCaseIDAcrossDistinctInputsAndSameEvaluation(
 					Status: ptr("passed"),
 				},
 			},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		return ingest.FormatUUID(out.ExperimentID)
 	}
@@ -540,6 +543,7 @@ func TestTokenSumOverflowAboveMaxUint64AcrossViewsAndReads(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	maxU64 := uint64(math.MaxUint64)
 	wantSum := "18446744073709551657" // math.MaxUint64 + 42
@@ -553,7 +557,7 @@ func TestTokenSumOverflowAboveMaxUint64AcrossViewsAndReads(t *testing.T) {
 		ObservedTimestamp: 1_700_000_002_000_000_000,
 		InputTokens:       ptr(maxU64),
 		OutputTokens:      ptr(uint64(42)),
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	expOverflowID := ingest.FormatUUID(expOverflowOut.ExperimentID)
 
@@ -588,7 +592,7 @@ func TestTokenSumOverflowAboveMaxUint64AcrossViewsAndReads(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	rowOverflowID := ingest.FormatUUID(rowOverflowOut.ExperimentID)
 

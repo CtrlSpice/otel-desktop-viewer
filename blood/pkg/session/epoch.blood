@@ -1,0 +1,215 @@
+namespace session
+
+/// Strictly monotonic active-session epoch (`id >= 1`) bound to the active database name.
+/// Sealed behind private fields so external code cannot forge an epoch without opening or switching.
+@derive(Eq, Show)
+pub struct Epoch {
+    priv id: u64
+    priv db_name: str
+}
+
+priv fn epoch_initial(db_name: str) -> Epoch {
+    Epoch { id: 1u64, db_name: db_name.clone() }
+}
+
+priv fn epoch_advance(prev: Epoch, next_db_name: str) -> Epoch {
+    assert prev.id < std.u64.MAX
+    Epoch { id: prev.id + 1u64, db_name: next_db_name.clone() }
+}
+
+pub fn Epoch.id(e: Epoch) -> u64 {
+    e.id
+}
+
+pub fn Epoch.db_name(e: Epoch) -> str {
+    e.db_name.clone()
+}
+
+/// Monotonic write/retention/clear/switch commit generation fenced alongside `session.Epoch`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CommitGen {
+    priv gen: u64
+}
+
+priv fn commit_gen_initial() -> CommitGen {
+    CommitGen { gen: 0u64 }
+}
+
+priv fn commit_gen_next(g: CommitGen) -> CommitGen {
+    CommitGen { gen: g.gen + 1u64 }
+}
+
+pub fn CommitGen.value(g: CommitGen) -> u64 {
+    g.gen
+}
+
+/// Immutable cache/query fence pairing a `session.Epoch` id with a `CommitGen`.
+@derive(Copy, Eq, Hash, Show)
+pub struct EpochFence {
+    priv epoch_id: u64
+    priv commit_gen: CommitGen
+}
+
+pub fn EpochFence.new(epoch: Epoch, commit_gen: CommitGen) -> EpochFence {
+    EpochFence { epoch_id: epoch.id, commit_gen: commit_gen }
+}
+
+pub fn EpochFence.epoch_id(f: EpochFence) -> u64 {
+    f.epoch_id
+}
+
+pub fn EpochFence.commit_gen(f: EpochFence) -> CommitGen {
+    f.commit_gen
+}
+
+pub fn EpochFence.matches(f: EpochFence, epoch: Epoch, commit_gen: CommitGen) -> bool {
+    f.epoch_id == epoch.id && f.commit_gen == commit_gen
+}
+
+priv struct EpochCacheEntry<T> {
+    epoch_id: u64
+    db_name: str
+    commit_gen: CommitGen
+    value: T
+}
+
+/// Epoch- and CommitGen-fenced single-slot frame cache (for MCP Arrow / UI query frames).
+/// Guarantees stale-epoch or stale-commit-gen lookups ALWAYS miss, and slow writers from
+/// an older epoch or commit generation can never overwrite a newer epoch's cache state.
+pub struct EpochCache<T> {
+    priv entry: Option<EpochCacheEntry<T>>
+    priv high_water_epoch: u64
+    priv high_water_gen: u64
+}
+
+pub fn EpochCache.new<T>() -> EpochCache<T> {
+    EpochCache {
+        entry: .None
+        high_water_epoch: 0u64
+        high_water_gen: 0u64
+    }
+}
+
+/// Stores `value` under `(epoch, commit_gen)` unless a newer epoch or commit generation
+/// has already been observed. Returns `true` when stored, `false` if rejected as stale.
+pub fn EpochCache.put<T>(
+    mut cache: EpochCache<T>
+    epoch: Epoch
+    commit_gen: CommitGen
+    move value: T
+) -> bool {
+    if epoch.id < cache.high_water_epoch {
+        return false
+    }
+    if epoch.id == cache.high_water_epoch && commit_gen.gen < cache.high_water_gen {
+        return false
+    }
+    cache.high_water_epoch = epoch.id
+    cache.high_water_gen = commit_gen.gen
+    cache.entry = .Some(EpochCacheEntry {
+        epoch_id: epoch.id
+        db_name: epoch.db_name.clone()
+        commit_gen: commit_gen
+        value: move value
+    })
+    true
+}
+
+/// Returns the cached value ONLY if BOTH `current_epoch` and `current_gen` match exactly.
+/// Any database switch (`Epoch(N) -> Epoch(N+1)`) or mutation (`CommitGen`) forces a miss.
+pub fn EpochCache.get<T: std.Clone>(
+    cache: EpochCache<T>
+    current_epoch: Epoch
+    current_gen: CommitGen
+) -> Option<T> {
+    match cache.entry {
+        .None => .None
+        .Some(e) => {
+            if e.epoch_id != current_epoch.id
+                || e.db_name != current_epoch.db_name
+                || e.commit_gen != current_gen
+            {
+                .None
+            } else {
+                .Some(e.value.clone())
+            }
+        }
+    }
+}
+
+/// Drops any cached entry and advances the cache high-water fence to `(next_epoch, next_gen)`.
+/// Ignores stale regression calls whose `(next_epoch, next_gen)` trails the high-water mark so
+/// a late worker finishing from an older epoch can never wipe a newer epoch's cached frames.
+pub fn EpochCache.invalidate_for_epoch<T>(
+    mut cache: EpochCache<T>
+    next_epoch: Epoch
+    next_gen: CommitGen
+) {
+    if next_epoch.id < cache.high_water_epoch {
+        return
+    }
+    if next_epoch.id == cache.high_water_epoch && next_gen.gen < cache.high_water_gen {
+        return
+    }
+    cache.entry = .None
+    cache.high_water_epoch = next_epoch.id
+    cache.high_water_gen = next_gen.gen
+}
+
+pub fn EpochCache.cached_epoch_id<T>(cache: EpochCache<T>) -> Option<u64> {
+    match cache.entry {
+        .Some(e) => .Some(e.epoch_id)
+        .None => .None
+    }
+}
+
+/// Strictly monotonic epoch and commit-generation sequence for pure in-memory fixtures and
+/// conformance state machines (cannot forge arbitrary IDs or regress backwards).
+pub struct EpochSequence {
+    priv epoch: Epoch
+    priv commit_gen: CommitGen
+}
+
+pub fn EpochSequence.new(initial_db_name: str) -> EpochSequence {
+    EpochSequence {
+        epoch: epoch_initial(initial_db_name)
+        commit_gen: commit_gen_initial()
+    }
+}
+
+pub fn EpochSequence.epoch(s: EpochSequence) -> Epoch {
+    s.epoch.clone()
+}
+
+pub fn EpochSequence.commit_gen(s: EpochSequence) -> CommitGen {
+    s.commit_gen
+}
+
+pub fn EpochSequence.advance_db(mut s: EpochSequence, next_db_name: str) -> Epoch {
+    s.epoch = epoch_advance(s.epoch, next_db_name)
+    s.commit_gen = commit_gen_initial()
+    s.epoch.clone()
+}
+
+pub fn EpochSequence.advance_commit(mut s: EpochSequence) -> CommitGen {
+    s.commit_gen = commit_gen_next(s.commit_gen)
+    s.commit_gen
+}
+
+pub fn EpochCache.cached_commit_gen<T>(cache: EpochCache<T>) -> Option<CommitGen> {
+    match cache.entry {
+        .Some(e) => .Some(e.commit_gen)
+        .None => .None
+    }
+}
+
+/// Lifecycle notification emitted to active MCP/UI subscribers on drain start, switch, commit, retention, clear, and close.
+@derive(Eq, Show)
+pub enum Event {
+    DrainStarted { epoch_id: u64 }
+    EpochSwitched { prev_epoch_id: u64, next_epoch: Epoch, commit_gen: CommitGen }
+    Committed { epoch_id: u64, commit_gen: CommitGen }
+    RetentionPruned { epoch_id: u64, commit_gen: CommitGen, rounds_run: u64 }
+    SignalCleared { epoch_id: u64, commit_gen: CommitGen, signal: str }
+    Closed { final_epoch_id: u64 }
+}

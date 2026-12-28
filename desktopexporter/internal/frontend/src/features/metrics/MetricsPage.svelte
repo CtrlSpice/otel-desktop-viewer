@@ -123,7 +123,7 @@
   import ChartStatOverlaysToggle from '@/features/metrics/Charts/ChartStatOverlaysToggle.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
-    GridTableIcon,
+    TemperatureIcon,
     ChartHistogramIcon,
     ChartScatterIcon,
   } from '@hugeicons/core-free-icons'
@@ -1507,7 +1507,7 @@
 
       {#snippet heatmapIcon()}
         <HugeiconsIcon
-          icon={GridTableIcon}
+          icon={TemperatureIcon}
           size={16}
           strokeWidth={1.5}
           aria-hidden="true"

@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"strconv"
 	"strings"
 
@@ -33,7 +32,7 @@ var allowedLogsOverviewFields = discoveryKeySet(
 
 func decodeLogsOverviewOptions(raw json.RawMessage) (logsOverviewOptions, error) {
 	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil {
+	if err := DecodeWire(raw, &params); err != nil {
 		return logsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	if len(params) == 0 {
@@ -49,7 +48,7 @@ func decodeLogsOverviewOptions(raw json.RawMessage) (logsOverviewOptions, error)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return logsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
-	rawFields, err := scanExactObjectFields(trimmed)
+	rawFields, err := ScanExactObjectFields(trimmed)
 	if err != nil {
 		return logsOverviewOptions{}, err
 	}
@@ -65,12 +64,7 @@ func decodeLogsOverviewOptions(raw json.RawMessage) (logsOverviewOptions, error)
 		}
 	}
 	var options logsOverviewOptions
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&options); err != nil {
-		return logsOverviewOptions{}, jsonrpc2.ErrInvalidParams
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	if err := DecodeWireStrict(trimmed, &options); err != nil {
 		return logsOverviewOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	for _, bound := range []*string{options.StartTime, options.EndTime} {
@@ -106,7 +100,7 @@ func logsOverviewSearchSource(options logsOverviewOptions) (string, []any, error
 	var tree *search.QueryNode
 	trimmed := bytes.TrimSpace(options.Query)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		if err := json.Unmarshal(trimmed, &tree); err != nil {
+		if err := DecodeWire(trimmed, &tree); err != nil {
 			return "", nil, err
 		}
 	}
@@ -129,8 +123,8 @@ func logsOverviewSearchSource(options logsOverviewOptions) (string, []any, error
 	return "with " + strings.Join(ctes, ", "), args, nil
 }
 
-func (h *Handler) getLogsOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	options, err := decodeLogsOverviewOptions(req.Params)
+func (h *Handler) getLogsOverview(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	options, err := decodeLogsOverviewOptions(rawParams)
 	if err != nil {
 		return nil, err
 	}

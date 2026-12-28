@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 )
 
 const importRequestBytes int64 = 20 * 1024 * 1024
@@ -48,8 +50,7 @@ func scanImportFile(ctx context.Context, source io.ReaderAt, size int64) (import
 	if n, _ := source.ReadAt(prefix[:], 0); n == 3 && bytes.Equal(prefix[:], []byte{0xef, 0xbb, 0xbf}) {
 		base = 3
 	}
-	decoder := json.NewDecoder(io.NewSectionReader(source, base, size-base))
-	decoder.UseNumber()
+	decoder := viewerquery.NewExactJSONDecoder(io.NewSectionReader(source, base, size-base))
 	var frames []*importFrame
 	wrappers := 0
 	lastRootEnd := base

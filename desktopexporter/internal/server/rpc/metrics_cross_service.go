@@ -1,13 +1,13 @@
 package rpc
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"golang.org/x/exp/jsonrpc2"
 )
 
@@ -62,8 +63,10 @@ type crossServiceMetricDetail struct {
 		Attributes []crossServiceRawAttr `json:"attributes"`
 	} `json:"scope"`
 	Series []struct {
-		SeriesRef  string                `json:"seriesRef"`
-		Attributes []crossServiceRawAttr `json:"attributes"`
+		SeriesRef               string                `json:"seriesRef"`
+		Attributes              []crossServiceRawAttr `json:"attributes"`
+		FirstDatapointTimestamp string                `json:"firstDatapointTimestamp"`
+		LastDatapointTimestamp  string                `json:"lastDatapointTimestamp"`
 	} `json:"series"`
 }
 
@@ -120,9 +123,7 @@ type crossServiceAggregateViewRaw struct {
 
 func decodeCrossServiceAggregateView(raw json.RawMessage) (crossServiceAggregateViewRaw, []crossServiceHistogramBucket, error) {
 	var parsed crossServiceAggregateViewRaw
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&parsed); err != nil {
+	if err := DecodeWire(raw, &parsed); err != nil {
 		return crossServiceAggregateViewRaw{}, nil, err
 	}
 	histBuckets := make([]crossServiceHistogramBucket, 0, len(parsed.Aggregate))
@@ -246,8 +247,8 @@ type crossServiceMetricAggregateResponse struct {
 	Truncated              bool                      `json:"truncated"`
 }
 
-func (h *Handler) getCrossServiceMetricAggregate(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	args, err := parseCrossServiceMetricAggregateParams(req.Params)
+func (h *Handler) getCrossServiceMetricAggregate(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	args, err := parseCrossServiceMetricAggregateParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -299,20 +300,9 @@ func parseCrossServiceMetricAggregateParams(raw json.RawMessage) (crossServiceMe
 	if err != nil {
 		return crossServiceMetricAggregateParams{}, err
 	}
-	if len(groupByRaw) > maxCrossServiceGroupBy {
-		return crossServiceMetricAggregateParams{}, fmt.Errorf("groupBy supports at most %d keys: %w", maxCrossServiceGroupBy, jsonrpc2.ErrInvalidParams)
-	}
-	groupBy := make([]string, 0, len(groupByRaw))
-	seen := make(map[string]bool, len(groupByRaw))
-	for _, rawKey := range groupByRaw {
-		key := strings.TrimSpace(rawKey)
-		if key == "" {
-			return crossServiceMetricAggregateParams{}, fmt.Errorf("groupBy keys cannot be empty: %w", jsonrpc2.ErrInvalidParams)
-		}
-		if !seen[key] {
-			seen[key] = true
-			groupBy = append(groupBy, key)
-		}
+	groupBy, err := viewerquery.NormalizeMetricGroupByKeys(groupByRaw, maxCrossServiceGroupBy)
+	if err != nil {
+		return crossServiceMetricAggregateParams{}, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 	}
 	if len(groupBy) == 0 {
 		groupBy = []string{"service"}
@@ -435,7 +425,7 @@ func computeCrossServiceMetricAggregate(
 		return nil, err
 	}
 	var allSummaries []crossServiceMetricSummary
-	if err := json.Unmarshal(summariesRaw, &allSummaries); err != nil {
+	if err := DecodeWire(summariesRaw, &allSummaries); err != nil {
 		return nil, err
 	}
 
@@ -482,6 +472,8 @@ func computeCrossServiceMetricAggregate(
 	services := make([]string, 0, len(matched))
 	groupMap := make(map[string]*crossServiceGroupSpec)
 	groupOrder := make([]*crossServiceGroupSpec, 0)
+	var fleetMinNs, fleetMaxNs uint64
+	var hasFleetMin, hasFleetMax bool
 
 	for _, m := range matched {
 		if !serviceSet[m.ServiceName] {
@@ -493,7 +485,7 @@ func computeCrossServiceMetricAggregate(
 			return nil, err
 		}
 		var detail crossServiceMetricDetail
-		if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		if err := DecodeWire(detailRaw, &detail); err != nil {
 			return nil, err
 		}
 
@@ -518,7 +510,11 @@ func computeCrossServiceMetricAggregate(
 				attrs[a.Key] = formatTypedAttrValue(a.Value.Kind, a.Value.Value)
 			}
 			if _, ok := attrs["service"]; !ok {
-				attrs["service"] = m.ServiceName
+				if svcName, hasSvcName := attrs["service.name"]; hasSvcName && strings.TrimSpace(svcName) != "" {
+					attrs["service"] = svcName
+				} else {
+					attrs["service"] = m.ServiceName
+				}
 			}
 			if _, ok := attrs["service.name"]; !ok {
 				attrs["service.name"] = m.ServiceName
@@ -533,6 +529,19 @@ func computeCrossServiceMetricAggregate(
 			}
 			if !matchWhere {
 				continue
+			}
+
+			if firstNs, pErr := strconv.ParseUint(strings.TrimSpace(s.FirstDatapointTimestamp), 10, 64); pErr == nil {
+				if !hasFleetMin || firstNs < fleetMinNs {
+					fleetMinNs = firstNs
+					hasFleetMin = true
+				}
+			}
+			if lastNs, pErr := strconv.ParseUint(strings.TrimSpace(s.LastDatapointTimestamp), 10, 64); pErr == nil {
+				if !hasFleetMax || lastNs > fleetMaxNs {
+					fleetMaxNs = lastNs
+					hasFleetMax = true
+				}
 			}
 
 			vals := make(map[string]string, len(args.groupBy))
@@ -572,13 +581,32 @@ func computeCrossServiceMetricAggregate(
 		groupOrder = groupOrder[:maxCrossServiceGroups]
 	}
 
+	effectiveTimeRange := args.timeRange
+	if effectiveTimeRange.Start == nil && hasFleetMin {
+		if effectiveTimeRange.End == nil || fleetMinNs <= *effectiveTimeRange.End {
+			minCopy := fleetMinNs
+			effectiveTimeRange.Start = &minCopy
+		}
+	}
+	if effectiveTimeRange.End == nil && hasFleetMax {
+		if effectiveTimeRange.Start == nil || fleetMaxNs >= *effectiveTimeRange.Start {
+			maxCopy := fleetMaxNs
+			effectiveTimeRange.End = &maxCopy
+		}
+	}
+
 	viewBuckets := args.targetBuckets
 	if viewBuckets == 0 {
 		viewBuckets = 1
 	}
 
 	isHist := isHistogramMetricType(metricType)
-	groups := make([]crossServiceGroupResult, 0, len(groupOrder))
+	type rawGroupResult struct {
+		spec       *crossServiceGroupSpec
+		scalarSets [][]crossServiceScalarBucket
+		histSets   [][]crossServiceHistogramBucket
+	}
+	rawGroups := make([]rawGroupResult, 0, len(groupOrder))
 
 	for _, spec := range groupOrder {
 		var scalarSets [][]crossServiceScalarBucket
@@ -587,8 +615,8 @@ func computeCrossServiceMetricAggregate(
 		for _, metricRef := range spec.metricOrder {
 			refs := spec.seriesByMetric[metricRef]
 			aggRaw, err := metrics.GetMetricAggregateView(
-				ctx, db, metricRef, args.timeRange,
-				args.targetBuckets, refs, args.quantiles, args.tzOffsetNs,
+				ctx, db, metricRef, effectiveTimeRange,
+				viewBuckets, refs, args.quantiles, args.tzOffsetNs,
 				viewBuckets, refs, args.tzName, "",
 			)
 			if err != nil {
@@ -608,15 +636,59 @@ func computeCrossServiceMetricAggregate(
 				scalarSets = append(scalarSets, buckets)
 			}
 		}
+		rawGroups = append(rawGroups, rawGroupResult{
+			spec:       spec,
+			scalarSets: scalarSets,
+			histSets:   histSets,
+		})
+	}
 
+	if args.targetBuckets <= 1 {
+		var candidates []string
+		for i := range rawGroups {
+			if isHist {
+				for _, list := range rawGroups[i].histSets {
+					if len(list) == 1 {
+						candidates = append(candidates, list[0].BucketStart)
+					}
+				}
+			} else {
+				for _, list := range rawGroups[i].scalarSets {
+					if len(list) == 1 {
+						candidates = append(candidates, list[0].BucketStart)
+					}
+				}
+			}
+		}
+		if normStart := minBucketStartString(candidates); normStart != "" {
+			for i := range rawGroups {
+				if isHist {
+					for j := range rawGroups[i].histSets {
+						if len(rawGroups[i].histSets[j]) == 1 {
+							rawGroups[i].histSets[j][0].BucketStart = normStart
+						}
+					}
+				} else {
+					for j := range rawGroups[i].scalarSets {
+						if len(rawGroups[i].scalarSets[j]) == 1 {
+							rawGroups[i].scalarSets[j][0].BucketStart = normStart
+						}
+					}
+				}
+			}
+		}
+	}
+
+	groups := make([]crossServiceGroupResult, 0, len(rawGroups))
+	for _, rg := range rawGroups {
 		res := crossServiceGroupResult{
-			Values:      spec.values,
-			SeriesCount: spec.seriesCount,
+			Values:      rg.spec.values,
+			SeriesCount: rg.spec.seriesCount,
 		}
 		if isHist {
-			res.HistogramBuckets = mergeGroupHistogramBuckets(histSets)
+			res.HistogramBuckets = mergeGroupHistogramBuckets(rg.histSets)
 		} else {
-			res.ScalarBuckets = mergeGroupScalarBuckets(metricType, scalarSets)
+			res.ScalarBuckets = mergeGroupScalarBuckets(metricType, rg.scalarSets)
 		}
 		groups = append(groups, res)
 	}
@@ -639,12 +711,36 @@ func computeCrossServiceMetricAggregate(
 	})
 }
 
+func minBucketStartString(candidates []string) string {
+	var minInt *big.Int
+	var minStart string
+	var fallbackStart string
+	for _, raw := range candidates {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if parsed, ok := new(big.Int).SetString(trimmed, 10); ok {
+			if minInt == nil || parsed.Cmp(minInt) < 0 {
+				minInt = parsed
+				minStart = trimmed
+			}
+		} else if fallbackStart == "" {
+			fallbackStart = trimmed
+		}
+	}
+	if minStart != "" {
+		return minStart
+	}
+	return fallbackStart
+}
+
 func sortBucketKeys(keys []string) {
 	sort.Slice(keys, func(i, j int) bool {
-		ui, erri := strconv.ParseUint(keys[i], 10, 64)
-		uj, errj := strconv.ParseUint(keys[j], 10, 64)
-		if erri == nil && errj == nil {
-			return ui < uj
+		bi, oki := new(big.Int).SetString(strings.TrimSpace(keys[i]), 10)
+		bj, okj := new(big.Int).SetString(strings.TrimSpace(keys[j]), 10)
+		if oki && okj {
+			return bi.Cmp(bj) < 0
 		}
 		return keys[i] < keys[j]
 	})

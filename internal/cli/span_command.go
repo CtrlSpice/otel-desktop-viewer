@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
 )
 
@@ -160,7 +160,7 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 				}
 				if result, decErr := decodeSpanCommandResult(raw); decErr == nil && result.Status == "ambiguous" && result.Truncated {
 					var summaries []json.RawMessage
-					if json.Unmarshal(result.Summaries, &summaries) == nil {
+					if decodeExactJSON(result.Summaries, &summaries) == nil {
 						maybeWriteTruncationNote(cmd, len(summaries), true)
 					}
 				}
@@ -179,7 +179,7 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 			}
 			if result.Status == "ambiguous" && result.Truncated {
 				var summaries []json.RawMessage
-				if json.Unmarshal(result.Summaries, &summaries) == nil {
+				if decodeExactJSON(result.Summaries, &summaries) == nil {
 					maybeWriteTruncationNote(cmd, len(summaries), true)
 				}
 			}
@@ -204,9 +204,7 @@ func normalizeSpanID(value string) (string, error) {
 
 func decodeSpanCommandResult(raw json.RawMessage) (spanCommandResult, error) {
 	var result spanCommandResult
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&result); err != nil {
+	if err := decodeExactJSON(raw, &result); err != nil {
 		return spanCommandResult{}, err
 	}
 	switch result.Status {
@@ -216,7 +214,7 @@ func decodeSpanCommandResult(raw json.RawMessage) (spanCommandResult, error) {
 		}
 	case "ambiguous":
 		var summaries []json.RawMessage
-		if result.SpanID == "" || result.MatchCount < 2 || len(result.Summaries) == 0 || json.Unmarshal(result.Summaries, &summaries) != nil || len(summaries) == 0 || int64(len(summaries)) > result.MatchCount || (result.Truncated != (int64(len(summaries)) < result.MatchCount)) {
+		if result.SpanID == "" || result.MatchCount < 2 || len(result.Summaries) == 0 || decodeExactJSON(result.Summaries, &summaries) != nil || len(summaries) == 0 || int64(len(summaries)) > result.MatchCount || (result.Truncated != (int64(len(summaries)) < result.MatchCount)) {
 			return spanCommandResult{}, errors.New("invalid ambiguous result")
 		}
 	case "found":
@@ -238,7 +236,7 @@ func formatSpanCommandResult(result spanCommandResult) (string, error) {
 		return fmt.Sprintf("Span %s was not found in trace %s.\n", result.SpanID, *result.TraceID), nil
 	case "ambiguous":
 		var summaries []json.RawMessage
-		if err := json.Unmarshal(result.Summaries, &summaries); err != nil {
+		if err := decodeExactJSON(result.Summaries, &summaries); err != nil {
 			return "", err
 		}
 		rows, err := decodeTelemetryRows(summaries, spanSummaryFields)
@@ -303,9 +301,7 @@ func formatFoundSpan(result spanCommandResult) (string, error) {
 }
 
 func decodeExactJSON(raw json.RawMessage, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	return decoder.Decode(target)
+	return viewerquery.DecodeExactJSON(raw, target)
 }
 
 func detailTable(columns []string, rows [][]any) string {
@@ -335,12 +331,12 @@ func compactTaggedValue(raw json.RawMessage) (string, string) {
 		Kind  string          `json:"kind"`
 		Value json.RawMessage `json:"value"`
 	}
-	if err := json.Unmarshal(raw, &tagged); err != nil || tagged.Kind == "" {
+	if err := decodeExactJSON(raw, &tagged); err != nil || tagged.Kind == "" {
 		return "unknown", string(raw)
 	}
 	var scalar string
 	if tagged.Kind == "string" || tagged.Kind == "int64" || tagged.Kind == "bytes" {
-		if json.Unmarshal(tagged.Value, &scalar) == nil {
+		if decodeExactJSON(tagged.Value, &scalar) == nil {
 			return tagged.Kind, scalar
 		}
 	}

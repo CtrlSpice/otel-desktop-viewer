@@ -1,0 +1,357 @@
+namespace signals
+
+// --- SpanInterval ---
+
+/// Validated span time interval guaranteeing `start <= end` so duration arithmetic
+/// can never underflow or produce negative waterfall bar widths.
+///
+/// Preserves the received `raw_end` alongside the clamped `end` so callers can
+/// distinguish received values from computed/displayed waterfall widths.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpanInterval {
+    priv start: ids.TimestampNs
+    priv end: ids.TimestampNs
+    priv raw_end: ids.TimestampNs
+    priv was_clamped: bool
+}
+
+/// Constructs a validated `SpanInterval`, clamping `end` up to `start` when
+/// cross-host or local clock skew produces `raw_end < start`.
+pub fn SpanInterval.new(start: ids.TimestampNs, raw_end: ids.TimestampNs) -> SpanInterval {
+    if raw_end.as_u64() < start.as_u64() {
+        SpanInterval {
+            start: start
+            end: start
+            raw_end: raw_end
+            was_clamped: true
+        }
+    } else {
+        SpanInterval {
+            start: start
+            end: raw_end
+            raw_end: raw_end
+            was_clamped: false
+        }
+    }
+}
+
+pub fn SpanInterval.start(iv: SpanInterval) -> ids.TimestampNs { iv.start }
+
+pub fn SpanInterval.end(iv: SpanInterval) -> ids.TimestampNs { iv.end }
+
+pub fn SpanInterval.raw_end(iv: SpanInterval) -> ids.TimestampNs { iv.raw_end }
+
+pub fn SpanInterval.was_clamped(iv: SpanInterval) -> bool { iv.was_clamped }
+
+/// Non-negative span duration in nanoseconds (`end - start`, guaranteed never to underflow).
+pub fn SpanInterval.duration_ns(iv: SpanInterval) -> u64 {
+    iv.end.as_u64() - iv.start.as_u64()
+}
+
+/// Clock-skew magnitude in nanoseconds (`start - raw_end`) when clamped, else `0`.
+pub fn SpanInterval.skew_ns(iv: SpanInterval) -> u64 {
+    if iv.was_clamped {
+        iv.start.as_u64() - iv.raw_end.as_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Non-negative nanosecond offset from `trace_start` (saturating at `0` if earlier).
+pub fn SpanInterval.offset_from(iv: SpanInterval, trace_start: ids.TimestampNs) -> u64 {
+    if iv.start.as_u64() >= trace_start.as_u64() {
+        iv.start.as_u64() - trace_start.as_u64()
+    } else {
+        0u64
+    }
+}
+
+// --- SpanStatus ---
+
+/// Failure when validating a received OTLP span status code strictly.
+@derive(Copy, Eq, Show)
+pub struct UnknownStatusCode {
+    pub code: i32
+}
+
+/// Closed OpenTelemetry span status domain type.
+///
+/// By construction, `Unset` and `Ok` cannot carry an error status message.
+@derive(Eq, Show)
+pub enum SpanStatus {
+    Unset
+    Ok
+    Error { message: str }
+}
+
+/// Normalizes a received `(code, message)` pair into the closed `SpanStatus` sum type.
+///
+/// Only code `2` (`Error`) retains `message`; `0` (`Unset`), `1` (`Ok`), and unknown
+/// received codes drop any stray message so `Ok` with an error description is impossible.
+pub fn SpanStatus.from_raw(code: i32, message: str) -> SpanStatus {
+    match code {
+        1i32 => .Ok
+        2i32 => .Error { message: message.clone() }
+        _ => .Unset
+    }
+}
+
+/// Strictly validates a received `(code, message)` pair against OpenTelemetry codes `0..=2`.
+pub fn SpanStatus.try_from_raw(code: i32, message: str) -> SpanStatus fails { UnknownStatusCode } {
+    match code {
+        0i32 => .Unset
+        1i32 => .Ok
+        2i32 => .Error { message: message.clone() }
+        other => fail UnknownStatusCode { code: other }
+    }
+}
+
+pub fn SpanStatus.is_error(s: SpanStatus) -> bool {
+    match s {
+        .Error { .. } => true
+        .Unset | .Ok => false
+    }
+}
+
+pub fn SpanStatus.code(s: SpanStatus) -> i32 {
+    match s {
+        .Unset => 0i32
+        .Ok => 1i32
+        .Error { .. } => 2i32
+    }
+}
+
+pub fn SpanStatus.label(s: SpanStatus) -> str {
+    match s {
+        .Unset => "Unset"
+        .Ok => "Ok"
+        .Error { .. } => "Error"
+    }
+}
+
+pub fn SpanStatus.message(s: SpanStatus) -> Option<view str> {
+    match s {
+        .Error { message } => .Some(message)
+        .Unset | .Ok => .None
+    }
+}
+
+/// Formats a received `status_code` integer identically to `span_data_json.sql`.
+pub fn format_status_code_label(code: i32) -> str {
+    match code {
+        0i32 => "Unset"
+        1i32 => "Ok"
+        2i32 => "Error"
+        other => "Unknown ($other)"
+    }
+}
+
+// --- Log Severity Lattice ---
+
+/// Failure when validating an OpenTelemetry `SeverityNumber` outside `0..=24`.
+@derive(Copy, Eq, Show)
+pub struct InvalidSeverity {
+    pub number: i32
+}
+
+/// Canonical OpenTelemetry log severity lattice (`SeverityNumber` `0..=24`).
+///
+/// Total order, equality, and hashing are defined canonically by `Severity.number(s)` (`0..=24`):
+/// `Unspecified (0) < Trace (1..4) < Debug (5..8) < Info (9..12) < Warn (13..16) < Error (17..20) < Fatal (21..24)`.
+@derive(Copy, Show)
+pub enum Severity {
+    Unspecified
+    Trace { sub: u8 }
+    Debug { sub: u8 }
+    Info { sub: u8 }
+    Warn { sub: u8 }
+    Error { sub: u8 }
+    Fatal { sub: u8 }
+}
+
+impl std.Eq for Severity {
+    fn eq(a: Severity, b: Severity) -> bool {
+        a.number() == b.number()
+    }
+}
+
+impl std.Ord for Severity {
+    fn cmp(a: Severity, b: Severity) -> std.Ordering {
+        let na = a.number()
+        let nb = b.number()
+        if na < nb {
+            .Less
+        } else if na > nb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    fn unordered(_v: Severity) -> bool { false }
+}
+
+impl std.Hash for Severity {
+    fn hash(s: Severity) -> u64 {
+        std.Hash.hash(s.number())
+    }
+}
+
+pub const SEVERITY_TRACE: Severity = Severity.Trace { sub: 1u8 }
+pub const SEVERITY_DEBUG: Severity = Severity.Debug { sub: 1u8 }
+pub const SEVERITY_INFO: Severity = Severity.Info { sub: 1u8 }
+pub const SEVERITY_WARN: Severity = Severity.Warn { sub: 1u8 }
+pub const SEVERITY_ERROR: Severity = Severity.Error { sub: 1u8 }
+pub const SEVERITY_FATAL: Severity = Severity.Fatal { sub: 1u8 }
+
+priv fn clamp_sub(sub: u8) -> u8 {
+    if sub < 1u8 {
+        1u8
+    } else if sub > 4u8 {
+        4u8
+    } else {
+        sub
+    }
+}
+
+/// Strictly converts an OpenTelemetry `SeverityNumber` (`0..=24`) to `Severity`.
+pub fn Severity.from_number(n: i32) -> Severity fails { InvalidSeverity } {
+    if n < 0i32 || n > 24i32 {
+        fail InvalidSeverity { number: n }
+    }
+    if n == 0i32 {
+        return .Unspecified
+    }
+    let band_idx = (n - 1i32) / 4i32
+    let sub = ((n - 1i32) % 4i32 + 1i32).to_u8()
+    match band_idx {
+        0i32 => .Trace { sub }
+        1i32 => .Debug { sub }
+        2i32 => .Info { sub }
+        3i32 => .Warn { sub }
+        4i32 => .Error { sub }
+        _ => .Fatal { sub }
+    }
+}
+
+/// Converts any received `severity_number` to `Severity`, clamping `< 1` to
+/// `Unspecified` and `> 24` to `Fatal { sub: 4 }` to match Go's `logs/aggregate.go`.
+pub fn Severity.from_number_clamped(n: i32) -> Severity {
+    if n <= 0i32 {
+        .Unspecified
+    } else if n >= 24i32 {
+        .Fatal { sub: 4u8 }
+    } else {
+        let band_idx = (n - 1i32) / 4i32
+        let sub = ((n - 1i32) % 4i32 + 1i32).to_u8()
+        match band_idx {
+            0i32 => .Trace { sub }
+            1i32 => .Debug { sub }
+            2i32 => .Info { sub }
+            3i32 => .Warn { sub }
+            4i32 => .Error { sub }
+            _ => .Fatal { sub }
+        }
+    }
+}
+
+/// Canonical band bucket index (`0..=6`) for log severity histograms.
+pub fn Severity.band(s: Severity) -> u8 {
+    match s {
+        .Unspecified => 0u8
+        .Trace { .. } => 1u8
+        .Debug { .. } => 2u8
+        .Info { .. } => 3u8
+        .Warn { .. } => 4u8
+        .Error { .. } => 5u8
+        .Fatal { .. } => 6u8
+    }
+}
+
+/// Canonical OpenTelemetry `SeverityNumber` (`0..=24`).
+pub fn Severity.number(s: Severity) -> u8 {
+    match s {
+        .Unspecified => 0u8
+        .Trace { sub } => clamp_sub(sub)
+        .Debug { sub } => 4u8 + clamp_sub(sub)
+        .Info { sub } => 8u8 + clamp_sub(sub)
+        .Warn { sub } => 12u8 + clamp_sub(sub)
+        .Error { sub } => 16u8 + clamp_sub(sub)
+        .Fatal { sub } => 20u8 + clamp_sub(sub)
+    }
+}
+
+/// Canonical uppercase severity band label matching `logs/aggregate.go`.
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Unspecified => "UNSPECIFIED"
+        .Trace { .. } => "TRACE"
+        .Debug { .. } => "DEBUG"
+        .Info { .. } => "INFO"
+        .Warn { .. } => "WARN"
+        .Error { .. } => "ERROR"
+        .Fatal { .. } => "FATAL"
+    }
+}
+
+/// Display label preferring non-empty received `severity_text`, falling back to `Severity.label`.
+pub fn Severity.display_label(s: Severity, severity_text: str) -> str {
+    if !severity_text.is_empty() {
+        severity_text.clone()
+    } else {
+        s.label()
+    }
+}
+
+/// True when `s >= Severity.Error { sub: 1 }` (`severity_number >= 17`, matching error navigation).
+pub fn Severity.is_error(s: Severity) -> bool {
+    s >= SEVERITY_ERROR
+}
+
+// --- SpanLink Correlation Witness ---
+
+/// Failure when a log record or metric exemplar supplies a `SpanId` without a valid `TraceId`.
+@derive(Copy, Eq, Show)
+pub enum InvalidSpanLink {
+    OrphanSpanId { span_id: ids.SpanId }
+}
+
+/// Validated trace/span correlation witness for logs and metric exemplars.
+///
+/// Because `trace_id` is a non-zero `ids.TraceId`, a record can never claim an
+/// orphan `SpanId` without a valid `TraceId`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpanLink {
+    pub trace_id: ids.TraceId
+    pub span_id: Option<ids.SpanId>
+}
+
+/// Smart constructor rejecting an orphan `SpanId` when `trace_id` is absent.
+pub fn SpanLink.from_optional(
+    trace_id: Option<ids.TraceId>
+    span_id: Option<ids.SpanId>
+) -> Option<SpanLink> fails { InvalidSpanLink } {
+    match (trace_id, span_id) {
+        (.Some(tid), sid) => .Some(SpanLink { trace_id: tid, span_id: sid })
+        (.None, .None) => .None
+        (.None, .Some(sid)) => fail InvalidSpanLink.OrphanSpanId { span_id: sid }
+    }
+}
+
+/// Lossy boundary helper that drops an orphan `SpanId` when `trace_id` is absent.
+pub fn SpanLink.from_optional_lossy(
+    trace_id: Option<ids.TraceId>
+    span_id: Option<ids.SpanId>
+) -> Option<SpanLink> {
+    match trace_id {
+        .Some(tid) => .Some(SpanLink { trace_id: tid, span_id: span_id })
+        .None => .None
+    }
+}
+
+pub fn SpanLink.trace_only(trace_id: ids.TraceId) -> SpanLink {
+    SpanLink { trace_id: trace_id, span_id: .None }
+}
+
+pub fn SpanLink.with_span(trace_id: ids.TraceId, span_id: ids.SpanId) -> SpanLink {
+    SpanLink { trace_id: trace_id, span_id: .Some(span_id) }
+}

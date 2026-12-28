@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -72,24 +73,27 @@ type EvalCaseMatchOptions struct {
 }
 
 type textPlanCompiler struct {
-	signal             string
-	mapper             search.FieldMapper
-	params             *[]search.NamedParam
-	shared             *SharedScope
-	opts               SearchOptions
-	caseScope          EvalCaseMatchOptions
-	ctes               []string
-	tokenHits          []tokenHitEntry
-	tokenHitByKey      map[string]int
-	attrHits           []rawHit
-	terms              [][]string
-	termByKey          map[string]termBitRef
-	specParamIdxs      []int
-	expMaskChunks      map[int]bool
-	caseMaskChunks     map[int]bool
-	resMaskChunks      map[int]bool
-	expGradeMaskChunks map[int]bool
-	resGradeMaskChunks map[int]bool
+	signal              string
+	mapper              search.FieldMapper
+	params              *[]search.NamedParam
+	shared              *SharedScope
+	opts                SearchOptions
+	caseScope           EvalCaseMatchOptions
+	ctes                []string
+	tokenHits           []tokenHitEntry
+	tokenHitByKey       map[string]int
+	attrHits            []rawHit
+	terms               [][]string
+	termByKey           map[string]termBitRef
+	specParamIdxs       []int
+	expMaskChunks       map[int]bool
+	caseMaskChunks      map[int]bool
+	resMaskChunks       map[int]bool
+	expGradeMaskChunks  map[int]bool
+	resGradeMaskChunks  map[int]bool
+	spanCtxMaskCols     map[int]string
+	spanBaseMaskCols    map[int]string
+	prefilteredNegTerms map[termBitRef]bool
 }
 
 // BuildEvalCaseMatchSQL compiles node into CTE definitions (without leading
@@ -146,6 +150,18 @@ func BuildEvalCaseMatchSQL(node *search.QueryNode, mapper search.FieldMapper, op
 		return nil, "", nil, err
 	}
 
+	if root.isConstTrue || root.isConstFalse {
+		params = append([]search.NamedParam(nil), opts.Params...)
+		c.ctes = nil
+		c.tokenHits = nil
+		c.specParamIdxs = nil
+		c.expMaskChunks = map[int]bool{}
+		c.caseMaskChunks = map[int]bool{}
+		c.resMaskChunks = map[int]bool{}
+		c.expGradeMaskChunks = map[int]bool{}
+		c.resGradeMaskChunks = map[int]bool{}
+	}
+
 	predicate := "true"
 	if root.isConstTrue {
 		predicate = "true"
@@ -158,11 +174,19 @@ func BuildEvalCaseMatchSQL(node *search.QueryNode, mapper search.FieldMapper, op
 		}
 	}
 
+	c.emitExperimentGradeCTEs()
 	if err := c.finalizeSpecs(); err != nil {
 		return nil, "", nil, err
 	}
-	c.emitExperimentGradeCTEs()
-	return c.ctes, predicate, search.Arguments(params), nil
+	parts := make([]string, len(c.ctes)+1)
+	copy(parts, c.ctes)
+	parts[len(c.ctes)] = predicate
+	compactedParts, compactedArgs := compactSQLParams(parts, search.Arguments(params), len(opts.Params))
+	var outCTEs []string
+	if len(c.ctes) > 0 {
+		outCTEs = compactedParts[:len(c.ctes)]
+	}
+	return outCTEs, compactedParts[len(c.ctes)], compactedArgs, nil
 }
 
 func compileTextAndVerifySearch(
@@ -237,11 +261,11 @@ func compileTextAndVerifySearch(
 		}
 	}
 
+	c.emitTokenCTEs()
+	c.emitExperimentGradeCTEs()
 	if err := c.finalizeSpecs(); err != nil {
 		return "", "", nil, err
 	}
-	c.emitTokenCTEs()
-	c.emitExperimentGradeCTEs()
 
 	cte := ""
 	if len(c.ctes) > 0 {
@@ -254,7 +278,8 @@ func compileTextAndVerifySearch(
 			predicate = "(" + predicate + ") and " + timeCondition
 		}
 	}
-	return cte, predicate, search.Arguments(params), nil
+	compactedParts, compactedArgs := compactSQLParams([]string{cte, predicate}, search.Arguments(params), len(timeParams))
+	return compactedParts[0], compactedParts[1], compactedArgs, nil
 }
 
 func (c *textPlanCompiler) registerTokenHit(words []string, isPhrase bool) string {
@@ -326,11 +351,7 @@ func (c *textPlanCompiler) registerTerm(words []string) termBitRef {
 	chunk := idx / 64
 	offset := uint(idx % 64)
 	for len(c.specParamIdxs) <= chunk {
-		*c.params = append(*c.params, search.NamedParam{
-			Name:  fmt.Sprintf("token_spec_%d", len(c.specParamIdxs)),
-			Value: "",
-		})
-		c.specParamIdxs = append(c.specParamIdxs, len(*c.params)-1)
+		c.specParamIdxs = append(c.specParamIdxs, -1)
 	}
 	c.terms = append(c.terms, lower)
 	ref := termBitRef{chunk: chunk, bit: uint64(1) << offset}
@@ -339,11 +360,21 @@ func (c *textPlanCompiler) registerTerm(words []string) termBitRef {
 }
 
 func (c *textPlanCompiler) specParam(chunk int) string {
+	if c.specParamIdxs[chunk] < 0 {
+		*c.params = append(*c.params, search.NamedParam{
+			Name:  fmt.Sprintf("token_spec_%d", chunk),
+			Value: "",
+		})
+		c.specParamIdxs[chunk] = len(*c.params) - 1
+	}
 	return fmt.Sprintf("$%d", c.specParamIdxs[chunk]+1)
 }
 
 func (c *textPlanCompiler) finalizeSpecs() error {
 	for chunk, paramIdx := range c.specParamIdxs {
+		if paramIdx < 0 {
+			continue
+		}
 		start := chunk * 64
 		end := min(start+64, len(c.terms))
 		raw, err := json.Marshal(c.terms[start:end])
@@ -353,6 +384,144 @@ func (c *textPlanCompiler) finalizeSpecs() error {
 		(*c.params)[paramIdx].Value = string(raw)
 	}
 	return nil
+}
+
+// nextSQLParamToken advances past one SQL lexical unit (single/double quoted
+// string, line/nested block comment, dollar-quoted string, or single byte)
+// starting at i. When statement[i:] begins a positional parameter $N (N >= 1),
+// it returns the end index, parsed position, and ok = true.
+func nextSQLParamToken(statement string, i int) (next int, pos int, ok bool) {
+	switch {
+	case statement[i] == '\'' || statement[i] == '"':
+		quote := statement[i]
+		i++
+		for i < len(statement) {
+			if statement[i] == quote {
+				i++
+				if i < len(statement) && statement[i] == quote {
+					i++
+					continue
+				}
+				break
+			}
+			i++
+		}
+		return i, 0, false
+	case strings.HasPrefix(statement[i:], "--"):
+		for i < len(statement) && statement[i] != '\n' {
+			i++
+		}
+		return i, 0, false
+	case strings.HasPrefix(statement[i:], "/*"):
+		i += 2
+		depth := 1
+		for i < len(statement) && depth > 0 {
+			switch {
+			case strings.HasPrefix(statement[i:], "/*"):
+				depth++
+				i += 2
+			case strings.HasPrefix(statement[i:], "*/"):
+				depth--
+				i += 2
+			default:
+				i++
+			}
+		}
+		return i, 0, false
+	case statement[i] == '$':
+		start := i
+		i++
+		if i < len(statement) && statement[i] >= '1' && statement[i] <= '9' {
+			for i < len(statement) && statement[i] >= '0' && statement[i] <= '9' {
+				i++
+			}
+			position, err := strconv.Atoi(statement[start+1 : i])
+			if err == nil {
+				return i, position, true
+			}
+			return i, 0, false
+		}
+		end := i
+		for end < len(statement) && (statement[end] == '_' ||
+			statement[end] >= 'a' && statement[end] <= 'z' ||
+			statement[end] >= 'A' && statement[end] <= 'Z' ||
+			statement[end] >= '0' && statement[end] <= '9') {
+			end++
+		}
+		if end < len(statement) && statement[end] == '$' {
+			delimiter := statement[start : end+1]
+			if closeIdx := strings.Index(statement[end+1:], delimiter); closeIdx >= 0 {
+				return end + 1 + closeIdx + len(delimiter), 0, false
+			}
+		}
+		return i, 0, false
+	default:
+		return i + 1, 0, false
+	}
+}
+
+// compactSQLParams removes unreferenced positional arguments beyond the first
+// preservePrefix slots and densely renumbers remaining $N placeholders in
+// ascending original order so DuckDB never sees a parameter count mismatch.
+func compactSQLParams(parts []string, args []any, preservePrefix int) ([]string, []any) {
+	if len(args) == 0 {
+		return parts, args
+	}
+	referenced := make([]bool, len(args)+1)
+	for k := 1; k <= preservePrefix && k <= len(args); k++ {
+		referenced[k] = true
+	}
+	for _, stmt := range parts {
+		for i := 0; i < len(stmt); {
+			next, pos, ok := nextSQLParamToken(stmt, i)
+			if ok && pos >= 1 && pos <= len(args) {
+				referenced[pos] = true
+			}
+			i = next
+		}
+	}
+	count := 0
+	for k := 1; k <= len(args); k++ {
+		if referenced[k] {
+			count++
+		}
+	}
+	if count == len(args) {
+		return parts, args
+	}
+	if count == 0 {
+		return parts, nil
+	}
+	remap := make([]int, len(args)+1)
+	compacted := make([]any, 0, count)
+	for k := 1; k <= len(args); k++ {
+		if referenced[k] {
+			compacted = append(compacted, args[k-1])
+			remap[k] = len(compacted)
+		}
+	}
+	rewritten := make([]string, len(parts))
+	for idx, stmt := range parts {
+		var out strings.Builder
+		out.Grow(len(stmt))
+		for i := 0; i < len(stmt); {
+			next, pos, ok := nextSQLParamToken(stmt, i)
+			if ok && pos >= 1 && pos < len(remap) && remap[pos] > 0 {
+				out.WriteByte('$')
+				out.WriteString(strconv.Itoa(remap[pos]))
+			} else {
+				out.WriteString(stmt[i:next])
+			}
+			i = next
+		}
+		rewritten[idx] = out.String()
+	}
+	return rewritten, compacted
+}
+
+func compactSQLParamString(stmt string, args []any, preservePrefix int) (string, []any) {
+	parts, compacted := compactSQLParams([]string{stmt}, args, preservePrefix)
+	return parts[0], compacted
 }
 
 func (c *textPlanCompiler) emitTokenCTEs() {
@@ -992,14 +1161,323 @@ func (c *textPlanCompiler) emitSignalSQL(root compiledBranch) (string, error) {
 	}
 }
 
+// BuildSpanMatchingSQL compiles a span search query into a complete SELECT
+// statement projecting columns from spans. When untargeted text verification is
+// required and positive prefilters can narrow candidates, it inserts a
+// materialized candidate shortlist CTE before per-span token verification so
+// DuckDB cannot push otel_token_mask across the full spans table and shared
+// resource/scope hits short-circuit without invoking the UDF.
+func BuildSpanMatchingSQL(
+	node *search.QueryNode,
+	mapper search.FieldMapper,
+	timeCondition string,
+	timeParams []search.NamedParam,
+	scope string,
+	shared *SharedScope,
+	columns string,
+) (string, []any, error) {
+	if err := search.ValidateQueryTree(node); err != nil {
+		return "", nil, err
+	}
+	if !search.HasUntargetedText(node) {
+		cte, where, args, err := BuildSearchSQLWithScope(node, mapper, timeCondition, timeParams, "span", scope, shared)
+		if err != nil {
+			return "", nil, err
+		}
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+where, args, 0)
+		return stmt, compactedArgs, nil
+	}
+
+	params := append([]search.NamedParam(nil), timeParams...)
+	c := &textPlanCompiler{
+		signal:              "span",
+		mapper:              mapper,
+		params:              &params,
+		shared:              shared,
+		tokenHitByKey:       map[string]int{},
+		termByKey:           map[string]termBitRef{},
+		expMaskChunks:       map[int]bool{},
+		caseMaskChunks:      map[int]bool{},
+		resMaskChunks:       map[int]bool{},
+		expGradeMaskChunks:  map[int]bool{},
+		resGradeMaskChunks:  map[int]bool{},
+		prefilteredNegTerms: map[termBitRef]bool{},
+	}
+
+	root, err := c.compileNode(node)
+	if err != nil {
+		return "", nil, err
+	}
+	if root.isConstTrue {
+		where := "true"
+		if timeCondition != "" {
+			where = timeCondition
+		}
+		stmt, compactedArgs := compactSQLParamString(" select "+columns+" from spans s where "+where, search.Arguments(timeParams), 0)
+		return stmt, compactedArgs, nil
+	}
+	if root.isConstFalse {
+		return " select " + columns + " from spans s where false", nil, nil
+	}
+	if !root.hasVerify {
+		cte, where, args, err := BuildSearchSQLWithScope(node, mapper, timeCondition, timeParams, "span", scope, shared)
+		if err != nil {
+			return "", nil, err
+		}
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+where, args, 0)
+		return stmt, compactedArgs, nil
+	}
+
+	if !canPrefilterSpanCandidates(root) {
+		predicate, err := c.emitSpanSQL(root)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := c.finalizeSpecs(); err != nil {
+			return "", nil, err
+		}
+		c.emitTokenCTEs()
+		cte := ""
+		if len(c.ctes) > 0 {
+			cte = "with " + strings.Join(c.ctes, ", ")
+		}
+		if timeCondition != "" {
+			if predicate == "true" {
+				predicate = timeCondition
+			} else {
+				predicate = "(" + predicate + ") and " + timeCondition
+			}
+		}
+		stmt, compactedArgs := compactSQLParamString(cte+" select "+columns+" from spans s where "+predicate, search.Arguments(params), 0)
+		return stmt, compactedArgs, nil
+	}
+
+	c.markPrefilteredNegTerms(root)
+
+	// Stage 1: materialize candidate spans narrowed by conservative prefilterSQL + timeCondition,
+	// projecting each active chunk's resource|scope context bitmask once per candidate span.
+	verifyRoot := stripSatisfiedSpanRootAND(c, root)
+	chunkPosBits, chunkHasNeg, chunks := collectSpanChunkStats(verifyRoot)
+
+	candCols := make([]string, 0, 1+len(chunks))
+	candCols = append(candCols, "s.*")
+	internalCols := make([]string, 0, len(chunks)*2)
+	c.spanCtxMaskCols = make(map[int]string, len(chunks))
+	for _, chunk := range chunks {
+		ctxExpr := c.spanContextOnlyMaskExpr(chunk, verifyRoot)
+		colName := fmt.Sprintf("_search_ctx_mask_%d", chunk)
+		candCols = append(candCols, ctxExpr+" as "+colName)
+		internalCols = append(internalCols, colName)
+		c.spanCtxMaskCols[chunk] = "s." + colName
+	}
+
+	candWhere := root.prefilterSQL
+	if timeCondition != "" {
+		if candWhere == "" || candWhere == "true" {
+			candWhere = timeCondition
+		} else {
+			candWhere = "(" + candWhere + ") and " + timeCondition
+		}
+	}
+	candCTE := "search_span_candidates as materialized (select " + strings.Join(candCols, ", ") + " from spans s where " + candWhere + ")"
+
+	// Stage 1b: for AND trees without negated terms in a chunk, precompute each
+	// candidate span's combined (ctx | self) mask once so span, event, and link
+	// roles reuse a single scalar UBIGINT without repeating otel_token_mask.
+	var baseExprs []string
+	if branchHasAND(verifyRoot) {
+		c.spanBaseMaskCols = make(map[int]string, len(chunks))
+		for _, chunk := range chunks {
+			if chunkHasNeg[chunk] || chunkPosBits[chunk] == 0 {
+				continue
+			}
+			ctxCol := c.spanCtxMaskCols[chunk]
+			baseCol := fmt.Sprintf("_search_base_mask_%d", chunk)
+			allBits := fmt.Sprintf("%d::ubigint", chunkPosBits[chunk])
+			expr := fmt.Sprintf(
+				"(case when (%s & %s) = %s then %s else (%s | %s) end) as %s",
+				ctxCol, allBits, allBits, ctxCol, ctxCol, spanSelfMaskExpr(c.specParam(chunk)), baseCol,
+			)
+			baseExprs = append(baseExprs, expr)
+			internalCols = append(internalCols, baseCol)
+			c.spanBaseMaskCols[chunk] = "s." + baseCol
+		}
+	}
+
+	verifySQL, err := c.buildSpanVerifyExpr(verifyRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	if verifySQL == "false" {
+		return " select " + columns + " from spans s where false", nil, nil
+	}
+	if err := c.finalizeSpecs(); err != nil {
+		return "", nil, err
+	}
+	c.emitTokenCTEs()
+	c.ctes = append(c.ctes, candCTE)
+
+	outCols := columns
+	if strings.TrimSpace(columns) == "s.*" && len(internalCols) > 0 {
+		outCols = "s.* exclude (" + strings.Join(internalCols, ", ") + ")"
+	}
+	fromExpr := "search_span_candidates s"
+	if len(baseExprs) > 0 {
+		fromExpr = "(select s.*, " + strings.Join(baseExprs, ", ") + " from search_span_candidates s) s"
+	}
+
+	stmt, compactedArgs := compactSQLParamString(
+		"with "+strings.Join(c.ctes, ", ")+" select "+outCols+" from "+fromExpr+" where "+verifySQL,
+		search.Arguments(params),
+		0,
+	)
+	return stmt, compactedArgs, nil
+}
+
+func canPrefilterSpanCandidates(b compiledBranch) bool {
+	if b.isConstTrue || b.isConstFalse || b.negated {
+		return false
+	}
+	if len(b.children) == 0 {
+		if b.prefilterSQL == "" || b.prefilterSQL == "true" {
+			return false
+		}
+		if b.hasText {
+			return !b.negated
+		}
+		if b.query != nil && isNegativeQueryOp(b.query.FieldOperator) {
+			return false
+		}
+		return true
+	}
+	if b.op == "AND" {
+		for _, ch := range b.children {
+			if canPrefilterSpanCandidates(ch) {
+				return true
+			}
+		}
+		return false
+	}
+	if b.op == "OR" {
+		for _, ch := range b.children {
+			if !canPrefilterSpanCandidates(ch) {
+				return false
+			}
+		}
+		return len(b.children) > 0
+	}
+	return false
+}
+
+func stripSatisfiedSpanRootAND(c *textPlanCompiler, root compiledBranch) compiledBranch {
+	if root.op != "AND" || root.negated {
+		return root
+	}
+	var rest []compiledBranch
+	for _, ch := range root.children {
+		if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify && !ch.hasChildAmbig {
+			continue
+		}
+		rest = append(rest, ch)
+	}
+	if len(rest) == 0 || len(rest) == len(root.children) {
+		return root
+	}
+	return c.combineGroup("AND", rest)
+}
+
+func collectSpanChunkStats(root compiledBranch) (map[int]uint64, map[int]bool, []int) {
+	posBits := map[int]uint64{}
+	hasNeg := map[int]bool{}
+	seenChunk := map[int]bool{}
+	var walk func(b compiledBranch, inNeg bool)
+	walk = func(b compiledBranch, inNeg bool) {
+		neg := inNeg || b.negated
+		if len(b.children) > 0 {
+			for _, ch := range b.children {
+				walk(ch, neg)
+			}
+			return
+		}
+		if !b.hasText || b.isConstTrue || b.isConstFalse || b.term.bit == 0 {
+			return
+		}
+		ch := b.term.chunk
+		seenChunk[ch] = true
+		if neg {
+			hasNeg[ch] = true
+		} else {
+			posBits[ch] |= b.term.bit
+		}
+	}
+	walk(root, false)
+	chunks := make([]int, 0, len(seenChunk))
+	for ch := range seenChunk {
+		chunks = append(chunks, ch)
+	}
+	sort.Ints(chunks)
+	return posBits, hasNeg, chunks
+}
+
+func (c *textPlanCompiler) markPrefilteredNegTerms(root compiledBranch) {
+	if c.opts.SkipAttributeCatalogue {
+		return
+	}
+	if c.prefilteredNegTerms == nil {
+		c.prefilteredNegTerms = map[termBitRef]bool{}
+	}
+	if len(root.children) == 0 && root.negated && root.hasText {
+		c.prefilteredNegTerms[root.term] = true
+		return
+	}
+	if root.op == "AND" && !root.negated {
+		for _, ch := range root.children {
+			if len(ch.children) == 0 && ch.negated && ch.hasText {
+				c.prefilteredNegTerms[ch.term] = true
+			}
+		}
+	}
+}
+
+func (c *textPlanCompiler) spanContextOnlyMaskExpr(chunk int, root compiledBranch) string {
+	if c.opts.SkipAttributeCatalogue {
+		return "0::ubigint"
+	}
+	resMask := c.contextChunkBitmaskSQL(chunk, signalCodeResource, "s.resource.id", root)
+	scopeMask := c.contextChunkBitmaskSQL(chunk, signalCodeScope, "s.scope.id", root)
+	if resMask == "0::ubigint" && scopeMask == "0::ubigint" {
+		return "0::ubigint"
+	}
+	if resMask == "0::ubigint" {
+		return scopeMask
+	}
+	if scopeMask == "0::ubigint" {
+		return resMask
+	}
+	return "(" + resMask + " | " + scopeMask + ")"
+}
+
 func (c *textPlanCompiler) emitSpanSQL(root compiledBranch) (string, error) {
 	if !root.hasVerify {
+		if c.opts.SkipAttributeCatalogue && root.rootExactSQL != "" {
+			return root.rootExactSQL, nil
+		}
 		return root.prefilterSQL, nil
+	}
+	prevNeg := c.prefilteredNegTerms
+	if !c.opts.SkipAttributeCatalogue {
+		scoped := make(map[termBitRef]bool, len(prevNeg)+1)
+		for k, v := range prevNeg {
+			scoped[k] = v
+		}
+		c.prefilteredNegTerms = scoped
+		defer func() { c.prefilteredNegTerms = prevNeg }()
+		c.markPrefilteredNegTerms(root)
 	}
 	if root.op == "AND" {
 		var rootParts, rest []compiledBranch
 		for _, ch := range root.children {
-			if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify {
+			if ch.kind == condRootExact && !ch.hasText && !ch.hasVerify && !ch.hasChildAmbig && (!c.opts.SkipAttributeCatalogue || ch.rootExactSQL != "") {
 				rootParts = append(rootParts, ch)
 			} else {
 				rest = append(rest, ch)
@@ -1016,7 +1494,11 @@ func (c *textPlanCompiler) emitSpanSQL(root compiledBranch) (string, error) {
 			}
 			var parts []string
 			for _, rp := range rootParts {
-				parts = append(parts, rp.prefilterSQL)
+				if c.opts.SkipAttributeCatalogue && rp.rootExactSQL != "" {
+					parts = append(parts, rp.rootExactSQL)
+				} else {
+					parts = append(parts, rp.prefilterSQL)
+				}
 			}
 			parts = append(parts, restSQL)
 			return "(" + strings.Join(parts, " and ") + ")", nil
@@ -1100,22 +1582,7 @@ func (c *textPlanCompiler) buildSpanVerifyExpr(root compiledBranch) (string, err
 		return c.spanSingleNegVerify(root), nil
 	}
 	if root.negated && len(root.children) > 0 {
-		// Multi-word unquoted NOT CONTAINS: true iff no candidate matches all negated words.
-		pos := root
-		pos.negated = false
-		inner, err := c.evalSpanRoleTree(pos, root, "")
-		if err != nil {
-			return "", err
-		}
-		evExpr, err := c.spanChildRoleExpr(pos, root, "event")
-		if err != nil {
-			return "", err
-		}
-		lkExpr, err := c.spanChildRoleExpr(pos, root, "link")
-		if err != nil {
-			return "", err
-		}
-		return "not (" + inner + " or " + evExpr + " or " + lkExpr + ")", nil
+		return c.spanNegGroupVerify(root, root)
 	}
 
 	// General tree: a span matches if the span itself, or any event, or any link candidate matches.
@@ -1131,20 +1598,137 @@ func (c *textPlanCompiler) buildSpanVerifyExpr(root compiledBranch) (string, err
 	if err != nil {
 		return "", err
 	}
-	return "(" + spanCond + " or " + evCond + " or " + lkCond + ")", nil
+	var branches []string
+	for _, cond := range []string{spanCond, evCond, lkCond} {
+		if cond == "true" {
+			return "true", nil
+		}
+		if cond != "false" {
+			branches = append(branches, cond)
+		}
+	}
+	if len(branches) == 0 {
+		return "false", nil
+	}
+	if len(branches) == 1 {
+		return branches[0], nil
+	}
+	return "(" + strings.Join(branches, " or ") + ")", nil
+}
+
+func (c *textPlanCompiler) spanNegGroupVerify(b, scopeRoot compiledBranch) (string, error) {
+	// Multi-word unquoted NOT CONTAINS: true iff no candidate matches all negated words.
+	pos := b
+	pos.negated = false
+	inner, err := c.evalSpanRoleTree(pos, scopeRoot, "")
+	if err != nil {
+		return "", err
+	}
+	evExpr, err := c.spanChildRoleExpr(pos, scopeRoot, "event")
+	if err != nil {
+		return "", err
+	}
+	lkExpr, err := c.spanChildRoleExpr(pos, scopeRoot, "link")
+	if err != nil {
+		return "", err
+	}
+	var hitParts []string
+	for _, p := range []string{inner, evExpr, lkExpr} {
+		if p != "false" {
+			hitParts = append(hitParts, p)
+		}
+	}
+	if len(hitParts) == 0 {
+		return "true", nil
+	}
+	negSQL := "not (" + strings.Join(hitParts, " or ") + ")"
+	if c.opts.SkipAttributeCatalogue {
+		return negSQL, nil
+	}
+	posPF := c.combineGroup(pos.op, pos.children).prefilterSQL
+	if posPF == "" || posPF == "true" {
+		return negSQL, nil
+	}
+	return "(not (" + posPF + ") or " + negSQL + ")", nil
 }
 
 func (c *textPlanCompiler) spanSingleNegVerify(b compiledBranch) string {
 	bitLit := fmt.Sprintf("%d::ubigint", b.term.bit)
 	sp := c.specParam(b.term.chunk)
-	selfHas := "(" + c.spanBaseMaskExpr(b.term.chunk, b) + " & " + bitLit + ") <> 0::ubigint"
 	evHas := "len(list_filter(s.events, lambda e: (" + spanEventMaskExpr(sp, "e") + " & " + bitLit + ") <> 0::ubigint)) > 0"
 	lkHas := "len(list_filter(s.links, lambda l: (" + spanLinkMaskExpr(sp, "l") + " & " + bitLit + ") <> 0::ubigint)) > 0"
-	anyHas := "not (" + selfHas + " or (len(s.events) > 0 and " + evHas + ") or (len(s.links) > 0 and " + lkHas + "))"
+	selfOnlyHas := "(" + spanSelfMaskExpr(sp) + " & " + bitLit + ") <> 0::ubigint"
+	spanAnyHas := "(" + selfOnlyHas + " or (len(s.events) > 0 and " + evHas + ") or (len(s.links) > 0 and " + lkHas + "))"
+
 	if c.opts.SkipAttributeCatalogue || b.rawName == "" {
-		return anyHas
+		selfHas := "(" + c.spanBaseMaskExpr(b.term.chunk, b) + " & " + bitLit + ") <> 0::ubigint"
+		return "not (" + selfHas + " or (len(s.events) > 0 and " + evHas + ") or (len(s.links) > 0 and " + lkHas + "))"
 	}
-	return "(s.trace_id not in (select root_id from " + b.rawName + " where signal = 2::utinyint) or (" + anyHas + "))"
+	traceGuard := "(s.trace_id not in (select root_id from " + b.rawName + " where signal = 2::utinyint) or not " + spanAnyHas + ")"
+	if c.prefilteredNegTerms[b.term] {
+		return traceGuard
+	}
+	if ctxCol, ok := c.spanCtxMaskCols[b.term.chunk]; ok {
+		return "((" + ctxCol + " & " + bitLit + ") = 0::ubigint and " + traceGuard + ")"
+	}
+	resHit := contextColumnMatchSQL(b.rawName, signalCodeResource, "s.resource.id")
+	scopeHit := contextColumnMatchSQL(b.rawName, signalCodeScope, "s.scope.id")
+	return "(not (" + resHit + " or " + scopeHit + ") and " + traceGuard + ")"
+}
+
+func (c *textPlanCompiler) spanPositiveMaskCheckSQL(chunk int, bitMask uint64, requireAll bool, scopeRoot compiledBranch, role string) string {
+	bitLit := fmt.Sprintf("%d::ubigint", bitMask)
+	sp := c.specParam(chunk)
+	cmpOp := " <> 0::ubigint"
+	if requireAll {
+		cmpOp = " = " + bitLit
+	}
+
+	if role == "event" || role == "link" {
+		var childMask string
+		if role == "event" {
+			childMask = spanEventMaskExpr(sp, "e")
+		} else {
+			childMask = spanLinkMaskExpr(sp, "l")
+		}
+		if !branchHasAND(scopeRoot) {
+			return "(" + childMask + " & " + bitLit + ")" + cmpOp
+		}
+		if baseCol, ok := c.spanBaseMaskCols[chunk]; ok {
+			if requireAll {
+				return "((" + baseCol + " & " + bitLit + ") = " + bitLit + " or ((" + baseCol + " | " + childMask + ") & " + bitLit + ") = " + bitLit + ")"
+			}
+			return "((" + baseCol + " & " + bitLit + ") <> 0::ubigint or (" + childMask + " & " + bitLit + ") <> 0::ubigint)"
+		}
+		if ctxCol, ok := c.spanCtxMaskCols[chunk]; ok {
+			base := "(" + ctxCol + " | " + spanSelfMaskExpr(sp) + ")"
+			return "((" + base + " | " + childMask + ") & " + bitLit + ")" + cmpOp
+		}
+		base := c.spanNativeBaseMaskExpr(chunk)
+		return "((" + base + " | " + childMask + ") & " + bitLit + ")" + cmpOp
+	}
+
+	if baseCol, ok := c.spanBaseMaskCols[chunk]; ok {
+		return "(" + baseCol + " & " + bitLit + ")" + cmpOp
+	}
+	if ctxCol, ok := c.spanCtxMaskCols[chunk]; ok {
+		self := spanSelfMaskExpr(sp)
+		if requireAll {
+			return "((" + ctxCol + " & " + bitLit + ") = " + bitLit + " or ((" + ctxCol + " | " + self + ") & " + bitLit + ") = " + bitLit + ")"
+		}
+		return "((" + ctxCol + " & " + bitLit + ") <> 0::ubigint or (" + self + " & " + bitLit + ") <> 0::ubigint)"
+	}
+	if !c.opts.SkipAttributeCatalogue {
+		ctxExpr := c.spanContextOnlyMaskExpr(chunk, scopeRoot)
+		if ctxExpr != "0::ubigint" {
+			self := spanSelfMaskExpr(sp)
+			if requireAll {
+				return "((" + ctxExpr + " & " + bitLit + ") = " + bitLit + " or ((" + ctxExpr + " | " + self + ") & " + bitLit + ") = " + bitLit + ")"
+			}
+			return "((" + ctxExpr + " & " + bitLit + ") <> 0::ubigint or (" + self + " & " + bitLit + ") <> 0::ubigint)"
+		}
+	}
+	return "(" + c.spanBaseMaskExpr(chunk, scopeRoot) + " & " + bitLit + ")" + cmpOp
 }
 
 func spanRoleCanSatisfy(b compiledBranch, role string) bool {
@@ -1199,7 +1783,7 @@ func (c *textPlanCompiler) spanChildRoleExpr(b, scopeRoot compiledBranch, childR
 	if pred == "false" {
 		return "false", nil
 	}
-	if strings.Contains(pred, "select 1 from") {
+	if strings.Contains(pred, "select ") {
 		return "(len(" + col + ") > 0 and exists(select 1 from unnest(" + col + ") as u(" + alias + ") where " + pred + "))", nil
 	}
 	return "(len(" + col + ") > 0 and len(list_filter(" + col + ", lambda " + alias + ": " + pred + ")) > 0)", nil
@@ -1214,29 +1798,23 @@ func (c *textPlanCompiler) evalSpanRoleTree(b, scopeRoot compiledBranch, role st
 	}
 	if len(b.children) > 0 {
 		if b.negated {
-			// Unquoted multi-word NOT CONTAINS ("a b") is span-level: no candidate may match all.
-			pos := b
-			pos.negated = false
-			spanHit, err := c.evalSpanRoleTree(pos, scopeRoot, "")
-			if err != nil {
-				return "", err
-			}
-			evHit, err := c.spanChildRoleExpr(pos, scopeRoot, "event")
-			if err != nil {
-				return "", err
-			}
-			lkHit, err := c.spanChildRoleExpr(pos, scopeRoot, "link")
-			if err != nil {
-				return "", err
-			}
-			return "not (" + spanHit + " or " + evHit + " or " + lkHit + ")", nil
+			return c.spanNegGroupVerify(b, scopeRoot)
 		}
 		joiner := " and "
 		if b.op == "OR" {
 			joiner = " or "
 		}
 		var parts []string
+		chunkBits := map[int]uint64{}
+		var chunkOrder []int
 		for _, ch := range b.children {
+			if len(ch.children) == 0 && ch.hasText && !ch.negated && !ch.isConstTrue && !ch.isConstFalse && ch.term.bit != 0 {
+				if _, seen := chunkBits[ch.term.chunk]; !seen {
+					chunkOrder = append(chunkOrder, ch.term.chunk)
+				}
+				chunkBits[ch.term.chunk] |= ch.term.bit
+				continue
+			}
 			p, err := c.evalSpanRoleTree(ch, scopeRoot, role)
 			if err != nil {
 				return "", err
@@ -1255,6 +1833,11 @@ func (c *textPlanCompiler) evalSpanRoleTree(b, scopeRoot compiledBranch, role st
 			}
 			parts = append(parts, p)
 		}
+		sort.Ints(chunkOrder)
+		requireAll := b.op == "AND"
+		for _, chunk := range chunkOrder {
+			parts = append(parts, c.spanPositiveMaskCheckSQL(chunk, chunkBits[chunk], requireAll, scopeRoot, role))
+		}
 		if len(parts) == 0 {
 			if b.op == "AND" {
 				return "true", nil
@@ -1272,31 +1855,7 @@ func (c *textPlanCompiler) evalSpanRoleTree(b, scopeRoot compiledBranch, role st
 		if b.negated {
 			return c.spanSingleNegVerify(b), nil
 		}
-		bitLit := fmt.Sprintf("%d::ubigint", b.term.bit)
-		if (role == "event" || role == "link") && !branchHasAND(scopeRoot) {
-			if role == "event" {
-				evMask := spanEventMaskExpr(c.specParam(b.term.chunk), "e")
-				return "(" + evMask + " & " + bitLit + ") <> 0::ubigint", nil
-			}
-			lkMask := spanLinkMaskExpr(c.specParam(b.term.chunk), "l")
-			return "(" + lkMask + " & " + bitLit + ") <> 0::ubigint", nil
-		}
-		var base string
-		if role == "event" || role == "link" {
-			base = c.spanNativeBaseMaskExpr(b.term.chunk)
-		} else {
-			base = c.spanBaseMaskExpr(b.term.chunk, scopeRoot)
-		}
-		switch role {
-		case "event":
-			evMask := spanEventMaskExpr(c.specParam(b.term.chunk), "e")
-			return "((" + base + " | " + evMask + ") & " + bitLit + ") <> 0::ubigint", nil
-		case "link":
-			lkMask := spanLinkMaskExpr(c.specParam(b.term.chunk), "l")
-			return "((" + base + " | " + lkMask + ") & " + bitLit + ") <> 0::ubigint", nil
-		default:
-			return "(" + base + " & " + bitLit + ") <> 0::ubigint", nil
-		}
+		return c.spanPositiveMaskCheckSQL(b.term.chunk, b.term.bit, false, scopeRoot, role), nil
 	}
 
 	switch b.kind {

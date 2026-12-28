@@ -60,7 +60,7 @@ func createMetricsExporter(ctx context.Context, set exporter.Settings, config co
 		set,
 		cfg,
 		e.pushMetrics,
-		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: false}),
+		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 		exporterhelper.WithQueue(cfg.SendingQueue),
 		exporterhelper.WithTimeout(exporterhelper.TimeoutConfig{Timeout: 0}),
 		exporterhelper.WithStart(e.Start),
@@ -75,7 +75,7 @@ func createLogsExporter(ctx context.Context, set exporter.Settings, config compo
 
 	return exporterhelper.NewLogs(ctx, set, cfg,
 		e.pushLogs,
-		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: false}),
+		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 		exporterhelper.WithQueue(cfg.SendingQueue),
 		exporterhelper.WithTimeout(exporterhelper.TimeoutConfig{Timeout: 0}),
 		exporterhelper.WithStart(e.Start),
@@ -90,7 +90,7 @@ func createTracesExporter(ctx context.Context, set exporter.Settings, config com
 
 	return exporterhelper.NewTraces(ctx, set, cfg,
 		e.pushTraces,
-		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: false}),
+		exporterhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 		exporterhelper.WithQueue(cfg.SendingQueue),
 		exporterhelper.WithTimeout(exporterhelper.TimeoutConfig{Timeout: 0}),
 		exporterhelper.WithStart(e.Start),

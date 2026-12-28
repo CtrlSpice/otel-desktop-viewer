@@ -79,7 +79,7 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 					return fmt.Errorf("decode service summary: %w", err)
 				}
 				var summary serviceSummary
-				if err := json.Unmarshal(raw, &summary); err != nil {
+				if err := decodeExactJSON(raw, &summary); err != nil {
 					return fmt.Errorf("decode service summary: %w", err)
 				}
 				services = append(services, summary)

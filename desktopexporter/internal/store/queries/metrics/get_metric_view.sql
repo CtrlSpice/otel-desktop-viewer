@@ -28,7 +28,7 @@
 		-- Rank exemplars from both value extremes. Non-finite and absent values
 		-- sort last. DOUBLE orders mixed numeric values; HUGEINT distinguishes
 		-- adjacent int64 values that DOUBLE cannot represent separately.
-		exemplars_valued as (
+		exemplars_valued as materialized (
 			select e.*,
 				case
 					when e.int_value is not null then struct_pack(
@@ -44,20 +44,42 @@
 			where e.metric_id = {{bind "metric_id"}}::uuid
 			  and e.metric_datapoint_id in (select id from filtered_dps where exemplar_count > 0)
 		),
-		exemplars_ranked as (
-			select e.*,
-				row_number() over (partition by e.metric_datapoint_id
-				                   order by e.from_end, e.id) as rn
-			from (
-				select e.*,
-					least(
-						row_number() over (partition by e.metric_datapoint_id
-							order by e.value_order asc nulls last, e.id),
-						row_number() over (partition by e.metric_datapoint_id
-							order by e.value_order desc nulls last, e.id)
-					) as from_end
-				from exemplars_valued e
-			) e
+		-- Precompute per-datapoint counts, extents, and dual-extreme top-5 IDs
+		-- in one hash aggregate without stacked window sorts.
+		exemplars_dp_top as materialized (
+			select e.metric_datapoint_id,
+				count(*) as exemplar_count,
+				min(e.value_order) as low,
+				max(e.value_order) as high,
+				case when count(*) > 5 then
+					list(e.id order by e.value_order asc nulls last, e.id)[1:5]
+				end as asc_ids,
+				case when count(*) > 5 then
+					list(e.id order by e.value_order desc nulls last, e.id)[1:5]
+				end as desc_ids
+			from exemplars_valued e
+			group by e.metric_datapoint_id
+		),
+		exemplars_dp_kept as (
+			select metric_datapoint_id, exemplar_count,
+				case when exemplar_count > 5 then
+					list_transform(
+						list_sort(
+							list_transform(
+								list_distinct(list_concat(asc_ids, desc_ids)),
+								lambda eid: struct_pack(
+									from_end := least(
+										coalesce(list_position(asc_ids, eid), 99),
+										coalesce(list_position(desc_ids, eid), 99)
+									),
+									id := eid
+								)
+							)
+						)[1:5],
+						lambda x: x.id
+					)
+				end as kept_ids
+			from exemplars_dp_top
 		),
 
 		selected_metric_json as materialized (
@@ -72,23 +94,16 @@
 					'droppedAttributesCount', s.scope.dropped_attributes_count) as scope_json{{end}}
 			from selected_metric s
 		),
-		-- Value extents used to rank exemplar-bearing datapoints.
-		exemplar_extents as (
-			select metric_datapoint_id,
-				min(value_order) as low,
-				max(value_order) as high
-			from exemplars_ranked
-			group by metric_datapoint_id
-		),
 		exemplars_agg as (
 			-- (timestamp, id) gives total order; json_group_array rejects ORDER BY.
 			select e.metric_datapoint_id,
 				-- Retain at most five exemplars per datapoint.
-				{{if arrow}}list({{template "exemplar"}} order by e.timestamp, e.id) filter (where e.rn <= 5){{else}}to_json(list(exemplar_json(e, attribute_document(e.attributes)) order by e.timestamp, e.id)
-				        filter (where e.rn <= 5)){{end}} as exemplars,
+				{{if arrow}}list({{template "exemplar"}} order by e.timestamp, e.id){{else}}to_json(list(exemplar_json(e, attribute_document(e.attributes)) order by e.timestamp, e.id)){{end}} as exemplars,
 				-- Count before capping so the wire reports withheld exemplars.
-				count(*) as exemplar_count
-			from exemplars_ranked e
+				any_value(k.exemplar_count) as exemplar_count
+			from exemplars_valued e
+			join exemplars_dp_kept k on k.metric_datapoint_id = e.metric_datapoint_id
+			where k.exemplar_count <= 5 or list_contains(k.kept_ids, e.id)
 			group by e.metric_datapoint_id
 		),
 		-- M4 retains each bucket's earliest, latest, minimum, and maximum scalar
@@ -163,7 +178,7 @@
 		-- Non-finite doubles remain in the datapoint response but not arithmetic.
 		scalar_sequence as (
 			select d.series_id, d.id, d.timestamp, d.tz_shift,
-				d.metric_type, d.is_monotonic,
+				d.metric_type, d.aggregation_temporality, d.is_monotonic,
 				d.double_value, d.int_value,
 				coalesce(d.double_value, d.int_value) as value,
 				case
@@ -213,7 +228,7 @@
 				case
 					when (int_value is null and double_value is null)
 					  or (prev_int_value is null and prev_double_value is null) then null
-					when metric_type = 'Sum' and is_monotonic then case
+					when metric_type = 'Sum' and aggregation_temporality = 2 and is_monotonic then case
 					when int_value is not null and prev_int_value is not null
 						then int_value < prev_int_value
 					when double_value is not null and prev_double_value is not null
@@ -372,7 +387,16 @@
 					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)
 						then sum(b.delta order by b.timestamp, b.id)
 				end as increase,
-				sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9) as rate,
+				case
+					when (select span_ns is null or span_ns <= 1 from reduction_span)
+						then null
+					when (select metric_type = 'Sum' and aggregation_temporality = 1 from selected_metric)
+						then sum(b.value order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)
+						then sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+					when (select metric_type <> 'Sum' from selected_metric)
+						then sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9)
+				end as rate,
 				-- Mark any cumulative-counter reset within the bucket.
 				coalesce(bool_or(b.is_reset), false) as has_reset
 			from scalar_view_spine sp
@@ -597,25 +621,37 @@
 
 		-- Retain exemplar-bearing datapoints from both value extremes so scalar
 		-- election does not remove all trace links.
+		exemplar_carriers_ranked as (
+			select b.series_id, b.bucket_start,
+				count(*) as carrier_count,
+				list(b.id order by x.low asc nulls last, b.id)[1:2] as asc_ids,
+				list(b.id order by x.high desc nulls last, b.id)[1:2] as desc_ids
+			from bucketed_dps b
+			join exemplars_dp_top x on x.metric_datapoint_id = b.id
+			group by b.series_id, b.bucket_start
+		),
 		exemplar_carriers as (
-			select id from (
-				select id,
-					row_number() over (partition by series_id, bucket_start
-					                   order by from_end, id) as rn
-				from (
-					select b.id, b.series_id, b.bucket_start,
-						least(
-							row_number() over (partition by b.series_id, b.bucket_start
-								order by x.low asc nulls last, b.id),
-							row_number() over (partition by b.series_id, b.bucket_start
-								order by x.high desc nulls last, b.id)
-						) as from_end
-					from bucketed_dps b
-					join exemplar_extents x on x.metric_datapoint_id = b.id
-				)
-			)
 			-- At most two extra carriers plus the four elected datapoints.
-			where rn <= 2
+			select unnest(
+				case when carrier_count <= 2 then asc_ids
+				else list_transform(
+					list_sort(
+						list_transform(
+							list_distinct(list_concat(asc_ids, desc_ids)),
+							lambda cid: struct_pack(
+								from_end := least(
+									coalesce(list_position(asc_ids, cid), 99),
+									coalesce(list_position(desc_ids, cid), 99)
+								),
+								id := cid
+							)
+						)
+					)[1:2],
+					lambda x: x.id
+				)
+				end
+			) as id
+			from exemplar_carriers_ranked
 		),
 
 		-- Retain elected scalar points and capped exemplar carriers.
@@ -699,22 +735,52 @@
 {{- else}}
 		hist_scaled as (
 			select b.*,
-				-- Cumulative series share one scale because differences cross buckets;
-				-- Delta series align within each bucket.
+				-- Cumulative series share one scale and zero threshold because
+				-- differences cross buckets; Delta series align within each bucket.
 				case when b.aggregation_temporality = 2
 					then min(b.scale) over (partition by b.series_id)
 					else min(b.scale) over (partition by b.series_id, b.bucket_start)
-				end as target_scale
+				end as target_scale,
+				case when b.aggregation_temporality = 2
+					then max(case when isfinite(b.zero_threshold) then b.zero_threshold end)
+						over (partition by b.series_id)
+					else b.zero_threshold
+				end as target_zero_threshold
 			from bucketed_dps b
 			where (select kind from reduction_kind) = 'merge'
 		),
-		hist_downscaled as (
+		-- Fold Cumulative series to their shared zero threshold at each point's
+		-- own scale before downscaling so a widened threshold folds sub-buckets
+		-- into zero_count instead of merging them into a coarser bucket and
+		-- producing a negative bucket delta.
+		hist_pre_folds as (
 			select h.*,
-				downscale_exp_buckets(h.positive_bucket_counts, h.positive_bucket_offset,
-					h.scale - h.target_scale) as pos_d,
-				downscale_exp_buckets(h.negative_bucket_counts, h.negative_bucket_offset,
-					h.scale - h.target_scale) as neg_d
+				case when h.aggregation_temporality = 2
+					then zero_fold(h.positive_bucket_counts, h.positive_bucket_offset,
+						h.target_zero_threshold, h.scale)
+					else {'counts': h.positive_bucket_counts, 'offset': h.positive_bucket_offset::bigint, 'folded': 0::hugeint}
+				end as pos_pf,
+				case when h.aggregation_temporality = 2
+					then zero_fold(h.negative_bucket_counts, h.negative_bucket_offset,
+						h.target_zero_threshold, h.scale)
+					else {'counts': h.negative_bucket_counts, 'offset': h.negative_bucket_offset::bigint, 'folded': 0::hugeint}
+				end as neg_pf
 			from hist_scaled h
+		),
+		hist_downscaled as (
+			select f.* exclude (
+					pos_pf, neg_pf, zero_count, zero_threshold, target_zero_threshold
+				),
+				f.zero_count::hugeint + f.pos_pf.folded + f.neg_pf.folded as zero_count,
+				case when f.aggregation_temporality = 2
+					then coalesce(f.target_zero_threshold, f.zero_threshold)
+					else f.zero_threshold
+				end as zero_threshold,
+				downscale_exp_buckets(f.pos_pf.counts, f.pos_pf.offset,
+					f.scale - f.target_scale) as pos_d,
+				downscale_exp_buckets(f.neg_pf.counts, f.neg_pf.offset,
+					f.scale - f.target_scale) as neg_d
+			from hist_pre_folds f
 		),
 		-- Empty arrays do not influence alignment offsets.
 		hist_aligned as (
@@ -750,6 +816,7 @@
 		-- Previous cumulative reading for interval activity.
 		hist_lagged as (
 			select p.*,
+				lag(p.start_time) over w as prev_start_time,
 				lag(p.count) over w as prev_count,
 				lag(p.sum) over w as prev_sum,
 				lag(p.zero_count) over w as prev_zero_count,
@@ -759,38 +826,51 @@
 			from hist_padded p
 			window w as (partition by p.series_id order by p.timestamp, p.id)
 		),
-		-- Convert Cumulative readings to interval activity. A reset uses the later
-		-- row for every field; the first reading has no interval and is dropped.
-		hist_activity as (
-			select l.* exclude (
-					count, sum, zero_count, bucket_counts, pos_p, neg_p,
-					prev_count, prev_sum, prev_zero_count,
-					prev_bucket_counts, prev_pos_p, prev_neg_p
-				),
-				case when l.aggregation_temporality <> 2 then l.count
-					when l.count < l.prev_count then l.count
-					else l.count - l.prev_count end as count,
-				case when l.aggregation_temporality <> 2 then l.sum
-					when l.count < l.prev_count then l.sum
-					else l.sum - l.prev_sum end as sum,
-				case when l.aggregation_temporality <> 2 then l.zero_count
-					when l.count < l.prev_count then l.zero_count
-					else l.zero_count - l.prev_zero_count end as zero_count,
-				case when l.aggregation_temporality <> 2 then l.bucket_counts
-					else coalesce(
-						diff_bucket_vectors(l.bucket_counts, l.prev_bucket_counts),
-						l.bucket_counts) end as bucket_counts,
-				case when l.aggregation_temporality <> 2 then l.pos_p
-					else coalesce(
-						diff_bucket_vectors(l.pos_p, l.prev_pos_p),
-						l.pos_p) end as pos_p,
-				case when l.aggregation_temporality <> 2 then l.neg_p
-					else coalesce(
-						diff_bucket_vectors(l.neg_p, l.prev_neg_p),
-						l.neg_p) end as neg_p
+		-- Compute bucket diffs once per row so reset detection and activity
+		-- projection agree atomically across count, sum, zero_count, and buckets.
+		hist_diffed as (
+			select l.*,
+				diff_bucket_vectors(l.bucket_counts, l.prev_bucket_counts) as diff_bucket_counts,
+				diff_bucket_vectors(l.pos_p, l.prev_pos_p) as diff_pos_p,
+				diff_bucket_vectors(l.neg_p, l.prev_neg_p) as diff_neg_p
 			from hist_lagged l
 			where l.aggregation_temporality <> 2
 			   or l.prev_count is not null
+		),
+		hist_reset_flags as (
+			select d.*,
+				coalesce(d.aggregation_temporality = 2 and (
+					coalesce(d.prev_start_time > 0 and d.start_time > d.prev_start_time, false)
+					or coalesce(d.count < d.prev_count, false)
+					or coalesce(d.zero_count < d.prev_zero_count, false)
+					or (d.bucket_counts is not null and d.diff_bucket_counts is null)
+					or (d.pos_p is not null and d.diff_pos_p is null)
+					or (d.neg_p is not null and d.diff_neg_p is null)
+				), false) as is_hist_reset
+			from hist_diffed d
+		),
+		-- Convert Cumulative readings to interval activity. A reset uses the later
+		-- row atomically for every field; the first reading has no interval and is dropped.
+		hist_activity as (
+			select l.* exclude (
+					count, sum, zero_count, bucket_counts, pos_p, neg_p,
+					prev_start_time, prev_count, prev_sum, prev_zero_count,
+					prev_bucket_counts, prev_pos_p, prev_neg_p,
+					diff_bucket_counts, diff_pos_p, diff_neg_p, is_hist_reset
+				),
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.count
+					else l.count - l.prev_count end as count,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.sum
+					else l.sum - l.prev_sum end as sum,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.zero_count
+					else l.zero_count - l.prev_zero_count end as zero_count,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.bucket_counts::hugeint[]
+					else l.diff_bucket_counts end as bucket_counts,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.pos_p
+					else l.diff_pos_p end as pos_p,
+				case when l.aggregation_temporality <> 2 or l.is_hist_reset then l.neg_p
+					else l.diff_neg_p end as neg_p
+			from hist_reset_flags l
 		),
 {{- end}}
 
@@ -996,7 +1076,7 @@
 			from (select distinct parts from series_label_comparisons
 				where key in (select key from series_label_keys))
 		),
-		series_label_classes as (
+		series_label_classes as materialized (
 			select t.series_id, k.key, c.signature,
 				dense_rank() over (partition by k.key order by c.signature nulls first) as class,
 				coalesce(r.info.label, '[absent]') as label,
@@ -1008,14 +1088,29 @@
 			left join series_label_comparisons c on c.series_id = t.series_id and c.key = k.key
 			left join series_label_renderings r on r.parts = c.parts
 		),
-		series_label_costs as (
-			select *, case when count(distinct coalesce(signature, '[missing]'))
-				over (partition by key, label) > 1 then
-				case when count(distinct coalesce(signature, '[missing]'))
-					over (partition by key, label, kind) > 1 then signature_cost
-					else label_cost + kind_cost + 3 end
-				else label_cost end as cost
+		series_label_kind_collisions as (
+			select key, label, kind,
+				min(coalesce(signature, '[missing]')) as min_sig,
+				max(coalesce(signature, '[missing]')) as max_sig
 			from series_label_classes
+			group by key, label, kind
+		),
+		series_label_label_collisions as (
+			select key, label,
+				min(min_sig) <> max(max_sig) as label_collides
+			from series_label_kind_collisions
+			group by key, label
+		),
+		series_label_costs as (
+			select c.*, case
+				when lc.label_collides then
+					case when kc.min_sig <> kc.max_sig then c.signature_cost
+						else c.label_cost + c.kind_cost + 3 end
+				else c.label_cost
+			end as cost
+			from series_label_classes c
+			join series_label_label_collisions lc on lc.key = c.key and lc.label = c.label
+			join series_label_kind_collisions kc on kc.key = c.key and kc.label = c.label and kc.kind = c.kind
 		),
 		series_label_columns as (
 			select key, list(class order by series_id) as groups,
@@ -1027,22 +1122,39 @@
 				struct_pack(key := key, groups := groups, cost := cost))), '[]'))) as key
 			from series_label_columns
 		),
-		series_label_preview_values as (
+		series_label_preview_values as materialized (
 			select c.series_id, c.key, c.class, c.kind,
 				case when c.signature is null then '[absent]'
 					else native_column_preview(e.value) end as preview
-			from series_label_costs c
+			from series_label_classes c
 			left join series_label_entries e on e.series_id = c.series_id and e.key = c.key
 			where c.key in (select key from series_label_selected)
 		),
-		series_label_preview_displays as (
-			select series_id, key, kind, case
-				when count(distinct class) over (partition by key, preview) <= 1 then preview
-				when count(distinct class) over (partition by key, preview, kind) <= 1
-					then preview || ' (' || kind || ')'
-				else preview || ' (value ' || class::varchar || ')'
-			end as text
+		series_label_preview_kind_collisions as (
+			select key, preview, kind,
+				min(class) as min_class,
+				max(class) as max_class
 			from series_label_preview_values
+			group by key, preview, kind
+		),
+		series_label_preview_collisions as (
+			select key, preview,
+				min(min_class) <> max(max_class) as preview_collides
+			from series_label_preview_kind_collisions
+			group by key, preview
+		),
+		series_label_preview_displays as (
+			select v.series_id, v.key, v.kind, case
+				when not pc.preview_collides then v.preview
+				when pkc.min_class = pkc.max_class
+					then v.preview || ' (' || v.kind || ')'
+				else v.preview || ' (value ' || v.class::varchar || ')'
+			end as text
+			from series_label_preview_values v
+			join series_label_preview_collisions pc
+				on pc.key = v.key and pc.preview is not distinct from v.preview
+			join series_label_preview_kind_collisions pkc
+				on pkc.key = v.key and pkc.preview is not distinct from v.preview and pkc.kind = v.kind
 		),
 		series_label_previews as (
 			select series_id, list(struct_pack(key := key, text := text, kind := kind) order by key) as previews

@@ -1,6 +1,7 @@
 package spans_test
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -66,10 +69,11 @@ func tracesWithDuplicateSpanID(n, dupes int) ptrace.Traces {
 
 func ingestReport(t *testing.T, s *store.Store, tr ptrace.Traces) (ingest.Rejected, error) {
 	t.Helper()
+	sealed := redactiontest.SealTraces(t, tr)
 	var rep ingest.Rejected
 	err := s.WithConn(func(conn driver.Conn) error {
 		var iErr error
-		rep, iErr = spans.IngestReport(t.Context(), conn, tr)
+		rep, iErr = spans.IngestReport(t.Context(), conn, sealed)
 		return iErr
 	})
 	return rep, err
@@ -200,9 +204,8 @@ func TestIngest_AcceptedSpansRetainOwnedPayloads(t *testing.T) {
 	`), "accepted spans must retain complete owned payloads")
 }
 
-// When a batch repeats an id, the first occurrence is the one that lands.
-// Bisection attempts ranges in order to make this true rather than incidental,
-// and dedupe keeps the first ordinal it sees for the same reason.
+// When a batch repeats an id, the first valid occurrence is the one that lands;
+// Prepare walks spans in order and dedupe keeps the first valid ordinal it sees.
 func TestIngest_FirstOccurrenceOfARepeatedIDWins(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
@@ -279,8 +282,10 @@ func TestIngestRepeatsOwnedPayloadAcrossSpans(t *testing.T) {
 		sp.Attributes().PutInt("http.response.status_code", 200)
 	}
 
+	sealed := redactiontest.SealTraces(t, td)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -503,8 +508,10 @@ func TestSpanTimestampsRoundTripAcrossUint64Range(t *testing.T) {
 	skewed.SetStartTimestamp(pcommon.Timestamp(^uint64(0)))
 	skewed.SetEndTimestamp(0)
 
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -590,8 +597,10 @@ func TestSpanNumericEnumsRoundTripAndRemainSearchable(t *testing.T) {
 		span.SetStartTimestamp(pcommon.Timestamp(i + 1))
 		span.SetEndTimestamp(pcommon.Timestamp(i + 2))
 	}
+	sealed := redactiontest.SealTraces(t, data)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, err := spans.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -728,4 +737,196 @@ func TestIngest_FailedSpanDoesNotSuppressValidDuplicateContender(t *testing.T) {
 		assert.Equal(t, "span_refused", rejections[0].kind)
 		assert.EqualValues(t, 2, rejections[0].occurrences)
 	})
+}
+
+func TestIngestReportRejectsUnsealedTraces(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	repCanceled, err := spans.IngestReport(canceledCtx, nil, redaction.RedactedTraces{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, repCanceled.Count())
+
+	var rep ingest.Rejected
+	err = s.WithConn(func(conn driver.Conn) error {
+		var iErr error
+		rep, iErr = spans.IngestReport(ctx, conn, redaction.RedactedTraces{})
+		return iErr
+	})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, rep.Count())
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from spans"))
+}
+
+func TestIngestPrepared_RejectsUnsealedAndDoubleConsume(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	rep, err := spans.IngestPrepared(canceledCtx, nil, nil)
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, rep.Count())
+
+	rep, err = spans.IngestPrepared(ctx, nil, &spans.PreparedBatch{})
+	require.ErrorIs(t, err, redaction.ErrUnsealedPayload)
+	assert.Zero(t, rep.Count())
+
+	sealed := redactiontest.SealTraces(t, createTestTracePdata())
+	prepared, err := spans.Prepare(ctx, sealed)
+	require.NoError(t, err)
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		rep, iErr := spans.IngestPrepared(ctx, conn, prepared)
+		assert.Zero(t, rep.Count())
+		return iErr
+	})
+	require.NoError(t, err)
+
+	err = s.WithConn(func(conn driver.Conn) error {
+		_, iErr := spans.IngestPrepared(ctx, conn, prepared)
+		return iErr
+	})
+	require.ErrorIs(t, err, spans.ErrSpansStoreInternal)
+}
+
+func TestIngestPrepared_InvalidChildAttributeRejectsAtomicallyAndAllowsContender(t *testing.T) {
+	t.Parallel()
+	traceID := storetest.MustDecodeTraceID("000000000000000000000000000000ee")
+	spanID := storetest.MustDecodeSpanID("0000000000000001")
+	invalidUTF8 := string([]byte{0xff, 0xfe})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(sp ptrace.Span)
+	}{
+		{
+			name: "invalid event attribute",
+			mutate: func(sp ptrace.Span) {
+				ev := sp.Events().AppendEmpty()
+				ev.SetName("bad-event")
+				ev.Attributes().PutStr("leak.key", invalidUTF8)
+			},
+		},
+		{
+			name: "invalid link attribute",
+			mutate: func(sp ptrace.Span) {
+				lk := sp.Links().AppendEmpty()
+				lk.SetTraceID(traceID)
+				lk.SetSpanID(storetest.MustDecodeSpanID("0000000000000002"))
+				lk.Attributes().PutStr("leak.key", invalidUTF8)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, ctx := storetest.New(t)
+			tr := ptrace.NewTraces()
+			rs := tr.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("service.name", "child-fail-svc")
+			ss := rs.ScopeSpans().AppendEmpty()
+			ss.Scope().SetName("child-fail-scope")
+
+			bad := ss.Spans().AppendEmpty()
+			bad.SetTraceID(traceID)
+			bad.SetSpanID(spanID)
+			bad.SetName("bad-span")
+			bad.Attributes().PutStr("bad.only", "orphanvalue")
+			tc.mutate(bad)
+
+			good := ss.Spans().AppendEmpty()
+			good.SetTraceID(traceID)
+			good.SetSpanID(spanID)
+			good.SetName("good-span")
+			good.Attributes().PutStr("good.only", "keptvalue")
+
+			sealed := redactiontest.SealTraces(t, tr)
+			prepared, err := spans.Prepare(ctx, sealed)
+			require.NoError(t, err)
+
+			var rep ingest.Rejected
+			err = s.WithConn(func(conn driver.Conn) error {
+				var iErr error
+				rep, iErr = spans.IngestPrepared(ctx, conn, prepared)
+				return iErr
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, rep.Count())
+			assert.Equal(t, 0, rep.Items[0].Ordinal)
+			assert.ErrorIs(t, rep.Items[0].Reason, ingest.ErrInvalidUTF8)
+
+			assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from spans"))
+			assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from spans where name = 'good-span'"))
+			assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from events"))
+			assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from links"))
+			assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from search_tokens where token = 'orphanvalue'"))
+			assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from search_values where value = 'orphanvalue'"))
+			assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from search_tokens where token = 'keptvalue'"))
+		})
+	}
+}
+
+func TestIngestPrepared_PartialResendLeavesNoOrphanContextsTokensOrServices(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	traceID := storetest.MustDecodeTraceID("000000000000000000000000000000ef")
+
+	first := ptrace.NewTraces()
+	rs1 := first.ResourceSpans().AppendEmpty()
+	rs1.Resource().Attributes().PutStr("service.name", "stored-svc")
+	ss1 := rs1.ScopeSpans().AppendEmpty()
+	ss1.Scope().SetName("stored-scope")
+	sp1 := ss1.Spans().AppendEmpty()
+	sp1.SetTraceID(traceID)
+	sp1.SetSpanID(storetest.MustDecodeSpanID("0000000000000001"))
+	sp1.SetName("already-stored")
+
+	_, err := ingestReport(t, s, first)
+	require.NoError(t, err)
+
+	second := ptrace.NewTraces()
+	rsOrphan := second.ResourceSpans().AppendEmpty()
+	rsOrphan.Resource().Attributes().PutStr("service.name", "orphan-svc")
+	ssOrphan := rsOrphan.ScopeSpans().AppendEmpty()
+	ssOrphan.Scope().SetName("orphan-scope")
+	dup := ssOrphan.Spans().AppendEmpty()
+	dup.SetTraceID(traceID)
+	dup.SetSpanID(storetest.MustDecodeSpanID("0000000000000001"))
+	dup.SetName("dup-orphan-name")
+	dup.Attributes().PutStr("orphan.attr", "orphantoken")
+
+	rsNew := second.ResourceSpans().AppendEmpty()
+	rsNew.Resource().Attributes().PutStr("service.name", "fresh-svc")
+	ssNew := rsNew.ScopeSpans().AppendEmpty()
+	ssNew.Scope().SetName("fresh-scope")
+	fresh := ssNew.Spans().AppendEmpty()
+	fresh.SetTraceID(traceID)
+	fresh.SetSpanID(storetest.MustDecodeSpanID("0000000000000002"))
+	fresh.SetName("fresh-span")
+	fresh.Attributes().PutStr("fresh.attr", "freshtoken")
+
+	sealed := redactiontest.SealTraces(t, second)
+	prepared, err := spans.Prepare(ctx, sealed)
+	require.NoError(t, err)
+
+	var rep ingest.Rejected
+	err = s.WithConn(func(conn driver.Conn) error {
+		var iErr error
+		rep, iErr = spans.IngestPrepared(ctx, conn, prepared)
+		return iErr
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, rep.Count())
+	assert.Equal(t, 0, rep.Items[0].Ordinal)
+	assert.ErrorIs(t, rep.Items[0].Reason, spans.ErrSpanAlreadyStored)
+
+	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from spans"))
+	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from search_services"))
+	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from search_owners where owner = 'resource'"))
+	assert.Equal(t, 2, storetest.CountRows(t, s, ctx, "select count(*) from search_owners where owner = 'scope'"))
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from search_tokens where token = 'orphantoken'"))
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from search_values where value = 'orphantoken'"))
+	assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from search_tokens where token = 'freshtoken'"))
 }

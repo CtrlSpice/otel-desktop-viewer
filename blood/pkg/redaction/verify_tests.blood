@@ -1,0 +1,343 @@
+namespace redaction
+
+priv fn contains_substring(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len == 0u64 { return true }
+    if n.len > h.len { return false }
+    let limit: u64 = h.len - n.len + 1u64
+    for i in 0..limit {
+        let ok: bool = true
+        for j in 0..n.len {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn redact_text_str(p: Policy, s: str) -> str {
+    p.redact_text(UnredactedText.from_str(s)).to_str()
+}
+
+priv fn redacted_value_eq(a: RedactedValue, b: RedactedValue) -> bool {
+    let ka: ValueKind = a.kind()
+    if ka != b.kind() { return false }
+    match ka {
+        ValueKind.Empty => true
+        ValueKind.Bool => (a.as_bool() ?? false) == (b.as_bool() ?? false)
+        ValueKind.Int => (a.as_int() ?? 0) == (b.as_int() ?? 0)
+        ValueKind.Double => std.f64.to_bits(a.as_double() ?? 0.0) == std.f64.to_bits(b.as_double() ?? 0.0)
+        ValueKind.Str => {
+            let .Some(sa) = a.as_str() else { return false }
+            let .Some(sb) = b.as_str() else { return false }
+            sa == sb
+        }
+        ValueKind.Bytes => {
+            let .Some(ba) = a.as_bytes() else { return false }
+            let .Some(bb) = b.as_bytes() else { return false }
+            std.bytes.eq(ba, bb)
+        }
+        ValueKind.Array => {
+            let len: u64 = a.array_len()
+            if len != b.array_len() { return false }
+            for i in 0..len {
+                let .Some(va) = a.array_at(i) else { return false }
+                let .Some(vb) = b.array_at(i) else { return false }
+                if !redacted_value_eq(va, vb) { return false }
+            }
+            true
+        }
+        ValueKind.Map => {
+            let .Some(ma) = a.as_map() else { return false }
+            let .Some(mb) = b.as_map() else { return false }
+            redacted_map_eq(ma, mb)
+        }
+    }
+}
+
+priv fn redacted_map_eq(a: RedactedMap, b: RedactedMap) -> bool {
+    let len: u64 = a.len()
+    if len != b.len() { return false }
+    for i in 0..len {
+        if a.key_at(i) != b.key_at(i) { return false }
+        if !redacted_value_eq(a.value_at(i), b.value_at(i)) { return false }
+    }
+    true
+}
+
+priv fn raw_from_redacted_value(v: RedactedValue) -> RawValue {
+    match v.kind() {
+        ValueKind.Empty => RawValue.empty()
+        ValueKind.Bool => RawValue.bool_val(v.as_bool() ?? false)
+        ValueKind.Int => RawValue.int_val(v.as_int() ?? 0)
+        ValueKind.Double => RawValue.double_val(v.as_double() ?? 0.0)
+        ValueKind.Str => {
+            let .Some(s) = v.as_str() else { return RawValue.str_val("") }
+            RawValue.str_owned(s.to_owned())
+        }
+        ValueKind.Bytes => {
+            let .Some(b) = v.as_bytes() else { return RawValue.bytes_val([]) }
+            let out: Vec<u8> = Vec.with_capacity<u8>(b.len)
+            out.push_bytes(b)
+            RawValue.bytes_val(move out)
+        }
+        ValueKind.Array => {
+            let n: u64 = v.array_len()
+            let out: Vec<RawValue> = Vec.with_capacity<RawValue>(n)
+            for i in 0..n {
+                let .Some(item) = v.array_at(i) else { continue }
+                out.push(raw_from_redacted_value(item))
+            }
+            RawValue.array(move out)
+        }
+        ValueKind.Map => {
+            let .Some(m) = v.as_map() else { return RawValue.map(RawMap.empty()) }
+            RawValue.map(raw_from_redacted_map(m).into_raw())
+        }
+    }
+}
+
+priv fn raw_from_redacted_map(m: RedactedMap) -> RawMapBuilder {
+    let n: u64 = m.len()
+    let b: RawMapBuilder = RawMapBuilder.with_capacity(n)
+    for i in 0..n {
+        let k: str = m.key_at(i).to_owned()
+        let v: RawValue = raw_from_redacted_value(m.value_at(i))
+        b.put(k, move v)
+    }
+    b
+}
+
+priv fn pick_secret(idx: u64) -> str {
+    match idx % 5u64 {
+        0u64 => "AKIAIOSFODNN7EXAMPLE"
+        1u64 => "ghp_123456789012345678901234567890123456"
+        2u64 => "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        3u64 => "Bearer secret_tok_9876543210"
+        _ => "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"
+    }
+}
+
+priv fn pick_normal_key(idx: u64) -> str {
+    match idx % 6u64 {
+        0u64 => "http.method"
+        1u64 => "service.name"
+        2u64 => "gen_ai.usage.input_tokens"
+        3u64 => "url.path"
+        4u64 => "request.id"
+        _ => "env"
+    }
+}
+
+priv fn pick_sensitive_key(idx: u64) -> str {
+    match idx % 5u64 {
+        0u64 => "authorization"
+        1u64 => "api_key"
+        2u64 => "password"
+        3u64 => "x-api-key"
+        _ => "token"
+    }
+}
+
+priv fn gen_raw_string(mut t: std.Tape) -> str {
+    let mode: u64 = t.pick(4u64)
+    if mode == 0u64 {
+        return t.ascii(24u64)
+    }
+    if mode == 1u64 {
+        return t.utf8(24u64)
+    }
+    let prefix: str = t.ascii(8u64)
+    let secret: str = pick_secret(t.pick(5u64))
+    let suffix: str = t.ascii(8u64)
+    let out: str = prefix
+    out.push(" ")
+    out.push(secret)
+    out.push(" ")
+    out.push(suffix)
+    out
+}
+
+priv fn gen_raw_value(mut t: std.Tape, depth: u64) -> RawValue {
+    let kind: u64 = if depth == 0u64 { t.pick(4u64) } else { t.pick(6u64) }
+    match kind {
+        0u64 => RawValue.empty()
+        1u64 => RawValue.bool_val(t.bool())
+        2u64 => RawValue.int_val(t.int_span(-1000, 1000))
+        3u64 => RawValue.str_owned(gen_raw_string(mut t))
+        4u64 => {
+            let n: u64 = t.uint_span(0u64, 3u64)
+            let items: Vec<RawValue> = Vec.with_capacity<RawValue>(n)
+            for _i in 0..n {
+                items.push(gen_raw_value(mut t, depth - 1u64))
+            }
+            RawValue.array(move items)
+        }
+        _ => RawValue.map(gen_raw_map_builder(mut t, depth - 1u64).into_raw())
+    }
+}
+
+priv fn gen_raw_map_builder(mut t: std.Tape, depth: u64) -> RawMapBuilder {
+    let n: u64 = t.uint_span(0u64, 5u64)
+    let b: RawMapBuilder = RawMapBuilder.with_capacity(n)
+    for _i in 0..n {
+        let key: str = if t.bool() {
+            pick_sensitive_key(t.pick(5u64))
+        } else {
+            pick_normal_key(t.pick(6u64))
+        }
+        let val: RawValue = gen_raw_value(mut t, depth)
+        b.put(key, move val)
+    }
+    b
+}
+
+priv fn check_text_idempotent(p: Policy, mut t: std.Tape) -> bool {
+    let raw: str = gen_raw_string(mut t)
+    let first: str = redact_text_str(p, raw)
+    let second: str = redact_text_str(p, first)
+    second == first
+}
+
+priv fn check_map_idempotent_and_approx(p: Policy, mut t: std.Tape) -> bool {
+    let mb: RawMapBuilder = gen_raw_map_builder(mut t, 2u64)
+    let first: RedactedMap = p.redact_map(mb.build())
+    let map_bytes: u64 = first.approx_bytes()
+    if map_bytes < 16u64 { return false }
+    let second_mb: RawMapBuilder = raw_from_redacted_map(first)
+    let second: RedactedMap = p.redact_map(second_mb.build())
+    redacted_map_eq(first, second)
+}
+
+priv fn check_no_secret_survival(p: Policy, mut t: std.Tape) -> bool {
+    let prefix: str = t.ascii(10u64)
+    let suffix: str = t.ascii(10u64)
+    let secret: str = pick_secret(t.pick(5u64))
+    let combined: str = prefix
+    combined.push(" ")
+    combined.push(secret)
+    combined.push(" ")
+    combined.push(suffix)
+    let redacted: str = redact_text_str(p, combined)
+    if contains_substring(redacted, secret) { return false }
+
+    let sk: str = match t.pick(3u64) {
+        0u64 => "password"
+        1u64 => "api_key"
+        _ => "authorization"
+    }
+    let val_secret: str = t.ascii(20u64)
+    if val_secret.len() == 0u64 {
+        val_secret = "hunter2"
+    }
+    let mb: RawMapBuilder = RawMapBuilder.with_capacity(1u64)
+    mb.put_str(sk, val_secret)
+    let rm: RedactedMap = p.redact_map(mb.build())
+    if rm.len() != 1u64 { return false }
+    let .Some(got) = rm.value_at(0u64).as_str() else { return false }
+    got == MASK
+}
+
+priv fn check_batch_approx_bytes(p: Policy, mut t: std.Tape) -> bool {
+    let res_mb: RawMapBuilder = gen_raw_map_builder(mut t, 1u64)
+    let span_mb: RawMapBuilder = gen_raw_map_builder(mut t, 1u64)
+    let sb: RawSpanBuilder = RawSpanBuilder.new(gen_raw_string(mut t))
+    sb.with_attributes(span_mb.into_raw())
+    let ssb: RawScopeSpansBuilder = RawScopeSpansBuilder.new(RawScope.empty())
+    ssb.push_span(sb.build())
+    let rsb: RawResourceSpansBuilder = RawResourceSpansBuilder.new(RawResource.new(res_mb.into_raw()))
+    rsb.push_scope_spans(ssb.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb.push_resource_spans(rsb.build())
+    let traces: RedactedTraces = p.redact_traces(tb.build())
+    if traces.approx_bytes() < 64u64 { return false }
+
+    let lmb: RawMapBuilder = gen_raw_map_builder(mut t, 1u64)
+    let lrb: RawLogRecordBuilder = RawLogRecordBuilder.new()
+    lrb.set_body(gen_raw_value(mut t, 1u64))
+    lrb.with_attributes(lmb.into_raw())
+    let slb: RawScopeLogsBuilder = RawScopeLogsBuilder.new(RawScope.empty())
+    slb.push_log_record(lrb.build())
+    let rlb: RawResourceLogsBuilder = RawResourceLogsBuilder.new(RawResource.empty())
+    rlb.push_scope_logs(slb.build())
+    let lb: LogBatchBuilder = LogBatchBuilder.new()
+    lb.push_resource_logs(rlb.build())
+    let logs: RedactedLogs = p.redact_logs(lb.build())
+    if logs.approx_bytes() < 64u64 { return false }
+
+    let mkb: RawMapBuilder = gen_raw_map_builder(mut t, 1u64)
+    let dpb: RawNumberPointBuilder = RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1u64), NumberValue.Int(42))
+    dpb.with_attributes(mkb.into_raw())
+    let mbuilder: RawMetricBuilder = RawMetricBuilder.new("req.count")
+    let smb: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(RawScope.empty())
+    smb.push_metric(mbuilder.build_gauge([dpb.build()]))
+    let rmb: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(RawResource.empty())
+    rmb.push_scope_metrics(smb.build())
+    let mbatch: MetricBatchBuilder = MetricBatchBuilder.new()
+    mbatch.push_resource_metrics(rmb.build())
+    let metrics: RedactedMetrics = p.redact_metrics(mbatch.build())
+    metrics.approx_bytes() >= 64u64
+}
+
+// --- Property tests ---
+
+test "property: redact_text is idempotent on mixed ASCII, UTF-8, and secrets" {
+    let p: Policy = Policy.default()?
+    verify.property(.{ name: "redaction_text_idempotent", seed: 201u64, trials: 64u64 }) { mut t =>
+        check_text_idempotent(p, mut t)
+    }
+}
+
+test "property: redact_map is idempotent and approx_bytes is bounded" {
+    let p: Policy = Policy.default()?
+    verify.property(.{ name: "redaction_map_idempotent", seed: 202u64, trials: 64u64 }) { mut t =>
+        check_map_idempotent_and_approx(p, mut t)
+    }
+}
+
+test "property: known secrets and blocked key values never survive redaction" {
+    let p: Policy = Policy.default()?
+    verify.property(.{ name: "redaction_no_secret_survival", seed: 203u64, trials: 64u64 }) { mut t =>
+        check_no_secret_survival(p, mut t)
+    }
+}
+
+test "property: approx_bytes on traces, logs, and metrics is >= 64 and never traps" {
+    let p: Policy = Policy.default()?
+    verify.property(.{ name: "redaction_batch_approx_bytes", seed: 204u64, trials: 40u64 }) { mut t =>
+        check_batch_approx_bytes(p, mut t)
+    }
+}
+
+priv const VM_FUZZ_POLICY_YAML: str = r#"processors:
+  redaction:
+    blocked_key_patterns:
+      - '(?i)(^|[._-])(authorization|api[_-]?key|password|token)$'
+    blocked_values:
+      - '(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+'
+      - '\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9/\\_-]{10,}\.(?:[A-Za-z0-9/\\_-]{10,}={0,2})?'
+      - '\bsk-proj-[A-Za-z0-9_-]{20,}'
+      - '\bAKIA[A-Z2-7]{16}\b'
+      - 'ghp_[0-9a-zA-Z]{36}'
+"#
+
+// --- VM fuzz tests ---
+// Note: compiling the full 23-rule Policy.default() exceeds the VM's 64 MiB byte cap,
+// so VM fuzz tests use VM_FUZZ_POLICY_YAML while native verify.property tests above
+// run the full Policy.default().
+
+test "fuzz: redaction idempotence and secret removal" (_seed: u64, mut t: std.Tape) {
+    let p: Policy = policy_from_yaml_str(VM_FUZZ_POLICY_YAML)?
+    assert check_text_idempotent(p, mut t)
+    assert check_map_idempotent_and_approx(p, mut t)
+    assert check_no_secret_survival(p, mut t)
+}
+
+test "fuzz: redaction approx_bytes across signal batches" (_seed: u64, mut t: std.Tape) {
+    let p: Policy = policy_from_yaml_str(VM_FUZZ_POLICY_YAML)?
+    assert check_batch_approx_bytes(p, mut t)
+}

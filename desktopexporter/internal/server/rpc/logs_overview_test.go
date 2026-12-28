@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -92,8 +93,10 @@ func TestLogsOverviewBucketsSeverityCategoriesAndQueries(t *testing.T) {
 	appendLog("worker", "", base+500_000, base+500_000, plog.SeverityNumberTrace, "trace low")
 	appendLog("worker", "", base+600_000, base+600_000, plog.SeverityNumberUnspecified, "unspecified maps to trace")
 
+	sealed := redactiontest.SealLogs(t, ld)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ld)
+		_, err := logs.IngestReport(ctx, conn, sealed)
+		return err
 	}))
 
 	overview := callLogsOverview(t, h, map[string]any{

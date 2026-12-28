@@ -20,6 +20,7 @@ select cast(json_object(
 		'parentSpanId', span_id_wire(s.parent_span_id),
 		'service', s.service_name,
 		'name', s.name,
+		'statusCode', case s.status_code when 0 then 'Unset' when 1 then 'Ok' when 2 then 'Error' else 'Unknown (' || coalesce(s.status_code::varchar, 'null') || ')' end,
 		'startOffsetNs', cast(s.start_time::hugeint - b.trace_start as varchar),
 		'durationNs', cast(s.end_time::hugeint - s.start_time::hugeint as varchar)
 	) order by s.start_time asc, s.span_id asc))

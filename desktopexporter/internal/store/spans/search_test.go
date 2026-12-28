@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -23,7 +24,8 @@ func TestSpanMembershipExecutionAndExistentialSemantics(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, createTestTracePdata())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, createTestTracePdata()))
+		return ingestErr
 	}))
 	const traceID = "00000000000000000000000000000099"
 
@@ -116,7 +118,10 @@ func TestNativeRootKeepsSpanIDsTraceLocal(t *testing.T) {
 		span.SetSpanID(pcommon.SpanID{255, 255, 255, 255, 255, 255, 255, 255})
 		span.SetName(name)
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 	for i, name := range []string{"alpha", "beta"} {
 		sqlText, args, err := spans.MatchingRowsSQL(&search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: name}}, timerange.TimeRange{})
 		require.NoError(t, err)
@@ -173,7 +178,10 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 			lk0.Attributes().PutStr("extra", "second")
 		}
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 	text := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "needle"}}
 	child := func(key, value string) search.QueryNode {
 		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "event", Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
@@ -351,12 +359,13 @@ func TestGetSpanNames(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, namedSpans(map[string]int{
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, namedSpans(map[string]int{
 			"checkout/pay":    5,
 			"checkout/verify": 3,
 			"db/select 100%":  2,
 			"auth/login":      1,
-		}))
+		})))
+		return ingestErr
 	}))
 
 	// Most frequent first; ties broken by name.
@@ -442,7 +451,8 @@ func TestAttributeDefinitionsStayWithinRequestedTrace(t *testing.T) {
 	empty.SetTraceID(emptyTraceID)
 	empty.SetSpanID(pcommon.SpanID{1})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, data)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -643,7 +653,10 @@ func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
 		sp.SetEndTimestamp(pcommon.Timestamp(uint64(i)*1000 + 100))
 		sp.Events().AppendEmpty().SetName("ev-hit")
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 
 	query := &search.QueryNode{Type: "condition", Query: &search.Query{
 		Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field"},
@@ -726,7 +739,10 @@ func TestCombinedTraceSearchSemanticsWithFactoredPredicates(t *testing.T) {
 	// Trace 4: frontend ns=prod, span has same event carrying both tag=isolated and needle-event.
 	add(4, 1, "frontend", "prod", "other-op", "", "needle-event", "isolated")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	var prodRef string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -853,7 +869,10 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 		sp.Attributes().PutStr("http.method", "DELETE")
 	})
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	var frontendProdRef, frontendStagingRef string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -1020,7 +1039,10 @@ func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
 	spMissEvent.Attributes().PutStr("http.method", "GET")
 	spMissEvent.Events().AppendEmpty().SetName("ok")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	combined := search.QueryNode{
 		Type: "group",
@@ -1118,7 +1140,10 @@ func TestSpanAndMultiWordNotContainsExecution(t *testing.T) {
 	spAlphaOnly.SetEndTimestamp(2000)
 	spAlphaOnly.Attributes().PutStr("note", "only alpha present")
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, tr))
+		return ingestErr
+	}))
 
 	q := search.QueryNode{
 		Type: "group",
@@ -1175,7 +1200,10 @@ func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testi
 	wildcard.Attributes().PutBool("flag", false)
 	wildcard.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(false)
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 
 	run := func(query *search.QueryNode) ([]string, error) {
 		var ids []string
@@ -1255,5 +1283,180 @@ func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testi
 		}})
 		require.NoError(t, err, tc.op)
 		assert.Equal(t, []string{"00000000000000000000000000000001"}, got, tc.op)
+	}
+}
+
+func TestPrunedAndFoldedQueriesExecuteWithoutParamMismatch(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	const base uint64 = 1_700_000_000_000_000_000
+	const minute uint64 = 60_000_000_000
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	ss := rs.ScopeSpans().AppendEmpty()
+
+	// Trace 1: Error span with event.name='a', link.traceState='b', no "timeout".
+	sp1 := ss.Spans().AppendEmpty()
+	sp1.SetTraceID(pcommon.TraceID{15: 1})
+	sp1.SetSpanID(pcommon.SpanID{7: 1})
+	sp1.SetName("error-with-event-and-link")
+	sp1.SetStartTimestamp(pcommon.Timestamp(base + minute))
+	sp1.SetEndTimestamp(pcommon.Timestamp(base + minute + 1_000_000))
+	sp1.Status().SetCode(ptrace.StatusCodeError)
+	ev1 := sp1.Events().AppendEmpty()
+	ev1.SetName("a")
+	lk1 := sp1.Links().AppendEmpty()
+	lk1.SetTraceID(pcommon.TraceID{15: 9})
+	lk1.SetSpanID(pcommon.SpanID{7: 9})
+	lk1.TraceState().FromRaw("b")
+
+	// Trace 2: Ok span containing "timeout".
+	sp2 := ss.Spans().AppendEmpty()
+	sp2.SetTraceID(pcommon.TraceID{15: 2})
+	sp2.SetSpanID(pcommon.SpanID{7: 2})
+	sp2.SetName("ok-timeout")
+	sp2.SetStartTimestamp(pcommon.Timestamp(base + 2*minute))
+	sp2.SetEndTimestamp(pcommon.Timestamp(base + 2*minute + 1_000_000))
+	sp2.Status().SetCode(ptrace.StatusCodeOk)
+	sp2.Attributes().PutStr("detail", "gateway timeout")
+
+	// Trace 3: Ok span with neither "timeout" nor Error.
+	sp3 := ss.Spans().AppendEmpty()
+	sp3.SetTraceID(pcommon.TraceID{15: 3})
+	sp3.SetSpanID(pcommon.SpanID{7: 3})
+	sp3.SetName("ok-plain")
+	sp3.SetStartTimestamp(pcommon.Timestamp(base + 2*minute))
+	sp3.SetEndTimestamp(pcommon.Timestamp(base + 2*minute + 1_000_000))
+	sp3.Status().SetCode(ptrace.StatusCodeOk)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, td))
+		return err
+	}))
+
+	cond := func(name, op, val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: name, SearchScope: "field"},
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	text := func(op, val string) search.QueryNode {
+		return search.QueryNode{Type: "text", Query: &search.Query{
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	grp := func(op string, children ...search.QueryNode) *search.QueryNode {
+		return &search.QueryNode{Type: "group", Group: &search.QueryGroup{
+			LogicalOperator: op,
+			Children:        children,
+		}}
+	}
+
+	const (
+		t1 = "00000000000000000000000000000001"
+		t2 = "00000000000000000000000000000002"
+		t3 = "00000000000000000000000000000003"
+	)
+
+	cases := []struct {
+		name      string
+		node      *search.QueryNode
+		wantIDs   []string
+		wantNames []string
+	}{
+		{
+			name:      "and_not_text_event_and_link_pruned",
+			node:      grp("AND", text("NOT CONTAINS", "timeout"), cond("event.name", "=", "a"), cond("link.traceState", "=", "b")),
+			wantIDs:   nil,
+			wantNames: nil,
+		},
+		{
+			name: "or_pruned_event_link_not_text_and_status_eq",
+			node: grp("OR",
+				*grp("AND", cond("event.name", "=", "a"), cond("link.traceState", "=", "b"), text("NOT CONTAINS", "timeout")),
+				cond("statusCode", "=", "Error"),
+			),
+			wantIDs:   []string{t1},
+			wantNames: []string{"error-with-event-and-link"},
+		},
+		{
+			name: "or_pruned_event_link_pos_text_and_status_neq",
+			node: grp("OR",
+				*grp("AND", cond("event.name", "=", "a"), cond("link.traceState", "=", "b"), text("CONTAINS", "timeout")),
+				cond("statusCode", "!=", "Error"),
+			),
+			wantIDs:   []string{t2, t3},
+			wantNames: []string{"ok-timeout", "ok-plain"},
+		},
+		{
+			name: "or_folded_false_and_group_and_text",
+			node: grp("OR",
+				*grp("AND", cond("statusCode", "=", "Error"), text("CONTAINS", "   ")),
+				text("CONTAINS", "timeout"),
+			),
+			wantIDs:   []string{t2},
+			wantNames: []string{"ok-timeout"},
+		},
+		{
+			name: "and_folded_true_or_group_and_text",
+			node: grp("AND",
+				*grp("OR", cond("statusCode", "=", "Error"), text("NOT CONTAINS", "   ")),
+				text("CONTAINS", "timeout"),
+			),
+			wantIDs:   []string{t2},
+			wantNames: []string{"ok-timeout"},
+		},
+	}
+
+	start := base
+	end := base + 3*minute
+	ranges := []struct {
+		label string
+		tr    timerange.TimeRange
+	}{
+		{"unbounded", timerange.TimeRange{}},
+		{"windowed", timerange.TimeRange{Start: &start, End: &end}},
+	}
+
+	for _, tc := range cases {
+		for _, r := range ranges {
+			t.Run(tc.name+"/"+r.label, func(t *testing.T) {
+				require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+					// 1. Exercise BuildSearchSQL via SearchTraceSummaries.
+					raw, err := spans.SearchTraceSummaries(ctx, db, r.tr, tc.node)
+					require.NoError(t, err)
+					var summaries []struct {
+						TraceID string `json:"traceID"`
+					}
+					require.NoError(t, json.Unmarshal(raw, &summaries))
+					var gotIDs []string
+					for _, item := range summaries {
+						gotIDs = append(gotIDs, item.TraceID)
+					}
+					require.ElementsMatch(t, tc.wantIDs, gotIDs)
+
+					// 2. Exercise BuildSpanMatchingSQL via MatchingColumnsSQLWithScope.
+					stmt, args, err := spans.MatchingColumnsSQLWithScope(tc.node, r.tr, nil, "s.name")
+					require.NoError(t, err)
+					rows, err := db.QueryContext(ctx, stmt, args...)
+					require.NoError(t, err)
+					defer rows.Close()
+					var gotNames []string
+					for rows.Next() {
+						var name string
+						require.NoError(t, rows.Scan(&name))
+						gotNames = append(gotNames, name)
+					}
+					require.NoError(t, rows.Err())
+					require.ElementsMatch(t, tc.wantNames, gotNames)
+					return nil
+				}))
+			})
+		}
 	}
 }

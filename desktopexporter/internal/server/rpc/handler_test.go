@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -75,13 +76,17 @@ func setupHandlerWithData(t *testing.T) *Handler {
 	handler := NewHandler(s, zap.NewNop())
 	ctx := context.Background()
 
+	sealedTraces := redactiontest.SealTraces(t, buildTestTraces())
 	err = s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, buildTestTraces())
+		_, err := spans.IngestReport(ctx, conn, sealedTraces)
+		return err
 	})
 	assert.NoError(t, err, "ingest spans")
 
+	sealedLogs := redactiontest.SealLogs(t, buildTestLogs())
 	err = s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, buildTestLogs())
+		_, err := logs.IngestReport(ctx, conn, sealedLogs)
+		return err
 	})
 	assert.NoError(t, err, "ingest logs")
 
@@ -199,15 +204,18 @@ func TestDetailSnapshotExcludesConcurrentIngest(t *testing.T) {
 			return struct{ logCount, spanMatchCount int64 }{}, errors.Join(err, fmt.Errorf("initial span match count: %d", matchCount))
 		}
 
+		sealedLogs := redactiontest.SealLogs(t, buildTestLogs())
+		duplicate := buildTestTraces()
+		duplicate.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetTraceID(
+			pcommon.TraceID{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2},
+		)
+		sealedDuplicate := redactiontest.SealTraces(t, duplicate)
 		if err := handler.store.WithConn(func(conn driver.Conn) error {
-			if err := logs.Ingest(ctx, conn, buildTestLogs()); err != nil {
+			if _, err := logs.IngestReport(ctx, conn, sealedLogs); err != nil {
 				return err
 			}
-			duplicate := buildTestTraces()
-			duplicate.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetTraceID(
-				pcommon.TraceID{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2},
-			)
-			return spans.Ingest(ctx, conn, duplicate)
+			_, err := spans.IngestReport(ctx, conn, sealedDuplicate)
+			return err
 		}); err != nil {
 			return struct{ logCount, spanMatchCount int64 }{}, err
 		}
@@ -513,8 +521,10 @@ func setupHandlerWithMetrics(t *testing.T) *Handler {
 	handler := NewHandler(s, zap.NewNop())
 	ctx := context.Background()
 
+	sealedMetrics := redactiontest.SealMetrics(t, buildTestMetrics())
 	err = s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, buildTestMetrics())
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	})
 	require.NoError(t, err, "ingest metrics")
 
@@ -557,8 +567,10 @@ func TestAttributeMethodsAcceptNoParams(t *testing.T) {
 
 func TestZeroArgMethodsRejectUnexpectedParamsWithoutMutatingStore(t *testing.T) {
 	handler := setupHandlerWithData(t)
+	sealedMetrics := redactiontest.SealMetrics(t, buildTestMetrics())
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(context.Background(), conn, buildTestMetrics())
+		_, err := metrics.IngestReport(context.Background(), conn, sealedMetrics)
+		return err
 	}))
 
 	countRows := func(table string) int {

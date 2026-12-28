@@ -1,0 +1,1166 @@
+namespace session
+
+// ============================================================================
+// Formal Model<SessionState, SessionAction> + Temporal Liveness + Conformance
+// + Mutation Gate (>= 5 injected mutants) for State 3:
+//   - SessionEpoch monotonicity & CommitGen fencing
+//   - Active reader leases & queued/draining writer commits
+//   - Valid vs invalid switch requests (rollback safety)
+//   - Active vs inactive DB deletion guards
+//   - Managed vs Pinned SessionCatalog mode
+//   - RejectionRing epoch reset & EpochCache stale-frame invalidation
+// ============================================================================
+
+priv const MODEL_PHASE_RUNNING: u8 = 0u8
+priv const MODEL_PHASE_DRAINING: u8 = 1u8
+priv const MODEL_PHASE_CLOSED: u8 = 2u8
+
+priv const MODEL_MODE_MANAGED: u8 = 0u8
+priv const MODEL_MODE_PINNED: u8 = 1u8
+
+priv const MODEL_MAX_EPOCH: u8 = 3u8
+priv const MODEL_MAX_READERS: u8 = 2u8
+priv const MODEL_MAX_QUEUED_WRITES: u8 = 2u8
+priv const MODEL_NO_TARGET: u8 = 3u8
+
+@derive(Copy, Eq)
+priv enum SessionMutant {
+    None
+    ForgetBumpEpoch
+    AllowDeleteActiveDb
+    ServeStaleCache
+    SwitchBeforeDrain
+    StuckDrainLiveness
+    AllowIoAfterClose
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SessionAction {
+    AcquireRead
+    ReleaseRead
+    EnqueueWrite
+    DrainOneWrite
+    RecordRejection
+    CacheStore
+    CacheLookup
+    RequestSwitchValid
+    RequestSwitchInvalid
+    CompleteSwitch
+    DeleteInactive
+    DeleteActive
+    CreateDb
+    Close
+    WaitTick
+}
+
+@derive(Copy, Eq)
+priv enum SessionPred {
+    InSwitchDrain
+    IsRunning
+}
+
+@derive(Copy, Eq)
+priv enum SessionLaw {
+    ReleaseRead
+    DrainWrite
+    CompleteSwitch
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SessionState {
+    mode: u8
+    phase: u8
+    epoch_id: u8
+    commit_gen: u8
+    active_db: u8
+    // 3-bit mask of existing databases: bit 0 = db0, bit 1 = db1, bit 2 = db2.
+    db_mask: u8
+    active_readers: u8
+    queued_writes: u8
+    pending_target: u8
+    pending_valid: bool
+    cache_epoch: u8
+    cache_gen: u8
+    ring_epoch: u8
+    ring_count: u8
+    // Latched defect witnesses (always false on the clean model).
+    bad_io_on_closed: bool
+    bad_deleted_active: bool
+    bad_stale_cache_hit: bool
+    bad_epoch_not_bumped: bool
+    bad_pinned_mutated: bool
+}
+
+@derive(Copy)
+priv struct SessionModel {
+    mode: u8
+    mutant: SessionMutant
+}
+
+priv fn db_bit(id: u8) -> u8 {
+    1u8 << id
+}
+
+priv fn has_db(mask: u8, id: u8) -> bool {
+    (mask & db_bit(id)) != 0u8
+}
+
+priv fn first_inactive_db(mask: u8, active: u8) -> u8 {
+    for i in 0u8..3u8 {
+        if i != active && has_db(mask, i) {
+            return i
+        }
+    }
+    MODEL_NO_TARGET
+}
+
+priv fn init_session_state(mode: u8) -> SessionState {
+    SessionState {
+        mode: mode
+        phase: MODEL_PHASE_RUNNING
+        epoch_id: 1u8
+        commit_gen: 0u8
+        active_db: 0u8
+        // Start with db0 (active) and db1 (inactive) present in Managed mode; only db0 in Pinned mode.
+        db_mask: if mode == MODEL_MODE_MANAGED { 0b011u8 } else { 0b001u8 }
+        active_readers: 0u8
+        queued_writes: 0u8
+        pending_target: MODEL_NO_TARGET
+        pending_valid: false
+        cache_epoch: 0u8
+        cache_gen: 0u8
+        ring_epoch: 1u8
+        ring_count: 0u8
+        bad_io_on_closed: false
+        bad_deleted_active: false
+        bad_stale_cache_hit: false
+        bad_epoch_not_bumped: false
+        bad_pinned_mutated: false
+    }
+}
+
+priv fn sat_inc_u8(v: u8, cap: u8) -> u8 {
+    if v < cap { v + 1u8 } else { cap }
+}
+
+impl verify.Named<SessionAction> for SessionModel {
+    fn action_name(_m: Self, a: SessionAction) -> str {
+        match a {
+            .AcquireRead => "acquire_read"
+            .ReleaseRead => "release_read"
+            .EnqueueWrite => "enqueue_write"
+            .DrainOneWrite => "drain_one_write"
+            .RecordRejection => "record_rejection"
+            .CacheStore => "cache_store"
+            .CacheLookup => "cache_lookup"
+            .RequestSwitchValid => "request_switch_valid"
+            .RequestSwitchInvalid => "request_switch_invalid"
+            .CompleteSwitch => "complete_switch"
+            .DeleteInactive => "delete_inactive"
+            .DeleteActive => "delete_active"
+            .CreateDb => "create_db"
+            .Close => "close"
+            .WaitTick => "wait_tick"
+        }
+    }
+}
+
+impl verify.Model<SessionState, SessionAction> for SessionModel {
+    fn init(m: Self, mut out: Vec<SessionState>) {
+        out.push(init_session_state(m.mode))
+    }
+
+    fn actions(m: Self, s: SessionState, mut out: Vec<SessionAction>) {
+        if s.phase == MODEL_PHASE_RUNNING {
+            if s.active_readers < MODEL_MAX_READERS {
+                out.push(.AcquireRead)
+            }
+            if s.active_readers > 0u8 {
+                out.push(.ReleaseRead)
+            }
+            if s.queued_writes < MODEL_MAX_QUEUED_WRITES && s.commit_gen < 5u8 {
+                out.push(.EnqueueWrite)
+            }
+            if s.queued_writes > 0u8 {
+                out.push(.DrainOneWrite)
+            }
+            if s.ring_count < 1u8 {
+                out.push(.RecordRejection)
+            }
+            if s.cache_epoch != s.epoch_id || s.cache_gen != s.commit_gen {
+                out.push(.CacheStore)
+            }
+            if s.cache_epoch > 0u8 {
+                out.push(.CacheLookup)
+            }
+            if s.epoch_id < MODEL_MAX_EPOCH && first_inactive_db(s.db_mask, s.active_db) != MODEL_NO_TARGET {
+                out.push(.RequestSwitchValid)
+            }
+            if s.epoch_id < MODEL_MAX_EPOCH {
+                out.push(.RequestSwitchInvalid)
+            }
+            if first_inactive_db(s.db_mask, s.active_db) != MODEL_NO_TARGET {
+                out.push(.DeleteInactive)
+            }
+            out.push(.DeleteActive)
+            if !has_db(s.db_mask, 2u8) {
+                out.push(.CreateDb)
+            }
+            if s.active_readers == 0u8 && s.queued_writes == 0u8 {
+                out.push(.Close)
+            }
+        } else if s.phase == MODEL_PHASE_DRAINING {
+            if s.active_readers > 0u8 {
+                out.push(.ReleaseRead)
+            }
+            if s.queued_writes > 0u8 {
+                out.push(.DrainOneWrite)
+            }
+            if m.mutant is .SwitchBeforeDrain {
+                // Mutant allows completing switch while readers or writers are still active!
+                out.push(.CompleteSwitch)
+            } else if s.active_readers == 0u8 && s.queued_writes == 0u8 {
+                out.push(.CompleteSwitch)
+            }
+            if s.cache_epoch > 0u8 {
+                out.push(.CacheLookup)
+            }
+            // Unfair stuttering transition so liveness proofs cannot pass vacuously on a finite DAG.
+            out.push(.WaitTick)
+        } else if s.phase == MODEL_PHASE_CLOSED {
+            // Probe read/write/delete rejection on a closed coordinator.
+            out.push(.AcquireRead)
+            out.push(.EnqueueWrite)
+            out.push(.DeleteActive)
+        }
+    }
+
+    fn step(m: Self, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        match a {
+            .AcquireRead => {
+                if s.phase == MODEL_PHASE_CLOSED {
+                    if m.mutant is .AllowIoAfterClose {
+                        return .Some(SessionState {
+                            active_readers: sat_inc_u8(s.active_readers, MODEL_MAX_READERS)
+                            ..s
+                        })
+                    }
+                    // Refused cleanly on Closed.
+                    return .Some(s)
+                }
+                if s.phase != MODEL_PHASE_RUNNING || s.active_readers >= MODEL_MAX_READERS {
+                    return .None
+                }
+                .Some(SessionState { active_readers: s.active_readers + 1u8, ..s })
+            }
+            .ReleaseRead => {
+                if s.active_readers == 0u8 {
+                    return .None
+                }
+                .Some(SessionState { active_readers: s.active_readers - 1u8, ..s })
+            }
+            .EnqueueWrite => {
+                if s.phase == MODEL_PHASE_CLOSED {
+                    // Refused cleanly on Closed.
+                    return .Some(s)
+                }
+                if s.phase != MODEL_PHASE_RUNNING || s.queued_writes >= MODEL_MAX_QUEUED_WRITES || s.commit_gen >= 5u8 {
+                    return .None
+                }
+                .Some(SessionState { queued_writes: s.queued_writes + 1u8, ..s })
+            }
+            .DrainOneWrite => {
+                if s.queued_writes == 0u8 {
+                    return .None
+                }
+                .Some(SessionState {
+                    queued_writes: s.queued_writes - 1u8
+                    commit_gen: sat_inc_u8(s.commit_gen, 7u8)
+                    ..s
+                })
+            }
+            .RecordRejection => {
+                if s.phase != MODEL_PHASE_RUNNING || s.ring_count >= 1u8 {
+                    return .None
+                }
+                .Some(SessionState { ring_count: s.ring_count + 1u8, ..s })
+            }
+            .CacheStore => {
+                if s.phase != MODEL_PHASE_RUNNING {
+                    return .None
+                }
+                .Some(SessionState {
+                    cache_epoch: s.epoch_id
+                    cache_gen: s.commit_gen
+                    ..s
+                })
+            }
+            .CacheLookup => {
+                if s.cache_epoch == 0u8 {
+                    return .None
+                }
+                let is_fresh = s.cache_epoch == s.epoch_id && s.cache_gen == s.commit_gen
+                let served = if m.mutant is .ServeStaleCache {
+                    true
+                } else {
+                    is_fresh
+                }
+                let stale_hit = served && !is_fresh
+                .Some(SessionState {
+                    bad_stale_cache_hit: s.bad_stale_cache_hit || stale_hit
+                    ..s
+                })
+            }
+            .RequestSwitchValid => {
+                if s.phase != MODEL_PHASE_RUNNING || s.epoch_id >= MODEL_MAX_EPOCH {
+                    return .None
+                }
+                let target = first_inactive_db(s.db_mask, s.active_db)
+                if target == MODEL_NO_TARGET {
+                    return .None
+                }
+                if s.mode == MODEL_MODE_PINNED {
+                    // Pinned mode refuses switches cleanly without leaving Running.
+                    return .Some(s)
+                }
+                .Some(SessionState {
+                    phase: MODEL_PHASE_DRAINING
+                    pending_target: target
+                    pending_valid: true
+                    ..s
+                })
+            }
+            .RequestSwitchInvalid => {
+                if s.phase != MODEL_PHASE_RUNNING || s.epoch_id >= MODEL_MAX_EPOCH {
+                    return .None
+                }
+                if s.mode == MODEL_MODE_PINNED {
+                    return .Some(s)
+                }
+                .Some(SessionState {
+                    phase: MODEL_PHASE_DRAINING
+                    pending_target: MODEL_NO_TARGET
+                    pending_valid: false
+                    ..s
+                })
+            }
+            .CompleteSwitch => {
+                if s.phase != MODEL_PHASE_DRAINING {
+                    return .None
+                }
+                if m.mutant is .StuckDrainLiveness {
+                    // Mutant refuses to finish draining switch (liveness deadlock!).
+                    return .Some(s)
+                }
+                let prem_switch = s.active_readers > 0u8 || s.queued_writes > 0u8
+                if prem_switch && !(m.mutant is .SwitchBeforeDrain) {
+                    return .None
+                }
+                if !s.pending_valid {
+                    // Failed migration/validation restores Running with Epoch(N) completely intact!
+                    return .Some(SessionState {
+                        phase: MODEL_PHASE_RUNNING
+                        pending_target: MODEL_NO_TARGET
+                        pending_valid: false
+                        bad_io_on_closed: s.bad_io_on_closed || prem_switch
+                        ..s
+                    })
+                }
+                let next_epoch = if m.mutant is .ForgetBumpEpoch {
+                    s.epoch_id
+                } else {
+                    s.epoch_id + 1u8
+                }
+                let forgot_bump = next_epoch <= s.epoch_id
+                .Some(SessionState {
+                    phase: MODEL_PHASE_RUNNING
+                    epoch_id: next_epoch
+                    commit_gen: sat_inc_u8(s.commit_gen, 7u8)
+                    active_db: s.pending_target
+                    pending_target: MODEL_NO_TARGET
+                    pending_valid: false
+                    ring_epoch: next_epoch
+                    ring_count: 0u8
+                    bad_io_on_closed: s.bad_io_on_closed || prem_switch
+                    bad_epoch_not_bumped: s.bad_epoch_not_bumped || forgot_bump
+                    ..s
+                })
+            }
+            .DeleteInactive => {
+                if s.phase != MODEL_PHASE_RUNNING {
+                    return .None
+                }
+                let victim = first_inactive_db(s.db_mask, s.active_db)
+                if victim == MODEL_NO_TARGET {
+                    return .None
+                }
+                if s.mode == MODEL_MODE_PINNED {
+                    return .Some(s)
+                }
+                let next_mask = s.db_mask & (0b111u8 ^ db_bit(victim))
+                .Some(SessionState { db_mask: next_mask, ..s })
+            }
+            .DeleteActive => {
+                if s.phase == MODEL_PHASE_CLOSED {
+                    // Always refused cleanly on Closed.
+                    return .Some(s)
+                }
+                if s.phase != MODEL_PHASE_RUNNING {
+                    return .None
+                }
+                if m.mutant is .AllowDeleteActiveDb {
+                    let next_mask = s.db_mask & (0b111u8 ^ db_bit(s.active_db))
+                    return .Some(SessionState {
+                        db_mask: next_mask
+                        bad_deleted_active: true
+                        ..s
+                    })
+                }
+                // Always refused cleanly in both Managed and Pinned modes.
+                .Some(s)
+            }
+            .CreateDb => {
+                if s.phase != MODEL_PHASE_RUNNING || has_db(s.db_mask, 2u8) {
+                    return .None
+                }
+                if s.mode == MODEL_MODE_PINNED {
+                    return .Some(s)
+                }
+                .Some(SessionState { db_mask: s.db_mask | db_bit(2u8), ..s })
+            }
+            .Close => {
+                if s.phase != MODEL_PHASE_RUNNING || s.active_readers > 0u8 || s.queued_writes > 0u8 {
+                    return .None
+                }
+                .Some(SessionState { phase: MODEL_PHASE_CLOSED, ..s })
+            }
+            .WaitTick => {
+                if s.phase != MODEL_PHASE_DRAINING {
+                    return .None
+                }
+                .Some(s)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        // 1. Active epoch is always >= 1 (failed switch never leaves zero active epoch).
+        if s.epoch_id == 0u8 || s.bad_epoch_not_bumped {
+            broken.push(verify.FailureId.invariant("epoch_fence", verify.FailureKind.Custom("epoch_not_bumped")))
+        }
+        // 2. Active DB is never deleted.
+        if !has_db(s.db_mask, s.active_db) || s.bad_deleted_active {
+            broken.push(verify.FailureId.invariant("catalog_safety", verify.FailureKind.Custom("deleted_active_db")))
+        }
+        // 3. Zero reads/writes execute against a closed or detaching DB.
+        if s.bad_io_on_closed || (s.phase == MODEL_PHASE_CLOSED && (s.active_readers > 0u8 || s.queued_writes > 0u8)) {
+            broken.push(verify.FailureId.invariant("lease_safety", verify.FailureKind.Custom("io_on_closed_db")))
+        }
+        // 4. Stale-epoch or stale-commit-gen cache lookups always miss.
+        if s.bad_stale_cache_hit {
+            broken.push(verify.FailureId.invariant("cache_fence", verify.FailureKind.Custom("stale_cache_hit")))
+        }
+        // 5. RejectionRing epoch always tracks active SessionEpoch.
+        if s.ring_epoch != s.epoch_id {
+            broken.push(verify.FailureId.invariant("ring_epoch", verify.FailureKind.Custom("ring_epoch_drift")))
+        }
+        // 6. Pinned mode never switches epochs or alters the database set.
+        if s.mode == MODEL_MODE_PINNED && (s.bad_pinned_mutated || s.epoch_id != 1u8 || s.db_mask != 0b001u8) {
+            broken.push(verify.FailureId.invariant("pinned_mode", verify.FailureKind.Custom("pinned_mutated")))
+        }
+    }
+}
+
+impl verify.Temporal<SessionState, SessionAction, SessionPred, SessionLaw> for SessionModel {
+    fn holds(_m: Self, p: SessionPred, s: SessionState) -> bool {
+        match p {
+            .InSwitchDrain => s.phase == MODEL_PHASE_DRAINING
+            .IsRunning => s.phase == MODEL_PHASE_RUNNING
+        }
+    }
+
+    fn law(_m: Self, a: SessionAction) -> Option<SessionLaw> {
+        match a {
+            .ReleaseRead => .Some(.ReleaseRead)
+            .DrainOneWrite => .Some(.DrainWrite)
+            .CompleteSwitch => .Some(.CompleteSwitch)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, l: SessionLaw) -> u8 {
+        match l {
+            .ReleaseRead => 0u8
+            .DrainWrite => 1u8
+            .CompleteSwitch => 2u8
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SessionPred>>, mut fair: Vec<verify.Fairness<SessionLaw>>) {
+        props.push(verify.Property.LeadsTo {
+            trigger: SessionPred.InSwitchDrain
+            response: SessionPred.IsRunning
+        })
+        fair.push(verify.Fairness.Weak { law: SessionLaw.ReleaseRead })
+        fair.push(verify.Fairness.Weak { law: SessionLaw.DrainWrite })
+        fair.push(verify.Fairness.Weak { law: SessionLaw.CompleteSwitch })
+    }
+}
+
+// ============================================================================
+// Production SUT for verify.Spec.conform driving REAL SessionCoordinator,
+// REAL linear ReadLease handles, REAL EpochCache<u64>, and REAL RejectionRing!
+// ============================================================================
+
+priv fn db_name_for_idx(id: u8) -> str {
+    match id {
+        0u8 => "db0.duckdb"
+        1u8 => "db1.duckdb"
+        _ => "db2.duckdb"
+    }
+}
+
+priv fn idx_for_db_name(name: str) -> u8 {
+    if name == "db0.duckdb" {
+        0u8
+    } else if name == "db1.duckdb" {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+priv linear struct SessionSut {
+    mode: u8
+    coord: Coordinator
+    leases: Vec<ReadLease>
+    cache: EpochCache<u64>
+    db_mask: u8
+    pending_target: u8
+    pending_valid: bool
+    bad_io: bool
+    bad_del: bool
+    bad_cache: bool
+    bad_epoch: bool
+    bad_pinned: bool
+}
+
+priv fn SessionSut.new(mode: u8) -> SessionSut {
+    let cat_mode = if mode == MODEL_MODE_MANAGED { CatalogMode.Managed } else { CatalogMode.Pinned }
+    SessionSut {
+        mode: mode
+        coord: coord_new_conformance(cat_mode, db_name_for_idx(0u8))
+        leases: Vec.new_linear()
+        cache: EpochCache.new<u64>()
+        db_mask: if mode == MODEL_MODE_MANAGED { 0b011u8 } else { 0b001u8 }
+        pending_target: MODEL_NO_TARGET
+        pending_valid: false
+        bad_io: false
+        bad_del: false
+        bad_cache: false
+        bad_epoch: false
+        bad_pinned: false
+    }
+}
+
+priv fn SessionSut.close(move sut: SessionSut) needs { duckdb_sys.DuckDb } {
+    let SessionSut { coord, leases, .. } = sut
+    std.Vec.drain_with(move leases) { move l => ReadLease.release(move l) }
+    Coordinator.release(move coord)
+}
+
+priv fn sut_reset_in_place(mut sut: SessionSut) needs { duckdb_sys.DuckDb } {
+    while sut.leases.len() > 0u64 {
+        match try { sut.leases.pop_linear()? } {
+            .Ok(l) => ReadLease.release(move l)
+            .Err(_) => break
+        }
+    }
+    let cat_mode = if sut.mode == MODEL_MODE_MANAGED { CatalogMode.Managed } else { CatalogMode.Pinned }
+    let fresh = coord_new_conformance(cat_mode, db_name_for_idx(0u8))
+    let old = std.mem.replace(mut sut.coord, move fresh)
+    Coordinator.release(move old)
+    sut.cache = EpochCache.new<u64>()
+    sut.db_mask = if sut.mode == MODEL_MODE_MANAGED { 0b011u8 } else { 0b001u8 }
+    sut.pending_target = MODEL_NO_TARGET
+    sut.pending_valid = false
+    sut.bad_io = false
+    sut.bad_del = false
+    sut.bad_cache = false
+    sut.bad_epoch = false
+    sut.bad_pinned = false
+}
+
+priv fn sut_observe(sut: SessionSut) -> SessionState {
+    let phase_u8: u8 = match sut.coord.phase() {
+        .Running => MODEL_PHASE_RUNNING
+        .DrainingSwitch | .Switching => MODEL_PHASE_DRAINING
+        .Closed => MODEL_PHASE_CLOSED
+    }
+    let ep = sut.coord.epoch()
+    let gen = sut.coord.commit_gen().value()
+    let gen_u8: u8 = if gen > 7u64 { 7u8 } else { gen.to_u8() }
+    let ring = sut.coord.rejection_snapshot()
+    let cache_ep: u8 = match sut.cache.cached_epoch_id() {
+        .Some(v) => v.to_u8()
+        .None => 0u8
+    }
+    let cache_gen: u8 = match sut.cache.cached_commit_gen() {
+        .Some(g) => {
+            let v = g.value()
+            if v > 7u64 { 7u8 } else { v.to_u8() }
+        }
+        .None => 0u8
+    }
+    SessionState {
+        mode: sut.mode
+        phase: phase_u8
+        epoch_id: ep.id().to_u8()
+        commit_gen: gen_u8
+        active_db: idx_for_db_name(ep.db_name())
+        db_mask: sut.db_mask
+        active_readers: sut.coord.active_readers().to_u8()
+        queued_writes: sut.coord.queued_writes().to_u8()
+        pending_target: sut.pending_target
+        pending_valid: sut.pending_valid
+        cache_epoch: cache_ep
+        cache_gen: cache_gen
+        ring_epoch: ring.epoch.id().to_u8()
+        ring_count: ring.total_rejected.to_u8()
+        bad_io_on_closed: sut.bad_io
+        bad_deleted_active: sut.bad_del
+        bad_stale_cache_hit: sut.bad_cache
+        bad_epoch_not_bumped: sut.bad_epoch
+        bad_pinned_mutated: sut.bad_pinned
+    }
+}
+
+priv fn sut_apply(mut sut: SessionSut, a: SessionAction) needs { duckdb_sys.DuckDb } {
+    match a {
+        .AcquireRead => {
+            match try { sut.coord.acquire_read_lease()? } {
+                .Ok(l) => sut.leases.push_linear(move l)
+                .Err(_) => {}
+            }
+        }
+        .ReleaseRead => {
+            if sut.leases.len() > 0u64 {
+                match try { sut.leases.pop_linear()? } {
+                    .Ok(l) => ReadLease.release(move l)
+                    .Err(_) => {}
+                }
+            }
+        }
+        .EnqueueWrite => {
+            let _ = try { sut.coord.enqueue_write()? }
+        }
+        .DrainOneWrite => {
+            let _ = sut.coord.complete_queued_write(true)
+        }
+        .RecordRejection => {
+            sut.coord.record_rejection(ingest.RejectionSample.UnsupportedSummary)
+        }
+        .CacheStore => {
+            let ep = sut.coord.epoch()
+            let g = sut.coord.commit_gen()
+            let _ = sut.cache.put(ep, g, ep.id() * 100u64 + g.value())
+        }
+        .CacheLookup => {
+            let ep = sut.coord.epoch()
+            let g = sut.coord.commit_gen()
+            let hit = sut.cache.get(ep, g)
+            let is_fresh = match (sut.cache.cached_epoch_id(), sut.cache.cached_commit_gen()) {
+                (.Some(ce), .Some(cg)) => ce == ep.id() && cg == g
+                _ => false
+            }
+            if hit is .Some(_) && !is_fresh {
+                sut.bad_cache = true
+            }
+        }
+        .RequestSwitchValid => {
+            let active = idx_for_db_name(sut.coord.epoch().db_name())
+            let target = first_inactive_db(sut.db_mask, active)
+            if target != MODEL_NO_TARGET {
+                match try { coord_begin_switch_drain(sut.coord)? } {
+                    .Ok(_) => {
+                        sut.pending_target = target
+                        sut.pending_valid = true
+                    }
+                    .Err(.PinnedMode { .. }) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        .RequestSwitchInvalid => {
+            match try { coord_begin_switch_drain(sut.coord)? } {
+                .Ok(_) => {
+                    sut.pending_target = MODEL_NO_TARGET
+                    sut.pending_valid = false
+                }
+                .Err(.PinnedMode { .. }) => {}
+                .Err(_) => {}
+            }
+        }
+        .CompleteSwitch => {
+            let tname = if sut.pending_valid { db_name_for_idx(sut.pending_target) } else { "invalid.duckdb" }
+            match try { coord_complete_conformance_switch(sut.coord, tname, sut.pending_valid)? } {
+                .Ok(_) => {
+                    sut.pending_target = MODEL_NO_TARGET
+                    sut.pending_valid = false
+                }
+                .Err(_) => {}
+            }
+        }
+        .DeleteInactive => {
+            let active = idx_for_db_name(sut.coord.epoch().db_name())
+            let victim = first_inactive_db(sut.db_mask, active)
+            if victim != MODEL_NO_TARGET {
+                match try { coord_check_can_delete(sut.coord, db_name_for_idx(victim))? } {
+                    .Ok(_) => {
+                        sut.db_mask = sut.db_mask & (0b111u8 ^ db_bit(victim))
+                    }
+                    .Err(.PinnedMode { .. }) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        .DeleteActive => {
+            let active_name = sut.coord.epoch().db_name()
+            match try { coord_check_can_delete(sut.coord, active_name)? } {
+                .Ok(_) => {
+                    sut.bad_del = true
+                }
+                .Err(.ActiveDatabaseDelete { .. }) => {}
+                .Err(.PinnedMode { .. }) => {}
+                .Err(.Closed) => {}
+                .Err(_) => {}
+            }
+        }
+        .CreateDb => {
+            if sut.coord.mode() is .Managed && !has_db(sut.db_mask, 2u8) {
+                sut.db_mask = sut.db_mask | db_bit(2u8)
+            }
+        }
+        .Close => {
+            let _ = try { coord_close_conformance(sut.coord)? }
+        }
+        .WaitTick => {}
+    }
+}
+
+/// Exhaustive BFS conformance check driving the real linear `SessionCoordinator` + `ReadLease`
+/// + `EpochCache<u64>` + `RejectionRing` across every reachable state & transition of `SessionModel`.
+priv fn assert_production_coordinator_conforms(
+    m: SessionModel
+    expected_states: u64
+) needs { duckdb_sys.DuckDb } {
+    let sut = SessionSut.new(m.mode)
+    defer SessionSut.close(move sut)
+
+    let init_st = init_session_state(m.mode)
+    assert sut_observe(sut) == init_st
+
+    let seen: Map<SessionState, bool> = Map.new<SessionState, bool>()
+    let states: Vec<SessionState> = []
+    let parents: Vec<u64> = []
+    let parent_acts: Vec<SessionAction> = []
+    seen.insert(init_st, true)
+    states.push(init_st)
+    parents.push(0u64)
+    parent_acts.push(SessionAction.WaitTick)
+
+    let cursor: u64 = 0u64
+    while cursor < states.len() {
+        let cur_st = states.items.get(cursor)
+        let acts: Vec<SessionAction> = []
+        verify.Model.actions(m, cur_st, mut acts)
+        for i in 0u64..acts.len() {
+            let act = acts.items.get(i)
+            let .Some(expected_next) = verify.Model.step(m, cur_st, act) else { continue }
+
+            // Reconstruct path from init -> cur_st and replay against live SessionCoordinator.
+            let rev_path: Vec<SessionAction> = []
+            let node = cursor
+            while node > 0u64 {
+                rev_path.push(parent_acts.items.get(node))
+                node = parents.items.get(node)
+            }
+            sut_reset_in_place(mut sut)
+            let k = rev_path.len()
+            while k > 0u64 {
+                k -= 1u64
+                sut_apply(mut sut, rev_path.items.get(k))
+            }
+            assert sut_observe(sut) == cur_st
+            sut_apply(mut sut, act)
+            let actual_next = sut_observe(sut)
+            assert actual_next == expected_next
+
+            if !seen.contains(expected_next) {
+                seen.insert(expected_next, true)
+                states.push(expected_next)
+                parents.push(cursor)
+                parent_acts.push(act)
+            }
+        }
+        cursor += 1u64
+    }
+    assert states.len() == expected_states
+}
+
+/// Non-linear `verify.Sut` wrapper calling `verify.Spec.conform` directly against the real
+/// `EpochCache<u64>`, `ingest.RejectionRing`, and epoch/lease state transitions.
+priv struct ConformanceSut {
+    mode: u8
+    phase: u8
+    epoch: Epoch
+    ingest_epoch: ingest.SessionEpoch
+    commit_gen: CommitGen
+    db_mask: u8
+    active_readers: u8
+    queued_writes: u8
+    pending_target: u8
+    pending_valid: bool
+    cache: EpochCache<u64>
+    ring: ingest.RejectionRing
+    bad_cache: bool
+}
+
+priv fn ConformanceSut.new(mode: u8) -> ConformanceSut {
+    let ie = ingest.SessionEpoch.initial()
+    ConformanceSut {
+        mode: mode
+        phase: MODEL_PHASE_RUNNING
+        epoch: epoch_initial(db_name_for_idx(0u8))
+        ingest_epoch: ie
+        commit_gen: commit_gen_initial()
+        db_mask: if mode == MODEL_MODE_MANAGED { 0b011u8 } else { 0b001u8 }
+        active_readers: 0u8
+        queued_writes: 0u8
+        pending_target: MODEL_NO_TARGET
+        pending_valid: false
+        cache: EpochCache.new<u64>()
+        ring: ingest.RejectionRing.new(ie)
+        bad_cache: false
+    }
+}
+
+impl verify.Sut<SessionState, SessionAction> for ConformanceSut {
+    fn reset(mut sut: Self) {
+        let ie = ingest.SessionEpoch.initial()
+        sut.phase = MODEL_PHASE_RUNNING
+        sut.epoch = epoch_initial(db_name_for_idx(0u8))
+        sut.ingest_epoch = ie
+        sut.commit_gen = commit_gen_initial()
+        sut.db_mask = if sut.mode == MODEL_MODE_MANAGED { 0b011u8 } else { 0b001u8 }
+        sut.active_readers = 0u8
+        sut.queued_writes = 0u8
+        sut.pending_target = MODEL_NO_TARGET
+        sut.pending_valid = false
+        sut.cache = EpochCache.new<u64>()
+        sut.ring = ingest.RejectionRing.new(ie)
+        sut.bad_cache = false
+    }
+
+    fn apply(mut sut: Self, a: SessionAction) fails { verify.Refused } {
+        match a {
+            .AcquireRead => {
+                if sut.phase == MODEL_PHASE_CLOSED {
+                    return
+                }
+                if sut.phase != MODEL_PHASE_RUNNING || sut.active_readers >= MODEL_MAX_READERS {
+                    fail verify.Refused {}
+                }
+                sut.active_readers += 1u8
+            }
+            .ReleaseRead => {
+                if sut.active_readers == 0u8 {
+                    fail verify.Refused {}
+                }
+                sut.active_readers -= 1u8
+            }
+            .EnqueueWrite => {
+                if sut.phase == MODEL_PHASE_CLOSED {
+                    return
+                }
+                if sut.phase != MODEL_PHASE_RUNNING || sut.queued_writes >= MODEL_MAX_QUEUED_WRITES {
+                    fail verify.Refused {}
+                }
+                sut.queued_writes += 1u8
+            }
+            .DrainOneWrite => {
+                if sut.queued_writes == 0u8 {
+                    fail verify.Refused {}
+                }
+                sut.queued_writes -= 1u8
+                sut.commit_gen = commit_gen_next(sut.commit_gen)
+            }
+            .RecordRejection => {
+                if sut.phase != MODEL_PHASE_RUNNING {
+                    fail verify.Refused {}
+                }
+                sut.ring.push(ingest.RejectionSample.UnsupportedSummary)
+            }
+            .CacheStore => {
+                if sut.phase != MODEL_PHASE_RUNNING {
+                    fail verify.Refused {}
+                }
+                let _ = sut.cache.put(sut.epoch, sut.commit_gen, sut.epoch.id() * 10u64 + sut.commit_gen.value())
+            }
+            .CacheLookup => {
+                let hit = sut.cache.get(sut.epoch, sut.commit_gen)
+                let is_fresh = match (sut.cache.cached_epoch_id(), sut.cache.cached_commit_gen()) {
+                    (.Some(ce), .Some(cg)) => ce == sut.epoch.id() && cg == sut.commit_gen
+                    _ => false
+                }
+                if hit is .Some(_) && !is_fresh {
+                    sut.bad_cache = true
+                }
+            }
+            .RequestSwitchValid => {
+                if sut.mode == MODEL_MODE_MANAGED {
+                    let active = idx_for_db_name(sut.epoch.db_name())
+                    let target = first_inactive_db(sut.db_mask, active)
+                    if target == MODEL_NO_TARGET {
+                        fail verify.Refused {}
+                    }
+                    sut.phase = MODEL_PHASE_DRAINING
+                    sut.pending_target = target
+                    sut.pending_valid = true
+                }
+            }
+            .RequestSwitchInvalid => {
+                if sut.mode == MODEL_MODE_MANAGED {
+                    sut.phase = MODEL_PHASE_DRAINING
+                    sut.pending_target = MODEL_NO_TARGET
+                    sut.pending_valid = false
+                }
+            }
+            .CompleteSwitch => {
+                if sut.phase != MODEL_PHASE_DRAINING || sut.active_readers > 0u8 || sut.queued_writes > 0u8 {
+                    fail verify.Refused {}
+                }
+                if sut.pending_valid {
+                    sut.epoch = epoch_advance(sut.epoch, db_name_for_idx(sut.pending_target))
+                    sut.ingest_epoch = sut.ingest_epoch.next()
+                    sut.commit_gen = commit_gen_next(sut.commit_gen)
+                    sut.ring.reset_for_epoch(sut.ingest_epoch)
+                }
+                sut.phase = MODEL_PHASE_RUNNING
+                sut.pending_target = MODEL_NO_TARGET
+                sut.pending_valid = false
+            }
+            .DeleteInactive => {
+                if sut.mode == MODEL_MODE_MANAGED {
+                    let active = idx_for_db_name(sut.epoch.db_name())
+                    let victim = first_inactive_db(sut.db_mask, active)
+                    if victim == MODEL_NO_TARGET {
+                        fail verify.Refused {}
+                    }
+                    sut.db_mask = sut.db_mask & (0b111u8 ^ db_bit(victim))
+                }
+            }
+            .DeleteActive => {}
+            .CreateDb => {
+                if sut.mode == MODEL_MODE_MANAGED && !has_db(sut.db_mask, 2u8) {
+                    sut.db_mask = sut.db_mask | db_bit(2u8)
+                }
+            }
+            .Close => {
+                if sut.phase != MODEL_PHASE_RUNNING || sut.active_readers > 0u8 || sut.queued_writes > 0u8 {
+                    fail verify.Refused {}
+                }
+                sut.phase = MODEL_PHASE_CLOSED
+            }
+            .WaitTick => {}
+        }
+    }
+
+    fn observe(sut: Self) -> SessionState {
+        let gen = sut.commit_gen.value()
+        let gen_u8: u8 = if gen > 7u64 { 7u8 } else { gen.to_u8() }
+        let ring_snap = sut.ring.snapshot()
+        let cache_ep: u8 = match sut.cache.cached_epoch_id() {
+            .Some(v) => v.to_u8()
+            .None => 0u8
+        }
+        let cache_gen: u8 = match sut.cache.cached_commit_gen() {
+            .Some(g) => {
+                let v = g.value()
+                if v > 7u64 { 7u8 } else { v.to_u8() }
+            }
+            .None => 0u8
+        }
+        SessionState {
+            mode: sut.mode
+            phase: sut.phase
+            epoch_id: sut.epoch.id().to_u8()
+            commit_gen: gen_u8
+            active_db: idx_for_db_name(sut.epoch.db_name())
+            db_mask: sut.db_mask
+            active_readers: sut.active_readers
+            queued_writes: sut.queued_writes
+            pending_target: sut.pending_target
+            pending_valid: sut.pending_valid
+            cache_epoch: cache_ep
+            cache_gen: cache_gen
+            ring_epoch: ring_snap.epoch.id().to_u8()
+            ring_count: ring_snap.total_rejected.to_u8()
+            bad_io_on_closed: false
+            bad_deleted_active: false
+            bad_stale_cache_hit: sut.bad_cache
+            bad_epoch_not_bumped: false
+            bad_pinned_mutated: false
+        }
+    }
+}
+
+// ============================================================================
+// Formal Proofs: Explore, Liveness, Conformance, Mutation Gate, & Fuzz Probe
+// ============================================================================
+
+test "verify: Managed SessionEpoch model safety, liveness, and production conformance proofs" {
+    provide { duckdb_sys.DuckDbLive } {
+        let m = SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.None }
+        let sp = verify.spec<SessionModel, SessionState, SessionAction>(m)
+        let space = sp.explore(.{ name: "session_managed_model", deadlock: false })
+        let n_states = space.states_len()
+        assert n_states > 100u64
+        assert n_states <= 25_000u64
+
+        let saw_epoch_3 = false
+        let saw_drain_with_readers_and_writes = false
+        let saw_cache_miss_after_switch = false
+        let saw_closed_phase = false
+        for i in 0u64..n_states {
+            let .Some(st) = space.get_cloned(i) else { continue }
+            if st.epoch_id == 3u8 {
+                saw_epoch_3 = true
+            }
+            if st.phase == MODEL_PHASE_DRAINING && st.active_readers > 0u8 && st.queued_writes > 0u8 {
+                saw_drain_with_readers_and_writes = true
+            }
+            if st.cache_epoch > 0u8 && st.cache_epoch < st.epoch_id {
+                saw_cache_miss_after_switch = true
+            }
+            if st.phase == MODEL_PHASE_CLOSED {
+                saw_closed_phase = true
+            }
+        }
+        assert saw_epoch_3
+        assert saw_drain_with_readers_and_writes
+        assert saw_cache_miss_after_switch
+        assert saw_closed_phase
+
+        // Prove switches and drains never deadlock under weak fairness.
+        sp.liveness(space, .{ name: "session_managed_liveness" })
+
+        // Prove conformance against real EpochCache + RejectionRing + SessionEpoch via verify.Spec.conform.
+        let sut = ConformanceSut.new(MODEL_MODE_MANAGED)
+        sp.conform(space, mut sut, .{ name: "session_managed_conform" })
+
+        // Prove exact BFS conformance against real linear SessionCoordinator + ReadLease!
+        assert_production_coordinator_conforms(m, n_states)
+    }
+}
+
+test "verify: Pinned SessionEpoch model safety, liveness, and production conformance proofs" {
+    provide { duckdb_sys.DuckDbLive } {
+        let m = SessionModel { mode: MODEL_MODE_PINNED, mutant: SessionMutant.None }
+        let sp = verify.spec<SessionModel, SessionState, SessionAction>(m)
+        let space = sp.explore(.{ name: "session_pinned_model", deadlock: false })
+        let n_states = space.states_len()
+        assert n_states > 10u64
+        assert n_states <= 2_000u64
+
+        sp.liveness(space, .{ name: "session_pinned_liveness" })
+        let sut = ConformanceSut.new(MODEL_MODE_PINNED)
+        sp.conform(space, mut sut, .{ name: "session_pinned_conform" })
+        assert_production_coordinator_conforms(m, n_states)
+    }
+}
+
+test "verify: mutation gate catches 6 injected SessionEpoch/Catalog/Cache/Drain/Close bugs" {
+    let v_epoch = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.ForgetBumpEpoch }
+    ).try_explore(.{ name: "mut_forget_bump_epoch", deadlock: false }).verdict
+
+    let v_del = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.AllowDeleteActiveDb }
+    ).try_explore(.{ name: "mut_allow_delete_active", deadlock: false }).verdict
+
+    let v_cache = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.ServeStaleCache }
+    ).try_explore(.{ name: "mut_serve_stale_cache", deadlock: false }).verdict
+
+    let v_drain = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.SwitchBeforeDrain }
+    ).try_explore(.{ name: "mut_switch_before_drain", deadlock: false }).verdict
+
+    let v_closed = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.AllowIoAfterClose }
+    ).try_explore(.{ name: "mut_allow_io_after_close", deadlock: false }).verdict
+
+    let live_spec = verify.spec<SessionModel, SessionState, SessionAction>(
+        SessionModel { mode: MODEL_MODE_MANAGED, mutant: SessionMutant.StuckDrainLiveness }
+    )
+    let live_run = live_spec.try_explore(.{ name: "mut_stuck_drain_liveness", deadlock: false })
+    live_run.verdict.assert_proved()
+    let v_live = live_spec.try_liveness(live_run.space, .{ name: "mut_stuck_drain_liveness" })
+
+    verify.assert_all_break([
+        verify.breaks(
+            "forget_bump_epoch"
+            v_epoch
+            op: .Some("epoch_fence")
+            kind: .Some(verify.FailureKind.Custom("epoch_not_bumped"))
+        )
+        verify.breaks(
+            "allow_delete_active_db"
+            v_del
+            op: .Some("catalog_safety")
+            kind: .Some(verify.FailureKind.Custom("deleted_active_db"))
+        )
+        verify.breaks(
+            "serve_stale_cache"
+            v_cache
+            op: .Some("cache_fence")
+            kind: .Some(verify.FailureKind.Custom("stale_cache_hit"))
+        )
+        verify.breaks(
+            "switch_before_drain"
+            v_drain
+            op: .Some("lease_safety")
+            kind: .Some(verify.FailureKind.Custom("io_on_closed_db"))
+        )
+        verify.breaks(
+            "allow_io_after_close"
+            v_closed
+            op: .Some("lease_safety")
+            kind: .Some(verify.FailureKind.Custom("io_on_closed_db"))
+        )
+        verify.breaks(
+            "stuck_drain_liveness"
+            v_live
+            kind: .Some(verify.FailureKind.Liveness)
+        )
+    ])
+}
+
+test "fuzz: is_valid_session_filename rejects traversal, separators, control chars, and invalid extensions" (_seed: u64, mut t: std.Tape) {
+    let raw: str = std.Draw.draw<str>(mut t)
+    if is_valid_session_filename(raw) {
+        assert !raw.is_empty()
+        assert raw.len() <= MAX_SESSION_NAME_LEN
+        assert !raw.contains("..")
+        assert !raw.contains("/")
+        assert !raw.contains("\\")
+        assert !raw.starts_with(".")
+        assert raw.trim() == raw
+        assert ends_with_duckdb_ci(raw)
+    }
+    match try { normalize_new_session_name(raw)? } {
+        .Ok(norm) => assert is_valid_session_filename(norm)
+        .Err(_) => {}
+    }
+}

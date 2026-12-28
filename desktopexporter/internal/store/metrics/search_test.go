@@ -41,7 +41,7 @@ func TestSearchMetricSummariesNullableTimeRangesExecute(t *testing.T) {
 		dp.SetIntValue(timestamp)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	start, end := uint64(200), uint64(200)
@@ -77,7 +77,7 @@ func TestSearchMetricSummariesLimit(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	}))
 
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -124,7 +124,7 @@ func TestSearchMetricSummariesSortBeforeLimit(t *testing.T) {
 		}
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	limit := int64(1)
@@ -175,7 +175,7 @@ func TestSearchMetricSummariesExcludesOutOfWindowBeforeLimitAndComputesCardinali
 	dp2.Attributes().PutStr("series", "active")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, data)
+		return ingestMetrics(t, ctx, conn, data)
 	}))
 
 	criteria := map[string]any{
@@ -220,7 +220,7 @@ func TestMetricSuite(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	})
 	assert.NoError(t, err, "ingest test metrics")
 
@@ -600,7 +600,7 @@ func TestSearchSummaries_CardFields(t *testing.T) {
 		dp2.Attributes().PutStr("host", "a")
 
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			return ingestMetrics(t, ctx, conn, md)
 		}))
 
 		summary := findSummary(t, searchSummariesAll(t, s, ctx), "gauge_card_test")
@@ -623,7 +623,7 @@ func TestSearchSummaries_CardFields(t *testing.T) {
 				count: 6, sum: 7.0, min: 0.5, max: 2.5},
 		})
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, md)
+			return ingestMetrics(t, ctx, conn, md)
 		}))
 
 		summary := findSummary(t, searchSummariesAll(t, s, ctx), "hist_card_test")
@@ -640,7 +640,7 @@ func TestMetricSearch_DatapointAndExemplarLabels(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	}))
 
 	search := func(t *testing.T, scope, name, op, value string) []map[string]any {
@@ -778,10 +778,10 @@ func TestSearchSummariesByMetricMetadata(t *testing.T) {
 		timestamp: base, value: 1, attrs: map[string]string{"r": "/y"},
 	}})
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		if err := metrics.Ingest(ctx, conn, md); err != nil {
+		if err := ingestMetrics(t, ctx, conn, md); err != nil {
 			return err
 		}
-		return metrics.Ingest(ctx, conn, plain)
+		return ingestMetrics(t, ctx, conn, plain)
 	}))
 	end := time.Now().UnixNano() + int64(time.Hour)
 
@@ -836,7 +836,7 @@ func TestMetricTypeMembershipExecution(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, createTestMetricsPdata())
+		return ingestMetrics(t, ctx, conn, createTestMetricsPdata())
 	}))
 
 	count := func(operator, value string) int {
@@ -879,7 +879,7 @@ func TestNestedComparisonPayloadLoadsOnlyOnDemand(t *testing.T) {
 			value.PutInt("tail", int64(i)+9007199254740992)
 			p.Attributes().PutStr("unrelated", "do not ship this attribute")
 		}
-		require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 		id := findMetricRef(t, s, ctx, "nested-only")
 		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 			return metrics.GetMetricView(ctx, db, id, store.BoundedTimeRange(0, maxNano), 0, nil, nil, 0, 0, 0, nil, "", []string{}, 0)
@@ -978,7 +978,7 @@ func TestSeriesLabelProjectionPreservesTypedDistinctionsAndReceivedContext(t *te
 		p.Attributes().PutEmptyMap("common").PutEmptySlice("nested").AppendEmpty().SetStr("retained")
 		fixture(p.Attributes())
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 	metricID := findMetricRef(t, s, ctx, "labels.typed")
 	for _, shipping := range [][]string{nil, {}} {
 		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -1071,7 +1071,7 @@ func TestMetricSeriesOrderClampsBeforeSorting(t *testing.T) {
 		p.SetIntValue(1)
 		p.Attributes().PutStr("key", name)
 	}
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 	id := findMetricRef(t, s, ctx, "order")
 	refs := map[string]string{}
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -1161,7 +1161,7 @@ func TestMetricSeriesOrderExactValuesAndNumbersFirst(t *testing.T) {
 	missing.SetTimestamp(pcommon.Timestamp(math.MaxUint64))
 	missing.SetIntValue(1)
 	missing.Attributes().PutStr("fixture", "missing")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 	var id string
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		return db.QueryRowContext(ctx, `select id::varchar from metrics where name='order.typed'`).Scan(&id)
@@ -1274,7 +1274,7 @@ func TestMetricDatapointAndServiceIdentityCatalogueQueries(t *testing.T) {
 			makeMetric("frontend", "staging", "m.arr", []any{"x", "y"}, false),
 			makeMetric("backend", "", "m.missing", nil, false),
 		} {
-			if err := metrics.Ingest(ctx, conn, batch); err != nil {
+			if err := ingestMetrics(t, ctx, conn, batch); err != nil {
 				return err
 			}
 		}
@@ -1350,7 +1350,7 @@ func TestMetricSearchMatchesOlderRecordResourceSchemaURL(t *testing.T) {
 		dp.SetTimestamp(pcommon.Timestamp(base.Add(offset).UnixNano()))
 		dp.SetIntValue(1)
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, m)
+			return ingestMetrics(t, ctx, conn, m)
 		}))
 	}
 
@@ -1447,7 +1447,7 @@ func TestSearchMetricsHardeningLikeRegexpBooleanAndNegativeZeroLastValue(t *test
 	dpWild.SetDoubleValue(2.0)
 	dpWild.Attributes().PutBool("flag", false)
 
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return ingestMetrics(t, ctx, conn, data) }))
 
 	run := func(query *search.QueryNode) ([]map[string]any, error) {
 		var rows []map[string]any
@@ -1537,7 +1537,7 @@ func TestSearchMetricSummariesLastValueTieBreakAndNullTimestamp(t *testing.T) {
 	dpOnlyNull.SetDoubleValue(77.0)
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, md)
+		return ingestMetrics(t, ctx, conn, md)
 	}))
 
 	// Assign explicit UUIDs so insertion order and d.id tie-break order differ,

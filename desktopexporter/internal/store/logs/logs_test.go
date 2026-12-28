@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -143,7 +144,8 @@ func TestSearchLogSummariesNullableTimeRangesExecute(t *testing.T) {
 		record.Body().SetStr(fmt.Sprintf("log-%d", timestamp))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 
 	start, end := uint64(200), uint64(200)
@@ -178,7 +180,8 @@ func TestSearchLogSummariesLimit(t *testing.T) {
 	s, ctx := storetest.New(t)
 	baseTime := time.Now().UnixNano()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createTestLogsPdata(baseTime))
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, createTestLogsPdata(baseTime)))
+		return ingestErr
 	}))
 
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -316,7 +319,8 @@ func TestLogOrdering(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	ldata := createTestLogsPdata(baseTime)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -354,7 +358,8 @@ func TestLogSpanIDsRoundTripAndEmptyIsNull(t *testing.T) {
 		rec.Body().SetStr(tc.body)
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, data)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
 	}))
 
 	for _, tc := range []struct{ body, spanID string }{
@@ -389,7 +394,8 @@ func TestEmptyLogs(t *testing.T) {
 	s, ctx := storetest.New(t)
 
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, plog.NewLogs())
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, plog.NewLogs()))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -405,7 +411,8 @@ func TestClearLogs(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	ldata := createTestLogsPdata(baseTime)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -440,7 +447,8 @@ func TestLogSuite(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	ldata := createTestLogsPdata(baseTime)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err, "failed to ingest test logs")
 
@@ -591,7 +599,8 @@ func TestGetLogAttributeDefinitions(t *testing.T) {
 
 	baseTime := time.Now().UnixNano()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createTestLogsPdata(baseTime))
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, createTestLogsPdata(baseTime)))
+		return ingestErr
 	}))
 
 	attributes := getLogAttributeDefs(t, s, ctx)
@@ -631,7 +640,8 @@ func TestGetLogAttributeDefinitions(t *testing.T) {
 	// used -- including a scope-scoped one, so all three scopes are covered.
 	laterTime := baseTime + int64(2*time.Hour)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createTestLogsPdataN(laterTime, 1))
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, createTestLogsPdataN(laterTime, 1)))
+		return ingestErr
 	}))
 
 	names := map[string]string{}
@@ -652,7 +662,8 @@ func TestDeleteLogsByRefs(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	ldata := createTestLogsPdata(baseTime)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -690,7 +701,8 @@ func TestIngestLogs_LargeBatchStaysConsistent(t *testing.T) {
 	const batchSize = 501
 	ldata := createTestLogsPdataN(baseTime, batchSize)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -733,7 +745,7 @@ func TestIngest_CanceledContext(t *testing.T) {
 	var rejected ingest.Rejected
 	err := s.WithConn(func(conn driver.Conn) error {
 		var err error
-		rejected, err = logs.IngestReport(ctx, conn, createTestLogsPdataN(time.Now().UnixNano(), 1))
+		rejected, err = logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, createTestLogsPdataN(time.Now().UnixNano(), 1)))
 		return err
 	})
 	require.ErrorIs(t, err, context.Canceled)
@@ -745,7 +757,7 @@ func TestIngest_CanceledDuringIngest(t *testing.T) {
 	s, _ := storetest.New(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ldata := createTestLogsPdataN(time.Now().UnixNano(), 100)
+	ldata := redactiontest.SealLogs(t, createTestLogsPdataN(time.Now().UnixNano(), 100))
 
 	var rejected ingest.Rejected
 	errCh := make(chan error, 1)
@@ -771,7 +783,8 @@ func TestSearchLogSummaries(t *testing.T) {
 	baseTime := time.Now().UnixNano()
 	ldata := createTestLogsPdata(baseTime)
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ldata)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ldata))
+		return ingestErr
 	})
 	assert.NoError(t, err)
 
@@ -1252,7 +1265,8 @@ func TestLogs_ServiceNameDenormStaysConsistent(t *testing.T) {
 
 	baseTime := time.Now().UnixNano()
 	err := s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, createTestLogsPdata(baseTime))
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, createTestLogsPdata(baseTime)))
+		return ingestErr
 	})
 	require.NoError(t, err)
 

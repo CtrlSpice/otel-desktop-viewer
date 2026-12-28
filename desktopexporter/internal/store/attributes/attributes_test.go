@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -49,7 +50,8 @@ func setup(t *testing.T) (*store.Store, context.Context) {
 		sp.Attributes().PutInt("http.status_code", int64(200+i))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, td)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, td))
+		return ingestErr
 	}))
 
 	// A log from the same service, so a cross-signal match is possible.
@@ -62,7 +64,8 @@ func setup(t *testing.T) (*store.Store, context.Context) {
 	lr.Body().SetStr("done")
 	lr.Attributes().PutStr("log.origin", "checkout-handler")
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, ld)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, ld))
+		return ingestErr
 	}))
 
 	return s, ctx

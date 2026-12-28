@@ -1,0 +1,756 @@
+namespace duckdb_sys
+
+test "opens in-memory v2 database and checks static extensions" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let ver = conn.query_str("select version()")?
+        assert ver is .Some(_)
+        if ver is .Some(v) {
+            assert v.starts_with("v2.")
+        }
+
+        // json extension
+        let j = conn.query_str("select json_extract_string('{\"k\":\"ok\"}', '$.k')")?
+        assert j == .Some("ok")
+
+        // parquet extension
+        let pq = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'parquet' and loaded")?
+        assert pq == .Some(1)
+
+        // icu extension
+        let icu = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'icu' and loaded")?
+        assert icu == .Some(1)
+
+        // built-in VARIANT decoding from raw bytes
+        let empty_obj = conn.query_str("select to_json(variant_bytes_to_variant('\\x01\\x00\\x00\\x02\\x00\\x00'::blob))")?
+        assert empty_obj == .Some("{}")
+    }
+}
+
+test "prepared statement binds blob into variant_bytes_to_variant and scalars" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let stmt = conn.prepare("select to_json(variant_bytes_to_variant(?)), ?, ?, ?, ?, ?")?
+        defer Statement.destroy(move stmt)
+
+        let raw_variant: [u8] = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        stmt.bind_blob(1, raw_variant)?
+        stmt.bind_bool(2, true)?
+        stmt.bind_i32(3, -42)?
+        stmt.bind_u64(4, 9000000000000u64)?
+        stmt.bind_f64(5, 3.5)?
+        stmt.bind_str(6, "hello")?
+
+        let res = stmt.query()?
+        defer ResultSet.destroy(move res)
+        assert res.row_count() == 1
+        assert res.col_count() == 6
+        assert res.get_str(0, 0)? == "{}"
+        assert res.get_bool(1, 0)
+        assert res.get_i64(2, 0) == -42
+        assert res.get_u64(3, 0) == 9000000000000u64
+        assert res.get_f64(4, 0) == 3.5
+        assert res.get_str(5, 0)? == "hello"
+    }
+}
+
+test "appender_create_query inserts variant blob, lists, and uuid" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table items (id uuid, payload variant, tags ubigint[], scores double[], label varchar)")?
+
+        let app = conn.appender_create_query(
+            "insert into items select id::uuid, variant_bytes_to_variant(payload), tags, scores, label from appended_data"
+            [.Varchar, .Blob, .ListUBigInt, .ListDouble, .Varchar]
+            "appended_data"
+            ["id", "payload", "tags", "scores", "label"]
+        )?
+
+        let uuid_str = "550e8400-e29b-41d4-a716-446655440000"
+        let raw_variant: [u8] = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        let tags: [u64] = [10u64, 20u64, 30u64]
+        let scores: [f64] = [1.5, 2.25]
+
+        let fill = try {
+            app.begin_row()?
+            app.append_str(uuid_str)?
+            app.append_blob(raw_variant)?
+            app.append_u64_list(tags)?
+            app.append_f64_list(scores)?
+            app.append_str("first")?
+            app.end_row()?
+
+            app.begin_row()?
+            app.append_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8")?
+            app.append_null()?
+            app.append_u64_list([])?
+            app.append_f64_list([])?
+            app.append_null()?
+            app.end_row()?
+        }
+        match fill {
+            .Err(e) => {
+                Appender.close_quiet(move app)
+                fail e
+            }
+            .Ok(_) => Appender.close(move app)?
+        }
+
+        let rs = conn.query("select id, to_json(payload), tags, scores, label from items order by id")?
+        defer ResultSet.destroy(move rs)
+        assert rs.row_count() == 2
+        assert rs.get_str(0, 0)? == uuid_str
+        assert rs.get_str(1, 0)? == "{}"
+        assert rs.get_str(2, 0)? == "[10, 20, 30]"
+        assert rs.get_str(3, 0)? == "[1.5, 2.25]"
+        assert rs.get_str(4, 0)? == "first"
+
+        assert rs.get_str(0, 1)? == "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        assert rs.is_null(1, 1)
+        assert rs.get_str(2, 1)? == "[]"
+        assert rs.get_str(3, 1)? == "[]"
+        assert rs.is_null(4, 1)
+    }
+}
+
+test "error messages propagate and table appender works" {
+    provide { DuckDbLive } {
+        let db = Database.open("")?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let bad = try { conn.exec("select * from nonexistent_table_xyz")? }
+        match bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("nonexistent_table_xyz")
+        }
+
+        conn.exec("create table kv (k uinteger, v varchar)")?
+        let app = conn.appender_create("", "kv")?
+        let fill = try {
+            app.begin_row()?
+            app.append_u32(7u32)?
+            app.append_str("seven")?
+            app.end_row()?
+            app.flush()?
+        }
+        match fill {
+            .Err(e) => {
+                Appender.close_quiet(move app)
+                fail e
+            }
+            .Ok(_) => Appender.close(move app)?
+        }
+
+        assert conn.query_u64("select k from kv")? == .Some(7u64)
+        assert conn.query_str("select v from kv")? == .Some("seven")
+    }
+}
+
+test "formats negative HUGEINT and DECIMAL values accurately" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let neg_huge = conn.query_str("select (-170141183460469231731687303715884105727)::hugeint")?
+        assert neg_huge == .Some("-170141183460469231731687303715884105727")
+
+        let neg_dec = conn.query_str("select (-123456789012345678901234567890.123456)::decimal(38, 6)")?
+        assert neg_dec == .Some("-123456789012345678901234567890.123456")
+
+        let neg_one = conn.query_str("select (-1)::hugeint")?
+        assert neg_one == .Some("-1")
+
+        let neg_small_dec = conn.query_str("select (-0.0042)::decimal(20, 4)")?
+        assert neg_small_dec == .Some("-0.0042")
+    }
+}
+
+test "appender_create_query rejects mismatched, excess, comma, and NUL col_names" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table t2 (a bigint, b varchar)")?
+
+        let too_many = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", "b", "c"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match too_many {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let too_few = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match too_few {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let with_comma = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", "b,c"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match with_comma {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains(",")
+        }
+
+        let zero_types_with_name = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select 1, 'x'"
+                []
+                "appended_data"
+                ["a"]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match zero_types_with_name {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("col_names")
+        }
+
+        let nul_name = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+        let with_nul = try {
+            let app = conn.appender_create_query(
+                "insert into t2 select a, b from appended_data"
+                [.Int64, .Varchar]
+                "appended_data"
+                ["a", nul_name]
+            )?
+            Appender.close_quiet(move app)
+        }
+        match with_nul {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("NUL")
+        }
+    }
+}
+
+test "C list appenders reject oversized list counts cleanly without leaking or crashing" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table list_cap (u ubigint[], f double[])")?
+
+        let over_u: Vec<u64> = Vec.filled<u64>(16_385u64, 1u64)
+        let app1 = conn.appender_create("main", "list_cap")?
+        let r1 = try {
+            app1.begin_row()?
+            app1.append_u64_list(over_u.view_of())?
+        }
+        Appender.close_quiet(move app1)
+        assert r1 is .Err(_)
+
+        let over_f: Vec<f64> = Vec.filled<f64>(16_385u64, 1.5)
+        let app2 = conn.appender_create("main", "list_cap")?
+        let r2 = try {
+            app2.begin_row()?
+            app2.append_u64_list([1u64, 2u64])?
+            app2.append_f64_list(over_f.view_of())?
+        }
+        Appender.close_quiet(move app2)
+        assert r2 is .Err(_)
+    }
+}
+
+test "vectorized otel_token_mask handles inline/heap strings, NULLs, variadic structs, and parallel workers" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        let spec = "[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]"
+        let stmt = conn.prepare("select otel_token_mask(?, 'alpha root')")?
+        defer Statement.destroy(move stmt)
+        stmt.bind_str(1, spec)?
+        let r0 = stmt.query()?
+        defer ResultSet.destroy(move r0)
+        assert r0.get_u64(0, 0) == 1u64
+
+        // Variadic VARIANT struct + NULL fields + nested object match
+        let q1 = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]', null, (variant_to_parquet_variant(variant_normalize(('{\"http\":\"ok\",\"nested\":{\"k\":\"timeout\"}}'::json)::variant)))::struct(metadata blob, value blob))"
+        )?
+        assert q1 == .Some(8u64)
+
+        // Multiple variadic arguments with an interleaved NULL struct
+        let q2 = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"],[\"beta\"],[\"alpha\",\"beta\"],[\"http\",\"timeout\"]]', 'alpha', null::struct(metadata blob, value blob), (variant_to_parquet_variant(variant_normalize(('{\"tag\":\"beta-long-heap-string-over-twelve-bytes\"}'::json)::variant)))::struct(metadata blob, value blob))"
+        )?
+        assert q2 == .Some(7u64)
+
+        // All NULL arguments return 0 (SpecialNullHandling); inner null matches Go [][]string
+        let q_null = conn.query_u64(
+            "select otel_token_mask('[[\"alpha\"]]', null, null::struct(metadata blob, value blob))"
+        )?
+        assert q_null == .Some(0u64)
+        let q_null_spec = conn.query_u64("select otel_token_mask(null, 'alpha')")?
+        assert q_null_spec == .Some(0u64)
+        let q_inner_null = conn.query_u64("select otel_token_mask('[[\"alpha\", null], [\"alpha\"]]', 'alpha')")?
+        assert q_inner_null == .Some(2u64)
+        assert conn.query_str("select make_timestamp_ns(-1::bigint)")? == .Some("1969-12-31 23:59:59.999999999")
+        assert conn.query_str("select make_timestamp_ns(1000000005::bigint)")? == .Some("1970-01-01 00:00:01.000000005")
+
+        // Multi-chunk (>2,048 rows) + parallel threads = 2 mixing <=12B inline and >12B heap strings + NULL rows
+        conn.exec("set threads = 2")?
+        let par_hits = conn.query_u64(
+            "select count(*) from range(6000) t(i) where (otel_token_mask('[[\"timeout\"],[\"short\"]]', case when i % 300 = 0 then 'alpha timeout payload exceeding twelve bytes' when i % 300 = 1 then 'short' when i % 300 = 2 then null else 'other_non_matching_entry_exceeding_twelve_bytes' end) & 3::ubigint) <> 0::ubigint"
+        )?
+        assert par_hits == .Some(40u64)
+
+        // Malformed JSON spec surfaces a DuckDB execution error
+        let bad = try { conn.query_u64("select otel_token_mask('not-json', 'alpha')")? }
+        assert bad is .Err(_)
+    }
+}
+
+test "vectorized otel_go_float_text formats finite, non-finite, and NULL values across multi-row chunks" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        assert conn.query_str("select otel_go_float_text(0.87654321::double)")? == .Some("0.87654321")
+        assert conn.query_str("select otel_go_float_text(1234567.875::double)")? == .Some("1.234567875e+06")
+        assert conn.query_str("select otel_go_float_text('NaN'::double)")? == .Some("NaN")
+        assert conn.query_str("select otel_go_float_text('Infinity'::double)")? == .Some("+Inf")
+        assert conn.query_str("select otel_go_float_text('-Infinity'::double)")? == .Some("-Inf")
+        assert conn.query_str("select otel_go_float_text(-(0.0::double))")? == .Some("-0")
+        let neg0_stmt = conn.prepare("select otel_go_float_text(?)")?
+        defer Statement.destroy(move neg0_stmt)
+        neg0_stmt.bind_f64(1, std.f64.from_bits(NEG_ZERO_BITS))?
+        let neg0_res = neg0_stmt.query()?
+        defer ResultSet.destroy(move neg0_res)
+        assert neg0_res.get_str(0, 0)? == "-0"
+        assert conn.query_str("select otel_go_float_text(null::double)")? == .None
+
+        // Span multiple 2,048-row chunks with mixed NULL and non-NULL rows
+        let cnt = conn.query_u64(
+            "select count(*) from range(3000) t(i) where otel_go_float_text(case when i % 10 = 0 then null::double else (i::double + 0.5) end) is not null"
+        )?
+        assert cnt == .Some(2700u64)
+    }
+}
+
+test "vectorized otel_native_text, otel_native_object_field, otel_home_value_text, and otel_metric_sort_info match Go" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        // otel_native_text on strings (inline <=12B & heap >12B), numbers, arrays, maps, and NULLs
+        let t_str = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize('hello-long-heap-string'::varchar::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_str == .Some("hello-long-heap-string")
+
+        let t_map = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"z\":9007199254740993,\"a\":\"<>&\"}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_map == .Some("{\"a\":\"<>&\",\"z\":9007199254740993}")
+
+        let t_nan_arr = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(['NaN'::double]::variant))::struct(metadata blob, value blob) as v) select otel_native_text(v.metadata, v.value) from p"
+        )?
+        assert t_nan_arr == .Some("")
+
+        let t_null = conn.query_str("select otel_native_text(null::blob, null::blob)")?
+        assert t_null == .None
+
+        // otel_native_object_field dynamic key extraction (including inline & >12B keys and roundtrip into variant)
+        let extracted = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"short\":\"ok\",\"long_key_exceeding_12\":\"nested_value_exceeding_12\"}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_text((variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(v.metadata, v.value, 'long_key_exceeding_12'))))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(v.metadata, v.value, 'long_key_exceeding_12'))))::struct(metadata blob, value blob)).value) from p"
+        )?
+        assert extracted == .Some("nested_value_exceeding_12")
+
+        // Missing key raises a clean SQL error
+        let missing = try {
+            conn.query_str(
+                "with p as (select variant_to_parquet_variant(variant_normalize(('{\"a\":1}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_native_object_field(v.metadata, v.value, 'nope')::varchar from p"
+            )?
+        }
+        assert missing is .Err(_)
+
+        // otel_home_value_text exact Copy spelling
+        let home_arr = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(('{\"k\":[9007199254740993,null]}'::json)::variant))::struct(metadata blob, value blob) as v) select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_arr == .Some("{\n  \"k\": [\n    9007199254740993,\n    null\n  ]\n}")
+
+        let home_exp = conn.query_str(
+            "with p as (select variant_to_parquet_variant(variant_normalize(1e-7::double::variant))::struct(metadata blob, value blob) as v) select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_exp == .Some("1e-7")
+
+        // otel_metric_sort_info exact mixed int64 / double ordering and NULL numericKey for strings
+        let ordered = conn.query_str(
+            "with vals(tag, v) as (values ('str', 'abc'::varchar::variant), ('nan', 'NaN'::double::variant), ('inf', 'Infinity'::double::variant), ('odd', 9007199254740993::bigint::variant), ('even', 9007199254740992::bigint::variant), ('ninf', '-Infinity'::double::variant), ('zero', 0::bigint::variant)), infos as (select tag, otel_metric_sort_info((variant_to_parquet_variant(variant_normalize(v))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(v))::struct(metadata blob, value blob)).value) as info from vals) select string_agg(tag, ',' order by (info.numericKey is null) asc, info.numericKey asc) from infos"
+        )?
+        assert ordered == .Some("ninf,zero,even,odd,inf,nan,str")
+    }
+}
+
+test "C aggregate sum_bucket_vectors handles mismatched lengths, NULLs, HUGEINT totals, parallel combine, and 16384 cap" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        // Unequal lengths, NULL rows, and NULL elements inside lists
+        let mixed = conn.query_str(
+            "select sum_bucket_vectors(v)::varchar from (values ([1, 2, 3]::ubigint[]), (null::ubigint[]), ([4, null]::ubigint[]), ([10, 20, 30, 40]::ubigint[])) t(v)"
+        )?
+        assert mixed == .Some("[15, 22, 33, 40]")
+
+        // All-NULL group returns NULL; empty-list group returns []
+        assert conn.query_str("select sum_bucket_vectors(v)::varchar from (values (null::ubigint[]), (null::ubigint[])) t(v)")? == .None
+        assert conn.query_str("select sum_bucket_vectors(v)::varchar from (values ([]::ubigint[]), (null::ubigint[])) t(v)")? == .Some("[]")
+
+        // Exact HUGEINT totals above uint64_max (no 64-bit overflow)
+        let huge = conn.query_str(
+            "select sum_bucket_vectors(v)::varchar from (values ([18446744073709551615::ubigint]), ([18446744073709551615::ubigint])) t(v)"
+        )?
+        assert huge == .Some("[36893488147419103230]")
+
+        // Parallel GROUP BY across 5,000 rows (exercises multi-thread update, combine, and finalize with offset)
+        conn.exec("set threads = 2")?
+        let grp_rs = conn.query(
+            "select g, sum_bucket_vectors([1::ubigint, (g + 1)::ubigint, 2::ubigint])::varchar from (select i % 5 as g from range(5000) t(i)) group by g order by g"
+        )?
+        defer ResultSet.destroy(move grp_rs)
+        assert grp_rs.row_count() == 5u64
+        assert grp_rs.get_str(1, 0)? == "[1000, 1000, 2000]"
+        assert grp_rs.get_str(1, 4)? == "[1000, 5000, 2000]"
+
+        // Exact 16,384 bucket boundary succeeds (including constant vector input); 16,385 fails cleanly with safety cap error
+        let ok_cap = conn.query_u64(
+            "select len(sum_bucket_vectors(list_transform(range(0, 16384), lambda x: 1::bigint))) from range(2)"
+        )?
+        assert ok_cap == .Some(16_384u64)
+
+        let over_cap = try {
+            conn.query_str("select sum_bucket_vectors(list_transform(range(0, 16385), lambda x: 1::bigint))::varchar from range(1)")?
+        }
+        match over_cap {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("16384")
+        }
+
+        // HUGEINT signed overflow is rejected cleanly without UB
+        let overflow = try {
+            conn.query_str("select sum_bucket_vectors(v)::varchar from (values ([170141183460469231731687303715884105727::hugeint]), ([1::hugeint])) t(v)")?
+        }
+        match overflow {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("overflow")
+        }
+    }
+}
+
+test "pure columnar ResultSet getters read UUID, UHUGEINT, HUGEINT, LIST, VARIANT parts, and exact cells" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let rs = conn.query(
+            "select '01020304-0506-0708-090a-0b0c0d0e0f10'::uuid as tid, 9007199254740993::bigint as big_i, 18446744073709551615::ubigint as big_u, 340282366920938463463374607431768211455::uhugeint as u128_max, (-170141183460469231731687303715884105727)::hugeint as i128_min, [10::ubigint, 20::ubigint, 30::ubigint] as bcounts, [0.5::double, 1.5::double] as bbounds, variant_to_parquet_variant(variant_normalize({'k': 9007199254740993::bigint, 'nan': 'NaN'::double, 's': 'hi \"quote\"'}::variant))::struct(metadata blob, value blob) as vparts"
+        )?
+        defer ResultSet.destroy(move rs)
+
+        assert rs.row_count() == 1u64
+        assert rs.col_count() == 8u64
+        assert rs.col_name(0) == "tid"
+        assert rs.col_type_name(0) == "UUID"
+        assert rs.col_name(1) == "big_i"
+        assert rs.col_type_name(1) == "BIGINT"
+        assert rs.col_type_name(3) == "UHUGEINT"
+
+        assert rs.get_uuid_parts(0, 0) == .Some((0x0102_0304_0506_0708u64, 0x090a_0b0c_0d0e_0f10u64))
+        assert rs.get_i64(1, 0) == 9_007_199_254_740_993i64
+        assert rs.get_u64(2, 0) == 18_446_744_073_709_551_615u64
+        assert rs.get_u128_parts(3, 0) == .Some((std.u64.MAX, std.u64.MAX))
+        assert format_u128_dec(std.u64.MAX, std.u64.MAX) == "340282366920938463463374607431768211455"
+        let .Some((i128_hi, i128_lo)) = rs.get_i128_parts(4, 0) else { assert false }
+        assert format_i128_dec(i128_hi, i128_lo) == "-170141183460469231731687303715884105727"
+        assert rs.get_u64_list(5, 0) == [10u64, 20u64, 30u64]
+        assert rs.get_f64_list(6, 0) == [0.5, 1.5]
+
+        let .Some((meta, val)) = rs.get_variant_parts(7, 0) else { assert false }
+        let json_res = variant_to_json(meta.view_of(), val.view_of())
+        match json_res {
+            .Ok(j) => {
+                assert j.contains("\"k\":9007199254740993")
+                assert j.contains("\"nan\":\"NaN\"")
+                assert j.contains("\"s\":\"hi \\\"quote\\\"\"")
+            }
+            .Err(_) => assert false
+        }
+
+        assert rs.get_cell(1, 0)? == CellValue.Int64(9_007_199_254_740_993i64)
+        assert rs.get_cell(2, 0)? == CellValue.UInt64(18_446_744_073_709_551_615u64)
+        assert rs.get_cell(0, 0)? == CellValue.Uuid { hi: 0x0102_0304_0506_0708u64, lo: 0x090a_0b0c_0d0e_0f10u64 }
+    }
+}
+
+test "query_readonly enforces single read-only statements, blocks writes/escapes, and bounds rows" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table items (id bigint, payload variant)")?
+        conn.exec("insert into items values (9007199254740993, {'ok': true, 'x': 42}::variant), (2, {'ok': false}::variant)")?
+        conn.exec("set allow_community_extensions = false")?
+        conn.exec("set autoinstall_known_extensions = false")?
+        conn.exec("set enable_external_access = false")?
+
+        // Allowed: SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE, EXPLAIN
+        {
+            let (r1, t1) = conn.query_readonly("select id, payload from items order by id desc", 1u64)?
+            defer ResultSet.destroy(move r1)
+            assert r1.row_count() == 1u64
+            assert t1
+            assert r1.col_name(0) == "id"
+            assert r1.col_type_name(1) == "VARIANT"
+            assert r1.get_cell(0, 0)? == CellValue.Int64(9_007_199_254_740_993i64)
+            match r1.get_cell(1, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":true,\"x\":42}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+
+        for ok_sql in [
+            "with cte as (select count(*) as n from items) select n from cte",
+            "from items limit 5",
+            "(select 42 as answer)",
+            "values (1, 'a'), (2, 'b')",
+            "select 'force_checkpoint()' as s, $$$$pragma_version()$$$$ as t, $$tag$$enable_logging()$$tag$$ as u, E'\\'force_checkpoint()\\'' as v, $$ä$$enable_peg_parser()$$ä$$ as w",
+            "describe items",
+            "show tables",
+            "summarize items",
+            "explain select count(*) from items",
+        ] {
+            let (rs, _tr) = conn.query_readonly(ok_sql, 25u64)?
+            assert rs.col_count() >= 1u64
+            ResultSet.destroy(move rs)
+        }
+
+        // Verify FROM-first and parenthesized SELECT return exact rows/values
+        {
+            let (fr, _) = conn.query_readonly("from items limit 5", 25u64)?
+            defer ResultSet.destroy(move fr)
+            assert fr.row_count() == 2u64
+            let (pr, _) = conn.query_readonly("(select 42 as answer)", 25u64)?
+            defer ResultSet.destroy(move pr)
+            assert pr.row_count() == 1u64
+            assert pr.get_i64(0, 0) == 42i64
+        }
+
+        // Rejected: DDL, DML, COPY, ATTACH, PRAGMA, SET, CALL, EXPLAIN ANALYZE (including nested/commented bypasses),
+        // side-effecting functions (including E'...' escape-string and UTF-8 dollar-quote lexer desync attempts),
+        // multi-statement, external files
+        let bad_stmts: [str; 30] = [
+            "insert into items values (3, null)",
+            "delete from items",
+            "update items set id = 9",
+            "create table hacked(x int)",
+            "drop table items",
+            "copy items to '/tmp/evil.csv'",
+            "attach '/tmp/evil.duckdb' as evil",
+            "pragma version",
+            "set enable_external_access = true",
+            "call pragma_version()",
+            "explain analyze delete from items",
+            "explain (analyze) select 1",
+            "explain/**/analyze select 1",
+            "explain (\"analyze\") select 1",
+            "explain /* /* nested */ */ analyze select 1",
+            "explain (/* ) */ analyze) select 1",
+            "select * from force_checkpoint()",
+            "select * from \"force_checkpoint\"()",
+            "select * from main.checkpoint()",
+            "select * from enable_logging()",
+            "select * from enable_profiling()",
+            "select * from enable_peg_parser()",
+            "select * from disable_peg_parser()",
+            "select * from pragma_version()",
+            "select * from query('select 1')",
+            "select E'\\'a', * from enable_logging() where 'x' = 'x'",
+            "select e'\\'a', * from query('select 42') where 'x' = 'x'",
+            "select $$ä$$'$$ä$$, * from query('select 42') where 'x' = 'x'",
+            "delete from items; select 1",
+            "select 1; select 2",
+        ]
+        for bad in bad_stmts {
+            let res = try {
+                let (rs, _tr) = conn.query_readonly(bad, 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            if res is .Ok(_) {
+                fail DbError { message: "expected read-only rejection for: ${bad}" }
+            }
+        }
+        {
+            let ext_res = try {
+                let (rs, _tr) = conn.query_readonly("select * from read_csv('/etc/hosts')", 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            assert ext_res is .Err(_)
+        }
+
+        // Regression (Finding #4): duplicate VARIANT column names across self-join preserve both distinct values!
+        {
+            let (dup_rs, dup_tr) = conn.query_readonly(
+                "select a.payload, b.payload from items a join items b on a.id <> b.id where a.id > b.id"
+                25u64
+            )?
+            defer ResultSet.destroy(move dup_rs)
+            assert !dup_tr
+            assert dup_rs.row_count() == 1u64
+            assert dup_rs.col_name(0) == "payload"
+            assert dup_rs.col_name(1) == "payload"
+            match dup_rs.get_cell(0, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":true,\"x\":42}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+            match dup_rs.get_cell(1, 0)? {
+                CellValue.Variant { metadata, value } => {
+                    match variant_to_json(metadata.view_of(), value.view_of()) {
+                        .Ok(j) => assert j == "{\"ok\":false}"
+                        .Err(_) => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+
+        // Regression (Finding #4): non-UTF-8 BLOB inside STRUCT formats cleanly as hex without UTF-8 failure.
+        {
+            let (brs, _) = conn.query_readonly("select {'raw': '\\xFF\\xFE'::blob} as s", 25u64)?
+            defer ResultSet.destroy(move brs)
+            assert brs.row_count() == 1u64
+            match brs.get_cell(0, 0)? {
+                CellValue.Formatted(txt) => assert txt.contains("0xfffe")
+                _ => assert false
+            }
+        }
+
+        // Verify zero mutations occurred and connection remains healthy
+        assert conn.query_u64("select count(*) from items")? == .Some(2u64)
+
+        // Regression (Finding #5): query_readonly is self-defending even on an unprotected Database.open_memory!
+        {
+            let open_db = Database.open_memory()?
+            defer Database.close(move open_db)
+            let open_conn = Connection.connect(open_db)?
+            defer Connection.disconnect(move open_conn)
+            let rejected = try {
+                let (rs, _) = open_conn.query_readonly("select 1", 25u64)?
+                ResultSet.destroy(move rs)
+            }
+            assert rejected is .Err(_)
+        }
+    }
+}
+
+test "zero-copy vectorized OTel UDFs handle multi-threaded 24k-row scans with inline and heap strings" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+        conn.register_otel_udfs()?
+
+        conn.exec("set threads = 4")?
+        // Materialize 24,576 rows (12 full 2,048-row DuckDB DataChunks) mixing:
+        // - <= 12-byte inline duckdb_string_t values ("ok", "hit", short VARIANTs)
+        // - > 12-byte heap-backed duckdb_string_t values (long text + multi-field VARIANTs)
+        // - NULL rows on every 16th row
+        conn.exec(
+            "create table stress_rows as select i, case when i % 16 = 0 then null when i % 2 = 0 then 'ok ' || (i % 7)::varchar else 'service_payment_checkout_payload_heap_row_' || i::varchar end as txt, case when i % 16 = 0 then null::struct(metadata blob, value blob) when i % 2 = 0 then variant_to_parquet_variant(variant_normalize({'k': i::bigint, 'tag': 'short'}::variant))::struct(metadata blob, value blob) else variant_to_parquet_variant(variant_normalize({'k': (i::bigint + 9007199254740000::bigint), 'tag': 'heap_variant_string_exceeding_twelve_bytes_' || i::varchar, 'flag': true}::variant))::struct(metadata blob, value blob) end as vparts from range(24576) t(i)"
+        )?
+
+        // 1. otel_token_mask across 4 threads on mixed inline/heap text + inline/heap VARIANT + NULLs
+        // Even non-null rows (24576/2 - 24576/16 = 10752) match ["ok","short"];
+        // Odd rows (24576/2 = 12288) match ["checkout","exceeding"].
+        let mask_rs = conn.query(
+            "select sum(case when (m & 1::ubigint) <> 0 then 1 else 0 end)::bigint, sum(case when (m & 2::ubigint) <> 0 then 1 else 0 end)::bigint, sum(case when m = 0::ubigint then 1 else 0 end)::bigint from (select otel_token_mask('[[\"ok\",\"short\"],[\"checkout\",\"exceeding\"]]', txt, vparts) as m from stress_rows)"
+        )?
+        defer ResultSet.destroy(move mask_rs)
+        assert mask_rs.get_i64(0, 0) == 10_752i64
+        assert mask_rs.get_i64(1, 0) == 12_288i64
+        assert mask_rs.get_i64(2, 0) == 1_536i64
+
+        // 2. otel_native_object_field + otel_native_text + otel_home_value_text + otel_metric_sort_info
+        // across all 24,576 rows under 4 threads.
+        let agg_rs = conn.query(
+            "with extracted as (select i, vparts, case when vparts is null then null else variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(vparts.metadata, vparts.value, 'tag'))))::struct(metadata blob, value blob) end as tag_parts, case when vparts is null then null else variant_to_parquet_variant(variant_normalize(variant_bytes_to_variant(otel_native_object_field(vparts.metadata, vparts.value, 'k'))))::struct(metadata blob, value blob) end as k_parts from stress_rows) select sum(case when otel_native_text(tag_parts.metadata, tag_parts.value) = 'short' then 1 else 0 end)::bigint, sum(case when starts_with(otel_home_value_text(tag_parts.metadata, tag_parts.value), 'heap_variant_string_exceeding_twelve_bytes_') then 1 else 0 end)::bigint, sum(case when (otel_metric_sort_info(k_parts.metadata, k_parts.value)).kind = 'int64' then 1 else 0 end)::bigint, sum(case when tag_parts is null then 1 else 0 end)::bigint from extracted"
+        )?
+        defer ResultSet.destroy(move agg_rs)
+        assert agg_rs.get_i64(0, 0) == 10_752i64
+        assert agg_rs.get_i64(1, 0) == 12_288i64
+        assert agg_rs.get_i64(2, 0) == 23_040i64
+        assert agg_rs.get_i64(3, 0) == 1_536i64
+    }
+}

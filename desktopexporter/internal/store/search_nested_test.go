@@ -14,6 +14,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -53,7 +54,10 @@ func TestNestedSearchDiscoveryAndReopen(t *testing.T) {
 	}))
 	// A second row catches accidental missing-value and owner matches.
 	scope.LogRecords().AppendEmpty().Attributes().PutEmptyMap("nested").PutStr("id", "9007199254740993")
-	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, data) }))
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	type definition struct {
 		Owner string `json:"owner"`
 		Path  []any  `json:"path"`
@@ -155,7 +159,10 @@ func TestNestedSearchRetainsChildOwnership(t *testing.T) {
 		put(span.Attributes(), "span")
 		put(span.Events().At(0).Attributes(), "event")
 		put(span.Links().At(0).Attributes(), "link")
-		require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, traces) }))
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+			_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+			return ingestErr
+		}))
 		data := integrityMetrics(seed)
 		metricResource := data.ResourceMetrics().At(0)
 		metricScope := metricResource.ScopeMetrics().At(0)
@@ -167,7 +174,10 @@ func TestNestedSearchRetainsChildOwnership(t *testing.T) {
 		point := metric.Gauge().DataPoints().At(0)
 		put(point.Attributes(), "datapoint")
 		put(point.Exemplars().At(0).FilteredAttributes(), "exemplar")
-		require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, data))
+			return ingestErr
+		}))
 	}
 	condition := func(owner, value string) search.QueryNode {
 		root := "attributes"

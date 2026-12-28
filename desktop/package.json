@@ -16,14 +16,15 @@
     "generate:icons": "node scripts/generate-icons.ts",
     "package:dir": "node scripts/build.ts --test-fuses && electron-builder --dir --publish never -c electron-builder.json",
     "package": "npm run build && electron-builder --publish never -c electron-builder.json",
+    "package:reuse-binary": "node scripts/build.ts --skip-go && electron-builder --publish never -c electron-builder.json",
     "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/runtime-policy.test.ts test/recovery-settings.test.ts test/re2-pattern.test.ts test/build.test.ts test/homebrew-cask.test.ts",
     "test:packaged": "node --test test/packaged.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
-    "electron": "45.2.3",
+    "@types/node": "^26.6.12",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "@electron/asar": "^4.3.4",

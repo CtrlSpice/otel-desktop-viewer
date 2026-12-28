@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func (s *Server) importTargetHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveImportTarget(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 20<<20))
 	if err != nil {
@@ -25,12 +25,12 @@ func (s *Server) importTargetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	redactor, err := s.activeRedactor()
+	redactor, err := s.host.activeRedactor()
 	if err != nil {
 		http.Error(w, "Could not initialize import lookup", http.StatusInternalServerError)
 		return
 	}
-	target, err := s.store.FindImportTarget(
+	target, err := s.host.store.FindImportTarget(
 		r.Context(),
 		r.PathValue("signal"),
 		body,
@@ -47,7 +47,7 @@ func (s *Server) importTargetHandler(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, store.ErrInvalidImportTarget) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		} else {
-			s.logger.Error("finding import target", zap.Error(err))
+			s.host.logger.Error("finding import target", zap.Error(err))
 			http.Error(w, "Could not find import target", http.StatusInternalServerError)
 		}
 		return

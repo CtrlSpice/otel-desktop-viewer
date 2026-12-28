@@ -986,3 +986,48 @@ func TestMetricNumericsHistogramVectorMerges(t *testing.T) {
 		}
 	}
 }
+
+func TestEpochNSMacro(t *testing.T) {
+	db := macroDB(t)
+
+	const wantBase int64 = 1792432800000000000
+	var isoStr, isoFrac, plusZero, minusSeven, viaQuery, tz, naiveTS, tsNS, d, iv, tm, tmNS, tmTZ int64
+	var cmpOK bool
+	var nullStr sql.NullInt64
+
+	err := db.QueryRow(`select
+		epoch_ns('2026-10-19T18:00:00Z'),
+		epoch_ns('2026-10-19T18:00:00.123456Z'),
+		epoch_ns('2026-10-19T18:00:00+00:00'),
+		epoch_ns('2026-10-19T11:00:00-07:00'),
+		epoch_ns(timestamptz '2026-10-19T18:00:00Z'),
+		epoch_ns(timestamp '2026-10-19 18:00:00'),
+		epoch_ns(timestamp_ns '2026-10-19 18:00:00.000000001'),
+		epoch_ns(date '2026-10-19'),
+		epoch_ns(interval '5 minutes'),
+		epoch_ns(time '01:00:00'),
+		epoch_ns(time_ns '01:00:00.000000001'),
+		epoch_ns(timetz '01:00:00+00:00'),
+		epoch_ns(null::varchar),
+		(1792432800000000000::ubigint >= epoch_ns('2026-10-19T18:00:00Z'))
+	`).Scan(&isoStr, &isoFrac, &plusZero, &minusSeven, &tz, &naiveTS, &tsNS, &d, &iv, &tm, &tmNS, &tmTZ, &nullStr, &cmpOK)
+	require.NoError(t, err)
+
+	assert.Equal(t, wantBase, isoStr)
+	assert.Equal(t, wantBase, tz)
+	assert.Equal(t, wantBase+123456000, isoFrac)
+	assert.Equal(t, wantBase, plusZero)
+	assert.Equal(t, wantBase, minusSeven)
+	assert.Equal(t, wantBase, naiveTS)
+	assert.Equal(t, wantBase+1, tsNS)
+	assert.Equal(t, int64(1792368000000000000), d)
+	assert.Equal(t, int64(300000000000), iv)
+	assert.Equal(t, int64(3600000000000), tm)
+	assert.Equal(t, int64(3600000000001), tmNS)
+	assert.Equal(t, int64(3600000000000), tmTZ)
+	assert.False(t, nullStr.Valid)
+	assert.True(t, cmpOK)
+
+	require.NoError(t, db.QueryRow(`select * from query('select epoch_ns(''2026-10-19T18:00:00Z'')')`).Scan(&viaQuery))
+	assert.Equal(t, wantBase, viaQuery)
+}

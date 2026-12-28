@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    rebase-strategy: disabled
+    cooldown:
+      default-days: 7
     groups:
       opentelemetry:
         patterns:
@@ -14,18 +17,39 @@ updates:
     directory: /desktopexporter/internal/frontend
     schedule:
       interval: weekly
+    rebase-strategy: disabled
+    cooldown:
+      default-days: 7
     groups:
       minor-and-patch:
         update-types:
           - minor
           - patch
     ignore:
-      # svelte-check can't run the Go-based TS 7 compiler; expected to be
-      # unblocked by TS 7.1 (~Oct 2026). Remove once svelte-check supports it.
-      - dependency-name: typescript
-        update-types: ["version-update:semver-major"]
+      # Keep @sveltejs/ts-content-mapper pinned while svelte-check TypeScript 7 support is experimental.
+      - dependency-name: "@sveltejs/ts-content-mapper"
+
+  - package-ecosystem: npm
+    directory: /desktop
+    schedule:
+      interval: weekly
+    rebase-strategy: disabled
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    rebase-strategy: disabled
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"

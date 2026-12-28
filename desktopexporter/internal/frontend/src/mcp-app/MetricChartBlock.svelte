@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { ChartHistogramIcon, GridTableIcon } from '@hugeicons/core-free-icons'
+  import {
+    ChartHistogramIcon,
+    TemperatureIcon,
+  } from '@hugeicons/core-free-icons'
   import PaneHeader, {
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
@@ -368,7 +371,7 @@
 
 {#snippet heatmapIcon()}
   <HugeiconsIcon
-    icon={GridTableIcon}
+    icon={TemperatureIcon}
     size={16}
     strokeWidth={1.5}
     aria-hidden="true"

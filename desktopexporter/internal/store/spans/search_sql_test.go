@@ -9,6 +9,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -205,7 +206,11 @@ func TestSearchTraceSummariesSingleEventPlanPrunesBeforeUnnest(t *testing.T) {
 		sp.SetEndTimestamp(pcommon.Timestamp(uint64(i)*1_000 + 100))
 		sp.Events().AppendEmpty().SetName("ev-hit")
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return Ingest(t.Context(), c, data) }))
+	sealed := redactiontest.SealTraces(t, data)
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, err := IngestReport(t.Context(), c, sealed)
+		return err
+	}))
 
 	limit := int64(2)
 	criteria := map[string]any{

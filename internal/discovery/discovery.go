@@ -21,6 +21,17 @@ type Query struct {
 	Native bool
 }
 
+// Unfiltered reports whether q carries no time, service, or source filters.
+func (q Query) Unfiltered() bool {
+	return q.StartTime == nil &&
+		q.EndTime == nil &&
+		q.Service == "" &&
+		q.ServiceName == nil &&
+		q.Namespace == nil &&
+		q.ServiceIdentity == nil &&
+		q.Sources == (Sources{})
+}
+
 // Sources names server-owned relations that have already applied a signal query.
 // Empty names use the stored signal tables.
 type Sources struct {
@@ -169,6 +180,86 @@ func (b *Builder) ValueRecordsFrom(signal, ownerType string, query Query) (strin
 
 func unsupportedOwnerError(signal, allowed, ownerType string) error {
 	return fmt.Errorf("--signal %s supports --owner-type %s; got %q", signal, allowed, ownerType)
+}
+
+func validateSignalOwner(signal, ownerType string) error {
+	switch signal {
+	case "traces":
+		if !slices.Contains([]string{"span", "event", "link", "resource", "scope"}, ownerType) {
+			return unsupportedOwnerError(signal, "span, event, link, resource or scope", ownerType)
+		}
+	case "logs":
+		if !slices.Contains([]string{"log", "resource", "scope"}, ownerType) {
+			return unsupportedOwnerError(signal, "log, resource or scope", ownerType)
+		}
+	case "metrics":
+		if !slices.Contains([]string{"datapoint", "exemplar", "metadata", "resource", "scope"}, ownerType) {
+			return unsupportedOwnerError(signal, "datapoint, exemplar, metadata, resource or scope", ownerType)
+		}
+	default:
+		return fmt.Errorf("unsupported --signal %q: use traces, logs or metrics", signal)
+	}
+	return nil
+}
+
+// CatalogueKeys reads unfiltered attribute keys for one (signal, ownerType)
+// from search_paths and search_postings without scanning native Variant payloads.
+// Context and metric metadata owners filter against live native references so
+// post-delete liveness, cross-signal isolation, latest-descriptor metadata, and
+// the >= 1 datapoint contract match RecordsFrom + Keys.
+func (b *Builder) CatalogueKeys(query Query, location Location) (string, error) {
+	if !query.Unfiltered() {
+		return "", fmt.Errorf("CatalogueKeys requires an unfiltered query")
+	}
+	if err := validateSignalOwner(location.Signal, location.OwnerType); err != nil {
+		return "", err
+	}
+
+	pathOwner, pathRoot := location.OwnerType, "attributes"
+	if location.Signal == "metrics" && location.OwnerType == "metadata" {
+		pathOwner, pathRoot = "metric", "metadata"
+	}
+
+	var ctes []string
+	liveFilter := "p.id in (select l.path_id from search_postings l)"
+	var liveRefs, ownerSignal string
+	switch location.Signal + "/" + location.OwnerType {
+	case "traces/resource":
+		liveRefs = "select distinct 'resource:' || resource.id::varchar as ref from spans where resource.id is not null"
+	case "traces/scope":
+		liveRefs = "select distinct 'scope:' || scope.id::varchar as ref from spans where scope.id is not null"
+	case "logs/resource":
+		liveRefs = "select distinct 'resource:' || resource.id::varchar as ref from logs where resource.id is not null"
+	case "logs/scope":
+		liveRefs = "select distinct 'scope:' || scope.id::varchar as ref from logs where scope.id is not null"
+	case "metrics/resource":
+		liveRefs = "select distinct 'resource:' || resource_id::varchar as ref from metric_points where resource_id is not null"
+	case "metrics/scope":
+		liveRefs = "select distinct 'scope:' || r.scope_id::varchar as ref from metric_records r where r.record_id in (select distinct record_id from metric_points) and r.scope_id is not null"
+	case "metrics/metadata":
+		ownerSignal = "metric"
+		liveRefs = "select 'metric:record:' || record_id::varchar as ref from metric_records where id in (select distinct metric_id from metric_points) qualify row_number() over(partition by id order by received_order desc) = 1"
+	}
+	if liveRefs != "" {
+		ctes = append(ctes,
+			"live_refs as materialized ("+liveRefs+")",
+			"live_owners as materialized (select o.id from search_owners o join live_refs r on r.ref = o.ref where o.signal = '"+ownerSignal+"' and o.owner = '"+pathOwner+"')",
+		)
+		liveFilter = "p.id in (select l.path_id from search_postings l join live_owners o on o.id = l.owner_id)"
+	}
+
+	ctes = append(ctes, `keys as (
+    select p.key, p.kind
+    from search_paths p
+    where p.is_attribute and p.owner = '`+pathOwner+`'
+      and json_array_length(p.path) = 2
+      and json_extract_string(p.path, '$[0]') = '`+pathRoot+`'
+      and `+liveFilter+`
+    group by p.key, p.kind
+)`)
+	return "with " + strings.Join(ctes, ", ") + `
+select ` + object(query, "key", "key", "kind", "kind", "foundOn", "["+b.locationSQL(location)+"]") + ` as entry
+from keys order by key, kind`, nil
 }
 
 func (b *Builder) metricOwnerRecords(ownerType string, query Query, weighted bool) (string, error) {

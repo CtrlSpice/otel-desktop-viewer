@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -188,8 +189,10 @@ func TestAttributeDiscoveryLiteralTerms(t *testing.T) {
 			attrs.PutStr(tc.otherKey, value)
 		}
 	}
+	sealed := redactiontest.SealLogs(t, data)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(t.Context(), conn, data)
+		_, err := logs.IngestReport(t.Context(), conn, sealed)
+		return err
 	}))
 	for _, tc := range cases {
 		for _, stage := range []string{"keys", "values"} {

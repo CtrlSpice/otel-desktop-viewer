@@ -1,0 +1,233 @@
+namespace mcp_server
+
+// ============================================================================
+// Formal Model + Conformance Proof + Fuzz Tests for Epoch-Fenced MCP Cache
+// and Active Database Switch Notice Invariants (Slice B4)
+// ============================================================================
+
+priv const MAX_MODEL_EPOCHS: u8 = 3u8
+priv const MAX_MODEL_GENS: u8 = 2u8
+
+@derive(Copy, Eq, Hash)
+priv enum McpAction {
+    ToolCall
+    CacheFrame
+    FetchCurrentHandle
+    FetchOldEpochHandle
+    SwitchDb
+    BumpCommitGen
+}
+
+@derive(Copy, Eq, Hash)
+priv struct McpModelState {
+    active_epoch: u8
+    active_gen: u8
+    last_seen_epoch: u8
+    has_current_handle: bool
+    current_handle_epoch: u8
+    current_handle_gen: u8
+    has_old_handle: bool
+    old_handle_epoch: u8
+    notice_pending: bool
+    stale_hit_bug: bool
+    missed_notice_bug: bool
+    dup_notice_bug: bool
+}
+
+@derive(Copy, Eq)
+priv struct McpCacheModel {
+    mutant_serve_stale: bool
+    mutant_drop_notice: bool
+}
+
+impl verify.Model<McpModelState, McpAction> for McpCacheModel {
+    fn init(_m: Self, mut out: Vec<McpModelState>) {
+        out.push(McpModelState {
+            active_epoch: 1u8
+            active_gen: 0u8
+            last_seen_epoch: 1u8
+            has_current_handle: false
+            current_handle_epoch: 0u8
+            current_handle_gen: 0u8
+            has_old_handle: false
+            old_handle_epoch: 0u8
+            notice_pending: false
+            stale_hit_bug: false
+            missed_notice_bug: false
+            dup_notice_bug: false
+        })
+    }
+
+    fn actions(_m: Self, s: McpModelState, mut out: Vec<McpAction>) {
+        out.push(.ToolCall)
+        out.push(.CacheFrame)
+        if s.has_current_handle {
+            out.push(.FetchCurrentHandle)
+        }
+        if s.has_old_handle {
+            out.push(.FetchOldEpochHandle)
+        }
+        if s.active_epoch < MAX_MODEL_EPOCHS {
+            out.push(.SwitchDb)
+        }
+        if s.active_gen < MAX_MODEL_GENS {
+            out.push(.BumpCommitGen)
+        }
+    }
+
+    fn step(m: Self, s: McpModelState, a: McpAction) -> Option<McpModelState> {
+        let next = s
+        match a {
+            .ToolCall => {
+                let switched = s.last_seen_epoch != s.active_epoch
+                if switched && m.mutant_drop_notice {
+                    next.missed_notice_bug = true
+                }
+                if !switched && s.notice_pending {
+                    next.dup_notice_bug = true
+                }
+                next.last_seen_epoch = s.active_epoch
+                next.notice_pending = false
+            }
+            .CacheFrame => {
+                next.last_seen_epoch = s.active_epoch
+                next.notice_pending = false
+                next.has_current_handle = true
+                next.current_handle_epoch = s.active_epoch
+                next.current_handle_gen = s.active_gen
+            }
+            .FetchCurrentHandle => {
+                let switched = s.last_seen_epoch != s.active_epoch
+                if switched && m.mutant_drop_notice {
+                    next.missed_notice_bug = true
+                }
+                next.last_seen_epoch = s.active_epoch
+                next.notice_pending = false
+                let is_stale = s.current_handle_epoch != s.active_epoch || s.current_handle_gen != s.active_gen
+                if is_stale && m.mutant_serve_stale {
+                    next.stale_hit_bug = true
+                }
+            }
+            .FetchOldEpochHandle => {
+                next.last_seen_epoch = s.active_epoch
+                next.notice_pending = false
+                if s.old_handle_epoch != s.active_epoch && m.mutant_serve_stale {
+                    next.stale_hit_bug = true
+                }
+            }
+            .SwitchDb => {
+                if s.has_current_handle {
+                    next.has_old_handle = true
+                    next.old_handle_epoch = s.current_handle_epoch
+                }
+                next.active_epoch = s.active_epoch + 1u8
+                next.active_gen = 0u8
+                next.notice_pending = true
+            }
+            .BumpCommitGen => {
+                next.active_gen = s.active_gen + 1u8
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: McpModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_hit_bug {
+            broken.push(verify.FailureId.invariant("epoch_cache_safety", verify.FailureKind.Custom("stale_frame_hit")))
+        }
+        if s.missed_notice_bug {
+            broken.push(verify.FailureId.invariant("switch_notice", verify.FailureKind.Custom("missed_switch_notice")))
+        }
+        if s.dup_notice_bug {
+            broken.push(verify.FailureId.invariant("switch_notice", verify.FailureKind.Custom("duplicate_switch_notice")))
+        }
+    }
+}
+
+test "verify: MCP EpochCache and switch-notice model is proved and catches 2 injected mutants" {
+    let clean = verify.spec<McpCacheModel, McpModelState, McpAction>(
+        McpCacheModel { mutant_serve_stale: false, mutant_drop_notice: false }
+    ).try_explore(.{ name: "mcp_epoch_cache_clean", deadlock: false })
+    clean.verdict.assert_proved()
+
+    let v_stale = verify.spec<McpCacheModel, McpModelState, McpAction>(
+        McpCacheModel { mutant_serve_stale: true, mutant_drop_notice: false }
+    ).try_explore(.{ name: "mut_mcp_serve_stale", deadlock: false }).verdict
+
+    let v_notice = verify.spec<McpCacheModel, McpModelState, McpAction>(
+        McpCacheModel { mutant_serve_stale: false, mutant_drop_notice: true }
+    ).try_explore(.{ name: "mut_mcp_drop_notice", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("serve_stale_frame", v_stale, op: .Some("epoch_cache_safety"), kind: .Some(verify.FailureKind.Custom("stale_frame_hit")))
+        verify.breaks("drop_switch_notice", v_notice, op: .Some("switch_notice"), kind: .Some(verify.FailureKind.Custom("missed_switch_notice")))
+    ])
+}
+
+test "fuzz: MCP EpochCache never serves a handle across epoch switches or commit bumps" (_seed: u64, mut t: std.Tape) {
+    let seq = session.EpochSequence.new("db_1.duckdb")
+    let cache = FrameCache.new(4u64, 4096u64)
+    let saved_tokens: Vec<(u64, u64, str)> = []
+    let db_num: u64 = 1u64
+
+    let steps = std.Draw.draw<u8>(mut t) % 24u8
+    for _step in 0u8..steps {
+        let op = std.Draw.draw<u8>(mut t) % 4u8
+        if op == 0u8 {
+            // Put a frame at current epoch & commit_gen
+            let ep = seq.epoch()
+            let gen = seq.commit_gen()
+            if cache.put(ep, gen, "payload_${ep.id()}_${gen.value()}") is .Ok(tok) {
+                saved_tokens.push((ep.id(), gen.value(), tok.wire_id()))
+            }
+        } else if op == 1u8 {
+            // Switch DB epoch
+            db_num += 1u64
+            let next_ep = seq.advance_db("db_${db_num}.duckdb")
+            cache.invalidate_for_epoch(next_ep, seq.commit_gen())
+        } else if op == 2u8 {
+            // Bump commit generation
+            let _ = seq.advance_commit()
+        } else {
+            // Check EVERY saved token against current epoch & gen!
+            let cur_ep = seq.epoch()
+            let cur_gen = seq.commit_gen()
+            for i in 0u64..saved_tokens.len() {
+                let (tok_ep, tok_gen, wire) = saved_tokens[i]
+                let lk = cache.get_by_wire(wire, cur_ep, cur_gen)
+                if tok_ep != cur_ep.id() {
+                    assert lk is .StaleEpoch { .. }
+                } else if tok_gen != cur_gen.value() {
+                    assert lk is .StaleGeneration { .. }
+                } else {
+                    assert lk is .Hit { .. } | .NotFound
+                }
+            }
+        }
+    }
+    assert seq.epoch().id() >= 1u64
+}
+
+test "fuzz: JSON-RPC error/tool envelopes escape arbitrary UTF-8 into valid RFC 8259 JSON and parse_wire_token never panics" (_seed: u64, mut t: std.Tape) {
+    let raw_txt: str = std.Draw.draw<str>(mut t)
+    let raw_notice: str = std.Draw.draw<str>(mut t)
+    let raw_handle: str = std.Draw.draw<str>(mut t)
+    let code: i64 = std.Draw.draw<i64>(mut t)
+
+    let err_json = jsonrpc_error("1", code, raw_txt)
+    let parsed_err = try { std.json.Doc.parse(err_json)? }
+    assert parsed_err.is_ok()
+
+    let tool_json = mcp_tool_result_json(raw_txt, .None, false, .Some(raw_handle), .Some(raw_notice))
+    let parsed_tool = try { std.json.Doc.parse(tool_json)? }
+    assert parsed_tool.is_ok()
+
+    let ok_json = jsonrpc_ok("\"req-1\"", tool_json)
+    let parsed_ok = try { std.json.Doc.parse(ok_json)? }
+    assert parsed_ok.is_ok()
+
+    // Also fuzz parse_wire_token with arbitrary strings: must never panic and parsed tokens must have non-empty handles.
+    if parse_wire_token(raw_txt) is .Some((_ep, _gen, h)) {
+        assert !h.is_empty()
+    }
+}

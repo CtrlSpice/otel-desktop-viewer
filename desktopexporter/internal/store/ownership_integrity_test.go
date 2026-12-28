@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -144,13 +145,16 @@ func ingestAll(t *testing.T, s *Store, seed byte) {
 	t.Helper()
 	ctx := context.Background()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, integrityTraces(seed))
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, integrityTraces(seed)))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, integrityLogs(seed))
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, integrityLogs(seed)))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, integrityMetrics(seed))
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, integrityMetrics(seed)))
+		return ingestErr
 	}))
 }
 
@@ -169,19 +173,23 @@ func TestResourceSchemaURLIdentityIsSharedAcrossSignals(t *testing.T) {
 	metricData := integrityMetrics(33)
 	metricData.ResourceMetrics().At(0).SetSchemaUrl(sharedURL)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, logData)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, logData))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, metricData)
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, metricData))
+		return ingestErr
 	}))
 
 	other := integrityTraces(34)
 	other.ResourceSpans().At(0).SetSchemaUrl("https://example.test/resource/other")
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, other)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, other))
+		return ingestErr
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -216,13 +224,16 @@ func TestDistinctResourcePayloadsStayAttachedAcrossSignals(t *testing.T) {
 	metricResource.Attributes().PutStr("deployment.environment.name", "metric-env")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(ctx, conn, logData)
+		_, ingestErr := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, logData))
+		return ingestErr
 	}))
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, metricData)
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, metricData))
+		return ingestErr
 	}))
 
 	assert.Equal(t, 3, countIn(t, s, `select count(*) from (select resource.id from spans union select resource.id from logs union select resource.id from metrics)`),
@@ -347,7 +358,8 @@ func TestMetricMetadataClearAndReingest(t *testing.T) {
 		"metadata with no metric ingest owner must be collected")
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, integrityMetrics(1))
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, integrityMetrics(1)))
+		return ingestErr
 	}))
 	assertOwnedMaps(t, s, "after re-ingesting metric metadata")
 	assert.Equal(t, 1, countIn(t, s, `

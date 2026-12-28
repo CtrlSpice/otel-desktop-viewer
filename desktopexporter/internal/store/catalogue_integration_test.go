@@ -19,6 +19,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -147,7 +148,10 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	traces := ftsTraces()
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, traces) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, traces))
+		return ingestErr
+	}))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("ffffffffffffffff")), "full unsigned span IDs remain searchable")
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		raw, err := spans.SearchTraceSummaries(t.Context(), db, store.TimeRange{}, ftsAnd("rootword"))
@@ -188,13 +192,19 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	p.SetTraceID(pcommon.TraceID{15: 3})
 	p.SetSpanID(pcommon.SpanID{7: 1})
 	p.SetName("retryword")
-	require.Error(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, more) }))
+	require.Error(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, more))
+		return ingestErr
+	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		_, err := db.Exec(`alter table unavailable_search_tokens rename to search_tokens`)
 		return err
 	}))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("retryword")))
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, more) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, more))
+		return ingestErr
+	}))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("retryword")))
 	assertFTSIntegrity(t, s)
 	// Reopen a genuinely ingested current-schema capture. Native rows and the
@@ -218,7 +228,10 @@ func TestCatalogueMetricContextUpdatesAndRetention(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	ingestMetric := func(m pmetric.Metrics) error {
-		return s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) })
+		return s.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		})
 	}
 	require.NoError(t, ingestMetric(ftsMetric("oldcontext", "alpha", "beta")))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("metaword")))
@@ -243,7 +256,10 @@ func TestCatalogueMetricContextUpdatesAndRetention(t *testing.T) {
 	assertFTSIntegrity(t, s)
 	l := plog.NewLogs()
 	l.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("logword")
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, l) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, l))
+		return ingestErr
+	}))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "log", ftsAnd("logword")))
 	require.NoError(t, s.EnforceRetention(t.Context(), 1))
 	assertFTSIntegrity(t, s)
@@ -279,7 +295,10 @@ func TestCatalogueNativePreparationDoesNotSerializePayloads(t *testing.T) {
 		nested.PutStr("", "literal")
 		nested.PutEmptySlice("array").AppendEmpty()
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, data))
+		return ingestErr
+	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		var count int
 		require.NoError(t, db.QueryRow(`select count(distinct v.id) from search_values v join search_postings l on l.value_id=v.id join search_paths p on p.id=l.path_id where p.key='zero'`).Scan(&count))
@@ -303,7 +322,10 @@ func TestCatalogueMetricReceivedDescriptorsPreserveExactChanges(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close()
 	ingestMetric := func(m pmetric.Metrics) error {
-		return s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) })
+		return s.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		})
 	}
 	makeMetric := func(value float64) pmetric.Metrics {
 		m := ftsMetric("samecontext")
@@ -341,7 +363,10 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		create table search_token_postings(signal utinyint,root_id uuid,token_id bigint check(token_id<0))`)
 		return err
 	}))
-	err = s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, data) })
+	err = s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, data))
+		return ingestErr
+	})
 	require.ErrorContains(t, err, "CHECK constraint failed")
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		for _, table := range []string{"logs", "search_owners", "search_paths", "search_values", "search_postings", "search_tokens", "search_token_postings"} {
@@ -356,7 +381,10 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		return err
 	}))
 	for i := 0; i < 2; i++ {
-		require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, data) }))
+		require.NoError(t, s.WithConn(func(c driver.Conn) error {
+			_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, data))
+			return ingestErr
+		}))
 	}
 	require.Equal(t, 2, ftsSummaryCount(t, s, "log", ftsAnd("rollback")))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -380,14 +408,14 @@ func TestCatalogueNewOwnerPathExcludesRejectedDuplicateSpans(t *testing.T) {
 	ss.Spans().At(0).CopyTo(ss.Spans().AppendEmpty())
 	ss.Spans().At(2).SetName("nevercatalogued")
 	require.NoError(t, s.WithConn(func(c driver.Conn) error {
-		rejected, err := spans.IngestReport(t.Context(), c, data)
+		rejected, err := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, data))
 		require.Equal(t, 1, rejected.Count())
 		return err
 	}))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("nevercatalogued")))
 	require.Equal(t, 2, ftsSummaryCount(t, s, "span", ftsAnd("rootword")))
 	require.NoError(t, s.WithConn(func(c driver.Conn) error {
-		rejected, err := spans.IngestReport(t.Context(), c, data)
+		rejected, err := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, data))
 		require.Equal(t, 3, rejected.Count())
 		return err
 	}))
@@ -415,7 +443,10 @@ func TestCatalogueContainerDiscoverySamplesNativeExactTypes(t *testing.T) {
 		require.NoError(t, err)
 		expected = append(expected, raw)
 	}
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, data) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, data))
+		return ingestErr
+	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
 		raw, err := attributes.SearchScoped(t.Context(), db, attributes.SearchOptions{Signal: "logs", Owner: "log", Path: []any{"attributes", "nested"}, Kind: "map"})
 		require.NoError(t, err)
@@ -444,8 +475,14 @@ func TestUnscopedDiscoveryAndFiltersKeepOwnerBoundaries(t *testing.T) {
 	p.Attributes().PutInt("needle", 7)
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("needle", "logvalue")
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, td) }))
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, ld) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, ld))
+		return ingestErr
+	}))
 	condition := func(key, value string) search.QueryNode {
 		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
 	}
@@ -546,7 +583,10 @@ func TestMetricMultiRecordAndNegatedSearchBoundaries(t *testing.T) {
 		ex.SetTimestamp(pcommon.Timestamp(ts))
 		ex.SetDoubleValue(12.5)
 		ex.FilteredAttributes().PutStr("sample", exLabel)
-		require.NoError(t, s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) }))
+		require.NoError(t, s.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		}))
 	}
 
 	// Two received records share logical identity (same resource, scope, name, unit, type).
@@ -642,15 +682,24 @@ func TestScopedSearchStaysWithinMemoryCapOnHighCardinalityDatapoints(t *testing.
 				dp.Attributes().PutStr("rare.tag", "needlepoint")
 			}
 		}
-		require.NoError(t, s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) }))
+		require.NoError(t, s.WithConn(func(c driver.Conn) error {
+			_, ingestErr := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, m))
+			return ingestErr
+		}))
 	}
 
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, ftsTraces()) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, ftsTraces()))
+		return ingestErr
+	}))
 	l := plog.NewLogs()
 	lr := l.ResourceLogs().AppendEmpty()
 	lr.Resource().Attributes().PutStr("service.name", "checkout")
 	lr.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("checkout started")
-	require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, l) }))
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		_, ingestErr := logs.IngestReport(t.Context(), c, redactiontest.SealLogs(t, l))
+		return ingestErr
+	}))
 	require.NoError(t, s.Close())
 
 	// Reopen with a tight 128 MiB cap and no temp spill so full-table
@@ -861,7 +910,8 @@ func TestCatalogueRootGrainReachabilityAndPartialRetention(t *testing.T) {
 	s2.SetEndTimestamp(110)
 
 	require.NoError(t, s.WithConn(func(c driver.Conn) error {
-		return spans.Ingest(t.Context(), c, tr)
+		_, ingestErr := spans.IngestReport(t.Context(), c, redactiontest.SealTraces(t, tr))
+		return ingestErr
 	}))
 
 	// Verify shared resource, scope, event, link, and span tokens all reach root-grain postings.
@@ -964,10 +1014,11 @@ func TestCatalogueRootGrainReachabilityAndPartialRetention(t *testing.T) {
 		return m
 	}
 	require.NoError(t, s.WithConn(func(c driver.Conn) error {
-		if err := metrics.Ingest(t.Context(), c, metricBatch("desc_alpha", "rev_one", "route_one", 10)); err != nil {
+		if _, err := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, metricBatch("desc_alpha", "rev_one", "route_one", 10))); err != nil {
 			return err
 		}
-		return metrics.Ingest(t.Context(), c, metricBatch("desc_beta", "rev_two", "route_two", 50))
+		_, ingestErr := metrics.IngestReport(t.Context(), c, redactiontest.SealMetrics(t, metricBatch("desc_beta", "rev_two", "route_two", 50)))
+		return ingestErr
 	}))
 
 	notCrossQuoted := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: `"desc_alpha route_two"`}}

@@ -1,0 +1,461 @@
+namespace query
+
+priv fn test_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    if std.sys.Fs.exists("${p1}/tables/_order")? {
+        return p1
+    }
+    if std.sys.Fs.exists("${p2}/tables/_order")? {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn make_raw_map(pairs: [(str, str)]) -> redaction.RawMap {
+    let b = redaction.RawMapBuilder.new()
+    for i in 0u64..pairs.len {
+        let (k, v) = pairs[i]
+        b.put(k, redaction.RawValue.str_val(v))
+    }
+    b.into_raw()
+}
+
+priv fn seed_full_multi_signal_coordinator(
+    ddl: str
+    db_path: str
+) -> (session.Coordinator, ids.TraceId, ids.SpanId, ids.EntityUuid) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { session.Error, redaction.PolicyError, ids.InvalidTraceId, ids.InvalidSpanId, duckdb_sys.DbError, store.Error } {
+    // Initialize schema and seed one eval run/step/tag on the file DB before opening Coordinator.
+    let eval_run_id = ids.EntityUuid.from_parts(0xaaaa_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    {
+        let s = store.Store.open(db_path, ddl)?
+        store.Store.close(move s)
+        let db = duckdb_sys.Database.open(db_path)?
+        defer duckdb_sys.Database.close(move db)
+        let conn = duckdb_sys.Connection.connect(db)?
+        defer duckdb_sys.Connection.disconnect(move conn)
+        conn.exec(
+            "insert into eval_records (id, record_id, evaluation, name, source, model, observed_timestamp, duration, total_tokens, cost, cost_currency, cases, results, grades) values ('aaaa0000-0000-4000-8000-000000000001'::uuid, 'bbbb0000-0000-4000-8000-000000000001'::uuid, 'swe-bench', 'run-alpha', 'pytest', 'gemini-3', 1700000000000000000::ubigint, 5000000000::ubigint, 1200::ubigint, 0.05, 'USD', [{'id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_case_id':'c1','ordinal':0::ubigint,'name':'fix-bug','input':{'prompt':'fix it'}::variant,'target':{'ok':true}::variant,'metadata':{}::variant}], [{'id':'dddd0000-0000-4000-8000-000000000001'::uuid,'case_id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_result_id':'r1','repeat_index':0::ubigint,'ordinal':0::ubigint,'status':'passed','error_message':'','output':{'answer':'done'}::variant,'observed_timestamp':1700000000000000000::ubigint,'start_time':1700000000000000000::ubigint,'end_time':1700000005000000000::ubigint,'duration':5000000000::ubigint,'input_tokens':800::ubigint,'output_tokens':400::ubigint,'total_tokens':1200::ubigint,'cost':0.05,'cost_currency':'USD','trace_id':null::uuid,'span_id':null::ubigint,'extras':{}::variant}], [{'id':'eeee0000-0000-4000-8000-000000000001'::uuid,'result_id':'dddd0000-0000-4000-8000-000000000001'::uuid,'case_id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_grade_id':'g1','name':'exact','grader':'unit','passed':true,'score':1.0,'explanation':'all tests passed','trace_id':null::uuid,'span_id':null::ubigint,'observed_timestamp':1700000000000000000::ubigint,'extras':{}::variant}])"
+        )?
+        conn.exec(
+            "insert into eval_step_rows (id, experiment_id, result_id, case_id, step_order, kind, name, status, error_message, duration, total_tokens, cost) values ('ffff0000-0000-4000-8000-000000000001'::uuid, 'aaaa0000-0000-4000-8000-000000000001'::uuid, 'dddd0000-0000-4000-8000-000000000001'::uuid, 'cccc0000-0000-4000-8000-000000000001'::uuid, 0, 'tool', 'run_tests', 'error', 'exit code 1', 1000000::ubigint, 100::ubigint, 0.01)"
+        )?
+        conn.exec(
+            "insert into eval_tags (scope_kind, evaluation, scope_key, tag, created_at) values ('experiment', 'swe-bench', 'aaaa0000-0000-4000-8000-000000000001', 'baseline', 1700000000)"
+        )?
+    }
+
+    let policy = redaction.Policy.default()?
+
+    let tid = ids.TraceId.from_hex("0102030405060708090a0b0c0d0e0f10")?
+    let root_sid = ids.SpanId.from_hex("1111111111111111")?
+    let child_sid = ids.SpanId.from_hex("2222222222222222")?
+    let cyc_a = ids.SpanId.from_hex("3333333333333333")?
+    let cyc_b = ids.SpanId.from_hex("4444444444444444")?
+
+    // 1. Ingest traces: gateway root -> db error child + 2-node cycle to verify build_trace_tree CycleCut!
+    let tb = redaction.TraceBatchBuilder.new()
+    let gw_res = redaction.RawResource.new(make_raw_map([("service.name", "gateway")]))
+    let gw_rs = redaction.RawResourceSpansBuilder.new(move gw_res)
+    let gw_sc = redaction.RawScope.new("gw.tracer", "1.0", redaction.RawMap.empty())
+    let gw_ss = redaction.RawScopeSpansBuilder.new(move gw_sc)
+
+    let sp_root = redaction.RawSpanBuilder.new("GET /checkout")
+    sp_root.set_trace_id(.Some(tid))
+    sp_root.set_span_id(.Some(root_sid))
+    sp_root.set_kind(2i32)
+    sp_root.set_times(
+        ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+        ids.TimestampNs.from_u64(1_700_000_000_100_000_000u64)
+    )
+    sp_root.set_status(1i32, "")
+    sp_root.with_attributes(make_raw_map([("http.route", "/checkout"), ("env", "prod")]))
+    let ev_b = redaction.RawEventBuilder.new("cache.miss", ids.TimestampNs.from_u64(1_700_000_000_010_000_000u64))
+    ev_b.with_attributes(make_raw_map([("key", "cart:42")]))
+    sp_root.push_event(ev_b.build())
+    gw_ss.push_span(sp_root.build())
+    gw_rs.push_scope_spans(gw_ss.build())
+    tb.push_resource_spans(gw_rs.build())
+
+    let db_res = redaction.RawResource.new(make_raw_map([("service.name", "payments-db")]))
+    let db_rs = redaction.RawResourceSpansBuilder.new(move db_res)
+    let db_ss = redaction.RawScopeSpansBuilder.new(redaction.RawScope.empty())
+
+    let sp_child = redaction.RawSpanBuilder.new("SELECT orders")
+    sp_child.set_trace_id(.Some(tid))
+    sp_child.set_span_id(.Some(child_sid))
+    sp_child.set_parent_span_id(.Some(root_sid))
+    sp_child.set_kind(3i32)
+    sp_child.set_times(
+        ids.TimestampNs.from_u64(1_700_000_000_020_000_000u64)
+        ids.TimestampNs.from_u64(1_700_000_000_080_000_000u64)
+    )
+    sp_child.set_status(2i32, "connection timeout")
+    sp_child.with_attributes(make_raw_map([("db.system", "postgres")]))
+    db_ss.push_span(sp_child.build())
+
+    let sp_ca = redaction.RawSpanBuilder.new("cycle-a")
+    sp_ca.set_trace_id(.Some(tid))
+    sp_ca.set_span_id(.Some(cyc_a))
+    sp_ca.set_parent_span_id(.Some(cyc_b))
+    sp_ca.set_times(
+        ids.TimestampNs.from_u64(1_700_000_000_030_000_000u64)
+        ids.TimestampNs.from_u64(1_700_000_000_040_000_000u64)
+    )
+    db_ss.push_span(sp_ca.build())
+
+    let sp_cb = redaction.RawSpanBuilder.new("cycle-b")
+    sp_cb.set_trace_id(.Some(tid))
+    sp_cb.set_span_id(.Some(cyc_b))
+    sp_cb.set_parent_span_id(.Some(cyc_a))
+    sp_cb.set_times(
+        ids.TimestampNs.from_u64(1_700_000_000_035_000_000u64)
+        ids.TimestampNs.from_u64(1_700_000_000_045_000_000u64)
+    )
+    db_ss.push_span(sp_cb.build())
+
+    db_rs.push_scope_spans(db_ss.build())
+    tb.push_resource_spans(db_rs.build())
+    let red_traces = policy.redact_traces(tb.build())
+
+    // 2. Ingest logs across multiple severity bands (INFO, ERROR) linked to trace + span.
+    let lb = redaction.LogBatchBuilder.new()
+    let lres = redaction.RawResource.new(make_raw_map([("service.name", "payments-db")]))
+    let rl = redaction.RawResourceLogsBuilder.new(move lres)
+    let sl = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+
+    let lr1 = redaction.RawLogRecordBuilder.new()
+    lr1.set_time(ids.TimestampNs.from_u64(1_700_000_000_025_000_000u64))
+    lr1.set_severity(9i32, "INFO")
+    lr1.set_trace_context(.Some(tid), .Some(child_sid))
+    lr1.set_body(redaction.RawValue.str_val("query started"))
+    lr1.with_attributes(make_raw_map([("env", "prod")]))
+    sl.push_log_record(lr1.build())
+
+    let lr2 = redaction.RawLogRecordBuilder.new()
+    lr2.set_time(ids.TimestampNs.from_u64(1_700_000_000_075_000_000u64))
+    lr2.set_severity(17i32, "ERROR")
+    lr2.set_trace_context(.Some(tid), .Some(child_sid))
+    lr2.set_body(redaction.RawValue.str_val("db connection timeout"))
+    lr2.with_attributes(make_raw_map([("retry", "true")]))
+    sl.push_log_record(lr2.build())
+
+    rl.push_scope_logs(sl.build())
+    lb.push_resource_logs(rl.build())
+    let red_logs = policy.redact_logs(lb.build())
+
+    // 3. Ingest Gauge + Cumulative Sum (with reset) + Explicit Histogram + Exponential Histogram.
+    let mb = redaction.MetricBatchBuilder.new()
+    let mres = redaction.RawResource.new(make_raw_map([("service.name", "gateway")]))
+    let rm = redaction.RawResourceMetricsBuilder.new(move mres)
+    let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty())
+
+    // Gauge
+    let gp1 = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+        redaction.NumberValue.Double(10.0)
+    )
+    gp1.with_attributes(make_raw_map([("route", "/checkout")]))
+    let gp2 = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+        redaction.NumberValue.Double(20.0)
+    )
+    gp2.with_attributes(make_raw_map([("route", "/checkout")]))
+    sm.push_metric(redaction.RawMetricBuilder.new("http.inflight", "", "1").build_gauge([gp1.build(), gp2.build()]))
+
+    // Cumulative Monotonic Sum with a counter reset (100 -> 150 -> 20)
+    let sp1 = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+        redaction.NumberValue.Int(100i64)
+    )
+    let sp2 = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+        redaction.NumberValue.Int(150i64)
+    )
+    let sp3 = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64)
+        redaction.NumberValue.Int(20i64)
+    )
+    sm.push_metric(redaction.RawMetricBuilder.new("http.requests").build_sum([sp1.build(), sp2.build(), sp3.build()], 2i32, true))
+
+    // Delta Explicit Histogram
+    let hp = redaction.RawHistogramPointBuilder.new(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64), 10u64)
+    hp.set_sum(.Some(250.0))
+    hp.set_buckets([2u64, 5u64, 2u64, 1u64], [10.0, 50.0, 100.0])
+    sm.push_metric(redaction.RawMetricBuilder.new("http.latency", "", "ms").build_histogram([hp.build()], 1i32))
+
+    // Cumulative Exponential Histogram with scale change (scale 2 -> scale 1)
+    let ep1 = redaction.RawExpHistogramPointBuilder.new(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64), 10u64, 2i32)
+    ep1.set_sum(.Some(20.0))
+    ep1.set_positive(0i32, [5u64, 5u64])
+    let ep2 = redaction.RawExpHistogramPointBuilder.new(ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64), 30u64, 1i32)
+    ep2.set_sum(.Some(80.0))
+    ep2.set_positive(0i32, [30u64])
+    sm.push_metric(redaction.RawMetricBuilder.new("rpc.duration", "", "ms").build_exponential_histogram([ep1.build(), ep2.build()], 2i32))
+
+    rm.push_scope_metrics(sm.build())
+    mb.push_resource_metrics(rm.build())
+    let red_metrics = policy.redact_metrics(mb.build())
+
+    let coord = session.Coordinator.open_pinned(db_path, ddl)?
+    let commit_res = try {
+        let w1 = coord.acquire_write_lease()?
+        let _ = session.WriteLease.commit_traces(move w1, red_traces)?
+        let w2 = coord.acquire_write_lease()?
+        let _ = session.WriteLease.commit_logs(move w2, red_logs)?
+        let w3 = coord.acquire_write_lease()?
+        let _ = session.WriteLease.commit_metrics(move w3, red_metrics)?
+    }
+    match commit_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            session.Coordinator.close(move coord)
+            fail e
+        }
+    }
+
+    // Record one synthetic rejection sample on Coordinator to verify discover_telemetry surfaces it.
+    coord.record_rejection(ingest.RejectionSample.MalformedWire { signal: .Traces })
+
+    (move coord, tid, child_sid, eval_run_id)
+}
+
+test "Engine.Live reads traces, logs, metrics, evals, discover, and read-only SQL purely columnarily" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, metrics_math.TimeZone.Utc } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-query-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("query.duckdb")?
+        let (coord, tid, child_sid, eval_run_id) = seed_full_multi_signal_coordinator(ddl, db_path)?
+        let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        let engine_ref = std.sync.Shared.share(shared)
+
+        let res = provide { Engine.Live(engine_ref) } {
+            try {
+                // 1. discover_telemetry
+                let disc = Engine.discover_telemetry(DiscoverRequest { kind: .Overview })?
+                assert disc.counts.traces == 1u64
+                assert disc.counts.spans == 4u64
+                assert disc.counts.logs == 2u64
+                assert disc.counts.metrics == 4u64
+                assert disc.counts.eval_runs == 1u64
+                assert disc.services.len() == 2u64
+                assert disc.connections.len() == 1u64
+                assert disc.connections[0u64].source_service == "gateway"
+                assert disc.connections[0u64].target_service == "payments-db"
+                assert disc.connections[0u64].error_count == 1u64
+                assert disc.rejections.total_rejected == 1u64
+                assert disc.rejections.counts.malformed_wire == 1u64
+
+                let vals = Engine.discover_telemetry(DiscoverRequest {
+                    kind: .AttributeValues
+                    attribute_key: .Some("env")
+                })?
+                assert vals.attribute_values.contains("prod")
+
+                // 2. search_traces + get_trace (verifying build_trace_tree CycleCut + self_duration + events + logs!)
+                let tr_search = Engine.search_traces(TraceSearchRequest { status: .Some(.Error) })?
+                assert tr_search.traces.len() == 1u64
+                assert tr_search.traces[0u64].trace_id == tid
+                assert tr_search.traces[0u64].root_service == "gateway"
+                assert tr_search.traces[0u64].error_count == 1u64
+                assert tr_search.traces[0u64].error_services == ["payments-db"]
+
+                let tr_detail = Engine.get_trace(GetTraceRequest { trace_id: .Some(tid) })?
+                assert tr_detail.total_spans == 4u64
+                assert tr_detail.error_count == 1u64
+                assert tr_detail.cycle_cut_count == 1u64
+                assert tr_detail.salvaged_count == 2u64
+                assert tr_detail.spans.len() == 4u64
+                assert tr_detail.spans[0u64].parent_link == signals.ParentLink.Root
+                assert tr_detail.spans[0u64].self_duration_ns == 40_000_000u64
+                assert tr_detail.spans[0u64].events.len() == 1u64
+                assert tr_detail.spans[0u64].attributes.to_json_edge().contains("\"/checkout\"")
+                assert tr_detail.linked_logs.len() == 2u64
+
+                // Focused single-span lookup by spanId alone
+                let sp_detail = Engine.get_trace(GetTraceRequest { span_id: .Some(child_sid) })?
+                assert sp_detail.spans.len() == 1u64
+                assert sp_detail.spans[0u64].span_id == child_sid
+                assert sp_detail.spans[0u64].status.is_error()
+
+                // 3. search_logs + get_log (7-band SeverityHistogram + SpanLink + VariantBlob)
+                let lg_search = Engine.search_logs(LogSearchRequest { service_name: .Some("payments-db") })?
+                assert lg_search.total_matching == 2u64
+                assert lg_search.severity_histogram.info == 1u64
+                assert lg_search.severity_histogram.error == 1u64
+                assert lg_search.logs.len() == 2u64
+                let first_log = lg_search.logs[0u64]
+                assert first_log.severity.is_error()
+                assert first_log.body.to_text_edge() == "db connection timeout"
+                assert first_log.span_link == .Some(signals.SpanLink.with_span(tid, child_sid))
+
+                let lg_detail = Engine.get_log(first_log.log_id)?
+                assert lg_detail.body.to_text_edge() == "db connection timeout"
+                assert lg_detail.attributes.to_json_edge().contains("\"retry\":\"true\"")
+
+                // 4. search_metrics + get_metric across all 4 metric types!
+                let mt_search = Engine.search_metrics(MetricSearchRequest { service_name: .Some("gateway") })?
+                assert mt_search.metrics.len() == 4u64
+
+                let g_det = Engine.get_metric(GetMetricRequest { name: .Some("http.inflight") })?
+                assert g_det.series.len() == 1u64
+                assert g_det.series[0u64].scalar_view.is_some()
+                assert !g_det.series[0u64].gauge_buckets.is_empty()
+
+                let s_det = Engine.get_metric(GetMetricRequest { name: .Some("http.requests") })?
+                assert s_det.series.len() == 1u64
+                assert s_det.series[0u64].reset_count == 1u64
+
+                let h_det = Engine.get_metric(GetMetricRequest { name: .Some("http.latency") })?
+                assert h_det.series.len() == 1u64
+                assert h_det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(10u64))
+                assert h_det.series[0u64].quantiles.len() == 4u64
+                assert h_det.series[0u64].quantiles[0u64].value.is_some()
+
+                let e_det = Engine.get_metric(GetMetricRequest { name: .Some("rpc.duration") })?
+                assert e_det.series.len() == 1u64
+                assert e_det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(20u64))
+                assert e_det.series[0u64].quantiles[0u64].value.is_some()
+
+                // 5. search_evals + get_eval
+                let ev_runs = Engine.search_evals(EvalSearchRequest { kind: .Runs })?
+                assert ev_runs.runs.len() == 1u64
+                assert ev_runs.runs[0u64].run_id == eval_run_id
+                assert ev_runs.runs[0u64].passed_count == 1u64
+                assert ev_runs.runs[0u64].avg_score == .Some(1.0)
+
+                let ev_errs = Engine.search_evals(EvalSearchRequest { kind: .Errors })?
+                assert ev_errs.error_facets.len() == 1u64
+                assert ev_errs.error_facets[0u64].error_message == "exit code 1"
+
+                let ev_tags = Engine.search_evals(EvalSearchRequest { kind: .Tags })?
+                assert ev_tags.tags.len() == 1u64
+                assert ev_tags.tags[0u64].tag == "baseline"
+
+                let ev_det = Engine.get_eval(GetEvalRequest { run_ids: [eval_run_id] })?
+                assert ev_det.items.len() == 1u64
+                assert ev_det.items[0u64].grades.len() == 1u64
+                assert ev_det.items[0u64].input.to_json_edge().contains("\"prompt\":\"fix it\"")
+
+                // 6. query_telemetry read-only SQL + exact 64-bit integer + rejection of writes
+                let q_ok = Engine.query_telemetry("select 9007199254740993::bigint as exact_id, count(*) as spans from spans", 25u64)?
+                assert q_ok.rows.len() == 1u64
+                assert q_ok.rows[0u64][0u64] == Cell.Int64(9_007_199_254_740_993i64)
+                assert q_ok.rows[0u64][1u64] == Cell.Int64(4i64)
+
+                let q_bad = try { Engine.query_telemetry("delete from spans", 25u64)? }
+                assert q_bad is .Err(Error { code: "read_only_violation", .. })
+            }
+        }
+
+        std.sync.Shared.release_mutex_with(move engine_ref) { move c => session.Coordinator.release(move c) }
+        std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+        session.Coordinator.close(move coord)
+        res?
+    }
+}
+
+test "Engine.Live reduces cumulative ExponentialHistogram with widening zero_threshold without false reset" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, metrics_math.TimeZone.Utc } {
+        let ddl = test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", ddl)?
+        defer session.Coordinator.close(move coord)
+
+        // Scrape 1 (t=10s): zero_threshold=0.0, 5 samples in (1, 2], count=5
+        let dp1 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+            5u64
+            0i32
+        )
+        dp1.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp1.set_sum(.Some(7.5))
+        dp1.set_zero(0u64, 0.0)
+        dp1.set_positive(0i32, [5u64])
+
+        // Scrape 2 (t=20s): SDK widens zero_threshold=2.0 (folding the 5 samples into zero_count=5)
+        // and records 3 new samples in (2, 4] (offset 1, count=8).
+        let dp2 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64)
+            8u64
+            0i32
+        )
+        dp2.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp2.set_sum(.Some(16.5))
+        dp2.set_zero(5u64, 2.0)
+        dp2.set_positive(1i32, [3u64])
+
+        // Scrape 3 (t=30s): same zero_threshold=2.0, zero new samples (pure idle scrape).
+        let dp3 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_030_000_000_000u64)
+            8u64
+            0i32
+        )
+        dp3.set_start_time(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        dp3.set_sum(.Some(16.5))
+        dp3.set_zero(5u64, 2.0)
+        dp3.set_positive(1i32, [3u64])
+
+        let exp_m = redaction.RawMetricBuilder.new("cum.exp.widen", "widening zero threshold", "ms")
+            .build_exponential_histogram([dp1.build(), dp2.build(), dp3.build()], 2i32)
+        let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.new("meter", "1.0", redaction.RawMap.empty()))
+        sm.push_metric(exp_m)
+        let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.new(make_raw_map([("service.name", "gateway")])))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let redacted = policy.redact_metrics(mb.build())
+
+        let wl = coord.acquire_write_lease()?
+        let (_rep, _gen) = session.WriteLease.commit_metrics(move wl, redacted)?
+
+        let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+        provide { Engine.Live(shared) } {
+            let det = Engine.get_metric(GetMetricRequest { name: .Some("cum.exp.widen") })?
+            assert det.series.len() == 1u64
+            assert det.series[0u64].reset_count == 0u64
+            assert det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(3u64))
+            assert det.series[0u64].histogram_sum == .Some(9.0)
+        }
+    }
+}
+
+test "Engine.Fixture operates purely in memory without DuckDB or Fs" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let coord = session.Coordinator.open_pinned(":memory:", ddl)?
+        let ep = coord.epoch()
+        let gen = coord.commit_gen()
+        session.Coordinator.close(move coord)
+
+        let tid = ids.TraceId.from_hex("0102030405060708090a0b0c0d0e0f10")?
+        let data = FixtureData.empty(ep, gen)
+        data.traces.push(TraceSummary {
+            trace_id: tid
+            root_service: "fixture-svc"
+            root_span_name: "GET /ping"
+            start_time: ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+            end_time: ids.TimestampNs.from_u64(1_700_000_000_050_000_000u64)
+            duration_ns: 50_000_000u64
+            span_count: 1u64
+            error_count: 0u64
+            error_services: []
+        })
+        let shared = std.sync.Shared.new_mutex(move data)
+        let f_ref = std.sync.Shared.share(shared)
+        let res = provide { Engine.Fixture(f_ref) } {
+            try {
+                let snap = Engine.epoch_state()?
+                assert snap.epoch.id() == 1u64
+                let ts = Engine.search_traces(TraceSearchRequest { service_name: .Some("fixture-svc") })?
+                assert ts.traces.len() == 1u64
+                assert ts.traces[0u64].trace_id == tid
+            }
+        }
+        std.sync.Shared.release_mutex(move f_ref)
+        std.sync.Shared.release_mutex(move shared)
+        res?
+    }
+}

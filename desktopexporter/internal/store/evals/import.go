@@ -45,11 +45,7 @@ func ImportPath(
 		return ImportSummary{}, err
 	}
 	if redactor == nil {
-		var err error
-		redactor, err = redaction.Default()
-		if err != nil {
-			return ImportSummary{}, fmt.Errorf("load default redactor: %w", err)
-		}
+		return ImportSummary{}, redaction.ErrNilRedactor
 	}
 
 	if preErr := checkPreDetectFileBounds(rawPath); preErr != nil {

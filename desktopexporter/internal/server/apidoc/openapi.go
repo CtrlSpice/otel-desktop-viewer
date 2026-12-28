@@ -239,6 +239,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": apiResponse("Stored record ID, or null if no match exists.", "application/json", map[string]any{"type": []string{"object", "null"}, "required": []string{"id"}, "properties": map[string]any{"id": text, "spanId": text}}),
 			"400": apiResponse("Invalid target or unsupported signal.", "text/plain", text),
+			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
 			"413": apiResponse("Target exceeds 20 MiB.", "text/plain", text),
 			"500": apiResponse("Lookup failed.", "text/plain", text),
 		},
@@ -302,7 +303,7 @@ func OpenAPIDocument() map[string]any {
 			"503": apiResponse("Evaluation store is unavailable.", "application/json", evalImportErrSchema),
 		},
 	}}
-	arrowMethods := rpc.ArrowMethods()
+	arrowMethods := rpc.DefaultRegistry().ArrowMethods()
 	arrowSuccess := apiResponse("Arrow IPC stream; Cache-Control: no-store. Discard interrupted streams.", rpc.ArrowStreamContentType, map[string]any{"type": "string", "format": "binary"})
 	arrowSuccess["headers"] = map[string]any{"X-Arrow-Rows": map[string]any{"description": "Expected total row count; validate the complete stream.", "schema": map[string]any{"type": "integer", "minimum": 0}}}
 	paths["/api/data/{method}"] = map[string]any{"post": map[string]any{

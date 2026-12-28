@@ -17,6 +17,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -35,7 +36,7 @@ func TestGetMetricOTLP(t *testing.T) {
 	input := otlpMetricFixture()
 	for range 2 {
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, input)
+			return ingestMetrics(t, ctx, conn, input)
 		}))
 	}
 
@@ -140,7 +141,7 @@ func TestGetMetricOTLP(t *testing.T) {
 func TestGetMetricOTLPWithoutDatapoints(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, otlpMetricFixture())
+		return ingestMetrics(t, ctx, conn, otlpMetricFixture())
 	}))
 	ids := metricMetricIDs(t, s, ctx)
 	for _, name := range []string{"otlp.gauge", "otlp.sum", "otlp.histogram", "otlp.exponential"} {
@@ -189,7 +190,7 @@ func TestGetMetricOTLPWithoutDatapoints(t *testing.T) {
 func TestValidateMetricOTLPRejectsInvalidWireShapes(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, otlpMetricFixture())
+		return ingestMetrics(t, ctx, conn, otlpMetricFixture())
 	}))
 	ids := metricMetricIDs(t, s, ctx)
 	gaugeText := string(getMetricOTLP(t, s, ctx, ids["otlp.gauge"]))
@@ -238,7 +239,7 @@ func TestGetMetricOTLPOwnershipAndEmptyValues(t *testing.T) {
 		dp.Attributes().PutStr("datapoint.owner", owner)
 		dp.Exemplars().AppendEmpty().FilteredAttributes().PutStr("exemplar.owner", owner)
 		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-			return metrics.Ingest(ctx, conn, batch)
+			return ingestMetrics(t, ctx, conn, batch)
 		}))
 	}
 	other := pmetric.NewMetrics()
@@ -251,7 +252,7 @@ func TestGetMetricOTLPOwnershipAndEmptyValues(t *testing.T) {
 	otherMetric.SetDescription("must-not-leak")
 	otherMetric.SetEmptyGauge().DataPoints().AppendEmpty().SetTimestamp(999)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, other)
+		return ingestMetrics(t, ctx, conn, other)
 	}))
 
 	var id string
@@ -279,7 +280,7 @@ func TestGetMetricOTLPOwnershipAndEmptyValues(t *testing.T) {
 	em.SetName("empty-occurrence")
 	em.SetEmptyGauge()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, empty)
+		return ingestMetrics(t, ctx, conn, empty)
 	}))
 	emptyID := metricMetricIDs(t, s, ctx)["empty-occurrence"]
 	emptyRaw := getMetricOTLP(t, s, ctx, emptyID)
@@ -306,10 +307,11 @@ func TestGetMetricOTLPRejectsUnsupportedMetricTypes(t *testing.T) {
 	m := summary.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	m.SetName("unsupported-summary")
 	m.SetEmptySummary()
+	sealed := redactiontest.SealMetrics(t, summary)
 	var rejected ingest.Rejected
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
 		var err error
-		rejected, err = metrics.IngestReport(ctx, conn, summary)
+		rejected, err = metrics.IngestReport(ctx, conn, sealed)
 		return err
 	}))
 	require.Equal(t, 1, rejected.Count())
@@ -321,7 +323,7 @@ func TestGetMetricOTLPRejectsUnsupportedMetricTypes(t *testing.T) {
 	gm.SetName("future-metric")
 	gm.SetEmptyGauge()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, gauge)
+		return ingestMetrics(t, ctx, conn, gauge)
 	}))
 
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -356,7 +358,7 @@ func TestGetMetricOTLPRejectsStoredNullAndInvalidOneof(t *testing.T) {
 			dp.SetTimestamp(1)
 			dp.SetIntValue(1)
 			require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, data)
+				return ingestMetrics(t, ctx, conn, data)
 			}))
 			id := metricMetricIDs(t, s, ctx)["guard"]
 			err := s.WithDBRead(func(db *sql.DB) error {
@@ -654,8 +656,10 @@ func BenchmarkGetMetricOTLP(b *testing.B) {
 					}
 				}
 			}
+			sealed := redactiontest.SealMetrics(b, data)
 			require.NoError(b, s.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(ctx, conn, data)
+				_, err := metrics.IngestReport(ctx, conn, sealed)
+				return err
 			}))
 			var id string
 			require.NoError(b, s.WithDBRead(func(db *sql.DB) error {
@@ -685,7 +689,7 @@ func BenchmarkGetMetricOTLP(b *testing.B) {
 func TestGetMetricOTLPJSONReplay(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return metrics.Ingest(ctx, conn, otlpMetricFixture())
+		return ingestMetrics(t, ctx, conn, otlpMetricFixture())
 	}))
 	for name, id := range metricMetricIDs(t, s, ctx) {
 		t.Run(name, func(t *testing.T) {
@@ -721,7 +725,7 @@ func TestGetMetricOTLPJSONReplay(t *testing.T) {
 			// A second real store must retain the same negative zero after replay.
 			target, targetCtx := storetest.New(t)
 			require.NoError(t, target.WithConn(func(conn driver.Conn) error {
-				return metrics.Ingest(targetCtx, conn, decoded)
+				return ingestMetrics(t, targetCtx, conn, decoded)
 			}))
 			replayed := getMetricOTLP(t, target, targetCtx, metricMetricIDs(t, target, targetCtx)[name])
 			assert.JSONEq(t, string(getMetricOTLP(t, s, ctx, id)), string(replayed))
@@ -753,7 +757,7 @@ func TestGetMetricOTLPMetadataSignedZeroReplay(t *testing.T) {
 			// Check actual pdata JSON replay and a second store, not JSON equality
 			// (whose numeric comparison treats both signs as equal).
 			for range 2 {
-				require.NoError(t, s.WithConn(func(c driver.Conn) error { return metrics.Ingest(ctx, c, data) }))
+				require.NoError(t, s.WithConn(func(c driver.Conn) error { return ingestMetrics(t, ctx, c, data) }))
 				id := metricMetricIDs(t, s, ctx)["signed-zero-metadata"]
 				decoded, err := (&pmetric.JSONUnmarshaler{}).UnmarshalMetrics(getMetricOTLP(t, s, ctx, id))
 				require.NoError(t, err)

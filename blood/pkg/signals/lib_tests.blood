@@ -1,0 +1,270 @@
+namespace signals
+
+priv fn must_span_id(bits: u64) -> ids.SpanId fails { ids.InvalidSpanId } {
+    ids.SpanId.from_u64(bits)?
+}
+
+priv fn must_trace_id(hi: u64, lo: u64) -> ids.TraceId fails { ids.InvalidTraceId } {
+    ids.TraceId.from_parts(hi, lo)?
+}
+
+priv fn make_span(id_bits: u64, parent_bits: Option<u64>, start: u64, dur: u64, status: SpanStatus) -> SpanNodeInput fails { ids.InvalidSpanId } {
+    let sid = must_span_id(id_bits)?
+    let pid: Option<ids.SpanId> = match parent_bits {
+        .Some(p) => .Some(must_span_id(p)?)
+        .None => .None
+    }
+    SpanNodeInput {
+        span_id: sid
+        parent_span_id: pid
+        interval: SpanInterval.new(ids.TimestampNs.from_u64(start), ids.TimestampNs.from_u64(start + dur))
+        status: status.clone()
+    }
+}
+
+test "SpanInterval clamps skewed end without underflow and preserves raw_end" {
+    let normal = SpanInterval.new(ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.from_u64(1500u64))
+    assert !normal.was_clamped()
+    assert normal.duration_ns() == 500u64
+    assert normal.skew_ns() == 0u64
+    assert normal.end().as_u64() == 1500u64
+    assert normal.raw_end().as_u64() == 1500u64
+
+    let skewed = SpanInterval.new(ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.from_u64(850u64))
+    assert skewed.was_clamped()
+    assert skewed.duration_ns() == 0u64
+    assert skewed.skew_ns() == 150u64
+    assert skewed.end().as_u64() == 1000u64
+    assert skewed.raw_end().as_u64() == 850u64
+    assert skewed.offset_from(ids.TimestampNs.from_u64(900u64)) == 100u64
+    assert skewed.offset_from(ids.TimestampNs.from_u64(1200u64)) == 0u64
+}
+
+test "SpanStatus drops stray messages on Unset and Ok and formats unknown wire codes" {
+    let s_unset = SpanStatus.from_raw(0i32, "ignored")
+    assert s_unset == SpanStatus.Unset
+    assert !s_unset.is_error()
+    assert s_unset.code() == 0i32
+    assert s_unset.label() == "Unset"
+    assert s_unset.message().is_none()
+
+    let s_ok = SpanStatus.from_raw(1i32, "should not survive on Ok")
+    assert s_ok == SpanStatus.Ok
+    assert !s_ok.is_error()
+    assert s_ok.code() == 1i32
+    assert s_ok.label() == "Ok"
+    assert s_ok.message().is_none()
+
+    let s_err = SpanStatus.from_raw(2i32, "connection refused")
+    assert s_err == SpanStatus.Error { message: "connection refused" }
+    assert s_err.is_error()
+    assert s_err.code() == 2i32
+    assert s_err.label() == "Error"
+    let .Some(msg) = s_err.message() else {
+        assert false
+        return
+    }
+    assert msg == "connection refused"
+
+    assert SpanStatus.from_raw(99i32, "unknown") == SpanStatus.Unset
+    assert (try SpanStatus.try_from_raw(99i32, "unknown")) is .Err(UnknownStatusCode { code: 99i32 })
+    assert (try SpanStatus.try_from_raw(-1i32, "")) is .Err(UnknownStatusCode { code: -1i32 })
+
+    assert format_status_code_label(0i32) == "Unset"
+    assert format_status_code_label(1i32) == "Ok"
+    assert format_status_code_label(2i32) == "Error"
+    assert format_status_code_label(99i32) == "Unknown (99)"
+    assert format_status_code_label(-1i32) == "Unknown (-1)"
+}
+
+test "Severity maps 0..=24 with total order, bands 0..=6, and Go-compatible labels" {
+    assert (try Severity.from_number(-1i32)) is .Err(InvalidSeverity { number: -1i32 })
+    assert (try Severity.from_number(25i32)) is .Err(InvalidSeverity { number: 25i32 })
+
+    let prev: Option<Severity> = .None
+    for n in 0i32..=24i32 {
+        let sev = Severity.from_number(n)?
+        assert sev.number() == n.to_u8()
+        if prev is .Some(p) {
+            assert p < sev
+        }
+        prev = .Some(sev)
+    }
+
+    assert Severity.from_number(0i32)?.band() == 0u8
+    assert Severity.from_number(1i32)?.band() == 1u8
+    assert Severity.from_number(4i32)?.band() == 1u8
+    assert Severity.from_number(5i32)?.band() == 2u8
+    assert Severity.from_number(9i32)?.band() == 3u8
+    assert Severity.from_number(13i32)?.band() == 4u8
+    assert Severity.from_number(17i32)?.band() == 5u8
+    assert Severity.from_number(21i32)?.band() == 6u8
+    assert Severity.from_number(24i32)?.band() == 6u8
+
+    assert !(Severity.from_number(12i32)? >= SEVERITY_WARN)
+    assert Severity.from_number(13i32)? >= SEVERITY_WARN
+    assert Severity.from_number(16i32)? >= SEVERITY_WARN
+    assert !Severity.from_number(16i32)?.is_error()
+    assert Severity.from_number(17i32)?.is_error()
+    assert Severity.from_number(24i32)?.is_error()
+
+    assert Severity.from_number_clamped(-5i32) == Severity.Unspecified
+    assert Severity.from_number_clamped(99i32) == Severity.Fatal { sub: 4u8 }
+    assert Severity.from_number_clamped(99i32).label() == "FATAL"
+    assert Severity.from_number(13i32)?.display_label("") == "WARN"
+    assert Severity.from_number(13i32)?.display_label("WARNING") == "WARNING"
+
+    // Out-of-range manually constructed sub-levels stay canonical under Eq, Ord, and is_error.
+    assert Severity.Error { sub: 0u8 } == Severity.Error { sub: 1u8 }
+    assert Severity.Error { sub: 0u8 }.is_error()
+    assert Severity.Error { sub: 0u8 } >= SEVERITY_ERROR
+    assert Severity.Trace { sub: 0u8 } == Severity.Trace { sub: 1u8 }
+    assert Severity.Trace { sub: 99u8 } == Severity.Trace { sub: 4u8 }
+    assert Severity.Trace { sub: 99u8 } < Severity.Debug { sub: 0u8 }
+}
+
+test "SpanLink rejects orphan SpanId without valid TraceId" {
+    let tid = must_trace_id(0u64, 0x2au64)?
+    let sid = must_span_id(0x7u64)?
+
+    let empty = SpanLink.from_optional(.None, .None)?
+    assert empty.is_none()
+
+    let trace_only = SpanLink.from_optional(.Some(tid), .None)?
+    assert trace_only == .Some(SpanLink.trace_only(tid))
+
+    let full = SpanLink.from_optional(.Some(tid), .Some(sid))?
+    assert full == .Some(SpanLink.with_span(tid, sid))
+
+    assert (try SpanLink.from_optional(.None, .Some(sid))) is .Err(InvalidSpanLink.OrphanSpanId { .. })
+    assert SpanLink.from_optional_lossy(.None, .Some(sid)).is_none()
+}
+
+test "build_trace_tree matches Go TestGetTraceViewReportsUnplacedSpans golden cases" {
+    // 1. Healthy trace with tied timestamps (inserted in reverse ID order).
+    let healthy = build_trace_tree([
+        make_span(4u64, .None, 100u64, 10u64, .Ok)?
+        make_span(1u64, .None, 100u64, 50u64, .Ok)?
+        make_span(3u64, .Some(1u64), 110u64, 10u64, .Error { message: "db timeout" })?
+        make_span(2u64, .Some(1u64), 110u64, 10u64, .Unset)?
+    ])
+    assert healthy.len() == 4u64
+    assert healthy.salvaged_count() == 0u64
+    assert healthy.cycle_cut_count() == 0u64
+    assert healthy.nodes()[0u64].span_id() == must_span_id(1u64)?
+    assert healthy.nodes()[0u64].depth() == 0u32
+    assert healthy.nodes()[1u64].span_id() == must_span_id(2u64)?
+    assert healthy.nodes()[1u64].depth() == 1u32
+    assert healthy.nodes()[1u64].parent_link() == ParentLink.Attached { parent_ix: 0u32 }
+    assert healthy.nodes()[2u64].span_id() == must_span_id(3u64)?
+    assert healthy.nodes()[2u64].depth() == 1u32
+    assert healthy.nodes()[3u64].span_id() == must_span_id(4u64)?
+    assert healthy.nodes()[3u64].depth() == 0u32
+    assert healthy.nodes()[3u64].parent_link() == ParentLink.Root
+
+    // 2. Root plus 2-cycle (`12 <-> 13`).
+    let with_cycle = build_trace_tree([
+        make_span(0x11u64, .None, 100u64, 10u64, .Ok)?
+        make_span(0x12u64, .Some(0x13u64), 110u64, 10u64, .Unset)?
+        make_span(0x13u64, .Some(0x12u64), 120u64, 10u64, .Unset)?
+    ])
+    assert with_cycle.len() == 3u64
+    assert with_cycle.salvaged_count() == 2u64
+    assert with_cycle.cycle_cut_count() == 1u64
+    assert with_cycle.nodes()[1u64].span_id() == must_span_id(0x12u64)?
+    assert with_cycle.nodes()[1u64].parent_link() == ParentLink.CycleCut { parent_id: must_span_id(0x13u64)? }
+    assert with_cycle.nodes()[2u64].span_id() == must_span_id(0x13u64)?
+    assert with_cycle.nodes()[2u64].parent_link() == ParentLink.Attached { parent_ix: 1u32 }
+
+    // 3. Self-parenting span (`21 -> 21`).
+    let self_cycle = build_trace_tree([
+        make_span(0x21u64, .Some(0x21u64), 100u64, 10u64, .Error { message: "loop" })?
+    ])
+    assert self_cycle.len() == 1u64
+    assert self_cycle.salvaged_count() == 1u64
+    assert self_cycle.cycle_cut_count() == 1u64
+    assert self_cycle.nodes()[0u64].parent_link() == ParentLink.CycleCut { parent_id: must_span_id(0x21u64)? }
+
+    // 4. Genuine root + 2-cycle with branched subtree (`30`, `31 <-> 32`, `33 -> 31`, `34 -> 33`, `35 -> 31`).
+    let subtree = build_trace_tree([
+        make_span(0x30u64, .None, 150u64, 10u64, .Ok)?
+        make_span(0x31u64, .Some(0x32u64), 100u64, 10u64, .Error { message: "e1" })?
+        make_span(0x32u64, .Some(0x31u64), 110u64, 10u64, .Unset)?
+        make_span(0x33u64, .Some(0x31u64), 120u64, 10u64, .Unset)?
+        make_span(0x34u64, .Some(0x33u64), 130u64, 10u64, .Error { message: "e2" })?
+        make_span(0x35u64, .Some(0x31u64), 120u64, 10u64, .Unset)?
+    ])
+    assert subtree.len() == 6u64
+    assert subtree.salvaged_count() == 5u64
+    assert subtree.cycle_cut_count() == 1u64
+    assert subtree.nodes()[0u64].span_id() == must_span_id(0x30u64)?
+    assert subtree.nodes()[1u64].span_id() == must_span_id(0x31u64)?
+    assert subtree.nodes()[1u64].is_cycle_cut()
+    assert subtree.nodes()[2u64].span_id() == must_span_id(0x32u64)?
+    assert subtree.nodes()[3u64].span_id() == must_span_id(0x33u64)?
+    assert subtree.nodes()[4u64].span_id() == must_span_id(0x34u64)?
+    assert subtree.nodes()[4u64].depth() == 2u32
+    assert subtree.nodes()[5u64].span_id() == must_span_id(0x35u64)?
+    assert subtree.nodes()[5u64].depth() == 1u32
+    assert subtree.ancestors(4u32) == [3u32, 1u32]
+
+    // 5. Two independent cycles (`41 <-> 42`, `43 <-> 44`).
+    let two_cycles = build_trace_tree([
+        make_span(0x41u64, .Some(0x42u64), 100u64, 10u64, .Unset)?
+        make_span(0x42u64, .Some(0x41u64), 110u64, 10u64, .Unset)?
+        make_span(0x43u64, .Some(0x44u64), 120u64, 10u64, .Unset)?
+        make_span(0x44u64, .Some(0x43u64), 130u64, 10u64, .Unset)?
+    ])
+    assert two_cycles.len() == 4u64
+    assert two_cycles.salvaged_count() == 4u64
+    assert two_cycles.cycle_cut_count() == 2u64
+    assert two_cycles.nodes()[0u64].span_id() == must_span_id(0x41u64)?
+    assert two_cycles.nodes()[2u64].span_id() == must_span_id(0x43u64)?
+
+    // 6. Real root + missing-parent orphan + cycle stay distinct.
+    let orphan_and_cycle = build_trace_tree([
+        make_span(0x51u64, .None, 100u64, 10u64, .Ok)?
+        make_span(0x52u64, .Some(0xffu64), 110u64, 10u64, .Unset)?
+        make_span(0x53u64, .Some(0x54u64), 120u64, 10u64, .Unset)?
+        make_span(0x54u64, .Some(0x53u64), 130u64, 10u64, .Unset)?
+    ])
+    assert orphan_and_cycle.len() == 4u64
+    assert orphan_and_cycle.salvaged_count() == 2u64
+    assert orphan_and_cycle.cycle_cut_count() == 1u64
+    assert orphan_and_cycle.nodes()[0u64].parent_link() == ParentLink.Root
+    assert orphan_and_cycle.nodes()[1u64].parent_link() == ParentLink.MissingParent { parent_id: must_span_id(0xffu64)? }
+    assert !orphan_and_cycle.nodes()[1u64].is_salvaged()
+    assert orphan_and_cycle.nodes()[2u64].parent_link() == ParentLink.CycleCut { parent_id: must_span_id(0x54u64)? }
+
+    // 7. Earlier child attached to a cycle (`63 -> 61` at 0, `61 -> 62` at 10, `62 -> 61` at 20).
+    let early_child = build_trace_tree([
+        make_span(0x63u64, .Some(0x61u64), 100u64, 10u64, .Unset)?
+        make_span(0x61u64, .Some(0x62u64), 110u64, 10u64, .Unset)?
+        make_span(0x62u64, .Some(0x61u64), 120u64, 10u64, .Unset)?
+    ])
+    assert early_child.len() == 3u64
+    assert early_child.salvaged_count() == 3u64
+    assert early_child.cycle_cut_count() == 1u64
+    assert early_child.nodes()[0u64].span_id() == must_span_id(0x61u64)?
+    assert early_child.nodes()[0u64].is_cycle_cut()
+    assert early_child.nodes()[1u64].span_id() == must_span_id(0x63u64)?
+    assert early_child.nodes()[1u64].parent_link() == ParentLink.Attached { parent_ix: 0u32 }
+    assert early_child.nodes()[2u64].span_id() == must_span_id(0x62u64)?
+    assert early_child.nodes()[2u64].parent_link() == ParentLink.Attached { parent_ix: 0u32 }
+
+    // 8. Error navigation `[` / `]` (strict and wrapping).
+    assert subtree.error_count() == 2u64
+    assert subtree.error_indices() == [1u32, 4u32]
+    assert subtree.error_position(1u32) == .Some(0u32)
+    assert subtree.error_position(4u32) == .Some(1u32)
+    assert subtree.error_position(2u32) == .None
+    assert subtree.next_error(.None) == .Some(1u32)
+    assert subtree.next_error(.Some(1u32)) == .Some(4u32)
+    assert subtree.next_error(.Some(4u32)) == .None
+    assert subtree.prev_error(.None) == .None
+    assert subtree.prev_error(.Some(1u32)) == .None
+    assert subtree.prev_error(.Some(4u32)) == .Some(1u32)
+    assert subtree.next_error_wrapping(.Some(4u32)) == .Some(1u32)
+    assert subtree.prev_error_wrapping(.None) == .Some(4u32)
+    assert subtree.prev_error_wrapping(.Some(1u32)) == .Some(4u32)
+}

@@ -71,14 +71,14 @@ func parseLogGroupBy(raw string) ([]string, error) {
 func writeLogAggregateResult(out io.Writer, raw json.RawMessage, jsonOutput bool) (logAggregateResult, error) {
 	var parsed logAggregateResult
 	if jsonOutput {
-		_ = json.Unmarshal(raw, &parsed)
+		_ = decodeExactJSON(raw, &parsed)
 		if _, err := out.Write(raw); err != nil {
 			return parsed, err
 		}
 		_, err := io.WriteString(out, "\n")
 		return parsed, err
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := decodeExactJSON(raw, &parsed); err != nil {
 		return parsed, fmt.Errorf("decoding aggregateLogs response: %w", err)
 	}
 	cols := make([]queryColumn, 0, len(parsed.GroupBy)+2)

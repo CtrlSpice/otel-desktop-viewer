@@ -10,8 +10,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (h *Handler) searchLogSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseSearchParams(req.Params)
+func (h *Handler) searchLogSummaries(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseSearchParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -20,8 +20,8 @@ func (h *Handler) searchLogSummaries(ctx context.Context, req *jsonrpc2.Request)
 	})
 }
 
-func (h *Handler) searchLogPage(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseLogPageParams(req.Params)
+func (h *Handler) searchLogPage(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseLogPageParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -30,8 +30,8 @@ func (h *Handler) searchLogPage(ctx context.Context, req *jsonrpc2.Request) (any
 	})
 }
 
-func (h *Handler) aggregateLogs(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseAggregateLogsParams(req.Params)
+func (h *Handler) aggregateLogs(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseAggregateLogsParams(rawParams)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func parseAggregateLogsParams(raw json.RawMessage) (*aggregateLogsParams, error)
 	}
 	var stepNs *int64
 	if len(values) > 4 && values[4] != nil {
-		step, err := parseTimestampParam(values[4], "stepNs")
+		step, err := parseInt64Param(values[4], "stepNs")
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +79,7 @@ func parseAggregateLogsParams(raw json.RawMessage) (*aggregateLogsParams, error)
 	}
 	var limit int64
 	if len(values) > 5 && values[5] != nil {
-		limit, err = parseTimestampParam(values[5], "limit")
+		limit, err = parseInt64Param(values[5], "limit")
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +114,7 @@ func parseLogPageParams(raw json.RawMessage) (*logPageParams, error) {
 	}
 	size := int64(100)
 	if len(values) > 5 && values[5] != nil {
-		size, err = parseTimestampParam(values[5], "pageSize")
+		size, err = parseInt64Param(values[5], "pageSize")
 		if err != nil {
 			return nil, err
 		}
@@ -152,8 +152,8 @@ func parseLogPageParams(raw json.RawMessage) (*logPageParams, error) {
 	return &logPageParams{searchParams: params, page: logs.PageOptions{Size: size, Offset: offset, Columns: columns}}, nil
 }
 
-func (h *Handler) getLogErrorNavigation(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	values, err := decodePositionalParams(req.Params, 2, 6)
+func (h *Handler) getLogErrorNavigation(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	values, err := decodePositionalParams(rawParams, 2, 6)
 	if err != nil {
 		return nil, err
 	}
@@ -177,35 +177,33 @@ func (h *Handler) getLogErrorNavigation(ctx context.Context, req *jsonrpc2.Reque
 	})
 }
 
-func (h *Handler) getTraceLogSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	traceID, err := parseSingleIDParam(req.Params, ErrInvalidTraceID, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getTraceLogSummaries(ctx context.Context, req traceIDReq) (json.RawMessage, error) {
+	traceID := req.TraceID.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.GetTraceLogSummaries(ctx, db, traceID)
 	})
 }
 
-func (h *Handler) clearLogs(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	return h.clearSignal(ctx, req, logs.Clear, "Logs cleared successfully")
+func (h *Handler) clearLogs(ctx context.Context, _ struct{}) (string, error) {
+	return h.clearSignal(ctx, logs.Clear, "Logs cleared successfully")
+}
+
+type logRefReq struct {
+	LogRef LogRefWire `json:"logRef"`
 }
 
 // getLog returns the full LogData for a single log row identified by
 // its tool-minted UUID (the same id returned in Search summaries).
-func (h *Handler) getLog(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	logRef, err := parseSingleIDParam(req.Params, ErrInvalidLogRef, normalizeUUID)
-	if err != nil {
-		return nil, err
-	}
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getLog(ctx context.Context, req logRefReq) (json.RawMessage, error) {
+	logRef := req.LogRef.String()
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.Get(ctx, db, logRef)
 	})
 }
 
 // deleteLogsByRefs deletes one or more specific logs by their IDs.
-func (h *Handler) deleteLogsByRefs(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	logRefs, err := parseIDParams(req.Params, ErrInvalidLogRef, normalizeUUID)
+func (h *Handler) deleteLogsByRefs(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	logRefs, err := parseIDParams(rawParams, ErrInvalidLogRef, normalizeUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -222,12 +220,8 @@ func (h *Handler) deleteLogsByRefs(ctx context.Context, req *jsonrpc2.Request) (
 	}, nil
 }
 
-func (h *Handler) getLogAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
-	}
-
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+func (h *Handler) getLogAttributeDefinitions(ctx context.Context, _ struct{}) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.GetLogAttributeDefinitions(ctx, db)
 	})
 }

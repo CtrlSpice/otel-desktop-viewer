@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
@@ -76,7 +77,7 @@ func BenchmarkIngestBatch(b *testing.B) {
 	for _, spanCount := range []int{100, 1_000, 8_192, 20_000} {
 		b.Run(fmt.Sprintf("spans=%d", spanCount), func(b *testing.B) {
 			ctx := context.Background()
-			td := benchTraces(spanCount)
+			sealed := redactiontest.SealTraces(b, benchTraces(spanCount))
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -88,9 +89,16 @@ func BenchmarkIngestBatch(b *testing.B) {
 				b.StartTimer()
 
 				start := time.Now()
-				err = s.WithConn(func(conn driver.Conn) error {
-					return spans.Ingest(ctx, conn, td)
-				})
+				prepared, err := spans.Prepare(ctx, sealed)
+				var lockElapsed time.Duration
+				if err == nil {
+					lockStart := time.Now()
+					err = s.WithConn(func(conn driver.Conn) error {
+						_, ingestErr := spans.IngestPrepared(ctx, conn, prepared)
+						return ingestErr
+					})
+					lockElapsed = time.Since(lockStart)
+				}
 				elapsed := time.Since(start)
 
 				b.StopTimer()
@@ -98,6 +106,7 @@ func BenchmarkIngestBatch(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.ReportMetric(float64(elapsed.Milliseconds()), "ms/batch")
+				b.ReportMetric(float64(lockElapsed.Milliseconds()), "lock-ms/batch")
 				s.Close()
 				b.StartTimer()
 			}
@@ -112,8 +121,10 @@ func BenchmarkSearchTraceSummariesLimit(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
+	sealed := redactiontest.SealTraces(b, benchTraces(10_000))
 	if err := s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, benchTraces(10_000))
+		_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+		return ingestErr
 	}); err != nil {
 		b.Fatal(err)
 	}

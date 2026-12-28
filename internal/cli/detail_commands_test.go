@@ -209,7 +209,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 		for _, row := range refs {
 			t.Run(row[1].(string), func(t *testing.T) {
 				ref := row[0].(string)
-				out, err := runCLI(t, "metric", ref, "--endpoint", endpoint, "--json")
+				out, err := runCLI(t, "metric", ref, "--metadata", "--endpoint", endpoint, "--json")
 				require.NoError(t, err)
 				want, err := requestViewerRPC(ctx, http.DefaultClient, endpoint, "getMetric", map[string]any{"metricRef": ref})
 				require.NoError(t, err)
@@ -223,7 +223,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 				}
 				require.NoError(t, json.Unmarshal([]byte(out), &catalogue))
 				require.NotEmpty(t, catalogue.Series)
-				table, err := runCLI(t, "metric", ref, "--endpoint", endpoint)
+				table, err := runCLI(t, "metric", ref, "--metadata", "--endpoint", endpoint)
 				require.NoError(t, err)
 				for _, text := range []string{"METRIC\n", "METADATA\n", "schemaUrl", "metric-resource-schema", "metric-scope-schema", "SCOPE ATTRIBUTES", "9223372036854775807", "SERIES (", "seriesRef", "computed"} {
 					assert.Contains(t, table, text)
@@ -355,7 +355,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 				{[]string{"body", "value", "0", "value"}, "VALUE", "alias-value"},
 				{[]string{"body", "value", "2", "value", "value", "0"}, "VALUE", "alias-value"},
 			}},
-			{"metric", []string{"metric", metricRef}, "getMetric", map[string]any{"metricRef": metricRef}, []fieldAlias{
+			{"metric", []string{"metric", metricRef, "--metadata"}, "getMetric", map[string]any{"metricRef": metricRef}, []fieldAlias{
 				{nil, "METRICTYPE", "Sum"},
 				{nil, "SERIES", nil},
 				{nil, "METADATA", nil},
@@ -448,6 +448,8 @@ func TestDetailThroughProductionServer(t *testing.T) {
 						method = "getMetricSeries"
 						params["seriesRef"], params["startTime"], params["endTime"] = seriesRef, nil, nil
 						args = append(args, "--series", seriesRef)
+					} else {
+						args = append(args, "--metadata")
 					}
 					raw, err := requestViewerRPC(ctx, http.DefaultClient, endpoint, method, params)
 					require.NoError(t, err)
@@ -563,7 +565,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 				"quoted severity":           func(d map[string]any) { d["severityNumber"] = "17" },
 				"missing attribute key":     func(d map[string]any) { delete(d["attributes"].([]any)[0].(map[string]any), "key") },
 			}},
-			{"metric", []string{"metric", metricRef}, "getMetric", map[string]any{"metricRef": metricRef}, map[string]func(map[string]any){
+			{"metric", []string{"metric", metricRef, "--metadata"}, "getMetric", map[string]any{"metricRef": metricRef}, map[string]func(map[string]any){
 				"uppercase-only series": func(d map[string]any) {
 					d["SERIES"] = d["series"]
 					delete(d, "series")
@@ -699,10 +701,14 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 			_, err := runCLI(t, command, "--help", "--endpoint", server.URL)
 			require.NoError(t, err)
 			assert.Zero(t, requests)
-			out, err := runCLI(t, command, ref, "--endpoint", server.URL)
+			callArgs := []string{command, ref, "--endpoint", server.URL}
+			if command == "metric" {
+				callArgs = append(callArgs, "--metadata")
+			}
+			out, err := runCLI(t, callArgs...)
 			require.ErrorContains(t, err, "Record not found")
 			assert.Empty(t, out)
-			out, err = runCLI(t, command, strings.ToUpper(ref), "--endpoint", server.URL, "--json")
+			out, err = runCLI(t, append(callArgs, "--json")...)
 			require.ErrorContains(t, err, "Record not found")
 			assert.Empty(t, out)
 		})
@@ -1036,7 +1042,7 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	dupDP.SetIntValue(1)
 	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, dupData))
 
-	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
+	_, err = runCLI(t, "metric", "cli.requests.total", "--metadata", "--endpoint", endpoint)
 	require.ErrorContains(t, err, "matches multiple metrics")
 	require.ErrorContains(t, err, "--view")
 	require.ErrorContains(t, err, "cli-view-svc")

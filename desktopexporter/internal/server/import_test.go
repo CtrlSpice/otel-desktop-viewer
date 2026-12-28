@@ -72,7 +72,12 @@ func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 		body, err := (&ptrace.JSONMarshaler{}).MarshalTraces(data)
 		require.NoError(t, err)
 		require.Nil(t, lookup("traces", body))
-		require.NoError(t, db.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+		sealed, err := redactor.SealTraces(data)
+		require.NoError(t, err)
+		require.NoError(t, db.WithConn(func(conn driver.Conn) error {
+			_, err := spans.IngestReport(t.Context(), conn, sealed)
+			return err
+		}))
 		target := lookup("traces", body)
 		require.NotNil(t, target)
 		require.Equal(t, span.TraceID().String(), target.ID)
@@ -95,8 +100,12 @@ func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 		body, err := (&plog.JSONMarshaler{}).MarshalLogs(data)
 		require.NoError(t, err)
 		require.Nil(t, lookup("logs", body))
-		redactor.Logs(data)
-		require.NoError(t, db.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, data) }))
+		sealed, err := redactor.SealLogs(data)
+		require.NoError(t, err)
+		require.NoError(t, db.WithConn(func(conn driver.Conn) error {
+			_, err := logs.IngestReport(t.Context(), conn, sealed)
+			return err
+		}))
 		target := lookup("logs", body)
 		require.NotNil(t, target)
 		require.NotEmpty(t, target.ID)
@@ -122,9 +131,10 @@ func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 		body, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(data)
 		require.NoError(t, err)
 		require.Nil(t, lookup("metrics", body))
-		redactor.Metrics(data)
+		sealed, err := redactor.SealMetrics(data)
+		require.NoError(t, err)
 		require.NoError(t, db.WithConn(func(conn driver.Conn) error {
-			_, err := nested.IngestMetrics(t.Context(), conn, data)
+			_, err := nested.IngestMetrics(t.Context(), conn, sealed)
 			return err
 		}))
 		target := lookup("metrics", body)

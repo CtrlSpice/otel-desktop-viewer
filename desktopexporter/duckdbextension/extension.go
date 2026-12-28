@@ -7,7 +7,8 @@
 // through host.GetExtensions().
 //
 // The exporter finds this extension by interface, not by type name: anything in
-// the extensions map exposing `Store() *store.Store` qualifies.
+// the extensions map exposing `Store() *store.Store` and `Redactor() *redaction.Redactor`
+// qualifies.
 package duckdbextension
 
 import (
@@ -93,7 +94,7 @@ func (e *DuckDBExtension) Databases() server.DatabaseManager {
 	return e.databases
 }
 
-// Redactor exposes the active secret redactor to pipeline processors and file imports.
+// Redactor exposes the active secret redactor to the desktop exporter and file imports.
 func (e *DuckDBExtension) Redactor() *redaction.Redactor {
 	return e.redactor.Load()
 }

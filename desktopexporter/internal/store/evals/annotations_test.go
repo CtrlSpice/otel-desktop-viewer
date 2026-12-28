@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,7 @@ func TestEvalAnnotationNormalizationAndValidation(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "harbor/orca-bench",
@@ -47,64 +49,64 @@ func TestEvalAnnotationNormalizationAndValidation(t *testing.T) {
 				Status: ptr("failed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
 		// Invalid scope errors.
-		_, scopeErr := evals.AddTag(ctx, db, "result", "", runID, "flaky")
+		_, scopeErr := evals.AddTagWithRedactor(ctx, db, "result", "", runID, "flaky", red)
 		require.ErrorIs(t, scopeErr, evals.ErrInvalidEvalAnnotationScope)
-		_, emptyKeyErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", "   ", "flaky")
+		_, emptyKeyErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", "   ", "flaky", red)
 		require.ErrorIs(t, emptyKeyErr, evals.ErrInvalidEvalAnnotationScope)
 
 		// Missing target errors.
-		_, missingRunErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", "00000000-0000-0000-0000-000000000099", "flaky")
+		_, missingRunErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", "00000000-0000-0000-0000-000000000099", "flaky", red)
 		require.ErrorIs(t, missingRunErr, evals.ErrAnnotationTargetNotFound)
-		_, missingCaseErr := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "missing-case", "flaky")
+		_, missingCaseErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "missing-case", "flaky", red)
 		require.ErrorIs(t, missingCaseErr, evals.ErrAnnotationTargetNotFound)
-		_, wrongEvalErr := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/other", "fix-lock-order", "flaky")
+		_, wrongEvalErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/other", "fix-lock-order", "flaky", red)
 		require.ErrorIs(t, wrongEvalErr, evals.ErrAnnotationTargetNotFound)
 
 		// Tag normalization, control-character rejection, and 48-rune boundary.
 		for _, badTag := range []string{"", "   ", "bad\ntag", "bad\ttag", "bad\x00tag", strings.Repeat("é", 49)} {
-			_, tagErr := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", badTag)
+			_, tagErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", badTag, red)
 			require.ErrorIs(t, tagErr, evals.ErrInvalidEvalTag, "tag=%q", badTag)
 		}
 
 		maxTag := strings.Repeat("é", 48)
-		resMax, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", maxTag)
+		resMax, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", maxTag, red)
 		require.NoError(t, err)
 		assert.Equal(t, maxTag, resMax.Tag)
 
-		resNorm, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "  harbor/orca-bench  ", "fix-lock-order", "  Bad   Grader ")
+		resNorm, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "  harbor/orca-bench  ", "fix-lock-order", "  Bad   Grader ", red)
 		require.NoError(t, err)
 		assert.Equal(t, "bad grader", resNorm.Tag)
 		assert.Equal(t, []string{"bad grader", maxTag}, resNorm.Tags)
 
 		// Idempotent re-add keeps tag set unchanged.
-		resDup, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "BAD GRADER")
+		resDup, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "BAD GRADER", red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"bad grader", maxTag}, resDup.Tags)
 
 		// Remove one tag and remove a nonexistent tag cleanly.
-		rem1, err := evals.RemoveTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", maxTag)
+		rem1, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", maxTag, red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"bad grader"}, rem1.Tags)
-		remMissing, err := evals.RemoveTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "not-attached")
+		remMissing, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "not-attached", red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"bad grader"}, remMissing.Tags)
 
 		// Note normalization, 2000-rune boundary, and empty-note deletion.
-		_, tooLongErr := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", strings.Repeat("é", 2001))
+		_, tooLongErr := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", strings.Repeat("é", 2001), red)
 		require.ErrorIs(t, tooLongErr, evals.ErrEvalNoteTooLong)
 
 		maxNote := strings.Repeat("é", 2000)
-		noteRes, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  "+maxNote+"  ")
+		noteRes, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  "+maxNote+"  ", red)
 		require.NoError(t, err)
 		assert.Equal(t, maxNote, noteRes.Note)
 
-		updatedNote, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  line 1\n  line 2  ")
+		updatedNote, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  line 1\n  line 2  ", red)
 		require.NoError(t, err)
 		assert.Equal(t, "line 1\n  line 2", updatedNote.Note)
 
@@ -112,7 +114,7 @@ func TestEvalAnnotationNormalizationAndValidation(t *testing.T) {
 		require.NoError(t, db.QueryRow(`select count(*) from eval_notes`).Scan(&noteRows))
 		assert.Equal(t, 1, noteRows)
 
-		clearedNote, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "   ")
+		clearedNote, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "   ", red)
 		require.NoError(t, err)
 		assert.Equal(t, "", clearedNote.Note)
 		require.NoError(t, db.QueryRow(`select count(*) from eval_notes`).Scan(&noteRows))
@@ -120,7 +122,7 @@ func TestEvalAnnotationNormalizationAndValidation(t *testing.T) {
 
 		// Experiment scope ignores evaluation and canonicalizes UUID.
 		noDashRunID := strings.ReplaceAll(runID, "-", "")
-		expTagRes, err := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "ignored-eval", noDashRunID, "Baseline")
+		expTagRes, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "ignored-eval", noDashRunID, "Baseline", red)
 		require.NoError(t, err)
 		assert.Equal(t, evals.AnnotationScopeExperiment, expTagRes.ScopeKind)
 		assert.Equal(t, "", expTagRes.Evaluation)
@@ -136,6 +138,7 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	// Two Harbor runs in "harbor/orca-bench" with DIFFERENT input/target digests (thus distinct case.id UUIDs)
 	// sharing source_case_id = "fix-lock-order", plus a second evaluation "harbor/sql-bench" with identical source_case_id,
@@ -179,7 +182,7 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 				Status: ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run1ID := ingest.FormatUUID(run1Out.ExperimentID)
 
@@ -201,7 +204,7 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 				Status: ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	run2ID := ingest.FormatUUID(run2Out.ExperimentID)
 
@@ -222,7 +225,7 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 				Status: ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	sqlRunID := ingest.FormatUUID(sqlBenchOut.ExperimentID)
 
@@ -243,7 +246,7 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 				Status: ptr("passed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	emptyEvalRunID := ingest.FormatUUID(emptyEvalOut.ExperimentID)
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
@@ -266,23 +269,23 @@ func TestCrossRunHarborKeyingIsolationAndHydrationArrowAndJSON(t *testing.T) {
 	require.NotEqual(t, c1ID, c2ID)
 
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
-		_, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "Flaky")
+		_, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "Flaky", red)
 		require.NoError(t, err)
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  Bad  Grader ")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  Bad  Grader ", red)
 		require.NoError(t, err)
-		_, err = evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  Intermittent lock race  ")
+		_, err = evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", "fix-lock-order", "  Intermittent lock race  ", red)
 		require.NoError(t, err)
 
 		// Tag unnamed case via its UUID (compareKey fallback) and tag empty-evaluation case.
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", unnamedCaseUUID, "follow up")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/orca-bench", unnamedCaseUUID, "follow up", red)
 		require.NoError(t, err)
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "", "fix-lock-order", "unscoped-tag")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "", "fix-lock-order", "unscoped-tag", red)
 		require.NoError(t, err)
 
 		// Experiment-level tags and note on run1.
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", run1ID, "Baseline")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", run1ID, "Baseline", red)
 		require.NoError(t, err)
-		_, err = evals.SetNote(ctx, db, evals.AnnotationScopeExperiment, "", run1ID, "Primary reference run")
+		_, err = evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", run1ID, "Primary reference run", red)
 		require.NoError(t, err)
 		return nil
 	}))
@@ -519,8 +522,12 @@ func TestEvalAnnotationsSurviveRetentionPruning(t *testing.T) {
 		sp.SetStartTimestamp(pcommon.Timestamp(time.Now().Add(-time.Duration(50-i) * time.Minute).UnixNano()))
 		sp.SetEndTimestamp(pcommon.Timestamp(time.Now().Add(-time.Duration(49-i) * time.Minute).UnixNano()))
 	}
-	require.NoError(t, st.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, td) }))
+	require.NoError(t, st.WithConn(func(c driver.Conn) error {
+		_, ingestErr := spans.IngestReport(ctx, c, redactiontest.SealTraces(t, td))
+		return ingestErr
+	}))
 
+	red := redactiontest.Default(t)
 	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "orca-bench",
 		Name:              "run-ret",
@@ -529,16 +536,16 @@ func TestEvalAnnotationsSurviveRetentionPruning(t *testing.T) {
 		Results: []evals.ResultInput{
 			{Case: evals.CaseInput{SourceCaseID: ptr("case-1"), Input: evals.StringValue("in")}, Status: ptr("pass")},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
-		_, err := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, "keep-me")
+		_, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, "keep-me", red)
 		require.NoError(t, err)
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "orca-bench", "case-1", "flaky")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "case-1", "flaky", red)
 		require.NoError(t, err)
-		_, err = evals.SetNote(ctx, db, evals.AnnotationScopeCase, "orca-bench", "case-1", "must survive retention")
+		_, err = evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "orca-bench", "case-1", "must survive retention", red)
 		return err
 	}))
 
@@ -563,6 +570,7 @@ func TestEvalAnnotationRedaction(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	red := redactiontest.Default(t)
 
 	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:        "harbor/redact-bench",
@@ -580,7 +588,7 @@ func TestEvalAnnotationRedaction(t *testing.T) {
 				Status: ptr("failed"),
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 	runID := ingest.FormatUUID(out.ExperimentID)
 
@@ -590,17 +598,17 @@ func TestEvalAnnotationRedaction(t *testing.T) {
 	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
 		// Default redactor masks overlong OpenAI keys into "****" before 48-rune check.
 		longKey := "sk-proj-" + strings.Repeat("aB1_", 20)
-		resLong, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", longKey)
+		resLong, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", longKey, red)
 		require.NoError(t, err)
 		assert.Equal(t, redaction.Mask, resLong.Tag)
 		assert.Equal(t, []string{redaction.Mask}, resLong.Tags)
 
 		// Case-sensitive Basic and Bearer credentials are masked before lowercasing.
-		resBasic, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Basic dXNlcjpwYXNz")
+		resBasic, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Basic dXNlcjpwYXNz", red)
 		require.NoError(t, err)
 		assert.Equal(t, redaction.Mask, resBasic.Tag)
 
-		resBearer, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Bearer SecretTok123")
+		resBearer, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Bearer SecretTok123", red)
 		require.NoError(t, err)
 		assert.Equal(t, redaction.Mask, resBearer.Tag)
 
@@ -612,40 +620,40 @@ func TestEvalAnnotationRedaction(t *testing.T) {
 
 		// Control characters and multiline PEM keys are rejected before redaction without storing.
 		pemTag := "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----"
-		_, pemErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, pemTag)
+		_, pemErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, pemTag, red)
 		require.ErrorIs(t, pemErr, evals.ErrInvalidEvalTag)
-		_, ctrlErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=abc\tdef")
+		_, ctrlErr := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=abc\tdef", red)
 		require.ErrorIs(t, ctrlErr, evals.ErrInvalidEvalTag)
 		var expTagCount int
 		require.NoError(t, db.QueryRow(`select count(*) from eval_tags where scope_kind = 'experiment' and scope_key = $1`, runID).Scan(&expTagCount))
 		assert.Equal(t, 0, expTagCount)
 
 		// RemoveTagWithRedactor deletes "****" when passed "****".
-		remMask, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", redaction.Mask, nil)
+		remMask, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", redaction.Mask, red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"prefix ****"}, remMask.Tags)
 
 		// Re-add "****" and remove it by passing "api_key=secret".
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret")
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret", red)
 		require.NoError(t, err)
-		remByRaw, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret", nil)
+		remByRaw, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret", red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"prefix ****"}, remByRaw.Tags)
 
 		// Legacy pre-existing unredacted tag is removed without touching a separate "****" tag on the same target.
-		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, redaction.Mask)
+		_, err = evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, redaction.Mask, red)
 		require.NoError(t, err)
 		_, err = db.Exec(`
 			insert into eval_tags (scope_kind, evaluation, scope_key, tag, created_at)
 			values ('experiment', '', $1, 'api_key=legacy', 1)`, runID)
 		require.NoError(t, err)
 
-		remLegacy, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=legacy", nil)
+		remLegacy, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=legacy", red)
 		require.NoError(t, err)
 		assert.Equal(t, []string{redaction.Mask}, remLegacy.Tags)
 
-		// SetNote and SetNoteWithRedactor mask default and custom secrets, preserve multiline notes, and clear on whitespace.
-		noteDefault, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "header Authorization: Bearer tok123")
+		// SetNoteWithRedactor masks default and custom secrets, preserves multiline notes, and clears on whitespace.
+		noteDefault, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "header Authorization: Bearer tok123", red)
 		require.NoError(t, err)
 		assert.Equal(t, "header****", noteDefault.Note)
 

@@ -20,6 +20,7 @@ import (
 	storemetrics "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/query"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -281,7 +282,8 @@ func TestExecuteReturnsIngestedNestedTypedValues(t *testing.T) {
 	record.Attributes().PutInt("direct", 9_007_199_254_740_993)
 	record.Attributes().PutEmptyMap("map").PutInt("large", 9_007_199_254_740_993)
 	require.NoError(t, viewerStore.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, telemetry)
+		_, ingestErr := logs.IngestReport(context.Background(), conn, redactiontest.SealLogs(t, telemetry))
+		return ingestErr
 	}))
 
 	require.NoError(t, viewerStore.WithDBRead(func(db *sql.DB) error {
@@ -317,7 +319,8 @@ func TestExecuteReturnsCurrentMetricDatapointFields(t *testing.T) {
 	point.SetIntValue(9_007_199_254_740_993)
 	point.Attributes().PutStr("queue", "payments")
 	require.NoError(t, viewerStore.WithConn(func(conn driver.Conn) error {
-		return storemetrics.Ingest(context.Background(), conn, telemetry)
+		_, ingestErr := storemetrics.IngestReport(context.Background(), conn, redactiontest.SealMetrics(t, telemetry))
+		return ingestErr
 	}))
 
 	require.NoError(t, viewerStore.WithDBRead(func(db *sql.DB) error {
@@ -399,7 +402,8 @@ func TestExecuteCountsCommonTypedSpanAttributeValuesByOwningSpan(t *testing.T) {
 		}
 	}
 	require.NoError(t, viewerStore.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(context.Background(), conn, telemetry)
+		_, ingestErr := spans.IngestReport(context.Background(), conn, redactiontest.SealTraces(t, telemetry))
+		return ingestErr
 	}))
 
 	require.NoError(t, viewerStore.WithDBRead(func(db *sql.DB) error {
@@ -466,10 +470,11 @@ func TestExecuteFormatsTraceIDColumnsWithoutHyphens(t *testing.T) {
 	logRec.Body().SetStr("payment started")
 
 	require.NoError(t, viewerStore.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(context.Background(), conn, traces); err != nil {
+		if _, err := spans.IngestReport(context.Background(), conn, redactiontest.SealTraces(t, traces)); err != nil {
 			return err
 		}
-		return logs.Ingest(context.Background(), conn, logsData)
+		_, ingestErr := logs.IngestReport(context.Background(), conn, redactiontest.SealLogs(t, logsData))
+		return ingestErr
 	}))
 
 	require.NoError(t, viewerStore.WithDBRead(func(db *sql.DB) error {

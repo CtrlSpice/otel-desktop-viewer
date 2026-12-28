@@ -9,10 +9,9 @@ handles its data requests.
 ```mermaid
 flowchart LR
   Source[OTel SDK or Collector] -->|OTLP gRPC or HTTP| Receiver[otlp receiver]
-  Receiver --> Redaction[redaction processor]
-  Redaction --> Batch[batch processor]
+  Receiver --> Batch[batch processor]
   Batch --> Exporter[desktop exporter]
-  Exporter -->|Arrow batches| DB[(DuckDB)]
+  Exporter -->|redacted Arrow batches| DB[(DuckDB)]
   Frontend[Frontend] <-->|Arrow and JSON-RPC over HTTP| HTTP[HTTP server]
   CLI[CLI] <-->|JSON-RPC over HTTP| HTTP
   MCP[MCP client] <-->|Streamable HTTP or stdio| HTTP
@@ -169,7 +168,7 @@ The frontend and CLI query the store through the HTTP server.
 [`server.go`](../desktopexporter/internal/server/server.go) handles construction,
 lifecycle and route registration.
 [`rpc_http.go`](../desktopexporter/internal/server/rpc_http.go) handles JSON-RPC
-over HTTP, [`static.go`](../desktopexporter/internal/server/static.go) serves
+over HTTP, [`frontend.go`](../desktopexporter/internal/server/frontend.go) serves
 frontend files and the client-side route fallback, and
 [`export.go`](../desktopexporter/internal/server/export.go) serves OTLP JSON
 downloads.

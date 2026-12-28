@@ -11,6 +11,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
@@ -24,6 +25,7 @@ func TestDatasetOverviewRollupsHardestCasesAndSorting(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	// Run 1: uniform k=3, stored cost & duration.
 	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -107,7 +109,7 @@ func TestDatasetOverviewRollupsHardestCasesAndSorting(t *testing.T) {
 				Grades:       []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(true), Score: ptr(1.0)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	// Run 2: partial k=1..2 on same dataset, computed cost & duration, plus 1 ungraded result.
@@ -159,7 +161,7 @@ func TestDatasetOverviewRollupsHardestCasesAndSorting(t *testing.T) {
 				Grades:      []evals.GradeInput{{Name: ptr("reward"), Passed: nil, Score: ptr(0.5)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	// Run 3: summary-only run on same dataset (included in summary rollups, zero cases).
@@ -172,7 +174,7 @@ func TestDatasetOverviewRollupsHardestCasesAndSorting(t *testing.T) {
 		ObservedTimestamp: 1_700_000_100_000_000_000,
 		StartTime:         ptr(uint64(1_700_000_100_000_000_000)),
 		SummaryGrades:     []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	// Run 4: different dataset so dataset filtering is tested.
@@ -190,7 +192,7 @@ func TestDatasetOverviewRollupsHardestCasesAndSorting(t *testing.T) {
 				Grades: []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
@@ -389,6 +391,7 @@ func TestDatasetCaseOutcomes75RunsCrossRunGrouping(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	const totalRuns = 75
 	expectedCaseUUIDs := make(map[string]bool, totalRuns)
@@ -448,7 +451,7 @@ func TestDatasetCaseOutcomes75RunsCrossRunGrouping(t *testing.T) {
 					Grades: []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(true), Score: ptr(1.0)}},
 				},
 			},
-		}, nil)
+		}, red)
 		require.NoError(t, inErr)
 		expectedCaseUUIDs[ingest.FormatUUID(out.ExperimentID)] = true
 	}
@@ -574,6 +577,7 @@ func TestDatasetOverviewMixedCurrenciesAndUnrunMeanToolCalls(t *testing.T) {
 	st, err := store.NewStore(ctx, "", zap.NewNop())
 	require.NoError(t, err)
 	defer st.Close()
+	red := redactiontest.Default(t)
 
 	// Run 1 (USD): shared-task (2 tool calls) + usd-only-task (1 tool call).
 	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
@@ -608,7 +612,7 @@ func TestDatasetOverviewMixedCurrenciesAndUnrunMeanToolCalls(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	// Run 2 (EUR): shared-task (0 tool calls) + unrun planned usd-only-task + unrun-only-task.
@@ -634,7 +638,7 @@ func TestDatasetOverviewMixedCurrenciesAndUnrunMeanToolCalls(t *testing.T) {
 				Grades:       []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(true), Score: ptr(1.0)}},
 			},
 		},
-	}, nil)
+	}, red)
 	require.NoError(t, err)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {

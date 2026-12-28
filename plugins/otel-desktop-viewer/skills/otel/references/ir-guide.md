@@ -67,7 +67,7 @@ Keep prose, log excerpts, and Markdown tables in chat. Pass stored IDs and filte
 }
 ```
 
-- Discover `metricRef` via `discover_telemetry` (or query `metrics.id::varchar`), and `seriesRefs` via `select id::varchar from metric_series where metric_id = '<metricRef>'::uuid`.
+- Discover `metricRef` via `search_metrics` (or `discover_telemetry`), and `seriesRefs` via `get_metric` with `mode: "metadata"`.
 - `ref.startTime` and `ref.endTime` (optional): unsigned Unix nanoseconds or RFC3339 timestamps. Omitting both shows **all retained data** for the metric (unlike `discover_telemetry`'s 1h window).
 - `ref.seriesRefs` (optional, max 10 UUIDs): pin specific series. When omitted, scalar metrics chart up to 10 series and histograms merge all series.
 - `overlay.view` (optional): initial tab (`"values"` or `"rate"` for scalar metrics, `"heatmap"` or `"histogram"` for histograms).
@@ -143,5 +143,5 @@ Keep prose, log excerpts, and Markdown tables in chat. Pass stored IDs and filte
 }
 ```
 
-- `ref.runIds` requires 1 to 22 UUIDs (`eval_experiments.id::varchar`). `ref.caseId` is required (1 to 256 chars), discovered via `eval_cases.source_case_id` or `eval_cases.id::varchar` in `query_telemetry`.
+- `ref.runIds` requires 1 to 22 UUIDs (`eval_experiments.id::varchar`). `ref.caseId` is required (1 to 256 chars), discovered via `get_eval` or `search_evals` (or `eval_cases.source_case_id` / `eval_cases.id::varchar`).
 - Optional `overlay.metric` (`"tokens"` or `"cost"`) and `overlay.activeStepIndex` (0-based).

@@ -1,0 +1,971 @@
+namespace metrics_math
+
+// --- Scalar Gauge and Sum Reduction Engine ---
+
+/// Received scalar datapoint value preserving exact 64-bit integers alongside doubles.
+@derive(Copy, Eq, Show)
+pub enum ScalarValue {
+    Int(i64)
+    Double(f64)
+    Empty
+}
+
+/// One received scalar datapoint ordered deterministically by `(timestamp, point_id)`.
+@derive(Copy, Eq, Show)
+pub struct ScalarPoint {
+    pub timestamp: ids.TimestampNs
+    pub point_id: ids.EntityUuid
+    pub value: ScalarValue
+}
+
+/// Computed scalar interval delta matching `scalar_deltas` in `get_metric_view.sql`.
+///
+/// Exact 128-bit integer deltas are preserved when at least one side is an `Int` and both
+/// values are exact integers within the signed 128-bit `HUGEINT` domain.
+@derive(Eq, Show)
+pub enum ScalarDeltaValue {
+    ExactInt(std.bigint.BigInt)
+    Double(f64)
+}
+
+pub fn ScalarDeltaValue.to_f64(v: ScalarDeltaValue) -> f64 {
+    match v {
+        .ExactInt(bi) => bi.to_f64()
+        .Double(d) => d
+    }
+}
+
+/// Per-point cumulative delta record.
+@derive(Eq, Show)
+pub struct ScalarDelta {
+    pub point_id: ids.EntityUuid
+    pub timestamp: ids.TimestampNs
+    pub delta: ScalarDeltaValue
+    pub is_reset: bool
+}
+
+priv fn cmp_scalar_point(a: ScalarPoint, b: ScalarPoint) -> std.Ordering {
+    let ta = a.timestamp.as_u64()
+    let tb = b.timestamp.as_u64()
+    if ta < tb {
+        .Less
+    } else if ta > tb {
+        .Greater
+    } else {
+        a.point_id.cmp(b.point_id)
+    }
+}
+
+priv fn sort_scalar_points(points: [ScalarPoint]) -> Vec<ScalarPoint> {
+    let out: Vec<ScalarPoint> = Vec.with_capacity<ScalarPoint>(points.len)
+    for i in 0u64..points.len {
+        out.push(points[i])
+    }
+    if out.len() > 1u64 {
+        out.sort_by(cmp_scalar_point)
+    }
+    out
+}
+
+priv fn hugeint_min() -> std.bigint.BigInt {
+    std.bigint.BigInt.one().shl(127u64).neg()
+}
+
+priv fn hugeint_max() -> std.bigint.BigInt {
+    std.bigint.BigInt.one().shl(127u64).sub(std.bigint.BigInt.one())
+}
+
+/// Exact integer conversion of a finite integral binary64 float inside signed 128-bit HUGEINT range.
+priv fn finite_integral_f64_to_hugeint(v: f64) -> Option<std.bigint.BigInt> {
+    if !std.f64.is_finite(v) || std.f64.trunc(v) != v {
+        return .None
+    }
+    if v == 0.0 {
+        return .Some(std.bigint.BigInt.zero())
+    }
+    let bits = std.f64.to_bits(v)
+    let neg = (bits >> 63u64) != 0u64
+    let biased_exp = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let exp = biased_exp - 1023i64
+    // Only values with |v| < 2^127 (plus exact -2^127) fit in signed HUGEINT.
+    if exp > 127i64 {
+        return .None
+    }
+    let mantissa = (bits & 0x000f_ffff_ffff_ffffu64) | (1u64 << 52u64)
+    if exp == 127i64 {
+        if neg && mantissa == (1u64 << 52u64) {
+            return .Some(hugeint_min())
+        }
+        return .None
+    }
+    let mag = if exp >= 52i64 {
+        std.bigint.BigInt.from_u64(mantissa).shl((exp - 52i64).to_u64())
+    } else {
+        std.bigint.BigInt.from_u64(mantissa >> (52i64 - exp).to_u64())
+    }
+    if neg {
+        .Some(mag.neg())
+    } else {
+        .Some(move mag)
+    }
+}
+
+priv fn scalar_exact_integer(v: ScalarValue) -> Option<std.bigint.BigInt> {
+    match v {
+        .Int(n) => .Some(std.bigint.BigInt.from_i64(n))
+        .Double(d) => finite_integral_f64_to_hugeint(d)
+        .Empty => .None
+    }
+}
+
+priv fn fits_signed_128(x: std.bigint.BigInt) -> bool {
+    x >= hugeint_min() && x <= hugeint_max()
+}
+
+/// Exact comparison `curr < prev` across mixed `Int(i64)` and finite `Double(f64)`,
+/// matching `scalar_compared` in `get_metric_view.sql` and `TestScalarCounterArithmetic`.
+priv fn scalar_is_strictly_less(curr: ScalarValue, prev: ScalarValue) -> bool {
+    match (curr, prev) {
+        (.Int(ci), .Int(pi)) => ci < pi
+        (.Double(cd), .Double(pd)) => cd < pd
+        (.Int(ci), .Double(pd)) => {
+            if pd >= 9_223_372_036_854_775_808.0 {
+                true
+            } else if pd <= -9_223_372_036_854_775_808.0 {
+                false
+            } else {
+                let c_ceil = std.f64.ceil(pd)
+                match finite_integral_f64_to_hugeint(c_ceil) {
+                    .Some(p_bi) => std.bigint.BigInt.from_i64(ci) < p_bi
+                    .None => ci.to_f64() < pd
+                }
+            }
+        }
+        (.Double(cd), .Int(pi)) => {
+            if cd < -9_223_372_036_854_775_808.0 {
+                true
+            } else if cd >= 9_223_372_036_854_775_808.0 {
+                false
+            } else {
+                let c_floor = std.f64.floor(cd)
+                match finite_integral_f64_to_hugeint(c_floor) {
+                    .Some(c_bi) => c_bi < std.bigint.BigInt.from_i64(pi)
+                    .None => cd < pi.to_f64()
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn scalar_to_f64(v: ScalarValue) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Double(d) => if std.f64.is_finite(d) { .Some(d) } else { .None }
+        .Empty => .None
+    }
+}
+
+/// Differences a single series of `Cumulative` `Sum` points (monotonic or non-monotonic),
+/// matching `scalar_sequence` -> `scalar_deltas` in `get_metric_view.sql` and every case of
+/// `TestScalarCounterArithmetic`.
+///
+/// - Non-finite doubles (`NaN`, `+Inf`, `-Inf`) are excluded from arithmetic without breaking intervals.
+/// - `Empty` readings break intervals so the next reading emits no delta.
+/// - Monotonic sums flag `is_reset = true` when `curr < prev` and use `curr` as the delta;
+///   non-monotonic sums never flag resets and emit exact signed differences.
+pub fn diff_cumulative_scalar_series(points: [ScalarPoint], is_monotonic: bool) -> Vec<ScalarDelta> {
+    let sorted = sort_scalar_points(points)
+    let seq: Vec<ScalarPoint> = Vec.with_capacity<ScalarPoint>(sorted.len())
+    for i in 0u64..sorted.len() {
+        let pt = sorted[i]
+        match pt.value {
+            .Double(d) => {
+                if std.f64.is_finite(d) {
+                    seq.push(pt)
+                }
+            }
+            .Int(_) | .Empty => seq.push(pt)
+        }
+    }
+
+    let out: Vec<ScalarDelta> = []
+    if seq.len() < 2u64 {
+        return out
+    }
+
+    for i in 1u64..seq.len() {
+        let prev = seq[i - 1u64]
+        let curr = seq[i]
+        if curr.value is .Empty || prev.value is .Empty {
+            continue
+        }
+        let is_reset = if is_monotonic {
+            scalar_is_strictly_less(curr.value, prev.value)
+        } else {
+            false
+        }
+        let has_int = (curr.value is .Int(_)) || (prev.value is .Int(_))
+        let curr_exact = scalar_exact_integer(curr.value)
+        let prev_exact = scalar_exact_integer(prev.value)
+
+        let delta_val: ScalarDeltaValue = match (curr_exact, prev_exact) {
+            (.Some(ce), .Some(pe)) if has_int => {
+                if is_reset {
+                    ScalarDeltaValue.ExactInt(move ce)
+                } else {
+                    let diff = ce.sub(pe)
+                    if fits_signed_128(diff) {
+                        ScalarDeltaValue.ExactInt(move diff)
+                    } else {
+                        let cf = scalar_to_f64(curr.value) ?? 0.0
+                        let pf = scalar_to_f64(prev.value) ?? 0.0
+                        ScalarDeltaValue.Double(cf - pf)
+                    }
+                }
+            }
+            (.Some(ce), .None) if has_int && is_reset => ScalarDeltaValue.ExactInt(move ce)
+            _ => {
+                let cf = scalar_to_f64(curr.value) ?? 0.0
+                if is_reset {
+                    ScalarDeltaValue.Double(cf)
+                } else {
+                    let pf = scalar_to_f64(prev.value) ?? 0.0
+                    ScalarDeltaValue.Double(cf - pf)
+                }
+            }
+        }
+
+        out.push(ScalarDelta {
+            point_id: curr.point_id
+            timestamp: curr.timestamp
+            delta: move delta_val
+            is_reset: is_reset
+        })
+    }
+    out
+}
+
+// --- Gauge Time-Bucket Statistics and M4 Election with DST-Aware Gap Breaks ---
+
+/// Aggregated statistics for one `Gauge` time bucket.
+@derive(Copy, Eq, Show)
+pub struct GaugeBucketStats {
+    pub bucket_start_ns: i64
+    pub sample_count: u64
+    pub first: f64
+    pub last: f64
+    pub min: f64
+    pub max: f64
+    pub sum: f64
+    pub avg: f64
+}
+
+/// One retained datapoint from M4 scalar election with DST-aware gap break flag.
+@derive(Copy, Eq, Show)
+pub struct GaugeElectedPoint {
+    pub point: ScalarPoint
+    pub bucket_start_ns: i64
+    pub break_before: bool
+}
+
+@derive(Copy, Eq)
+priv struct BucketedFinite {
+    bucket_start: i64
+    timestamp: u64
+    point_id: ids.EntityUuid
+    val: f64
+}
+
+/// Reduces a `Gauge` series into per-bucket first/last/min/max/sum/avg statistics under `TimeZone`.
+pub fn reduce_gauge_buckets(
+    points: [ScalarPoint]
+    width_ns: u64
+    target_buckets: u64
+) -> Vec<GaugeBucketStats> needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    let sorted = sort_scalar_points(points)
+    let out: Vec<GaugeBucketStats> = []
+    if sorted.is_empty() {
+        return out
+    }
+    let min_ts = sorted[0u64].timestamp
+
+    // Collect finite points with their UTC bucket start, then group by bucket start.
+    let rows: Vec<BucketedFinite> = []
+    for i in 0u64..sorted.len() {
+        let pt = sorted[i]
+        let .Some(v) = scalar_to_f64(pt.value) else { continue }
+        let bs = bucket_start_for_timestamp(pt.timestamp, width_ns, target_buckets, min_ts)
+        rows.push(BucketedFinite {
+            bucket_start: bs
+            timestamp: pt.timestamp.as_u64()
+            point_id: pt.point_id
+            val: v
+        })
+    }
+    if rows.is_empty() {
+        return out
+    }
+    rows.sort_by { (a: BucketedFinite, b: BucketedFinite) -> std.Ordering =>
+        if a.bucket_start < b.bucket_start {
+            .Less
+        } else if a.bucket_start > b.bucket_start {
+            .Greater
+        } else if a.timestamp < b.timestamp {
+            .Less
+        } else if a.timestamp > b.timestamp {
+            .Greater
+        } else {
+            a.point_id.cmp(b.point_id)
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let bs = rows[i].bucket_start
+        let first_v = rows[i].val
+        let last_v = rows[i].val
+        let min_v = rows[i].val
+        let max_v = rows[i].val
+        let sum_v = 0.0
+        let count: u64 = 0u64
+        while i < rows.len() && rows[i].bucket_start == bs {
+            let v = rows[i].val
+            last_v = v
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+            sum_v = sum_v + v
+            count += 1u64
+            i += 1u64
+        }
+        out.push(GaugeBucketStats {
+            bucket_start_ns: bs
+            sample_count: count
+            first: first_v
+            last: last_v
+            min: min_v
+            max: max_v
+            sum: sum_v
+            avg: sum_v / count.to_f64()
+        })
+    }
+    out
+}
+
+priv fn cmp_id_desc_on_tie(a: ScalarPoint, b: ScalarPoint) -> std.Ordering {
+    let ta = a.timestamp.as_u64()
+    let tb = b.timestamp.as_u64()
+    if ta < tb {
+        .Less
+    } else if ta > tb {
+        .Greater
+    } else {
+        b.point_id.cmp(a.point_id)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct BucketM4State {
+    first_i: u64
+    last_i: u64
+    min_i: Option<u64>
+    max_i: Option<u64>
+    min_v: f64
+    max_v: f64
+}
+
+/// Runs M4 election (first, last, min, max per bucket plus gap endpoints) and computes
+/// DST-aware `break_before` markers matching `gauge_gaps` and `bucket_elected` in `get_metric_view.sql`.
+///
+/// Runs in $O(n \log n)$ time and returns points in chronological chart order
+/// (matching the reverse of wire `timestamp DESC, id ASC`).
+pub fn elect_gauge_m4(
+    points: [ScalarPoint]
+    width_ns: u64
+    target_buckets: u64
+) -> Vec<GaugeElectedPoint> needs { TimeZone } requires width_ns > 0u64 && width_ns <= std.i64.MAX.to_u64() {
+    let n = points.len
+    if n == 0u64 {
+        return []
+    }
+    let ordered: Vec<ScalarPoint> = Vec.with_capacity<ScalarPoint>(n)
+    for i in 0u64..n {
+        ordered.push(points[i])
+    }
+    if ordered.len() > 1u64 {
+        ordered.sort_by(cmp_id_desc_on_tie)
+    }
+
+    let min_ts = ordered[0u64].timestamp
+    let max_ts = ordered[ordered.len() - 1u64].timestamp
+
+    let bucket_starts: Vec<i64> = Vec.with_capacity<i64>(n)
+    let shifts: Vec<i64> = []
+    for i in 0u64..n {
+        let pt = ordered[i]
+        let utc = clamp_u64_to_i64(pt.timestamp.as_u64())
+        let shift = TimeZone.offset_ns_at(utc)
+        if !shifts.contains(shift) {
+            shifts.push(shift)
+        }
+        bucket_starts.push(bucket_start_for_timestamp(pt.timestamp, width_ns, target_buckets, min_ts))
+    }
+
+    // Build section index per bucket using the DST-filtered possible-bucket grid.
+    let sip_key = std.crypto.SipKey.from_bytes([
+        0x67u8, 0x61u8, 0x75u8, 0x67u8, 0x65u8, 0x5fu8, 0x67u8, 0x61u8,
+        0x70u8, 0x73u8, 0x5fu8, 0x6du8, 0x34u8, 0x5fu8, 0x76u8, 0x31u8
+    ])
+    let bucket_section_map = std.SecureMap.with_key<i64, u64>(sip_key)
+
+    if target_buckets > 1u64 {
+        let possible = possible_gauge_buckets(
+            clamp_u64_to_i64(min_ts.as_u64())
+            clamp_u64_to_i64(max_ts.as_u64())
+            shifts.view_of()
+            width_ns
+        )
+        let grid_index = std.SecureMap.with_key<i64, u64>(sip_key)
+        for gi in 0u64..possible.len() {
+            grid_index.insert(possible[gi], gi)
+        }
+
+        // O(n log n) sort + dedup for occupied bucket starts.
+        let sorted_starts: Vec<i64> = Vec.with_capacity<i64>(n)
+        for i in 0u64..n {
+            sorted_starts.push(bucket_starts[i])
+        }
+        if sorted_starts.len() > 1u64 {
+            sorted_starts.sort()
+        }
+        let section: u64 = 0u64
+        let prev_idx: Option<u64> = .None
+        for oi in 0u64..sorted_starts.len() {
+            if oi > 0u64 && sorted_starts[oi] == sorted_starts[oi - 1u64] {
+                continue
+            }
+            let bs = sorted_starts[oi]
+            let .Some(g_idx) = grid_index.get_cloned(bs) else { continue }
+            if prev_idx is .Some(p_idx) {
+                if g_idx > p_idx + 1u64 {
+                    section += 1u64
+                }
+            }
+            bucket_section_map.insert(bs, section)
+            prev_idx = .Some(g_idx)
+        }
+    }
+
+    // Identify chronological neighbours crossing forward over empty buckets.
+    let has_break: Vec<bool> = Vec.filled<bool>(n, false)
+    let retain: Vec<bool> = Vec.filled<bool>(n, false)
+    let prev_sec: Option<u64> = .None
+    for i in 0u64..n {
+        let sec = bucket_section_map.get_cloned(bucket_starts[i]) ?? 0u64
+        if prev_sec is .Some(ps) {
+            if sec > ps {
+                has_break[i] = true
+                retain[i] = true
+                retain[i - 1u64] = true
+            }
+        }
+        prev_sec = .Some(sec)
+    }
+
+    // Single O(n) pass per-bucket M4 election indexed by SecureMap.
+    let state_idx_map = std.SecureMap.with_key<i64, u64>(sip_key)
+    let states: Vec<BucketM4State> = []
+
+    for i in 0u64..n {
+        let bs = bucket_starts[i]
+        let pt = ordered[i]
+        let val_opt = scalar_to_f64(pt.value)
+        match state_idx_map.get_cloned(bs) {
+            .None => {
+                let s_idx = states.len()
+                state_idx_map.insert(bs, s_idx)
+                match val_opt {
+                    .Some(v) => states.push(BucketM4State {
+                        first_i: i
+                        last_i: i
+                        min_i: .Some(i)
+                        max_i: .Some(i)
+                        min_v: v
+                        max_v: v
+                    })
+                    .None => states.push(BucketM4State {
+                        first_i: i
+                        last_i: i
+                        min_i: .None
+                        max_i: .None
+                        min_v: 0.0
+                        max_v: 0.0
+                    })
+                }
+            }
+            .Some(s_idx) => {
+                if cmp_scalar_point(pt, ordered[states[s_idx].first_i]) == .Less {
+                    states[s_idx].first_i = i
+                }
+                if cmp_scalar_point(pt, ordered[states[s_idx].last_i]) == .Greater {
+                    states[s_idx].last_i = i
+                }
+                if val_opt is .Some(v) {
+                    match states[s_idx].min_i {
+                        .None => {
+                            states[s_idx].min_i = .Some(i)
+                            states[s_idx].min_v = v
+                        }
+                        .Some(mi) => {
+                            if v < states[s_idx].min_v || (v == states[s_idx].min_v && pt.point_id < ordered[mi].point_id) {
+                                states[s_idx].min_i = .Some(i)
+                                states[s_idx].min_v = v
+                            }
+                        }
+                    }
+                    match states[s_idx].max_i {
+                        .None => {
+                            states[s_idx].max_i = .Some(i)
+                            states[s_idx].max_v = v
+                        }
+                        .Some(xi) => {
+                            if v > states[s_idx].max_v || (v == states[s_idx].max_v && pt.point_id > ordered[xi].point_id) {
+                                states[s_idx].max_i = .Some(i)
+                                states[s_idx].max_v = v
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for s_idx in 0u64..states.len() {
+        retain[states[s_idx].first_i] = true
+        retain[states[s_idx].last_i] = true
+        if states[s_idx].min_i is .Some(idx) { retain[idx] = true }
+        if states[s_idx].max_i is .Some(idx) { retain[idx] = true }
+    }
+
+    let out: Vec<GaugeElectedPoint> = []
+    for i in 0u64..n {
+        if retain[i] {
+            out.push(GaugeElectedPoint {
+                point: ordered[i]
+                bucket_start_ns: bucket_starts[i]
+                break_before: has_break[i]
+            })
+        }
+    }
+    out
+}
+
+// --- Scalar View Buckets (Sum / Average / Rate / Slope / RateStats / Pools) ---
+
+/// One reduced scalar time bucket matching `scalar_view_agg` and `scalar_pool_agg` in `get_metric_view.sql`.
+@derive(Eq, Show)
+pub struct ScalarViewBucket {
+    pub bucket_start_ns: i64
+    pub sample_count: u64
+    pub sum: Option<f64>
+    pub avg: Option<f64>
+    pub increase: Option<f64>
+    pub rate: Option<f64>
+    pub slope: Option<f64>
+    pub has_reset: bool
+}
+
+/// Summary rate statistics computed over the drawn rate sequence (including gap zeros).
+@derive(Copy, Eq, Show)
+pub struct RateStats {
+    pub min: f64
+    pub max: f64
+    pub avg: f64
+}
+
+/// Complete reduced view output for one scalar series (`Gauge` or `Sum`).
+@derive(Eq, Show)
+pub struct ScalarViewResult {
+    pub width_ns: u64
+    pub buckets: Vec<ScalarViewBucket>
+    pub rate_stats: Option<RateStats>
+}
+
+priv fn median_positive_i64(values: [i64]) -> Option<i64> {
+    let pos: Vec<i64> = []
+    for i in 0u64..values.len {
+        if values[i] > 0i64 {
+            pos.push(values[i])
+        }
+    }
+    if pos.is_empty() {
+        return .None
+    }
+    pos.sort()
+    let m = pos.len()
+    if m % 2u64 == 1u64 {
+        .Some(pos[m / 2u64])
+    } else {
+        let a = pos[m / 2u64 - 1u64]
+        let b = pos[m / 2u64]
+        .Some(a + (b - a) / 2i64)
+    }
+}
+
+/// Computes the median positive reporting cadence (nanoseconds) for a single sorted series.
+pub fn compute_series_cadence_ns(points: [ScalarPoint]) -> Option<i64> {
+    let sorted = sort_scalar_points(points)
+    let finite: Vec<u64> = []
+    for i in 0u64..sorted.len() {
+        if scalar_to_f64(sorted[i].value).is_some() {
+            finite.push(sorted[i].timestamp.as_u64())
+        }
+    }
+    if finite.len() < 2u64 {
+        return .None
+    }
+    let gaps: Vec<i64> = Vec.with_capacity<i64>(finite.len() - 1u64)
+    for i in 1u64..finite.len() {
+        let gap_u = finite[i] - finite[i - 1u64]
+        if gap_u > 0u64 {
+            gaps.push(clamp_u64_to_i64(gap_u))
+        }
+    }
+    median_positive_i64(gaps.view_of())
+}
+
+/// Selects the scalar view grid width matching `scalar_view_grid` in `get_metric_view.sql`.
+pub fn scalar_view_width_ns(
+    span_ns: i64
+    view_buckets: i64
+    cadence_ns: Option<i64>
+) -> Option<u64> {
+    if view_buckets <= 0i64 || span_ns <= 0i64 {
+        return .None
+    }
+    if view_buckets == 1i64 {
+        if span_ns > 1i64 {
+            return .Some(span_ns.to_u64())
+        } else {
+            return bucket_width_ns(span_ns, 1i64)
+        }
+    }
+    let capped = match cadence_ns {
+        .Some(c) if c > 0i64 => {
+            let intervals = span_ns / c
+            let at_least_one = if intervals < 1i64 { 1i64 } else { intervals }
+            if view_buckets < at_least_one { view_buckets } else { at_least_one }
+        }
+        _ => view_buckets
+    }
+    bucket_width_ns(span_ns, capped)
+}
+
+priv fn finalize_slopes_and_rate_stats(mut buckets: Vec<ScalarViewBucket>) -> Option<RateStats> {
+    let has_prev: bool = false
+    let prev_start: i64 = 0i64
+    let prev_rate: f64 = 0.0
+    let stats_count: u64 = 0u64
+    let min_r: f64 = 0.0
+    let max_r: f64 = 0.0
+    let sum_r: f64 = 0.0
+
+    for i in 0u64..buckets.len() {
+        let sc = buckets[i].sample_count
+        let rt_opt = buckets[i].rate
+        let b_start = buckets[i].bucket_start_ns
+        // Empty buckets draw 0; sampled buckets without a rate draw nothing.
+        if sc > 0u64 && rt_opt.is_none() {
+            continue
+        }
+        let drawn = if sc == 0u64 { 0.0 } else { rt_opt ?? 0.0 }
+        if has_prev && b_start > prev_start {
+            let dt_s = i64_dist_u64(prev_start, b_start).to_f64() / 1_000_000_000.0
+            if dt_s > 0.0 {
+                let sl = (drawn - prev_rate) / dt_s
+                buckets[i].slope = .Some(sl)
+            }
+        }
+        if stats_count == 0u64 {
+            min_r = drawn
+            max_r = drawn
+        } else {
+            if drawn < min_r { min_r = drawn }
+            if drawn > max_r { max_r = drawn }
+        }
+        sum_r = sum_r + drawn
+        stats_count += 1u64
+        has_prev = true
+        prev_start = b_start
+        prev_rate = drawn
+    }
+
+    if stats_count == 0u64 {
+        .None
+    } else {
+        .Some(RateStats {
+            min: min_r
+            max: max_r
+            avg: sum_r / stats_count.to_f64()
+        })
+    }
+}
+
+/// Reduces one scalar series (`Gauge` or `Sum`) onto its local-time view grid under `TimeZone`,
+/// matching `scalar_view_spine` -> `scalar_view_agg` -> `scalar_view_slope` -> `scalar_rate_stats`.
+///
+/// - Trims leading and trailing empty buckets to this series's own extent.
+/// - Preserves interior empty buckets with `sample_count == 0` and `.None` values.
+/// - Computes `increase` for `Sum`, `rate` (omitted when `span_ns <= 1` or first cumulative bucket),
+///   drawn `slope`, and `rate_stats`.
+pub fn reduce_scalar_view_buckets(
+    metric_type: MetricType
+    points: [ScalarPoint]
+    window_start_ns: Option<ids.TimestampNs>
+    window_end_ns: Option<ids.TimestampNs>
+    view_buckets: i64
+    cadence_override_ns: Option<i64>
+) -> Option<ScalarViewResult> needs { TimeZone } {
+    if !(metric_type is .Gauge | .Sum { .. }) || view_buckets <= 0i64 {
+        return .None
+    }
+    let sorted = sort_scalar_points(points)
+    let windowed: Vec<ScalarPoint> = Vec.with_capacity<ScalarPoint>(sorted.len())
+    for i in 0u64..sorted.len() {
+        let pt = sorted[i]
+        let ts = pt.timestamp.as_u64()
+        if window_start_ns is .Some(ws) && ts < ws.as_u64() {
+            continue
+        }
+        if window_end_ns is .Some(we) && ts > we.as_u64() {
+            continue
+        }
+        windowed.push(pt)
+    }
+    let finite: Vec<ScalarPoint> = []
+    for i in 0u64..windowed.len() {
+        if scalar_to_f64(windowed[i].value).is_some() {
+            finite.push(windowed[i])
+        }
+    }
+    if finite.is_empty() {
+        return .None
+    }
+
+    let data_min = finite[0u64].timestamp
+    let data_max = finite[finite.len() - 1u64].timestamp
+    let eff_start = (window_start_ns ?? data_min).as_u64()
+    let eff_end = (window_end_ns ?? data_max).as_u64()
+    if eff_end < eff_start {
+        return .None
+    }
+    let raw_span = eff_end - eff_start
+    let span_ns: i64 = if raw_span >= (std.i64.MAX.to_u64() - 1u64) {
+        std.i64.MAX
+    } else {
+        (raw_span + 1u64).to_i64()
+    }
+
+    let cadence: Option<i64> = match cadence_override_ns {
+        .Some(c) => .Some(c)
+        .None => compute_series_cadence_ns(windowed.view_of())
+    }
+    let .Some(width_ns) = scalar_view_width_ns(span_ns, view_buckets, cadence) else {
+        return .None
+    }
+
+    let is_cumulative_monotonic_sum = match metric_type {
+        .Sum { temporality: .Cumulative, is_monotonic } => is_monotonic
+        _ => false
+    }
+    let deltas = diff_cumulative_scalar_series(windowed.view_of(), is_cumulative_monotonic_sum)
+    let sip_key = std.crypto.SipKey.from_bytes([
+        0x73u8, 0x63u8, 0x61u8, 0x6cu8, 0x61u8, 0x72u8, 0x5fu8, 0x76u8,
+        0x69u8, 0x65u8, 0x77u8, 0x5fu8, 0x64u8, 0x65u8, 0x6cu8, 0x74u8
+    ])
+    let delta_map = std.SecureMap.with_key<ids.EntityUuid, (f64, bool)>(sip_key)
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        delta_map.insert(d.point_id, (d.delta.to_f64(), d.is_reset))
+    }
+
+    let is_single = view_buckets == 1i64
+    let spine: Vec<i64> = if is_single {
+        [clamp_u64_to_i64(data_min.as_u64())]
+    } else {
+        let first_local = local_bucket_for_timestamp(finite[0u64].timestamp, width_ns)
+        let last_local = first_local
+        for i in 1u64..finite.len() {
+            let loc = local_bucket_for_timestamp(finite[i].timestamp, width_ns)
+            if loc < first_local { first_local = loc }
+            if loc > last_local { last_local = loc }
+        }
+        generate_local_bucket_grid(first_local, last_local, width_ns)
+    }
+
+    let bucket_idx = std.SecureMap.with_key<i64, u64>(sip_key)
+    let counts: Vec<u64> = Vec.filled<u64>(spine.len(), 0u64)
+    let val_sums: Vec<f64> = Vec.filled<f64>(spine.len(), 0.0)
+    let delta_counts: Vec<u64> = Vec.filled<u64>(spine.len(), 0u64)
+    let delta_sums: Vec<f64> = Vec.filled<f64>(spine.len(), 0.0)
+    let resets: Vec<bool> = Vec.filled<bool>(spine.len(), false)
+
+    for i in 0u64..spine.len() {
+        bucket_idx.insert(spine[i], i)
+    }
+
+    let tb_u64 = view_buckets.to_u64()
+    for i in 0u64..finite.len() {
+        let pt = finite[i]
+        let bs = bucket_start_for_timestamp(pt.timestamp, width_ns, tb_u64, data_min)
+        let .Some(bi) = bucket_idx.get_cloned(bs) else { continue }
+        let v = scalar_to_f64(pt.value) ?? 0.0
+        counts[bi] = counts[bi] + 1u64
+        val_sums[bi] = val_sums[bi] + v
+        if delta_map.get_cloned(pt.point_id) is .Some((dv, is_rst)) {
+            delta_counts[bi] = delta_counts[bi] + 1u64
+            delta_sums[bi] = delta_sums[bi] + dv
+            if is_rst {
+                resets[bi] = true
+            }
+        }
+    }
+
+    let width_sec = width_ns.to_f64() / 1_000_000_000.0
+    let buckets: Vec<ScalarViewBucket> = Vec.with_capacity<ScalarViewBucket>(spine.len())
+    for i in 0u64..spine.len() {
+        let sc = counts[i]
+        let v_sum: Option<f64> = if sc > 0u64 { .Some(val_sums[i]) } else { .None }
+        let v_avg: Option<f64> = if sc > 0u64 { .Some(val_sums[i] / sc.to_f64()) } else { .None }
+        let d_sum: Option<f64> = if delta_counts[i] > 0u64 { .Some(delta_sums[i]) } else { .None }
+
+        let inc: Option<f64> = match metric_type {
+            .Sum { temporality: .Delta, .. } => v_sum
+            .Sum { temporality: .Cumulative, .. } => d_sum
+            _ => .None
+        }
+        let rt: Option<f64> = if span_ns <= 1i64 {
+            .None
+        } else {
+            match metric_type {
+                .Sum { temporality: .Delta, .. } => match v_sum {
+                    .Some(s) => .Some(s / width_sec)
+                    .None => .None
+                }
+                .Sum { temporality: .Cumulative, .. } => match d_sum {
+                    .Some(s) => .Some(s / width_sec)
+                    .None => .None
+                }
+                _ => match d_sum {
+                    .Some(s) => .Some(s / width_sec)
+                    .None => .None
+                }
+            }
+        }
+
+        buckets.push(ScalarViewBucket {
+            bucket_start_ns: spine[i]
+            sample_count: sc
+            sum: v_sum
+            avg: v_avg
+            increase: inc
+            rate: rt
+            slope: .None
+            has_reset: resets[i]
+        })
+    }
+
+    let stats = finalize_slopes_and_rate_stats(mut buckets)
+    .Some(ScalarViewResult {
+        width_ns: width_ns
+        buckets: move buckets
+        rate_stats: stats
+    })
+}
+
+/// Folds per-series scalar view buckets into a cross-series pool (All or Selected),
+/// weighting Average by sample count and summing Sum, Increase, and Rate across series
+/// (matching `scalar_pool_agg` and `scalar_pool_slope` in `get_metric_view.sql`).
+pub fn merge_scalar_pool_buckets(series_views: [Vec<ScalarViewBucket>]) -> Vec<ScalarViewBucket> {
+    if series_views.len == 0u64 {
+        return []
+    }
+    let all_starts: Vec<i64> = []
+    for s in 0u64..series_views.len {
+        for b in 0u64..series_views[s].len() {
+            all_starts.push(series_views[s][b].bucket_start_ns)
+        }
+    }
+    if all_starts.is_empty() {
+        return []
+    }
+    all_starts.sort()
+    let unique_starts: Vec<i64> = []
+    unique_starts.push(all_starts[0u64])
+    for i in 1u64..all_starts.len() {
+        if all_starts[i] != all_starts[i - 1u64] {
+            unique_starts.push(all_starts[i])
+        }
+    }
+
+    let sip_key = std.crypto.SipKey.from_bytes([
+        0x73u8, 0x63u8, 0x61u8, 0x6cu8, 0x61u8, 0x72u8, 0x5fu8, 0x70u8,
+        0x6fu8, 0x6fu8, 0x6cu8, 0x5fu8, 0x6du8, 0x72u8, 0x67u8, 0x31u8
+    ])
+    let idx_map = std.SecureMap.with_key<i64, u64>(sip_key)
+    for i in 0u64..unique_starts.len() {
+        idx_map.insert(unique_starts[i], i)
+    }
+
+    let m = unique_starts.len()
+    let counts: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let has_sum: Vec<bool> = Vec.filled<bool>(m, false)
+    let sums: Vec<f64> = Vec.filled<f64>(m, 0.0)
+    let has_inc: Vec<bool> = Vec.filled<bool>(m, false)
+    let incs: Vec<f64> = Vec.filled<f64>(m, 0.0)
+    let has_rate: Vec<bool> = Vec.filled<bool>(m, false)
+    let rates: Vec<f64> = Vec.filled<f64>(m, 0.0)
+    let resets: Vec<bool> = Vec.filled<bool>(m, false)
+
+    for s in 0u64..series_views.len {
+        for b in 0u64..series_views[s].len() {
+            let cell = series_views[s][b]
+            let .Some(bi) = idx_map.get_cloned(cell.bucket_start_ns) else { continue }
+            counts[bi] = counts[bi] + cell.sample_count
+            if cell.sum is .Some(v) {
+                sums[bi] = sums[bi] + v
+                has_sum[bi] = true
+            }
+            if cell.increase is .Some(v) {
+                incs[bi] = incs[bi] + v
+                has_inc[bi] = true
+            }
+            if cell.rate is .Some(v) {
+                rates[bi] = rates[bi] + v
+                has_rate[bi] = true
+            }
+            if cell.has_reset {
+                resets[bi] = true
+            }
+        }
+    }
+
+    let out: Vec<ScalarViewBucket> = Vec.with_capacity<ScalarViewBucket>(m)
+    for i in 0u64..m {
+        let sc = counts[i]
+        let sum_opt: Option<f64> = if has_sum[i] { .Some(sums[i]) } else { .None }
+        let avg_opt: Option<f64> = if sc > 0u64 && has_sum[i] { .Some(sums[i] / sc.to_f64()) } else { .None }
+        out.push(ScalarViewBucket {
+            bucket_start_ns: unique_starts[i]
+            sample_count: sc
+            sum: sum_opt
+            avg: avg_opt
+            increase: if has_inc[i] { .Some(incs[i]) } else { .None }
+            rate: if has_rate[i] { .Some(rates[i]) } else { .None }
+            slope: .None
+            has_reset: resets[i]
+        })
+    }
+    let _stats = finalize_slopes_and_rate_stats(mut out)
+    out
+}

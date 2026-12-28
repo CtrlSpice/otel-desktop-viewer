@@ -238,14 +238,18 @@ func TestTelemetryOffKeepsMetricsNone(t *testing.T) {
 }
 
 // The batch processor must be present because the sending queue does not batch.
+// Redaction happens at the desktop exporter store door rather than in a
+// separate pipeline processor.
 func TestPipelinesBatch(t *testing.T) {
 	joined := strings.Join(URIs(testOptions()), "\n")
 
 	for _, signal := range []string{"traces", "metrics", "logs"} {
 		assert.Contains(t, joined,
-			"service::pipelines::"+signal+"::processors: [redaction, batch]",
-			"%s pipeline must redact before batching", signal)
+			"service::pipelines::"+signal+"::processors: [batch]",
+			"%s pipeline must use batch processor", signal)
 	}
+	assert.NotContains(t, joined, "processors::redaction")
+	assert.NotContains(t, joined, "redaction:")
 
 	// send_batch_max_size bounds a merged batch, which is what makes the
 	// exporter's IngestTimeout a meaningful deadline rather than a guess.

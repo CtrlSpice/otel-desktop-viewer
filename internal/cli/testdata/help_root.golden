@@ -10,7 +10,7 @@ COMMANDS
   logs        🪵 Search logs in a running viewer
   log         🪵 Inspect one complete log
   metrics     📈 Search metrics in a running viewer
-  metric      📈 Inspect one Metric, its series datapoints, or computed views
+  metric      📈 Inspect one Metric, its computed summary, or series datapoints
   evals       🧪 Search evaluation runs in a running viewer
   eval        🧪 Inspect, compare, or delete evaluation runs, cases, and steps
   traces      🧵 Search traces in a running viewer

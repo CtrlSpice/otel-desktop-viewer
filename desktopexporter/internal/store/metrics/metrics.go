@@ -13,7 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
-	"go.opentelemetry.io/collector/pdata/pmetric"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 )
 
 var (
@@ -24,21 +24,26 @@ var (
 	ErrMetricsStoreInternal  = errors.New("metrics store internal error")
 )
 
-// Ingest appends received metric records, points and exemplars atomically.
-func Ingest(ctx context.Context, conn driver.Conn, m pmetric.Metrics) error {
-	_, err := IngestReport(ctx, conn, m)
-	return err
+// PreparedBatch holds validated, pre-encoded Metrics ready to write on a DuckDB connection.
+type PreparedBatch = nested.PreparedMetrics
+
+// Prepare validates and encodes sealed Metrics outside DuckDB's write lock.
+func Prepare(ctx context.Context, sealed redaction.RedactedMetrics) (*PreparedBatch, error) {
+	return nested.PrepareMetrics(ctx, sealed)
+}
+
+// IngestPrepared writes a previously prepared Metrics batch in a single transaction.
+func IngestPrepared(ctx context.Context, conn driver.Conn, prepared *PreparedBatch) (rejected ingest.Rejected, err error) {
+	return nested.IngestPreparedMetrics(ctx, conn, prepared)
 }
 
 // IngestReport reports rejected Metrics while retaining accepted records.
-func IngestReport(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (rejected ingest.Rejected, err error) {
-	defer func() {
-		err = ingest.InterruptedContextError(ctx, err)
-		if rejected.Count() == 0 {
-			rejected = ingest.Rejected{}
-		}
-	}()
-	return nested.IngestMetrics(ctx, conn, m)
+func IngestReport(ctx context.Context, conn driver.Conn, sealed redaction.RedactedMetrics) (rejected ingest.Rejected, err error) {
+	prepared, err := Prepare(ctx, sealed)
+	if err != nil {
+		return ingest.Rejected{}, err
+	}
+	return IngestPrepared(ctx, conn, prepared)
 }
 
 // GetMetric returns the exact stored Metric identity and a catalogue of its

@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	parquetvariant "github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,11 @@ func TestHomeDiscoveryGlobalPageAndExactReference(t *testing.T) {
 		span.SetEndTimestamp(101)
 		span.Attributes().PutInt("value", int64(i))
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	options := map[string]any{"ownerType": "span", "key": "value", "valueKind": "int64", "limit": 25, "sortBy": "name", "sortDirection": "asc"}
 	page := homePage(t, h, options)
 	require.Len(t, page.Values, 25)
@@ -97,14 +102,18 @@ func TestHomeDiscoveryCrossSignalCountsAndBoundedOutput(t *testing.T) {
 		resource.Attributes().PutStr("service.name", "shared")
 		require.NoError(t, resource.Attributes().PutEmpty("deep").FromRaw(map[string]any{"full": strings.Repeat("exact value 雪 ", 3000), "int": int64(9007199254740993)}))
 	}
+	sealedTraces := redactiontest.SealTraces(t, traces)
+	sealedLogs := redactiontest.SealLogs(t, logData)
+	sealedMetrics := redactiontest.SealMetrics(t, metricData)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(ctx, conn, traces); err != nil {
+		if _, err := spans.IngestReport(ctx, conn, sealedTraces); err != nil {
 			return err
 		}
-		if err := logs.Ingest(ctx, conn, logData); err != nil {
+		if _, err := logs.IngestReport(ctx, conn, sealedLogs); err != nil {
 			return err
 		}
-		return metrics.Ingest(ctx, conn, metricData)
+		_, err := metrics.IngestReport(ctx, conn, sealedMetrics)
+		return err
 	}))
 	options := map[string]any{"ownerType": "resource", "key": "deep", "valueKind": "map", "serviceName": "shared"}
 	page := homePage(t, h, options)
@@ -145,7 +154,11 @@ func TestHomeDiscoveryCanonicalNaNsAndReceivedRepresentative(t *testing.T) {
 		span.SetEndTimestamp(101)
 		span.Attributes().PutDouble("number", value)
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	page := homePage(t, h, map[string]any{"ownerType": "span", "key": "number", "sortBy": "frequency", "sortDirection": "desc"})
 	require.Len(t, page.Values, 5)
 	require.EqualValues(t, 2, page.Values[0].Count)
@@ -168,7 +181,11 @@ func TestHomeDiscoverySummaryAndCancellation(t *testing.T) {
 	h := setupHandler(t)
 	data := buildTestTraces()
 	data.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("http.method", "GET")
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	page := homePage(t, h, map[string]any{"ownerType": "span", "key": "http.method", "limit": 0})
 	require.Empty(t, page.Values)
 	require.Positive(t, page.Total)
@@ -259,7 +276,11 @@ func TestHomeDiscoveryByteBoundedPagesKeepEveryReturnedValueResolvable(t *testin
 		span.SetEndTimestamp(101)
 		span.Attributes().PutStr("value", fmt.Sprintf("%03d", i)+strings.Repeat("x", 1_500_000))
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	options := map[string]any{"ownerType": "span", "key": "value", "valueKind": "string", "limit": 25, "sortBy": "name", "sortDirection": "asc"}
 	// Rebuilding the first page must not repeat the original self-eviction failure.
 	for range 2 {
@@ -305,7 +326,11 @@ func TestHomeNameSortPreservesStableCanonicalCollationTies(t *testing.T) {
 		span.SetEndTimestamp(101)
 		span.Attributes().PutStr("letter", text)
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	for _, direction := range []string{"asc", "desc"} {
 		page := homePage(t, h, map[string]any{"ownerType": "span", "key": "letter", "sortBy": "name", "sortDirection": direction, "locale": "en-US"})
 		require.Len(t, page.Values, 2)
@@ -330,9 +355,17 @@ func TestServiceNativePairsKeepDistinctIDsAcrossCanonicalNaNs(t *testing.T) {
 		md := buildTestMetrics()
 		md.ResourceMetrics().At(0).Resource().Attributes().PutDouble("service.name", math.Float64frombits(0x7ff8000000000001+uint64(i)))
 		md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).SetTimestamp(pcommon.Timestamp(100 + i))
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+		sealedMetrics := redactiontest.SealMetrics(t, md)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+			return err
+		}))
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
+	sealedTraces := redactiontest.SealTraces(t, data)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := spans.IngestReport(t.Context(), conn, sealedTraces)
+		return err
+	}))
 	result, err := h.Handle(t.Context(), createRequest("discoverTelemetry", map[string]any{"options": map[string]any{"kind": "services"}}))
 	require.NoError(t, err)
 	var page struct {
@@ -379,11 +412,14 @@ func TestDiscoveryOwnershipPlans(t *testing.T) {
 		e.SetTimestamp(pcommon.Timestamp(100 + i))
 		e.FilteredAttributes().PutInt("value", int64(i%2))
 	}
+	sealedTraces := redactiontest.SealTraces(t, data)
+	sealedMetrics := redactiontest.SealMetrics(t, md)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(t.Context(), conn, data); err != nil {
+		if _, err := spans.IngestReport(t.Context(), conn, sealedTraces); err != nil {
 			return err
 		}
-		return metrics.Ingest(t.Context(), conn, md)
+		_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+		return err
 	}))
 	for _, tc := range []struct {
 		signal, owner, service, table string
@@ -444,7 +480,11 @@ func TestDiscoveryMetadataStillUsesLatestLogicalDescriptor(t *testing.T) {
 		metric := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 		metric.Metadata().PutInt("version", int64(i))
 		metric.Gauge().DataPoints().At(0).SetTimestamp(pcommon.Timestamp(100 + i))
-		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+		sealedMetrics := redactiontest.SealMetrics(t, md)
+		require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+			_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+			return err
+		}))
 	}
 	page := homePage(t, h, map[string]any{"ownerType": "metadata", "key": "version"})
 	require.Len(t, page.Values, 1)
@@ -483,7 +523,11 @@ func TestMetricSeriesPreAggregationPreservesCountsNaNsAndMultiOwnerDeduplication
 			dp.Attributes().PutDouble("nan_series", 42.5)
 		}
 	}
-	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+	sealedMetrics := redactiontest.SealMetrics(t, md)
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error {
+		_, err := metrics.IngestReport(t.Context(), conn, sealedMetrics)
+		return err
+	}))
 
 	// Single-owner Home and RPC discovery across datapoint, resource, scope, and metadata.
 	for _, owner := range []string{"datapoint", "resource", "scope", "metadata"} {

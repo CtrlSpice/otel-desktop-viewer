@@ -19,6 +19,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 )
 
 // TestAttributeDiscoveryOrderIsTotal pins the order of the attribute
@@ -99,13 +100,14 @@ func TestAttributeDiscoveryOrderIsTotal(t *testing.T) {
 	}
 
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		if err := spans.Ingest(ctx, conn, traces); err != nil {
+		if _, err := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, traces)); err != nil {
 			return err
 		}
-		if err := logs.Ingest(ctx, conn, lg); err != nil {
+		if _, err := logs.IngestReport(ctx, conn, redactiontest.SealLogs(t, lg)); err != nil {
 			return err
 		}
-		return metrics.Ingest(ctx, conn, md)
+		_, ingestErr := metrics.IngestReport(ctx, conn, redactiontest.SealMetrics(t, md))
+		return ingestErr
 	}))
 
 	type attrDef struct {

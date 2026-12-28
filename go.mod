@@ -36,7 +36,6 @@ require (
 	go.opentelemetry.io/collector/pdata v1.73.0
 	go.opentelemetry.io/collector/processor v1.73.0
 	go.opentelemetry.io/collector/processor/batchprocessor v0.167.0
-	go.opentelemetry.io/collector/processor/processorhelper v0.167.0
 	go.opentelemetry.io/collector/receiver v1.73.0
 	go.opentelemetry.io/collector/receiver/otlpreceiver v1.73.0
 	go.opentelemetry.io/collector/receiver/receivertest v0.167.0

@@ -241,19 +241,27 @@ func traceQueryColumns(name queries.Name, traceID string, criteria any, native, 
 	if native {
 		render = queries.RenderArrow
 	}
-	previews, args, err := waterfallColumnExpressions(columns, args, "ts")
-	if err != nil {
-		return "", nil, err
+	var previewParts, previews string
+	if native && lightweight {
+		previewParts, previews, args, err = waterfallColumnExpressions(columns, args, "ts")
+		if err != nil {
+			return "", nil, err
+		}
+	} else if len(columns) > 0 {
+		if err := ValidateWaterfallColumns(columns); err != nil {
+			return "", nil, err
+		}
 	}
 	query, err := render(name, getTraceViewParams{
-		SelectedIDs:    selectedIDs,
-		MatchedCTE:     matchedCTE,
-		MatchedExpr:    matchedExpr,
-		MatchedJoin:    matchedJoin,
-		Selected:       len(spanIDs) > 0,
-		Salvage:        name == queries.SalvageSpans,
-		Lightweight:    lightweight,
-		ColumnPreviews: previews,
+		SelectedIDs:        selectedIDs,
+		MatchedCTE:         matchedCTE,
+		MatchedExpr:        matchedExpr,
+		MatchedJoin:        matchedJoin,
+		Selected:           len(spanIDs) > 0,
+		Salvage:            name == queries.SalvageSpans,
+		Lightweight:        lightweight,
+		ColumnPreviewParts: previewParts,
+		ColumnPreviews:     previews,
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("GetTraceView: %w: %w", ErrSpansStoreInternal, err)
@@ -264,10 +272,10 @@ func traceQueryColumns(name queries.Name, traceID string, criteria any, native, 
 
 // Clear deletes owning span rows and their complete search catalogue.
 func Clear(ctx context.Context, db *sql.DB) error {
-	return nested.Mutate(ctx, db, `delete from spans`)
+	return nested.ClearSpans(ctx, db)
 }
 
 // DeleteSpansByTraceIDs deletes all spans for multiple traces.
 func DeleteSpansByTraceIDs(ctx context.Context, db *sql.DB, traceIDs []any) error {
-	return nested.Mutate(ctx, db, `delete from spans where trace_id in(select id from uuid_list(?))`, util.ToStringList(traceIDs))
+	return nested.DeleteTraces(ctx, db, util.ToStringList(traceIDs))
 }

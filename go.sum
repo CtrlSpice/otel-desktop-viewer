@@ -395,8 +395,6 @@ go.opentelemetry.io/collector/processor v1.73.0 h1:sCZjN2Zcqc3ln4zGZSbiSmSx7M3Mo
 go.opentelemetry.io/collector/processor v1.73.0/go.mod h1:EgQ/REVZ4YNxBgLhVCiC1GDMDqTzO3Nc0pIeZlnY3CM=
 go.opentelemetry.io/collector/processor/batchprocessor v0.167.0 h1:kTBzlf7mbWPDfRYzOckLu4ZliVgghxuYcG+YMuudkKM=
 go.opentelemetry.io/collector/processor/batchprocessor v0.167.0/go.mod h1:6/96l+DJOgomxpqAdXKYD21wu35vHT8TP2Mu2PAKAOk=
-go.opentelemetry.io/collector/processor/processorhelper v0.167.0 h1:+qtl3zTzyXbFbrNm/f2WwFtjRX0pfgsyu5um7wkgtmE=
-go.opentelemetry.io/collector/processor/processorhelper v0.167.0/go.mod h1:drfRDO1SzaSNhV+ALRoszich68V2mM3sjOeJQeQZZHs=
 go.opentelemetry.io/collector/processor/processortest v0.167.0 h1:bdswJ5xpwPUjaRfLBoxsRWnSxpcrXzuQwY4nbLad8LY=
 go.opentelemetry.io/collector/processor/processortest v0.167.0/go.mod h1:iVKPhCfggtbmrI2cUMXll+eQWTm4dgsvqGaErC2lg1M=
 go.opentelemetry.io/collector/processor/xprocessor v0.167.0 h1:T07G6uFQMImHm+/7GlNCHKNmMUTCya9JXuEfudgLHWE=

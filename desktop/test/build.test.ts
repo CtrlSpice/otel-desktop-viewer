@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { buildElectronBuilderConfig, resolveVersion } from '../scripts/build.ts'
 
@@ -92,4 +93,68 @@ test('buildElectronBuilderConfig configures release fuses, ad-hoc unsigned macOS
     testFuses: false,
   })
   assert.equal(signedDispatch.mac?.notarize, false)
+})
+
+test('buildElectronBuilderConfig switches only inspect fuse when reusing staged binary', () => {
+  const shared = {
+    version: '0.11.0',
+    binaryName: 'otel-desktop-viewer',
+    arch: 'x64',
+    hasMacSigning: false,
+    notarizeMac: false,
+  }
+  const testBuild = buildElectronBuilderConfig({
+    ...shared,
+    testFuses: true,
+  })
+  const releaseBuild = buildElectronBuilderConfig({
+    ...shared,
+    testFuses: false,
+  })
+
+  assert.equal(testBuild.electronFuses?.enableNodeCliInspectArguments, true)
+  assert.equal(releaseBuild.electronFuses?.enableNodeCliInspectArguments, false)
+  assert.deepEqual(testBuild.extraResources, [
+    { from: 'stage', to: '.', filter: ['otel-desktop-viewer'] },
+  ])
+  assert.deepEqual(releaseBuild.extraResources, testBuild.extraResources)
+  assert.deepEqual(
+    {
+      ...testBuild,
+      electronFuses: {
+        ...testBuild.electronFuses,
+        enableNodeCliInspectArguments: false,
+      },
+    },
+    releaseBuild
+  )
+})
+
+test('package.json defines self-contained package and release-fused package:reuse-binary scripts', () => {
+  const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+  const parsed: unknown = JSON.parse(raw)
+  assert.ok(
+    typeof parsed === 'object' && parsed !== null && 'scripts' in parsed
+  )
+  const { scripts: rawScripts } = parsed
+  assert.ok(typeof rawScripts === 'object' && rawScripts !== null)
+  const scripts = new Map<string, string>()
+  for (const [name, command] of Object.entries(rawScripts)) {
+    if (typeof command === 'string') {
+      scripts.set(name, command)
+    }
+  }
+
+  assert.equal(
+    scripts.get('package:dir'),
+    'node scripts/build.ts --test-fuses && electron-builder --dir --publish never -c electron-builder.json'
+  )
+  assert.equal(
+    scripts.get('package'),
+    'npm run build && electron-builder --publish never -c electron-builder.json'
+  )
+  assert.equal(
+    scripts.get('package:reuse-binary'),
+    'node scripts/build.ts --skip-go && electron-builder --publish never -c electron-builder.json'
+  )
 })

@@ -1,0 +1,1142 @@
+namespace store
+
+/// Share of the oldest telemetry (by discrete time percentile) deleted per retention round.
+pub const PRUNE_FRACTION: f64 = 0.10
+
+/// Maximum prune-checkpoint-measure rounds executed in one retention pass.
+pub const MAX_PRUNE_ROUNDS: u64 = 3u64
+
+/// Row-count threshold above which cutoff estimation switches from exact sort to
+/// deterministic system block sampling (`using sample 5 percent (system, 1)`).
+pub const PRUNE_SAMPLE_MIN_ROWS: u64 = 100_000u64
+
+/// Deterministic system block sample percentage for large tables.
+pub const PRUNE_SAMPLE_PERCENT: u64 = 5u64
+
+/// Outcome of one retention enforcement round.
+@derive(Copy, Eq, Show)
+pub struct RetentionRoundReport {
+    pub fits: bool
+    pub pruned_spans: bool
+    pub pruned_logs: bool
+    pub pruned_datapoints: bool
+    pub did_mutate: bool
+    pub size_before_bytes: u64
+}
+
+/// Outcome of a full bounded (up to 3-round) retention enforcement pass.
+@derive(Copy, Eq, Show)
+pub struct RetentionReport {
+    pub rounds_run: u64
+    pub pruned_spans: bool
+    pub pruned_logs: bool
+    pub pruned_datapoints: bool
+    pub did_mutate: bool
+    pub size_before_bytes: u64
+    pub size_after_bytes: u64
+}
+
+/// Outcome of an explicit signal clear operation.
+@derive(Copy, Eq, Show)
+pub struct ClearReport {
+    pub deleted_rows: u64
+    pub did_mutate: bool
+}
+
+// ============================================================================
+// Store Size Measurement (Disk + WAL or In-Memory duckdb_memory())
+// ============================================================================
+
+priv fn is_memory_path(path: str) -> bool {
+    path.is_empty() || path == ":memory:"
+}
+
+priv fn stat_file_bytes_if_present(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let os_path = std.path.OsPath.from_str(path)
+    let st = std.sys.Fs.stat_os(os_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0u64
+        e => fail Error { message: "size_bytes stat ${path}: ${e}" }
+    }
+    st.len
+}
+
+priv fn measure_size_bytes(
+    conn: duckdb_sys.Connection
+    db_path: str
+) -> u64 needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    if is_memory_path(db_path) {
+        let opt = conn_query_u64(
+            conn
+            "select coalesce(sum(memory_usage_bytes), 0)::ubigint from duckdb_memory()"
+        )?
+        return opt ?? 0u64
+    }
+    let main_bytes = stat_file_bytes_if_present(db_path)?
+    let wal_bytes = stat_file_bytes_if_present("${db_path}.wal")?
+    main_bytes + wal_bytes
+}
+
+/// Reports the current size of the telemetry store in bytes.
+/// On disk, sums the `.duckdb` file and its transient `.wal` file.
+/// In memory, sums `duckdb_memory()`.
+pub fn Store.size_bytes(s: Store) -> u64 needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try { measure_size_bytes(conn, s.path)? }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+// ============================================================================
+// Discrete Quantile Cutoff Estimation (`quantile_disc`, exact or 5% sampled)
+// ============================================================================
+
+priv fn query_prune_cutoff(
+    conn: duckdb_sys.Connection
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_f64(1u64, PRUNE_FRACTION) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let out: Option<u64> = if rs.row_count() == 0u64 || rs.is_null(0u64, 0u64) {
+            Option.None
+        } else {
+            Option.Some(rs.get_u64(0u64, 0u64))
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        out
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn prune_cutoff_for_table_conn(
+    conn: duckdb_sys.Connection
+    table: str
+    time_expr: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let row_count = count_table(conn, table)?
+    if row_count == 0u64 {
+        return .None
+    }
+    let exact_sql = "select quantile_disc(${time_expr}, ?) from ${table}"
+    if row_count >= PRUNE_SAMPLE_MIN_ROWS {
+        let sampled_sql = "select quantile_disc(${time_expr}, ?) from ${table} using sample ${PRUNE_SAMPLE_PERCENT} percent (system, 1)"
+        if query_prune_cutoff(conn, sampled_sql)? is .Some(cutoff) {
+            return .Some(cutoff)
+        }
+    }
+    query_prune_cutoff(conn, exact_sql)?
+}
+
+// ============================================================================
+// Search Catalogue & Root Token Garbage Collection (exact Go parity)
+// ============================================================================
+
+priv fn scan_str_list(
+    conn: duckdb_sys.Connection
+    sql: str
+) -> Vec<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    let rs = conn_query(conn, sql)?
+    let out_res = try {
+        let out: Vec<str> = []
+        for r in 0u64..rs.row_count() {
+            if !rs.is_null(0u64, r) {
+                let s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+        }
+        out
+    }
+    duckdb_sys.ResultSet.destroy(move rs)
+    match out_res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv struct DictPruneSpec {
+    cand_table: str
+    cand_col: str
+    posting_table: str
+    posting_col: str
+    dict_table: str
+}
+
+priv fn prune_dictionary_table(
+    conn: duckdb_sys.Connection
+    spec: DictPruneSpec
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(
+        conn
+        "with cand as materialized (select distinct ${spec.cand_col} as id from ${spec.cand_table}), live as materialized (select distinct p.${spec.posting_col} as id from ${spec.posting_table} p join cand c on c.id = p.${spec.posting_col}), dead as materialized (select c.id from cand c where c.id not in (select id from live)) delete from ${spec.dict_table} where id in (select id from dead)"
+    )?
+}
+
+priv fn stage_target_roots(
+    conn: duckdb_sys.Connection
+    table: str
+    root_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(conn, "create or replace temp table ${table} (id uuid)")?
+    if root_ids.len == 0u64 {
+        return
+    }
+    conn_exec(conn, "create or replace temp table _gc_raw_roots (id varchar)")?
+    let app = conn_appender_create(conn, "temp", "_gc_raw_roots")?
+    let fill = try {
+        for i in 0u64..root_ids.len {
+            app.begin_row() catch { e => fail map_db_err(e) }
+            app.append_str(root_ids[i]) catch { e => fail map_db_err(e) }
+            app.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match fill {
+        .Err(e) => {
+            app_close_quiet(move app)
+            let _ = cleanup_exec(conn, "drop table if exists _gc_raw_roots")
+            fail e
+        }
+        .Ok(_) => app_close(move app)?
+    }
+    conn_exec(
+        conn
+        "insert into ${table} select distinct try_cast(id as uuid) from _gc_raw_roots where try_cast(id as uuid) is not null"
+    )?
+    conn_exec(conn, "drop table if exists _gc_raw_roots")?
+}
+
+priv fn delete_root_token_postings(
+    conn: duckdb_sys.Connection
+    signal_code: u8
+    root_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if root_ids.len == 0u64 {
+        return
+    }
+    let sig_u64 = signal_code.to_u64()
+    stage_target_roots(conn, "search_gc_target_roots", root_ids)?
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_cand_tokens as select distinct tp.token_id as id from search_token_postings tp where tp.signal = ${sig_u64}::utinyint and tp.root_id in (select id from search_gc_target_roots)"
+    )?
+    conn_exec(
+        conn
+        "delete from search_token_postings where signal = ${sig_u64}::utinyint and root_id in (select id from search_gc_target_roots)"
+    )?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_tokens"
+        cand_col: "id"
+        posting_table: "search_token_postings"
+        posting_col: "token_id"
+        dict_table: "search_tokens"
+    })?
+    conn_exec(conn, "drop table if exists search_gc_cand_tokens; drop table if exists search_gc_target_roots")?
+}
+
+priv fn delete_signal_token_postings(
+    conn: duckdb_sys.Connection
+    signal_code: u8
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let sig_u64 = signal_code.to_u64()
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_cand_tokens as select distinct token_id as id from search_token_postings where signal = ${sig_u64}::utinyint"
+    )?
+    conn_exec(
+        conn
+        "delete from search_token_postings where signal = ${sig_u64}::utinyint"
+    )?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_tokens"
+        cand_col: "id"
+        posting_table: "search_token_postings"
+        posting_col: "token_id"
+        dict_table: "search_tokens"
+    })?
+    conn_exec(conn, "drop table if exists search_gc_cand_tokens")?
+}
+
+priv fn collect_attribute_and_context_garbage(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_dead_ctx as select c.id, (case c.owner when 'resource' then 0::utinyint else 1::utinyint end) as signal_code, try_cast(c.record_key as uuid) as root_id from search_owners c where c.signal = '' and not exists (select 1 from search_owners r where c.ref = r.resource_ref or c.ref = r.scope_ref)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_cand_tokens as select distinct tp.token_id as id from search_token_postings tp join search_gc_dead_ctx dc on dc.signal_code = tp.signal and dc.root_id = tp.root_id"
+    )?
+    conn_exec(
+        conn
+        "delete from search_token_postings tp where tp.signal in (0::utinyint, 1::utinyint) and exists (select 1 from search_gc_dead_ctx dc where dc.signal_code = tp.signal and dc.root_id = tp.root_id)"
+    )?
+    conn_exec(conn, "delete from search_owners where id in (select id from search_gc_dead_ctx)")?
+    conn_exec(
+        conn
+        "delete from search_service_resources r where not exists (select 1 from search_owners o where o.owner = 'resource' and o.record_key = r.resource_id::varchar)"
+    )?
+    conn_exec(
+        conn
+        "delete from search_services s where not exists (select 1 from search_service_resources r where r.service_ref = s.ref)"
+    )?
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_cand_pairs as select distinct p.path_id, p.value_id from search_postings p where not exists (select 1 from search_owners o where o.id = p.owner_id)"
+    )?
+    conn_exec(
+        conn
+        "delete from search_postings p where not exists (select 1 from search_owners o where o.id = p.owner_id)"
+    )?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_pairs"
+        cand_col: "path_id"
+        posting_table: "search_postings"
+        posting_col: "path_id"
+        dict_table: "search_paths"
+    })?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_pairs"
+        cand_col: "value_id"
+        posting_table: "search_postings"
+        posting_col: "value_id"
+        dict_table: "search_values"
+    })?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_tokens"
+        cand_col: "id"
+        posting_table: "search_token_postings"
+        posting_col: "token_id"
+        dict_table: "search_tokens"
+    })?
+    conn_exec(
+        conn
+        "drop table if exists search_gc_cand_tokens; drop table if exists search_gc_cand_pairs; drop table if exists search_gc_dead_ctx"
+    )?
+}
+
+priv struct RootTokenPair {
+    root_id: str
+    token: str
+}
+
+priv fn add_text_tokens_for_root(
+    root_id: str
+    text: str
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) {
+    if text.is_empty() {
+        return
+    }
+    let toks = searchindex.extract_tokens(text)
+    for i in 0u64..toks.len() {
+        let tok = toks.items.get(i).clone()
+        unique_tokens.insert(tok.clone(), 1u8)
+        pairs.push(RootTokenPair { root_id: root_id.clone(), token: move tok })
+    }
+}
+
+priv fn add_variant_tokens_for_root(
+    root_id: str
+    meta: [u8]
+    val: [u8]
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) fails { Error } {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return
+    }
+    let texts: Vec<str> = []
+    match duckdb_sys.variant_collect_texts(meta, val, false, mut texts) {
+        .Ok(_) => {}
+        .Err(e) => fail Error { message: "refresh root variant tokens: ${e}" }
+    }
+    for i in 0u64..texts.len() {
+        add_text_tokens_for_root(root_id, texts.items.get(i), mut unique_tokens, mut pairs)
+    }
+}
+
+priv fn replace_root_tokens(
+    conn: duckdb_sys.Connection
+    signal_code: u8
+    root_ids: [str]
+    unique_tokens: Map<str, u8>
+    pairs: [RootTokenPair]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if root_ids.len == 0u64 {
+        return
+    }
+    let sig_u64 = signal_code.to_u64()
+    stage_target_roots(conn, "search_gc_target_roots", root_ids)?
+    conn_exec(
+        conn
+        "create or replace temp table search_gc_cand_tokens as select distinct tp.token_id as id from search_token_postings tp where tp.signal = ${sig_u64}::utinyint and tp.root_id in (select id from search_gc_target_roots)"
+    )?
+    conn_exec(
+        conn
+        "delete from search_token_postings where signal = ${sig_u64}::utinyint and root_id in (select id from search_gc_target_roots)"
+    )?
+
+    if !unique_tokens.is_empty() && pairs.len > 0u64 {
+        conn_exec(
+            conn
+            "create or replace temp table _gc_stage_tokens (token_hash ubigint, token_len uinteger, sig0 ubigint, sig1 ubigint, sig2 ubigint, sig3 ubigint, token varchar)"
+        )?
+        let tapp = conn_appender_create(conn, "temp", "_gc_stage_tokens")?
+        let tfill = try {
+            for (tok, _) in unique_tokens.entries() {
+                let h = searchindex.token_hash(tok)
+                let sig = searchindex.signature_mask(tok)
+                tapp.begin_row() catch { e => fail map_db_err(e) }
+                tapp.append_u64(h) catch { e => fail map_db_err(e) }
+                tapp.append_u32(tok.len().to_u32()) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[0]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[1]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[2]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[3]) catch { e => fail map_db_err(e) }
+                tapp.append_str(tok) catch { e => fail map_db_err(e) }
+                tapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match tfill {
+            .Err(e) => {
+                app_close_quiet(move tapp)
+                fail e
+            }
+            .Ok(_) => app_close(move tapp)?
+        }
+        conn_exec(
+            conn
+            "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select s.token_hash, s.token_len, s.sig0, s.sig1, s.sig2, s.sig3, s.token from _gc_stage_tokens s where not exists (select 1 from search_tokens t where t.token_hash = s.token_hash and t.token = s.token)"
+        )?
+
+        conn_exec(conn, "create or replace temp table _gc_stage_pairs (root_id varchar, token varchar)")?
+        let papp = conn_appender_create(conn, "temp", "_gc_stage_pairs")?
+        let pfill = try {
+            for i in 0u64..pairs.len {
+                let p = pairs[i]
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(p.root_id) catch { e => fail map_db_err(e) }
+                papp.append_str(p.token) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match pfill {
+            .Err(e) => {
+                app_close_quiet(move papp)
+                fail e
+            }
+            .Ok(_) => app_close(move papp)?
+        }
+        conn_exec(
+            conn
+            "insert into search_token_postings (signal, root_id, token_id) select distinct ${sig_u64}::utinyint, p.root_id::uuid, t.id from _gc_stage_pairs p join search_tokens t on t.token = p.token where try_cast(p.root_id as uuid) is not null"
+        )?
+        conn_exec(conn, "drop table if exists _gc_stage_tokens; drop table if exists _gc_stage_pairs")?
+    }
+
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "search_gc_cand_tokens"
+        cand_col: "id"
+        posting_table: "search_token_postings"
+        posting_col: "token_id"
+        dict_table: "search_tokens"
+    })?
+    conn_exec(conn, "drop table if exists search_gc_cand_tokens; drop table if exists search_gc_target_roots")?
+}
+
+priv fn span_kind_label(kind: i64) -> str {
+    match kind {
+        0i64 => "Unspecified"
+        1i64 => "Internal"
+        2i64 => "Server"
+        3i64 => "Client"
+        4i64 => "Producer"
+        5i64 => "Consumer"
+        _ => "Unknown (${kind})"
+    }
+}
+
+priv fn span_status_label(code: i64) -> str {
+    match code {
+        0i64 => "Unset"
+        1i64 => "Ok"
+        2i64 => "Error"
+        _ => "Unknown (${code})"
+    }
+}
+
+priv fn refresh_span_root_tokens(
+    conn: duckdb_sys.Connection
+    trace_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if trace_ids.len == 0u64 {
+        return
+    }
+    stage_target_roots(conn, "_gc_refresh_traces", trace_ids)?
+    let unique_tokens: Map<str, u8> = Map.new<str, u8>()
+    let pairs: Vec<RootTokenPair> = []
+
+    let rs = conn_query(
+        conn
+        "select s.trace_id::varchar, replace(s.trace_id::varchar, '-', ''), printf('%016x', s.span_id), case when s.parent_span_id is not null then printf('%016x', s.parent_span_id) end, s.name, s.status_message, s.trace_state, s.kind, s.status_code, (case when s.attributes is null or (variant_type(s.attributes) = 'OBJECT' and len(variant_keys(s.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(s.attributes))::struct(metadata blob, value blob)).metadata end), (case when s.attributes is null or (variant_type(s.attributes) = 'OBJECT' and len(variant_keys(s.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(s.attributes))::struct(metadata blob, value blob)).value end) from spans s where s.trace_id in (select id from _gc_refresh_traces)"
+    )?
+    let read_spans = try {
+        for r in 0u64..rs.row_count() {
+            let root_id = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !rs.is_null(1u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(1u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(2u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(2u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(3u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(3u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(4u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(4u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(5u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(5u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(6u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(6u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(7u64, r) {
+                add_text_tokens_for_root(root_id, span_kind_label(rs.get_i64(7u64, r)), mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(8u64, r) {
+                add_text_tokens_for_root(root_id, span_status_label(rs.get_i64(8u64, r)), mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(9u64, r) && !rs.is_null(10u64, r) {
+                let meta = rs.get_blob(9u64, r)
+                let val = rs.get_blob(10u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move rs)
+    match read_spans {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "drop table if exists _gc_refresh_traces")
+            fail e
+        }
+        .Ok(_) => {}
+    }
+
+    let ev_rs = conn_query(
+        conn
+        "select trace_id::varchar, e.name, (case when e.attributes is null or (variant_type(e.attributes) = 'OBJECT' and len(variant_keys(e.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(e.attributes))::struct(metadata blob, value blob)).metadata end), (case when e.attributes is null or (variant_type(e.attributes) = 'OBJECT' and len(variant_keys(e.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(e.attributes))::struct(metadata blob, value blob)).value end) from (select trace_id, unnest(events) as e from spans where trace_id in (select id from _gc_refresh_traces))"
+    )?
+    let read_evs = try {
+        for r in 0u64..ev_rs.row_count() {
+            let root_id = ev_rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !ev_rs.is_null(1u64, r) {
+                add_text_tokens_for_root(root_id, ev_rs.get_str(1u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !ev_rs.is_null(2u64, r) && !ev_rs.is_null(3u64, r) {
+                let meta = ev_rs.get_blob(2u64, r)
+                let val = ev_rs.get_blob(3u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move ev_rs)
+    match read_evs {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "drop table if exists _gc_refresh_traces")
+            fail e
+        }
+        .Ok(_) => {}
+    }
+
+    let lk_rs = conn_query(
+        conn
+        "select trace_id::varchar, case when l.linked_trace_id is not null then replace(l.linked_trace_id::varchar, '-', '') end, case when l.linked_span_id is not null then printf('%016x', l.linked_span_id) end, l.trace_state, (case when l.attributes is null or (variant_type(l.attributes) = 'OBJECT' and len(variant_keys(l.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(l.attributes))::struct(metadata blob, value blob)).metadata end), (case when l.attributes is null or (variant_type(l.attributes) = 'OBJECT' and len(variant_keys(l.attributes)) = 0) then null else (variant_to_parquet_variant(variant_normalize(l.attributes))::struct(metadata blob, value blob)).value end) from (select trace_id, unnest(links) as l from spans where trace_id in (select id from _gc_refresh_traces))"
+    )?
+    let read_lks = try {
+        for r in 0u64..lk_rs.row_count() {
+            let root_id = lk_rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !lk_rs.is_null(1u64, r) {
+                add_text_tokens_for_root(root_id, lk_rs.get_str(1u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !lk_rs.is_null(2u64, r) {
+                add_text_tokens_for_root(root_id, lk_rs.get_str(2u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !lk_rs.is_null(3u64, r) {
+                add_text_tokens_for_root(root_id, lk_rs.get_str(3u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !lk_rs.is_null(4u64, r) && !lk_rs.is_null(5u64, r) {
+                let meta = lk_rs.get_blob(4u64, r)
+                let val = lk_rs.get_blob(5u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move lk_rs)
+    conn_exec(conn, "drop table if exists _gc_refresh_traces")?
+    match read_lks {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    replace_root_tokens(conn, searchindex.SIGNAL_SPAN, trace_ids, unique_tokens, pairs.view_of())?
+}
+
+priv fn refresh_metric_root_tokens(
+    conn: duckdb_sys.Connection
+    metric_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if metric_ids.len == 0u64 {
+        return
+    }
+    stage_target_roots(conn, "_gc_refresh_metrics", metric_ids)?
+    let unique_tokens: Map<str, u8> = Map.new<str, u8>()
+    let pairs: Vec<RootTokenPair> = []
+
+    let rs = conn_query(
+        conn
+        "select id::varchar, name, description, unit, (case when metadata is null or (variant_type(metadata) = 'OBJECT' and len(variant_keys(metadata)) = 0) then null else (variant_to_parquet_variant(variant_normalize(metadata))::struct(metadata blob, value blob)).metadata end), (case when metadata is null or (variant_type(metadata) = 'OBJECT' and len(variant_keys(metadata)) = 0) then null else (variant_to_parquet_variant(variant_normalize(metadata))::struct(metadata blob, value blob)).value end) from metric_records where id in (select id from _gc_refresh_metrics)"
+    )?
+    let read_metrics = try {
+        for r in 0u64..rs.row_count() {
+            let root_id = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !rs.is_null(1u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(1u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(2u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(2u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(3u64, r) {
+                add_text_tokens_for_root(root_id, rs.get_str(3u64, r) catch { e => fail map_db_err(e) }, mut unique_tokens, mut pairs)
+            }
+            if !rs.is_null(4u64, r) && !rs.is_null(5u64, r) {
+                let meta = rs.get_blob(4u64, r)
+                let val = rs.get_blob(5u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move rs)
+    match read_metrics {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "drop table if exists _gc_refresh_metrics")
+            fail e
+        }
+        .Ok(_) => {}
+    }
+
+    let pts_rs = conn_query(
+        conn
+        "with target_series as (select distinct on (metric_id, series_id) metric_id, attributes from metric_points where metric_id in (select id from _gc_refresh_metrics) and attributes is not null and not (variant_type(attributes) = 'OBJECT' and len(variant_keys(attributes)) = 0)), parts as (select metric_id::varchar as root_id, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob) as p from target_series) select root_id, p.metadata, p.value from parts"
+    )?
+    let read_pts = try {
+        for r in 0u64..pts_rs.row_count() {
+            let root_id = pts_rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !pts_rs.is_null(1u64, r) && !pts_rs.is_null(2u64, r) {
+                let meta = pts_rs.get_blob(1u64, r)
+                let val = pts_rs.get_blob(2u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move pts_rs)
+    match read_pts {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "drop table if exists _gc_refresh_metrics")
+            fail e
+        }
+        .Ok(_) => {}
+    }
+
+    let ex_rs = conn_query(
+        conn
+        "with parts as (select metric_id::varchar as root_id, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob) as p from exemplars where metric_id in (select id from _gc_refresh_metrics) and attributes is not null and not (variant_type(attributes) = 'OBJECT' and len(variant_keys(attributes)) = 0)) select root_id, p.metadata, p.value from parts"
+    )?
+    let read_exs = try {
+        for r in 0u64..ex_rs.row_count() {
+            let root_id = ex_rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            if !ex_rs.is_null(1u64, r) && !ex_rs.is_null(2u64, r) {
+                let meta = ex_rs.get_blob(1u64, r)
+                let val = ex_rs.get_blob(2u64, r)
+                add_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+            }
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move ex_rs)
+    conn_exec(conn, "drop table if exists _gc_refresh_metrics")?
+    match read_exs {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    replace_root_tokens(conn, searchindex.SIGNAL_METRIC, metric_ids, unique_tokens, pairs.view_of())?
+}
+
+priv fn collect_missing(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let missing_metric_cond = "signal = 'metric' and ((owner = 'metric' and record_key not in (select record_id::varchar from metric_records)) or (owner = 'datapoint' and record_key not in (select id::varchar from metric_points)) or (owner = 'exemplar' and record_key not in (select id::varchar from exemplars)))"
+    let missing_span_cond = "signal = 'span' and ((owner = 'span' and root_key not in (select replace(trace_id::varchar, '-', '') || ':' || printf('%016x', span_id) from spans)) or (owner = 'event' and record_key not in (select id::varchar from events)) or (owner = 'link' and record_key not in (select id::varchar from links)))"
+
+    let dead_metrics = scan_str_list(
+        conn
+        "select distinct try_cast(root_key as uuid)::varchar from search_owners where ${missing_metric_cond} and try_cast(root_key as uuid) not in (select distinct id from metric_records)"
+    )?
+    let surviving_metrics = scan_str_list(
+        conn
+        "select distinct try_cast(root_key as uuid)::varchar from search_owners where ${missing_metric_cond} and try_cast(root_key as uuid) in (select distinct id from metric_records)"
+    )?
+    let dead_spans = scan_str_list(
+        conn
+        "select distinct try_cast(split_part(root_key, ':', 1) as uuid)::varchar from search_owners where ${missing_span_cond} and try_cast(split_part(root_key, ':', 1) as uuid) not in (select distinct trace_id from spans)"
+    )?
+    let surviving_spans = scan_str_list(
+        conn
+        "select distinct try_cast(split_part(root_key, ':', 1) as uuid)::varchar from search_owners where ${missing_span_cond} and try_cast(split_part(root_key, ':', 1) as uuid) in (select distinct trace_id from spans)"
+    )?
+
+    conn_exec(conn, "delete from search_owners where ${missing_metric_cond}")?
+    conn_exec(conn, "delete from search_owners where ${missing_span_cond}")?
+
+    if !dead_metrics.is_empty() {
+        delete_root_token_postings(conn, searchindex.SIGNAL_METRIC, dead_metrics.view_of())?
+    }
+    if !surviving_metrics.is_empty() {
+        refresh_metric_root_tokens(conn, surviving_metrics.view_of())?
+    }
+    if !dead_spans.is_empty() {
+        delete_root_token_postings(conn, searchindex.SIGNAL_SPAN, dead_spans.view_of())?
+    }
+    if !surviving_spans.is_empty() {
+        refresh_span_root_tokens(conn, surviving_spans.view_of())?
+    }
+    collect_attribute_and_context_garbage(conn)?
+}
+
+// ============================================================================
+// Per-Signal Retention Pruning (exact Go retention.go parity)
+// ============================================================================
+
+priv fn prune_oldest_spans_conn(
+    conn: duckdb_sys.Connection
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let .Some(cutoff) = prune_cutoff_for_table_conn(conn, "spans", "start_time")? else {
+        return false
+    }
+    conn_exec(conn, "begin transaction")?
+    let res = try {
+        let stmt = conn.prepare("delete from spans where start_time <= ?::ubigint") catch { e => fail map_db_err(e) }
+        let exec_res = try {
+            stmt.bind_u64(1u64, cutoff) catch { e => fail map_db_err(e) }
+            stmt.exec() catch { e => fail map_db_err(e) }
+        }
+        duckdb_sys.Statement.destroy(move stmt)
+        match exec_res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+        collect_missing(conn)?
+        conn_exec(conn, "commit")?
+    }
+    match res {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "rollback")
+            fail e
+        }
+        .Ok(_) => true
+    }
+}
+
+priv fn prune_oldest_logs_conn(
+    conn: duckdb_sys.Connection
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let log_time = "coalesce(nullif(timestamp, 0), observed_timestamp)"
+    let .Some(cutoff) = prune_cutoff_for_table_conn(conn, "logs", log_time)? else {
+        return false
+    }
+    conn_exec(conn, "begin transaction")?
+    let res = try {
+        let stmt = conn.prepare("delete from logs where ${log_time} <= ?::ubigint") catch { e => fail map_db_err(e) }
+        let exec_res = try {
+            stmt.bind_u64(1u64, cutoff) catch { e => fail map_db_err(e) }
+            stmt.exec() catch { e => fail map_db_err(e) }
+        }
+        duckdb_sys.Statement.destroy(move stmt)
+        match exec_res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+        let remaining = count_table(conn, "logs")?
+        if remaining == 0u64 {
+            conn_exec(conn, "delete from search_owners where signal = 'log'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_LOG)?
+        } else {
+            let dead_ids = scan_str_list(
+                conn
+                "select distinct try_cast(root_key as uuid)::varchar from search_owners where signal = 'log' and root_key not in (select id::varchar from logs)"
+            )?
+            conn_exec(
+                conn
+                "delete from search_owners where signal = 'log' and root_key not in (select id::varchar from logs)"
+            )?
+            if !dead_ids.is_empty() {
+                delete_root_token_postings(conn, searchindex.SIGNAL_LOG, dead_ids.view_of())?
+            }
+        }
+        collect_attribute_and_context_garbage(conn)?
+        conn_exec(conn, "commit")?
+    }
+    match res {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "rollback")
+            fail e
+        }
+        .Ok(_) => true
+    }
+}
+
+priv fn prune_oldest_datapoints_conn(
+    conn: duckdb_sys.Connection
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let .Some(cutoff) = prune_cutoff_for_table_conn(conn, "metric_points", "timestamp")? else {
+        return false
+    }
+    conn_exec(conn, "begin transaction")?
+    let res = try {
+        let s1 = conn.prepare("create or replace temp table pruned_metric_records as select distinct record_id from metric_points where timestamp <= ?::ubigint") catch { e => fail map_db_err(e) }
+        let r1 = try {
+            s1.bind_u64(1u64, cutoff) catch { e => fail map_db_err(e) }
+            s1.exec() catch { e => fail map_db_err(e) }
+        }
+        duckdb_sys.Statement.destroy(move s1)
+        match r1 { .Err(e) => fail e, .Ok(_) => {} }
+
+        let s2 = conn.prepare("delete from exemplars where metric_datapoint_id in (select id from metric_points where timestamp <= ?::ubigint)") catch { e => fail map_db_err(e) }
+        let r2 = try {
+            s2.bind_u64(1u64, cutoff) catch { e => fail map_db_err(e) }
+            s2.exec() catch { e => fail map_db_err(e) }
+        }
+        duckdb_sys.Statement.destroy(move s2)
+        match r2 { .Err(e) => fail e, .Ok(_) => {} }
+
+        let s3 = conn.prepare("delete from metric_points where timestamp <= ?::ubigint") catch { e => fail map_db_err(e) }
+        let r3 = try {
+            s3.bind_u64(1u64, cutoff) catch { e => fail map_db_err(e) }
+            s3.exec() catch { e => fail map_db_err(e) }
+        }
+        duckdb_sys.Statement.destroy(move s3)
+        match r3 { .Err(e) => fail e, .Ok(_) => {} }
+
+        conn_exec(
+            conn
+            "delete from metric_records where record_id in (select p.record_id from pruned_metric_records p where not exists (select 1 from metric_points mp where mp.record_id = p.record_id))"
+        )?
+        collect_missing(conn)?
+        conn_exec(conn, "drop table if exists pruned_metric_records")?
+        conn_exec(conn, "commit")?
+    }
+    match res {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "rollback")
+            let _ = cleanup_exec(conn, "drop table if exists pruned_metric_records")
+            fail e
+        }
+        .Ok(_) => true
+    }
+}
+
+/// Runs one measure-prune-checkpoint retention round.
+/// Reports `fits: true` when the store is already within `max_bytes` or contains no OTLP rows to prune.
+pub fn Store.enforce_retention_round(
+    s: Store
+    max_bytes: u64
+) -> RetentionRoundReport needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    if max_bytes == 0u64 {
+        return RetentionRoundReport {
+            fits: true
+            pruned_spans: false
+            pruned_logs: false
+            pruned_datapoints: false
+            did_mutate: false
+            size_before_bytes: 0u64
+        }
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let cur_size = measure_size_bytes(conn, s.path)?
+        if cur_size <= max_bytes {
+            RetentionRoundReport {
+                fits: true
+                pruned_spans: false
+                pruned_logs: false
+                pruned_datapoints: false
+                did_mutate: false
+                size_before_bytes: cur_size
+            }
+        } else {
+            let p_spans = prune_oldest_spans_conn(conn)?
+            let p_logs = prune_oldest_logs_conn(conn)?
+            let p_pts = prune_oldest_datapoints_conn(conn)?
+            if !p_spans && !p_logs && !p_pts {
+                RetentionRoundReport {
+                    fits: true
+                    pruned_spans: false
+                    pruned_logs: false
+                    pruned_datapoints: false
+                    did_mutate: false
+                    size_before_bytes: cur_size
+                }
+            } else {
+                conn_exec(conn, "checkpoint")?
+                RetentionRoundReport {
+                    fits: false
+                    pruned_spans: p_spans
+                    pruned_logs: p_logs
+                    pruned_datapoints: p_pts
+                    did_mutate: true
+                    size_before_bytes: cur_size
+                }
+            }
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Enforces `max_bytes` store retention using up to 3 bounded `quantile_disc` prune-checkpoint rounds.
+/// `max_bytes == 0` disables retention enforcement.
+pub fn Store.enforce_retention(
+    s: Store
+    max_bytes: u64
+) -> RetentionReport needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let size_before = s.size_bytes()?
+    if max_bytes == 0u64 {
+        return RetentionReport {
+            rounds_run: 0u64
+            pruned_spans: false
+            pruned_logs: false
+            pruned_datapoints: false
+            did_mutate: false
+            size_before_bytes: size_before
+            size_after_bytes: size_before
+        }
+    }
+    let rounds_run: u64 = 0u64
+    let pruned_spans = false
+    let pruned_logs = false
+    let pruned_datapoints = false
+    let did_mutate = false
+
+    for _ in 0u64..MAX_PRUNE_ROUNDS {
+        let rep = s.enforce_retention_round(max_bytes)?
+        if rep.did_mutate {
+            rounds_run += 1u64
+            did_mutate = true
+            pruned_spans = pruned_spans || rep.pruned_spans
+            pruned_logs = pruned_logs || rep.pruned_logs
+            pruned_datapoints = pruned_datapoints || rep.pruned_datapoints
+        }
+        if rep.fits {
+            break
+        }
+    }
+    let size_after = s.size_bytes()?
+    RetentionReport {
+        rounds_run: rounds_run
+        pruned_spans: pruned_spans
+        pruned_logs: pruned_logs
+        pruned_datapoints: pruned_datapoints
+        did_mutate: did_mutate
+        size_before_bytes: size_before
+        size_after_bytes: size_after
+    }
+}
+
+// ============================================================================
+// Explicit Signal Clear Operations (transactional + full orphan search cleanup)
+// ============================================================================
+
+/// Clears all spans (including owned events and links) and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_traces(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "spans")?
+            conn_exec(conn, "delete from spans")?
+            conn_exec(conn, "delete from search_owners where signal = 'span'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_SPAN)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all logs and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_logs(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "logs")?
+            conn_exec(conn, "truncate table logs")?
+            conn_exec(conn, "delete from search_owners where signal = 'log'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_LOG)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all metric records, datapoints, exemplars, and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_metrics(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "metric_records")? + count_table(conn, "metric_points")?
+            conn_exec(conn, "delete from exemplars")?
+            conn_exec(conn, "delete from metric_points")?
+            conn_exec(conn, "delete from metric_records")?
+            conn_exec(conn, "delete from search_owners where signal = 'metric'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_METRIC)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all stored evaluation experiments, flat steps, annotations, and search catalogue/token rows.
+pub fn Store.clear_evals(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "eval_records")?
+            conn_exec(conn, "truncate table eval_records")?
+            conn_exec(conn, "truncate table eval_step_payloads")?
+            conn_exec(conn, "truncate table eval_step_rows")?
+            conn_exec(conn, "truncate table eval_tags")?
+            conn_exec(conn, "truncate table eval_notes")?
+            conn_exec(conn, "delete from ingest_rejections where signal = 'evals'")?
+            conn_exec(conn, "delete from search_owners where signal = 'experiment'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_EXPERIMENT)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Atomically clears all traces, logs, metrics, evals, and derived search/token catalogue tables.
+pub fn Store.clear_all(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "spans")?
+                + count_table(conn, "logs")?
+                + count_table(conn, "metric_records")?
+                + count_table(conn, "metric_points")?
+                + count_table(conn, "eval_records")?
+            conn_exec(conn, "delete from spans")?
+            conn_exec(conn, "truncate table logs")?
+            conn_exec(conn, "delete from exemplars")?
+            conn_exec(conn, "delete from metric_points")?
+            conn_exec(conn, "delete from metric_records")?
+            conn_exec(conn, "truncate table eval_records")?
+            conn_exec(conn, "truncate table eval_step_payloads")?
+            conn_exec(conn, "truncate table eval_step_rows")?
+            conn_exec(conn, "truncate table eval_tags")?
+            conn_exec(conn, "truncate table eval_notes")?
+            conn_exec(conn, "delete from ingest_rejections")?
+            conn_exec(conn, "delete from search_owners")?
+            conn_exec(conn, "delete from search_postings")?
+            conn_exec(conn, "delete from search_paths")?
+            conn_exec(conn, "delete from search_values")?
+            conn_exec(conn, "delete from search_token_postings")?
+            conn_exec(conn, "delete from search_tokens")?
+            conn_exec(conn, "delete from search_service_resources")?
+            conn_exec(conn, "delete from search_services")?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}

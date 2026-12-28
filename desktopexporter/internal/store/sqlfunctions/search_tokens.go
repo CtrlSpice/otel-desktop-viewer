@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/texttokens"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -25,25 +26,22 @@ type goFloatTextUDF struct {
 	config duckdb.ScalarFuncConfig
 }
 
-type tokenMaskScratch struct {
-	seen   map[string]struct{}
-	tokens []string
-}
-
 type boundedTokenMaskCache struct {
 	mu      sync.Mutex
 	order   []string
-	entries map[string][][]string
+	entries map[string]*texttokens.CompiledTerms
+	snap    atomic.Pointer[map[string]*texttokens.CompiledTerms]
 }
 
-func (c *boundedTokenMaskCache) get(spec string) ([][]string, bool) {
-	c.mu.Lock()
-	terms, ok := c.entries[spec]
-	c.mu.Unlock()
-	return terms, ok
+func (c *boundedTokenMaskCache) getEntry(spec string) (*texttokens.CompiledTerms, bool) {
+	if m := c.snap.Load(); m != nil {
+		compiled, ok := (*m)[spec]
+		return compiled, ok
+	}
+	return nil, false
 }
 
-func (c *boundedTokenMaskCache) put(spec string, terms [][]string) {
+func (c *boundedTokenMaskCache) put(spec string, compiled *texttokens.CompiledTerms) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.entries[spec]; ok {
@@ -55,8 +53,14 @@ func (c *boundedTokenMaskCache) put(spec string, terms [][]string) {
 		c.order = c.order[:len(c.order)-1]
 		delete(c.entries, evict)
 	}
-	c.entries[spec] = terms
+	c.entries[spec] = compiled
 	c.order = append(c.order, spec)
+
+	next := make(map[string]*texttokens.CompiledTerms, len(c.entries))
+	for k, v := range c.entries {
+		next[k] = v
+	}
+	c.snap.Store(&next)
 }
 
 func (c *boundedTokenMaskCache) len() int {
@@ -66,20 +70,13 @@ func (c *boundedTokenMaskCache) len() int {
 	return n
 }
 
-var (
-	tokenMaskTermCache = boundedTokenMaskCache{
-		entries: make(map[string][][]string, maxTokenMaskCacheEntries),
-	}
-	tokenMaskPool = sync.Pool{
-		New: func() any {
-			return &tokenMaskScratch{seen: make(map[string]struct{}, 64)}
-		},
-	}
-)
+var tokenMaskTermCache = boundedTokenMaskCache{
+	entries: make(map[string]*texttokens.CompiledTerms, maxTokenMaskCacheEntries),
+}
 
-func parseTokenMaskTerms(spec string) ([][]string, error) {
+func parseTokenMaskCompiled(spec string) (*texttokens.CompiledTerms, error) {
 	if len(spec) <= maxTokenMaskSpecBytes {
-		if cached, ok := tokenMaskTermCache.get(spec); ok {
+		if cached, ok := tokenMaskTermCache.getEntry(spec); ok {
 			return cached, nil
 		}
 	}
@@ -87,10 +84,11 @@ func parseTokenMaskTerms(spec string) ([][]string, error) {
 	if err := json.Unmarshal([]byte(spec), &terms); err != nil {
 		return nil, fmt.Errorf("otel_token_mask invalid spec: %w", err)
 	}
+	compiled := texttokens.CompileTerms(terms)
 	if len(spec) <= maxTokenMaskSpecBytes {
-		tokenMaskTermCache.put(spec, terms)
+		tokenMaskTermCache.put(spec, compiled)
 	}
-	return terms, nil
+	return compiled, nil
 }
 
 func (f *goFloatTextUDF) Config() duckdb.ScalarFuncConfig { return f.config }
@@ -123,58 +121,57 @@ func variantPartsType(blob duckdb.TypeInfo) (duckdb.TypeInfo, error) {
 func (f *tokenMaskUDF) Config() duckdb.ScalarFuncConfig { return f.config }
 
 func (f *tokenMaskUDF) Executor() duckdb.ScalarFuncExecutor {
-	return duckdb.ScalarFuncExecutor{RowExecutor: func(args []driver.Value) (any, error) {
-		if len(args) < 2 || args[0] == nil {
-			return uint64(0), nil
-		}
-		spec, ok := args[0].(string)
-		if !ok || spec == "" {
-			return uint64(0), nil
-		}
-		terms, err := parseTokenMaskTerms(spec)
-		if err != nil {
-			return nil, err
-		}
-		if len(terms) == 0 {
-			return uint64(0), nil
-		}
-
-		scratch := tokenMaskPool.Get().(*tokenMaskScratch)
-		clear(scratch.seen)
-		scratch.tokens = scratch.tokens[:0]
-		defer func() {
-			clear(scratch.seen)
-			scratch.tokens = scratch.tokens[:0]
-			tokenMaskPool.Put(scratch)
-		}()
-
-		if fields, ok := args[1].(string); ok && fields != "" {
-			scratch.tokens = texttokens.AppendExtractedTokens(scratch.tokens, scratch.seen, fields)
-		}
-
-		for _, rawArg := range args[2:] {
-			if rawArg == nil {
-				continue
+	// Use RowExecutor rather than ChunkContextExecutor: duckdb-go/v2's
+	// ChunkContextExecutor mutates shared bindData.ctx unsynchronized across
+	// DuckDB worker threads when no ScalarBinder is set, whereas RowExecutor
+	// skips bindData.ctx entirely.
+	return duckdb.ScalarFuncExecutor{
+		RowExecutor: func(args []driver.Value) (any, error) {
+			if len(args) < 2 {
+				return uint64(0), nil
 			}
-			parts, ok := rawArg.(map[string]any)
-			if !ok {
-				continue
+			spec, ok := args[0].(string)
+			if !ok || spec == "" {
+				return uint64(0), nil
 			}
-			meta, _ := parts["metadata"].([]byte)
-			val, _ := parts["value"].([]byte)
-			if len(meta) == 0 && len(val) == 0 {
-				continue
-			}
-			v, vErr := pv.New(meta, val)
-			if vErr != nil {
-				return nil, vErr
-			}
-			scratch.tokens, err = texttokens.AppendVariantValueTokens(scratch.tokens, scratch.seen, v, false)
+			compiled, err := parseTokenMaskCompiled(spec)
 			if err != nil {
 				return nil, err
 			}
-		}
+			if compiled == nil || compiled.Empty() {
+				return uint64(0), nil
+			}
 
-		return texttokens.MatchTermsMask(scratch.tokens, terms), nil
-	}}
+			var state texttokens.TermMatchState
+			state.Reset(compiled)
+			if fields, ok := args[1].(string); ok && fields != "" {
+				state.MatchText(fields)
+			}
+			for _, rawArg := range args[2:] {
+				if state.Done() {
+					break
+				}
+				if rawArg == nil {
+					continue
+				}
+				parts, ok := rawArg.(map[string]any)
+				if !ok {
+					continue
+				}
+				meta, _ := parts["metadata"].([]byte)
+				val, _ := parts["value"].([]byte)
+				if len(meta) == 0 && len(val) == 0 {
+					continue
+				}
+				v, vErr := pv.New(meta, val)
+				if vErr != nil {
+					return nil, vErr
+				}
+				if err := state.MatchVariantValue(v, false); err != nil {
+					return nil, err
+				}
+			}
+			return state.Mask(), nil
+		},
+	}
 }

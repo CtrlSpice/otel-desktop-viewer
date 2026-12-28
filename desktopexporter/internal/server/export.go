@@ -19,7 +19,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func (s *Server) exportHandler(w http.ResponseWriter, r *http.Request) {
+func (s *HTTPServer) serveExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	signal := r.PathValue("signal")
 	if signal != "traces" && signal != "logs" && signal != "metrics" {
@@ -84,7 +84,7 @@ func (s *Server) exportHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var data []byte
-	err = s.store.WithDBRead(func(db *sql.DB) error {
+	err = s.host.store.WithDBRead(func(db *sql.DB) error {
 		var err error
 		if signal == "metrics" {
 			data, err = metrics.GetMetricSelectionOTLP(r.Context(), db, id, selection["seriesRef"], selection["datapointRef"], includeDatapoints)
@@ -107,7 +107,7 @@ func (s *Server) exportHandler(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
-			s.logger.Error("export failed", zap.String("signal", signal), zap.Error(err))
+			s.host.logger.Error("export failed", zap.String("signal", signal), zap.Error(err))
 			http.Error(w, "could not reconstruct export", http.StatusInternalServerError)
 		}
 		return

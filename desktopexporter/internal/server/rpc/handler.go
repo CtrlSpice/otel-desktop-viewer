@@ -92,79 +92,43 @@ func storeSnapshotRead[T any](ctx context.Context, s *store.Store, fn func(tx *s
 	})
 }
 
-func handlerRead[T any](ctx context.Context, h *Handler, fn func(db *sql.DB) (T, error)) (any, error) {
+func readTyped[T any](ctx context.Context, h *Handler, fn func(db *sql.DB) (T, error)) (T, error) {
 	result, err := storeRead(h.store, fn)
 	if err != nil {
-		return nil, h.handleStoreError(ctx, err)
+		var zero T
+		return zero, h.handleStoreError(ctx, err)
+	}
+	return result, nil
+}
+
+func snapshotReadTyped[T any](ctx context.Context, h *Handler, fn func(tx *sql.Tx) (T, error)) (T, error) {
+	result, err := storeSnapshotRead(ctx, h.store, fn)
+	if err != nil {
+		var zero T
+		return zero, h.handleStoreError(ctx, err)
+	}
+	return result, nil
+}
+
+func handlerRead[T any](ctx context.Context, h *Handler, fn func(db *sql.DB) (T, error)) (any, error) {
+	result, err := readTyped(ctx, h, fn)
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }
 
 func handlerSnapshotRead[T any](ctx context.Context, h *Handler, fn func(tx *sql.Tx) (T, error)) (any, error) {
-	result, err := storeSnapshotRead(ctx, h.store, fn)
+	result, err := snapshotReadTyped(ctx, h, fn)
 	if err != nil {
-		return nil, h.handleStoreError(ctx, err)
+		return nil, err
 	}
 	return result, nil
 }
 
-type rpcMethodHandler func(*Handler, context.Context, *jsonrpc2.Request) (any, error)
-
-var rpcDispatch = map[string]rpcMethodHandler{
-	"getServiceCount":                       (*Handler).getServiceCount,
-	"getServiceLabels":                      (*Handler).getServiceLabels,
-	"rpc.discover":                          (*Handler).rpcDiscover,
-	"searchTraceSummaries":                  (*Handler).searchTraceSummaries,
-	"getTraceView":                          (*Handler).getTraceView,
-	"getTraceOverview":                      (*Handler).getTraceOverview,
-	"getSpan":                               (*Handler).getSpan,
-	"searchLogSummaries":                    (*Handler).searchLogSummaries,
-	"searchLogPage":                         (*Handler).searchLogPage,
-	"aggregateLogs":                         (*Handler).aggregateLogs,
-	"getLogErrorNavigation":                 (*Handler).getLogErrorNavigation,
-	"getTraceLogSummaries":                  (*Handler).getTraceLogSummaries,
-	"getLog":                                (*Handler).getLog,
-	"searchMetricSummaries":                 (*Handler).searchMetricSummaries,
-	"getMetric":                             (*Handler).getMetric,
-	"getMetricSeries":                       (*Handler).getMetricSeries,
-	"getMetricSeriesOrder":                  (*Handler).getMetricSeriesOrder,
-	"getMetricView":                         (*Handler).getMetricView,
-	"getMetricAggregateView":                (*Handler).getMetricAggregateView,
-	"getCrossServiceMetricAggregate":        (*Handler).getCrossServiceMetricAggregate,
-	"clearTraces":                           (*Handler).clearTraces,
-	"clearLogs":                             (*Handler).clearLogs,
-	"clearMetrics":                          (*Handler).clearMetrics,
-	"deleteMetric":                          (*Handler).deleteMetric,
-	"deleteSpansByTraceID":                  (*Handler).deleteSpansByTraceID,
-	"deleteLogsByRefs":                      (*Handler).deleteLogsByRefs,
-	"getTraceAttributeDefinitions":          (*Handler).getTraceAttributeDefinitions,
-	"getLogAttributeDefinitions":            (*Handler).getLogAttributeDefinitions,
-	"getMetricAttributeDefinitions":         (*Handler).getMetricAttributeDefinitions,
-	"getFieldValueCompletions":              (*Handler).getFieldValueCompletions,
-	"searchAttributeMatches":                (*Handler).searchAttributeMatches,
-	"getTraceAttributeDefinitionsByTraceID": (*Handler).getTraceAttributeDefinitionsByTraceID,
-	"getStats":                              (*Handler).getStats,
-	"discoverTelemetry":                     (*Handler).discoverTelemetry,
-	"getHomeOverview":                       (*Handler).getHomeOverview,
-	"getTracesOverview":                     (*Handler).getTracesOverview,
-	"getLogsOverview":                       (*Handler).getLogsOverview,
-	"getMetricsOverview":                    (*Handler).getMetricsOverview,
-	"getTraceSpanCount":                     (*Handler).getTraceSpanCount,
-	"query":                                 (*Handler).query,
-}
-
-// RPCMethods returns the registered JSON-RPC method names.
-func RPCMethods() []string {
-	methods := make([]string, 0, len(rpcDispatch))
-	for method := range rpcDispatch {
-		methods = append(methods, method)
-	}
-	return methods
-}
-
 func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	dispatch, ok := rpcDispatch[req.Method]
-	if !ok {
+	idx, ok := defaultRegistry.byName[req.Method]
+	if !ok || !defaultRegistry.ops[idx].HasRPC() {
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
 	// Object params are rewritten into the positional array every handler
@@ -174,12 +138,25 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
-	req.Params = normalized
-	return dispatch(h, ctx, req)
+	return defaultRegistry.ops[idx].call(h, ctx, normalized)
 }
 
-func (h *Handler) rpcDiscover(_ context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
+// CallDirect invokes a registered JSON-RPC method in-process without constructing
+// a jsonrpc2.Request envelope.
+func (h *Handler) CallDirect(ctx context.Context, method string, params any) (any, error) {
+	idx, ok := defaultRegistry.byName[method]
+	if !ok || !defaultRegistry.ops[idx].HasRPC() {
+		return nil, jsonrpc2.ErrMethodNotFound
+	}
+	normalized, err := normalizeDirectParams(method, params)
+	if err != nil {
+		return nil, err
+	}
+	return defaultRegistry.ops[idx].call(h, ctx, normalized)
+}
+
+func (h *Handler) rpcDiscover(_ context.Context, rawParams json.RawMessage) (any, error) {
+	if err := validateNoParams(rawParams); err != nil {
 		return nil, err
 	}
 	if h.discover == nil {
@@ -190,30 +167,23 @@ func (h *Handler) rpcDiscover(_ context.Context, req *jsonrpc2.Request) (any, er
 
 func (h *Handler) clearSignal(
 	ctx context.Context,
-	req *jsonrpc2.Request,
 	clear func(context.Context, *sql.DB) error,
 	successMessage string,
-) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
-		return nil, err
-	}
+) (string, error) {
 	// Clear removes owning rows and their search catalogue atomically.
 	err := h.store.WithDBWrite(func(db *sql.DB) error {
 		return clear(ctx, db)
 	})
 	if err != nil {
-		return nil, h.handleStoreError(ctx, err)
+		return "", h.handleStoreError(ctx, err)
 	}
 	return successMessage, nil
 }
 
-func (h *Handler) getStats(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if err := validateNoParams(req.Params); err != nil {
-		return nil, err
-	}
+func (h *Handler) getStats(ctx context.Context, _ struct{}) (json.RawMessage, error) {
 	retentionCap := h.store.RetentionCap()
 
-	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+	return readTyped(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		// SizeBytesWithDB, not SizeBytes: we already hold the read lock.
 		sizeBytes, err := h.store.SizeBytesWithDB(ctx, db)
 		if err != nil {

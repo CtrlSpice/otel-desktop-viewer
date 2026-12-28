@@ -38,7 +38,7 @@ func TestCancellationIsNotAnInternalError(t *testing.T) {
 		},
 		{
 			name: "catalogue interrupt restored as cancellation",
-			err: fmt.Errorf("catalogue write: %w: %w", ingest.ErrNotRowFault,
+			err: fmt.Errorf("catalogue write: %w: %w", ingest.ErrIngestInternal,
 				errors.Join(context.Canceled, &duckdb.Error{Type: duckdb.ErrorTypeInterrupt, Msg: "Interrupted!"})),
 		},
 		{

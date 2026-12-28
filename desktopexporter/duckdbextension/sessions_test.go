@@ -17,6 +17,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,8 +49,10 @@ func ingestTestLog(t *testing.T, s *store.Store, body string) {
 	batch := plog.NewLogs()
 	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	rec.Body().SetStr(body)
+	sealed := redactiontest.SealLogs(t, batch)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return logs.Ingest(context.Background(), conn, batch)
+		_, err := logs.IngestReport(context.Background(), conn, sealed)
+		return err
 	}))
 }
 

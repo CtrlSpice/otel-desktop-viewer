@@ -13,6 +13,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -224,8 +225,10 @@ func TestQueryRejectsInvalidParametersAndWrites(t *testing.T) {
 
 func TestQueryRejectedStatementsPreserveStoredTelemetry(t *testing.T) {
 	handler := setupHandler(t)
+	sealed := redactiontest.SealTraces(t, buildTestTraces())
 	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(t.Context(), conn, buildTestTraces())
+		_, err := spans.IngestReport(t.Context(), conn, sealed)
+		return err
 	}))
 	for _, statement := range []string{
 		"delete from spans; select 1",

@@ -12,8 +12,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-func (h *Handler) query(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	params, err := parseQueryParams(req.Params)
+func (h *Handler) query(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	params, err := parseQueryParams(rawParams)
 	if err != nil {
 		return nil, err
 	}

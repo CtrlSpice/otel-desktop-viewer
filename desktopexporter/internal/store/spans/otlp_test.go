@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -28,7 +29,8 @@ const otlpTraceID = "fedcba98765432100123456789abcdef"
 func TestGetTraceSelectionOTLP(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, otlpTraceFixture())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, otlpTraceFixture()))
+		return ingestErr
 	}))
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceSelectionOTLP(ctx, db, otlpTraceID, "18446744073709551615")
@@ -56,7 +58,8 @@ func TestGetTraceOTLP(t *testing.T) {
 	s, ctx := storetest.New(t)
 	input := otlpTraceFixture()
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, input)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, input))
+		return ingestErr
 	}))
 
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -100,7 +103,8 @@ func TestTraceChildrenRetainOrderInLargeNestedLists(t *testing.T) {
 		link.TraceState().FromRaw(fmt.Sprintf("order=%d", i))
 	}
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, input)
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, input))
+		return ingestErr
 	}))
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceOTLP(ctx, db, otlpTraceID)
@@ -230,7 +234,8 @@ func assertTraceOTLP(t *testing.T, decoded ptrace.Traces) {
 func TestValidateTraceOTLPRejectsInvalidWireShapes(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, otlpTraceFixture())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, otlpTraceFixture()))
+		return ingestErr
 	}))
 	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
 		return spans.GetTraceOTLP(ctx, db, otlpTraceID)
@@ -277,7 +282,8 @@ func TestGetTraceOTLPNotFound(t *testing.T) {
 func TestGetTraceOTLPRejectsStoredSQLNull(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, otlpTraceFixture())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, otlpTraceFixture()))
+		return ingestErr
 	}))
 
 	err := s.WithDBRead(func(db *sql.DB) error {
@@ -294,7 +300,8 @@ func TestGetTraceOTLPRejectsStoredSQLNull(t *testing.T) {
 func TestSpanAttributesCannotBecomeSQLNull(t *testing.T) {
 	s, ctx := storetest.New(t)
 	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, otlpTraceFixture())
+		_, ingestErr := spans.IngestReport(ctx, conn, redactiontest.SealTraces(t, otlpTraceFixture()))
+		return ingestErr
 	}))
 
 	err := s.WithDBRead(func(db *sql.DB) error {
@@ -541,8 +548,10 @@ func BenchmarkGetTraceOTLP(b *testing.B) {
 			values.AppendEmpty().SetInt(int64(i*8 + j))
 		}
 	}
+	sealed := redactiontest.SealTraces(b, traces)
 	require.NoError(b, s.WithConn(func(conn driver.Conn) error {
-		return spans.Ingest(ctx, conn, traces)
+		_, ingestErr := spans.IngestReport(ctx, conn, sealed)
+		return ingestErr
 	}))
 
 	for _, threads := range []int{1, 4} {
