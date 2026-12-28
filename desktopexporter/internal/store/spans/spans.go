@@ -241,9 +241,16 @@ func traceQueryColumns(name queries.Name, traceID string, criteria any, native, 
 	if native {
 		render = queries.RenderArrow
 	}
-	previewParts, previews, args, err := waterfallColumnExpressions(columns, args, "ts")
-	if err != nil {
-		return "", nil, err
+	var previewParts, previews string
+	if native && lightweight {
+		previewParts, previews, args, err = waterfallColumnExpressions(columns, args, "ts")
+		if err != nil {
+			return "", nil, err
+		}
+	} else if len(columns) > 0 {
+		if err := ValidateWaterfallColumns(columns); err != nil {
+			return "", nil, err
+		}
 	}
 	query, err := render(name, getTraceViewParams{
 		SelectedIDs:        selectedIDs,

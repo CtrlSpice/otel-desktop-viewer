@@ -390,3 +390,35 @@ func TestColumnPreviewsSQLSingleScanExplain(t *testing.T) {
 	require.Equal(t, 1, strings.Count(tvPlan, "struct_extract(resource_parts, 'metadata')"), "expected resource_parts metadata extracted once:\n%s", tvPlan)
 	require.Equal(t, 1, strings.Count(tvPlan, "struct_extract(scope_parts, 'metadata')"), "expected scope_parts metadata extracted once:\n%s", tvPlan)
 }
+
+func TestTraceQueryColumnsSkipsPreviewArgsWhenUnused(t *testing.T) {
+	traceID := "00000000000000000000000000000077"
+	cols := []WaterfallColumn{
+		{Source: "span", Key: "http.method"},
+		{Source: "resource", Key: "service.name"},
+	}
+	cases := []struct {
+		name        string
+		native      bool
+		lightweight bool
+	}{
+		{name: "native non-lightweight", native: true, lightweight: false},
+		{name: "json lightweight", native: false, lightweight: true},
+		{name: "json non-lightweight", native: false, lightweight: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q, args, err := traceQueryColumns(queries.GetTraceView, traceID, nil, tc.native, tc.lightweight, cols)
+			require.NoError(t, err)
+			require.Equal(t, []any{traceID}, args)
+			require.NotContains(t, q, "preview_tree")
+			require.NotContains(t, q, "$2")
+
+			_, _, err = traceQueryColumns(queries.GetTraceView, traceID, nil, tc.native, tc.lightweight, []WaterfallColumn{
+				{Source: "event", Key: "k"},
+			})
+			require.ErrorIs(t, err, ErrInvalidTraceQuery)
+		})
+	}
+}
