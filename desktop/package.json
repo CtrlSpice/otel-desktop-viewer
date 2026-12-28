@@ -21,8 +21,8 @@
     "test:packaged": "node --test test/packaged.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
-    "electron": "45.2.3",
+    "@types/node": "^26.6.12",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0",
     "typescript": "^6.0.3"
   },
