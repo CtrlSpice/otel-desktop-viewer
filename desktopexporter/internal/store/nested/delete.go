@@ -45,6 +45,62 @@ func Mutate(ctx context.Context, db *sql.DB, query string, args ...any) error {
 	return tx.Commit()
 }
 
+func hasRowsAffected(res sql.Result) bool {
+	if res == nil {
+		return true
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return true
+	}
+	return n > 0
+}
+
+// ClearSpans deletes every span row and its search catalogue entries atomically.
+func ClearSpans(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `delete from spans`); err != nil {
+		return err
+	}
+	if _, err = searchindex.DeleteSignalOwners(ctx, tx, "span"); err != nil {
+		return err
+	}
+	if err = searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeSpan); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteTraces deletes spans and search catalogue entries for traceIDs atomically.
+func DeleteTraces(ctx context.Context, db *sql.DB, traceIDs []string) error {
+	if len(traceIDs) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `delete from spans where trace_id in (select id from uuid_list(?))`, traceIDs)
+	if err != nil {
+		return err
+	}
+	deletedOwners, err := searchindex.DeleteSpanOwnersByTraceIDs(ctx, tx, traceIDs)
+	if err != nil {
+		return err
+	}
+	if hasRowsAffected(res) || deletedOwners {
+		if err = searchindex.DeleteRootTokenPostings(ctx, tx, searchindex.SignalCodeSpan, traceIDs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ClearMetrics deletes every metric record, point, exemplar, and catalogue entry atomically.
 func ClearMetrics(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -56,16 +112,15 @@ func ClearMetrics(ctx context.Context, db *sql.DB) error {
 		`delete from exemplars`,
 		`delete from metric_points`,
 		`delete from metric_records`,
-		`delete from search_owners where signal='metric'`,
 	} {
 		if _, err = tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
-	if err = searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeMetric); err != nil {
+	if _, err = searchindex.DeleteSignalOwners(ctx, tx, "metric"); err != nil {
 		return err
 	}
-	if err = searchindex.CollectAttributeAndContextGarbage(ctx, tx); err != nil {
+	if err = searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeMetric); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -81,18 +136,23 @@ func DeleteMetric(ctx context.Context, db *sql.DB, metricID string) error {
 	for _, stmt := range []string{
 		`delete from exemplars where metric_id = ?::uuid`,
 		`delete from metric_points where metric_id = ?::uuid`,
-		`delete from metric_records where id = ?::uuid`,
-		`delete from search_owners where signal = 'metric' and try_cast(root_key as uuid) = ?::uuid`,
 	} {
 		if _, err = tx.ExecContext(ctx, stmt, metricID); err != nil {
 			return err
 		}
 	}
-	if err = searchindex.DeleteRootTokenPostings(ctx, tx, searchindex.SignalCodeMetric, []string{metricID}); err != nil {
+	res, err := tx.ExecContext(ctx, `delete from metric_records where id = ?::uuid`, metricID)
+	if err != nil {
 		return err
 	}
-	if err = searchindex.CollectAttributeAndContextGarbage(ctx, tx); err != nil {
+	deletedOwners, err := searchindex.DeleteOwnersByRootUUIDs(ctx, tx, "metric", []string{metricID})
+	if err != nil {
 		return err
+	}
+	if hasRowsAffected(res) || deletedOwners {
+		if err = searchindex.DeleteRootTokenPostings(ctx, tx, searchindex.SignalCodeMetric, []string{metricID}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -117,42 +177,88 @@ func scanStringList(ctx context.Context, exec QueryExecutor, query string) ([]st
 }
 
 func CollectMissing(ctx context.Context, exec QueryExecutor) error {
-	const missingMetricCond = `signal='metric' and (
- (owner='metric' and record_key not in(select record_id::varchar from metric_records)) or
- (owner='datapoint' and record_key not in(select id::varchar from metric_points)) or
- (owner='exemplar' and record_key not in(select id::varchar from exemplars)))`
+	dropMissing := func() {
+		for _, tbl := range []string{"search_gc_missing_metric", "search_gc_missing_span"} {
+			_, _ = exec.ExecContext(ctx, "drop table if exists "+tbl)
+		}
+	}
+	dropMissing()
+	defer dropMissing()
 
-	const missingSpanCond = `signal='span' and (
- (owner='span' and root_key not in(select replace(trace_id::varchar,'-','')||':'||span_id_wire(span_id) from spans)) or
- (owner='event' and record_key not in(select id::varchar from events)) or
- (owner='link' and record_key not in(select id::varchar from links)))`
+	if _, err := exec.ExecContext(ctx, `create or replace temp table search_gc_missing_metric as
+		select o.id, try_cast(o.root_key as uuid) as root_id
+		from search_owners o
+		where o.signal = 'metric' and o.owner = 'metric'
+		  and not exists (select 1 from metric_records r where r.record_id::varchar = o.record_key)
+		union all
+		select o.id, try_cast(o.root_key as uuid) as root_id
+		from search_owners o
+		where o.signal = 'metric' and o.owner = 'datapoint'
+		  and not exists (select 1 from metric_points p where p.id::varchar = o.record_key)
+		union all
+		select o.id, try_cast(o.root_key as uuid) as root_id
+		from search_owners o
+		where o.signal = 'metric' and o.owner = 'exemplar'
+		  and not exists (select 1 from exemplars e where e.id::varchar = o.record_key)`); err != nil {
+		return err
+	}
+	if _, err := exec.ExecContext(ctx, `create or replace temp table search_gc_missing_span as
+		select o.id, try_cast(split_part(o.root_key, ':', 1) as uuid) as root_id
+		from search_owners o
+		where o.signal = 'span' and o.owner = 'span'
+		  and not exists (select 1 from spans s where replace(s.trace_id::varchar, '-', '') || ':' || span_id_wire(s.span_id) = o.root_key)
+		union all
+		select o.id, try_cast(split_part(o.root_key, ':', 1) as uuid) as root_id
+		from search_owners o
+		where o.signal = 'span' and o.owner = 'event'
+		  and not exists (select 1 from events e where e.id::varchar = o.record_key)
+		union all
+		select o.id, try_cast(split_part(o.root_key, ':', 1) as uuid) as root_id
+		from search_owners o
+		where o.signal = 'span' and o.owner = 'link'
+		  and not exists (select 1 from links l where l.id::varchar = o.record_key)`); err != nil {
+		return err
+	}
 
-	deadMetrics, err := scanStringList(ctx, exec, `select distinct try_cast(root_key as uuid)::varchar from search_owners where `+missingMetricCond+` and try_cast(root_key as uuid) not in (select distinct id from metric_records)`)
+	deadMetrics, err := scanStringList(ctx, exec, `select distinct m.root_id::varchar
+		from search_gc_missing_metric m
+		where m.root_id is not null
+		  and not exists (select 1 from metric_records r where r.id = m.root_id)`)
 	if err != nil {
 		return err
 	}
-	survivingMetrics, err := scanStringList(ctx, exec, `select distinct try_cast(root_key as uuid)::varchar from search_owners where `+missingMetricCond+` and try_cast(root_key as uuid) in (select distinct id from metric_records)`)
+	survivingMetrics, err := scanStringList(ctx, exec, `select distinct m.root_id::varchar
+		from search_gc_missing_metric m
+		where m.root_id is not null
+		  and exists (select 1 from metric_records r where r.id = m.root_id)`)
 	if err != nil {
 		return err
 	}
 
-	deadSpans, err := scanStringList(ctx, exec, `select distinct try_cast(split_part(root_key,':',1) as uuid)::varchar from search_owners where `+missingSpanCond+` and try_cast(split_part(root_key,':',1) as uuid) not in (select distinct trace_id from spans)`)
+	deadSpans, err := scanStringList(ctx, exec, `select distinct s.root_id::varchar
+		from search_gc_missing_span s
+		where s.root_id is not null
+		  and not exists (select 1 from spans sp where sp.trace_id = s.root_id)`)
 	if err != nil {
 		return err
 	}
-	survivingSpans, err := scanStringList(ctx, exec, `select distinct try_cast(split_part(root_key,':',1) as uuid)::varchar from search_owners where `+missingSpanCond+` and try_cast(split_part(root_key,':',1) as uuid) in (select distinct trace_id from spans)`)
+	survivingSpans, err := scanStringList(ctx, exec, `select distinct s.root_id::varchar
+		from search_gc_missing_span s
+		where s.root_id is not null
+		  and exists (select 1 from spans sp where sp.trace_id = s.root_id)`)
 	if err != nil {
 		return err
 	}
 
 	for _, q := range []string{
-		`delete from search_owners where ` + missingMetricCond,
-		`delete from search_owners where ` + missingSpanCond,
+		`delete from search_owners where id in (select id from search_gc_missing_metric)`,
+		`delete from search_owners where id in (select id from search_gc_missing_span)`,
 	} {
 		if _, err := exec.ExecContext(ctx, q); err != nil {
 			return err
 		}
 	}
+	dropMissing()
 
 	if len(deadMetrics) > 0 {
 		if err := searchindex.DeleteRootTokenPostings(ctx, exec, searchindex.SignalCodeMetric, deadMetrics); err != nil {

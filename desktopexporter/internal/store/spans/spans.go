@@ -264,10 +264,10 @@ func traceQueryColumns(name queries.Name, traceID string, criteria any, native, 
 
 // Clear deletes owning span rows and their complete search catalogue.
 func Clear(ctx context.Context, db *sql.DB) error {
-	return nested.Mutate(ctx, db, `delete from spans`)
+	return nested.ClearSpans(ctx, db)
 }
 
 // DeleteSpansByTraceIDs deletes all spans for multiple traces.
 func DeleteSpansByTraceIDs(ctx context.Context, db *sql.DB, traceIDs []any) error {
-	return nested.Mutate(ctx, db, `delete from spans where trace_id in(select id from uuid_list(?))`, util.ToStringList(traceIDs))
+	return nested.DeleteTraces(ctx, db, util.ToStringList(traceIDs))
 }

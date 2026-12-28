@@ -128,7 +128,7 @@ func DeleteLogsByRefs(ctx context.Context, db *sql.DB, logRefs []any) error {
 		return nil
 	}
 	ids := util.ToStringList(logRefs)
-	if err := ingest.DeleteLogs(ctx, db, `delete from logs where id in (select id from uuid_list(?))`, ids); err != nil {
+	if err := ingest.DeleteLogsByIDs(ctx, db, ids); err != nil {
 		return fmt.Errorf("DeleteLogsByRefs: %w: %w", ErrLogsStoreInternal, err)
 	}
 	return nil
