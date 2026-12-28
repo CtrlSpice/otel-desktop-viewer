@@ -58,6 +58,11 @@
           ctx.chartMetric.aggregationTemporalityCode !== 1 &&
           ctx.chartMetric.aggregationTemporalityCode !== 2
   )
+  const unsafeTemporalityCode = $derived(
+    ctx.isHistogramKind
+      ? ctx.temporalityCode
+      : (ctx.chartMetric?.aggregationTemporalityCode ?? null)
+  )
   const pending = $derived(
     ctx.isHistogramKind && ctx.activeHistogramTab === 'histogram'
       ? aggregateSummaryLoading
@@ -222,17 +227,9 @@
     <p class="text-base-content/40 text-sm">Select a metric to view details</p>
   </div>
 {:else if chartUnsafeTemporality}
-  <!-- FunError takes the entire chart row. The detail pane (Fields /
-       Series) still renders independently because it consumes
-       different data; this branch only blanks the chart. -->
+  <!-- UnspecifiedTemporalityCallout replaces the chart surface while any sibling detail view renders independently. -->
   <div class="metric-chart-view metric-chart-view--fill">
-    <UnspecifiedTemporalityCallout
-      size="full"
-      temporalityCode={ctx.chartMetric?.aggregationTemporalityCode ??
-        ctx.temporalityCode!}
-      temporalityLabel={ctx.chartMetric?.aggregationTemporality ??
-        ctx.temporality}
-    />
+    <UnspecifiedTemporalityCallout temporalityCode={unsafeTemporalityCode} />
   </div>
 {:else if ctx.isHistogramKind}
   {@render histogramChartSlot()}

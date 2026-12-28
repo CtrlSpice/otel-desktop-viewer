@@ -3,137 +3,79 @@ import { describe, expect, it } from 'vitest'
 import { render, screen } from '@testing-library/svelte'
 import UnspecifiedTemporalityCallout from './UnspecifiedTemporalityCallout.svelte'
 
-// Whitespace is content inside the ASCII-art <pre>, so tests assert characters.
+describe('UnspecifiedTemporalityCallout', () => {
+  it('renders an alert without ASCII art or bold text for code 0', () => {
+    render(UnspecifiedTemporalityCallout, {
+      props: { temporalityCode: 0 },
+    })
 
-function renderFull() {
-  return render(UnspecifiedTemporalityCallout, {
-    props: {
-      size: 'full',
-      temporalityCode: 0,
-      temporalityLabel: 'Unspecified',
-    },
-  })
-}
+    const alert = screen.getByRole('alert')
+    expect(alert.querySelectorAll('pre')).toHaveLength(0)
+    expect(alert.querySelectorAll('[role="img"]')).toHaveLength(0)
+    expect(alert.querySelectorAll('strong')).toHaveLength(0)
+    expect(alert).toHaveTextContent(
+      'Cannot chart metric with aggregationTemporality 0 (Unspecified)'
+    )
+    expect(alert).toHaveTextContent(
+      'OpenTelemetry forbids AGGREGATION_TEMPORALITY_UNSPECIFIED because datapoints cannot be interpreted as delta intervals or cumulative totals.'
+    )
 
-function asciiBlocks(): string[] {
-  return [...document.querySelectorAll('pre.callout-ascii')].map(
-    el => el.textContent ?? ''
-  )
-}
-
-describe('UnspecifiedTemporalityCallout, full', () => {
-  it('renders three ascii panels', () => {
-    renderFull()
-    expect(asciiBlocks()).toHaveLength(3)
-  })
-
-  // HTML drops one newline after a <pre> start tag; this catches extra blank lines.
-  it('starts each panel on its first line, with no blank line above the art', () => {
-    renderFull()
-    for (const block of asciiBlocks()) {
-      expect(block.startsWith('\n')).toBe(false)
-      // A panel may be indented, but its top border stays on line one.
-      expect(block.split('\n')[0]).toContain('╭')
-    }
-  })
-
-  // Trailing spaces align the speech-box borders.
-  it('keeps the trailing spaces that pad the box edges', () => {
-    renderFull()
-    const padded = asciiBlocks()
-      .flatMap(b => b.split('\n'))
-      .filter(line => line !== line.trimEnd())
-    expect(padded.length).toBeGreaterThanOrEqual(6)
-  })
-
-  it('draws each panel to a consistent width', () => {
-    renderFull()
-    for (const block of asciiBlocks()) {
-      const lines = block.split('\n')
-      const top = lines.find(l => l.includes('╭'))!
-      expect(top).toMatch(/╭─+╮?/)
-      expect(lines.length).toBeGreaterThan(4)
-    }
-  })
-
-  // The art is one image to a screen reader, not a wall of box-drawing
-  // characters read glyph by glyph.
-  it('presents the vignette as a single labelled image', () => {
-    renderFull()
-    const img = screen.getByRole('img')
-    expect(img).toHaveAttribute('aria-label')
-    expect(img.getAttribute('aria-label')).toMatch(/MUST not be used/)
-  })
-
-  it('links the caption to the proto enum', () => {
-    renderFull()
-    const link = screen.getByRole('link')
+    const link = screen.getByRole('link', {
+      name: 'OpenTelemetry metrics specification',
+    })
     expect(link).toHaveAttribute(
       'href',
       expect.stringContaining('opentelemetry-proto')
     )
-  })
-})
-
-describe('UnspecifiedTemporalityCallout, mini', () => {
-  it('renders a bare label with no ascii', () => {
-    render(UnspecifiedTemporalityCallout, {
-      props: {
-        size: 'mini',
-        temporalityCode: 0,
-        temporalityLabel: 'Unspecified',
-      },
-    })
-    expect(screen.getByText('unspecifiedTemporality')).toBeInTheDocument()
-    expect(document.querySelectorAll('pre.callout-ascii')).toHaveLength(0)
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noreferrer noopener')
   })
 
-  it('says what the label means on hover', () => {
+  it('identifies an unknown positive code without duplicating the code or showing code-0 copy', () => {
     render(UnspecifiedTemporalityCallout, {
-      props: {
-        size: 'mini',
-        temporalityCode: 0,
-        temporalityLabel: 'Unspecified',
-      },
-    })
-    expect(screen.getByText('unspecifiedTemporality')).toHaveAttribute(
-      'data-tip',
-      'Temporality: unspecified'
-    )
-  })
-})
-
-describe('UnspecifiedTemporalityCallout, unknown codes', () => {
-  it('identifies an unknown positive code without using code-0 wording', () => {
-    render(UnspecifiedTemporalityCallout, {
-      props: {
-        size: 'full',
-        temporalityCode: 99,
-        temporalityLabel: 'Unknown (99)',
-      },
+      props: { temporalityCode: 99 },
     })
 
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveTextContent('Unknown (99)')
-    expect(alert).toHaveTextContent('Received numeric code: 99')
-    expect(alert).not.toHaveTextContent('MUST not be used')
+    expect(alert).toHaveTextContent(
+      'Cannot chart metric with aggregationTemporality 99 (Unknown)'
+    )
+    expect(alert).not.toHaveTextContent('99 (Unknown (99))')
+    expect(alert).toHaveTextContent(
+      'Charting requires 1 (Delta) or 2 (Cumulative) aggregation temporality.'
+    )
     expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
   })
 
-  it('identifies an unknown negative code in the mini warning', () => {
+  it('identifies an unknown negative code without code-0 copy', () => {
     render(UnspecifiedTemporalityCallout, {
-      props: {
-        size: 'mini',
-        temporalityCode: -1,
-        temporalityLabel: 'Unknown (-1)',
-      },
+      props: { temporalityCode: -1 },
     })
 
-    const warning = screen.getByText('Unknown (-1); received code -1')
-    expect(warning).toHaveAttribute(
-      'data-tip',
-      'Unsafe unknown temporality code -1'
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Cannot chart metric with aggregationTemporality -1 (Unknown)'
     )
-    expect(warning).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(alert).not.toHaveTextContent('forbids')
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+  })
+
+  it('reports missing aggregationTemporality without unknown or code-0 copy', () => {
+    render(UnspecifiedTemporalityCallout, {
+      props: { temporalityCode: null },
+    })
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Cannot chart metric with missing aggregationTemporality'
+    )
+    expect(alert).not.toHaveTextContent('(Unknown)')
+    expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+    expect(alert).toHaveTextContent(
+      'Charting requires 1 (Delta) or 2 (Cumulative) aggregation temporality.'
+    )
   })
 })
