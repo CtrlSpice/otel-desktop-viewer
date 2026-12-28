@@ -1,18 +1,24 @@
-{{if .CTEs}}{{.CTEs}},{{else}}with{{end}}
-		filtered_base as materialized (
-			select l.timestamp, l.observed_timestamp, l.service_name, l.severity_text, l.severity_number, l.event_name, l.attributes, l.resource
+{{if .CTEs}}{{.CTEs}},{{else}}with{{end}}{{if .ExtractedSelects}}
+		extracted as materialized (
+			select
+				{{if .StepParam}}((coalesce(nullif(l.timestamp, 0), l.observed_timestamp) // {{.StepParam}}::ubigint) * {{.StepParam}}::ubigint){{else}}null::ubigint{{end}} as bucket_start{{range $expr := .ExtractedSelects}},
+				{{$expr}}{{end}}
 			{{.From}}
 			where {{.Where}}
 		),
-		projected as (
+		typed as materialized (
 			select
-				{{if .HasStep}}((coalesce(nullif(l.timestamp, 0), l.observed_timestamp) // ?::ubigint) * ?::ubigint){{else}}null::ubigint{{end}} as bucket_start{{range $i, $expr := .GroupExprs}},
-				{{$expr}} as g_{{$i}}{{end}}
-			from filtered_base l
-		),
-		grouped as (
-			select bucket_start{{range $i, $_ := .GroupExprs}}, g_{{$i}}{{end}}, count(*)::bigint as grp_count
-			from projected
+				bucket_start{{range $expr := .TypeSelects}},
+				{{$expr}}{{end}}
+			from extracted
+		),{{end}}
+		grouped as materialized (
+			select
+				{{if .ExtractedSelects}}bucket_start{{else}}{{if .StepParam}}((coalesce(nullif(l.timestamp, 0), l.observed_timestamp) // {{.StepParam}}::ubigint) * {{.StepParam}}::ubigint){{else}}null::ubigint{{end}}{{end}} as bucket_start{{range $i, $expr := .GroupExprs}},
+				{{$expr}} as g_{{$i}}{{end}},
+				count(*)::bigint as grp_count
+			{{if .ExtractedSelects}}from typed{{else}}{{.From}}
+			where {{.Where}}{{end}}
 			group by bucket_start{{range $i, $_ := .GroupExprs}}, g_{{$i}}{{end}}
 		),
 		total_count as (
@@ -23,12 +29,12 @@
 			select *
 			from grouped
 			order by bucket_start asc nulls last, grp_count desc{{range $i, $_ := .GroupExprs}}, g_{{$i}} asc{{end}}
-			limit ?
+			limit {{.LimitProbeParam}}
 		),
 		trimmed as (
 			select *
 			from capped
-			limit ?
+			limit {{.LimitParam}}
 		)
 		select cast(json_object(
 			'total', (select total from total_count),
@@ -36,7 +42,7 @@
 			'groups', coalesce((
 				select to_json(list(json_object(
 					'bucketStart', cast(bucket_start as varchar),
-					'values', json_object({{range $i, $_ := .GroupExprs}}{{if $i}}, {{end}}?, g_{{$i}}{{end}}),
+					'values', json_object({{range $i, $p := .GroupLabelParams}}{{if $i}}, {{end}}{{$p}}, g_{{$i}}{{end}}),
 					'count', grp_count
 				) order by bucket_start asc nulls last, grp_count desc{{range $i, $_ := .GroupExprs}}, g_{{$i}} asc{{end}}))
 				from trimmed
