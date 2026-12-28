@@ -45,42 +45,126 @@ func waterfallColumnOwner(source, owner string) (string, error) {
 	}
 }
 
-func waterfallColumnExpressions(columns []WaterfallColumn, args []any, owner string) (string, []any, error) {
-	var parts []string
+type waterfallSourceFlags struct {
+	span     bool
+	resource bool
+	scope    bool
+}
+
+func collectWaterfallSources(columns []WaterfallColumn) (waterfallSourceFlags, error) {
+	var flags waterfallSourceFlags
 	for _, c := range columns {
-		prefix, err := waterfallColumnOwner(c.Source, owner)
+		switch c.Source {
+		case "span":
+			flags.span = true
+		case "resource":
+			flags.resource = true
+		case "scope":
+			flags.scope = true
+		default:
+			return waterfallSourceFlags{}, fmt.Errorf("invalid waterfall column source: %w", ErrInvalidTraceQuery)
+		}
+	}
+	return flags, nil
+}
+
+func waterfallSourcePartsAlias(source string) (string, error) {
+	switch source {
+	case "span":
+		return "span_parts", nil
+	case "resource":
+		return "resource_parts", nil
+	case "scope":
+		return "scope_parts", nil
+	default:
+		return "", fmt.Errorf("invalid waterfall column source: %w", ErrInvalidTraceQuery)
+	}
+}
+
+func waterfallPartsProjections(flags waterfallSourceFlags, owner string) []string {
+	var exprs []string
+	if flags.span {
+		exprs = append(exprs, fmt.Sprintf(`variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob) as span_parts`, owner))
+	}
+	if flags.resource {
+		exprs = append(exprs, fmt.Sprintf(`variant_to_parquet_variant(variant_normalize(%s.resource.attributes))::struct(metadata blob, value blob) as resource_parts`, owner))
+	}
+	if flags.scope {
+		exprs = append(exprs, fmt.Sprintf(`variant_to_parquet_variant(variant_normalize(%s.scope.attributes))::struct(metadata blob, value blob) as scope_parts`, owner))
+	}
+	return exprs
+}
+
+func waterfallColumnExpressions(columns []WaterfallColumn, args []any, owner string) (string, string, []any, error) {
+	if len(columns) == 0 {
+		return "", "", args, nil
+	}
+	flags, err := collectWaterfallSources(columns)
+	if err != nil {
+		return "", "", nil, err
+	}
+	partsSQL := strings.Join(waterfallPartsProjections(flags, "t"), ", ")
+	exprs := make([]string, 0, len(columns))
+	for _, c := range columns {
+		alias, err := waterfallSourcePartsAlias(c.Source)
+		if err != nil {
+			return "", "", nil, err
+		}
+		source, key := len(args)+1, len(args)+2
+		args = append(args, c.Source, c.Key)
+		exprs = append(exprs, fmt.Sprintf(`struct_pack(source := $%d::varchar, key := $%d::varchar,
+		"values" := otel_native_attribute_previews(%s.%s.metadata, %s.%s.value, $%d::varchar))`, source, key, owner, alias, owner, alias, key))
+	}
+	return partsSQL, strings.Join(exprs, ","), args, nil
+}
+
+func columnPreviewsSQL(traceID string, columns []WaterfallColumn) (string, []any, error) {
+	if err := ValidateWaterfallColumns(columns); err != nil {
+		return "", nil, err
+	}
+	args := []any{traceID}
+	if len(columns) == 0 {
+		return `select ''::varchar as spanId, ''::varchar as source, ''::varchar as key, []::struct(valueType varchar, preview varchar)[] as "values" where false and try_cast($1 as uuid) is not null`, args, nil
+	}
+	flags, err := collectWaterfallSources(columns)
+	if err != nil {
+		return "", nil, err
+	}
+	spanProj := append([]string{"span_id_wire(s.span_id) as spanId"}, waterfallPartsProjections(flags, "s")...)
+	branches := make([]string, 0, len(columns))
+	for _, c := range columns {
+		alias, err := waterfallSourcePartsAlias(c.Source)
 		if err != nil {
 			return "", nil, err
 		}
 		source, key := len(args)+1, len(args)+2
 		args = append(args, c.Source, c.Key)
-		parts = append(parts, fmt.Sprintf(`struct_pack(source := $%d::varchar, key := $%d::varchar,
-		"values" := otel_native_attribute_previews((variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).value, $%d::varchar))`, source, key, prefix, prefix, key))
+		branches = append(branches, fmt.Sprintf(
+			`select ts.spanId, $%d::varchar as source, $%d::varchar as key, otel_native_attribute_previews(ts.%s.metadata, ts.%s.value, $%d::varchar) as "values" from trace_spans ts`,
+			source, key, alias, alias, key,
+		))
 	}
-	return strings.Join(parts, ","), args, nil
+	query := fmt.Sprintf(`with trace_spans as materialized (
+	select %s
+	from spans s
+	where s.trace_id = try_cast($1 as uuid)
+)
+select spanId, source, key, "values"
+from (
+	%s
+)
+order by spanId, source, key`, strings.Join(spanProj, ", "), strings.Join(branches, "\n\tunion all\n\t"))
+	return query, args, nil
 }
 
 // ColumnPreviewsArrow evaluates every requested column for the complete trace in
-// one query. Unselected keys remain in WaterfallArrow's independent catalogue.
+// one scan. Unselected keys remain in WaterfallArrow's independent catalogue.
 func ColumnPreviewsArrow(ctx context.Context, db *sql.DB, traceID string, columns []WaterfallColumn) (*arrowread.Result, error) {
-	args := []any{traceID}
-	parts := make([]string, 0, len(columns))
-	for _, c := range columns {
-		prefix, err := waterfallColumnOwner(c.Source, "s")
-		if err != nil {
-			return nil, err
-		}
-		source, key := len(args)+1, len(args)+2
-		args = append(args, c.Source, c.Key)
-		parts = append(parts, fmt.Sprintf(`select span_id_wire(s.span_id) as spanId, $%d::varchar as source, $%d::varchar as key,
-		otel_native_attribute_previews((variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).value, $%d::varchar) as "values"
-		from spans s where s.trace_id = try_cast($1 as uuid)`, source, key, prefix, prefix, key))
+	query, args, err := columnPreviewsSQL(traceID, columns)
+	if err != nil {
+		return nil, err
 	}
-	if len(parts) == 0 {
-		parts = append(parts, `select ''::varchar as spanId, ''::varchar as source, ''::varchar as key,
-		[]::struct(valueType varchar, preview varchar)[] as "values" where false and try_cast($1 as uuid) is not null`)
-	}
-	return arrowread.Read(ctx, db, "select * from ("+strings.Join(parts, " union all ")+") order by spanId, source, key", args...)
+	return arrowread.Read(ctx, db, query, args...)
 }
 
 // GetArrow never resolves a span ID across traces.
