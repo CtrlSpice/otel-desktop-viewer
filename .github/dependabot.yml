@@ -26,10 +26,8 @@ updates:
           - minor
           - patch
     ignore:
-      # svelte-check does not support the Go-based TypeScript 7 compiler yet.
-      # Remove this ignore once svelte-check supports TypeScript 7.
-      - dependency-name: typescript
-        update-types: ["version-update:semver-major"]
+      # Keep @sveltejs/ts-content-mapper pinned while svelte-check TypeScript 7 support is experimental.
+      - dependency-name: "@sveltejs/ts-content-mapper"
 
   - package-ecosystem: npm
     directory: /desktop
