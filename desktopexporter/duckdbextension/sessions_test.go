@@ -621,40 +621,55 @@ func TestExtensionShutdownUnblocksRetentionWaitingOnHTTPStoreReader(t *testing.T
 }
 
 func TestExtensionReadyLogsBoundViewerURL(t *testing.T) {
-	ctx := context.Background()
-	factory := NewFactory()
-	cfg := factory.CreateDefaultConfig().(*Config)
-	cfg.Endpoint = "0.0.0.0:0"
-	cfg.OTLPHTTPPort = 14318
-	cfg.OTLPGRPCPort = 14317
-	cfg.ManagedDir = filepath.Join(t.TempDir(), "app-data")
-	cfg.DbMaxSize = "0"
+	boolVal := func(v bool) *bool { return &v }
+	for _, tc := range []struct {
+		name            string
+		openBrowser     *bool
+		wantOpenBrowser bool
+	}{
+		{name: "defaults to true when unset", openBrowser: nil, wantOpenBrowser: true},
+		{name: "logs true when explicitly true", openBrowser: boolVal(true), wantOpenBrowser: true},
+		{name: "logs false when explicitly false", openBrowser: boolVal(false), wantOpenBrowser: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			factory := NewFactory()
+			cfg := factory.CreateDefaultConfig().(*Config)
+			cfg.Endpoint = "0.0.0.0:0"
+			cfg.OTLPHTTPPort = 14318
+			cfg.OTLPGRPCPort = 14317
+			cfg.OpenBrowser = tc.openBrowser
+			cfg.ManagedDir = filepath.Join(t.TempDir(), "app-data")
+			cfg.DbMaxSize = "0"
 
-	core, observed := observer.New(zap.InfoLevel)
-	set := extensiontest.NewNopSettings(Type)
-	set.Logger = zap.New(core)
+			core, observed := observer.New(zap.InfoLevel)
+			set := extensiontest.NewNopSettings(Type)
+			set.Logger = zap.New(core)
 
-	comp, err := factory.Create(ctx, set, cfg)
-	require.NoError(t, err)
-	ext := comp.(*DuckDBExtension)
+			comp, err := factory.Create(ctx, set, cfg)
+			require.NoError(t, err)
+			ext := comp.(*DuckDBExtension)
 
-	require.NoError(t, ext.Ready())
-	assert.Empty(t, observed.FilterMessage("Viewer ready").All())
+			require.NoError(t, ext.Ready())
+			assert.Empty(t, observed.FilterMessage("Viewer ready").All())
 
-	require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, ext.Shutdown(context.Background())) })
+			require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
+			t.Cleanup(func() { require.NoError(t, ext.Shutdown(context.Background())) })
 
-	require.NoError(t, ext.Ready())
-	require.NoError(t, ext.NotReady())
+			require.NoError(t, ext.Ready())
+			require.NoError(t, ext.NotReady())
 
-	entries := observed.FilterMessage("Viewer ready").All()
-	require.Len(t, entries, 1)
-	fields := entries[0].ContextMap()
-	_, boundPort, splitErr := net.SplitHostPort(ext.server.ListenAddr())
-	require.NoError(t, splitErr)
-	assert.Equal(t, "http://127.0.0.1:"+boundPort, fields["url"])
-	assert.EqualValues(t, 14318, fields["otlp_http_port"])
-	assert.EqualValues(t, 14317, fields["otlp_grpc_port"])
+			entries := observed.FilterMessage("Viewer ready").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			_, boundPort, splitErr := net.SplitHostPort(ext.server.ListenAddr())
+			require.NoError(t, splitErr)
+			assert.Equal(t, "http://127.0.0.1:"+boundPort, fields["url"])
+			assert.EqualValues(t, 14318, fields["otlp_http_port"])
+			assert.EqualValues(t, 14317, fields["otlp_grpc_port"])
+			assert.Equal(t, tc.wantOpenBrowser, fields["open_browser"])
+		})
+	}
 }
 
 func TestManagedSessionsHardLinkedAliasSyncsPersistedAndLiveActiveName(t *testing.T) {
