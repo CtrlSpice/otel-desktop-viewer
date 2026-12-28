@@ -1,0 +1,974 @@
+namespace metrics_math
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn u64_vec_to_c128(xs: [u64]) -> Vec<Count128> {
+    let out: Vec<Count128> = Vec.with_capacity<Count128>(xs.len)
+    for i in 0u64..xs.len {
+        out.push(Count128.from_u64(xs[i]))
+    }
+    out
+}
+
+priv fn pt_id(n: u64) -> ids.EntityUuid {
+    ids.EntityUuid.from_parts(0u64, n)
+}
+
+priv fn offset_int_pt(base_ns: i64, mins: i64, id_n: u64) -> ScalarPoint {
+    let min_ns: i64 = 60_000_000_000i64
+    ScalarPoint {
+        timestamp: ids.TimestampNs.from_u64((base_ns + mins * min_ns).to_u64())
+        point_id: pt_id(id_n)
+        value: .Int(0i64)
+    }
+}
+
+test "canonical MetricType and AggregationTemporality enforce OTel vocabulary" {
+    assert AggregationTemporality.from_code(1i32)? == .Delta
+    assert AggregationTemporality.from_code(2i32)? == .Cumulative
+    assert (try AggregationTemporality.from_code(0i32)) is .Err(InvalidTemporality.Unspecified)
+    assert (try AggregationTemporality.from_code(9i32)) is .Err(InvalidTemporality.Unknown { code: 9i32 })
+
+    assert format_temporality_label(0i32) == "Unspecified"
+    assert format_temporality_label(1i32) == "Delta"
+    assert format_temporality_label(2i32) == "Cumulative"
+    assert format_temporality_label(99i32) == "Unknown (99)"
+
+    assert MetricType.Gauge.name() == "Gauge"
+    assert (MetricType.Sum { temporality: .Cumulative, is_monotonic: true }).name() == "Sum"
+    assert (MetricType.Histogram { temporality: .Delta }).name() == "Histogram"
+    assert (MetricType.ExponentialHistogram { temporality: .Cumulative }).name() == "ExponentialHistogram"
+    assert MetricType.Summary.name() == "Summary"
+}
+
+test "Count128 preserves unsigned 128-bit domain and matches Go hugeint_to_double bitwise" {
+    let max_u64 = Count128.from_u64(std.u64.MAX)
+    let two_max = Count128.checked_add(max_u64, max_u64)
+    let .Some(sum_2) = two_max else {
+        assert false
+        return
+    }
+    assert sum_2.to_decimal_str() == "36893488147419103230"
+
+    let two_pow_64 = Count128.from_parts(1u64, 0u64)
+    assert two_pow_64.to_decimal_str() == "18446744073709551616"
+    assert std.f64.to_bits(two_pow_64.to_f64()) == std.f64.to_bits(18446744073709551616.0)
+
+    // Go TestHistogramInterpolationIntegerBoundary exact positive HUGEINT counts:
+    // 18446744073709553665 = 2^64 + 2049 -> halfway+1 -> rounds up to 2^64 + 4096
+    let b1 = Count128.from_parts(1u64, 2049u64)
+    assert b1.to_decimal_str() == "18446744073709553665"
+    assert std.f64.to_bits(b1.to_f64()) == std.f64.to_bits(18446744073709555712.0)
+
+    // 2^64 + 2048 -> exact halfway with even LSB (0) -> ties to even (2^64)
+    let b_even = Count128.from_parts(1u64, 2048u64)
+    assert std.f64.to_bits(b_even.to_f64()) == std.f64.to_bits(18446744073709551616.0)
+
+    // 2^64 + 4096 + 2048 -> exact halfway with odd LSB (1) -> ties to even (2^64 + 8192)
+    let b_odd = Count128.from_parts(1u64, 6144u64)
+    assert std.f64.to_bits(b_odd.to_f64()) == std.f64.to_bits(18446744073709559808.0)
+
+    // 2^127 - 1 = 170141183460469231731687303715884105727 -> rounds to 2^127
+    let max_huge = Count128.from_parts(0x7fff_ffff_ffff_ffffu64, std.u64.MAX)
+    assert max_huge.to_decimal_str() == "170141183460469231731687303715884105727"
+    assert std.f64.to_bits(max_huge.to_f64()) == std.f64.to_bits(std.f64.exp2(127.0))
+
+    let lin = interp_linear(0.0, 1.0, Count128.zero(), max_huge, 1.0)
+    assert std.f64.to_bits(lin) == std.f64.to_bits(1.0 / max_huge.to_f64())
+    let logl = interp_loglin(1.0, 2.0, Count128.zero(), max_huge, max_huge.to_f64() / 2.0)
+    assert approx_eq(logl, std.f64.sqrt(2.0), 1e-15)
+}
+
+test "downscale_exp_buckets matches all 9 Go TestDownscaleExpBuckets golden cases" {
+    let (o1, c1) = downscale_exp_buckets(u64_vec_to_c128([1u64, 2u64, 3u64, 4u64]).view_of(), 0i64, 1i32)
+    assert o1 == 0i64 && c1 == u64_vec_to_c128([3u64, 7u64])
+
+    let (o2, c2) = downscale_exp_buckets(u64_vec_to_c128([1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64]).view_of(), 0i64, 2i32)
+    assert o2 == 0i64 && c2 == u64_vec_to_c128([4u64, 4u64])
+
+    let (o3, c3) = downscale_exp_buckets(u64_vec_to_c128([1u64, 1u64, 1u64]).view_of(), 3i64, 1i32)
+    assert o3 == 1i64 && c3 == u64_vec_to_c128([1u64, 2u64])
+
+    let (o4, c4) = downscale_exp_buckets(u64_vec_to_c128([5u64, 6u64, 7u64]).view_of(), 0i64, 1i32)
+    assert o4 == 0i64 && c4 == u64_vec_to_c128([11u64, 7u64])
+
+    let (o5, c5) = downscale_exp_buckets(u64_vec_to_c128([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]).view_of(), 5i64, 1i32)
+    assert o5 == 2i64 && c5 == u64_vec_to_c128([1u64, 5u64, 9u64, 13u64])
+
+    let (o6, c6) = downscale_exp_buckets(u64_vec_to_c128([1u64, 2u64, 3u64, 4u64]).view_of(), -4i64, 1i32)
+    assert o6 == -2i64 && c6 == u64_vec_to_c128([3u64, 7u64])
+
+    let (o7, c7) = downscale_exp_buckets(u64_vec_to_c128([1u64, 2u64, 3u64]).view_of(), 0i64, 10i32)
+    assert o7 == 0i64 && c7 == u64_vec_to_c128([6u64])
+
+    let (o8, c8) = downscale_exp_buckets(u64_vec_to_c128([1u64, 2u64, 3u64]).view_of(), 7i64, 0i32)
+    assert o8 == 7i64 && c8 == u64_vec_to_c128([1u64, 2u64, 3u64])
+
+    let empty_v: Vec<Count128> = []
+    let (o9, c9) = downscale_exp_buckets(empty_v.view_of(), 8i64, 2i32)
+    assert o9 == 2i64 && c9.is_empty()
+}
+
+test "Go #791 golden: ExpHistogram zero-threshold folding, rescaling, cumulative diff, and cross-series merge" {
+    // 1. TestExpHistogramMerge_FoldsBucketsBelowMergedZeroThreshold
+    let a = RawExpBuckets.new(.Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 0i32, 13u64, .Some(40.0), 1u64, 1.0, 0i32, [5u64, 7u64], 0i32, [])
+    let b = RawExpBuckets.new(.Delta, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 0i32, 5u64, .Some(30.0), 2u64, 4.0, 0i32, [0u64, 0u64, 3u64], 0i32, [])
+    let da = DeltaExpBuckets.from_raw_delta(a)?
+    let db = DeltaExpBuckets.from_raw_delta(b)?
+    let merged_z = fold_zero_threshold(sum_time_bucket([da, db])?)
+    assert merged_z.zero_threshold() == 4.0
+    assert merged_z.zero_count() == Count128.from_u64(15u64)
+    assert merged_z.positive_offset() == 2i64
+    assert merged_z.positive_counts() == [Count128.from_u64(3u64)]
+    assert merged_z.count() == Count128.from_u64(18u64)
+    assert merged_z.total_bucket_mass() == Count128.from_u64(18u64)
+
+    // 2. TestExpHistogramMerge_RescalesBeforeSumming
+    let r1 = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 2i32, 4u64, .Some(8.0), 0u64, 0.0, 4i32, [1u64, 1u64, 1u64, 1u64], 0i32, []
+    ))?
+    let r2 = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 1i32, 10u64, .Some(20.0), 0u64, 0.0, 2i32, [5u64, 5u64], 0i32, []
+    ))?
+    let rescaled = fold_zero_threshold(sum_time_bucket([r1, r2])?)
+    assert rescaled.scale() == 1i32
+    assert rescaled.count() == Count128.from_u64(14u64)
+    assert rescaled.positive_offset() == 2i64
+    assert rescaled.positive_counts() == [Count128.from_u64(7u64), Count128.from_u64(7u64)]
+
+    // 3. TestExpHistogramMerge_CumulativeSubtractsAcrossAScaleChange
+    let c_prev = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 2i32, 10u64, .Some(10.0), 0u64, 0.0, 4i32, [5u64, 5u64, 0u64, 0u64], 0i32, []
+    )
+    let c_curr = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 1i32, 30u64, .Some(30.0), 0u64, 0.0, 2i32, [15u64, 15u64], 0i32, []
+    )
+    // Rejecting cumulative point on Delta path:
+    assert (try DeltaExpBuckets.from_raw_delta(c_prev)) is .Err(ExpHistogramError.TemporalityMismatch { .. })
+    let aligned = align_cumulative_scales([c_prev, c_curr])?
+    let diffs = diff_cumulative(move aligned)
+    assert diffs.len() == 1u64
+    let cum_folded = fold_zero_threshold(sum_time_bucket(diffs.view_of())?)
+    assert cum_folded.scale() == 1i32
+    assert cum_folded.count() == Count128.from_u64(20u64)
+    assert cum_folded.total_bucket_mass() == Count128.from_u64(20u64)
+    assert !cum_folded.was_reset()
+
+    // 4. TestGetMetricView_CrossSeriesAggregate (scale 0 + scale -1 -> scale -1)
+    let s_a = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 0i32, 60u64, .Some(100.0), 0u64, 0.0, 0i32, [10u64, 20u64, 30u64], 0i32, []
+    ))?)
+    let s_b = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), -1i32, 10u64, .Some(20.0), 0u64, 0.0, 0i32, [5u64, 5u64], 0i32, []
+    ))?)
+    let agg = ZeroFoldedExpBuckets.merge_series([s_a, s_b])?
+    assert agg.scale() == -1i32
+    assert agg.count() == Count128.from_u64(70u64)
+    assert agg.positive_offset() == 0i64
+    assert agg.positive_counts() == [Count128.from_u64(35u64), Count128.from_u64(35u64)]
+    let .Some(ext) = agg.extents() else {
+        assert false
+        return
+    }
+    assert approx_eq(ext.min, 1.0, 1e-9)
+    assert approx_eq(ext.max, 16.0, 1e-9)
+
+    // 5. TestHistogramReductionPreservesUnsignedCountDomain (delta exp u64::MAX + u64::MAX)
+    let u1 = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 1i32, std.u64.MAX, .None, 0u64, 0.0, 0i32, [std.u64.MAX], 0i32, []
+    ))?
+    let u2 = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 0i32, std.u64.MAX, .None, 0u64, 0.0, 0i32, [std.u64.MAX], 0i32, []
+    ))?
+    let u_merged = fold_zero_threshold(sum_time_bucket([u1, u2])?)
+    assert u_merged.count().to_decimal_str() == "36893488147419103230"
+    assert u_merged.positive_counts()[0u64].to_decimal_str() == "36893488147419103230"
+}
+
+test "Go #791 golden: TestGetMetricView_Quantiles and TestGetMetricView_QuantileHandWorked" {
+    // TestGetMetricView_Quantiles: scale=0, pos=[10, 20, 30]
+    let q_exp = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 0i32, 60u64, .Some(200.0), 0u64, 0.0, 0i32, [10u64, 20u64, 30u64], 0i32, []
+    ))?)
+    let qs = q_exp.quantiles([0.5, 0.95, 0.99])
+    assert approx_eq(qs[0u64] ?? -1.0, 4.0, 1e-9)
+    assert approx_eq(qs[1u64] ?? -1.0, 7.464263932294459, 1e-9)
+    assert approx_eq(qs[2u64] ?? -1.0, 7.889861635946874, 1e-9)
+
+    // Hand-worked explicit histograms:
+    let h1 = AlignedHistogram.from_single(RawHistogramPoint {
+        timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+        count: 100u64, sum: .Some(100.0), explicit_bounds: [1.0, 2.0, 5.0, 10.0], bucket_counts: [0u64, 50u64, 50u64, 0u64, 0u64]
+    })?
+    assert approx_eq(h1.quantile(0.5) ?? -1.0, 2.0, 1e-9)
+
+    let h2 = AlignedHistogram.from_single(RawHistogramPoint {
+        timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+        count: 100u64, sum: .Some(100.0), explicit_bounds: [1.0, 2.0, 5.0, 10.0], bucket_counts: [0u64, 10u64, 20u64, 30u64, 40u64]
+    })?
+    assert approx_eq(h2.quantile(0.95) ?? -1.0, 10.0, 1e-9)
+
+    let h_nobounds = AlignedHistogram.from_single(RawHistogramPoint {
+        timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+        count: 10u64, sum: .Some(10.0), explicit_bounds: [], bucket_counts: [10u64]
+    })?
+    assert h_nobounds.quantile(0.5).is_none()
+    assert h_nobounds.extents().is_none()
+
+    let h_zero = AlignedHistogram.from_single(RawHistogramPoint {
+        timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+        count: 0u64, sum: .Some(0.0), explicit_bounds: [1.0, 2.0, 5.0, 10.0], bucket_counts: [0u64, 0u64, 0u64, 0u64, 0u64]
+    })?
+    assert h_zero.quantile(0.5).is_none()
+
+    // Aggregate merge over bounds [1, 2, 5, 10]: A=[0,50,50,0,0] + B=[0,30,50,20,0] -> p50 = 2.6
+    let h_merged = AlignedHistogram.try_align([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+            count: 100u64, sum: .Some(100.0), explicit_bounds: [1.0, 2.0, 5.0, 10.0], bucket_counts: [0u64, 50u64, 50u64, 0u64, 0u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(2u64), start_time: ids.TimestampNs.zero(),
+            count: 100u64, sum: .Some(100.0), explicit_bounds: [1.0, 2.0, 5.0, 10.0], bucket_counts: [0u64, 30u64, 50u64, 20u64, 0u64]
+        }
+    ])?
+    assert approx_eq(h_merged.quantile(0.5) ?? -1.0, 2.6, 1e-9)
+
+    // Hand-worked exponential histograms:
+    let e_pos = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 100u64, .None, 0u64, 0.0, 0i32, [50u64, 50u64], 0i32, []
+    ))?)
+    assert approx_eq(e_pos.quantile(0.5) ?? -1.0, 2.0, 1e-9)
+
+    let e_zero = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 100u64, .None, 100u64, 0.0, 0i32, [], 0i32, []
+    ))?)
+    assert approx_eq(e_zero.quantile(0.5) ?? -1.0, 0.0, 1e-9)
+
+    let e_sym = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 60u64, .None, 20u64, 0.0, 0i32, [10u64, 10u64], 0i32, [10u64, 10u64]
+    ))?)
+    assert approx_eq(e_sym.quantile(0.5) ?? -1.0, 0.0, 1e-9)
+    // Negative region quantile q=0.1 -> target=6 in most-negative bucket [-4, -2), frac=0.6
+    let neg_q = e_sym.quantile(0.1) ?? 0.0
+    assert neg_q < -2.0 && neg_q > -4.0
+
+    // Reference dataset p95 ~= 6.349604207872798 (scale=2, offset=6)
+    let e_ref = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 2i32, 12500u64, .None, 0u64, 0.0,
+        6i32, [1200u64, 3800u64, 4200u64, 2100u64, 720u64, 280u64, 70u64, 22u64, 6u64, 2u64], 0i32, []
+    ))?)
+    assert approx_eq(e_ref.quantile(0.95) ?? -1.0, 6.349604207872798, 1e-6)
+
+    // q=0 with no zero count -> first populated bucket's lower edge (1.0)
+    assert approx_eq(q_exp.quantile(0.0) ?? -1.0, 1.0, 1e-9)
+
+    // q=0 with real zero count -> 0.0
+    let e_z0 = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 65u64, .None, 5u64, 0.0, 0i32, [10u64, 20u64, 30u64], 0i32, []
+    ))?)
+    assert approx_eq(e_z0.quantile(0.0) ?? -1.0, 0.0, 1e-9)
+
+    // Empty interior bucket is skipped
+    let e_gap = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 40u64, .None, 0u64, 0.0, 0i32, [10u64, 0u64, 30u64], 0i32, []
+    ))?)
+    assert approx_eq(e_gap.quantile(0.25) ?? -1.0, 2.0, 1e-9)
+
+    // Empty histogram yields None
+    let e_empty = fold_zero_threshold(DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1u64), ids.TimestampNs.zero(), 0i32, 0u64, .None, 0u64, 0.0, 0i32, [], 0i32, []
+    ))?)
+    assert e_empty.quantile(0.5).is_none()
+}
+
+test "Go #791 golden: explicit bounds mismatch refusal, cumulative reset, optional sum, and contribution" {
+    // 1. TestGetMetricView_BoundsMismatchIsReported
+    let mismatched = try AlignedHistogram.try_align([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(),
+            count: 2u64, sum: .Some(25.0), explicit_bounds: [10.0, 20.0, 30.0], bucket_counts: [1u64, 1u64, 0u64, 0u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(2u64), start_time: ids.TimestampNs.zero(),
+            count: 2u64, sum: .Some(4.0), explicit_bounds: [5.0, 50.0, 500.0], bucket_counts: [2u64, 0u64, 0u64, 0u64]
+        }
+    ])
+    assert mismatched is .Err(MixedExplicitBounds.BoundsMismatch { mismatch_index: 0u64, .. })
+
+    // 2. TestCumulativeHistogramMerge_ResetIsConsistentAcrossFields: [100, 105, 3, 8] -> 5 + 3 + 5 = 13
+    let reset_diffs = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(), count: 100u64, sum: .Some(100.0), explicit_bounds: [10.0, 20.0, 30.0], bucket_counts: [100u64, 0u64, 0u64, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(2u64), start_time: ids.TimestampNs.zero(), count: 105u64, sum: .Some(105.0), explicit_bounds: [10.0, 20.0, 30.0], bucket_counts: [105u64, 0u64, 0u64, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(3u64), start_time: ids.TimestampNs.zero(), count: 3u64, sum: .Some(3.0), explicit_bounds: [10.0, 20.0, 30.0], bucket_counts: [3u64, 0u64, 0u64, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(4u64), start_time: ids.TimestampNs.zero(), count: 8u64, sum: .Some(8.0), explicit_bounds: [10.0, 20.0, 30.0], bucket_counts: [8u64, 0u64, 0u64, 0u64] }
+    ])?
+    assert reset_diffs.len() == 3u64
+    assert !reset_diffs[0u64].was_reset()
+    assert reset_diffs[1u64].was_reset()
+    assert !reset_diffs[2u64].was_reset()
+    let merged_reset = AlignedHistogram.merge_all(reset_diffs.view_of())?
+    assert merged_reset.count() == Count128.from_u64(13u64)
+    assert approx_eq(merged_reset.sum() ?? -1.0, 13.0, 1e-9)
+    assert merged_reset.bucket_counts()[0u64] == Count128.from_u64(13u64)
+
+    // 3. TestHistogramReductionRequiresEveryInputSum
+    let partial_sum = AlignedHistogram.try_align([
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(), count: 1u64, sum: .Some(1.0), explicit_bounds: [], bucket_counts: [1u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(2u64), start_time: ids.TimestampNs.zero(), count: 2u64, sum: .None, explicit_bounds: [], bucket_counts: [2u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(3u64), start_time: ids.TimestampNs.zero(), count: 3u64, sum: .Some(3.0), explicit_bounds: [], bucket_counts: [3u64] }
+    ])?
+    assert partial_sum.count() == Count128.from_u64(6u64)
+    assert partial_sum.sum().is_none()
+
+    // 4. TestHistogramContribution (cumulative exponential with scale 2->1->0 and zero_threshold 1)
+    let contrib_aligned = align_cumulative_scales([
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 2i32, 9u64, .None, 1u64, 0.0, -4i32, [4u64, 0u64, 0u64, 0u64, 2u64], -4i32, [2u64, 0u64])
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 1i32, 17u64, .None, 2u64, 0.0, -2i32, [6u64, 2u64, 4u64], -2i32, [3u64])
+    ])?
+    let contrib_diffs = diff_cumulative(move contrib_aligned)
+    assert contrib_diffs.len() == 1u64
+    let contrib = ZeroFoldedExpBuckets.project_contribution(contrib_diffs[0u64], 0.0, 0i32, 1.0)
+    assert contrib.scale() == 0i32
+    assert contrib.zero_threshold() == 1.0
+    assert contrib.count() == Count128.from_u64(8u64)
+    assert contrib.zero_count() == Count128.from_u64(6u64)
+    assert contrib.positive_counts() == [Count128.from_u64(2u64)]
+
+    // 5. TestHistogramContributionCumulativeReset (negative buckets + sum decrease post-reset)
+    let exp_reset_aligned = align_cumulative_scales([
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(), 0i32, 17u64, .Some(1.5), 1u64, 0.0, 0i32, [8u64, 1u64], 0i32, [6u64, 1u64])
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.zero(), 0i32, 10u64, .Some(4.5), 2u64, 0.0, 0i32, [2u64, 3u64], 0i32, [1u64, 2u64])
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(3000u64), ids.TimestampNs.zero(), 0i32, 13u64, .Some(3.0), 3u64, 0.0, 0i32, [3u64, 3u64], 0i32, [1u64, 3u64])
+    ])?
+    let exp_reset_diffs = diff_cumulative(move exp_reset_aligned)
+    assert exp_reset_diffs.len() == 2u64
+    assert exp_reset_diffs[0u64].was_reset()
+    assert exp_reset_diffs[0u64].count() == Count128.from_u64(10u64)
+    assert approx_eq(exp_reset_diffs[0u64].sum() ?? 0.0, 4.5, 1e-9)
+    assert exp_reset_diffs[0u64].zero_count() == Count128.from_u64(2u64)
+    assert !exp_reset_diffs[1u64].was_reset()
+    assert exp_reset_diffs[1u64].count() == Count128.from_u64(3u64)
+    assert approx_eq(exp_reset_diffs[1u64].sum() ?? 0.0, -1.5, 1e-9)
+    let exp_reset_merged = fold_zero_threshold(sum_time_bucket(exp_reset_diffs.view_of())?)
+    assert exp_reset_merged.count() == Count128.from_u64(13u64)
+    assert approx_eq(exp_reset_merged.sum() ?? 0.0, 3.0, 1e-9)
+
+    // 6. start_time reset even when count increases (process restart caught via start_time)
+    let (p_st, c_st) = align_exp_pair(
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.from_u64(100u64), 0i32, 5u64, .Some(5.0), 5u64, 0.0, 0i32, [], 0i32, [])
+        RawExpBuckets.new(.Cumulative, ids.TimestampNs.from_u64(2000u64), ids.TimestampNs.from_u64(1500u64), 0i32, 12u64, .Some(12.0), 12u64, 0.0, 0i32, [], 0i32, [])
+    )?
+    let st_diff = diff_cumulative_pair(move p_st, move c_st)
+    assert st_diff.was_reset()
+    assert st_diff.count() == Count128.from_u64(12u64)
+}
+
+test "Go #791 golden: TestScalarCounterArithmetic exact int64, mixed, nonmonotonic, empty, and nonfinite" {
+    // above-2^53
+    let d1 = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Int(1i64 << 53i64) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Int((1i64 << 53i64) + 1i64) }
+    ], true)
+    assert d1.len() == 1u64 && !d1[0u64].is_reset
+    assert d1[0u64].delta == ScalarDeltaValue.ExactInt(std.bigint.BigInt.one())
+
+    // full-signed-span: i64.MAX - i64.MIN = 18446744073709551615
+    let d_span = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Int(std.i64.MIN) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Int(std.i64.MAX) }
+    ], true)
+    assert d_span.len() == 1u64 && !d_span[0u64].is_reset
+    match d_span[0u64].delta {
+        .ExactInt(bi) => assert bi.to_str() == "18446744073709551615"
+        .Double(_) => assert false
+    }
+
+    // nonmonotonic: i64.MIN - i64.MAX = -18446744073709551615 (never reset!)
+    let d_nm = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Int(std.i64.MAX) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Int(std.i64.MIN) }
+    ], false)
+    assert d_nm.len() == 1u64 && !d_nm[0u64].is_reset
+    match d_nm[0u64].delta {
+        .ExactInt(bi) => assert bi.to_str() == "-18446744073709551615"
+        .Double(_) => assert false
+    }
+
+    // mixed-double-after-int: (1<<53 + 1) -> float64(1<<53) is a reset!
+    let d_mix = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Int((1i64 << 53i64) + 1i64) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Double(9_007_199_254_740_992.0) }
+    ], true)
+    assert d_mix.len() == 1u64 && d_mix[0u64].is_reset
+    match d_mix[0u64].delta {
+        .ExactInt(bi) => assert bi.to_str() == "9007199254740992"
+        .Double(_) => assert false
+    }
+
+    // Empty breaks interval: int -> empty -> int produces 0 deltas!
+    let d_empty = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Int(10i64) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Empty }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(300u64), point_id: pt_id(3u64), value: .Int(15i64) }
+    ], true)
+    assert d_empty.is_empty()
+
+    // Non-finite doubles skipped without breaking interval: [1, NaN, +Inf, -Inf, 3] -> delta = 2.0
+    let d_nf = diff_cumulative_scalar_series([
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(100u64), point_id: pt_id(1u64), value: .Double(1.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(200u64), point_id: pt_id(2u64), value: .Double(std.f64.NAN) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(300u64), point_id: pt_id(3u64), value: .Double(std.f64.INFINITY) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(400u64), point_id: pt_id(4u64), value: .Double(std.f64.NEG_INFINITY) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(500u64), point_id: pt_id(5u64), value: .Double(3.0) }
+    ], true)
+    assert d_nf.len() == 1u64 && !d_nf[0u64].is_reset
+    assert approx_eq(d_nf[0u64].delta.to_f64(), 2.0, 1e-12)
+}
+
+test "Go #791 golden: scalar views, single whole-window bucket, delta sum rate, and London DST transition" {
+    let sec: u64 = 1_000_000_000u64
+    let min: u64 = 60u64 * sec
+    let hour: u64 = 3600u64 * sec
+
+    // 1. TestGetMetricView_DeltaMonotonicSumRateAndNoFalseReset
+    let start_ts: u64 = 1_792_497_600_000_000_000u64
+    let delta_pts = [
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(start_ts), point_id: pt_id(1u64), value: .Double(50.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(start_ts + 30u64 * sec), point_id: pt_id(2u64), value: .Double(10.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(start_ts + 60u64 * sec), point_id: pt_id(3u64), value: .Double(40.0) }
+    ]
+    provide { TimeZone.Utc } {
+        let .Some(res) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            delta_pts
+            .Some(ids.TimestampNs.from_u64(start_ts))
+            .Some(ids.TimestampNs.from_u64(start_ts + 100u64 * sec - 1u64))
+            1i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert res.buckets.len() == 1u64
+        assert res.buckets[0u64].sample_count == 3u64
+        assert !res.buckets[0u64].has_reset
+        assert approx_eq(res.buckets[0u64].increase ?? -1.0, 100.0, 1e-9)
+        assert approx_eq(res.buckets[0u64].rate ?? -1.0, 1.0, 1e-9)
+
+        // Single Delta point without wider window emits null rate (span_ns == 1).
+        let .Some(single_res) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            [ScalarPoint { timestamp: ids.TimestampNs.from_u64(start_ts), point_id: pt_id(1u64), value: .Double(42.0) }]
+            .None
+            .None
+            1i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert single_res.buckets.len() == 1u64
+        assert approx_eq(single_res.buckets[0u64].increase ?? -1.0, 42.0, 1e-9)
+        assert single_res.buckets[0u64].rate.is_none()
+        assert single_res.rate_stats.is_none()
+    }
+
+    // 2. TestGetMetricView_BucketsFollowTheZoneAcrossDST (Europe/London 2026-10-25 01:00Z BST->GMT)
+    // 2026-10-24T23:00:00Z = 1792882800s
+    let oct24_23z: i64 = 1_792_882_800_000_000_000i64
+    let oct25_01z: i64 = oct24_23z + (2u64 * hour).to_i64()
+    let oct25_23z: i64 = oct24_23z + DAY_NS
+    let oct26_00z: i64 = oct25_23z + hour.to_i64()
+
+    let morning = oct24_23z + (30u64 * min).to_i64()
+    let evening = oct25_23z + (30u64 * min).to_i64()
+    let monday = oct26_00z + (12u64 * hour).to_i64()
+
+    let london = TransitionTable.new(hour.to_i64(), [TransitionRule { utc_ns: oct25_01z, offset_after_ns: 0i64 }])
+    let dst_pts = [
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(morning.to_u64()), point_id: pt_id(1u64), value: .Double(1.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(evening.to_u64()), point_id: pt_id(2u64), value: .Double(2.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(monday.to_u64()), point_id: pt_id(3u64), value: .Double(3.0) }
+    ]
+
+    provide { TimeZone.Transitions(london) } {
+        let .Some(dst_res) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            dst_pts
+            .None
+            .None
+            2i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert dst_res.buckets.len() == 2u64
+        assert dst_res.buckets[0u64].bucket_start_ns == oct24_23z
+        assert dst_res.buckets[0u64].sample_count == 2u64
+        assert dst_res.buckets[1u64].bucket_start_ns == oct26_00z
+        assert dst_res.buckets[1u64].sample_count == 1u64
+    }
+
+    // With fixed BST (+1h) offset instead of zone rules, Sunday ends an hour early:
+    provide { TimeZone.FixedOffset(hour.to_i64()) } {
+        let .Some(fixed_res) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            dst_pts
+            .None
+            .None
+            2i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert fixed_res.buckets.len() == 2u64
+        assert fixed_res.buckets[0u64].bucket_start_ns == oct24_23z
+        assert fixed_res.buckets[0u64].sample_count == 1u64
+        assert fixed_res.buckets[1u64].bucket_start_ns == oct25_23z
+        assert fixed_res.buckets[1u64].sample_count == 2u64
+    }
+
+    // 3. TestGaugeGapsFollowCalendarBuckets: America/New_York spring skipped hour (2026-03-08 07:00Z)
+    // 2026-03-08T06:00:00Z = 1772949600s
+    let ny_06z: i64 = 1_772_949_600_000_000_000i64
+    let ny_07z: i64 = ny_06z + hour.to_i64()
+    let ny_spring = TransitionTable.new(-5i64 * hour.to_i64(), [TransitionRule { utc_ns: ny_07z, offset_after_ns: -4i64 * hour.to_i64() }])
+    let spring_pts = [
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 30i64 * min.to_i64()).to_u64()), point_id: pt_id(1u64), value: .Int(0i64) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 90i64 * min.to_i64()).to_u64()), point_id: pt_id(2u64), value: .Int(0i64) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 150i64 * min.to_i64()).to_u64()), point_id: pt_id(3u64), value: .Int(0i64) }
+    ]
+    provide { TimeZone.Transitions(ny_spring) } {
+        let elected_no_gap = elect_gauge_m4(spring_pts, hour, 2u64)
+        for i in 0u64..elected_no_gap.len() {
+            assert !elected_no_gap[i].break_before
+        }
+        // Moving third sample to 09:30Z leaves a real empty hour (08:00-09:00Z) -> exactly 1 break!
+        let real_gap_pts = [
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 30i64 * min.to_i64()).to_u64()), point_id: pt_id(1u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 90i64 * min.to_i64()).to_u64()), point_id: pt_id(2u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((ny_06z + 210i64 * min.to_i64()).to_u64()), point_id: pt_id(3u64), value: .Int(0i64) }
+        ]
+        let elected_gap = elect_gauge_m4(real_gap_pts, hour, 3u64)
+        let breaks: u64 = 0u64
+        for i in 0u64..elected_gap.len() {
+            if elected_gap[i].break_before {
+                breaks += 1u64
+            }
+        }
+        assert breaks == 1u64
+    }
+}
+
+test "Go #791 golden: scalar view gaps, slope, rateStats, cadence cap, pools, repeated-hour and Apia DST" {
+    let sec: u64 = 1_000_000_000u64
+    let min: u64 = 60u64 * sec
+    let hour: u64 = 3600u64 * sec
+
+    // 1. TestGetMetricView_ScalarViewBuckets + RateSlopeAndStats + ScalarPoolAggregate
+    let base: u64 = 1_779_627_600_000_000_000u64 // 2026-05-24T13:00:00Z
+    let early: Vec<ScalarPoint> = []
+    for i in 0u64..3u64 {
+        early.push(ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + i * min), point_id: pt_id(10u64 + i), value: .Double((i + 1u64).to_f64()) })
+    }
+    for i in 0u64..3u64 {
+        early.push(ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + (8u64 + i) * min), point_id: pt_id(20u64 + i), value: .Double((10u64 * (i + 1u64)).to_f64()) })
+    }
+    let late: Vec<ScalarPoint> = []
+    for i in 0u64..3u64 {
+        late.push(ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + (8u64 + i) * min), point_id: pt_id(30u64 + i), value: .Double((i + 1u64).to_f64()) })
+    }
+
+    provide { TimeZone.Utc } {
+        let .Some(early_v) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Cumulative, is_monotonic: true }
+            early.view_of()
+            .None
+            .None
+            12i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        let .Some(late_v) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Cumulative, is_monotonic: true }
+            late.view_of()
+            .None
+            .None
+            12i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        // Per-series trimming: late series has far fewer buckets than early series.
+        assert late_v.buckets.len() < early_v.buckets.len()
+        assert late_v.buckets[0u64].sample_count > 0u64
+        assert early_v.buckets[0u64].sample_count > 0u64
+        assert early_v.buckets[early_v.buckets.len() - 1u64].sample_count > 0u64
+        // First cumulative bucket has sum & avg, but no predecessor -> rate is None and slope is None.
+        assert early_v.buckets[0u64].sum.is_some()
+        assert early_v.buckets[0u64].avg.is_some()
+        assert early_v.buckets[0u64].rate.is_none()
+        assert early_v.buckets[0u64].slope.is_none()
+
+        // Interior silence produces empty buckets with None values, and gap zeros pull min rate to 0.
+        let empties: u64 = 0u64
+        for i in 0u64..early_v.buckets.len() {
+            if early_v.buckets[i].sample_count == 0u64 {
+                empties += 1u64
+                assert early_v.buckets[i].sum.is_none()
+                assert early_v.buckets[i].avg.is_none()
+                assert early_v.buckets[i].rate.is_none()
+            }
+        }
+        assert empties > 0u64
+        let .Some(rs) = early_v.rate_stats else {
+            assert false
+            return
+        }
+        assert approx_eq(rs.min, 0.0, 1e-12)
+        assert rs.max > 0.0
+
+        // Cross-series pool sums rates and computes pooled slopes.
+        let expected_pool_len = early_v.buckets.len()
+        let pool = merge_scalar_pool_buckets([early_v.buckets, late_v.buckets])
+        assert pool.len() == expected_pool_len
+        let pool_slopes: u64 = 0u64
+        for i in 0u64..pool.len() {
+            if pool[i].slope.is_some() {
+                pool_slopes += 1u64
+            }
+        }
+        assert pool_slopes > 0u64
+
+        // 2. TestGetMetricView_ViewGridRespectsCadence: 20 1-minute samples, request 120 buckets -> 1m width, 0 empties.
+        let steady: Vec<ScalarPoint> = []
+        for i in 0u64..20u64 {
+            steady.push(ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + i * min), point_id: pt_id(100u64 + i), value: .Double((i + 1u64).to_f64()) })
+        }
+        let .Some(cad_v) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            steady.view_of()
+            .None
+            .None
+            120i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert cad_v.width_ns == min
+        assert cad_v.buckets.len() == 20u64
+        for i in 0u64..cad_v.buckets.len() {
+            assert cad_v.buckets[i].sample_count == 1u64
+        }
+
+        // 3. TestGaugeBucketStats first/last/min/max/avg
+        let g_stats = reduce_gauge_buckets([
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + 1u64 * sec), point_id: pt_id(1u64), value: .Double(10.0) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + 2u64 * sec), point_id: pt_id(2u64), value: .Double(-5.0) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + 3u64 * sec), point_id: pt_id(3u64), value: .Double(25.0) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(base + 4u64 * sec), point_id: pt_id(4u64), value: .Double(10.0) }
+        ], min, 2u64)
+        assert g_stats.len() == 1u64
+        assert g_stats[0u64].sample_count == 4u64
+        assert approx_eq(g_stats[0u64].first, 10.0, 1e-12)
+        assert approx_eq(g_stats[0u64].last, 10.0, 1e-12)
+        assert approx_eq(g_stats[0u64].min, -5.0, 1e-12)
+        assert approx_eq(g_stats[0u64].max, 25.0, 1e-12)
+        assert approx_eq(g_stats[0u64].avg, 10.0, 1e-12)
+    }
+
+    // 4. TestGetMetricView_ScalarSingleWholeWindowBucket (unaligned 22:01..23:01 UTC with America/Denver -7h)
+    let win_start: u64 = 1_792_533_660_000_000_000u64 // 2026-10-20T22:01:00Z
+    let win_end: u64 = win_start + hour
+    let denver_pts: Vec<ScalarPoint> = []
+    for i in 0u64..=60u64 {
+        denver_pts.push(ScalarPoint { timestamp: ids.TimestampNs.from_u64(win_start + i * min), point_id: pt_id(200u64 + i), value: .Double((i * 10u64).to_f64()) })
+    }
+    provide { TimeZone.FixedOffset(-7i64 * hour.to_i64()) } {
+        let .Some(whole) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Cumulative, is_monotonic: true }
+            denver_pts.view_of()
+            .Some(ids.TimestampNs.from_u64(win_start))
+            .Some(ids.TimestampNs.from_u64(win_end))
+            1i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert whole.buckets.len() == 1u64
+        assert whole.buckets[0u64].bucket_start_ns == win_start.to_i64()
+        assert whole.buckets[0u64].sample_count == 61u64
+        assert approx_eq(whole.buckets[0u64].rate ?? -1.0, 600.0 / 3600.0, 1e-9)
+    }
+
+    // 5. TestGaugeGapsUseBucketOccupancyDuringRepeatedHours (America/New_York fall-back 2026-11-01 06:00Z)
+    // 2026-11-01T04:00:00Z = 1793505600s
+    let ny_04z: i64 = 1_793_505_600_000_000_000i64
+    let ny_fall = TransitionTable.new(-4i64 * hour.to_i64(), [TransitionRule { utc_ns: ny_04z + 2i64 * hour.to_i64(), offset_after_ns: -5i64 * hour.to_i64() }])
+    provide { TimeZone.Transitions(ny_fall) } {
+        // Half-hour buckets without missing 05:45 -> 0 breaks
+        let full_pts = [
+            offset_int_pt(ny_04z, 15i64, 1u64), offset_int_pt(ny_04z, 45i64, 2u64),
+            offset_int_pt(ny_04z, 75i64, 3u64), offset_int_pt(ny_04z, 105i64, 4u64),
+            offset_int_pt(ny_04z, 135i64, 5u64), offset_int_pt(ny_04z, 195i64, 6u64),
+            offset_int_pt(ny_04z, 225i64, 7u64)
+        ]
+        let e_full = elect_gauge_m4(full_pts, 30u64 * min, 8u64)
+        for i in 0u64..e_full.len() {
+            assert !e_full[i].break_before
+        }
+        // Omitting 05:45 (105m) creates 1 break before 07:15 (195m) after 06:15 (135m)
+        let miss_pts = [
+            offset_int_pt(ny_04z, 15i64, 1u64), offset_int_pt(ny_04z, 45i64, 2u64),
+            offset_int_pt(ny_04z, 75i64, 3u64), offset_int_pt(ny_04z, 135i64, 5u64),
+            offset_int_pt(ny_04z, 195i64, 6u64), offset_int_pt(ny_04z, 225i64, 7u64)
+        ]
+        let e_miss = elect_gauge_m4(miss_pts, 30u64 * min, 8u64)
+        let break_count: u64 = 0u64
+        for i in 0u64..e_miss.len() {
+            if e_miss[i].break_before {
+                break_count += 1u64
+                assert e_miss[i].point.timestamp.as_u64() == (ny_04z + 195i64 * min.to_i64()).to_u64()
+            }
+        }
+        assert break_count == 1u64
+    }
+
+    // 6. TestGaugeGapsFollowCalendarBuckets: Pacific/Apia skipped day (2011-12-30T10:00:00Z, -10h -> +14h)
+    // 2011-12-29T22:00:00Z = 1325196000s; transition 2011-12-30T10:00:00Z = 1325239200s
+    let apia_t0: i64 = 1_325_196_000_000_000_000i64
+    let apia_tr: i64 = 1_325_239_200_000_000_000i64
+    let apia = TransitionTable.new(-10i64 * hour.to_i64(), [TransitionRule { utc_ns: apia_tr, offset_after_ns: 14i64 * hour.to_i64() }])
+    provide { TimeZone.Transitions(apia) } {
+        let apia_no_gap = elect_gauge_m4([
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(apia_t0.to_u64()), point_id: pt_id(1u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((apia_t0 + DAY_NS).to_u64()), point_id: pt_id(2u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((apia_t0 + 2i64 * DAY_NS).to_u64()), point_id: pt_id(3u64), value: .Int(0i64) }
+        ], DAY_NS.to_u64(), 3u64)
+        for i in 0u64..apia_no_gap.len() {
+            assert !apia_no_gap[i].break_before
+        }
+        // Jumping to Jan 2 leaves Jan 1 genuinely empty -> 1 break!
+        let apia_gap = elect_gauge_m4([
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(apia_t0.to_u64()), point_id: pt_id(1u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((apia_t0 + DAY_NS).to_u64()), point_id: pt_id(2u64), value: .Int(0i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64((apia_t0 + 4i64 * DAY_NS).to_u64()), point_id: pt_id(3u64), value: .Int(0i64) }
+        ], DAY_NS.to_u64(), 4u64)
+        let apia_breaks: u64 = 0u64
+        for i in 0u64..apia_gap.len() {
+            if apia_gap[i].break_before {
+                apia_breaks += 1u64
+            }
+        }
+        assert apia_breaks == 1u64
+    }
+
+    // 7. TestHistogramReductionPreservesUnsignedCountDomain (cumulative explicit: 0 -> 2^63 -> u64.MAX -> 1 = 2^64)
+    let u64_diffs = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(1u64), start_time: ids.TimestampNs.zero(), count: 0u64, sum: .None, explicit_bounds: [1.0], bucket_counts: [0u64, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(2u64), start_time: ids.TimestampNs.zero(), count: 1u64 << 63u64, sum: .None, explicit_bounds: [1.0], bucket_counts: [1u64 << 63u64, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(3u64), start_time: ids.TimestampNs.zero(), count: std.u64.MAX, sum: .None, explicit_bounds: [1.0], bucket_counts: [std.u64.MAX, 0u64] }
+        RawHistogramPoint { timestamp: ids.TimestampNs.from_u64(4u64), start_time: ids.TimestampNs.zero(), count: 1u64, sum: .None, explicit_bounds: [1.0], bucket_counts: [1u64, 0u64] }
+    ])?
+    let u64_merged = AlignedHistogram.merge_all(u64_diffs.view_of())?
+    assert u64_merged.count().to_decimal_str() == "18446744073709551616"
+    assert u64_merged.bucket_counts()[0u64].to_decimal_str() == "18446744073709551616"
+}
+
+test "overflow and boundary hardening: i32.MAX offset fold, scale>=1024 cutoff, contribution clamp, window filter" {
+    // 1. fold_below_cutoff at i32.MAX preserves exact i64 offset without wrapping to i32.MIN.
+    let (new_off, rem, folded) = fold_below_cutoff(
+        u64_vec_to_c128([10u64, 20u64]).view_of()
+        std.i32.MAX.to_i64()
+        .Some(std.i32.MAX.to_i64())
+    )
+    assert new_off == 2_147_483_648i64
+    assert rem == u64_vec_to_c128([20u64])
+    assert folded == Count128.from_u64(10u64)
+
+    // 2. exp_zero_cutoff(1.0, scale >= 1024) returns Some(-1) instead of NaN -> None.
+    assert exp_zero_cutoff(1.0, 2048i32) == .Some(-1i64)
+    assert exp_zero_cutoff(1.0, 1024i32) == .Some(-1i64)
+
+    // 3. project_contribution clamps finer aggregate_scale and smaller thresholds.
+    let d_act = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(1000u64), ids.TimestampNs.zero(),
+        0i32, 10u64, .Some(20.0), 1u64, 4.0, 0i32, [4u64, 5u64], 0i32, []
+    ))?
+    let proj = ZeroFoldedExpBuckets.project_contribution(d_act, 0.0, 5i32, 0.0)
+    assert proj.scale() == 0i32
+    assert proj.zero_threshold() == 4.0
+    assert proj.zero_count() == Count128.from_u64(10u64)
+    assert proj.positive_counts().len == 0u64
+
+    // 4. reduce_scalar_view_buckets rejects non-scalar MetricTypes and filters points to window.
+    let pts = [
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(1_000_000_000u64), point_id: pt_id(1u64), value: .Double(1.0) }
+        ScalarPoint { timestamp: ids.TimestampNs.from_u64(3_600_000_000_000u64), point_id: pt_id(2u64), value: .Double(2.0) }
+    ]
+    provide { TimeZone.Utc } {
+        assert reduce_scalar_view_buckets(MetricType.Histogram { temporality: .Delta }, pts, .None, .None, 4i64, .None).is_none()
+        assert reduce_scalar_view_buckets(MetricType.Summary, pts, .None, .None, 4i64, .None).is_none()
+
+        // Narrow window containing only the first point (span_ns == 1): no grid explosion, null rate.
+        let .Some(narrow) = reduce_scalar_view_buckets(
+            MetricType.Sum { temporality: .Delta, is_monotonic: true }
+            pts
+            .Some(ids.TimestampNs.from_u64(1_000_000_000u64))
+            .Some(ids.TimestampNs.from_u64(1_000_000_000u64))
+            10i64
+            .None
+        ) else {
+            assert false
+            return
+        }
+        assert narrow.buckets.len() == 1u64
+        assert narrow.buckets[0u64].sample_count == 1u64
+        assert narrow.buckets[0u64].rate.is_none()
+        assert narrow.rate_stats.is_none()
+
+        // Extreme u64.MAX gap in cadence computation does not trap or wrap negative.
+        let extreme_cad = compute_series_cadence_ns([
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(0u64), point_id: pt_id(1u64), value: .Int(1i64) }
+            ScalarPoint { timestamp: ids.TimestampNs.from_u64(std.u64.MAX), point_id: pt_id(2u64), value: .Int(2i64) }
+        ])
+        assert extreme_cad == .Some(std.i64.MAX)
+    }
+}
+
+test "cumulative ExponentialHistogram widening zero_threshold avoids false reset and conserves mass" {
+    // 1. Widening zero_threshold (0.0 -> 2.0) with ZERO new observations folds (1, 2] into zero_count:
+    //    must produce count=0, zero_count=0, all buckets 0, and was_reset=false.
+    let s1 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(10_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        5u64
+        .Some(7.5)
+        0u64
+        0.0
+        0i32
+        [5u64]
+        0i32
+        []
+    )
+    let s2_zero_new = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(20_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        5u64
+        .Some(7.5)
+        5u64
+        2.0
+        0i32
+        []
+        0i32
+        []
+    )
+    let (ap1, ac1) = align_exp_pair(s1, s2_zero_new)?
+    let d_pair0 = diff_cumulative_pair(move ap1, move ac1)
+    assert !d_pair0.was_reset()
+    assert d_pair0.count() == Count128.zero()
+    assert d_pair0.zero_count() == Count128.zero()
+    assert approx_eq(d_pair0.sum() ?? -1.0, 0.0, 1e-12)
+    assert d_pair0.zero_threshold() == 2.0
+    for i in 0u64..d_pair0.positive_counts().len {
+        assert d_pair0.positive_counts()[i].is_zero()
+    }
+    for i in 0u64..d_pair0.negative_counts().len {
+        assert d_pair0.negative_counts()[i].is_zero()
+    }
+
+    let aligned_ser0 = align_cumulative_scales([s1, s2_zero_new])?
+    let diffs_ser0 = diff_cumulative(move aligned_ser0)
+    assert diffs_ser0.len() == 1u64
+    assert !diffs_ser0[0u64].was_reset()
+    assert diffs_ser0[0u64].count() == Count128.zero()
+    assert diffs_ser0[0u64].zero_count() == Count128.zero()
+    for i in 0u64..diffs_ser0[0u64].positive_counts().len {
+        assert diffs_ser0[0u64].positive_counts()[i].is_zero()
+    }
+
+    // 2. Widening zero_threshold (0.0 -> 2.0) WITH k=5 new observations (3 in (2, 4] and 2 in [-4, -2)):
+    //    both positive (1, 2] and negative [-2, -1) buckets fold into zero_count prior to subtraction.
+    let s1_both = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(10_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        9u64
+        .Some(2.0)
+        1u64
+        0.0
+        0i32
+        [5u64]
+        0i32
+        [3u64]
+    )
+    let s2_both_plus_5 = RawExpBuckets.new(
+        .Cumulative
+        ids.TimestampNs.from_u64(20_000_000_000u64)
+        ids.TimestampNs.from_u64(1_000_000_000u64)
+        0i32
+        14u64
+        .Some(5.0)
+        9u64
+        2.0
+        1i32
+        [3u64]
+        1i32
+        [2u64]
+    )
+    let (ap2, ac2) = align_exp_pair(s1_both, s2_both_plus_5)?
+    let d_pair5 = diff_cumulative_pair(move ap2, move ac2)
+    assert !d_pair5.was_reset()
+    assert d_pair5.count() == Count128.from_u64(5u64)
+    assert d_pair5.zero_count() == Count128.zero()
+    assert d_pair5.positive_offset() == 1i64
+    assert d_pair5.positive_counts() == [Count128.from_u64(3u64)]
+    assert d_pair5.negative_offset() == 1i64
+    assert d_pair5.negative_counts() == [Count128.from_u64(2u64)]
+    let folded5 = fold_zero_threshold(d_pair5)
+    assert folded5.total_bucket_mass() == Count128.from_u64(5u64)
+
+    // 3. Multi-scrape stream combining scale downscaling (scale 1 -> scale 0) AND widening zero_threshold (0.0 -> 2.0 -> 4.0).
+    let m0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.from_u64(1u64),
+        1i32, 6u64, .Some(12.0), 0u64, 0.0, 0i32, [2u64, 2u64, 2u64], 0i32, []
+    )
+    // At scale 0: bucket 0 = 4 (in (1, 2]), bucket 1 = 2 (in (2, 4]). Widen zero_threshold=2.0 -> zero_count=4, bucket 1=5 (+3 new).
+    let m1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.from_u64(1u64),
+        0i32, 9u64, .Some(21.0), 4u64, 2.0, 1i32, [5u64], 0i32, []
+    )
+    // Widen zero_threshold=4.0 -> zero_count=9, bucket 2=4 (+4 new in (4, 8]).
+    let m2 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(30u64), ids.TimestampNs.from_u64(1u64),
+        0i32, 13u64, .Some(45.0), 9u64, 4.0, 2i32, [4u64], 0i32, []
+    )
+    let m_aligned = align_cumulative_scales([m0, m1, m2])?
+    let m_diffs = diff_cumulative(move m_aligned)
+    assert m_diffs.len() == 2u64
+    assert !m_diffs[0u64].was_reset()
+    assert !m_diffs[1u64].was_reset()
+    assert m_diffs[0u64].count() == Count128.from_u64(3u64)
+    assert m_diffs[1u64].count() == Count128.from_u64(4u64)
+    let m_merged = fold_zero_threshold(sum_time_bucket(m_diffs.view_of())?)
+    assert m_merged.count() == Count128.from_u64(7u64)
+    assert m_merged.total_bucket_mass() == Count128.from_u64(7u64)
+    assert m_merged.zero_count() == Count128.from_u64(3u64)
+    assert m_merged.positive_offset() == 2i64
+    assert m_merged.positive_counts() == [Count128.from_u64(4u64)]
+}

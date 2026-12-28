@@ -1,0 +1,508 @@
+namespace duckdb_sys
+
+// DuckDB C API status and DUCKDB_TYPE enum constants matching duckdb.h.
+priv const DUCKDB_SUCCESS: i32 = 0
+
+priv const DUCKDB_TYPE_INVALID: u32 = 0
+priv const DUCKDB_TYPE_BOOLEAN: u32 = 1
+priv const DUCKDB_TYPE_TINYINT: u32 = 2
+priv const DUCKDB_TYPE_SMALLINT: u32 = 3
+priv const DUCKDB_TYPE_INTEGER: u32 = 4
+priv const DUCKDB_TYPE_BIGINT: u32 = 5
+priv const DUCKDB_TYPE_UTINYINT: u32 = 6
+priv const DUCKDB_TYPE_USMALLINT: u32 = 7
+priv const DUCKDB_TYPE_UINTEGER: u32 = 8
+priv const DUCKDB_TYPE_UBIGINT: u32 = 9
+priv const DUCKDB_TYPE_FLOAT: u32 = 10
+priv const DUCKDB_TYPE_DOUBLE: u32 = 11
+priv const DUCKDB_TYPE_TIMESTAMP: u32 = 12
+priv const DUCKDB_TYPE_DATE: u32 = 13
+priv const DUCKDB_TYPE_TIME: u32 = 14
+priv const DUCKDB_TYPE_HUGEINT: u32 = 16
+priv const DUCKDB_TYPE_VARCHAR: u32 = 17
+priv const DUCKDB_TYPE_BLOB: u32 = 18
+priv const DUCKDB_TYPE_DECIMAL: u32 = 19
+priv const DUCKDB_TYPE_TIMESTAMP_S: u32 = 20
+priv const DUCKDB_TYPE_TIMESTAMP_MS: u32 = 21
+priv const DUCKDB_TYPE_TIMESTAMP_NS: u32 = 22
+priv const DUCKDB_TYPE_LIST: u32 = 24
+priv const DUCKDB_TYPE_STRUCT: u32 = 25
+priv const DUCKDB_TYPE_UUID: u32 = 27
+priv const DUCKDB_TYPE_TIMESTAMP_TZ: u32 = 31
+priv const DUCKDB_TYPE_UHUGEINT: u32 = 32
+priv const DUCKDB_TYPE_VARIANT: u32 = 41
+priv const DUCKDB_TYPE_TIMESTAMP_TZ_NS: u32 = 42
+
+priv const DUCKDB_STATEMENT_TYPE_SELECT: u32 = 1
+priv const DUCKDB_STATEMENT_TYPE_EXPLAIN: u32 = 4
+
+priv const MAX_APPEND_LIST_ELEMS: u64 = 16_384u64
+
+// Opaque handle wrappers for DuckDB C API pointer handles (`typedef struct _duckdb_* *duckdb_*`).
+@repr(transparent) @derive(Copy)
+priv struct RawDb {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawConn {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawConfig {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawStmt {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawExtracted {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawAppender {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawChunk {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawVector {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawLogicalType {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawValue {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawErrorData {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawScalarFunc {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+priv struct RawFuncInfo {
+    priv raw: u64
+}
+
+priv fn raw_db_null() -> RawDb { RawDb { raw: 0u64 } }
+priv fn raw_db_is_null(h: RawDb) -> bool { h.raw == 0u64 }
+priv fn raw_conn_null() -> RawConn { RawConn { raw: 0u64 } }
+priv fn raw_conn_is_null(h: RawConn) -> bool { h.raw == 0u64 }
+priv fn raw_stmt_null() -> RawStmt { RawStmt { raw: 0u64 } }
+priv fn raw_stmt_is_null(h: RawStmt) -> bool { h.raw == 0u64 }
+priv fn raw_app_null() -> RawAppender { RawAppender { raw: 0u64 } }
+priv fn raw_app_is_null(h: RawAppender) -> bool { h.raw == 0u64 }
+priv fn raw_value_null() -> RawValue { RawValue { raw: 0u64 } }
+
+// C-ABI struct layouts matching duckdb.h.
+@repr(C) @derive(Copy)
+priv struct RawResult {
+    deprecated_column_count: u64
+    deprecated_row_count: u64
+    deprecated_rows_changed: u64
+    deprecated_columns: u64
+    deprecated_error_message: u64
+    internal_data: u64
+}
+
+priv fn raw_result_zeroed() -> RawResult {
+    RawResult {
+        deprecated_column_count: 0u64
+        deprecated_row_count: 0u64
+        deprecated_rows_changed: 0u64
+        deprecated_columns: 0u64
+        deprecated_error_message: 0u64
+        internal_data: 0u64
+    }
+}
+
+@repr(C) @derive(Copy)
+priv struct RawHugeInt {
+    lower: u64
+    upper: i64
+}
+
+@repr(C) @derive(Copy)
+priv struct RawListEntry {
+    offset: u64
+    length: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct TokenMatchIO {
+    matched: u64
+    rem: u64
+}
+
+priv fn keep<T>(_v: T) {}
+
+// Direct bindings to duckdb.h plus minimal C-shim helpers for static extension init,
+// by-value C struct helpers, and the streaming `sum_bucket_vectors` C aggregate.
+priv shareable extern service RawDuckDb {
+    // Minimal C shim glue
+    fn init_extensions() -> i32 = "duckdb_shim_init_extensions"
+    fn fetch_chunk(mut res: RawResult) -> Option<RawChunk> = "duckdb_shim_fetch_chunk"
+    fn copy_and_free_str(ptr: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "duckdb_shim_copy_and_free_str"
+    fn vec_read_i64(vec: RawVector, ty: u32, row: u64) -> i64 = "duckdb_shim_vec_read_i64"
+    fn vec_read_u64(vec: RawVector, ty: u32, row: u64) -> u64 = "duckdb_shim_vec_read_u64"
+    fn vec_read_f64(vec: RawVector, ty: u32, dec_scale: u8, dec_internal: u32, row: u64) -> f64 = "duckdb_shim_vec_read_f64"
+    fn vec_read_hugeint(vec: RawVector, ty: u32, dec_internal: u32, row: u64, mut out: RawHugeInt) = "duckdb_shim_vec_read_hugeint"
+    fn vec_read_list_entry(vec: RawVector, row: u64, mut out: RawListEntry) = "duckdb_shim_vec_read_list_entry"
+    fn vec_copy_string(vec: RawVector, row: u64, mut out: [u8]) -> u64 = "duckdb_shim_vec_copy_string"
+    fn string_len(vec_data: std.ffi.MutPtr<u8>, row: u64) -> u64 = "duckdb_shim_string_len"
+    fn string_eq_bytes(vec_data: std.ffi.MutPtr<u8>, row: u64, other: [u8]) -> bool = "duckdb_shim_string_eq_bytes"
+    fn string_copy(vec_data: std.ffi.MutPtr<u8>, row: u64, mut out: [u8]) -> u64 = "duckdb_shim_string_copy"
+    fn udf_row_str2(
+        info: RawFuncInfo
+        output: RawVector
+        v0_data: std.ffi.MutPtr<u8>
+        v1_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_row_str2"
+    fn udf_row_str3(
+        info: RawFuncInfo
+        output: RawVector
+        v0_data: std.ffi.MutPtr<u8>
+        v1_data: std.ffi.MutPtr<u8>
+        v2_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_row_str3"
+    fn udf_sort_info_row(
+        info: RawFuncInfo
+        output: RawVector
+        label_vec: RawVector
+        sig_vec: RawVector
+        kind_vec: RawVector
+        num_vec: RawVector
+        meta_data: std.ffi.MutPtr<u8>
+        val_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, RawVector, RawVector, RawVector, RawVector, RawVector, u64, [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_sort_info_row"
+    fn udf_token_match_text(
+        word_bytes: [u8]
+        word_ends: [u64]
+        all_word_mask: u64
+        wide: u8
+        mut io: TokenMatchIO
+        mut wide_hits: [u8]
+        fields_data: std.ffi.MutPtr<u8>
+        row: u64
+        cb: std.ffi.CFn<fn([u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8]) -> ()>
+    ) = "duckdb_shim_udf_token_match_text"
+    fn udf_token_match_variant(
+        info: RawFuncInfo
+        word_bytes: [u8]
+        word_ends: [u64]
+        all_word_mask: u64
+        wide: u8
+        mut io: TokenMatchIO
+        mut wide_hits: [u8]
+        meta_data: Option<std.ffi.MutPtr<u8>>
+        val_data: Option<std.ffi.MutPtr<u8>>
+        row: u64
+        cb: std.ffi.CFn<fn(RawFuncInfo, [u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8], [u8]) -> i32>
+    ) -> i32 = "duckdb_shim_udf_token_match_variant"
+    fn register_sum_bucket_vectors(conn: RawConn) -> i32 = "duckdb_shim_register_sum_bucket_vectors"
+
+    // Blood @c_fn callback addresses for the 6 vectorized DataChunk scalar UDFs & zero-copy row helpers
+    @c_symbol("duckdb_blood_udf_token_mask")
+    fn udf_token_mask_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_token_match_text_row")
+    fn udf_token_match_text_row_fn() -> std.ffi.CFn<fn([u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8]) -> ()>
+    @c_symbol("duckdb_blood_udf_token_match_variant_row")
+    fn udf_token_match_variant_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, [u8], [u64], u64, u8, mut TokenMatchIO, mut [u8], [u8], [u8]) -> i32>
+    @c_symbol("duckdb_blood_udf_go_float_text")
+    fn udf_go_float_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_native_text")
+    fn udf_native_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_native_text_row")
+    fn udf_native_text_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
+    @c_symbol("duckdb_blood_udf_native_object_field")
+    fn udf_native_object_field_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_native_object_field_row")
+    fn udf_native_object_field_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8], [u8]) -> i32>
+    @c_symbol("duckdb_blood_udf_home_value_text")
+    fn udf_home_value_text_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_home_value_text_row")
+    fn udf_home_value_text_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, u64, [u8], [u8]) -> i32>
+    @c_symbol("duckdb_blood_udf_metric_sort_info")
+    fn udf_metric_sort_info_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>
+    @c_symbol("duckdb_blood_udf_metric_sort_info_row")
+    fn udf_metric_sort_info_row_fn() -> std.ffi.CFn<fn(RawFuncInfo, RawVector, RawVector, RawVector, RawVector, RawVector, u64, [u8], [u8]) -> i32>
+
+    // Memory & error helpers
+    fn free(ptr: std.ffi.MutPtr<u8>) = "duckdb_free"
+    fn error_data_has_error(ed: RawErrorData) -> bool = "duckdb_error_data_has_error"
+    fn error_data_message(ed: RawErrorData) -> Option<std.ffi.CStr> = "duckdb_error_data_message"
+    fn destroy_error_data(mut ed: Option<RawErrorData>) = "duckdb_destroy_error_data"
+
+    // Database & connection lifecycle
+    fn open_ext(
+        path: Option<std.ffi.CStr>
+        mut out_db: Option<RawDb>
+        config: Option<RawConfig>
+        mut out_error: Option<std.ffi.MutPtr<u8>>
+    ) -> i32 = "duckdb_open_ext"
+    fn close(mut db: Option<RawDb>) = "duckdb_close"
+    fn connect(db: RawDb, mut out_conn: Option<RawConn>) -> i32 = "duckdb_connect"
+    fn disconnect(mut conn: Option<RawConn>) = "duckdb_disconnect"
+
+    // Query execution & result metadata
+    fn query(conn: RawConn, sql: std.ffi.CStr, mut out_res: RawResult) -> i32 = "duckdb_query"
+    fn destroy_result(mut res: RawResult) = "duckdb_destroy_result"
+    fn result_error(mut res: RawResult) -> Option<std.ffi.CStr> = "duckdb_result_error"
+    fn column_count(mut res: RawResult) -> u64 = "duckdb_column_count"
+    fn column_name(mut res: RawResult, col: u64) -> Option<std.ffi.CStr> = "duckdb_column_name"
+    fn column_type(mut res: RawResult, col: u64) -> u32 = "duckdb_column_type"
+    fn column_logical_type(mut res: RawResult, col: u64) -> Option<RawLogicalType> = "duckdb_column_logical_type"
+
+    // Statement extraction & type introspection (parse without executing)
+    fn extract_statements(
+        conn: RawConn
+        query: std.ffi.CStr
+        mut out_extracted: Option<RawExtracted>
+    ) -> u64 = "duckdb_extract_statements"
+    fn prepare_extracted_statement(
+        conn: RawConn
+        extracted: RawExtracted
+        index: u64
+        mut out_stmt: Option<RawStmt>
+    ) -> i32 = "duckdb_prepare_extracted_statement"
+    fn extract_statements_error(extracted: RawExtracted) -> Option<std.ffi.CStr> = "duckdb_extract_statements_error"
+    fn destroy_extracted(mut extracted: Option<RawExtracted>) = "duckdb_destroy_extracted"
+    fn prepared_statement_type(stmt: RawStmt) -> u32 = "duckdb_prepared_statement_type"
+    fn prepared_statement_column_count(stmt: RawStmt) -> u64 = "duckdb_prepared_statement_column_count"
+    fn prepared_statement_column_name(stmt: RawStmt, col_idx: u64) -> Option<std.ffi.MutPtr<u8>> = "duckdb_prepared_statement_column_name"
+    fn prepared_statement_column_type(stmt: RawStmt, col_idx: u64) -> u32 = "duckdb_prepared_statement_column_type"
+
+    // Data chunks & vectors
+    fn destroy_data_chunk(mut chunk: Option<RawChunk>) = "duckdb_destroy_data_chunk"
+    fn data_chunk_get_column_count(chunk: RawChunk) -> u64 = "duckdb_data_chunk_get_column_count"
+    fn data_chunk_get_size(chunk: RawChunk) -> u64 = "duckdb_data_chunk_get_size"
+    fn data_chunk_get_vector(chunk: RawChunk, col: u64) -> Option<RawVector> = "duckdb_data_chunk_get_vector"
+    fn vector_get_column_type(vec: RawVector) -> Option<RawLogicalType> = "duckdb_vector_get_column_type"
+    fn vector_get_data(vec: RawVector) -> Option<std.ffi.MutPtr<u8>> = "duckdb_vector_get_data"
+    fn vector_get_validity(vec: RawVector) -> Option<std.ffi.MutPtr<u64>> = "duckdb_vector_get_validity"
+    fn vector_ensure_validity_writable(vec: RawVector) = "duckdb_vector_ensure_validity_writable"
+    fn vector_assign_string_element_len(vec: RawVector, row: u64, @ptr data: [u8], len: u64) = "duckdb_vector_assign_string_element_len"
+    fn list_vector_get_child(vec: RawVector) -> Option<RawVector> = "duckdb_list_vector_get_child"
+    fn struct_vector_get_child(vec: RawVector, idx: u64) -> Option<RawVector> = "duckdb_struct_vector_get_child"
+    fn validity_row_is_valid(validity: std.ffi.MutPtr<u64>, row: u64) -> bool = "duckdb_validity_row_is_valid"
+    fn validity_set_row_invalid(validity: std.ffi.MutPtr<u64>, row: u64) = "duckdb_validity_set_row_invalid"
+    fn validity_set_row_valid(validity: std.ffi.MutPtr<u64>, row: u64) = "duckdb_validity_set_row_valid"
+
+    // Logical types & values
+    fn create_logical_type(ty: u32) -> Option<RawLogicalType> = "duckdb_create_logical_type"
+    fn create_list_type(elem: RawLogicalType) -> Option<RawLogicalType> = "duckdb_create_list_type"
+    fn create_struct_type(
+        @ptr member_types: [RawLogicalType]
+        @ptr member_names: [u64]
+        member_count: u64
+    ) -> Option<RawLogicalType> = "duckdb_create_struct_type"
+    fn get_type_id(lt: RawLogicalType) -> u32 = "duckdb_get_type_id"
+    fn struct_type_child_count(lt: RawLogicalType) -> u64 = "duckdb_struct_type_child_count"
+    fn struct_type_child_name(lt: RawLogicalType, index: u64) -> Option<std.ffi.MutPtr<u8>> = "duckdb_struct_type_child_name"
+    fn decimal_scale(lt: RawLogicalType) -> u8 = "duckdb_decimal_scale"
+    fn decimal_internal_type(lt: RawLogicalType) -> u32 = "duckdb_decimal_internal_type"
+    fn destroy_logical_type(mut lt: Option<RawLogicalType>) = "duckdb_destroy_logical_type"
+    fn create_uint64(val: u64) -> Option<RawValue> = "duckdb_create_uint64"
+    fn create_double(val: f64) -> Option<RawValue> = "duckdb_create_double"
+    fn create_list_value(elem_type: RawLogicalType, @ptr vals: [RawValue], count: u64) -> Option<RawValue> = "duckdb_create_list_value"
+    fn destroy_value(mut val: Option<RawValue>) = "duckdb_destroy_value"
+
+    // Prepared statements
+    fn prepare(conn: RawConn, sql: std.ffi.CStr, mut out_stmt: Option<RawStmt>) -> i32 = "duckdb_prepare"
+    fn destroy_prepare(mut stmt: Option<RawStmt>) = "duckdb_destroy_prepare"
+    fn prepare_error(stmt: RawStmt) -> Option<std.ffi.CStr> = "duckdb_prepare_error"
+    fn clear_bindings(stmt: RawStmt) -> i32 = "duckdb_clear_bindings"
+    fn bind_null(stmt: RawStmt, idx: u64) -> i32 = "duckdb_bind_null"
+    fn bind_boolean(stmt: RawStmt, idx: u64, val: bool) -> i32 = "duckdb_bind_boolean"
+    fn bind_uint8(stmt: RawStmt, idx: u64, val: u8) -> i32 = "duckdb_bind_uint8"
+    fn bind_int32(stmt: RawStmt, idx: u64, val: i32) -> i32 = "duckdb_bind_int32"
+    fn bind_uint32(stmt: RawStmt, idx: u64, val: u32) -> i32 = "duckdb_bind_uint32"
+    fn bind_int64(stmt: RawStmt, idx: u64, val: i64) -> i32 = "duckdb_bind_int64"
+    fn bind_uint64(stmt: RawStmt, idx: u64, val: u64) -> i32 = "duckdb_bind_uint64"
+    fn bind_double(stmt: RawStmt, idx: u64, val: f64) -> i32 = "duckdb_bind_double"
+    fn bind_varchar_length(stmt: RawStmt, idx: u64, @ptr data: [u8], len: u64) -> i32 = "duckdb_bind_varchar_length"
+    fn bind_blob(stmt: RawStmt, idx: u64, @ptr data: [u8], len: u64) -> i32 = "duckdb_bind_blob"
+    fn execute_prepared(stmt: RawStmt, mut out_res: RawResult) -> i32 = "duckdb_execute_prepared"
+
+    // Appenders
+    fn appender_create(
+        conn: RawConn
+        schema: Option<std.ffi.CStr>
+        table: std.ffi.CStr
+        mut out_app: Option<RawAppender>
+    ) -> i32 = "duckdb_appender_create"
+    fn appender_create_ext(
+        conn: RawConn
+        catalog: Option<std.ffi.CStr>
+        schema: Option<std.ffi.CStr>
+        table: std.ffi.CStr
+        mut out_app: Option<RawAppender>
+    ) -> i32 = "duckdb_appender_create_ext"
+    fn appender_create_query(
+        conn: RawConn
+        query: std.ffi.CStr
+        col_count: u64
+        @ptr types: Option<[RawLogicalType]>
+        table_name: Option<std.ffi.CStr>
+        @ptr col_names: Option<[u64]>
+        mut out_app: Option<RawAppender>
+    ) -> i32 = "duckdb_appender_create_query"
+    fn appender_error_data(app: RawAppender) -> Option<RawErrorData> = "duckdb_appender_error_data"
+    fn appender_begin_row(app: RawAppender) -> i32 = "duckdb_appender_begin_row"
+    fn appender_end_row(app: RawAppender) -> i32 = "duckdb_appender_end_row"
+    fn append_null(app: RawAppender) -> i32 = "duckdb_append_null"
+    fn append_bool(app: RawAppender, val: bool) -> i32 = "duckdb_append_bool"
+    fn append_uint8(app: RawAppender, val: u8) -> i32 = "duckdb_append_uint8"
+    fn append_int32(app: RawAppender, val: i32) -> i32 = "duckdb_append_int32"
+    fn append_uint32(app: RawAppender, val: u32) -> i32 = "duckdb_append_uint32"
+    fn append_int64(app: RawAppender, val: i64) -> i32 = "duckdb_append_int64"
+    fn append_uint64(app: RawAppender, val: u64) -> i32 = "duckdb_append_uint64"
+    fn append_double(app: RawAppender, val: f64) -> i32 = "duckdb_append_double"
+    fn append_varchar_length(app: RawAppender, @ptr data: [u8], len: u64) -> i32 = "duckdb_append_varchar_length"
+    fn append_blob(app: RawAppender, @ptr data: [u8], len: u64) -> i32 = "duckdb_append_blob"
+    fn append_value(app: RawAppender, val: RawValue) -> i32 = "duckdb_append_value"
+    fn appender_flush(app: RawAppender) -> i32 = "duckdb_appender_flush"
+    fn appender_close(app: RawAppender) -> i32 = "duckdb_appender_close"
+    fn appender_destroy(mut app: Option<RawAppender>) -> i32 = "duckdb_appender_destroy"
+
+    // Scalar UDF registration & error reporting
+    fn create_scalar_function() -> Option<RawScalarFunc> = "duckdb_create_scalar_function"
+    fn destroy_scalar_function(mut sf: Option<RawScalarFunc>) = "duckdb_destroy_scalar_function"
+    fn scalar_function_set_name(sf: RawScalarFunc, name: std.ffi.CStr) = "duckdb_scalar_function_set_name"
+    fn scalar_function_add_parameter(sf: RawScalarFunc, lt: RawLogicalType) = "duckdb_scalar_function_add_parameter"
+    fn scalar_function_set_varargs(sf: RawScalarFunc, lt: RawLogicalType) = "duckdb_scalar_function_set_varargs"
+    fn scalar_function_set_return_type(sf: RawScalarFunc, lt: RawLogicalType) = "duckdb_scalar_function_set_return_type"
+    fn scalar_function_set_special_handling(sf: RawScalarFunc) = "duckdb_scalar_function_set_special_handling"
+    fn scalar_function_set_function(sf: RawScalarFunc, cb: std.ffi.CFn<fn(RawFuncInfo, RawChunk, RawVector) -> ()>) = "duckdb_scalar_function_set_function"
+    fn register_scalar_function(conn: RawConn, sf: RawScalarFunc) -> i32 = "duckdb_register_scalar_function"
+    fn scalar_function_set_error(info: RawFuncInfo, err: std.ffi.CStr) = "duckdb_scalar_function_set_error"
+}
+
+// --- Low-level safe vector/pointer helpers ---
+
+priv fn cstr_to_owned_or(c: Option<std.ffi.CStr>, fallback: str) -> str {
+    match c {
+        .Some(cs) => cs.to_str() catch { std.Malformed { .. } => fallback.clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn destroy_lt(lt: RawLogicalType) needs { RawDuckDb } {
+    let opt: Option<RawLogicalType> = .Some(lt)
+    RawDuckDb.destroy_logical_type(mut opt)
+}
+
+priv fn destroy_val(v: RawValue) needs { RawDuckDb } {
+    let opt: Option<RawValue> = .Some(v)
+    RawDuckDb.destroy_value(mut opt)
+}
+
+priv fn destroy_chunk(ch: RawChunk) needs { RawDuckDb } {
+    let opt: Option<RawChunk> = .Some(ch)
+    RawDuckDb.destroy_data_chunk(mut opt)
+}
+
+priv fn destroy_sf(sf: RawScalarFunc) needs { RawDuckDb } {
+    let opt: Option<RawScalarFunc> = .Some(sf)
+    RawDuckDb.destroy_scalar_function(mut opt)
+}
+
+priv fn take_duckdb_err_opt(p_opt: Option<std.ffi.MutPtr<u8>>, fallback: str) -> str needs { RawDuckDb } {
+    let .Some(p) = p_opt else {
+        return fallback.clone()
+    }
+    if p.is_null() {
+        return fallback.clone()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let needed: u64 = RawDuckDb.copy_and_free_str(p, mut buf.items.slice_mut(0u64, 512u64))
+    if needed == 0u64 {
+        return fallback.clone()
+    }
+    let take: u64 = if needed < 512u64 { needed } else { 512u64 }
+    std.text.from_utf8_slice(buf.view_of()[0..take]) catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+priv fn read_vec_bytes(vec: RawVector, row: u64) -> Vec<u8> needs { RawDuckDb } {
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let needed: u64 = RawDuckDb.vec_copy_string(vec, row, mut buf.items.slice_mut(0u64, 256u64))
+    if needed == 0u64 {
+        return []
+    }
+    if needed <= 256u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(needed)
+        out.push_bytes(buf.view_of()[0..needed])
+        return out
+    }
+    let full: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+    let got: u64 = RawDuckDb.vec_copy_string(vec, row, mut full.items.slice_mut(0u64, needed))
+    let take: u64 = if got < needed { got } else { needed }
+    if take == needed {
+        return full
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(take)
+    out.push_bytes(full.view_of()[0..take])
+    out
+}
+
+priv fn vec_row_valid(vec: RawVector, row: u64) -> bool needs { RawDuckDb } {
+    match RawDuckDb.vector_get_validity(vec) {
+        .None => true
+        .Some(mask) => RawDuckDb.validity_row_is_valid(mask, row)
+    }
+}
+
+priv fn vec_set_row_invalid(vec: RawVector, row: u64) needs { RawDuckDb } {
+    RawDuckDb.vector_ensure_validity_writable(vec)
+    if RawDuckDb.vector_get_validity(vec) is .Some(mask) {
+        RawDuckDb.validity_set_row_invalid(mask, row)
+    }
+}
+
+priv fn vec_set_row_valid(vec: RawVector, row: u64) needs { RawDuckDb } {
+    if RawDuckDb.vector_get_validity(vec) is .Some(mask) {
+        RawDuckDb.validity_set_row_valid(mask, row)
+    }
+}
+
+priv fn assign_vec_bytes(vec: RawVector, row: u64, bytes: [u8]) needs { RawDuckDb } {
+    if bytes.len == 0 {
+        let dummy: [u8; 1] = [0u8]
+        RawDuckDb.vector_assign_string_element_len(vec, row, dummy, 0u64)
+    } else {
+        RawDuckDb.vector_assign_string_element_len(vec, row, bytes, bytes.len)
+    }
+}
+
+priv fn assign_vec_str(vec: RawVector, row: u64, s: str) needs { RawDuckDb } {
+    let bytes: [u8] = s
+    assign_vec_bytes(vec, row, bytes)
+}

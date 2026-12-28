@@ -1,0 +1,619 @@
+namespace mcp_server
+
+priv fn build_rich_fixture(
+    seq: session.EpochSequence
+) -> (query.FixtureData, ids.TraceId, ids.SpanId, ids.EntityUuid, ids.EntityUuid) fails { ids.InvalidTraceId, ids.InvalidSpanId } {
+    let ep = seq.epoch()
+    let gen = seq.commit_gen()
+    let tid = ids.TraceId.from_hex("0102030405060708090a0b0c0d0e0f10")?
+    let root_sid = ids.SpanId.from_hex("1111111111111111")?
+    let child_sid = ids.SpanId.from_hex("2222222222222222")?
+    let log_id = ids.EntityUuid.from_parts(0x1111_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let eval_run_id = ids.EntityUuid.from_parts(0xaaaa_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let metric_id = ids.EntityUuid.from_parts(0x2222_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let series_id = ids.EntityUuid.from_parts(0x3333_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+
+    let data = query.FixtureData.empty(ep, gen)
+    data.discover.counts = query.SignalCounts {
+        traces: 1u64
+        spans: 2u64
+        logs: 1u64
+        metrics: 1u64
+        metric_series: 1u64
+        metric_points: 2u64
+        eval_runs: 1u64
+        eval_cases: 1u64
+        eval_steps: 1u64
+    }
+    data.discover.services.push(query.ServiceSummary {
+        name: "gateway"
+        span_count: 2u64
+        error_span_count: 1u64
+        log_count: 1u64
+        metric_count: 1u64
+    })
+
+    data.traces.push(query.TraceSummary {
+        trace_id: tid
+        root_service: "gateway"
+        root_span_name: "GET /checkout"
+        start_time: ids.TimestampNs.from_u64(1_700_000_000_000_000_001u64)
+        end_time: ids.TimestampNs.from_u64(1_700_000_000_100_000_001u64)
+        duration_ns: 100_000_000u64
+        span_count: 2u64
+        error_count: 1u64
+        error_services: ["payments-db"]
+    })
+
+    let root_iv = signals.SpanInterval.new(
+        ids.TimestampNs.from_u64(1_700_000_000_000_000_001u64)
+        ids.TimestampNs.from_u64(1_700_000_000_100_000_001u64)
+    )
+    let child_iv = signals.SpanInterval.new(
+        ids.TimestampNs.from_u64(1_700_000_000_020_000_001u64)
+        ids.TimestampNs.from_u64(1_700_000_000_080_000_001u64)
+    )
+    data.trace_details.push(query.TraceDetail {
+        epoch: ep.clone()
+        commit_gen: gen
+        trace_id: tid
+        focused_span_id: .None
+        trace_start: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_001u64))
+        trace_end: .Some(ids.TimestampNs.from_u64(1_700_000_000_100_000_001u64))
+        total_spans: 2u64
+        error_count: 1u64
+        error_indices: [1u32]
+        salvaged_count: 0u64
+        cycle_cut_count: 0u64
+        spans: [
+            query.TraceSpanNode {
+                span_id: root_sid
+                parent_link: .Root
+                depth: 0u32
+                salvaged: false
+                name: "GET /checkout"
+                service_name: "gateway"
+                kind: 2i32
+                interval: root_iv
+                self_duration_ns: 40_000_000u64
+                status: .Ok
+                flags: 1u32
+                trace_state: ""
+                attributes: query.VariantBlob.empty()
+                resource_attributes: query.VariantBlob.empty()
+                scope_name: "gw"
+                scope_version: "1.0"
+                events: []
+                links: []
+            }
+            query.TraceSpanNode {
+                span_id: child_sid
+                parent_span_id: .Some(root_sid)
+                parent_link: .Attached { parent_ix: 0u32 }
+                depth: 1u32
+                salvaged: false
+                name: "SELECT \"orders\"\n\\err"
+                service_name: "payments-db"
+                kind: 3i32
+                interval: child_iv
+                self_duration_ns: 60_000_000u64
+                status: .Error { message: "timeout\tline2" }
+                flags: 1u32
+                trace_state: ""
+                attributes: query.VariantBlob.empty()
+                resource_attributes: query.VariantBlob.empty()
+                scope_name: ""
+                scope_version: ""
+                events: []
+                links: []
+            }
+        ]
+        linked_logs: []
+        truncated: false
+    })
+
+    data.logs.push(query.LogSummary {
+        log_id: log_id
+        timestamp: ids.TimestampNs.from_u64(1_700_000_000_075_000_007u64)
+        observed_timestamp: ids.TimestampNs.from_u64(1_700_000_000_075_000_007u64)
+        severity: .Error { sub: 0u8 }
+        severity_text: "ERROR"
+        service_name: "payments-db"
+        event_name: "db.timeout"
+        span_link: .Some(signals.SpanLink.with_span(tid, child_sid))
+        body: query.VariantBlob.empty()
+        attributes: query.VariantBlob.empty()
+    })
+    data.severity_histogram = query.SeverityHistogram { error: 1u64 }
+    data.log_details.push(query.LogDetail {
+        epoch: ep.clone()
+        commit_gen: gen
+        log_id: log_id
+        timestamp: ids.TimestampNs.from_u64(1_700_000_000_075_000_007u64)
+        observed_timestamp: ids.TimestampNs.from_u64(1_700_000_000_075_000_007u64)
+        severity: .Error { sub: 0u8 }
+        severity_text: "ERROR"
+        service_name: "payments-db"
+        event_name: "db.timeout"
+        flags: 0u32
+        dropped_attributes_count: 0u32
+        span_link: .Some(signals.SpanLink.with_span(tid, child_sid))
+        body: query.VariantBlob.empty()
+        attributes: query.VariantBlob.empty()
+        resource_attributes: query.VariantBlob.empty()
+        scope_name: "db.logger"
+        scope_version: "1.0"
+        scope_attributes: query.VariantBlob.empty()
+    })
+
+    data.metrics.push(query.MetricSummary {
+        metric_id: metric_id
+        name: "http.latency"
+        description: "request latency"
+        unit: "ms"
+        service_name: "gateway"
+        metric_type_raw: "Histogram"
+        temporality_code: 1i32
+        is_monotonic: false
+        series_count: 1u64
+        datapoint_count: 2u64
+        first_seen: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+        last_seen: .Some(ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64))
+    })
+    data.metric_details.push(query.MetricDetail {
+        epoch: ep.clone()
+        commit_gen: gen
+        name: "http.latency"
+        description: "request latency"
+        unit: "ms"
+        metric_type_raw: "Histogram"
+        temporality_code: 1i32
+        is_monotonic: false
+        mode: .Summary
+        series: [
+            query.MetricSeriesSummary {
+                series_id: series_id
+                metric_id: metric_id
+                service_name: "gateway"
+                attribute_key: "route=/checkout"
+                attributes: query.VariantBlob.empty()
+                datapoint_count: 2u64
+                latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64))
+                latest_scalar: .None
+                scalar_view: .None
+                gauge_buckets: []
+                histogram_count: .Some(metrics_math.Count128.from_u64(10u64))
+                histogram_sum: .Some(250.0)
+                histogram_extents: .Some(metrics_math.HistogramExtents { min: 10.0, max: 100.0 })
+                quantiles: [
+                    query.MetricQuantile { q: 0.5, value: .Some(34.0) }
+                    query.MetricQuantile { q: 0.99, value: .Some(95.0) }
+                ]
+                density_cells: []
+                reset_count: 0u64
+            }
+        ]
+        datapoints: []
+        truncated: false
+    })
+
+    let eval_run = query.EvalRunSummary {
+        run_id: eval_run_id
+        evaluation: "swe-bench"
+        name: "run-alpha"
+        source: "pytest"
+        model: "gemini-3"
+        agent: "blood-agent"
+        prompt_variant: "v1"
+        observed_timestamp: ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+        duration_ns: .Some(5_000_000_000u64)
+        total_tokens: .Some(1200u64)
+        cost: .Some(0.05)
+        cost_currency: "USD"
+        case_count: 1u64
+        passed_count: 1u64
+        failed_count: 0u64
+        avg_score: .Some(1.0)
+    }
+    data.eval_runs.push(eval_run.clone())
+    data.eval_details.push(query.EvalDetail {
+        epoch: ep.clone()
+        commit_gen: gen
+        runs: [eval_run]
+        items: []
+        steps: []
+        truncated: false
+    })
+
+    // Include exact 64-bit > 2^53, negative 64-bit, exact 128-bit max/min, NaN, and tricky UTF-8/control chars!
+    data.sql_result = query.SqlQueryResult {
+        epoch: ep
+        commit_gen: gen
+        columns: [
+            query.SqlColumn { name: "big_i64", type_name: "BIGINT" }
+            query.SqlColumn { name: "neg_i64", type_name: "BIGINT" }
+            query.SqlColumn { name: "max_u128", type_name: "UHUGEINT" }
+            query.SqlColumn { name: "min_i128", type_name: "HUGEINT" }
+            query.SqlColumn { name: "nan_col", type_name: "DOUBLE" }
+            query.SqlColumn { name: "tricky_txt", type_name: "VARCHAR" }
+        ]
+        rows: [
+            [
+                query.Cell.Int64(9_007_199_254_740_993i64)
+                query.Cell.Int64(-9_007_199_254_740_993i64)
+                query.Cell.UInt128 { hi: std.u64.MAX, lo: std.u64.MAX }
+                query.Cell.Int128 { hi: std.i64.MIN, lo: 0u64 }
+                query.Cell.Float64(0.0 / 0.0)
+                query.Cell.Text("quote:\" slash:\\ nl:\n tab:\t ctrl:\u{0007} utf8:こんにちは")
+            ]
+        ]
+        truncated: false
+    }
+
+    (move data, tid, root_sid, log_id, eval_run_id)
+}
+
+priv fn make_test_http_request(
+    method: str
+    path: str
+    headers_raw: str
+    body: str
+) -> http.Request fails { http.Rejected } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("${method} ${path} HTTP/1.1\r\nHost: localhost\r\n${headers_raw}Content-Length: ${body.len()}\r\n\r\n")
+    let head_end = raw.len()
+    raw.push_str(body)
+    let head = http.parse_head(raw.view_of(), head_end)?
+    let wire = http.WireRequest {
+        head: move head
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() }
+    }
+    http.Request.from_wire(wire, move raw)
+}
+
+test "MCP JSON-RPC 2.0 lifecycle, all 10 tools, exact 64/128-bit precision, and RFC 8259 escaping" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, tid, _rsid, log_id, eval_run_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {}))
+    let state_ref = std.sync.Shared.share(state)
+
+    let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live } {
+        try {
+            // 1. initialize allocates HTTP Mcp-Session-Id
+            let init_out = dispatch_jsonrpc(state_ref, .None, true, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+            assert !init_out.is_notification
+            let sid = init_out.session_id ?? ""
+            assert sid.starts_with("mcp_")
+            let init_doc = std.json.Doc.parse(init_out.response_json ?? "")?
+            assert init_doc.root().get("result").get()?.get("protocolVersion").get()?.as_str() == .Some(PROTOCOL_VERSION)
+
+            // 2. notifications/initialized produces no body
+            let notif_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            assert notif_out.is_notification
+            assert notif_out.response_json.is_none()
+
+            // 3. ping
+            let ping_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+            let ping_doc = std.json.Doc.parse(ping_out.response_json ?? "")?
+            assert ping_doc.root().get("id").get()?.as_str() == .Some("p1")
+
+            // 4. tools/list lists all 11 read-only tools
+            let list_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+            let list_doc = std.json.Doc.parse(list_out.response_json ?? "")?
+            let tools_arr = list_doc.root().get("result").get()?.get("tools").get()?
+            assert tools_arr.len() == 11u64
+
+            // 5. Exercise all 10 observability tools and verify every output parses as valid JSON!
+            let calls: [str] = [
+                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"discover_telemetry\",\"arguments\":{\"kind\":\"overview\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_traces\",\"arguments\":{\"serviceName\":\"gateway\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"get_trace\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"search_logs\",\"arguments\":{\"serviceName\":\"payments-db\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"get_log\",\"arguments\":{\"logRef\":\"${log_id.to_uuid()}\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"search_metrics\",\"arguments\":{\"serviceName\":\"gateway\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"get_metric\",\"arguments\":{\"name\":\"http.latency\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"search_evals\",\"arguments\":{\"kind\":\"runs\"}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"get_eval\",\"arguments\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"]}}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"query_telemetry\",\"arguments\":{\"sql\":\"select 1\"}}}"
+            ]
+            for i in 0u64..calls.len {
+                let out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, calls[i])
+                let raw = out.response_json ?? ""
+                let parsed = std.json.Doc.parse(raw)?
+                let result_node = parsed.root().get("result").get()?
+                assert result_node.get("isError").is_none()
+                assert result_node.get("structuredContent").is_some()
+            }
+
+            // 6. Verify exact 64-bit, 128-bit, NaN, and UTF-8/control-char escaping on query_telemetry!
+            let q_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, calls[9u64])
+            let q_raw = q_out.response_json ?? ""
+            assert q_raw.contains("\"9007199254740993\"")
+            assert q_raw.contains("\"-9007199254740993\"")
+            assert q_raw.contains("\"340282366920938463463374607431768211455\"")
+            assert q_raw.contains("\"-170141183460469231731687303715884105728\"")
+            assert q_raw.contains("\\u0007")
+            assert q_raw.contains("こんにちは")
+
+            // 7. Verify exact nanosecond timestamp formatting on get_trace (no float64 rounding!)
+            let t_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, calls[2u64])
+            let t_raw = t_out.response_json ?? ""
+            assert t_raw.contains("\"1700000000000000001\"")
+            assert t_raw.contains(tid.to_hex())
+
+            // 8. Parse error (-32700) & unknown method (-32601)
+            let bad_json = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, "{not-json")
+            let bad_doc = std.json.Doc.parse(bad_json.response_json ?? "")?
+            assert bad_doc.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32700i64)
+
+            let unk_out = dispatch_jsonrpc(state_ref, .Some(sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"no/such\"}")
+            let unk_doc = std.json.Doc.parse(unk_out.response_json ?? "")?
+            assert unk_doc.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32601i64)
+        }
+    }
+
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move f_ref)
+    std.sync.Shared.release_mutex(move f_shared)
+    assert res.is_some()
+}
+
+test "MCP EpochCache invalidates handles on DB switch and prepends 1-line switch notice exactly once" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    // Use tight max_response_bytes (128 bytes) to also exercise automatic spill-to-cache!
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {
+        max_sessions: 4u64
+        max_response_bytes: 128u64
+        max_cache_items: 8u64
+        max_cache_bytes: 65_536u64
+    }))
+    let state_ref = std.sync.Shared.share(state)
+
+    let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live } {
+        try {
+            let init_out = dispatch_jsonrpc(state_ref, .None, true, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+            let sid = init_out.session_id.get()?
+
+            // Call get_trace in Epoch 1 -> exceeds 128-byte cap, spills into EpochCache!
+            let spill_out = dispatch_jsonrpc(
+                state_ref
+                .Some(sid.clone())
+                true
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_trace\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\"}}}"
+            )
+            let spill_doc = std.json.Doc.parse(spill_out.response_json ?? "")?
+            let handle_ep1 = spill_doc.root().get("result").get()?.get("_meta").get()?.get("cachedFrameHandle").get()?.as_str().get()?
+            assert handle_ep1.starts_with("ep1_g0_")
+
+            // Fetch handle inside Epoch 1 -> HIT!
+            let hit_out = dispatch_jsonrpc(
+                state_ref
+                .Some(sid.clone())
+                true
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cached_frame\",\"arguments\":{\"handle\":\"${handle_ep1}\"}}}"
+            )
+            let hit_doc = std.json.Doc.parse(hit_out.response_json ?? "")?
+            let hit_res = hit_doc.root().get("result").get()?
+            assert hit_res.get("isError").is_none()
+            let hit_txt = hit_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str().get()?
+            assert hit_txt.contains(tid.to_hex())
+            assert !hit_txt.contains("Note: active database switched")
+
+            // Switch active database: Epoch(1, "default.duckdb") -> Epoch(2, "staging.duckdb")!
+            let ep2 = seq.advance_db("staging.duckdb")
+            let gen2 = seq.commit_gen()
+            std.sync.Shared.with_mutex(f_shared) { mut f =>
+                f.snapshot.epoch = ep2.clone()
+                f.snapshot.commit_gen = gen2
+            }
+
+            // Attempt to fetch Epoch 1's handle after DB switch -> MUST FAIL with "stale session epoch" AND prepend 1-line switch notice!
+            let stale_out = dispatch_jsonrpc(
+                state_ref
+                .Some(sid.clone())
+                true
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cached_frame\",\"arguments\":{\"handle\":\"${handle_ep1}\"}}}"
+            )
+            let stale_doc = std.json.Doc.parse(stale_out.response_json ?? "")?
+            let stale_res = stale_doc.root().get("result").get()?
+            assert stale_res.get("isError").get()?.as_bool() == .Some(true)
+            let stale_txt = stale_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str().get()?
+            assert stale_txt.starts_with("Note: active database switched to staging.duckdb (epoch 2).\n")
+            assert stale_txt.contains("stale session epoch")
+
+            // Next call in Epoch 2 MUST NOT duplicate the switch notice!
+            let next_out = dispatch_jsonrpc(
+                state_ref
+                .Some(sid.clone())
+                true
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"discover_telemetry\",\"arguments\":{}}}"
+            )
+            let next_doc = std.json.Doc.parse(next_out.response_json ?? "")?
+            let next_res = next_doc.root().get("result").get()?
+            let next_txt = next_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str().get()?
+            assert !next_txt.contains("Note: active database switched")
+            let handle_ep2 = next_res.get("_meta").get()?.get("cachedFrameHandle").get()?.as_str().get()?
+            assert handle_ep2.starts_with("ep2_g0_")
+
+            // Bumping CommitGen invalidates Epoch 2's handle with stale generation error!
+            let gen2_next = seq.advance_commit()
+            std.sync.Shared.with_mutex(f_shared) { mut f =>
+                f.snapshot.commit_gen = gen2_next
+            }
+            let gen_stale = dispatch_jsonrpc(
+                state_ref
+                .Some(sid.clone())
+                true
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cached_frame\",\"arguments\":{\"handle\":\"${handle_ep2}\"}}}"
+            )
+            let gen_doc = std.json.Doc.parse(gen_stale.response_json ?? "")?
+            let gen_res = gen_doc.root().get("result").get()?
+            assert gen_res.get("isError").get()?.as_bool() == .Some(true)
+            let gen_txt = gen_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str().get()?
+            assert gen_txt.contains("stale session cache generation")
+        }
+    }
+
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move f_ref)
+    std.sync.Shared.release_mutex(move f_shared)
+    assert res.is_some()
+}
+
+test "McpEndpointLive enforces HTTP content-type, DELETE /mcp, and bounded session eviction" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_sessions: 2u64 }))
+    let state_ref = std.sync.Shared.share(state)
+
+    let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live, McpEndpointLive(state_ref) } {
+        try {
+            assert receiver_otlp_http.McpEndpoint.enabled()
+
+            // Unsupported Content-Type -> 415
+            let req_415 = make_test_http_request("POST", "/mcp", "Content-Type: text/plain\r\n", "plain")?
+            let resp_415 = receiver_otlp_http.McpEndpoint.handle(req_415)
+            assert resp_415.status == 415u16
+
+            // Create 3 sessions against max_sessions = 2 -> bounded at 2
+            let sids: Vec<str> = []
+            for _i in 0u64..3u64 {
+                let req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+                )?
+                let resp = receiver_otlp_http.McpEndpoint.handle(req)
+                assert resp.status == 200u16
+                sids.push(resp.header("Mcp-Session-Id").get()?)
+            }
+            let count = std.sync.Shared.with_mutex(state) { mut st => st.session_count() }
+            assert count == 2u64
+
+            // DELETE active session -> 204; second DELETE -> 404
+            let del_req = make_test_http_request("DELETE", "/mcp", "Mcp-Session-Id: ${sids[2u64]}\r\n", "")?
+            let del_resp = receiver_otlp_http.McpEndpoint.handle(del_req)
+            assert del_resp.status == 204u16
+
+            let del_again = make_test_http_request("DELETE", "/mcp", "Mcp-Session-Id: ${sids[2u64]}\r\n", "")?
+            let del_resp2 = receiver_otlp_http.McpEndpoint.handle(del_again)
+            assert del_resp2.status == 404u16
+
+            // Regression (Findings #2, #7, #10):
+            // 1. Case-insensitive Content-Type with charset accepted; prefix-spoofed media type rejected with 415.
+            let ct_ok = make_test_http_request("POST", "/mcp", "Content-Type: Application/Json; charset=utf-8\r\nMcp-Session-Id: ${sids[1u64]}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(ct_ok).status == 200u16
+            let ct_bad = make_test_http_request("POST", "/mcp", "Content-Type: application/json-evil\r\n", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(ct_bad).status == 415u16
+
+            // 2. HTTP /mcp rejects missing Mcp-Session-Id (400), spoofed "stdio" (404), evicted (404), and deleted (404).
+            let no_sid = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(no_sid).status == 400u16
+            let stdio_spoof = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: stdio\r\n", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(stdio_spoof).status == 404u16
+            let evicted_sid = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: ${sids[0u64]}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(evicted_sid).status == 404u16
+            let deleted_sid = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: ${sids[2u64]}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}")?
+            assert receiver_otlp_http.McpEndpoint.handle(deleted_sid).status == 404u16
+
+            // 3. Invalid JSON-RPC id (object/array/bool) rejected with 400 / -32600 and null id.
+            let bad_id = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: ${sids[1u64]}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"ping\"}")?
+            let bad_id_resp = receiver_otlp_http.McpEndpoint.handle(bad_id)
+            assert bad_id_resp.status == 400u16
+        }
+    }
+
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move f_ref)
+    std.sync.Shared.release_mutex(move f_shared)
+    assert res.is_some()
+}
+
+test "Regression (Finding #1 & #8): late older-epoch response never regresses EpochCache or duplicates notice, and focused span keeps parentSpanId" {
+    let seq = session.EpochSequence.new("db1.duckdb")
+    let ep1 = seq.epoch()
+    let gen1 = seq.commit_gen()
+    let ep2 = seq.advance_db("db2.duckdb")
+    let gen2 = seq.commit_gen()
+
+    // 1. EpochCache high-water guard: late invalidation from Epoch(1) never wipes Epoch(2)'s cached frame!
+    let cache = FrameCache.new(8u64, 65_536u64)
+    let tok2 = match cache.put(ep2, gen2, "epoch2-payload") {
+        .Ok(t) => t
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    cache.invalidate_for_epoch(ep1, gen1)
+    assert cache.get_by_token(tok2, ep2, gen2) == FrameLookup.Hit { payload: "epoch2-payload" }
+
+    // 2. observe_epoch_transition never regresses last_seen_epoch from Epoch(2) back to Epoch(1).
+    let slot = new_session_slot("s1", ServerConfig {})
+    assert observe_epoch_transition(mut slot, ep1, gen1).is_none()
+    let n2 = observe_epoch_transition(mut slot, ep2, gen2)
+    assert n2 == .Some("Note: active database switched to db2.duckdb (epoch 2).")
+    assert observe_epoch_transition(mut slot, ep1, gen1).is_none()
+    assert observe_epoch_transition(mut slot, ep2, gen2).is_none()
+
+    // 3. Focused single-span TraceDetail emits parent's SpanId, NEVER child's own SpanId!
+    let tid = ids.TraceId.from_hex("0102030405060708090a0b0c0d0e0f10")?
+    let root_sid = ids.SpanId.from_hex("1111111111111111")?
+    let child_sid = ids.SpanId.from_hex("2222222222222222")?
+    let iv = signals.SpanInterval.new(
+        ids.TimestampNs.from_u64(1_700_000_000_020_000_000u64)
+        ids.TimestampNs.from_u64(1_700_000_000_080_000_000u64)
+    )
+    let focused = query.TraceDetail {
+        epoch: ep2
+        commit_gen: gen2
+        trace_id: tid
+        focused_span_id: .Some(child_sid)
+        trace_start: .Some(iv.start())
+        trace_end: .Some(iv.end())
+        total_spans: 2u64
+        error_count: 0u64
+        error_indices: []
+        salvaged_count: 0u64
+        cycle_cut_count: 0u64
+        spans: [
+            query.TraceSpanNode {
+                span_id: child_sid
+                parent_span_id: .Some(root_sid)
+                parent_link: .Attached { parent_ix: 0u32 }
+                depth: 1u32
+                salvaged: false
+                name: "child-span"
+                service_name: "db"
+                kind: 3i32
+                interval: iv
+                self_duration_ns: 60_000_000u64
+                status: .Ok
+                flags: 1u32
+                trace_state: ""
+                attributes: query.VariantBlob.empty()
+                resource_attributes: query.VariantBlob.empty()
+                scope_name: ""
+                scope_version: ""
+                events: []
+                links: []
+            }
+        ]
+        linked_logs: []
+        truncated: false
+    }
+    let focused_json = format_trace_detail_json(focused)
+    assert focused_json.contains("\"parentSpanId\":\"1111111111111111\"")
+    assert !focused_json.contains("\"parentSpanId\":\"2222222222222222\"")
+}

@@ -1,32 +1,50 @@
 namespace receiver_otlp_http
 
-/// Runtime configuration for the modular OTLP/HTTP ingest receiver.
+/// Runtime configuration for the modular OTLP/HTTP + MCP reactor server.
 @derive(Eq, Show)
 pub struct ServerConfig {
     pub max_body_bytes: u64 = 33_554_432u64
+    pub max_mcp_body_bytes: u64 = 4_194_304u64
     pub max_decompressed_bytes: u64 = 67_108_864u64
     pub worker_count: u64 = 16u64
+    pub max_conns: u64 = 1_024u64
     pub idle_ms: u64 = 10_000u64
+    pub read_progress_ms: u64 = 5_000u64
+    pub write_ms: u64 = 15_000u64
+    pub drain_ms: u64 = 500u64
     pub profile: bool = false
     pub budget: redaction.IngestBudget = redaction.IngestBudget.default()
+}
+
+/// Optional multiplexed `/mcp` Streamable HTTP endpoint wired onto the same non-blocking
+/// `http.Reactor` + `http.WorkerPool` as OTLP ingest. Defaults to disabled (`McpEndpoint.None`)
+/// so pure OTLP tests and callers remain decoupled from `pkg/query` and `pkg/mcp_server`.
+pub shareable service McpEndpoint default McpEndpoint.None {
+    fn enabled() -> bool
+    fn handle(req: http.Request) -> http.Response
+}
+
+pub layer McpEndpoint.None: McpEndpoint {
+    fn enabled() -> bool { false }
+    fn handle(_req: http.Request) -> http.Response {
+        http.Response.error_json(404u16, "not_found", "MCP endpoint is not enabled")
+    }
 }
 
 priv const ROUTE_HEALTHZ: u32 = 1u32
 priv const ROUTE_TRACES: u32 = 2u32
 priv const ROUTE_LOGS: u32 = 3u32
 priv const ROUTE_METRICS: u32 = 4u32
+priv const ROUTE_MCP_POST: u32 = 5u32
+priv const ROUTE_MCP_DELETE: u32 = 6u32
 
 priv const DECOMPRESS_STEP_BYTES: u64 = 65_536u64
 priv const IDLE_CONN_SCRATCH_CAP: u64 = 65_536u64
-priv const ACCEPT_QUEUE_CAP: u64 = 64u64
 priv const MIN_WORKERS: u64 = 1u64
 priv const MAX_WORKERS: u64 = 32u64
-priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64
-priv const RECV_STEP_BYTES: u64 = 65_536u64
+priv const REACTOR_TICK_MS: u64 = 25u64
 priv const DEFAULT_LINGER_MS: u64 = 2_000u64
 priv const DEFAULT_LINGER_MAX_BYTES: u64 = 65_536u64
-priv const ACCEPT_TOKEN: u64 = 1u64
-priv const CONN_TOKEN: u64 = 1u64
 
 @derive(Copy, Eq)
 priv enum ContentEncoding {
@@ -441,7 +459,51 @@ priv fn handle_ingest(
     build_ingest_response(kind, fmt, decode_rejected, report.rejected)
 }
 
-/// Modular OTLP/HTTP v1 receiver application layer.
+priv fn dispatch_route(
+    req: http.Request,
+    config: ServerConfig,
+) -> http.Response needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
+    if http.unmatched_response(req) is .Some(ans) {
+        return ans
+    }
+    match req.route_id() {
+        ROUTE_HEALTHZ => handle_healthz()
+        ROUTE_TRACES => handle_ingest(req, ingest.SignalKind.Traces, config)
+        ROUTE_LOGS => handle_ingest(req, ingest.SignalKind.Logs, config)
+        ROUTE_METRICS => handle_ingest(req, ingest.SignalKind.Metrics, config)
+        ROUTE_MCP_POST | ROUTE_MCP_DELETE => McpEndpoint.handle(req)
+        _ => http.Response.error_json(404u16, "not_found", "route not found")
+    }
+}
+
+priv fn signal_for_route(route_id: u32) -> Option<ingest.SignalKind> {
+    match route_id {
+        ROUTE_TRACES => .Some(.Traces)
+        ROUTE_LOGS => .Some(.Logs)
+        ROUTE_METRICS => .Some(.Metrics)
+        _ => .None
+    }
+}
+
+priv fn parse_content_length_opt(raw: Option<str>) -> Option<u64> {
+    let .Some(s) = raw else {
+        return .None
+    }
+    let trimmed: [u8] = std.bytes.trim_ascii(s)
+    if trimmed.len == 0u64 {
+        return .None
+    }
+    let at: u64 = 0u64
+    let v = std.bytes.parse_u64(trimmed, 10u8, mut at) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if at != trimmed.len {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Modular OTLP/HTTP v1 receiver application layer (also supporting `/mcp` when enabled).
 ///
 /// Decodes wire payloads directly into linear `redaction.Unredacted*` batches and submits
 /// them to `ingest.TelemetrySink` without touching `redaction.Policy`, `store`, or DuckDB.
@@ -454,126 +516,63 @@ pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, 
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(ans) {
-            return ans
-        }
-        match req.route_id() {
-            ROUTE_HEALTHZ => handle_healthz()
-            ROUTE_TRACES => handle_ingest(req, ingest.SignalKind.Traces, config)
-            ROUTE_LOGS => handle_ingest(req, ingest.SignalKind.Logs, config)
-            ROUTE_METRICS => handle_ingest(req, ingest.SignalKind.Metrics, config)
-            _ => http.Response.error_json(404u16, "not_found", "route not found")
+        provide { McpEndpoint.None } {
+            dispatch_route(req, config)
         }
     }
 }
 
-priv fn poll_interest_for(want: http.Interest) -> std.sys.Interest {
-    match want {
-        http.Interest.Read => std.sys.Interest.of(.Readable)
-        http.Interest.Write => std.sys.Interest.of(.Writable)
-        http.Interest.Nothing => std.sys.Interest.empty()
+/// Non-blocking `http.Exchange` layer driving Blood's event-driven `http.Reactor`.
+///
+/// Every route runs under `BodyPlan.Worker` so slow headers, trickled bodies, and idle
+/// keep-alive sockets stay multiplexed in the reactor's `TimerWheel` without ever pinning
+/// a worker thread (clears Trap 6).
+priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let ingest_plan = http.BodyPlan.Worker { max_bytes: .Some(config.max_body_bytes) }
+        let mcp_plan = http.BodyPlan.Worker { max_bytes: .Some(config.max_mcp_body_bytes) }
+        let empty_plan = http.BodyPlan.Worker { max_bytes: .Some(0u64) }
+        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTHZ, empty_plan)?
+        b.add_with_plan(http.Method.Post, "/v1/traces", ROUTE_TRACES, ingest_plan)?
+        b.add_with_plan(http.Method.Post, "/v1/logs", ROUTE_LOGS, ingest_plan)?
+        b.add_with_plan(http.Method.Post, "/v1/metrics", ROUTE_METRICS, ingest_plan)?
+        if McpEndpoint.enabled() {
+            b.add_with_plan(http.Method.Post, "/mcp", ROUTE_MCP_POST, mcp_plan)?
+            b.add_with_plan(http.Method.Delete, "/mcp", ROUTE_MCP_DELETE, empty_plan)?
+        }
     }
-}
 
-priv fn drive_service(mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) needs { http.App } {
-    if closing {
-        http.received_service_closing(mut conn, router, http_cfg, now)
-    } else {
-        http.received_service(mut conn, router, http_cfg, now)
-    }
-}
-
-priv fn flush_conn_tx(fd: std.os.Fd, mut conn: http.Conn, http_cfg: http.Config, now: http.Now) -> bool needs { std.sys.Net } {
-    loop {
-        if !(http.interest(conn) is http.Interest.Write) {
-            return true
-        }
-        if conn.tx.len() <= conn.sent {
-            http.wrote(mut conn, 0u64, http_cfg, now.ms)
-            return true
-        }
-        let send_res = try {
-            std.sys.Net.send_from(fd, conn.tx, conn.sent)?
-        }
-        match send_res {
-            .Ok(sent_n) => {
-                http.wrote(mut conn, sent_n, http_cfg, now.ms)
-                if sent_n == 0u64 {
-                    return true
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if signal_for_route(meta.route_id) is .Some(kind) {
+            if parse_content_length_opt(req.header("content-length")) is .Some(cl) {
+                if cl > config.max_body_bytes {
+                    ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+                    return .Reply(http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit"))
                 }
             }
-            .Err(e) => {
-                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
-                    return true
-                }
-                conn.hung_up()
-                return false
-            }
         }
+        .Proceed
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_route(req, config))
     }
 }
 
-@derive(Copy, Eq)
-priv enum ReadStep {
-    Alive
-    WouldBlock
-    Closed
-}
-
-priv fn read_conn_rx(fd: std.os.Fd, mut conn: http.Conn, router: http.Router, http_cfg: http.Config, now: http.Now, closing: bool) -> ReadStep needs { http.App, std.sys.Net } {
-    if !(http.interest(conn) is http.Interest.Read) {
-        return .Alive
-    }
-    loop {
-        let recv_res = try {
-            std.sys.Net.recv_upto(fd, mut conn.rx, RECV_STEP_BYTES)?
-        }
-        match recv_res {
-            .Ok(0u64) => {
-                conn.hung_up()
-                return .Closed
-            }
-            .Ok(_n) => {
-                drive_service(mut conn, router, http_cfg, now, closing)
-                if flush_conn_tx(fd, mut conn, http_cfg, now) {
-                    return .Alive
-                }
-                return .Closed
-            }
-            .Err(e) => {
-                if e.kind is std.sys.IoKind.WouldBlock {
-                    return .WouldBlock
-                }
-                if e.is_interrupted() {
-                    continue
-                }
-                conn.hung_up()
-                return .Closed
-            }
-        }
+priv layer OtlpWorkerHandler(config: ServerConfig): http.WorkerHandler needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_route(req, config))
     }
 }
 
-priv fn finish_conn_step(
-    fd: std.os.Fd,
-    mut conn: http.Conn,
-    http_cfg: http.Config,
-    now: http.Now,
-    stopping: bool,
-    mut half_closed: bool,
-) -> bool needs { std.sys.Net } {
-    if conn.phase() is http.Phase.Closing { .. } && !half_closed {
-        if !try_shutdown_write(fd) {
-            conn.hung_up()
-            return false
-        }
-        half_closed = true
-        if stopping {
-            return false
+priv layer CancelTicker(stop: std.tasks.CancelToken): http.Ticker needs { std.tasks.Tasks } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if stop.is_cancelled() {
+            .Stop
+        } else {
+            .Continue
         }
     }
-    http.tick(mut conn, http_cfg, now)
-    !(conn.phase() is http.Phase.Closed)
 }
 
 priv fn is_conn_idle_empty(conn: http.Conn) -> bool {
@@ -595,192 +594,6 @@ priv fn reset_oversized_idle_conn(mut conn: http.Conn) {
     if conn.tx.cap() > IDLE_CONN_SCRATCH_CAP {
         conn.tx = std.bytes.Bytes.new()
         conn.sent = 0u64
-    }
-}
-
-priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
-    std.sys.Net.shutdown_write(fd) catch {
-        std.sys.IoError { .. } => return false
-    }
-    true
-}
-
-priv fn serve_one_conn(
-    move fd: std.os.Fd,
-    stop: std.tasks.CancelToken,
-    router: http.Router,
-    http_cfg: http.Config,
-) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    defer std.sys.Net.close_quiet(move fd)
-
-    let date_cache = http.DateCache.new()
-    let conn = http.Conn.open(http_cfg, date_cache.now().ms)
-
-    let poll_res = try { std.sys.Poll.open()? }
-    let .Ok(poll) = poll_res else {
-        return
-    }
-    defer { std.sys.Poll.close(mut poll) ?? () }
-
-    let token = std.sys.Token { raw: CONN_TOKEN }
-    let cur_interest = std.sys.Interest.of(.Readable)
-    let reg_res = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), token, cur_interest)? }
-    if reg_res is .Err(_) {
-        return
-    }
-
-    let half_closed = false
-    let read_pending = false
-    let owed_need_read = false
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-
-    loop {
-        let stopping = stop.is_cancelled()
-        let now = date_cache.now()
-
-        match conn.phase() {
-            http.Phase.Closed => break
-            http.Phase.Closing { .. } => {
-                if !half_closed {
-                    if !try_shutdown_write(fd) {
-                        conn.hung_up()
-                        break
-                    }
-                    half_closed = true
-                }
-                if stopping {
-                    break
-                }
-            }
-            http.Phase.Reading { .. } => {
-                if stopping && !conn.owed() && conn.rx.len() == conn.at {
-                    break
-                }
-            }
-            _ => {}
-        }
-
-        if !owed_need_read && http.interest(conn) is http.Interest.Read && conn.owed() {
-            let rx_before = conn.rx.len()
-            let at_before = conn.at
-            let tx_before = conn.tx.len()
-            drive_service(mut conn, router, http_cfg, now, stopping)
-            let progressed = conn.rx.len() != rx_before || conn.at != at_before || conn.tx.len() != tx_before
-            if !flush_conn_tx(fd, mut conn, http_cfg, now) {
-                break
-            }
-            if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
-                break
-            }
-            if progressed {
-                continue
-            }
-            owed_need_read = true
-        }
-
-        if read_pending && http.interest(conn) is http.Interest.Read {
-            match read_conn_rx(fd, mut conn, router, http_cfg, now, stopping) {
-                .Alive => {
-                    read_pending = true
-                    owed_need_read = false
-                }
-                .WouldBlock => read_pending = false
-                .Closed => break
-            }
-            if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
-                break
-            }
-            continue
-        }
-
-        let want = http.interest(conn)
-        if want is http.Interest.Nothing {
-            break
-        }
-        reset_oversized_idle_conn(mut conn)
-        let next_interest = poll_interest_for(want)
-        if next_interest != cur_interest {
-            let mod_res = try { std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, next_interest)? }
-            if mod_res is .Err(_) {
-                break
-            }
-            cur_interest = next_interest
-        }
-
-        events.clear()
-        let wait_res = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_TIMEOUT_NS))? }
-        if wait_res is .Err(e) {
-            if e.is_interrupted() {
-                continue
-            }
-            break
-        }
-
-        let now = date_cache.now()
-        let stopping = stop.is_cancelled()
-
-        if events.len() > 0u64 {
-            let ev = events[0u64]
-            if ev.error {
-                conn.hung_up()
-                break
-            }
-            let alive = match http.interest(conn) {
-                http.Interest.Read => {
-                    match read_conn_rx(fd, mut conn, router, http_cfg, now, stopping) {
-                        .Alive => {
-                            read_pending = true
-                            owed_need_read = false
-                            true
-                        }
-                        .WouldBlock => {
-                            read_pending = false
-                            true
-                        }
-                        .Closed => false
-                    }
-                }
-                http.Interest.Write => flush_conn_tx(fd, mut conn, http_cfg, now)
-                http.Interest.Nothing => false
-            }
-            if !alive {
-                break
-            }
-            if ev.hangup && conn.phase() is http.Phase.Closing { .. } {
-                conn.hung_up()
-                break
-            }
-        }
-
-        if !finish_conn_step(fd, mut conn, http_cfg, now, stopping, mut half_closed) {
-            break
-        }
-    }
-}
-
-priv fn worker_loop(
-    rx: std.sync.Receiver<std.os.Fd>,
-    stop: std.tasks.CancelToken,
-    config: ServerConfig,
-    http_cfg: http.Config,
-) needs { ingest.TelemetrySink, ingest.HealthProbe, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    provide { OtlpApp(config) } {
-        let router_res = try { http.compile_app()? }
-        let .Ok(router) = router_res else {
-            return
-        }
-        loop {
-            if stop.is_cancelled() {
-                break
-            }
-            match std.sync.Receiver.recv_timeout(rx, POLL_TIMEOUT_NS) {
-                .Ok(client_fd) => {
-                    serve_one_conn(move client_fd, stop, router, http_cfg)
-                }
-                .Err(std.sync.RecvTimeoutError.Timeout) => continue
-                .Err(std.sync.RecvTimeoutError.Closed) => break
-            }
-        }
     }
 }
 
@@ -813,93 +626,136 @@ priv fn classify_accept_error(e: std.sys.IoError) -> AcceptAction {
     }
 }
 
-priv fn run_accept_loop(
-    listener: std.os.Fd,
-    move sink: std.sync.Sink<std.os.Fd>,
-    stop: std.tasks.CancelToken,
-) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    defer {
-        std.sync.Sink.close(sink)
-        std.sync.Sink.release(move sink)
+priv fn effective_worker_count(requested: u64) -> u64 needs { std.tasks.Tasks } {
+    let clamped = clamp_worker_count(requested)
+    let pool_max = http.WorkerPool.max_workers()
+    if pool_max < MIN_WORKERS {
+        MIN_WORKERS
+    } else if clamped > pool_max {
+        pool_max
+    } else {
+        clamped
     }
-
-    let poll_res = try { std.sys.Poll.open()? }
-    let poll = match poll_res {
-        .Ok(p) => p
-        .Err(err) => return .Some(err)
-    }
-    defer { std.sys.Poll.close(mut poll) ?? () }
-
-    let reg_res = try {
-        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: ACCEPT_TOKEN }, std.sys.Interest.of(.Readable))?
-    }
-    if reg_res is .Err(err) {
-        return .Some(err)
-    }
-
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let fatal_err: Option<std.sys.IoError> = .None
-    let closed_early = false
-    while !stop.is_cancelled() && !closed_early {
-        events.clear()
-        let wait_res = try { std.sys.Poll.wait(mut poll, mut events, .Some(POLL_TIMEOUT_NS))? }
-        if wait_res is .Err(e) {
-            if e.is_interrupted() {
-                continue
-            }
-            fatal_err = .Some(e)
-            break
-        }
-        if stop.is_cancelled() {
-            break
-        }
-        loop {
-            let acc_res = try { std.sys.Net.accept_nonblocking(listener)? }
-            match acc_res {
-                .Ok(client_fd) => {
-                    let nb_res = try { std.sys.Net.set_nonblocking(client_fd, true)? }
-                    if nb_res is .Err(_) {
-                        std.sys.Net.close_quiet(move client_fd)
-                        continue
-                    }
-                    match std.sync.Sink.try_send(sink, move client_fd) {
-                        .Ok(_) => {}
-                        .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item)
-                        .Err(std.sync.SendError.Closed { item }) => {
-                            std.sys.Net.close_quiet(move item)
-                            closed_early = true
-                            break
-                        }
-                    }
-                }
-                .Err(e) => {
-                    match classify_accept_error(e) {
-                        .Done => break
-                        .RetryNow => continue
-                        .Backoff => {
-                            let backoff_flag = std.sync.WaitFlag.new()
-                            let _ = backoff_flag.wait_timeout(POLL_TIMEOUT_NS)
-                            std.sync.WaitFlag.close(move backoff_flag)
-                            break
-                        }
-                        .Fatal => {
-                            fatal_err = .Some(e)
-                            closed_early = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fatal_err
 }
 
-/// Runs a portable, multi-worker HTTP/1.1 OTLP receiver on `listener` until `stop` is cancelled.
-///
-/// Dispatches accepted sockets across a bounded channel to `clamp(config.worker_count, 1, 32)`
-/// concurrent worker tasks under `std.tasks.Tasks`, each driving Blood's sans-I/O `http.Conn`.
-/// Does not close `listener`.
+/// Runs a non-blocking, event-driven HTTP/1.1 OTLP + MCP server on `listener` until `stop`
+/// is cancelled, multiplexing `/healthz`, `/v1/traces`, `/v1/logs`, `/v1/metrics`, and `/mcp`
+/// onto Blood's `http.Reactor` + `http.WorkerPool`. Does not close `listener`.
+pub fn serve_with_mcp(
+    listener: std.os.Fd,
+    stop: std.tasks.CancelToken,
+    config: ServerConfig,
+) needs {
+    ingest.TelemetrySink
+    ingest.HealthProbe
+    McpEndpoint
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Stdio
+    std.tasks.Tasks
+} fails {
+    std.sys.IoError
+    http.RouteConflict
+} {
+    // Fail fast on route conflicts before spawning workers.
+    let _preflight = provide { OtlpExchange(config) } {
+        http.compile_exchange()?
+    }
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let max_chunked = if config.max_body_bytes > std.u64.MAX - 65_536u64 {
+        std.u64.MAX
+    } else {
+        config.max_body_bytes + 65_536u64
+    }
+    let http_cfg = http.Config {
+        max_body: config.max_body_bytes
+        max_chunked_wire: max_chunked
+        idle_ms: config.idle_ms
+        read_progress_ms: config.read_progress_ms
+        write_ms: config.write_ms
+        linger_ms: DEFAULT_LINGER_MS
+        linger_max_bytes: DEFAULT_LINGER_MAX_BYTES
+    }
+    let max_conns = if config.max_conns < 16u64 { 16u64 } else { config.max_conns }
+    let serve_opts = http.ServeOptions {
+        config: http_cfg
+        max_conns: max_conns
+        tick_ms: .Some(REACTOR_TICK_MS)
+        drain_ms: config.drain_ms
+    }
+
+    let workers = effective_worker_count(config.worker_count)
+    let max_in_flight = if workers * 4u64 < 64u64 { 64u64 } else { workers * 4u64 }
+    let worker_cfg = http.WorkerConfig {
+        offload: http.OffloadOptions {
+            max_in_flight: max_in_flight
+            retry_after_secs: .Some(1u64)
+        }
+        workers: workers
+        max_response_bytes: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
+    }
+
+    let pool = http.WorkerPool.new(worker_cfg) catch {
+        http.WorkerLimitExceeded { .. } => {
+            let fallback_cfg = http.WorkerConfig {
+                offload: http.OffloadOptions {
+                    max_in_flight: max_in_flight
+                    retry_after_secs: .Some(1u64)
+                }
+                workers: 1u64
+                max_response_bytes: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
+            }
+            http.WorkerPool.new(fallback_cfg) catch {
+                http.WorkerLimitExceeded { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "worker_pool")
+            }
+        }
+    }
+    let pool_run = http.WorkerPool.share(pool)
+    let pool_lane = http.WorkerPool.share(pool)
+
+    let serve_res: Result<(), std.sys.IoError> = provide {
+        http.SseHub.None
+        http.PipeLane.None
+        OtlpExchange(config)
+        OtlpWorkerHandler(config)
+        CancelTicker(stop)
+        http.WorkerLane.FromPool(pool_lane)
+    } {
+        scope {
+            let worker_task = fork {
+                http.WorkerPool.run(pool_run)
+            }
+            let r: Result<(), std.sys.IoError> = try {
+                http.serve_exchange_on(listener, serve_opts) catch {
+                    std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "route_conflict")
+                }
+            }
+            http.WorkerPool.close(pool)
+            std.tasks.Task.join_ok(move worker_task)
+            r
+        }
+    }
+
+    http.WorkerPool.release(move pool_lane)
+    http.WorkerPool.release(move pool_run)
+    http.WorkerPool.release(move pool)
+
+    match serve_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+/// Runs the non-blocking `http.Reactor` OTLP/HTTP v1 receiver on `listener` until `stop`
+/// is cancelled (with `/mcp` disabled via `McpEndpoint.None`). Does not close `listener`.
 pub fn serve(
     listener: std.os.Fd,
     stop: std.tasks.CancelToken,
@@ -916,44 +772,7 @@ pub fn serve(
     std.sys.IoError
     http.RouteConflict
 } {
-    // Fail fast on route conflicts before spawning workers.
-    let _preflight = provide { OtlpApp(config) } {
-        http.compile_app()?
-    }
-    std.sys.Net.set_nonblocking(listener, true)?
-
-    let http_cfg = http.Config {
-        max_body: config.max_body_bytes
-        idle_ms: config.idle_ms
-        linger_ms: DEFAULT_LINGER_MS
-        linger_max_bytes: DEFAULT_LINGER_MAX_BYTES
-    }
-    let workers = clamp_worker_count(config.worker_count)
-    let ch = std.sync.Channel.new<std.os.Fd>(ACCEPT_QUEUE_CAP)
-    let sink = std.sync.Channel.sink<std.os.Fd>(ch)
-
-    let accept_err = std.sync.Channel.with_receiver<std.os.Fd, Option<std.sys.IoError>>(ch, |rx: std.sync.Receiver<std.os.Fd>| -> Option<std.sys.IoError> {
-        scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0u64..workers {
-                let t = fork {
-                    worker_loop(rx, stop, config, http_cfg)
-                }
-                tasks.push_linear(move t)
-            }
-            let err = run_accept_loop(listener, move sink, stop)
-            for t in move tasks {
-                std.tasks.Task.join_ok<()>(move t)
-            }
-            err
-        }
-    })
-
-    std.sync.Channel.close_drain<std.os.Fd>(move ch, |move fd: std.os.Fd| {
-        std.sys.Net.close_quiet(move fd)
-    })
-
-    if accept_err is .Some(err) {
-        fail err
+    provide { McpEndpoint.None } {
+        serve_with_mcp(listener, stop, config)?
     }
 }

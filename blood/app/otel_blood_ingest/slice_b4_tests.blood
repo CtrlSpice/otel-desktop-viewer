@@ -1,0 +1,368 @@
+namespace otel_blood_ingest
+
+priv fn e2e_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    if std.sys.Fs.exists("${p1}/tables/_order")? {
+        return p1
+    }
+    if std.sys.Fs.exists("${p2}/tables/_order")? {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn extract_reply_header(headers: str, prefix: str) -> str {
+    let lines = headers.split("\r\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let lb: [u8] = line
+        let pb: [u8] = prefix
+        if lb.len > pb.len && std.bytes.eq_ignore_ascii_case(lb, 0u64, pb.len, prefix) {
+            let val = std.bytes.Bytes.new()
+            val.push_bytes(lb[pb.len..lb.len])
+            return val.into_str_lossy().trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn b4_http_post_raw(
+    port: u16
+    path: str
+    extra_headers: str
+    body: str
+) -> (u16, str, str) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\n\r\n")
+    req.push_str(body)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    let reply = http.parse_reply(rx.view_of(), false)?
+    let sid_hdr = extract_reply_header(reply.headers, "Mcp-Session-Id:")
+    let body_buf = std.bytes.Bytes.new()
+    body_buf.push_bytes(reply.body.view_of())
+    let body_text = body_buf.into_str_lossy()
+    (reply.status, sid_hdr, body_text)
+}
+
+priv fn http_delete_raw(
+    port: u16
+    path: str
+    session_id: str
+) -> u16 needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = "DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\nMcp-Session-Id: ${session_id}\r\n\r\n"
+    let _ = std.sys.Net.send(fd, req)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    let reply = http.parse_reply(rx.view_of(), false)?
+    reply.status
+}
+
+priv fn mcp_post_call(
+    port: u16
+    sid: str
+    id: u64
+    tool_name: str
+    args_json: str
+) -> (u16, str) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${tool_name}\",\"arguments\":${args_json}}}"
+    let (status, _hdr, body) = b4_http_post_raw(port, "/mcp", "Mcp-Session-Id: ${sid}\r\n", payload)?
+    (status, body)
+}
+
+test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pressure, enforces read-only SQL, and fences EpochCache across live DB switches" {
+    provide {
+        std.sys.Host
+        std.tasks.Tasks = std.tasks.PoolTasks
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+    } {
+        let ddl = e2e_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-b4-e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("managed")?
+
+        let coord = session.Coordinator.open_managed(sessions_dir, ddl)?
+        // Seed one eval record into current.duckdb before starting the live server so ALL 4 signals are covered!
+        let current_db_path = coord.active_path()
+        session.Coordinator.close(move coord)
+        {
+            let db = duckdb_sys.Database.open(current_db_path)?
+            defer duckdb_sys.Database.close(move db)
+            let conn = duckdb_sys.Connection.connect(db)?
+            defer duckdb_sys.Connection.disconnect(move conn)
+            conn.exec(
+                "insert into eval_records (id, record_id, evaluation, name, source, model, observed_timestamp, duration, total_tokens, cost, cost_currency, cases, results, grades) values ('aaaa0000-0000-4000-8000-000000000001'::uuid, 'bbbb0000-0000-4000-8000-000000000001'::uuid, 'swe-bench', 'e2e-run', 'pytest', 'gemini-3', 1700000000000000000::ubigint, 2000000000::ubigint, 900::ubigint, 0.02, 'USD', [{'id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_case_id':'c1','ordinal':0::ubigint,'name':'case-1','input':{'q':'hi'}::variant,'target':{'a':'ok'}::variant,'metadata':{}::variant}], [{'id':'dddd0000-0000-4000-8000-000000000001'::uuid,'case_id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_result_id':'r1','repeat_index':0::ubigint,'ordinal':0::ubigint,'status':'passed','error_message':'','output':{'a':'ok'}::variant,'observed_timestamp':1700000000000000000::ubigint,'start_time':1700000000000000000::ubigint,'end_time':1700000002000000000::ubigint,'duration':2000000000::ubigint,'input_tokens':500::ubigint,'output_tokens':400::ubigint,'total_tokens':900::ubigint,'cost':0.02,'cost_currency':'USD','trace_id':null::uuid,'span_id':null::ubigint,'extras':{}::variant}], [{'id':'eeee0000-0000-4000-8000-000000000001'::uuid,'result_id':'dddd0000-0000-4000-8000-000000000001'::uuid,'case_id':'cccc0000-0000-4000-8000-000000000001'::uuid,'source_grade_id':'g1','name':'exact','grader':'unit','passed':true,'score':1.0,'explanation':'pass','trace_id':null::uuid,'span_id':null::ubigint,'observed_timestamp':1700000000000000000::ubigint,'extras':{}::variant}])"
+            )?
+        }
+
+        let coord2 = session.Coordinator.open_managed(sessions_dir, ddl)?
+        defer session.Coordinator.close(move coord2)
+        let policy = redaction.Policy.default()?
+        let queue_cfg = coalescer.QueueConfig.default()
+
+        let listen_addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let srv_cfg = receiver_otlp_http.ServerConfig {
+            worker_count: 4u64
+            max_conns: 128u64
+            idle_ms: 800u64
+            read_progress_ms: 400u64
+            write_ms: 5_000u64
+            drain_ms: 300u64
+        }
+
+        let test_res: Option<()> = coalescer.with_coordinator(coord2, queue_cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+            let sink_client = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_client) { move c => coalescer.Client.release(move c) }
+
+            let shared_coord = std.sync.Shared.new_mutex<session.Coordinator>(session.Coordinator.share(coord2))
+            let sink_coord = std.sync.Shared.share(shared_coord)
+            let probe_coord = std.sync.Shared.share(shared_coord)
+            let query_coord = std.sync.Shared.share(shared_coord)
+            defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_coord) { move c => session.Coordinator.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
+
+            let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+            let mcp_ref = std.sync.Shared.share(mcp_state)
+            defer std.sync.Shared.release_mutex(move mcp_state)
+            defer std.sync.Shared.release_mutex(move mcp_ref)
+
+            let stop_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop_src)
+            let stop_tok = stop_src.token()
+
+            provide {
+                coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
+                coalescer.HealthProbeCoord(probe_coord)
+                query.Engine.Live(query_coord)
+                mcp_server.McpEndpointLive(mcp_ref)
+            } {
+                scope {
+                    let srv_task = fork {
+                        let _: Option<()> = try { receiver_otlp_http.serve_with_mcp(listener, stop_tok, srv_cfg)? }
+                    }
+
+                    let slow_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    let body_res: Option<()> = try {
+                        // 1. Open 20 stalled slowloris sockets (5x worker_count=4) sending incomplete headers!
+                        for _ in 0u64..20u64 {
+                            let sfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                            let sres = try { std.sys.Net.send(sfd, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Stall: ")? }
+                            if sres is .Err(e) {
+                                std.sys.Net.close_quiet(move sfd)
+                                fail e
+                            }
+                            slow_fds.push_linear(move sfd)
+                        }
+
+                        // 2. While 20 slowloris connections sit stalled, ingest OTLP traces, logs, and metrics!
+                        let trace_json = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout-api\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1111111111111111\",\"name\":\"POST /pay\",\"kind\":2,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000050000000\",\"status\":{\"code\":1}},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"2222222222222222\",\"parentSpanId\":\"1111111111111111\",\"name\":\"charge_card\",\"kind\":3,\"startTimeUnixNano\":\"1700000000010000000\",\"endTimeUnixNano\":\"1700000000040000000\",\"status\":{\"code\":2,\"message\":\"declined\"}}]}]}]}"
+                        let (st_t, _, _) = b4_http_post_raw(port, "/v1/traces", "", trace_json)?
+                        assert st_t == 200u16
+
+                        let log_json = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout-api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1700000000025000000\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"card declined\"},\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"2222222222222222\"}]}]}]}"
+                        let (st_l, _, _) = b4_http_post_raw(port, "/v1/logs", "", log_json)?
+                        assert st_l == 200u16
+
+                        let metric_json = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout-api\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"payments.amount\",\"unit\":\"cents\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[{\"timeUnixNano\":\"1700000000000000000\",\"count\":\"5\",\"sum\":1250,\"bucketCounts\":[\"1\",\"3\",\"1\"],\"explicitBounds\":[100,500]}]}}]}]}]}"
+                        let (st_m, _, _) = b4_http_post_raw(port, "/v1/metrics", "", metric_json)?
+                        assert st_m == 200u16
+
+                        // 3. MCP initialize + notifications/initialized + ping + tools/list over live /mcp!
+                        let (st_init, mcp_sid, init_body) = b4_http_post_raw(
+                            port
+                            "/mcp"
+                            ""
+                            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+                        )?
+                        assert st_init == 200u16
+                        assert mcp_sid.starts_with("mcp_")
+                        assert init_body.contains(mcp_server.PROTOCOL_VERSION)
+
+                        let (st_notif, _, _) = b4_http_post_raw(
+                            port
+                            "/mcp"
+                            "Mcp-Session-Id: ${mcp_sid}\r\n"
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+                        )?
+                        assert st_notif == 202u16
+
+                        let (st_ping, _, ping_body) = b4_http_post_raw(
+                            port
+                            "/mcp"
+                            "Mcp-Session-Id: ${mcp_sid}\r\n"
+                            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+                        )?
+                        assert st_ping == 200u16
+                        assert ping_body.contains("\"result\":{}")
+
+                        // 4. Call ALL 10 MCP tools live over HTTP /mcp!
+                        let (s1, b1) = mcp_post_call(port, mcp_sid, 10u64, "discover_telemetry", "{\"kind\":\"overview\"}")?
+                        assert s1 == 200u16 && b1.contains("\"spans\":2") && b1.contains("\"logs\":1") && b1.contains("\"metrics\":1") && b1.contains("\"evalRuns\":1")
+
+                        let (s2, b2) = mcp_post_call(port, mcp_sid, 11u64, "search_traces", "{\"serviceName\":\"checkout-api\"}")?
+                        assert s2 == 200u16 && b2.contains("0102030405060708090a0b0c0d0e0f10")
+
+                        // Request cacheFrame: true in Epoch 1 so we obtain an Epoch(1) handle!
+                        let (s3, b3) = mcp_post_call(port, mcp_sid, 12u64, "get_trace", "{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"cacheFrame\":true}")?
+                        assert s3 == 200u16 && b3.contains("\"selfDurationNs\":\"20000000\"")
+                        let t3_doc = std.json.Doc.parse(b3)?
+                        let ep1_handle = t3_doc.root().get("result").get()?.get("_meta").get()?.get("cachedFrameHandle").get()?.as_str().get()?
+                        assert ep1_handle.starts_with("ep1_")
+
+                        let (s4, b4) = mcp_post_call(port, mcp_sid, 13u64, "search_logs", "{\"serviceName\":\"checkout-api\"}")?
+                        assert s4 == 200u16 && b4.contains("card declined")
+                        let l4_doc = std.json.Doc.parse(b4)?
+                        let first_log_id = l4_doc.root().get("result").get()?.get("structuredContent").get()?.get("logs").get()?.at(0u64).get()?.get("logId").get()?.as_str().get()?
+
+                        let (s5, b5) = mcp_post_call(port, mcp_sid, 14u64, "get_log", "{\"logRef\":\"${first_log_id}\"}")?
+                        assert s5 == 200u16 && b5.contains("card declined")
+
+                        let (s6, b6) = mcp_post_call(port, mcp_sid, 15u64, "search_metrics", "{\"serviceName\":\"checkout-api\"}")?
+                        assert s6 == 200u16 && b6.contains("payments.amount")
+
+                        let (s7, b7) = mcp_post_call(port, mcp_sid, 16u64, "get_metric", "{\"name\":\"payments.amount\"}")?
+                        assert s7 == 200u16 && b7.contains("\"histogramCount\":\"5\"") && b7.contains("\"quantiles\"")
+
+                        let (s8, b8) = mcp_post_call(port, mcp_sid, 17u64, "search_evals", "{\"kind\":\"runs\"}")?
+                        assert s8 == 200u16 && b8.contains("e2e-run")
+
+                        let (s9, b9) = mcp_post_call(port, mcp_sid, 18u64, "get_eval", "{\"runIds\":[\"aaaa0000-0000-4000-8000-000000000001\"]}")?
+                        assert s9 == 200u16 && b9.contains("case-1")
+
+                        // Read-only SQL passes & exact 64-bit integer preserved
+                        let (s10, b10) = mcp_post_call(port, mcp_sid, 19u64, "query_telemetry", "{\"sql\":\"select 9007199254740993::bigint as exact_id, count(*) as n from spans\"}")?
+                        assert s10 == 200u16 && b10.contains("\"9007199254740993\"")
+
+                        // Read-only lockdown: write/COPY/ATTACH/read_csv MUST be rejected over /mcp!
+                        let bad_sqls: [str] = [
+                            "delete from spans"
+                            "copy spans to '/tmp/pwn.parquet'"
+                            "attach '/tmp/pwn.db' as x"
+                            "select * from read_csv('/etc/passwd')"
+                        ]
+                        for bi in 0u64..bad_sqls.len {
+                            let (sb, bb) = mcp_post_call(port, mcp_sid, 30u64 + bi, "query_telemetry", "{\"sql\":\"${bad_sqls[bi]}\"}")?
+                            assert sb == 200u16 && bb.contains("\"isError\":true")
+                        }
+
+                        // Cached frame handle hits in Epoch 1!
+                        let (sf1, bf1) = mcp_post_call(port, mcp_sid, 40u64, "fetch_cached_frame", "{\"handle\":\"${ep1_handle}\"}")?
+                        assert sf1 == 200u16 && !bf1.contains("\"isError\":true") && bf1.contains("POST /pay")
+
+                        // 5. Switch active database LIVE (Epoch 1 current.duckdb -> Epoch 2 staging.duckdb)!
+                        let _ = coord2.managed_create_database(sessions_dir, "staging")?
+                        let _ = coord2.managed_open_database(sessions_dir, "staging.duckdb")?
+
+                        // Epoch 1's cached frame MUST fail with "stale session epoch" AND prepend 1-line switch notice!
+                        let (sf2, bf2) = mcp_post_call(port, mcp_sid, 41u64, "fetch_cached_frame", "{\"handle\":\"${ep1_handle}\"}")?
+                        assert sf2 == 200u16
+                        assert bf2.contains("\"isError\":true")
+                        assert bf2.contains("stale session epoch")
+                        assert bf2.contains("Note: active database switched to staging.duckdb (epoch 2).")
+
+                        // Subsequent call in Epoch 2 does NOT repeat the switch notice and sees empty staging DB!
+                        let (sd2, bd2) = mcp_post_call(port, mcp_sid, 42u64, "discover_telemetry", "{\"kind\":\"overview\"}")?
+                        assert sd2 == 200u16
+                        assert !bd2.contains("Note: active database switched")
+                        assert bd2.contains("\"spans\":0")
+
+                        // DELETE /mcp cleans up session cleanly
+                        let del_status = http_delete_raw(port, "/mcp", mcp_sid)?
+                        assert del_status == 204u16
+                    }
+
+                    for fd in move slow_fds {
+                        std.sys.Net.close_quiet(move fd)
+                    }
+
+                    stop_src.cancel()
+                    std.tasks.Task.join_ok<()>(move srv_task)
+                    body_res
+                }
+            }
+        }
+
+        assert test_res.is_some()
+    }
+}
+
+test "E2E Slice B4: CLI subcommands exercise QueryEngine and session.Catalog end-to-end" {
+    provide {
+        std.sys.Host
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+    } {
+        let ddl = e2e_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-b4-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("managed")?
+
+        // 1. db list -> initializes managed current.duckdb
+        let (c0, o0, e0) = run_subcommand_capture("db", ["list", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c0 == 0u8 && e0.is_empty() && o0.contains("current.duckdb")
+
+        // 2. db create staging -> db use staging.duckdb -> db delete current.duckdb
+        let (c1, o1, _) = run_subcommand_capture("db", ["create", "staging", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c1 == 0u8 && o1.contains("staging.duckdb")
+
+        let (c2, o2, _) = run_subcommand_capture("db", ["use", "staging.duckdb", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c2 == 0u8 && o2.contains("\"active\":\"staging.duckdb\"")
+
+        let (c3, o3, _) = run_subcommand_capture("db", ["delete", "current.duckdb", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c3 == 0u8 && !o3.contains("current.duckdb")
+
+        // 3. status, traces, logs, metrics, evals, query (read-only OK + write rejected), clear!
+        let (c4, o4, _) = run_subcommand_capture("status", ["--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c4 == 0u8 && o4.contains("\"schemaVersion\":30")
+
+        let (c5, o5, _) = run_subcommand_capture("query", ["select 42 as answer", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c5 == 0u8 && o5.contains("42")
+
+        let (c6, _, e6) = run_subcommand_capture("query", ["drop table spans", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c6 == 1u8 && e6.contains("read_only_violation")
+
+        let (c7, o7, _) = run_subcommand_capture("traces", ["--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c7 == 0u8 && o7.contains("\"traces\":[]")
+
+        let (c8, o8, _) = run_subcommand_capture("logs", ["--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c8 == 0u8 && o8.contains("\"logs\":[]")
+
+        let (c9, o9, _) = run_subcommand_capture("metrics", ["--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c9 == 0u8 && o9.contains("\"metrics\":[]")
+
+        let (c10, o10, _) = run_subcommand_capture("evals", ["--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c10 == 0u8 && o10.contains("\"runs\":[]")
+
+        let (c11, o11, _) = run_subcommand_capture("clear", ["--signal", "all", "--sessions-dir", sessions_dir.clone(), "--ddl-dir", ddl.clone()])
+        assert c11 == 0u8 && o11.contains("\"cleared\":\"all\"")
+    }
+}

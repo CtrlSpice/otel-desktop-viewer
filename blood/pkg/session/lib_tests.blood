@@ -1,0 +1,548 @@
+namespace session
+
+priv fn test_ddl_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    if std.sys.Fs.exists("${p1}/tables/_order")? {
+        return p1
+    }
+    if std.sys.Fs.exists("${p2}/tables/_order")? {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn make_policy() -> redaction.Policy fails { Error } {
+    redaction.Policy.default() catch {
+        e => fail Error.Storage { message: "policy init failed: ${e}" }
+    }
+}
+
+priv fn build_single_span_batch(
+    policy: redaction.Policy
+    hi: u64
+    lo: u64
+    sid: u64
+    name: str
+    ts_ns: u64
+) -> redaction.RedactedTraces fails { Error } {
+    let tid = ids.TraceId.from_parts(hi, lo) catch { _ => fail Error.Storage { message: "bad trace id" } }
+    let span_id = ids.SpanId.from_u64(sid) catch { _ => fail Error.Storage { message: "bad span id" } }
+    let sp = redaction.RawSpanBuilder.new(name)
+    sp.set_trace_id(.Some(tid))
+    sp.set_span_id(.Some(span_id))
+    sp.set_times(ids.TimestampNs.from_u64(ts_ns), ids.TimestampNs.from_u64(ts_ns + 1000u64))
+    let rm = redaction.RawMapBuilder.new()
+    rm.put_str("service.name", "session-svc")
+    let res = redaction.RawResource.new(rm.into_raw(), 0u32)
+    let sm = redaction.RawMapBuilder.new()
+    let sc = redaction.RawScope.new("session.tracer", "1.0", sm.into_raw(), 0u32)
+    let ss = redaction.RawScopeSpansBuilder.new(sc)
+    ss.push_span(sp.build())
+    let rs = redaction.RawResourceSpansBuilder.new(res)
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    policy.redact_traces(tb.build())
+}
+
+test "filename validation accepts safe .duckdb names and rejects traversal, control chars, and reserved names" {
+    assert is_valid_session_filename("current.duckdb")
+    assert is_valid_session_filename("checkout-incident_42.duckdb")
+    assert is_valid_session_filename("Capture.DUCKDB")
+    assert is_valid_session_filename("v1.2.duckdb")
+    assert is_valid_session_filename("café-雪.duckdb")
+    assert !is_valid_session_filename("☃☃☃☃")
+
+    assert !is_valid_session_filename("")
+    assert !is_valid_session_filename(".hidden.duckdb")
+    assert !is_valid_session_filename("..duckdb")
+    assert !is_valid_session_filename("../escape.duckdb")
+    assert !is_valid_session_filename("a..b.duckdb")
+    assert !is_valid_session_filename("sub/file.duckdb")
+    assert !is_valid_session_filename("sub\\file.duckdb")
+    assert !is_valid_session_filename(" leading.duckdb")
+    assert !is_valid_session_filename("trailing.duckdb ")
+    assert !is_valid_session_filename("stem-space .duckdb")
+    assert !is_valid_session_filename("stem-dot..duckdb")
+    assert !is_valid_session_filename("query?mode=ro.duckdb")
+    assert !is_valid_session_filename("pct%20.duckdb")
+    assert !is_valid_session_filename("colon:drive.duckdb")
+    assert !is_valid_session_filename("star*.duckdb")
+    assert !is_valid_session_filename("pipe|.duckdb")
+    assert !is_valid_session_filename("bad\nline.duckdb")
+    assert !is_valid_session_filename("bad\x00nul.duckdb")
+    assert !is_valid_session_filename("bad\x7fdel.duckdb")
+    assert !is_valid_session_filename(".duckdb")
+    assert !is_valid_session_filename("no-extension")
+    assert !is_valid_session_filename("wrong.sqlite")
+
+    assert !is_valid_session_filename("CON.duckdb")
+    assert !is_valid_session_filename("nul.duckdb")
+    assert !is_valid_session_filename("prn.extra.duckdb")
+    assert !is_valid_session_filename("AUX.duckdb")
+    assert !is_valid_session_filename("COM1.duckdb")
+    assert !is_valid_session_filename("lpt9.duckdb")
+
+    let long_stem: str = ""
+    for _ in 0u64..195u64 {
+        long_stem.push("a")
+    }
+    assert !is_valid_session_filename("${long_stem}.duckdb")
+
+    assert normalize_new_session_name("  incident-99  ")? == "incident-99.duckdb"
+    assert normalize_new_session_name("already.DUCKDB")? == "already.DUCKDB"
+    assert (try { normalize_new_session_name("   ")? }) is .Err(.InvalidDatabaseName { .. })
+    assert (try { normalize_new_session_name("../evil")? }) is .Err(.InvalidDatabaseName { .. })
+    assert (try { normalize_new_session_name("CON")? }) is .Err(.InvalidDatabaseName { .. })
+}
+
+test "EpochCache invalidates across epoch switches and commit generations and rejects stale writes" {
+    let e1 = epoch_initial("a.duckdb")
+    let e2 = epoch_advance(e1, "b.duckdb")
+    let g0 = commit_gen_initial()
+    let g1 = commit_gen_next(g0)
+    let g2 = commit_gen_next(g1)
+
+    let cache: EpochCache<u64> = EpochCache.new<u64>()
+    assert cache.get(e1, g0) is .None
+    assert cache.put(e1, g0, 100u64)
+    assert cache.get(e1, g0) == .Some(100u64)
+    assert cache.get(e1, g1) is .None
+    assert cache.get(e2, g0) is .None
+
+    assert cache.put(e2, g1, 200u64)
+    assert !cache.put(e1, g0, 999u64)
+    assert !cache.put(e1, g2, 999u64)
+    assert !cache.put(e2, g0, 999u64)
+    assert cache.get(e2, g1) == .Some(200u64)
+
+    cache.invalidate_for_epoch(e2, g2)
+    assert cache.get(e2, g1) is .None
+    assert !cache.put(e2, g1, 300u64)
+    assert cache.put(e2, g2, 400u64)
+    assert cache.get(e2, g2) == .Some(400u64)
+}
+
+test "Managed Catalog lifecycle: create, switch, epoch bump, RejectionRing reset, delete guards, and persistence" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-session-managed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("managed")?
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        defer Coordinator.close(move coord)
+
+        assert coord.mode() is .Managed
+        assert coord.epoch().id() == 1u64
+        assert coord.epoch().db_name() == "current.duckdb"
+        assert coord.commit_gen().value() == 0u64
+
+        let sub = coord.subscribe()
+        defer std.sync.Channel.release(move sub)
+
+        let w1 = coord.acquire_write_lease()?
+        let (_rep1, g1) = WriteLease.commit_traces(
+            move w1
+            build_single_span_batch(policy, 1u64, 1u64, 11u64, "epoch1-span", 1_000_000u64)?
+        )?
+        assert g1.value() == 1u64
+        coord.record_rejection(ingest.RejectionSample.UnsupportedSummary)
+        assert coord.rejection_snapshot().total_rejected == 1u64
+        assert coord.rejection_snapshot().epoch.id() == 1u64
+
+        let cache: EpochCache<str> = EpochCache.new<str>()
+        assert cache.put(coord.epoch(), coord.commit_gen(), "epoch1-frame")
+        assert cache.get(coord.epoch(), coord.commit_gen()) == .Some("epoch1-frame")
+
+        provide { Catalog.Managed(coord, sessions_dir) } {
+            let list0 = catalog_list()?
+            assert list0.managed
+            assert list0.active == "current.duckdb"
+            assert list0.databases.len() == 1u64
+
+            let del_active = try { catalog_delete("current.duckdb")? }
+            assert del_active is .Err(.ActiveDatabaseDelete { .. })
+
+            let list1 = catalog_create("incident-42")?
+            assert list1.active == "incident-42.duckdb"
+            assert list1.databases.len() == 2u64
+            assert list1.databases.items.get(0).name == "incident-42.duckdb"
+            assert list1.databases.items.get(0).active
+
+            assert coord.epoch().id() == 2u64
+            assert coord.epoch().db_name() == "incident-42.duckdb"
+            assert coord.commit_gen().value() > g1.value()
+            assert coord.rejection_snapshot().epoch.id() == 2u64
+            assert coord.rejection_snapshot().total_rejected == 0u64
+            assert cache.get(coord.epoch(), coord.commit_gen()) is .None
+
+            let r2 = coord.acquire_read_lease()?
+            let tc2 = try { r2.trace_count()? }
+            ReadLease.release(move r2)
+            assert tc2 == .Ok(0u64)
+
+            let dup = try { catalog_create("INCIDENT-42")? }
+            assert dup is .Err(.DatabaseAlreadyExists { .. })
+
+            let list2 = catalog_open("current.duckdb")?
+            assert list2.active == "current.duckdb"
+            assert coord.epoch().id() == 3u64
+            assert coord.rejection_snapshot().epoch.id() == 3u64
+            let r3 = coord.acquire_read_lease()?
+            let tc3 = try { r3.trace_count()? }
+            ReadLease.release(move r3)
+            assert tc3 == .Ok(1u64)
+
+            let list3 = catalog_delete("incident-42.duckdb")?
+            assert list3.databases.len() == 1u64
+            assert list3.active == "current.duckdb"
+        }
+
+        let saw_switch_2 = false
+        let saw_switch_3 = false
+        loop {
+            match sub.try_recv() {
+                .Ok(.EpochSwitched { prev_epoch_id: 1u64, next_epoch, .. }) => {
+                    if next_epoch.id() == 2u64 && next_epoch.db_name() == "incident-42.duckdb" {
+                        saw_switch_2 = true
+                    }
+                }
+                .Ok(.EpochSwitched { prev_epoch_id: 2u64, next_epoch, .. }) => {
+                    if next_epoch.id() == 3u64 && next_epoch.db_name() == "current.duckdb" {
+                        saw_switch_3 = true
+                    }
+                }
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        assert saw_switch_2
+        assert saw_switch_3
+
+        let settings_dir = std.path.join(sessions_dir, SETTINGS_DIR_NAME)
+        assert read_selection(settings_dir)? == .Some("current.duckdb")
+    }
+}
+
+test "Managed Catalog security: rejects symlinks, hardlink alias deletion, and failed migration switch keeps Epoch(N) intact" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-session-sec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("managed")?
+        let outside_file = tmp.join("outside.duckdb")?
+
+        {
+            let s_out = store.Store.open(outside_file, ddl)?
+            defer store.Store.close(move s_out)
+            s_out.checkpoint()?
+        }
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        defer Coordinator.close(move coord)
+
+        let w1 = coord.acquire_write_lease()?
+        let _ = WriteLease.commit_traces(
+            move w1
+            build_single_span_batch(policy, 5u64, 5u64, 55u64, "keep-me", 5_000_000u64)?
+        )?
+        coord.record_rejection(ingest.RejectionSample.UnsupportedSummary)
+        let epoch_before = coord.epoch()
+
+        let link_path = std.path.join(sessions_dir, "evil-link.duckdb")
+        std.sys.Fs.symlink(outside_file, link_path)?
+
+        let active_path = std.path.join(sessions_dir, "current.duckdb")
+        let alias_path = std.path.join(sessions_dir, "alias.duckdb")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(active_path), std.path.OsPath.from_str(alias_path))?
+
+        let bad_v26 = std.path.join(sessions_dir, "legacy26.duckdb")
+        {
+            let db26 = duckdb_sys.Database.open(bad_v26)?
+            defer duckdb_sys.Database.close(move db26)
+            let conn26 = duckdb_sys.Connection.connect(db26)?
+            defer duckdb_sys.Connection.disconnect(move conn26)
+            conn26.exec("create table schema_meta (version integer); insert into schema_meta values (26)")?
+        }
+
+        provide { Catalog.Managed(coord, sessions_dir) } {
+            let list = catalog_list()?
+            for i in 0u64..list.databases.len() {
+                assert list.databases.items.get(i).name != "evil-link.duckdb"
+            }
+
+            let open_sym = try { catalog_open("evil-link.duckdb")? }
+            assert open_sym is .Err(.UnsafePath { .. })
+
+            let del_sym = try { catalog_delete("evil-link.duckdb")? }
+            assert del_sym is .Err(.UnsafePath { .. })
+            assert std.sys.Fs.exists(outside_file)?
+
+            let del_alias = try { catalog_delete("alias.duckdb")? }
+            assert del_alias is .Err(.ActiveDatabaseDelete { .. })
+
+            assert (try { catalog_open("../outside.duckdb")? }) is .Err(.InvalidDatabaseName { .. })
+            assert (try { catalog_create("../outside")? }) is .Err(.InvalidDatabaseName { .. })
+            assert (try { catalog_delete("../outside.duckdb")? }) is .Err(.InvalidDatabaseName { .. })
+
+            let open_v26 = try { catalog_open("legacy26.duckdb")? }
+            assert open_v26 is .Err(.Migration { error: .UnsupportedLegacyVersion { version: 26i64, .. } })
+            assert coord.epoch() == epoch_before
+            assert coord.phase() is .Running
+            assert coord.rejection_snapshot().total_rejected == 1u64
+            let r = coord.acquire_read_lease()?
+            let tc = try { r.trace_count()? }
+            ReadLease.release(move r)
+            assert tc == .Ok(1u64)
+        }
+    }
+}
+
+test "Pinned Catalog refuses create, open, and delete cleanly with PinnedMode" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let coord = Coordinator.open_pinned(":memory:", ddl)?
+        defer Coordinator.close(move coord)
+
+        assert coord.mode() is .Pinned
+        assert coord.epoch().id() == 1u64
+        assert coord.epoch().db_name() == ":memory:"
+
+        provide { Catalog.Pinned(coord) } {
+            let list = catalog_list()?
+            assert !list.managed
+            assert list.active == ":memory:"
+            assert list.databases.is_empty()
+
+            assert (try { catalog_create("other")? }) is .Err(.PinnedMode { operation: "create_database" })
+            assert (try { catalog_open("other.duckdb")? }) is .Err(.PinnedMode { operation: "open_database" })
+            assert (try { catalog_delete("other.duckdb")? }) is .Err(.PinnedMode { operation: "delete_database" })
+        }
+    }
+}
+
+test "Fenced switch waits for active ReadLease to release before switching Epoch(1) -> Epoch(2)" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-session-drain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("managed")?
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        defer Coordinator.close(move coord)
+
+        let sub = coord.subscribe()
+        defer std.sync.Channel.release(move sub)
+
+        // Hold an active ReadLease on Epoch(1).
+        let lease = coord.acquire_read_lease()?
+        assert coord.active_readers() == 1u64
+
+        // Spawn a background switch that must drain behind `lease`.
+        let coord_ch = std.sync.Channel.new<Coordinator>(1u64)
+        let dir_ch = std.sync.Channel.new<str>(1u64)
+        match coord_ch.try_send(Coordinator.share(coord)) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => Coordinator.release(move item)
+            .Err(.Closed { item }) => Coordinator.release(move item)
+        }
+        let _ = dir_ch.try_send(sessions_dir.clone())
+        let done_ch = std.sync.Channel.new<u64>(1u64)
+
+        scope {
+            let switcher = fork {
+                match try { coord_ch.recv()? } {
+                    .Ok(c_bg) => {
+                        defer Coordinator.release(move c_bg)
+                        match try { dir_ch.recv()? } {
+                            .Ok(d_bg) => {
+                                let created = try { c_bg.managed_create_database(d_bg, "next-epoch")? }
+                                match created {
+                                    .Ok(_) => { let _ = done_ch.try_send(c_bg.epoch().id()) }
+                                    .Err(_) => { let _ = done_ch.try_send(0u64) }
+                                }
+                            }
+                            .Err(_) => { let _ = done_ch.try_send(0u64) }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            // Wait deterministically on DrainStarted event (no Clock.sleep polling!).
+            let drain_ev = sub.recv() catch {
+                std.sync.ChannelClosed { .. } => Event.Closed { final_epoch_id: 0u64 }
+            }
+            assert drain_ev == Event.DrainStarted { epoch_id: 1u64 }
+            assert coord.phase() is .DrainingSwitch
+
+            // New read leases MUST be refused with SwitchingEpoch while draining!
+            let blocked = try { coord.acquire_read_lease()? }
+            match blocked {
+                .Ok(l) => {
+                    ReadLease.release(move l)
+                    assert false
+                }
+                .Err(.SwitchingEpoch { epoch_id }) => assert epoch_id == 1u64
+                .Err(_) => assert false
+            }
+
+            // Existing lease on Epoch(1) can still read safely before release!
+            let ver = try { lease.schema_version()? }
+            // Release lease -> unblocks switch to Epoch(2)!
+            ReadLease.release(move lease)
+            assert ver == .Ok(30i64)
+
+            let final_epoch = done_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u64
+            }
+            assert final_epoch == 2u64
+            std.tasks.Task.join_ok(move switcher)
+        }
+        std.sync.Channel.close_drain(move coord_ch) { move c_left => Coordinator.release(move c_left) }
+        std.sync.Channel.release(move dir_ch)
+        std.sync.Channel.release(move done_ch)
+        assert coord.epoch().id() == 2u64
+        assert coord.epoch().db_name() == "next-epoch.duckdb"
+    }
+}
+
+test "Coordinator retention and signal clears advance CommitGen and emit events" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let coord = Coordinator.open_pinned(":memory:", ddl)?
+        defer Coordinator.close(move coord)
+
+        let w = coord.acquire_write_lease()?
+        let (_rep, g1) = WriteLease.commit_traces(
+            move w
+            build_single_span_batch(policy, 2u64, 2u64, 22u64, "ret-span", 10_000u64)?
+        )?
+        assert g1.value() == 1u64
+
+        let ret = coord.enforce_retention(1u64)?
+        assert ret.did_mutate
+        assert coord.commit_gen().value() > g1.value()
+        let g_after_ret = coord.commit_gen().value()
+
+        let (clr, g_after_clr) = coord.clear_all()?
+        assert g_after_clr.value() == g_after_ret + 1u64
+        let _ = clr
+    }
+}
+
+test "Coordinator.close blocks switch hijack during drain and rejects post-close catalog ops" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-close-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("sessions")?
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        defer Coordinator.release(move coord)
+        let sub = coord.subscribe()
+        defer std.sync.Channel.release(move sub)
+
+        // Hold an active ReadLease so Coordinator.close enters DrainingSwitch and blocks.
+        let lease = coord.acquire_read_lease()?
+
+        let close_ch = std.sync.Channel.new<Coordinator>(1u64)
+        let sw_ch = std.sync.Channel.new<Coordinator>(1u64)
+        let dir_ch = std.sync.Channel.new<str>(1u64)
+        let sw_res_ch = std.sync.Channel.new<bool>(1u64)
+
+        match close_ch.try_send(Coordinator.share(coord)) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => Coordinator.release(move item)
+            .Err(.Closed { item }) => Coordinator.release(move item)
+        }
+        match sw_ch.try_send(Coordinator.share(coord)) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => Coordinator.release(move item)
+            .Err(.Closed { item }) => Coordinator.release(move item)
+        }
+        let _ = dir_ch.try_send(sessions_dir.clone())
+
+        scope {
+            let closer = fork {
+                match try { close_ch.recv()? } {
+                    .Ok(c_close) => Coordinator.close(move c_close)
+                    .Err(_) => {}
+                }
+            }
+
+            // Wait deterministically until closer enters DrainingSwitch (holding switch_lock).
+            let drain_ev = sub.recv() catch {
+                std.sync.ChannelClosed { .. } => Event.Closed { final_epoch_id: 0u64 }
+            }
+            assert drain_ev == Event.DrainStarted { epoch_id: 1u64 }
+
+            let switcher = fork {
+                match try { sw_ch.recv()? } {
+                    .Ok(c_sw) => {
+                        defer Coordinator.release(move c_sw)
+                        match try { dir_ch.recv()? } {
+                            .Ok(d_sw) => {
+                                let r = try { c_sw.managed_create_database(d_sw, "hijack")? }
+                                let rejected_closed = match r {
+                                    .Err(.Closed) => true
+                                    _ => false
+                                }
+                                let _ = sw_res_ch.try_send(rejected_closed)
+                            }
+                            .Err(_) => { let _ = sw_res_ch.try_send(false) }
+                        }
+                    }
+                    .Err(_) => { let _ = sw_res_ch.try_send(false) }
+                }
+            }
+
+            // Release the read lease -> closer completes Closed; queued switcher sees Closed!
+            ReadLease.release(move lease)
+
+            let sw_rejected = sw_res_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => false
+            }
+            assert sw_rejected
+            std.tasks.Task.join_ok(move closer)
+            std.tasks.Task.join_ok(move switcher)
+        }
+        std.sync.Channel.close_drain(move close_ch) { move c_left => Coordinator.release(move c_left) }
+        std.sync.Channel.close_drain(move sw_ch) { move c_left => Coordinator.release(move c_left) }
+        std.sync.Channel.release(move dir_ch)
+        std.sync.Channel.release(move sw_res_ch)
+
+        assert coord.phase() is .Closed
+        assert coord.epoch().id() == 1u64
+        assert try { coord.managed_list_databases(sessions_dir)? } is .Err(.Closed)
+        assert try { coord.managed_delete_database(sessions_dir, "current.duckdb")? } is .Err(.Closed)
+    }
+}
+
+test "Catalog security: managed_delete_database and managed_list_databases reject symlinked sessions_dir" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-symlink-dir")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let real_dir = tmp.join("real-sessions")?
+        let link_dir = tmp.join("symlink-sessions")?
+
+        let coord = Coordinator.open_managed(real_dir, ddl)?
+        defer Coordinator.close(move coord)
+
+        // Create a sibling database in real_dir and a symlink pointing to real_dir.
+        let _ = coord.managed_create_database(real_dir, "victim")?
+        let _ = coord.managed_open_database(real_dir, "current.duckdb")?
+        std.sys.Fs.symlink(real_dir, link_dir)?
+
+        assert try { coord.managed_list_databases(link_dir)? } is .Err(.UnsafePath { .. })
+        assert try { coord.managed_delete_database(link_dir, "victim.duckdb")? } is .Err(.UnsafePath { .. })
+        // Victim database must still exist untouched!
+        assert std.sys.Fs.exists(std.path.join(real_dir, "victim.duckdb"))?
+    }
+}

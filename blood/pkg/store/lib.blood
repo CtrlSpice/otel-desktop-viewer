@@ -73,6 +73,7 @@ pub struct TableCounts {
 // Opaque store handle with no raw Database or Connection escape hatches.
 pub linear struct Store {
     priv db: duckdb_sys.Database
+    priv path: str
 }
 
 // Linear typestate transaction pipeline: OpenTx -> SignalWrittenTx -> IndexedTx -> IngestReport.
@@ -597,23 +598,10 @@ pub fn Store.open(
     path: str
     ddl_dir: str
 ) -> Store needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
-    let db = duckdb_sys.Database.open(path) catch { e => fail map_db_err(e) }
-    let init = try {
-        let conn = duckdb_sys.Connection.connect(db) catch { e => fail map_db_err(e) }
-        let res = try { init_schema_v30(conn, ddl_dir)? }
-        duckdb_sys.Connection.disconnect(move conn)
-        match res {
-            .Err(e) => fail e
-            .Ok(_) => {}
-        }
+    let verified = open_verified_v30(path, ddl_dir) catch {
+        e => fail e.to_store_error()
     }
-    match init {
-        .Err(e) => {
-            duckdb_sys.Database.close(move db)
-            fail e
-        }
-        .Ok(_) => Store { db: move db }
-    }
+    VerifiedV30Db.into_store(move verified)
 }
 
 pub fn Store.open_memory(
@@ -622,14 +610,79 @@ pub fn Store.open_memory(
     Store.open(":memory:", ddl_dir)?
 }
 
+pub fn Store.path(s: Store) -> str {
+    s.path.clone()
+}
+
+pub fn Store.is_in_memory(s: Store) -> bool {
+    is_memory_path(s.path)
+}
+
+/// Linear scoped read-only connection handle opened from `Store` without exposing `Store.db`
+/// or any write/DDL capability. Must be closed via `ReadHandle.close`.
+pub linear struct ReadHandle {
+    priv conn: duckdb_sys.Connection
+}
+
+pub fn Store.open_read_handle(s: Store) -> ReadHandle needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    ReadHandle { conn: move conn }
+}
+
+pub fn ReadHandle.prepare(
+    h: ReadHandle
+    sql: str
+) -> duckdb_sys.Statement needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.prepare(sql)?
+}
+
+pub fn ReadHandle.query(
+    h: ReadHandle
+    sql: str
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query(sql)?
+}
+
+pub fn ReadHandle.query_u64(
+    h: ReadHandle
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query_u64(sql)?
+}
+
+pub fn ReadHandle.query_readonly(
+    h: ReadHandle
+    sql: str
+    max_rows: u64
+) -> (duckdb_sys.ResultSet, bool) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.query_readonly(sql, max_rows)?
+}
+
+pub fn ReadHandle.begin_read_only_tx(
+    h: ReadHandle
+) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.conn.exec("begin transaction read only")?
+}
+
+pub fn ReadHandle.end_read_only_tx(
+    h: ReadHandle
+) needs { duckdb_sys.DuckDb } {
+    let _rolled_back = cleanup_exec(h.conn, "rollback")
+}
+
+pub fn ReadHandle.close(move h: ReadHandle) needs { duckdb_sys.DuckDb } {
+    let ReadHandle { conn } = h
+    duckdb_sys.Connection.disconnect(move conn)
+}
+
 pub fn Store.close(move s: Store) needs { duckdb_sys.DuckDb } {
-    let Store { db } = s
+    let Store { db, path: _ } = s
     duckdb_sys.Database.close(move db)
 }
 
 pub fn Store.checkpoint(s: Store) needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
-    let res = try { conn_exec(conn, "CHECKPOINT")? }
+    let res = try { conn_exec(conn, "checkpoint")? }
     duckdb_sys.Connection.disconnect(move conn)
     match res {
         .Err(e) => fail e
@@ -664,6 +717,8 @@ priv fn count_table(
 pub fn Store.table_counts(s: Store) -> TableCounts needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
     let res = try {
+        conn_exec(conn, "begin transaction read only")?
+        defer { let _ = cleanup_exec(conn, "rollback") }
         TableCounts {
             spans: count_table(conn, "spans")?
             logs: count_table(conn, "logs")?
@@ -759,7 +814,6 @@ priv fn store_query_str(
 pub fn Store.begin_ingest(s: Store) -> OpenTx needs { duckdb_sys.DuckDb } fails { Error } {
     let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
     let res = try {
-        conn_exec(conn, "set variant_minimum_shredding_size = 0")?
         conn_exec(conn, "BEGIN TRANSACTION")?
     }
     match res {

@@ -112,8 +112,10 @@ test "schema v30 init on memory and file DB with reopen and wrong version check"
         assert store_query_str(mem, "select current_setting('enable_external_access')::varchar")? == .Some("false")
         assert store_query_str(mem, "select current_setting('allow_community_extensions')::varchar")? == .Some("false")
         assert store_query_str(mem, "select current_setting('autoinstall_known_extensions')::varchar")? == .Some("false")
-        let macro_count = store_query_u64(mem, "select count(*) from duckdb_functions() where function_type = 'macro' and internal = false")?
-        assert (macro_count ?? 0) >= 51
+        let macro_count = store_query_u64(mem, "select count(distinct function_name) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false")?
+        assert macro_count == .Some(19u64)
+        let json_macro_count = store_query_u64(mem, "select count(*) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false and (lower(macro_definition) like '%to_json%' or lower(macro_definition) like '%json_object%' or lower(macro_definition) like '%otel_wire_json%' or lower(macro_definition) like '%otel_otlp_json%' or function_name like '%_json' or function_name like '%_wire' or function_name like '%preview%')")?
+        assert json_macro_count == .Some(0u64)
         let table_count = store_query_u64(mem, "select count(*) from information_schema.tables where table_schema = 'main' and table_name in ('spans', 'logs', 'metric_records', 'metric_points', 'exemplars', 'search_owners', 'search_paths', 'search_values', 'search_postings', 'search_tokens', 'search_token_postings', 'search_services', 'search_service_resources', 'schema_meta')")?
         assert table_count == .Some(14u64)
         let view_count = store_query_u64(mem, "select count(*) from information_schema.tables where table_schema = 'main' and table_type = 'VIEW' and table_name in ('events', 'links', 'metrics', 'metric_datapoints', 'metric_series')")?
@@ -135,21 +137,37 @@ test "schema v30 init on memory and file DB with reopen and wrong version check"
         assert s2.schema_version()? == 30
         assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
 
-        // Wrong schema version fails cleanly.
-        let bad_path = tmp.join("bad.duckdb")?
-        let raw_db = duckdb_sys.Database.open(bad_path)?
+        // Unsupported legacy (< 27) and future (> 30) schema versions fail cleanly.
+        let legacy_path = tmp.join("legacy26.duckdb")?
+        let raw_db = duckdb_sys.Database.open(legacy_path)?
         defer duckdb_sys.Database.close(move raw_db)
         let raw_conn = duckdb_sys.Connection.connect(raw_db)?
         defer duckdb_sys.Connection.disconnect(move raw_conn)
-        raw_conn.exec("create table schema_meta (version integer); insert into schema_meta values (29)")?
+        raw_conn.exec("create table schema_meta (version integer); insert into schema_meta values (26)")?
 
-        let wrong = try {
-            let s3 = Store.open(bad_path, ddl)?
+        let wrong_legacy = try {
+            let s3 = Store.open(legacy_path, ddl)?
             Store.close(move s3)
         }
-        match wrong {
+        match wrong_legacy {
             .Ok(_) => assert false
-            .Err(e) => assert e.message.contains("29")
+            .Err(e) => assert e.message.contains("26")
+        }
+
+        let future_path = tmp.join("future31.duckdb")?
+        let fut_db = duckdb_sys.Database.open(future_path)?
+        defer duckdb_sys.Database.close(move fut_db)
+        let fut_conn = duckdb_sys.Connection.connect(fut_db)?
+        defer duckdb_sys.Connection.disconnect(move fut_conn)
+        fut_conn.exec("create table schema_meta (version integer); insert into schema_meta values (31)")?
+
+        let wrong_future = try {
+            let sf = Store.open(future_path, ddl)?
+            Store.close(move sf)
+        }
+        match wrong_future {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("31")
         }
 
         // Malformed schema_meta column type (BIGINT instead of INTEGER) fails cleanly.
@@ -1221,5 +1239,141 @@ test "WriterSession clears touched TEMP tables after commit_batch and rollback a
         }
         WriterSession.close(move sess3)
         assert t3_rows == 0u64
+    }
+}
+
+test "pure columnar macros, 6 vectorized UDFs, and C sum_bucket_vectors execute on ingested telemetry" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0x1122334455667788u64, 0x99aabbccddeeff01u64)?
+        let rsid = test_span_id(0x0000000000000101u64)?
+        let csid = test_span_id(0x0000000000000202u64)?
+        let traces = build_rich_traces(policy, tid, rsid, csid)?
+        let tx0 = s.begin_ingest()?
+        let tx1 = tx0.write_traces(traces)?
+        let tx2 = tx1.write_search_index()?
+        let _rep = tx2.commit()?
+
+        // Exercise every kept pure relational, time-bucket, Stage-A histogram, and VARIANT macro.
+        assert store_query_str(s, "select floor_div(-3, 2)::varchar")? == .Some("-2")
+        assert store_query_str(s, "select bucket_width_ns(60000000000::bigint, 60)::varchar")? == .Some("1000000000")
+        assert store_query_str(s, "select tz_offset_ns_at(1700000000000000000::bigint, 'UTC')::varchar")? == .Some("0")
+        assert store_query_str(s, "select bucket_start_utc(1700000000000000000::bigint, 'UTC', 0)::varchar")? == .Some("1700000000000000000")
+        assert store_query_str(s, "select exp_zero_cutoff(1.0, 0)::varchar")? == .Some("-1")
+        assert store_query_str(s, "select (downscale_exp_buckets([1::hugeint, 2::hugeint, 3::hugeint, 4::hugeint], 0, 1)).counts::varchar")? == .Some("[3, 7]")
+        assert store_query_str(s, "select (fold_below_cutoff([2::hugeint, 3::hugeint, 5::hugeint], 0, 0)).folded::varchar")? == .Some("2")
+        assert store_query_str(s, "select (zero_fold([2::hugeint, 3::hugeint], -1, 1.0, 0)).folded::varchar")? == .Some("2")
+        assert store_query_str(s, "select pad_left_to_offset([5::hugeint, 6::hugeint], 2, 0)::varchar")? == .Some("[0, 0, 5, 6]")
+        assert store_query_str(s, "select diff_bucket_vectors([10::hugeint, 20::hugeint], [3::hugeint, 5::hugeint])::varchar")? == .Some("[7, 15]")
+        assert store_query_str(s, "select epoch_ns('2026-10-19T18:00:00Z')::varchar")? == .Some("1792432800000000000")
+
+        let tid_uuid = tid.to_uuid()
+        let uuid_hits = store_query_u64(
+            s
+            "select count(*) from spans where trace_id in (select id from uuid_list(['${tid_uuid}']))"
+        )?
+        assert uuid_hits == .Some(2u64)
+
+        // Pure VARIANT macros + vectorized UDFs against ingested spans table
+        let method_text = store_query_str(
+            s
+            "select otel_value_text(attribute_native_field(variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), 'http.method')) from spans where name = 'POST /checkout'"
+        )?
+        assert method_text == .Some("POST")
+
+        let status_kind = store_query_str(
+            s
+            "select otel_value_kind(attributes['http.status_code']) from spans where name = 'POST /checkout'"
+        )?
+        assert status_kind == .Some("int64")
+        assert store_query_str(s, "select otel_type_kind('VARCHAR')")? == .Some("string")
+        let method_parts = store_query_str(
+            s
+            "select otel_value_text_parts(variant_to_parquet_variant(variant_normalize(attributes['http.method']))::struct(metadata blob, value blob)) from spans where name = 'POST /checkout'"
+        )?
+        assert method_parts == .Some("POST")
+        let mp_cnt = store_query_u64(
+            s
+            "select count(*) from metric_points_for('00000000-0000-0000-0000-000000000000'::uuid, null, null)"
+        )?
+        assert mp_cnt == .Some(0u64)
+
+        let search_txt = store_query_str(
+            s
+            "select otel_search_text(attributes['db.system']) from spans where name = 'SELECT orders'"
+        )?
+        assert search_txt == .Some("duckdb")
+
+        let token_hits = store_query_u64(
+            s
+            "select count(*) from spans where (otel_token_mask('[[\"checkout\",\"post\"]]', name, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob)) & 1::ubigint) <> 0::ubigint"
+        )?
+        assert token_hits == .Some(1u64)
+
+        let home_big = store_query_str(
+            s
+            "with p as (select variant_to_parquet_variant(variant_normalize(attributes['big_int']))::struct(metadata blob, value blob) as v from spans where name = 'POST /checkout') select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_big == .Some("9007199254740993")
+
+        let sort_kind = store_query_str(
+            s
+            "with p as (select variant_to_parquet_variant(variant_normalize(attributes['big_int']))::struct(metadata blob, value blob) as v from spans where name = 'POST /checkout') select (otel_metric_sort_info(v.metadata, v.value)).kind from p"
+        )?
+        assert sort_kind == .Some("int64")
+
+        // Streaming C aggregate sum_bucket_vectors works in GROUP BY
+        let agg_buckets = store_query_str(
+            s
+            "select sum_bucket_vectors(v)::varchar from (values ([1::ubigint, 2::ubigint]), ([3::ubigint, 4::ubigint, 5::ubigint])) t(v)"
+        )?
+        assert agg_buckets == .Some("[4, 6, 5]")
+    }
+}
+
+test "reopening legacy v30 DB with Go wire macros purges JSON macros and activates C sum_bucket_vectors" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-macro-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("legacy.duckdb")?
+
+        // Create a valid v30 store first, then inject legacy Go JSON/wire macros + scalar sum_bucket_vectors.
+        {
+            let s1 = Store.open(db_path, ddl)?
+            defer Store.close(move s1)
+            s1.checkpoint()?
+        }
+
+        {
+            let raw_db = duckdb_sys.Database.open(db_path)?
+            defer duckdb_sys.Database.close(move raw_db)
+            let raw_conn = duckdb_sys.Connection.connect(raw_db)?
+            defer duckdb_sys.Connection.disconnect(move raw_conn)
+            raw_conn.exec("create or replace macro otel_value_json(v) as (to_json(v))")?
+            raw_conn.exec("create or replace macro trace_id_wire(id) as (replace(id::varchar, '-', ''))")?
+            raw_conn.exec("create or replace macro span_data_json(x) as (json_object('x', x))")?
+            raw_conn.exec("create or replace macro sum_bucket_vectors(vectors) as (vectors[1])")?
+            raw_conn.exec("create or replace macro span_link_summaries(owner_trace_id) as table (select json_object('t', owner_trace_id) as summary)")?
+            raw_conn.exec("CHECKPOINT")?
+        }
+
+        // Opening with Blood purges all legacy JSON/wire macros and activates C aggregate sum_bucket_vectors.
+        let s2 = Store.open(db_path, ddl)?
+        defer Store.close(move s2)
+        let macro_count = store_query_u64(s2, "select count(distinct function_name) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false")?
+        assert macro_count == .Some(19u64)
+        let json_macro_count = store_query_u64(s2, "select count(*) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false and (lower(macro_definition) like '%to_json%' or lower(macro_definition) like '%json_object%' or function_name in ('otel_value_json', 'trace_id_wire', 'span_data_json', 'span_link_summaries', 'sum_bucket_vectors'))")?
+        assert json_macro_count == .Some(0u64)
+        let agg = store_query_str(s2, "select sum_bucket_vectors(v)::varchar from (values ([2::ubigint, 3::ubigint]), ([5::ubigint, 7::ubigint])) t(v)")?
+        assert agg == .Some("[7, 10]")
+        // VerifiedV30Db locks configuration with external access disabled and variant shredding disabled globally.
+        assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
+        assert store_query_str(s2, "select current_setting('lock_configuration')::varchar")? == .Some("true")
+        assert store_query_str(s2, "select current_setting('variant_minimum_shredding_size')::varchar")? == .Some("0")
     }
 }

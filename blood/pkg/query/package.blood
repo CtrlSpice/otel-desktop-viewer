@@ -1,0 +1,16 @@
+Package {
+    name: "query"
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "signals" }
+        Dep { name: "metrics_math" }
+        Dep { name: "ingest" }
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "store", allow_ffi: true }
+        Dep { name: "session", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "redaction" }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

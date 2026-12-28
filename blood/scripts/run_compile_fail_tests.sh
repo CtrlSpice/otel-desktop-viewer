@@ -22,6 +22,12 @@ copy_pkg() {
 }
 
 copy_pkg "pkg/ids"
+if [ -d "$ROOT/pkg/signals" ]; then
+  copy_pkg "pkg/signals"
+fi
+if [ -d "$ROOT/pkg/metrics_math" ]; then
+  copy_pkg "pkg/metrics_math"
+fi
 copy_pkg "pkg/redaction"
 copy_pkg "pkg/variant"
 if [ -d "$ROOT/pkg/duckdb_sys" ]; then
@@ -51,6 +57,15 @@ if [ -d "$ROOT/pkg/ingest" ]; then
 fi
 if [ -d "$ROOT/pkg/store" ]; then
   copy_pkg "pkg/store"
+fi
+if [ -d "$ROOT/pkg/session" ]; then
+  copy_pkg "pkg/session"
+fi
+if [ -d "$ROOT/pkg/query" ]; then
+  copy_pkg "pkg/query"
+fi
+if [ -d "$ROOT/pkg/mcp_server" ]; then
+  copy_pkg "pkg/mcp_server"
 fi
 if [ -d "$ROOT/pkg/coalescer" ]; then
   copy_pkg "pkg/coalescer"
@@ -299,6 +314,24 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice5.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice5.sh"
+fi
+
+# Slice B2 compile-fail proofs for pkg/signals and pkg/metrics_math.
+if [ -f "$ROOT/scripts/compile_fail_slice_b2.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b2.sh"
+fi
+
+# Slice B3 compile-fail proofs for pkg/store migrations and pkg/session.
+if [ -f "$ROOT/scripts/compile_fail_slice_b3.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b3.sh"
+fi
+
+# Slice B4 compile-fail proofs for QueryEngine, EpochFrameToken, and ReadHandle boundaries.
+if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_b4.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

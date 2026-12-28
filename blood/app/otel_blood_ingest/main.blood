@@ -15,6 +15,7 @@ priv struct CliError {
 
 priv struct CliOptions {
     db_path: str
+    sessions_dir: str
     policy_path: Option<str>
     listen: str
     ddl_dir: Option<str>
@@ -34,7 +35,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage: otel-blood-ingest --db <path> [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db> (--db <path> | --sessions-dir <dir>) [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -107,6 +108,7 @@ priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliEr
 
 priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let db_path: str = ""
+    let sessions_dir: str = ""
     let policy_path: Option<str> = .None
     let listen: str = DEFAULT_LISTEN
     let ddl_dir: Option<str> = .None
@@ -127,6 +129,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             help = true
         } else if arg == "--db" {
             db_path = next_flag_value(args, mut i, "--db")?
+        } else if arg == "--sessions-dir" {
+            sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
         } else if arg == "--policy" {
             policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
         } else if arg == "--listen" {
@@ -169,16 +173,12 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     }
 
     if !help {
-        if db_path.is_empty() {
-            fail cli_err("missing required flag --db <path>")
-        }
-        if db_path == ":memory:" {
-            fail cli_err("--db cannot be :memory:")
-        }
+        let _ = resolve_db_target(db_path, sessions_dir)?
     }
 
     CliOptions {
         db_path: move db_path
+        sessions_dir: move sessions_dir
         policy_path: move policy_path
         listen: move listen
         ddl_dir: move ddl_dir
@@ -250,26 +250,44 @@ priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sy
     }
 }
 
-priv fn supervise_receiver(
+/// Runs the unified non-blocking `http.Reactor` serving OTLP `/v1/traces`, `/v1/logs`,
+/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`.
+priv fn supervise_unified_receiver(
     listener: std.os.Fd,
     signals: std.sys.SignalWatcher,
     policy: redaction.Policy,
     client: coalescer.Client,
+    coord: session.Coordinator,
     server_cfg: receiver_otlp_http.ServerConfig,
 ) -> Option<str> needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
     std.sys.Net
     std.sys.Poll
     std.sys.Clock
     std.sys.Signals
     std.sys.Stdio
+    std.sys.Random
     std.tasks.Tasks
 } {
     let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
-    let sink_ref = std.sync.Shared.share(shared_client)
-    let probe_ref = std.sync.Shared.share(shared_client)
+    let sink_client = std.sync.Shared.share(shared_client)
     defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_client) { move c => coalescer.Client.release(move c) }
+
+    let shared_coord = std.sync.Shared.new_mutex<session.Coordinator>(session.Coordinator.share(coord))
+    let sink_coord = std.sync.Shared.share(shared_coord)
+    let probe_coord = std.sync.Shared.share(shared_coord)
+    let query_coord = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
+
+    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+    let mcp_ref = std.sync.Shared.share(mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_ref)
 
     let cancel_src = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel_src)
@@ -282,12 +300,14 @@ priv fn supervise_receiver(
     defer std.sync.Channel.release(move err_ch)
 
     provide {
-        coalescer.TelemetrySinkLive(policy, sink_ref)
-        coalescer.HealthProbeLive(probe_ref)
+        coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
+        coalescer.HealthProbeCoord(probe_coord)
+        query.Engine.Live(query_coord)
+        mcp_server.McpEndpointLive(mcp_ref)
     } {
         scope {
             let srv_task = fork {
-                receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                receiver_otlp_http.serve_with_mcp(listener, stop_tok, server_cfg) catch {
                     std.sys.IoError { kind, path } => {
                         let _ = err_ch.try_send("${kind}: ${path}")
                     }
@@ -346,9 +366,9 @@ priv fn supervise_receiver(
     }
 }
 
-priv fn run_server() -> u8 needs {
+priv fn run_serve(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
-    std.sys.Env
+    metrics_math.TimeZone
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
@@ -358,8 +378,7 @@ priv fn run_server() -> u8 needs {
     std.sys.Random
     std.tasks.Tasks
 } {
-    let args = std.os.args()
-    let opts = parse_args(args.view_of()) catch {
+    let opts = parse_args(args) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.message}")
             std.sys.Stdio.eprintln(usage_text())
@@ -415,16 +434,23 @@ priv fn run_server() -> u8 needs {
         profile: opts.profile
     }
 
-    let db = store.Store.open(opts.db_path, ddl_dir) catch {
+    let target = resolve_db_target(opts.db_path, opts.sessions_dir) catch {
         e => {
-            std.sys.Stdio.eprintln("error: failed to open store: ${e.message}")
+            std.sys.Stdio.eprintln("error: ${e.message}")
             return 1u8
         }
     }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
+    let active_db = coord.active_path()
 
     let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
         e => {
-            store.Store.close(move db)
+            session.Coordinator.close(move coord)
             std.sys.Stdio.eprintln("error: failed to listen on ${opts.listen}: ${e}")
             return 1u8
         }
@@ -432,14 +458,14 @@ priv fn run_server() -> u8 needs {
     let nb = try { std.sys.Net.set_nonblocking(listener, true)? }
     if nb is .Err(e) {
         std.sys.Net.close_quiet(move listener)
-        store.Store.close(move db)
+        session.Coordinator.close(move coord)
         std.sys.Stdio.eprintln("error: failed to set listener non-blocking: ${e}")
         return 1u8
     }
     let bound_port = std.sys.Net.local_port(listener) catch {
         e => {
             std.sys.Net.close_quiet(move listener)
-            store.Store.close(move db)
+            session.Coordinator.close(move coord)
             std.sys.Stdio.eprintln("error: failed to read bound port: ${e}")
             return 1u8
         }
@@ -448,45 +474,99 @@ priv fn run_server() -> u8 needs {
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
         e => {
             std.sys.Net.close_quiet(move listener)
-            store.Store.close(move db)
+            session.Coordinator.close(move coord)
             std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
             return 1u8
         }
     }
 
-    std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${opts.db_path})")
+    std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db})")
 
-    let coalescer_res = try {
-        coalescer.with_coalescer(move db, queue_cfg) { client =>
-            supervise_receiver(listener, signals, policy, client, server_cfg)
-        }?
+    let serve_err = coalescer.with_coordinator(coord, queue_cfg) { client =>
+        supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg)
     }
 
     let _sig_closed = try { std.sys.Signals.close(move signals)? }
     std.sys.Net.close_quiet(move listener)
+    session.Coordinator.close(move coord)
 
-    match coalescer_res {
-        .Err(e) => {
-            std.sys.Stdio.eprintln("error: coalescer failed: ${e.message}")
+    match serve_err {
+        .None => 0u8
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("error: server failed: ${msg}")
             1u8
-        }
-        .Ok((serve_err, db_back)) => {
-            let _ckpt = try { db_back.checkpoint()? }
-            store.Store.close(move db_back)
-            match serve_err {
-                .None => 0u8
-                .Some(msg) => {
-                    std.sys.Stdio.eprintln("error: server failed: ${msg}")
-                    1u8
-                }
-            }
         }
     }
 }
 
-/// Entrypoint for the Collector-free OTLP/HTTP ingest server binary.
+priv fn is_read_or_session_subcommand(s: str) -> bool {
+    s == "status"
+        || s == "query"
+        || s == "traces"
+        || s == "logs"
+        || s == "metrics"
+        || s == "evals"
+        || s == "clear"
+        || s == "db"
+}
+
+priv fn run_cli() -> u8 needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} {
+    let args = std.os.args()
+    if args.is_empty() {
+        return run_serve(args.view_of())
+    }
+    let first = args[0u64]
+    if first == "serve" {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return run_serve(rest.view_of())
+    }
+    if first == "mcp" {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return run_mcp_stdio_subcommand(rest.view_of())
+    }
+    if is_read_or_session_subcommand(first) {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        let (code, out, err) = run_subcommand_capture(first, rest.view_of())
+        if !out.is_empty() {
+            std.sys.Stdio.write_out("${out}\n") catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+                    return 1u8
+                }
+            }
+        }
+        if !err.is_empty() {
+            std.sys.Stdio.eprintln(err)
+        }
+        return code
+    }
+    // Preserve default flag-first behavior for `blood/oracle/` compatibility!
+    run_serve(args.view_of())
+}
+
+/// Entrypoint for the Collector-free OTLP/HTTP + MCP server & CLI binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, duckdb_sys.DuckDbLive } {
-        run_server()
+    provide {
+        std.sys.Host
+        std.tasks.Tasks = std.tasks.PoolTasks
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+    } {
+        run_cli()
     }
 }

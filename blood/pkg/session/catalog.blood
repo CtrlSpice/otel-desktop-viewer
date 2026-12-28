@@ -1,0 +1,829 @@
+namespace session
+
+pub const DEFAULT_SESSION_NAME: str = "current.duckdb"
+pub const SETTINGS_DIR_NAME: str = "settings"
+pub const ACTIVE_DATABASE_FILE: str = "active-database"
+pub const MAX_SESSION_NAME_LEN: u64 = 200u64
+pub const MAX_SELECTION_FILE_BYTES: u64 = 4096u64
+
+/// Storage mode of the active session catalog.
+@derive(Copy, Eq, Hash, Show)
+pub enum CatalogMode {
+    Managed
+    Pinned
+}
+
+/// Metadata for one managed capture database file in `sessions_dir`.
+@derive(Eq, Show)
+pub struct DatabaseEntry {
+    pub name: str
+    pub size_bytes: u64
+    pub modified_ns: i64
+    pub active: bool
+}
+
+/// Listing returned by `session.Catalog.list_databases`.
+@derive(Eq, Show)
+pub struct DatabaseList {
+    pub managed: bool
+    pub active: str
+    pub databases: Vec<DatabaseEntry>
+}
+
+/// Typed session, catalog, fencing, and switch errors.
+@derive(Eq, Show)
+pub enum Error {
+    PinnedMode { operation: str }
+    InvalidDatabaseName { raw: str, reason: str }
+    DatabaseNotFound { name: str }
+    DatabaseAlreadyExists { name: str }
+    ActiveDatabaseDelete { name: str }
+    UnsafePath { path: str, reason: str }
+    CorruptSelection { path: str, reason: str }
+    Migration { error: store.MigrationError }
+    SwitchingEpoch { epoch_id: u64 }
+    Closed
+    Storage { message: str }
+    Io { message: str }
+}
+
+/// Algebraic effect seam separating Managed multi-database sessions from Pinned (`--db` / `:memory:`) mode.
+pub service Catalog {
+    fn mode() -> CatalogMode
+    fn list_databases() -> DatabaseList fails { Error }
+    fn create_database(raw_name: str) -> DatabaseList fails { Error }
+    fn open_database(name: str) -> DatabaseList fails { Error }
+    fn delete_database(name: str) -> DatabaseList fails { Error }
+}
+
+// ============================================================================
+// Pure `.duckdb` Session Filename Validation (zero I/O, cross-platform safe)
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ends_with_duckdb_ci(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 7u64 {
+        return false
+    }
+    let want: [u8] = ".duckdb"
+    let base: u64 = b.len - 7u64
+    for i in 0u64..7u64 {
+        if ascii_lower_byte(b[base + i]) != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_ascii_ci(b: [u8], end: u64, want_lower: str) -> bool {
+    let wb: [u8] = want_lower
+    if end != wb.len {
+        return false
+    }
+    for i in 0u64..end {
+        if ascii_lower_byte(b[i]) != wb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_reserved_device_stem(stem: str) -> bool {
+    // Check base prefix before first '.' using raw bytes so arbitrary UTF-8 never traps.
+    let b: [u8] = stem
+    let end: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == '.' {
+            end = i
+            break
+        }
+    }
+    if bytes_eq_ascii_ci(b, end, "con")
+        || bytes_eq_ascii_ci(b, end, "prn")
+        || bytes_eq_ascii_ci(b, end, "aux")
+        || bytes_eq_ascii_ci(b, end, "nul")
+    {
+        return true
+    }
+    if end == 4u64 {
+        let d = b[3]
+        if d >= '1' && d <= '9' {
+            if bytes_eq_ascii_ci(b, 3u64, "com") || bytes_eq_ascii_ci(b, 3u64, "lpt") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validates that `name` is a plain, local, safe `.duckdb` filename.
+/// Rejects empty strings, names > 200 bytes, leading dots, whitespace padding,
+/// `..`, path separators (`/` and `\`), control characters, URI/shell metacharacters,
+/// trailing dots/spaces in stem, and reserved OS device filenames.
+pub fn is_valid_session_filename(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0u64 || b.len > MAX_SESSION_NAME_LEN {
+        return false
+    }
+    if b[0] == '.' || name.trim() != name {
+        return false
+    }
+    if name.contains("..") {
+        return false
+    }
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            return false
+        }
+        if c == '/' || c == '\\' || c == '?' || c == '%' || c == ':'
+            || c == '*' || c == '"' || c == '<' || c == '>' || c == '|'
+        {
+            return false
+        }
+    }
+    if !ends_with_duckdb_ci(name) {
+        return false
+    }
+    let stem = name[0u64..(b.len - 7u64)]
+    let sb: [u8] = stem
+    if sb.len == 0u64 || stem.trim().is_empty() {
+        return false
+    }
+    let last = sb[sb.len - 1u64]
+    if last == '.' || last == ' ' {
+        return false
+    }
+    if is_reserved_device_stem(stem) {
+        return false
+    }
+    true
+}
+
+/// Normalizes a user-supplied new session name by trimming whitespace and appending
+/// `.duckdb` when omitted, then validating with `is_valid_session_filename`.
+pub fn normalize_new_session_name(raw: str) -> str fails { Error } {
+    let name = raw.trim()
+    if name.is_empty() {
+        fail Error.InvalidDatabaseName {
+            raw: raw.clone()
+            reason: "session name cannot be empty"
+        }
+    }
+    let full = if ends_with_duckdb_ci(name) {
+        move name
+    } else {
+        "${name}.duckdb"
+    }
+    if !is_valid_session_filename(full) {
+        fail Error.InvalidDatabaseName {
+            raw: raw.clone()
+            reason: "must be a plain safe .duckdb filename"
+        }
+    }
+    full
+}
+
+// ============================================================================
+// Private Directory, Symlink, Inode, and Atomic Selection File Helpers
+// ============================================================================
+
+priv fn map_io_err(ctx: str, e: std.sys.IoError) -> Error {
+    Error.Io { message: "${ctx}: ${e}" }
+}
+
+priv fn remove_file_best_effort(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_os(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sync_dir_best_effort(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn random_hex_suffix() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        e => fail Error.Io { message: "random bytes for staging suffix: ${e}" }
+    }
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        std.text.push_hex_u64(mut out, raw.items.get(i).to_u64(), 2u64)
+    }
+    out
+}
+
+/// Ensures `dir` exists as a real non-symlink private directory (mode `0o700` on Unix).
+pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    let os_path = std.path.OsPath.from_str(dir)
+    let st_res = try { std.sys.Fs.stat_os(os_path)? }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail Error.UnsafePath {
+                    path: dir.clone()
+                    reason: "expected a real directory, found non-directory or symlink"
+                }
+            }
+            if !std.os.windows() && (st.mode & 0o077u16) != 0u16 {
+                fail Error.UnsafePath {
+                    path: dir.clone()
+                    reason: "app data directory permissions must be private (0700)"
+                }
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let flavor = std.path.host_flavor()
+            if std.path.parent_view_in(flavor, dir) is .Some(parent) {
+                let parent_str = parent.to_owned()
+                if !parent_str.is_empty() && parent_str != dir {
+                    let parent_exists = std.sys.Fs.exists(parent_str) catch {
+                        e => fail map_io_err("check parent dir", e)
+                    }
+                    if !parent_exists {
+                        std.sys.Fs.make_dir_all(parent_str) catch {
+                            e => fail map_io_err("create parent dirs", e)
+                        }
+                    }
+                }
+            }
+            let _created: bool = try {
+                std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => false
+                e => fail map_io_err("create private dir ${dir}", e)
+            }
+            let verify_st = std.sys.Fs.stat_os(os_path) catch {
+                e => fail map_io_err("stat created dir ${dir}", e)
+            }
+            if !(verify_st.kind is .Dir) {
+                fail Error.UnsafePath {
+                    path: dir.clone()
+                    reason: "created path is not a directory"
+                }
+            }
+            if !std.os.windows() && (verify_st.mode & 0o077u16) != 0u16 {
+                fail Error.UnsafePath {
+                    path: dir.clone()
+                    reason: "app data directory permissions must be private (0700)"
+                }
+            }
+        }
+        .Err(e) => fail map_io_err("stat dir ${dir}", e)
+    }
+}
+
+pub fn ensure_managed_dirs(dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    ensure_private_dir(dir)?
+    let settings_dir = std.path.join(dir, SETTINGS_DIR_NAME)
+    ensure_private_dir(settings_dir)?
+    settings_dir
+}
+
+/// Resolves canonical on-disk entry matching `name` (exact first, then case-insensitive ASCII fold).
+pub fn find_session_entry(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail map_io_err("list directory ${dir}", e)
+    }
+    let fold_match: Option<str> = .None
+    for i in 0u64..entries.len() {
+        let entry_name = entries.items.get(i).name.clone()
+        if entry_name == name {
+            return .Some(move entry_name)
+        }
+        if fold_match is .None && eq_ignore_ascii_case(entry_name, name) {
+            fold_match = .Some(move entry_name)
+        }
+    }
+    fold_match
+}
+
+priv fn verify_regular_in_dir(
+    dir: str
+    name: str
+) -> (str, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    if !is_valid_session_filename(name) {
+        fail Error.InvalidDatabaseName {
+            raw: name.clone()
+            reason: "invalid session database filename"
+        }
+    }
+    let full = std.path.join(dir, name)
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(full)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error.DatabaseNotFound { name: name.clone() }
+        e => fail map_io_err("lstat ${full}", e)
+    }
+    if !(st.kind is .File) {
+        fail Error.UnsafePath {
+            path: full.clone()
+            reason: "database path must be a regular file (symlinks and directories are rejected)"
+        }
+    }
+    let canon_dir = std.sys.Fs.resolve(dir) catch {
+        e => fail map_io_err("resolve dir ${dir}", e)
+    }
+    let canon_full = std.sys.Fs.resolve(full) catch {
+        e => fail map_io_err("resolve file ${full}", e)
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), canon_full) catch {
+        std.NotFound { .. } => fail Error.UnsafePath { path: full.clone(), reason: "resolved path has no parent" }
+    }
+    if parent != canon_dir {
+        fail Error.UnsafePath {
+            path: full.clone()
+            reason: "resolved database path escapes managed directory"
+        }
+    }
+    (move full, st)
+}
+
+/// Reads persisted `settings/active-database` safely using `lstat` and `O_NOFOLLOW`.
+pub fn read_selection(settings_dir: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let sel_path = std.path.join(settings_dir, ACTIVE_DATABASE_FILE)
+    let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(sel_path))? }
+    let st = match st_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        .Err(e) => fail map_io_err("stat selection ${sel_path}", e)
+        .Ok(s) => s
+    }
+    if !(st.kind is .File) || st.len > MAX_SELECTION_FILE_BYTES {
+        fail Error.CorruptSelection {
+            path: sel_path.clone()
+            reason: "selection file is not a small regular file"
+        }
+    }
+    let fd = std.sys.Fs.open(sel_path, .ReadNonBlockNoFollow) catch {
+        e => fail Error.CorruptSelection {
+            path: sel_path.clone()
+            reason: "refused to open selection file with O_NOFOLLOW: ${e}"
+        }
+    }
+    let buf: Vec<u8> = []
+    let read_res = try {
+        let total: u64 = 0u64
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+                e => fail map_io_err("read selection ${sel_path}", e)
+            }
+            if n == 0u64 {
+                break
+            }
+            total += n
+            if total > MAX_SELECTION_FILE_BYTES {
+                fail Error.CorruptSelection {
+                    path: sel_path.clone()
+                    reason: "selection file exceeds ${MAX_SELECTION_FILE_BYTES} bytes"
+                }
+            }
+            buf.push_bytes(chunk.view_of())
+        }
+    }
+    let _closed = try { std.sys.Fs.close(move fd)? }
+    match read_res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()) catch {
+        std.Malformed { .. } => fail Error.CorruptSelection {
+            path: sel_path.clone()
+            reason: "selection file is not valid UTF-8"
+        }
+    }
+    let name = text.trim()
+    if !is_valid_session_filename(name) {
+        fail Error.CorruptSelection {
+            path: sel_path.clone()
+            reason: "selection file is empty or holds an invalid database filename"
+        }
+    }
+    .Some(move name)
+}
+
+/// Atomically persists `name` into `settings/active-database` (temp + fsync + rename + dir sync).
+pub fn write_selection(
+    dir: str
+    name: str
+) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if !is_valid_session_filename(name) {
+        fail Error.InvalidDatabaseName {
+            raw: name.clone()
+            reason: "cannot persist invalid session database filename"
+        }
+    }
+    let settings_dir = ensure_managed_dirs(dir)?
+    let prev = try { read_selection(settings_dir)? }
+    if prev is .Ok(.Some(existing)) && existing == name {
+        return
+    }
+    let dst_path = std.path.join(settings_dir, ACTIVE_DATABASE_FILE)
+    let dst_os = std.path.OsPath.from_str(dst_path)
+    let dst_st = try { std.sys.Fs.stat_os(dst_os)? }
+    if dst_st is .Ok(st) && !(st.kind is .File) {
+        fail Error.UnsafePath {
+            path: dst_path.clone()
+            reason: "active-database target is not a regular file"
+        }
+    }
+
+    let suffix = random_hex_suffix()?
+    let tmp_path = std.path.join(settings_dir, ".active-database-${suffix}")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 0o600u32) catch {
+        e => fail map_io_err("create temp selection ${tmp_path}", e)
+    }
+    let write_res = try {
+        let name_bytes: [u8] = name
+        std.sys.Fs.write_all(fd, name_bytes) catch { e => fail map_io_err("write selection", e) }
+        std.sys.Fs.sync(fd, .Stable) catch { e => fail map_io_err("sync selection", e) }
+    }
+    let close_res = try { std.sys.Fs.close(move fd)? }
+    match write_res {
+        .Err(e) => {
+            let _removed = remove_file_best_effort(tmp_os)
+            fail e
+        }
+        .Ok(_) => {}
+    }
+    if close_res is .Err(e) {
+        let _removed = remove_file_best_effort(tmp_os)
+        fail map_io_err("close temp selection", e)
+    }
+    let rename_res = try { std.sys.Fs.rename_os(tmp_os, dst_os)? }
+    if rename_res is .Err(e) {
+        let _removed = remove_file_best_effort(tmp_os)
+        fail map_io_err("rename selection into place", e)
+    }
+    let _synced = sync_dir_best_effort(std.path.OsPath.from_str(settings_dir))
+}
+
+/// Resolves which managed database file should be opened on startup.
+pub fn resolve_managed_startup_path(dir: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let settings_dir = ensure_managed_dirs(dir)?
+    let selected = read_selection(settings_dir)?
+    match selected {
+        .None => {
+            let target_name = match find_session_entry(dir, DEFAULT_SESSION_NAME)? {
+                .Some(canonical) => canonical
+                .None => DEFAULT_SESSION_NAME.clone()
+            }
+            let db_path = std.path.join(dir, target_name)
+            let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(db_path))? }
+            match st_res {
+                .Ok(st) => {
+                    if !(st.kind is .File) {
+                        fail Error.UnsafePath {
+                            path: db_path.clone()
+                            reason: "default startup database is not a regular file"
+                        }
+                    }
+                }
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+                .Err(e) => fail map_io_err("stat startup db ${db_path}", e)
+            }
+            (move db_path, move target_name)
+        }
+        .Some(sel_name) => {
+            let canonical = match find_session_entry(dir, sel_name)? {
+                .Some(c) => c
+                .None => fail Error.DatabaseNotFound { name: sel_name }
+            }
+            let (full, _) = verify_regular_in_dir(dir, canonical)?
+            (move full, move canonical)
+        }
+    }
+}
+
+priv fn check_path_absent(path: str, label: str) needs { std.sys.Fs } fails { Error } {
+    let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(path))? }
+    match st_res {
+        .Ok(_) => fail Error.DatabaseAlreadyExists { name: label.clone() }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(e) => fail map_io_err("inspect target ${path}", e)
+    }
+}
+
+priv fn check_create_target_and_sidecars_absent(target_path: str, name: str) needs { std.sys.Fs } fails { Error } {
+    check_path_absent(target_path, name)?
+    check_path_absent("${target_path}.wal", "${name}.wal")?
+    check_path_absent("${target_path}.tmp", "${name}.tmp")?
+}
+
+priv fn check_create_sidecars_absent(target_path: str, name: str) needs { std.sys.Fs } fails { Error } {
+    check_path_absent("${target_path}.wal", "${name}.wal")?
+    check_path_absent("${target_path}.tmp", "${name}.tmp")?
+}
+
+priv fn same_owned_file(path: str, expected: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    let .Some(want_id) = expected else {
+        return false
+    }
+    let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(path))? }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return false
+            }
+            match st.file_id() {
+                .Some(got_id) => got_id.dev == want_id.dev && got_id.low == want_id.low && got_id.high == want_id.high
+                .None => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn remove_owned_database_artifacts(db_path: str, expected: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if !same_owned_file(db_path, expected) {
+        return
+    }
+    let _removed_db = remove_file_best_effort(std.path.OsPath.from_str(db_path))
+    let wal_path = "${db_path}.wal"
+    let wal_os = std.path.OsPath.from_str(wal_path)
+    let wal_st = try { std.sys.Fs.stat_os(wal_os)? }
+    if wal_st is .Ok(st) && st.kind is .File {
+        let _removed_wal = remove_file_best_effort(wal_os)
+    }
+    let tmp_path = "${db_path}.tmp"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let tmp_st = try { std.sys.Fs.stat_os(tmp_os)? }
+    if tmp_st is .Ok(st) {
+        if st.kind is .File {
+            let _removed_tmp = remove_file_best_effort(tmp_os)
+        } else if st.kind is .Dir {
+            let _removed_tree = remove_tree_best_effort(tmp_path)
+        }
+    }
+}
+
+/// Stages a brand-new v30 `.duckdb` file in a private directory and publishes it via `link_os`
+/// + `FileId` ownership verification so existing or racing files are never overwritten.
+priv fn stage_and_publish_new_database(
+    dir: str
+    name: str
+    ddl_dir: str
+) -> (str, Option<std.sys.FileId>) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let target_path = std.path.join(dir, name)
+    check_create_target_and_sidecars_absent(target_path, name)?
+
+    let suffix = random_hex_suffix()?
+    let stage_dir = std.path.join(dir, ".create-${suffix}")
+    std.sys.Fs.create_dir_mode(stage_dir, 0o700u32) catch {
+        e => fail map_io_err("create staging directory", e)
+    }
+
+    let stage_path = std.path.join(stage_dir, "create.duckdb")
+    let init_res = try {
+        let verified = store.open_verified_v30(stage_path, ddl_dir) catch {
+            e => fail Error.Migration { error: e }
+        }
+        let s = store.VerifiedV30Db.into_store(move verified)
+        let ck = try { s.checkpoint()? }
+        store.Store.close(move s)
+        if ck is .Err(e) {
+            fail Error.Storage { message: "checkpoint staged db: ${e.message}" }
+        }
+    }
+    if init_res is .Err(e) {
+        let _cleaned = remove_tree_best_effort(stage_dir)
+        fail e
+    }
+
+    let created_st = std.sys.Fs.stat_os(std.path.OsPath.from_str(stage_path)) catch {
+        e => {
+            let _cleaned = remove_tree_best_effort(stage_dir)
+            fail map_io_err("stat staged db", e)
+        }
+    }
+    let created_id = created_st.file_id()
+
+    let sidecar_res = try { check_create_sidecars_absent(target_path, name)? }
+    if sidecar_res is .Err(e) {
+        let _cleaned = remove_tree_best_effort(stage_dir)
+        fail e
+    }
+
+    let link_res = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(stage_path), std.path.OsPath.from_str(target_path))?
+    }
+    if link_res is .Err(e) {
+        let _cleaned = remove_tree_best_effort(stage_dir)
+        if e.kind is .Exists {
+            fail Error.DatabaseAlreadyExists { name: name.clone() }
+        }
+        fail map_io_err("publish new database ${name}", e)
+    }
+
+    let pub_st = std.sys.Fs.stat_os(std.path.OsPath.from_str(target_path)) catch {
+        e => {
+            let _cleaned = remove_tree_best_effort(stage_dir)
+            fail map_io_err("inspect published db", e)
+        }
+    }
+    let _cleaned = remove_tree_best_effort(stage_dir)
+
+    let pub_id = pub_st.file_id()
+    let same_inode = match (created_id, pub_id) {
+        (.Some(a), .Some(b)) => a.dev == b.dev && a.low == b.low && a.high == b.high
+        _ => false
+    }
+    if !(pub_st.kind is .File) || !same_inode {
+        fail Error.DatabaseAlreadyExists { name: name.clone() }
+    }
+    let post_sidecars = try { check_create_sidecars_absent(target_path, name)? }
+    if post_sidecars is .Err(e) {
+        // Only unlink our newly published target file; never delete racing/unowned .wal or .tmp sidecars.
+        if same_owned_file(target_path, pub_id) {
+            let _removed = remove_file_best_effort(std.path.OsPath.from_str(target_path))
+        }
+        fail e
+    }
+    (move target_path, pub_id)
+}
+
+/// Safely removes a non-active managed database and its non-symlink `.wal`/`.tmp` sidecars.
+priv fn safe_remove_database_artifacts(
+    dir: str
+    name: str
+) needs { std.sys.Fs } fails { Error } {
+    let (target_path, _) = verify_regular_in_dir(dir, name)?
+
+    let wal_path = "${target_path}.wal"
+    let wal_os = std.path.OsPath.from_str(wal_path)
+    let wal_st = try { std.sys.Fs.stat_os(wal_os)? }
+    match wal_st {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail Error.UnsafePath {
+                    path: wal_path.clone()
+                    reason: "refusing to delete non-regular WAL sidecar"
+                }
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(e) => fail map_io_err("stat WAL sidecar", e)
+    }
+
+    let tmp_path = "${target_path}.tmp"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let tmp_st = try { std.sys.Fs.stat_os(tmp_os)? }
+    match tmp_st {
+        .Ok(st) => {
+            if st.kind is .Symlink || st.kind is .Other {
+                fail Error.UnsafePath {
+                    path: tmp_path.clone()
+                    reason: "refusing to delete symlink or special .tmp sidecar"
+                }
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(e) => fail map_io_err("stat tmp sidecar", e)
+    }
+
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(target_path)) catch {
+        e => fail map_io_err("remove database ${name}", e)
+    }
+    if wal_st is .Ok(_) {
+        let _removed_wal = remove_file_best_effort(wal_os)
+    }
+    if tmp_st is .Ok(st) {
+        if st.kind is .File {
+            let _removed_tmp = remove_file_best_effort(tmp_os)
+        } else if st.kind is .Dir {
+            let _removed_tree = remove_tree_best_effort(tmp_path)
+        }
+    }
+}
+
+priv fn cmp_database_entry(a: DatabaseEntry, b: DatabaseEntry) -> std.Ordering {
+    if a.active != b.active {
+        return if a.active { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.modified_ns != b.modified_ns {
+        return if a.modified_ns > b.modified_ns { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let ab: [u8] = a.name
+    let bb: [u8] = b.name
+    let min_len = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] {
+            return std.Ordering.Less
+        }
+        if ab[i] > bb[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if ab.len < bb.len {
+        std.Ordering.Less
+    } else if ab.len > bb.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn sort_database_entries(mut entries: Vec<DatabaseEntry>) {
+    let n = entries.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let prev = entries.items.get(j - 1u64)
+            let cur = entries.items.get(j)
+            if cmp_database_entry(cur, prev) is std.Ordering.Less {
+                let tmp = entries.items.get(j).clone()
+                entries.items.set(j, entries.items.get(j - 1u64).clone())
+                entries.items.set(j - 1u64, move tmp)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Lists valid regular `.duckdb` capture files in `dir`, ignoring symlinks and non-regular files.
+pub fn list_managed_entries(
+    dir: str
+    active_name: str
+) -> DatabaseList needs { std.sys.Fs } fails { Error } {
+    let dir_entries = std.sys.Fs.list(dir) catch {
+        e => fail map_io_err("list managed directory ${dir}", e)
+    }
+    let items: Vec<DatabaseEntry> = []
+    for i in 0u64..dir_entries.len() {
+        let name = dir_entries.items.get(i).name.clone()
+        if !is_valid_session_filename(name) {
+            continue
+        }
+        let full = std.path.join(dir, name)
+        let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(full))? }
+        let st = match st_res {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        if !(st.kind is .File) {
+            continue
+        }
+        let size: u64 = st.len
+        let mtime_ns: i64 = st.modified.ns
+        let wal_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str("${full}.wal"))? }
+        if wal_res is .Ok(wst) && wst.kind is .File {
+            size += wst.len
+            if wst.modified.ns > mtime_ns {
+                mtime_ns = wst.modified.ns
+            }
+        }
+        items.push(DatabaseEntry {
+            name: name.clone()
+            size_bytes: size
+            modified_ns: mtime_ns
+            active: name == active_name
+        })
+    }
+    sort_database_entries(mut items)
+    DatabaseList {
+        managed: true
+        active: active_name.clone()
+        databases: move items
+    }
+}

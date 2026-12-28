@@ -1,0 +1,164 @@
+namespace query
+
+priv fn map_session_err(e: session.Error) -> Error {
+    match e {
+        session.Error.SwitchingEpoch { epoch_id } => Error.switching_epoch(epoch_id)
+        session.Error.Closed => Error.closed()
+        other => Error.storage("${other}")
+    }
+}
+
+priv fn clamp_limit(requested: u64, default_lim: u64, max_lim: u64) -> u64 {
+    if requested == 0u64 {
+        default_lim
+    } else if requested > max_lim {
+        max_lim
+    } else {
+        requested
+    }
+}
+
+priv fn rs_str_or_empty(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> str needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        return ""
+    }
+    match try { rs.get_str(col, row)? } {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn rs_opt_u64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        .None
+    } else {
+        .Some(rs.get_u64(col, row))
+    }
+}
+
+priv fn rs_opt_i64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<i64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        .None
+    } else {
+        .Some(rs.get_i64(col, row))
+    }
+}
+
+priv fn rs_opt_f64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<f64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        .None
+    } else {
+        .Some(rs.get_f64(col, row))
+    }
+}
+
+priv fn rs_opt_bool(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<bool> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        .None
+    } else {
+        .Some(rs.get_bool(col, row))
+    }
+}
+
+priv fn rs_trace_id(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.TraceId> needs { duckdb_sys.DuckDb } {
+    let .Some((hi, lo)) = rs.get_uuid_parts(col, row) else {
+        return .None
+    }
+    match try { ids.TraceId.from_parts(hi, lo)? } {
+        .Ok(tid) => .Some(tid)
+        .Err(_) => .None
+    }
+}
+
+priv fn rs_span_id(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.SpanId> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        return .None
+    }
+    let bits = rs.get_u64(col, row)
+    match try { ids.SpanId.from_u64(bits)? } {
+        .Ok(sid) => .Some(sid)
+        .Err(_) => .None
+    }
+}
+
+priv fn rs_entity_uuid(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.EntityUuid> needs { duckdb_sys.DuckDb } {
+    let .Some((hi, lo)) = rs.get_uuid_parts(col, row) else {
+        return .None
+    }
+    .Some(ids.EntityUuid.from_parts(hi, lo))
+}
+
+priv fn rs_variant_blob(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> VariantBlob needs { duckdb_sys.DuckDb } {
+    match rs.get_variant_parts(col, row) {
+        .Some((meta, val)) => VariantBlob { metadata: move meta, value: move val }
+        .None => VariantBlob.empty()
+    }
+}
+
+priv fn parse_metric_type(raw: str, temporality_code: i32, is_monotonic: bool) -> Option<metrics_math.MetricType> {
+    if raw == "Gauge" {
+        return .Some(.Gauge)
+    }
+    if raw == "Summary" {
+        return .Some(.Summary)
+    }
+    let .Ok(temp) = try { metrics_math.AggregationTemporality.from_code(temporality_code)? } else {
+        return .None
+    }
+    if raw == "Sum" {
+        return .Some(.Sum { temporality: temp, is_monotonic: is_monotonic })
+    }
+    if raw == "Histogram" {
+        return .Some(.Histogram { temporality: temp })
+    }
+    if raw == "ExponentialHistogram" {
+        return .Some(.ExponentialHistogram { temporality: temp })
+    }
+    .None
+}
+
+priv fn scalar_value_from_cols(
+    rs: duckdb_sys.ResultSet
+    value_type_col: u64
+    int_col: u64
+    dbl_col: u64
+    row: u64
+) -> metrics_math.ScalarValue needs { duckdb_sys.DuckDb } {
+    let vt = rs_str_or_empty(rs, value_type_col, row)
+    if vt == "Int" && !rs.is_null(int_col, row) {
+        return .Int(rs.get_i64(int_col, row))
+    }
+    if vt == "Double" && !rs.is_null(dbl_col, row) {
+        return .Double(rs.get_f64(dbl_col, row))
+    }
+    if !rs.is_null(int_col, row) {
+        return .Int(rs.get_i64(int_col, row))
+    }
+    if !rs.is_null(dbl_col, row) {
+        return .Double(rs.get_f64(dbl_col, row))
+    }
+    .Empty
+}
+
+priv fn query_single_u64(
+    conn: session.LeasedReadHandle
+    sql: str
+) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let opt = conn.query_u64(sql) catch { e => fail Error.storage(e.message) }
+    opt ?? 0u64
+}
+
+priv fn query_time_bound(
+    conn: session.LeasedReadHandle
+    sql: str
+) -> Option<TimeBound> needs { duckdb_sys.DuckDb } fails { Error } {
+    let rs = conn.query(sql) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    if rs.row_count() == 0u64 || rs.is_null(0u64, 0u64) || rs.is_null(1u64, 0u64) {
+        return .None
+    }
+    .Some(TimeBound {
+        min_ns: ids.TimestampNs.from_u64(rs.get_u64(0u64, 0u64))
+        max_ns: ids.TimestampNs.from_u64(rs.get_u64(1u64, 0u64))
+    })
+}
