@@ -38,6 +38,7 @@
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
   } from '@/components/shared/Import/IngestionIssues.svelte'
@@ -610,19 +611,11 @@
         {/snippet}
         {#snippet controls()}
           {#if overviewRead.error}
-            <div
-              class="flex items-center gap-2 text-xs text-error"
-              role="alert"
-            >
-              <span>{overviewRead.error}</span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs shrink-0 font-normal"
-                onclick={() => void loadOverview(range, queries)}
-              >
-                Retry
-              </button>
-            </div>
+            <ErrorNotice
+              size="xs"
+              message={overviewRead.error}
+              onRetry={() => void loadOverview(range, queries)}
+            />
           {/if}
         {/snippet}
         {#snippet tooltip(datum)}
@@ -722,9 +715,10 @@
         class="block px-3 text-subtle"
       />
       {#if error || pageError}
-        <p class="px-3 text-papaya" role="alert">
-          {[error, pageError].filter(Boolean).join(' · ')}
-        </p>
+        <ErrorNotice
+          message={[error, pageError].filter(Boolean).join(' · ')}
+          class="px-3"
+        />
       {/if}
       <div class="home-services__list">
         {#each services as service (serviceIdentity(service))}
@@ -825,9 +819,10 @@
       label="Loading ingestion issues…"
       class="block px-3 text-subtle"
     />
-    {#if statsError}<p class="px-3 text-papaya" role="alert">
-        {statsError}{stats ? ' · Showing the last successful reading.' : ''}
-      </p>{/if}
+    {#if statsError}<ErrorNotice
+        message={`${statsError}${stats ? ' · Showing the last successful reading.' : ''}`}
+        class="px-3"
+      />{/if}
     <IngestionIssues
       {rejections}
       {importFailures}

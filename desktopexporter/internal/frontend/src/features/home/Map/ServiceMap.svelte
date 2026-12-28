@@ -1,5 +1,6 @@
 <script lang="ts">
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import type { LoadingRequestKey } from '@/components/shared/utils/loading-notice.svelte'
   import { tick, untrack, type Snippet } from 'svelte'
   import { createReadMap } from '@/services/reads'
@@ -621,22 +622,14 @@
   {/snippet}
 </WorkspaceHeader>
 <div class="service-map" aria-busy={busy}>
-  {#if servicesError}<p role="alert" class="p-3 text-papaya">
-      {servicesError}
-    </p>{/if}
-  {#each Object.entries(failures) as [key, failure] (key)}<div
-      class="flex items-center gap-2 p-3"
-    >
-      <p role="alert" class="text-papaya">
-        {failure.service.serviceName || 'Unnamed service'}: {failure.message}
-      </p>
-      <button
-        class="btn btn-ghost btn-sm"
-        onclick={() => loadConnections(failure)}
-      >
-        Retry
-      </button>
-    </div>{/each}
+  {#if servicesError}<ErrorNotice message={servicesError} class="p-3" />{/if}
+  {#each Object.entries(failures) as [key, failure] (key)}
+    <ErrorNotice
+      message={`${failure.service.serviceName || 'Unnamed service'}: ${failure.message}`}
+      onRetry={() => loadConnections(failure)}
+      class="p-3"
+    />
+  {/each}
   <LoadingStatus
     pending={loadingServices || busy}
     label="Loading service map…"

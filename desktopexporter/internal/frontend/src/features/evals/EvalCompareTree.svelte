@@ -10,6 +10,7 @@
   } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
   import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
@@ -1742,23 +1743,13 @@
           {/if}
 
           {#if stepErrorFacetsError}
-            <div
-              class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
-              role="alert"
-            >
-              <span class="min-w-0 truncate">
-                Could not load step error filters.
-              </span>
-              {#if onRetryStepErrorFacets}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs shrink-0 font-normal"
-                  onclick={onRetryStepErrorFacets}
-                >
-                  Retry
-                </button>
-              {/if}
-            </div>
+            <ErrorNotice
+              size="xs"
+              truncate
+              message="Could not load step error filters."
+              onRetry={onRetryStepErrorFacets}
+              class="justify-between px-2 py-1"
+            />
           {/if}
 
           {#if toolFacets.length > 0}

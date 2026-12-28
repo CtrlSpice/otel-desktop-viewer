@@ -66,6 +66,7 @@
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
   import { createDebouncedDetailFetcher } from '@/components/shared/utils/debounced-detail-fetcher.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
   import OverviewBubbleChart, {
@@ -663,23 +664,18 @@
     >
       {#snippet controls()}
         {#if overviewRead.error}
-          <div class="flex items-center gap-2 text-xs text-error" role="alert">
-            <span>{overviewRead.error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs shrink-0 font-normal"
-              onclick={() => {
-                const req = lastOverviewRequest
-                void loadOverview(
-                  req?.startTime ?? null,
-                  req?.endTime ?? null,
-                  req?.query ?? null
-                )
-              }}
-            >
-              Retry
-            </button>
-          </div>
+          <ErrorNotice
+            size="xs"
+            message={overviewRead.error}
+            onRetry={() => {
+              const req = lastOverviewRequest
+              void loadOverview(
+                req?.startTime ?? null,
+                req?.endTime ?? null,
+                req?.query ?? null
+              )
+            }}
+          />
         {/if}
       {/snippet}
       {#snippet tooltip(datum)}
@@ -765,17 +761,22 @@
   {/snippet}
 
   {#snippet main()}
-    {#if displayError || importFailure}
-      <div class="logs-page__placeholder alert alert-error">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="m-[var(--layout-gap)]"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="m-[var(--layout-gap)]"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     <div class="logs-page__table">
       <LogTable
@@ -848,10 +849,6 @@
 
 <style lang="postcss">
   @reference "../../app.css";
-
-  .logs-page__placeholder {
-    @apply m-[var(--layout-gap)];
-  }
 
   .logs-page__table {
     @apply min-h-0 min-w-0 flex-1;

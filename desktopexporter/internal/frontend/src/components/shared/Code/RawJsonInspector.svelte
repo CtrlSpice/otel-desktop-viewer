@@ -13,6 +13,7 @@
   import { createRead } from '@/services/reads'
   import JsonEditor from './JsonEditor.svelte'
   import LoadingStatus from '../LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import RawJsonStatus, { type RawJsonStatusData } from './RawJsonStatus.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
@@ -304,18 +305,15 @@
   {#if !scope?.url}<p class="p-3 text-sm">
       {scope?.unavailable ?? 'Select a record to inspect its raw JSON.'}
     </p>
-  {:else if error}<p class="p-3 text-sm text-error" role="alert">{error}</p>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm"
-      onclick={() => {
+  {:else if error}<ErrorNotice
+      message={error}
+      onRetry={() => {
         currentURL = ''
         requestedURL = ''
         retry++
       }}
-    >
-      Retry
-    </button>
+      class="p-3"
+    />
   {:else if loading}<LoadingStatus
       pending
       label="Loading JSON…"

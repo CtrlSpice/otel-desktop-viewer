@@ -1,5 +1,6 @@
 <script lang="ts">
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import EvalDetailPlaceholder from '@/features/evals/Detail/EvalDetailPlaceholder.svelte'
   import type { ImportFailure } from '@/types/import-types'
@@ -42,9 +43,10 @@
     drawerLabel="Evals"
     mainSurface="base"
   >
-    {#snippet main()}<p class="p-6 text-sm text-error" role="alert">
-        Could not load Evals. Reload the page to try again.
-      </p>{/snippet}
+    {#snippet main()}<ErrorNotice
+        message="Could not load Evals. Reload the page to try again."
+        class="p-6"
+      />{/snippet}
     {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
   </PageLayout>
 {/await}

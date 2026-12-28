@@ -7,6 +7,7 @@
   } from '@hugeicons/core-free-icons'
   import { LogIcon } from '@/icons'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import { createReadMap, type Read } from '@/services/reads'
   import TraceCard from '@/features/traces/TraceCard.svelte'
   import LogCard from '@/features/logs/LogCard.svelte'
@@ -291,10 +292,7 @@
         label={`Loading matching ${active?.signal ?? 'telemetry'}…`}
         requestKey={`${requestKey}:${active?.signal ?? ''}`}
       />
-      {#if active?.read.error}<p role="alert" class="text-papaya">
-          {active.read.error}
-        </p>
-      {/if}
+      {#if active?.read.error}<ErrorNotice message={active.read.error} />{/if}
       {#if active}
         {#each page as card (cardID(card))}
           {#if card.signal === 'traces'}

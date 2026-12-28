@@ -7,6 +7,7 @@
     ChartLineData02Icon,
   } from '@hugeicons/core-free-icons'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import EvalParetoChart from '@/features/evals/EvalParetoChart.svelte'
   import EvalFamilyIcon from '@/features/evals/EvalFamilyIcon.svelte'
@@ -598,9 +599,7 @@
   {#if loadingFrames}
     <p class="mcp-eval-pareto-block__state">Loading eval overview…</p>
   {:else if decodeError}
-    <p class="mcp-eval-pareto-block__state text-papaya" role="alert">
-      {decodeError}
-    </p>
+    <ErrorNotice message={decodeError} class="px-4 py-6" />
   {:else if allRuns.length === 0}
     <p class="mcp-eval-pareto-block__state">No evaluation runs available.</p>
   {:else}

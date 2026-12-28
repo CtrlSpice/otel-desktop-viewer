@@ -10,6 +10,7 @@
     Task01Icon,
   } from '@hugeicons/core-free-icons'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import EvalStepIcon from '@/features/evals/EvalStepIcon.svelte'
@@ -452,7 +453,10 @@
     </div>
 
     {#if error}
-      <p class="mcp-eval-detail__error" role="alert">{error}</p>
+      <ErrorNotice
+        message={error}
+        class="pb-2 [padding-inline:var(--pane-inline-inset)]"
+      />
     {/if}
 
     {#if visiblePayloads.length > 0}
@@ -667,12 +671,6 @@
 
   .mcp-eval-compare-row__note--error {
     color: var(--color-error);
-  }
-
-  .mcp-eval-detail__error {
-    @apply m-0 pb-2 text-sm font-normal text-papaya;
-    padding-inline: var(--pane-inline-inset);
-    overflow-wrap: anywhere;
   }
 
   .mcp-attach-btn--active {

@@ -4,6 +4,7 @@
   import PaneHeader, {
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import { createReadonlyTimeContext } from '@/contexts/time-context.svelte'
   import { setThemeMode } from '@/state/theme.svelte'
   import TraceWaterfallBlock from './TraceWaterfallBlock.svelte'
@@ -524,13 +525,13 @@
         data-block-id={block.id}
         data-block-kind={block.kind}
       >
-        {#if block.status !== 'ok'}
-          <p
-            class={block.status === 'error'
-              ? 'px-4 py-3 text-sm text-papaya'
-              : 'px-4 py-3 text-sm text-subtle'}
-            role={block.status === 'error' ? 'alert' : 'status'}
-          >
+        {#if block.status === 'error'}
+          <ErrorNotice
+            message={block.notice || block.summary}
+            class="px-4 py-3"
+          />
+        {:else if block.status !== 'ok'}
+          <p class="px-4 py-3 text-sm text-subtle" role="status">
             {block.notice || block.summary}
           </p>
         {:else}
@@ -621,10 +622,10 @@
 
 <main class="mcp-canvas">
   {#if contextError}
-    <p class="mcp-canvas__error" role="alert">{contextError}</p>
+    <ErrorNotice message={contextError} class="px-4 py-3" />
   {/if}
   {#if toolError}
-    <p class="mcp-canvas__error" role="alert">{toolError}</p>
+    <ErrorNotice message={toolError} class="px-4 py-3" />
   {:else if loading && !illustration}
     <p class="mcp-canvas__empty">Loading telemetry illustration…</p>
   {:else if !illustration}
@@ -746,10 +747,6 @@
 
   .mcp-canvas__empty {
     @apply px-3 py-6 text-sm text-subtle;
-  }
-
-  .mcp-canvas__error {
-    @apply px-4 py-3 text-sm text-papaya;
   }
 
   .mcp-block {

@@ -5,6 +5,7 @@
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
@@ -207,16 +208,7 @@
           />
         {/if}
         {#if error}
-          <div class="flex items-center gap-2 text-sm text-error" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs font-normal"
-              onclick={() => retry++}
-            >
-              Retry
-            </button>
-          </div>
+          <ErrorNotice message={error} onRetry={() => retry++} />
         {/if}
       </div>
     {/if}

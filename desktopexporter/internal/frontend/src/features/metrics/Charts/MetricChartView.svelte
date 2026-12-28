@@ -20,7 +20,7 @@
   import HistogramChart from '@/features/metrics/Histograms/HistogramChart.svelte'
   import HistogramHeatmap from '@/features/metrics/Histograms/HistogramHeatmap.svelte'
   import HistogramCountLegend from '@/features/metrics/Histograms/HistogramCountLegend.svelte'
-  import UnspecifiedTemporalityCallout from '@/features/metrics/Detail/UnspecifiedTemporalityCallout.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import {
     DEFAULT_METRIC_CHART_HEIGHT,
     MIN_METRIC_CHART_HEIGHT,
@@ -49,6 +49,9 @@
     requestKey?: number
     alwaysEmphasizeQuantiles?: boolean
   } = $props()
+
+  const SPEC_URL =
+    'https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto#L286'
 
   const ctx = getMetricViewContext()
   const chartUnsafeTemporality = $derived(
@@ -102,17 +105,21 @@
 </script>
 
 {#snippet bucketSeriesErrorMessage(err: BucketSeriesError)}
-  <div class="metric-chart-view__placeholder text-error/70">
-    {#if err.kind === 'unspecified'}
-      Aggregation temporality is Unspecified — backend can't safely combine
-      these datapoints.
-    {:else if err.kind === 'boundsMismatch'}
-      Histogram bounds disagree across datapoints in this window — backend can't
-      merge.
-    {:else}
-      {err.message}
-    {/if}
-  </div>
+  {#if err.kind === 'unspecified'}
+    <ErrorNotice
+      layout="centered"
+      message="Aggregation temporality is Unspecified."
+      detail="The backend cannot safely combine these datapoints."
+    />
+  {:else if err.kind === 'boundsMismatch'}
+    <ErrorNotice
+      layout="centered"
+      message="Histogram bounds disagree across datapoints in this window."
+      detail="The backend cannot merge mismatched bucket boundaries."
+    />
+  {:else}
+    <ErrorNotice layout="centered" message={err.message} />
+  {/if}
 {/snippet}
 
 {#snippet histogramChartSlot()}
@@ -221,15 +228,53 @@
     class="block p-3 text-subtle"
   />
 {/key}
-{#if error}<p role="alert" class="p-3 text-papaya">{error}</p>{/if}
+{#if error}<ErrorNotice message={error} class="p-3" />{/if}
 {#if !ctx.metric}
   <div class="metric-chart-view metric-chart-view--empty">
     <p class="text-base-content/40 text-sm">Select a metric to view details</p>
   </div>
 {:else if chartUnsafeTemporality}
-  <!-- UnspecifiedTemporalityCallout replaces the chart surface while any sibling detail view renders independently. -->
-  <div class="metric-chart-view metric-chart-view--fill">
-    <UnspecifiedTemporalityCallout temporalityCode={unsafeTemporalityCode} />
+  <!-- ErrorNotice replaces the chart surface while any sibling detail view renders independently. -->
+  <div class="metric-chart-view--fill">
+    {#if unsafeTemporalityCode === 0}
+      <ErrorNotice
+        layout="centered"
+        detail="OpenTelemetry forbids AGGREGATION_TEMPORALITY_UNSPECIFIED because datapoints cannot be interpreted as delta intervals or cumulative totals."
+      >
+        Cannot chart metric with aggregationTemporality <span
+          class="whitespace-nowrap"
+        >
+          0 (Unspecified)
+        </span>
+        {#snippet action()}
+          <a href={SPEC_URL} target="_blank" rel="noreferrer noopener">
+            OpenTelemetry metrics specification
+          </a>
+        {/snippet}
+      </ErrorNotice>
+    {:else if unsafeTemporalityCode === null}
+      <ErrorNotice
+        layout="centered"
+        message="Cannot chart metric with missing aggregationTemporality"
+      >
+        {#snippet detailContent()}
+          Charting requires <span class="whitespace-nowrap">1 (Delta)</span> or
+          <span class="whitespace-nowrap">2 (Cumulative)</span> aggregation temporality.
+        {/snippet}
+      </ErrorNotice>
+    {:else}
+      <ErrorNotice layout="centered">
+        Cannot chart metric with aggregationTemporality <span
+          class="whitespace-nowrap"
+        >
+          {unsafeTemporalityCode} (Unknown)
+        </span>
+        {#snippet detailContent()}
+          Charting requires <span class="whitespace-nowrap">1 (Delta)</span> or
+          <span class="whitespace-nowrap">2 (Cumulative)</span> aggregation temporality.
+        {/snippet}
+      </ErrorNotice>
+    {/if}
   </div>
 {:else if ctx.isHistogramKind}
   {@render histogramChartSlot()}

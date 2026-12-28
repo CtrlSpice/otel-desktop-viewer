@@ -331,7 +331,6 @@ async function showMetadataExamples(page: Page, theme: string) {
       for (const [tone, text] of [
         ['warning', 'WARN (13)'],
         ['error', 'ERROR (17)'],
-        ['papaya', 'Internal fault'],
       ]) {
         const label = document.createElement('span')
         label.className = 'text-base-content text-sm font-normal'
@@ -404,7 +403,7 @@ for (const { id: theme, colors, syntax } of THEMES) {
       probe.remove()
       return results
     })
-    expect(appearance).toHaveLength(40)
+    expect(appearance).toHaveLength(35)
     for (const badge of appearance) {
       expect(badge.background, badge.kind).toBe('rgba(0, 0, 0, 0)')
       expect(badge.border, badge.kind).toBe('0px')

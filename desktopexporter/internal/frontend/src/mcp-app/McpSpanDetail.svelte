@@ -14,6 +14,7 @@
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import DetailPropertyAttachScope from '@/components/shared/Detail/DetailPropertyAttachScope.svelte'
   import {
@@ -841,7 +842,7 @@
     </div>
 
     {#if error}
-      <p class="px-4 pb-2 text-sm text-papaya" role="alert">{error}</p>
+      <ErrorNotice message={error} class="px-4 pb-2" />
     {/if}
 
     {#if resolvedRows.length > 0}

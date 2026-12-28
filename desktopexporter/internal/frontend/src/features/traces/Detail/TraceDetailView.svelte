@@ -69,6 +69,7 @@
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import ActivityPanel from './ActivityPanel.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LinksPanel from './LinksPanel.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import { formatDuration, formatTimestamp } from '@/utils/time'
@@ -301,8 +302,7 @@
             />{/if}{/snippet}
       </DetailViewTabs>
     {/snippet}
-    {#if error}<p class="p-3 text-papaya" role="alert">{error}</p>
-    {/if}
+    {#if error}<ErrorNotice message={error} class="p-3" />{/if}
     {#if span}<DetailViews
         id={detailViewID}
         showTabs={false}
@@ -587,17 +587,12 @@
       requestKey={activity.logsRequestKey}
       class="block px-3 py-2 text-subtle"
     />
-    {#if activity.logsError}<p class="p-3 text-papaya" role="alert">
-        {activity.logsError}
-      </p>
-      {#if activity.onRetryLogs}<button
-          type="button"
-          class="btn btn-ghost mx-3"
-          onclick={activity.onRetryLogs}
-        >
-          Retry correlated logs
-        </button>{/if}
-    {/if}
+    {#if activity.logsError}<ErrorNotice
+        message={activity.logsError}
+        onRetry={activity.onRetryLogs}
+        retryLabel="Retry correlated logs"
+        class="p-3"
+      />{/if}
     {#if actionSpan && activity.logsKnown && numCombinedEvents === 0}
       <p class="detail-view__section-empty">No events recorded for this span</p>
     {:else if actionSpan}

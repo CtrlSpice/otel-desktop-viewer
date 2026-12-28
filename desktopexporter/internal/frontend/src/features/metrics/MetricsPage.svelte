@@ -139,6 +139,7 @@
     paneTabID,
   } from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import type { AggregationView } from '@/features/metrics/Charts/aggregation'
   import { aggregationViewTabs } from '@/features/metrics/Charts/aggregation-view-tabs'
@@ -1357,20 +1358,12 @@
       >
         {#snippet controls()}
           {#if overviewRead.error}
-            <div
-              class="flex items-center gap-2 text-xs text-error"
-              role="alert"
-            >
-              <span>{overviewRead.error}</span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs shrink-0 font-normal"
-                onclick={() =>
-                  void loadOverview(overviewRange, submittedPredicate)}
-              >
-                Retry
-              </button>
-            </div>
+            <ErrorNotice
+              size="xs"
+              message={overviewRead.error}
+              onRetry={() =>
+                void loadOverview(overviewRange, submittedPredicate)}
+            />
           {/if}
         {/snippet}
         {#snippet tooltip(datum)}
@@ -1581,34 +1574,31 @@
       {/if}
     {/if}
     {#if detailError}
-      <p class="metrics-page__placeholder" role="alert">{detailError}</p>
+      <ErrorNotice message={detailError} class="m-[var(--layout-gap)]" />
     {/if}
     {#if summaryError}
-      <div
-        class="metrics-page__placeholder flex items-center gap-2"
-        role="alert"
-      >
-        <span>{summaryError}</span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          onclick={() => summaryRetry++}
-        >
-          Retry
-        </button>
-      </div>
+      <ErrorNotice
+        message={summaryError}
+        onRetry={() => summaryRetry++}
+        class="m-[var(--layout-gap)]"
+      />
     {/if}
-    {#if displayError || importFailure}
-      <div class="metrics-page__placeholder alert alert-error" role="alert">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="m-[var(--layout-gap)]"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="m-[var(--layout-gap)]"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     {#if !selectedMetric && (displayError || importFailure || (page.loading && !hasMetricRows && !selectedSummary))}
       <div
@@ -1633,9 +1623,10 @@
           label="Loading chart series…"
           class="block p-3 text-subtle"
         />
-        {#if chartSeriesError}<p role="alert" class="p-3 text-papaya">
-            {chartSeriesError}
-          </p>{/if}
+        {#if chartSeriesError}<ErrorNotice
+            message={chartSeriesError}
+            class="p-3"
+          />{/if}
         {#if selectedMetric || !page.selectedID}<MetricChartView
             {aggregateLoading}
             {aggregateSummaryLoading}

@@ -107,6 +107,7 @@
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
 
   import IconButton from '@/components/shared/IconButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
   import OverviewBubbleChart, {
@@ -980,21 +981,16 @@
     >
       {#snippet controls()}
         {#if overviewRead.error}
-          <div class="flex items-center gap-2 text-xs text-error" role="alert">
-            <span>{overviewRead.error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs shrink-0 font-normal"
-              onclick={() =>
-                void loadOverview(
-                  lastOverviewRequest.startTime,
-                  lastOverviewRequest.endTime,
-                  lastOverviewRequest.query
-                )}
-            >
-              Retry
-            </button>
-          </div>
+          <ErrorNotice
+            size="xs"
+            message={overviewRead.error}
+            onRetry={() =>
+              void loadOverview(
+                lastOverviewRequest.startTime,
+                lastOverviewRequest.endTime,
+                lastOverviewRequest.query
+              )}
+          />
         {/if}
       {/snippet}
       {#snippet tooltip(datum)}
@@ -1125,22 +1121,27 @@
 
   {#snippet main()}
     {#if detailError}
-      <p class="traces-page__placeholder" role="alert">{detailError}</p>
+      <ErrorNotice message={detailError} class="m-[var(--layout-gap)]" />
     {/if}
-    {#if previewError}<p class="traces-page__placeholder" role="alert">
-        {previewError}
-      </p>{/if}
-    {#if displayError || importFailure}
-      <div class="traces-page__placeholder alert alert-error">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if previewError}
+      <ErrorNotice message={previewError} class="m-[var(--layout-gap)]" />
+    {/if}
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="m-[var(--layout-gap)]"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="m-[var(--layout-gap)]"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     {#if page.loading && !hasTraceRows && !currentTraceData}
       <div class="traces-page__placeholder traces-empty"></div>
@@ -1153,13 +1154,13 @@
       </div>
     {:else if currentTraceData}
       {#if currentTraceData.unplacedSpanCount > 0}
-        <div class="traces-page__unplaced alert alert-warning" role="alert">
+        <div class="traces-page__unplaced" role="alert">
           <span>
             {currentTraceData.unplacedSpanCount}
-            {currentTraceData.unplacedSpanCount === 1 ? 'span is' : 'spans are'} missing
-            from this trace. Their parent links form a loop, so they have no place
-            in the tree — usually an instrumentation bug in the service that emitted
-            them.
+            {currentTraceData.unplacedSpanCount === 1 ? 'span is' : 'spans are'}
+            missing from this trace. Their parent links form a loop, so they have
+            no place in the tree. This usually points to an instrumentation bug in
+            the service that emitted them.
           </span>
         </div>
       {/if}
@@ -1244,7 +1245,8 @@
      be placed are still worth looking at, and the notice explains why the
      trace is short. */
   .traces-page__unplaced {
-    @apply mx-[var(--layout-gap)] mt-[var(--layout-gap)] mb-0 text-sm;
+    @apply mx-[var(--layout-gap)] mt-[var(--layout-gap)] mb-0 rounded px-3 py-2 text-xs font-normal text-base-content tabular-nums;
+    background: color-mix(in srgb, var(--color-warning) 12%, transparent);
   }
 
   .traces-empty {

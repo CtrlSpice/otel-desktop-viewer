@@ -3,6 +3,7 @@
   import type { LogData } from '@/types/api-types'
   import { LogIcon } from '@/icons'
   import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import { readOTLPText } from '@/services/files/export-service'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
@@ -126,7 +127,7 @@
 
 {#snippet logSection()}
   <DetailBubble label="Log" icon={logIcon} action={logActions} contained>
-    {#if error}<p class="p-3" role="alert">Error: {error}</p>{/if}
+    {#if error}<ErrorNotice message={`Error: ${error}`} class="p-3" />{/if}
     {#if log}
       {#if actionLog?.traceId}
         <div class="log-detail-panel__trace">
