@@ -320,16 +320,24 @@ func TestAggregateLogsAttributeParityWithOtelValueText(t *testing.T) {
 		{name: "log_double_pos_inf", key: "k", setLog: func(m pcommon.Map) { m.PutDouble("k", math.Inf(1)) }},
 		{name: "log_double_neg_inf", key: "k", setLog: func(m pcommon.Map) { m.PutDouble("k", math.Inf(-1)) }},
 		{name: "log_double_1e21", key: "k", setLog: func(m pcommon.Map) { m.PutDouble("k", 1e21) }},
-		{name: "log_bytes", key: "k", setLog: func(m pcommon.Map) { putVal(m, "k", func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte{0, 1, 255}) }) }},
-		{name: "log_array", key: "k", setLog: func(m pcommon.Map) { putVal(m, "k", func(v pcommon.Value) { _ = v.FromRaw([]any{int64(1), "x", nil}) }) }},
-		{name: "log_map", key: "k", setLog: func(m pcommon.Map) { putVal(m, "k", func(v pcommon.Value) { _ = v.FromRaw(map[string]any{"b": true, "a": int64(2)}) }) }},
+		{name: "log_bytes", key: "k", setLog: func(m pcommon.Map) {
+			putVal(m, "k", func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte{0, 1, 255}) })
+		}},
+		{name: "log_array", key: "k", setLog: func(m pcommon.Map) {
+			putVal(m, "k", func(v pcommon.Value) { _ = v.FromRaw([]any{int64(1), "x", nil}) })
+		}},
+		{name: "log_map", key: "k", setLog: func(m pcommon.Map) {
+			putVal(m, "k", func(v pcommon.Value) { _ = v.FromRaw(map[string]any{"b": true, "a": int64(2)}) })
+		}},
 		{name: "log_variant_null_falls_back_to_res", key: "k", setLog: func(m pcommon.Map) { m.PutEmpty("k") }, setRes: func(m pcommon.Map) { m.PutStr("k", "from-res") }},
 		{name: "both_variant_null", key: "k", setLog: func(m pcommon.Map) { m.PutEmpty("k") }, setRes: func(m pcommon.Map) { m.PutEmpty("k") }},
 		{name: "both_missing", key: "k"},
 		{name: "res_int_max", key: "k", setRes: func(m pcommon.Map) { m.PutInt("k", math.MaxInt64) }},
 		{name: "res_bool_false", key: "k", setRes: func(m pcommon.Map) { m.PutBool("k", false) }},
 		{name: "res_double_1e21", key: "k", setRes: func(m pcommon.Map) { m.PutDouble("k", 1e21) }},
-		{name: "res_bytes", key: "k", setRes: func(m pcommon.Map) { putVal(m, "k", func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte{0xde, 0xad}) }) }},
+		{name: "res_bytes", key: "k", setRes: func(m pcommon.Map) {
+			putVal(m, "k", func(v pcommon.Value) { v.SetEmptyBytes().FromRaw([]byte{0xde, 0xad}) })
+		}},
 	}
 
 	batch := plog.NewLogs()
