@@ -299,11 +299,19 @@ func discoveryPlanFor(options discoveryOptions, native bool) (*discoveryPlan, er
 	case "keys", "values":
 		location := discovery.Location{Signal: options.Signal, OwnerType: options.OwnerType}
 		if options.Kind == "keys" {
-			records, err := builder.KeyRecordsFrom(options.Signal, options.OwnerType, query)
-			if err != nil {
-				return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
+			if query.Unfiltered() {
+				var err error
+				statement, err = builder.CatalogueKeys(query, location)
+				if err != nil {
+					return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
+				}
+			} else {
+				records, err := builder.KeyRecordsFrom(options.Signal, options.OwnerType, query)
+				if err != nil {
+					return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
+				}
+				statement = builder.Keys(query, location, records)
 			}
-			statement = builder.Keys(query, location, records)
 			search = "json_extract_string(entry, '$.key')"
 			order = "json_extract_string(entry, '$.key'), json_extract_string(entry, '$.kind')"
 		} else {
