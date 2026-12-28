@@ -3,6 +3,7 @@ export type ViewerReadyInfo = {
   origin: string
   otlpHttpPort?: number
   otlpGrpcPort?: number
+  openBrowser?: boolean
 }
 
 type RawReadyLogPayload = {
@@ -10,6 +11,11 @@ type RawReadyLogPayload = {
   url?: unknown
   otlp_http_port?: unknown
   otlp_grpc_port?: unknown
+  open_browser?: unknown
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === 'boolean'
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -69,6 +75,9 @@ function extractReadyFields(
   }
   if (isFinitePort(fields.otlp_grpc_port)) {
     info.otlpGrpcPort = fields.otlp_grpc_port
+  }
+  if (isBoolean(fields.open_browser)) {
+    info.openBrowser = fields.open_browser
   }
   return info
 }

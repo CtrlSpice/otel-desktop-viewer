@@ -4,14 +4,18 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   protocol,
   session,
   shell,
+  Tray,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
+  type NativeImage,
 } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -37,10 +41,14 @@ import {
   formatCollectorExitError,
   isAuthorizedRestartSender,
   normalizeExternalHttpsUrl,
+  normalizeLocalViewerUrl,
   resolveBinaryPath,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
+  resolveTrayMenuCapabilities,
   sameOrigin,
+  shouldOpenWindowOnStartup,
+  shouldQuitOnAllWindowsClosed,
   verifyViewerOriginRequest,
 } from './runtime-policy.js'
 
@@ -95,6 +103,8 @@ let trustedWindowOrigin: string | null = null
 let mainWindow: BrowserWindow | null = null
 let mainWindowLoadingOrigin: string | null = null
 let recoveryWindow: BrowserWindow | null = null
+let tray: Tray | null = null
+let openWindowWhenReady = false
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
@@ -119,6 +129,172 @@ function resolveLinuxWindowIcon(): string | undefined {
     return undefined
   }
   return path.join(import.meta.dirname, 'icon.png')
+}
+
+function hasActiveTray(): boolean {
+  return tray !== null && !tray.isDestroyed()
+}
+
+function getCollectorState(): CollectorState {
+  return collectorState
+}
+
+function setCollectorState(next: CollectorState): void {
+  collectorState = next
+  refreshTrayMenu()
+}
+
+function loadTrayIcon(): NativeImage | null {
+  try {
+    if (process.platform === 'linux') {
+      const icon = nativeImage.createFromBuffer(
+        readFileSync(path.join(import.meta.dirname, 'tray-icon@2x.png'))
+      )
+      return icon.isEmpty() ? null : icon
+    }
+
+    const icon = nativeImage.createEmpty()
+    icon.addRepresentation({
+      scaleFactor: 1.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon.png')),
+    })
+    icon.addRepresentation({
+      scaleFactor: 2.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon@2x.png')),
+    })
+    icon.addRepresentation({
+      scaleFactor: 3.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon@3x.png')),
+    })
+    if (icon.isEmpty()) {
+      return null
+    }
+    if (process.platform === 'darwin') {
+      const { width, height } = icon.getSize()
+      if (width > 18 || height > 18) {
+        return icon.resize({ width: 16, height: 16 })
+      }
+    }
+    return icon
+  } catch (err) {
+    console.warn(`[${APP_NAME}] Failed to load tray icon:`, err)
+    return null
+  }
+}
+
+function activeViewerBrowserUrl(): string | null {
+  if (collectorState.status !== 'running') {
+    return null
+  }
+  return normalizeLocalViewerUrl(
+    collectorState.collector.ready.url,
+    trustedWindowOrigin
+  )
+}
+
+function openViewerInBrowser(): void {
+  if (collectorState.status !== 'running' || isQuitting()) {
+    return
+  }
+  const url = normalizeLocalViewerUrl(
+    collectorState.collector.ready.url,
+    trustedWindowOrigin
+  )
+  if (url) {
+    void shell.openExternal(url)
+  }
+}
+
+function buildTrayMenuTemplate(): MenuItemConstructorOptions[] {
+  const capabilities = resolveTrayMenuCapabilities({
+    status: collectorState.status,
+    viewerBrowserUrl: activeViewerBrowserUrl(),
+  })
+
+  return [
+    {
+      id: 'tray-open-window',
+      label: 'Open OTel Desktop Viewer',
+      enabled: capabilities.canOpenWindow,
+      click: () => {
+        focusActiveSurface()
+      },
+    },
+    {
+      id: 'tray-open-browser',
+      label: 'Open in Browser',
+      enabled: capabilities.canOpenInBrowser,
+      click: () => {
+        openViewerInBrowser()
+      },
+    },
+    { type: 'separator' },
+    {
+      id: 'tray-open-settings',
+      label: 'Settings…',
+      enabled: capabilities.canOpenSettings,
+      click: () => {
+        void sendMenuAction('open-settings')
+      },
+    },
+    {
+      id: 'tray-restart-viewer',
+      label: 'Restart Viewer',
+      enabled: capabilities.canRestart,
+      click: () => {
+        triggerRestartViewer()
+      },
+    },
+    { type: 'separator' },
+    {
+      id: 'tray-quit',
+      label: 'Quit',
+      enabled: capabilities.canQuit,
+      click: () => {
+        app.quit()
+      },
+    },
+  ]
+}
+
+function refreshTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) {
+    return
+  }
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate()))
+}
+
+function setupTray(): void {
+  if (HEADLESS_MODE || hasActiveTray()) {
+    return
+  }
+  const icon = loadTrayIcon()
+  if (!icon) {
+    return
+  }
+  let nextTray: Tray
+  try {
+    nextTray = new Tray(icon)
+  } catch (err) {
+    console.warn(`[${APP_NAME}] Could not create tray icon:`, err)
+    tray = null
+    return
+  }
+  nextTray.setToolTip(APP_NAME)
+  if (process.platform !== 'darwin') {
+    nextTray.on('click', () => {
+      focusActiveSurface()
+    })
+  }
+  tray = nextTray
+  refreshTrayMenu()
+}
+
+function destroyTray(): void {
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy()
+  }
+  tray = null
 }
 
 function activeRunningCollector(): RunningCollector | null {
@@ -351,7 +527,14 @@ function openOrFocusWindow(): BrowserWindow | null {
 }
 
 async function waitForMainFrameLoad(win: BrowserWindow): Promise<void> {
-  if (win.isDestroyed() || !win.webContents.isLoadingMainFrame()) {
+  if (win.isDestroyed()) {
+    return
+  }
+  const awaitingInitialOrigin =
+    win === mainWindow &&
+    mainWindowLoadingOrigin !== null &&
+    !sameOrigin(win.webContents.mainFrame.url, mainWindowLoadingOrigin)
+  if (!win.webContents.isLoadingMainFrame() && !awaitingInitialOrigin) {
     return
   }
   await new Promise<void>(resolve => {
@@ -563,7 +746,7 @@ async function startCollector(
         collectorState.status === 'running' &&
         collectorState.collector === instance
       ) {
-        collectorState = { status: 'idle' }
+        setCollectorState({ status: 'idle' })
       }
 
       if (!instance.stopping && !isQuitting()) {
@@ -659,8 +842,8 @@ async function restartViewer(): Promise<void> {
           startErr instanceof Error
             ? startErr.message
             : 'Could not launch the viewer.'
-        collectorState = { status: 'failed', error: message }
         trustedWindowOrigin = null
+        setCollectorState({ status: 'failed', error: message })
         try {
           await openOrFocusRecoveryWindow(message)
         } catch {
@@ -685,21 +868,51 @@ async function restartViewer(): Promise<void> {
       return
     }
     if (!started.closed) {
-      collectorState = { status: 'running', collector: started }
+      setCollectorState({ status: 'running', collector: started })
+      if (openWindowWhenReady) {
+        openWindowWhenReady = false
+        openOrFocusWindow()
+      }
     }
   })()
 
-  collectorState = { status: 'restarting', controller, promise: run }
+  setCollectorState({ status: 'restarting', controller, promise: run })
   try {
     await run
   } finally {
-    if (
-      collectorState.status === 'restarting' &&
-      collectorState.promise === run
-    ) {
-      collectorState = { status: 'idle' }
+    openWindowWhenReady = false
+    const state = getCollectorState()
+    if (state.status === 'restarting' && state.promise === run) {
+      setCollectorState({ status: 'idle' })
     }
   }
+}
+
+function triggerRestartViewer(): void {
+  if (collectorState.status === 'failed') {
+    retryStartupFromRecovery().catch(err => {
+      const message = err instanceof Error ? err.message : String(err)
+      void openOrFocusRecoveryWindow(message).catch(() => {})
+    })
+    return
+  }
+  if (collectorState.status !== 'running') {
+    return
+  }
+  restartViewer().catch(err => {
+    if (collectorState.status === 'failed' || isQuitting()) {
+      return
+    }
+    const message = err instanceof Error ? err.message : String(err)
+    if (HEADLESS_MODE) {
+      console.error(`[${APP_NAME}] ${message}`)
+    } else {
+      dialog.showErrorBox(APP_NAME, message)
+    }
+    if (!activeRunningCollector() && liveCollectors.size === 0) {
+      app.quit()
+    }
+  })
 }
 
 function buildMenuTemplate(): MenuItemConstructorOptions[] {
@@ -727,30 +940,7 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
     id: 'restart-viewer',
     label: 'Restart Viewer',
     click: () => {
-      if (collectorState.status === 'failed') {
-        retryStartupFromRecovery().catch(err => {
-          const message = err instanceof Error ? err.message : String(err)
-          void openOrFocusRecoveryWindow(message).catch(() => {})
-        })
-        return
-      }
-      if (collectorState.status !== 'running') {
-        return
-      }
-      restartViewer().catch(err => {
-        if (collectorState.status === 'failed' || isQuitting()) {
-          return
-        }
-        const message = err instanceof Error ? err.message : String(err)
-        if (HEADLESS_MODE) {
-          console.error(`[${APP_NAME}] ${message}`)
-        } else {
-          dialog.showErrorBox(APP_NAME, message)
-        }
-        if (!activeRunningCollector() && liveCollectors.size === 0) {
-          app.quit()
-        }
-      })
+      triggerRestartViewer()
     },
   }
 
@@ -967,8 +1157,8 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
         await stopCollector(started)
         return
       }
-      collectorState = { status: 'running', collector: started }
       trustedWindowOrigin = started.ready.origin
+      setCollectorState({ status: 'running', collector: started })
       openOrFocusWindow()
       closeRecoveryWindow()
     } catch (err) {
@@ -977,20 +1167,19 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
       }
       const message =
         err instanceof Error ? err.message : 'Could not launch the viewer.'
-      collectorState = { status: 'failed', error: message }
+      setCollectorState({ status: 'failed', error: message })
       throw new Error(message)
     }
   })()
 
-  collectorState = { status: 'starting', controller, promise: run }
+  setCollectorState({ status: 'starting', controller, promise: run })
   try {
     await run
   } finally {
-    if (
-      collectorState.status === 'starting' &&
-      collectorState.promise === run
-    ) {
-      collectorState = { status: 'idle' }
+    openWindowWhenReady = false
+    const state = getCollectorState()
+    if (state.status === 'starting' && state.promise === run) {
+      setCollectorState({ status: 'idle' })
     }
   }
 }
@@ -1042,6 +1231,16 @@ function focusActiveSurface(): void {
     openOrFocusWindow()
     return
   }
+  if (collectorState.status === 'restarting') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      focusAppAndWindow(mainWindow)
+      return
+    }
+    openWindowWhenReady = true
+  }
+  if (collectorState.status === 'starting') {
+    openWindowWhenReady = true
+  }
   if (!HEADLESS_MODE && process.platform === 'darwin') {
     app.show()
     app.focus({ steal: true })
@@ -1049,6 +1248,7 @@ function focusActiveSurface(): void {
 }
 
 async function performQuitCleanup(): Promise<void> {
+  destroyTray()
   if (
     collectorState.status === 'starting' ||
     collectorState.status === 'restarting'
@@ -1073,11 +1273,17 @@ app.on('before-quit', event => {
     quitCleanupDone = true
     app.quit()
   })
-  collectorState = { status: 'quitting', promise: cleanupPromise }
+  setCollectorState({ status: 'quitting', promise: cleanupPromise })
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (
+    shouldQuitOnAllWindowsClosed({
+      hasTray: hasActiveTray(),
+      platform: process.platform,
+      headless: HEADLESS_MODE,
+    })
+  ) {
     app.quit()
   }
 })
@@ -1096,12 +1302,16 @@ if (!app.requestSingleInstanceLock()) {
   app
     .whenReady()
     .then(async () => {
+      if (isQuitting()) {
+        return
+      }
       app.setName(APP_NAME)
       if (HEADLESS_MODE) {
         app.dock?.hide()
       }
       configureDefaultSession()
       Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()))
+      setupTray()
 
       const rawArgs = app.isPackaged
         ? process.argv.slice(1)
@@ -1135,24 +1345,37 @@ if (!app.requestSingleInstanceLock()) {
             await stopCollector(started)
             return
           }
-          collectorState = { status: 'running', collector: started }
           trustedWindowOrigin = started.ready.origin
-          openOrFocusWindow()
+          setCollectorState({ status: 'running', collector: started })
+          const shouldOpen =
+            openWindowWhenReady ||
+            shouldOpenWindowOnStartup({
+              openBrowser: started.ready.openBrowser,
+              hasTray: hasActiveTray(),
+              platform: process.platform,
+              headless: HEADLESS_MODE,
+            })
+          openWindowWhenReady = false
+          if (shouldOpen) {
+            openOrFocusWindow()
+          }
         } catch (err) {
           if (isQuitting() || controller.signal.aborted) {
             return
           }
           const message =
             err instanceof Error ? err.message : 'Could not launch the viewer.'
-          collectorState = { status: 'failed', error: message }
+          setCollectorState({ status: 'failed', error: message })
           await openOrFocusRecoveryWindow(message)
+        } finally {
+          openWindowWhenReady = false
         }
       })()
-      collectorState = {
+      setCollectorState({
         status: 'starting',
         controller,
         promise: startupPromise,
-      }
+      })
       await startupPromise
     })
     .catch(err => {

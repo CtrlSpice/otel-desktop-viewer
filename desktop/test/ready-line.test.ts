@@ -68,6 +68,49 @@ test('parseViewerReadyLine ignores unrelated lines, credentials, paths, and non-
   )
 })
 
+test('parseViewerReadyLine preserves boolean open_browser and ignores non-boolean values', () => {
+  const openTrue = JSON.stringify({
+    level: 'info',
+    msg: 'Viewer ready',
+    url: 'http://127.0.0.1:8000',
+    open_browser: true,
+  })
+  assert.deepEqual(parseViewerReadyLine(openTrue), {
+    url: 'http://127.0.0.1:8000',
+    origin: 'http://127.0.0.1:8000',
+    openBrowser: true,
+  })
+
+  const openFalse =
+    '2026-11-29T20:00:00.000-0700\tinfo\tduckdbextension/extension.go:221\tViewer ready\t{"url": "http://127.0.0.1:8123", "open_browser": false}'
+  assert.deepEqual(parseViewerReadyLine(openFalse), {
+    url: 'http://127.0.0.1:8123',
+    origin: 'http://127.0.0.1:8123',
+    openBrowser: false,
+  })
+
+  const omitted = JSON.stringify({
+    level: 'info',
+    msg: 'Viewer ready',
+    url: 'http://127.0.0.1:8000',
+  })
+  const omittedInfo = parseViewerReadyLine(omitted)
+  assert.ok(omittedInfo)
+  assert.equal('openBrowser' in omittedInfo, false)
+
+  for (const invalid of ['false', 'true', 0, 1, null, {}, []]) {
+    const line = JSON.stringify({
+      level: 'info',
+      msg: 'Viewer ready',
+      url: 'http://127.0.0.1:8000',
+      open_browser: invalid,
+    })
+    const info = parseViewerReadyLine(line)
+    assert.ok(info)
+    assert.equal('openBrowser' in info, false)
+  }
+})
+
 test('parsePortInUseLine extracts conflicting ports across Unix and Windows socket errors', () => {
   assert.equal(
     parsePortInUseLine(

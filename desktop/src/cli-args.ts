@@ -112,11 +112,11 @@ function isRecognizedFlagToken(token: string): boolean {
 
 /**
  * Builds the argument array passed to the bundled `otel-desktop-viewer` binary.
- * Only user-supplied CLI flags are forwarded alongside `--open-browser=false`,
- * leaving saved `settings.json` values in charge whenever flags are omitted.
+ * Only user-supplied CLI flags are forwarded, leaving saved `settings.json`
+ * values in charge whenever flags (including `--open-browser`) are omitted.
  */
 export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
-  const forwarded: string[] = ['--open-browser=false']
+  const forwarded: string[] = []
 
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i]
@@ -149,7 +149,18 @@ export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
         const next = rawArgs[i + 1]
         if (next === 'true' || next === 'false') {
           i++
+          forwarded.push(`--open-browser=${next}`)
+        } else {
+          forwarded.push('--open-browser')
         }
+      } else {
+        const value = arg.slice('--open-browser='.length)
+        if (value !== 'true' && value !== 'false') {
+          throw new Error(
+            `Invalid boolean "${value}" for --open-browser: expected "true" or "false".`
+          )
+        }
+        forwarded.push(`--open-browser=${value}`)
       }
       continue
     }

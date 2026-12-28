@@ -40,6 +40,35 @@ export type ViewerVerifyOptions = {
   fetchFn?: typeof fetch
 }
 
+export type StartupWindowPolicyOptions = {
+  openBrowser: boolean | undefined
+  hasTray: boolean
+  platform: NodeJS.Platform
+  headless: boolean
+}
+
+export type WindowAllClosedPolicyOptions = {
+  hasTray: boolean
+  platform: NodeJS.Platform
+  headless: boolean
+}
+
+export type TrayCollectorStatus =
+  'idle' | 'starting' | 'running' | 'failed' | 'restarting' | 'quitting'
+
+export type TrayMenuCapabilitiesOptions = {
+  status: TrayCollectorStatus
+  viewerBrowserUrl: string | null
+}
+
+export type TrayMenuCapabilities = {
+  canOpenWindow: boolean
+  canOpenInBrowser: boolean
+  canOpenSettings: boolean
+  canRestart: boolean
+  canQuit: boolean
+}
+
 const MAX_EXTERNAL_URL_LENGTH = 2048
 const PORT_MIN = 1
 const PORT_MAX = 65535
@@ -149,6 +178,72 @@ export function normalizeExternalHttpsUrl(
     return parsed.toString()
   } catch {
     return null
+  }
+}
+
+export function normalizeLocalViewerUrl(
+  rawUrl: string | null | undefined,
+  trustedOrigin: string | null
+): string | null {
+  if (!rawUrl || !trustedOrigin) {
+    return null
+  }
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:') {
+      return null
+    }
+    if (
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.pathname !== '/' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
+      return null
+    }
+    if (parsed.origin !== trustedOrigin) {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+export function shouldOpenWindowOnStartup(
+  options: StartupWindowPolicyOptions
+): boolean {
+  if (options.openBrowser !== false) {
+    return true
+  }
+  return !options.headless && !options.hasTray && options.platform !== 'darwin'
+}
+
+export function shouldQuitOnAllWindowsClosed(
+  options: WindowAllClosedPolicyOptions
+): boolean {
+  if (options.platform === 'darwin') {
+    return false
+  }
+  if (options.headless) {
+    return true
+  }
+  return !options.hasTray
+}
+
+export function resolveTrayMenuCapabilities(
+  options: TrayMenuCapabilitiesOptions
+): TrayMenuCapabilities {
+  const running = options.status === 'running'
+  const failed = options.status === 'failed'
+  const quitting = options.status === 'quitting'
+  return {
+    canOpenWindow: running || failed,
+    canOpenInBrowser: running && options.viewerBrowserUrl !== null,
+    canOpenSettings: running,
+    canRestart: running || failed,
+    canQuit: !quitting,
   }
 }
 

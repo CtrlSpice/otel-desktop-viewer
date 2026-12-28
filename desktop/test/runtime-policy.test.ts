@@ -4,10 +4,14 @@ import {
   formatCollectorExitError,
   isAuthorizedRestartSender,
   normalizeExternalHttpsUrl,
+  normalizeLocalViewerUrl,
   resolveBinaryPath,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
+  resolveTrayMenuCapabilities,
   sameOrigin,
+  shouldOpenWindowOnStartup,
+  shouldQuitOnAllWindowsClosed,
   verifyViewerOriginRequest,
 } from '../src/runtime-policy.ts'
 
@@ -324,5 +328,253 @@ test('verifyViewerOriginRequest validates import-config payloads, cancels non-OK
       },
     }),
     (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  )
+})
+
+test('normalizeLocalViewerUrl allows only the trusted bare http origin', () => {
+  const origin = 'http://127.0.0.1:8123'
+  assert.equal(normalizeLocalViewerUrl(origin, origin), `${origin}/`)
+  assert.equal(normalizeLocalViewerUrl(`${origin}/`, origin), `${origin}/`)
+  assert.equal(
+    normalizeLocalViewerUrl('http://[::1]:8123', 'http://[::1]:8123'),
+    'http://[::1]:8123/'
+  )
+  assert.equal(normalizeLocalViewerUrl(undefined, origin), null)
+  assert.equal(normalizeLocalViewerUrl(null, origin), null)
+  assert.equal(normalizeLocalViewerUrl('', origin), null)
+  assert.equal(normalizeLocalViewerUrl(origin, null), null)
+  assert.equal(normalizeLocalViewerUrl(origin, ''), null)
+  assert.equal(normalizeLocalViewerUrl('https://127.0.0.1:8123', origin), null)
+  assert.equal(
+    normalizeLocalViewerUrl('http://user:pass@127.0.0.1:8123/', origin),
+    null
+  )
+  assert.equal(
+    normalizeLocalViewerUrl('http://127.0.0.1:8123/traces', origin),
+    null
+  )
+  assert.equal(
+    normalizeLocalViewerUrl('http://127.0.0.1:8123/?a=1', origin),
+    null
+  )
+  assert.equal(
+    normalizeLocalViewerUrl('http://127.0.0.1:8123/#frag', origin),
+    null
+  )
+  assert.equal(normalizeLocalViewerUrl('http://127.0.0.1:9999', origin), null)
+  assert.equal(normalizeLocalViewerUrl('not a url', origin), null)
+})
+
+test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-less Win/Linux apps', () => {
+  for (const platform of ['darwin', 'win32', 'linux'] as const) {
+    assert.equal(
+      shouldOpenWindowOnStartup({
+        openBrowser: true,
+        hasTray: false,
+        platform,
+        headless: false,
+      }),
+      true
+    )
+    assert.equal(
+      shouldOpenWindowOnStartup({
+        openBrowser: undefined,
+        hasTray: true,
+        platform,
+        headless: true,
+      }),
+      true
+    )
+    assert.equal(
+      shouldOpenWindowOnStartup({
+        openBrowser: false,
+        hasTray: true,
+        platform,
+        headless: false,
+      }),
+      false
+    )
+    assert.equal(
+      shouldOpenWindowOnStartup({
+        openBrowser: false,
+        hasTray: false,
+        platform,
+        headless: true,
+      }),
+      false
+    )
+  }
+
+  assert.equal(
+    shouldOpenWindowOnStartup({
+      openBrowser: false,
+      hasTray: false,
+      platform: 'darwin',
+      headless: false,
+    }),
+    false
+  )
+  assert.equal(
+    shouldOpenWindowOnStartup({
+      openBrowser: false,
+      hasTray: false,
+      platform: 'win32',
+      headless: false,
+    }),
+    true
+  )
+  assert.equal(
+    shouldOpenWindowOnStartup({
+      openBrowser: false,
+      hasTray: false,
+      platform: 'linux',
+      headless: false,
+    }),
+    true
+  )
+})
+
+test('shouldQuitOnAllWindowsClosed keeps macOS and tray-backed apps alive', () => {
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: false,
+      platform: 'darwin',
+      headless: false,
+    }),
+    false
+  )
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: false,
+      platform: 'darwin',
+      headless: true,
+    }),
+    false
+  )
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: true,
+      platform: 'win32',
+      headless: true,
+    }),
+    true
+  )
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: true,
+      platform: 'linux',
+      headless: false,
+    }),
+    false
+  )
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: false,
+      platform: 'win32',
+      headless: false,
+    }),
+    true
+  )
+  assert.equal(
+    shouldQuitOnAllWindowsClosed({
+      hasTray: false,
+      platform: 'linux',
+      headless: false,
+    }),
+    true
+  )
+})
+
+test('resolveTrayMenuCapabilities gates each item on collector status and viewer URL', () => {
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'idle',
+      viewerBrowserUrl: 'http://127.0.0.1:8000/',
+    }),
+    {
+      canOpenWindow: false,
+      canOpenInBrowser: false,
+      canOpenSettings: false,
+      canRestart: false,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'starting',
+      viewerBrowserUrl: null,
+    }),
+    {
+      canOpenWindow: false,
+      canOpenInBrowser: false,
+      canOpenSettings: false,
+      canRestart: false,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'running',
+      viewerBrowserUrl: 'http://127.0.0.1:8000/',
+    }),
+    {
+      canOpenWindow: true,
+      canOpenInBrowser: true,
+      canOpenSettings: true,
+      canRestart: true,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'running',
+      viewerBrowserUrl: null,
+    }),
+    {
+      canOpenWindow: true,
+      canOpenInBrowser: false,
+      canOpenSettings: true,
+      canRestart: true,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'failed',
+      viewerBrowserUrl: 'http://127.0.0.1:8000/',
+    }),
+    {
+      canOpenWindow: true,
+      canOpenInBrowser: false,
+      canOpenSettings: false,
+      canRestart: true,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'restarting',
+      viewerBrowserUrl: null,
+    }),
+    {
+      canOpenWindow: false,
+      canOpenInBrowser: false,
+      canOpenSettings: false,
+      canRestart: false,
+      canQuit: true,
+    }
+  )
+  assert.deepEqual(
+    resolveTrayMenuCapabilities({
+      status: 'quitting',
+      viewerBrowserUrl: 'http://127.0.0.1:8000/',
+    }),
+    {
+      canOpenWindow: false,
+      canOpenInBrowser: false,
+      canOpenSettings: false,
+      canRestart: false,
+      canQuit: false,
+    }
   )
 })

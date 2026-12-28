@@ -233,7 +233,7 @@ test('packaged desktop app honors settings.json, imports via menu, restarts onto
         .poll(queryCounts, { timeout: 15_000 })
         .toEqual([manifest.storedCounts.spans, 0, 0])
 
-      // 2. Native Settings menu item hides browser-launch toggle and restarts cleanly onto a free port
+      // 2. Native Settings menu item shows desktop window-on-startup toggle and restarts cleanly onto a free port
       await electronApp.evaluate(({ Menu }) => {
         const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
         item?.click(item, undefined, {})
@@ -241,6 +241,12 @@ test('packaged desktop app honors settings.json, imports via menu, restarts onto
       let dialogLoc = page.getByRole('dialog', { name: 'Settings' })
       await dialogLoc.waitFor({ state: 'visible' })
       await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
+      await expect(
+        dialogLoc.getByRole('checkbox', { name: 'Open window on startup' })
+      ).toBeVisible()
+      await expect(
+        dialogLoc.getByRole('checkbox', { name: 'Open window on startup' })
+      ).toBeChecked()
       await expect(
         dialogLoc.getByRole('checkbox', { name: 'Open browser on startup' })
       ).toHaveCount(0)
@@ -531,4 +537,209 @@ test('packaged desktop app opens recovery view on startup port conflict and reco
       retryDelay: 200,
     })
   }
+})
+
+async function runBackgroundStartupCase(options: {
+  settingsOpenBrowser: boolean
+  extraLaunchArgs: ReadonlyArray<string>
+}): Promise<void> {
+  const { electronExecutable, bundledCliExecutable } = resolvePackagedPaths()
+  const [uiPort, httpPort, grpcPort] = await reservePorts(3)
+  assert.ok(uiPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-background-')
+  )
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(
+      path.join(sandboxRoot, 'home', 'Library', 'Application Support'),
+      { recursive: true, mode: 0o700 }
+    )
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: uiPort,
+          httpPort,
+          grpcPort,
+          openBrowser: options.settingsOpenBrowser,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [
+      `--user-data-dir=${electronUserData}`,
+      ...options.extraLaunchArgs,
+    ]
+    if (process.platform === 'linux' && process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+
+    try {
+      const settingsUrl = `http://127.0.0.1:${uiPort}/api/settings`
+      await expect
+        .poll(
+          async () => {
+            try {
+              const res = await fetch(settingsUrl)
+              if (!res.ok) {
+                return null
+              }
+              const body = (await res.json()) as {
+                effective?: { openBrowser?: boolean }
+              }
+              return body.effective?.openBrowser ?? null
+            } catch {
+              return null
+            }
+          },
+          { timeout: 35_000 }
+        )
+        .toBe(false)
+
+      // No window should open during background startup
+      assert.equal(electronApp.windows().length, 0)
+
+      // Packaged tray icons load cleanly from app.asar
+      const trayIconCheck = await electronApp.evaluate(
+        ({ app, nativeImage }) => {
+          const fs = process.getBuiltinModule('node:fs')
+          const pathMod = process.getBuiltinModule('node:path')
+          const outDir = pathMod.join(app.getAppPath(), 'out')
+          const icon = nativeImage.createEmpty()
+          icon.addRepresentation({
+            scaleFactor: 1.0,
+            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon.png')),
+          })
+          icon.addRepresentation({
+            scaleFactor: 2.0,
+            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon@2x.png')),
+          })
+          icon.addRepresentation({
+            scaleFactor: 3.0,
+            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon@3x.png')),
+          })
+          return {
+            isEmpty: icon.isEmpty(),
+            size: icon.getSize(),
+            scaleFactors: icon.getScaleFactors(),
+          }
+        }
+      )
+      assert.equal(trayIconCheck.isEmpty, false)
+      assert.deepEqual(trayIconCheck.size, { width: 16, height: 16 })
+      if (process.platform === 'darwin') {
+        assert.deepEqual(trayIconCheck.scaleFactors, [1, 2, 3])
+      }
+
+      // Collector still ingests OTLP data while running with zero windows
+      const fixtureDir = path.join(repoRoot, 'testdata', 'otlp', 'small')
+      const manifest = JSON.parse(
+        await readFile(path.join(fixtureDir, 'manifest.json'), 'utf8')
+      ) as FixtureManifest
+      const [firstRequest] = manifest.requests
+      assert.ok(firstRequest)
+      const payload = await readFile(
+        path.join(fixtureDir, firstRequest.file),
+        'utf8'
+      )
+      const ingestRes: Response = await fetch(
+        `http://127.0.0.1:${httpPort}/v1/${firstRequest.signal}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }
+      )
+      assert.equal(ingestRes.status, 200)
+
+      const queryCounts = (): number[] => {
+        const raw = execFileSync(
+          bundledCliExecutable,
+          [
+            'query',
+            '--json',
+            'select (select count(*) from spans), (select count(*) from logs), (select count(*) from metric_datapoints)',
+          ],
+          { env, encoding: 'utf8' }
+        )
+        const parsed = JSON.parse(raw) as {
+          rows: Array<Array<number | string>>
+        }
+        return (parsed.rows[0] ?? []).map(Number)
+      }
+      await expect
+        .poll(queryCounts, { timeout: 15_000 })
+        .toEqual([manifest.storedCounts.spans, 0, 0])
+
+      // Triggering open-settings from a cold closed state opens the window and displays Settings
+      const windowPromise = electronApp.waitForEvent('window', {
+        timeout: 20_000,
+      })
+      await electronApp.evaluate(({ Menu }) => {
+        const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
+        item?.click(item, undefined, {})
+      })
+      const page = await windowPromise
+      const dialogLoc = page.getByRole('dialog', { name: 'Settings' })
+      await dialogLoc.waitFor({ state: 'visible', timeout: 15_000 })
+      await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
+      const startupToggle = dialogLoc.getByRole('checkbox', {
+        name: 'Open window on startup',
+      })
+      await expect(startupToggle).toBeVisible()
+      if (options.settingsOpenBrowser) {
+        await expect(startupToggle).toBeChecked()
+        await expect(dialogLoc.getByText('currently: Off (flag)')).toBeVisible()
+      } else {
+        await expect(startupToggle).not.toBeChecked()
+      }
+    } finally {
+      await electronApp.close()
+    }
+
+    for (const port of [uiPort, httpPort, grpcPort]) {
+      const probe = net.createServer()
+      probe.listen(port, '127.0.0.1')
+      await once(probe, 'listening')
+      await new Promise<void>(resolve => {
+        probe.close(() => resolve())
+      })
+    }
+  } finally {
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+  }
+}
+
+test('packaged desktop app stays in background when openBrowser is false in settings.json or overridden via --open-browser=false', async () => {
+  await runBackgroundStartupCase({
+    settingsOpenBrowser: false,
+    extraLaunchArgs: [],
+  })
+  await runBackgroundStartupCase({
+    settingsOpenBrowser: true,
+    extraLaunchArgs: ['--open-browser=false'],
+  })
 })
