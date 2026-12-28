@@ -1,9 +1,10 @@
 # Vite build output embedded by Go (//go:embed). Excluded from GitHub
-# language stats so the repo bar reflects source, not minified bundles, and
-# kept byte-identical across platforms so Windows checkouts do not rewrite LF
-# bundles to CRLF.
-desktopexporter/internal/server/static/** linguist-generated=true -text
-internal/mcpserver/assets/** linguist-generated=true -text
+# language stats so the repo bar reflects source, not minified bundles, kept
+# byte-identical across platforms so Windows checkouts do not rewrite LF bundles
+# to CRLF, and exempt from whitespace checks so git diff --check ignores
+# trailing spaces inside minified template literals.
+desktopexporter/internal/server/static/** linguist-generated=true -text -whitespace
+internal/mcpserver/assets/** linguist-generated=true -text -whitespace
 
 # SQL is embedded verbatim by //go:embed, so its bytes are part of the binary.
 # Left to git's platform defaults, a Windows checkout rewrites these to CRLF and
