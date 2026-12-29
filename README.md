@@ -3,20 +3,20 @@
   otel-desktop-viewer
 </h1>
 
-`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, a queryable CLI, and a built-in Model Context Protocol (MCP) server into one local install.
+`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, a queryable CLI, evaluation run analysis, and a built-in Model Context Protocol (MCP) server into one local install.
 
-<p align="center">
-  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="100%" alt="Home: service activity bubbles, topology map, and correlated telemetry. Open the full-size screenshot."></a>
+<p>
+  <a href="docs/screenshots/home.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/home-light-preview.png"><img src="docs/screenshots/home-preview.png" width="100%" alt="Home: service activity bubbles, topology map, and correlated telemetry. Open the full-size screenshot."></picture></a>
   <br>
   <sub><strong>Home</strong> · Service activity bubbles, topology map, and correlated telemetry</sub>
 </p>
-<p align="center">
-  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" alt="Traces: multi-service agent waterfall with nested attributes and span events. Open the full-size screenshot."></a>&nbsp;&nbsp;<a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></a>
+<p>
+  <a href="docs/screenshots/traces.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traces-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traces-light-preview.png"><img src="docs/screenshots/traces-preview.png" width="49%" alt="Traces: multi-service agent waterfall with nested attributes and span events. Open the full-size screenshot."></picture></a>&nbsp;&nbsp;<a href="docs/screenshots/metrics.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/metrics-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/metrics-light-preview.png"><img src="docs/screenshots/metrics-preview.png" width="49%" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></picture></a>
   <br>
   <sub><strong>Traces</strong> · Agent waterfall, nested attributes, and events &nbsp;|&nbsp; <strong>Metrics</strong> · Latency heatmap, percentiles, and datapoints</sub>
 </p>
-<p align="center">
-  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></a>&nbsp;&nbsp;<a href="docs/screenshots/evals.png"><img src="docs/screenshots/evals-preview.png" width="49%" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></a>
+<p>
+  <a href="docs/screenshots/logs.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/logs-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/logs-light-preview.png"><img src="docs/screenshots/logs-preview.png" width="49%" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></picture></a>&nbsp;&nbsp;<a href="docs/screenshots/evals.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/evals-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/evals-light-preview.png"><img src="docs/screenshots/evals-preview.png" width="49%" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></picture></a>
   <br>
   <sub><strong>Logs</strong> · Severity overview, trace context, and retries &nbsp;|&nbsp; <strong>Evals</strong> · Cost-versus-pass Pareto, barcodes, and trials</sub>
 </p>
@@ -197,15 +197,15 @@ Open the desktop app (or <http://localhost:8000> when running the CLI) to view t
 
 **Cross-signal correlation**
 
-<a href="docs/screenshots/walkthrough-correlation.png"><img src="docs/screenshots/walkthrough-correlation.png" width="100%" alt="Annotated checkout trace waterfall showing three timed-out payment retries, centered timeline markers, span events, and the correlated ERROR log."></a>
+<p><a href="docs/screenshots/walkthrough-correlation.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/walkthrough-correlation.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/walkthrough-correlation-light.png"><img src="docs/screenshots/walkthrough-correlation.png" width="100%" alt="Annotated checkout trace waterfall showing three timed-out payment retries, centered timeline markers, span events, and the correlated ERROR log."></picture></a></p>
 
-<p align="center"><em>Trace retry spans, timeline markers, span events, and correlated error logs in one view.</em></p>
+<p><em>Trace retry spans, timeline markers, span events, and correlated error logs in one view.</em></p>
 
 **Evaluation comparison**
 
-<a href="docs/screenshots/walkthrough-evals.png"><img src="docs/screenshots/walkthrough-evals.png" width="100%" alt="Annotated Evals comparison view showing the log-scale Pareto frontier, multi-run step barcodes, and side-by-side Pass versus Fail trial outputs."></a>
+<p><a href="docs/screenshots/walkthrough-evals.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/walkthrough-evals.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/walkthrough-evals-light.png"><img src="docs/screenshots/walkthrough-evals.png" width="100%" alt="Annotated Evals comparison view showing the log-scale Pareto frontier, multi-run step barcodes, and side-by-side Pass versus Fail trial outputs."></picture></a></p>
 
-<p align="center"><em>Compare runs on the cost-versus-pass Pareto frontier and drill into failing trials and grader explanations.</em></p>
+<p><em>Compare runs on the cost-versus-pass Pareto frontier and drill into failing trials and grader explanations.</em></p>
 
 ### 🤖 For agents
 
