@@ -44,13 +44,11 @@ export type StartupWindowPolicyOptions = {
   openBrowser: boolean | undefined
   hasTray: boolean
   platform: NodeJS.Platform
-  headless: boolean
 }
 
 export type WindowAllClosedPolicyOptions = {
   hasTray: boolean
   platform: NodeJS.Platform
-  headless: boolean
 }
 
 export type TrayCollectorStatus =
@@ -217,7 +215,7 @@ export function shouldOpenWindowOnStartup(
   if (options.openBrowser !== false) {
     return true
   }
-  return !options.headless && !options.hasTray && options.platform !== 'darwin'
+  return !options.hasTray && options.platform !== 'darwin'
 }
 
 export function shouldQuitOnAllWindowsClosed(
@@ -225,9 +223,6 @@ export function shouldQuitOnAllWindowsClosed(
 ): boolean {
   if (options.platform === 'darwin') {
     return false
-  }
-  if (options.headless) {
-    return true
   }
   return !options.hasTray
 }

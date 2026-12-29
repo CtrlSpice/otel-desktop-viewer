@@ -60,6 +60,18 @@ const STARTUP_TIMEOUT_MS = 30_000
 const SHUTDOWN_TIMEOUT_MS = 15_000
 const VIEWER_VERIFY_TIMEOUT_MS = 5_000
 const HEADLESS_MODE = process.env['OTEL_DESKTOP_HEADLESS'] === '1'
+const TRAY_DISABLED = process.env['OTEL_DESKTOP_DISABLE_TRAY'] === '1'
+
+type HeadlessTrayInspector = {
+  getTray: () => Tray | null
+  getContextMenu: () => Menu | null
+  getCollectorGeneration: () => number | null
+  getCollectorPid: () => number | null
+}
+
+declare global {
+  var __otelDesktopHeadlessTray: HeadlessTrayInspector | undefined
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -72,6 +84,7 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 type RunningCollector = {
+  generation: number
   child: ChildProcess
   ready: ViewerReadyInfo
   stopping: boolean
@@ -104,12 +117,14 @@ let mainWindow: BrowserWindow | null = null
 let mainWindowLoadingOrigin: string | null = null
 let recoveryWindow: BrowserWindow | null = null
 let tray: Tray | null = null
+let trayContextMenu: Menu | null = null
 let openWindowWhenReady = false
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
 let fatalQuitTriggered = false
 let quitCleanupDone = false
+let collectorSeq = 0
 let tempFileSeq = 0
 
 function resolvePreloadPath(): string {
@@ -259,13 +274,16 @@ function buildTrayMenuTemplate(): MenuItemConstructorOptions[] {
 
 function refreshTrayMenu(): void {
   if (!tray || tray.isDestroyed()) {
+    trayContextMenu = null
     return
   }
-  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate()))
+  const menu = Menu.buildFromTemplate(buildTrayMenuTemplate())
+  trayContextMenu = menu
+  tray.setContextMenu(menu)
 }
 
 function setupTray(): void {
-  if (HEADLESS_MODE || hasActiveTray()) {
+  if (TRAY_DISABLED || hasActiveTray()) {
     return
   }
   const icon = loadTrayIcon()
@@ -278,6 +296,7 @@ function setupTray(): void {
   } catch (err) {
     console.warn(`[${APP_NAME}] Could not create tray icon:`, err)
     tray = null
+    trayContextMenu = null
     return
   }
   nextTray.setToolTip(APP_NAME)
@@ -291,6 +310,7 @@ function setupTray(): void {
 }
 
 function destroyTray(): void {
+  trayContextMenu = null
   if (tray && !tray.isDestroyed()) {
     tray.destroy()
   }
@@ -631,6 +651,7 @@ async function startCollector(
     child.stdin?.on('error', () => {})
 
     const instance: RunningCollector = {
+      generation: ++collectorSeq,
       child,
       ready: { url: '', origin: '' },
       stopping: false,
@@ -1281,7 +1302,6 @@ app.on('window-all-closed', () => {
     shouldQuitOnAllWindowsClosed({
       hasTray: hasActiveTray(),
       platform: process.platform,
-      headless: HEADLESS_MODE,
     })
   ) {
     app.quit()
@@ -1308,6 +1328,13 @@ if (!app.requestSingleInstanceLock()) {
       app.setName(APP_NAME)
       if (HEADLESS_MODE) {
         app.dock?.hide()
+        globalThis.__otelDesktopHeadlessTray = {
+          getTray: () => tray,
+          getContextMenu: () => trayContextMenu,
+          getCollectorGeneration: () =>
+            activeRunningCollector()?.generation ?? null,
+          getCollectorPid: () => activeRunningCollector()?.child.pid ?? null,
+        }
       }
       configureDefaultSession()
       Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()))
@@ -1353,7 +1380,6 @@ if (!app.requestSingleInstanceLock()) {
               openBrowser: started.ready.openBrowser,
               hasTray: hasActiveTray(),
               platform: process.platform,
-              headless: HEADLESS_MODE,
             })
           openWindowWhenReady = false
           if (shouldOpen) {

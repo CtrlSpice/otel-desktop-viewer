@@ -372,7 +372,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
         openBrowser: true,
         hasTray: false,
         platform,
-        headless: false,
       }),
       true
     )
@@ -381,7 +380,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
         openBrowser: undefined,
         hasTray: true,
         platform,
-        headless: true,
       }),
       true
     )
@@ -390,16 +388,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
         openBrowser: false,
         hasTray: true,
         platform,
-        headless: false,
-      }),
-      false
-    )
-    assert.equal(
-      shouldOpenWindowOnStartup({
-        openBrowser: false,
-        hasTray: false,
-        platform,
-        headless: true,
       }),
       false
     )
@@ -410,7 +398,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
       openBrowser: false,
       hasTray: false,
       platform: 'darwin',
-      headless: false,
     }),
     false
   )
@@ -419,7 +406,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
       openBrowser: false,
       hasTray: false,
       platform: 'win32',
-      headless: false,
     }),
     true
   )
@@ -428,7 +414,6 @@ test('shouldOpenWindowOnStartup honors openBrowser and avoids stranding tray-les
       openBrowser: false,
       hasTray: false,
       platform: 'linux',
-      headless: false,
     }),
     true
   )
@@ -439,15 +424,13 @@ test('shouldQuitOnAllWindowsClosed keeps macOS and tray-backed apps alive', () =
     shouldQuitOnAllWindowsClosed({
       hasTray: false,
       platform: 'darwin',
-      headless: false,
     }),
     false
   )
   assert.equal(
     shouldQuitOnAllWindowsClosed({
-      hasTray: false,
+      hasTray: true,
       platform: 'darwin',
-      headless: true,
     }),
     false
   )
@@ -455,15 +438,13 @@ test('shouldQuitOnAllWindowsClosed keeps macOS and tray-backed apps alive', () =
     shouldQuitOnAllWindowsClosed({
       hasTray: true,
       platform: 'win32',
-      headless: true,
     }),
-    true
+    false
   )
   assert.equal(
     shouldQuitOnAllWindowsClosed({
       hasTray: true,
       platform: 'linux',
-      headless: false,
     }),
     false
   )
@@ -471,7 +452,6 @@ test('shouldQuitOnAllWindowsClosed keeps macOS and tray-backed apps alive', () =
     shouldQuitOnAllWindowsClosed({
       hasTray: false,
       platform: 'win32',
-      headless: false,
     }),
     true
   )
@@ -479,7 +459,6 @@ test('shouldQuitOnAllWindowsClosed keeps macOS and tray-backed apps alive', () =
     shouldQuitOnAllWindowsClosed({
       hasTray: false,
       platform: 'linux',
-      headless: false,
     }),
     true
   )

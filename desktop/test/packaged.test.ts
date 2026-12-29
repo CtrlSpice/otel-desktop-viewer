@@ -539,9 +539,157 @@ test('packaged desktop app opens recovery view on startup port conflict and reco
   }
 })
 
+type ElectronApplication = Awaited<ReturnType<typeof _electron.launch>>
+
+type TrayMenuItemSnapshot =
+  | { type: 'separator' }
+  | { id: string; label: string; type: string; enabled: boolean }
+
+type LiveTraySnapshot = {
+  hasTray: boolean
+  isDestroyed: boolean
+  hasContextMenu: boolean
+  collectorGeneration: number | null
+  collectorPid: number | null
+  items: TrayMenuItemSnapshot[]
+}
+
+const EXPECTED_READY_TRAY_ITEMS: ReadonlyArray<TrayMenuItemSnapshot> = [
+  {
+    id: 'tray-open-window',
+    label: 'Open OTel Desktop Viewer',
+    type: 'normal',
+    enabled: true,
+  },
+  {
+    id: 'tray-open-browser',
+    label: 'Open in Browser',
+    type: 'normal',
+    enabled: true,
+  },
+  { type: 'separator' },
+  {
+    id: 'tray-open-settings',
+    label: 'Settings…',
+    type: 'normal',
+    enabled: true,
+  },
+  {
+    id: 'tray-restart-viewer',
+    label: 'Restart Viewer',
+    type: 'normal',
+    enabled: true,
+  },
+  { type: 'separator' },
+  {
+    id: 'tray-quit',
+    label: 'Quit',
+    type: 'normal',
+    enabled: true,
+  },
+]
+
+async function inspectLiveTray(
+  electronApp: ElectronApplication
+): Promise<LiveTraySnapshot> {
+  return await electronApp.evaluate(() => {
+    const inspector = (
+      globalThis as {
+        __otelDesktopHeadlessTray?: {
+          getTray: () => { isDestroyed: () => boolean } | null
+          getContextMenu: () => {
+            items: Array<{
+              id: string
+              label: string
+              type: string
+              enabled: boolean
+            }>
+          } | null
+          getCollectorGeneration: () => number | null
+          getCollectorPid: () => number | null
+        }
+      }
+    ).__otelDesktopHeadlessTray
+    const liveTray = inspector?.getTray() ?? null
+    const menu = inspector?.getContextMenu() ?? null
+    return {
+      hasTray: liveTray !== null,
+      isDestroyed: liveTray ? liveTray.isDestroyed() : true,
+      hasContextMenu: menu !== null,
+      collectorGeneration: inspector?.getCollectorGeneration() ?? null,
+      collectorPid: inspector?.getCollectorPid() ?? null,
+      items: (menu?.items ?? []).map(item =>
+        item.type === 'separator'
+          ? { type: 'separator' as const }
+          : {
+              id: item.id,
+              label: item.label,
+              type: item.type,
+              enabled: item.enabled,
+            }
+      ),
+    }
+  })
+}
+
+async function clickLiveTrayMenuItem(
+  electronApp: ElectronApplication,
+  itemId: string
+): Promise<void> {
+  const clicked = await electronApp.evaluate((_electron, id: string) => {
+    const inspector = (
+      globalThis as {
+        __otelDesktopHeadlessTray?: {
+          getTray: () => { isDestroyed: () => boolean } | null
+          getContextMenu: () => {
+            getMenuItemById: (targetId: string) => {
+              enabled: boolean
+              click: (...args: unknown[]) => void
+            } | null
+          } | null
+        }
+      }
+    ).__otelDesktopHeadlessTray
+    const liveTray = inspector?.getTray() ?? null
+    const menu = inspector?.getContextMenu() ?? null
+    if (!liveTray || liveTray.isDestroyed() || !menu) {
+      return false
+    }
+    const item = menu.getMenuItemById(id)
+    if (!item || !item.enabled) {
+      return false
+    }
+    item.click(item, undefined, {})
+    return true
+  }, itemId)
+  assert.equal(
+    clicked,
+    true,
+    `Expected enabled live tray menu item "${itemId}"`
+  )
+}
+
+async function postFixtureRequest(
+  httpPort: number,
+  fixtureDir: string,
+  req: { signal: string; file: string }
+): Promise<void> {
+  const payload = await readFile(path.join(fixtureDir, req.file), 'utf8')
+  const ingestRes: Response = await fetch(
+    `http://127.0.0.1:${httpPort}/v1/${req.signal}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    }
+  )
+  assert.equal(ingestRes.status, 200)
+}
+
 async function runBackgroundStartupCase(options: {
   settingsOpenBrowser: boolean
   extraLaunchArgs: ReadonlyArray<string>
+  exerciseFullTrayLifecycle: boolean
 }): Promise<void> {
   const { electronExecutable, bundledCliExecutable } = resolvePackagedPaths()
   const [uiPort, httpPort, grpcPort] = await reservePorts(3)
@@ -592,30 +740,60 @@ async function runBackgroundStartupCase(options: {
       env,
     })
 
+    let exitedViaTrayQuit = false
     try {
-      const settingsUrl = `http://127.0.0.1:${uiPort}/api/settings`
+      const uiOrigin = `http://127.0.0.1:${uiPort}`
+      const settingsUrl = `${uiOrigin}/api/settings`
+      const fetchEffectiveOpenBrowser = async (): Promise<boolean | null> => {
+        try {
+          const res = await fetch(settingsUrl)
+          if (!res.ok) {
+            return null
+          }
+          const body = (await res.json()) as {
+            effective?: { openBrowser?: boolean }
+          }
+          return body.effective?.openBrowser ?? null
+        } catch {
+          return null
+        }
+      }
+
+      await expect
+        .poll(fetchEffectiveOpenBrowser, { timeout: 35_000 })
+        .toBe(false)
+
+      // Wait for main process to finish verifying the collector and refresh the live tray menu
       await expect
         .poll(
           async () => {
-            try {
-              const res = await fetch(settingsUrl)
-              if (!res.ok) {
-                return null
-              }
-              const body = (await res.json()) as {
-                effective?: { openBrowser?: boolean }
-              }
-              return body.effective?.openBrowser ?? null
-            } catch {
-              return null
+            const snap = await inspectLiveTray(electronApp)
+            return {
+              hasTray: snap.hasTray,
+              isDestroyed: snap.isDestroyed,
+              hasContextMenu: snap.hasContextMenu,
+              hasPid: snap.collectorPid !== null && snap.collectorPid > 0,
+              items: snap.items,
             }
           },
-          { timeout: 35_000 }
+          { timeout: 15_000 }
         )
-        .toBe(false)
+        .toEqual({
+          hasTray: true,
+          isDestroyed: false,
+          hasContextMenu: true,
+          hasPid: true,
+          items: EXPECTED_READY_TRAY_ITEMS,
+        })
 
       // No window should open during background startup
       assert.equal(electronApp.windows().length, 0)
+      assert.equal(
+        await electronApp.evaluate(
+          ({ BrowserWindow }) => BrowserWindow.getAllWindows().length
+        ),
+        0
+      )
 
       // Packaged tray icons load cleanly from app.asar
       const trayIconCheck = await electronApp.evaluate(
@@ -649,26 +827,15 @@ async function runBackgroundStartupCase(options: {
         assert.deepEqual(trayIconCheck.scaleFactors, [1, 2, 3])
       }
 
-      // Collector still ingests OTLP data while running with zero windows
+      // Collector ingests OTLP traces while running with zero windows
       const fixtureDir = path.join(repoRoot, 'testdata', 'otlp', 'small')
       const manifest = JSON.parse(
         await readFile(path.join(fixtureDir, 'manifest.json'), 'utf8')
       ) as FixtureManifest
-      const [firstRequest] = manifest.requests
-      assert.ok(firstRequest)
-      const payload = await readFile(
-        path.join(fixtureDir, firstRequest.file),
-        'utf8'
-      )
-      const ingestRes: Response = await fetch(
-        `http://127.0.0.1:${httpPort}/v1/${firstRequest.signal}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload,
-        }
-      )
-      assert.equal(ingestRes.status, 200)
+      const [tracesRequest, logsRequest, metricsRequest] = manifest.requests
+      assert.ok(tracesRequest && logsRequest && metricsRequest)
+
+      await postFixtureRequest(httpPort, fixtureDir, tracesRequest)
 
       const queryCounts = (): number[] => {
         const raw = execFileSync(
@@ -689,16 +856,98 @@ async function runBackgroundStartupCase(options: {
         .poll(queryCounts, { timeout: 15_000 })
         .toEqual([manifest.storedCounts.spans, 0, 0])
 
-      // Triggering open-settings from a cold closed state opens the window and displays Settings
-      const windowPromise = electronApp.waitForEvent('window', {
+      // Track real window-all-closed events on Electron's app instance
+      await electronApp.evaluate(({ app }) => {
+        let count = 0
+        ;(globalThis as Record<string, unknown>)['__windowAllClosedCount'] =
+          (): number => count
+        app.on('window-all-closed', () => {
+          count += 1
+        })
+      })
+      const getWindowAllClosedCount = async (): Promise<number> =>
+        await electronApp.evaluate(() => {
+          const reader = (globalThis as Record<string, unknown>)[
+            '__windowAllClosedCount'
+          ] as (() => number) | undefined
+          return reader ? reader() : -1
+        })
+
+      if (options.exerciseFullTrayLifecycle) {
+        // Real tray menu "Open in Browser" routes the verified local viewer URL without opening an Electron window
+        await electronApp.evaluate(({ shell }) => {
+          const opened: string[] = []
+          ;(globalThis as Record<string, unknown>)['__trayOpenedExternal'] =
+            opened
+          shell.openExternal = async (target: string): Promise<void> => {
+            opened.push(target)
+          }
+        })
+        await clickLiveTrayMenuItem(electronApp, 'tray-open-browser')
+        await expect
+          .poll(
+            async () =>
+              await electronApp.evaluate(
+                () =>
+                  (globalThis as Record<string, unknown>)[
+                    '__trayOpenedExternal'
+                  ] as string[]
+              ),
+            { timeout: 10_000 }
+          )
+          .toEqual([`${uiOrigin}/`])
+        assert.equal(electronApp.windows().length, 0)
+
+        // Real tray menu "Open OTel Desktop Viewer" opens mainWindow and loads the viewer UI
+        const openedWindowPromise = electronApp.waitForEvent('window', {
+          timeout: 20_000,
+        })
+        await clickLiveTrayMenuItem(electronApp, 'tray-open-window')
+        const viewerPage = await openedWindowPromise
+        await viewerPage.locator('main').waitFor({ timeout: 15_000 })
+        assert.equal(new URL(viewerPage.url()).origin, uiOrigin)
+        assert.equal(
+          await viewerPage.evaluate(
+            () => '__otelDesktopHeadlessTray' in globalThis
+          ),
+          false
+        )
+
+        // Closing mainWindow fires Electron's real window-all-closed event while the app + collector stay alive
+        const viewerClosePromise = viewerPage.waitForEvent('close')
+        await viewerPage.close()
+        await viewerClosePromise
+        await expect
+          .poll(
+            async () => ({
+              playwrightWindows: electronApp.windows().length,
+              electronWindows: await electronApp.evaluate(
+                ({ BrowserWindow }) => BrowserWindow.getAllWindows().length
+              ),
+              windowAllClosedCount: await getWindowAllClosedCount(),
+            }),
+            { timeout: 15_000 }
+          )
+          .toEqual({
+            playwrightWindows: 0,
+            electronWindows: 0,
+            windowAllClosedCount: 1,
+          })
+
+        // Ingest a second OTLP batch (logs) after window-all-closed while 0 windows are open
+        await postFixtureRequest(httpPort, fixtureDir, logsRequest)
+        await expect
+          .poll(queryCounts, { timeout: 15_000 })
+          .toEqual([manifest.storedCounts.spans, manifest.storedCounts.logs, 0])
+      }
+
+      // Real tray menu "Settings…" opens mainWindow straight into Settings from 0 windows
+      const settingsWindowPromise = electronApp.waitForEvent('window', {
         timeout: 20_000,
       })
-      await electronApp.evaluate(({ Menu }) => {
-        const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
-        item?.click(item, undefined, {})
-      })
-      const page = await windowPromise
-      const dialogLoc = page.getByRole('dialog', { name: 'Settings' })
+      await clickLiveTrayMenuItem(electronApp, 'tray-open-settings')
+      const settingsPage = await settingsWindowPromise
+      const dialogLoc = settingsPage.getByRole('dialog', { name: 'Settings' })
       await dialogLoc.waitFor({ state: 'visible', timeout: 15_000 })
       await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
       const startupToggle = dialogLoc.getByRole('checkbox', {
@@ -711,8 +960,102 @@ async function runBackgroundStartupCase(options: {
       } else {
         await expect(startupToggle).not.toBeChecked()
       }
+
+      if (options.exerciseFullTrayLifecycle) {
+        // Close mainWindow again so 0 windows are open before restarting in background
+        const settingsClosePromise = settingsPage.waitForEvent('close')
+        await settingsPage.close()
+        await settingsClosePromise
+        await expect
+          .poll(
+            async () => ({
+              playwrightWindows: electronApp.windows().length,
+              electronWindows: await electronApp.evaluate(
+                ({ BrowserWindow }) => BrowserWindow.getAllWindows().length
+              ),
+              windowAllClosedCount: await getWindowAllClosedCount(),
+            }),
+            { timeout: 15_000 }
+          )
+          .toEqual({
+            playwrightWindows: 0,
+            electronWindows: 0,
+            windowAllClosedCount: 2,
+          })
+
+        // Real tray menu "Restart Viewer" restarts the collector in background with 0 windows open
+        const beforeRestart = await inspectLiveTray(electronApp)
+        const previousGeneration = beforeRestart.collectorGeneration
+        assert.ok(
+          previousGeneration !== null &&
+            previousGeneration > 0 &&
+            beforeRestart.collectorPid !== null &&
+            beforeRestart.collectorPid > 0
+        )
+        await clickLiveTrayMenuItem(electronApp, 'tray-restart-viewer')
+
+        await expect
+          .poll(
+            async () => {
+              const snap = await inspectLiveTray(electronApp)
+              return {
+                hasTray: snap.hasTray,
+                isDestroyed: snap.isDestroyed,
+                restarted:
+                  snap.collectorGeneration === previousGeneration + 1 &&
+                  snap.collectorPid !== null &&
+                  snap.collectorPid > 0,
+                items: snap.items,
+              }
+            },
+            { timeout: 35_000 }
+          )
+          .toEqual({
+            hasTray: true,
+            isDestroyed: false,
+            restarted: true,
+            items: EXPECTED_READY_TRAY_ITEMS,
+          })
+
+        assert.equal(electronApp.windows().length, 0)
+        assert.equal(
+          await electronApp.evaluate(
+            ({ BrowserWindow }) => BrowserWindow.getAllWindows().length
+          ),
+          0
+        )
+        assert.equal(await fetchEffectiveOpenBrowser(), false)
+
+        // Collector accepts OTLP metrics after the background restart
+        await postFixtureRequest(httpPort, fixtureDir, metricsRequest)
+        await expect
+          .poll(queryCounts, { timeout: 15_000 })
+          .toEqual([
+            manifest.storedCounts.spans,
+            manifest.storedCounts.logs,
+            manifest.storedCounts.datapoints,
+          ])
+      }
+
+      // Real tray menu "Quit" exits Electron cleanly with exit code 0
+      const exitPromise = once(electronApp.process(), 'exit', {
+        signal: AbortSignal.timeout(20_000),
+      }) as Promise<[number | null, NodeJS.Signals | null]>
+      const appClosePromise = electronApp.waitForEvent('close', {
+        timeout: 20_000,
+      })
+      const [[exitCode, exitSignal]] = await Promise.all([
+        exitPromise,
+        appClosePromise,
+        clickLiveTrayMenuItem(electronApp, 'tray-quit'),
+      ])
+      exitedViaTrayQuit = true
+      assert.equal(exitCode, 0)
+      assert.equal(exitSignal, null)
     } finally {
-      await electronApp.close()
+      if (!exitedViaTrayQuit) {
+        await electronApp.close()
+      }
     }
 
     for (const port of [uiPort, httpPort, grpcPort]) {
@@ -733,13 +1076,15 @@ async function runBackgroundStartupCase(options: {
   }
 }
 
-test('packaged desktop app stays in background when openBrowser is false in settings.json or overridden via --open-browser=false', async () => {
+test('packaged desktop app runs real tray lifecycle across background startup, window-all-closed survival, background restart, and tray quit', async () => {
   await runBackgroundStartupCase({
     settingsOpenBrowser: false,
     extraLaunchArgs: [],
+    exerciseFullTrayLifecycle: false,
   })
   await runBackgroundStartupCase({
     settingsOpenBrowser: true,
     extraLaunchArgs: ['--open-browser=false'],
+    exerciseFullTrayLifecycle: true,
   })
 })
