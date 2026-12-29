@@ -30,7 +30,22 @@ Client commands connect to a running viewer via `--endpoint` (default `http://lo
 | `skills` | Print the bundled agent usage guide. |
 | `mcp` | Run the stdio MCP server, attaching to a matching local viewer or starting a quiet background viewer automatically. Omit `--endpoint` for autostart. Running viewers also serve Streamable HTTP MCP at `/mcp`. |
 
-For agent workflows and SQL examples, see the [Agent guide](../skills/otel-desktop-viewer/SKILL.md).
+For CLI agent workflows and SQL examples, see the [Agent guide](../skills/otel-desktop-viewer/SKILL.md). For MCP tool workflows and inline visuals, see the [MCP plugin skill](../plugins/otel-desktop-viewer/skills/otel/SKILL.md).
+
+## Run the MCP server (`mcp`)
+
+`otel-desktop-viewer mcp [flags]` serves the Model Context Protocol over stdio. Without `--endpoint`, it attaches to a matching running viewer or starts a quiet background viewer (`--open-browser=false`) automatically.
+
+| Option | Default | Behaviour |
+| --- | --- | --- |
+| `--endpoint <url>` | Omitted | Connect directly to an existing viewer HTTP endpoint and disable autostart. |
+| `--db <path>` | Omitted | DuckDB file path for matching or autostarting a viewer (omit for managed sessions). |
+| `--host <address>` | Saved or `localhost` | Bind address used when autostarting a local viewer. |
+| `--browser-port <port>` | Saved or `8000` | Viewer HTTP port when autostarting a local viewer. |
+| `--http <port>` | Saved or `4318` | OTLP HTTP receiver port when autostarting a local viewer. |
+| `--grpc <port>` | Saved or `4317` | OTLP gRPC receiver port when autostarting a local viewer. |
+
+Running viewers also expose the same MCP tools over Streamable HTTP at `http://<host>:<browser-port>/mcp`.
 
 ## Set addresses and browser behaviour
 
@@ -40,7 +55,9 @@ For agent workflows and SQL examples, see the [Agent guide](../skills/otel-deskt
 | `--browser-port <port>` | `8000` | Web UI, viewer API, and Streamable HTTP MCP (`/mcp`) port. |
 | `--http <port>` | `4318` | OTLP HTTP receiver port. |
 | `--grpc <port>` | `4317` | OTLP gRPC receiver port. |
-| `--open-browser=<bool>` | `true` | Open the web UI after startup. `--open-browser=false` leaves it available without opening a browser. |
+| `--open-browser=<bool>` | `true` | Open the web UI or desktop window after startup. `--open-browser=false` (or disabling **Open window on startup** in `Settings > Startup`) keeps the collector running in the background or desktop tray without opening a window immediately. |
+
+In the desktop app, closing the window keeps the bundled collector running in the menu bar or system tray (where supported), with menu actions to reopen the window, open the viewer in a browser, open Settings, restart the viewer, or quit.
 
 Application exporters use the OTLP addresses. See [SDK configuration](sdk-configuration.md).
 Client commands use `--endpoint` with the viewer HTTP address.

@@ -14,7 +14,9 @@ flowchart LR
   Exporter -->|redacted Arrow batches| DB[(DuckDB)]
   Frontend[Frontend] <-->|Arrow and JSON-RPC over HTTP| HTTP[HTTP server]
   CLI[CLI] <-->|JSON-RPC over HTTP| HTTP
-  MCP[MCP client] <-->|Streamable HTTP or stdio| HTTP
+  MCP[MCP client] <-->|Streamable HTTP /mcp| HTTP
+  MCP <-->|stdio| MCPBridge[otel-desktop-viewer mcp]
+  MCPBridge <-->|Arrow and JSON-RPC over HTTP| HTTP
   HTTP <-->|SQL queries and results| DB
 ```
 
@@ -25,7 +27,8 @@ Start here when following data through the code.
 | Responsibility | Entry points |
 | --- | --- |
 | Executable entry and release version | [`main.go`](../main.go) |
-| CLI commands and helpers | [`internal/cli/`](../internal/cli/), [`root_command.go`](../internal/cli/root_command.go) |
+| CLI commands and helpers | [`internal/cli/`](../internal/cli/), [`root_command.go`](../internal/cli/root_command.go), [`mcp_command.go`](../internal/cli/mcp_command.go) |
+| Desktop shell, tray lifecycle, and recovery | [`desktop/`](../desktop/), [`desktop/src/main.ts`](../desktop/src/main.ts) |
 | Collector pipelines and components | [`internal/collector/`](../internal/collector/), [`collector_config.go`](../internal/collector/collector_config.go), [`components.go`](../internal/collector/components.go) |
 | Database, server and retention lifecycle | [`desktopexporter/duckdbextension/extension.go`](../desktopexporter/duckdbextension/extension.go) |
 | Telemetry ingestion | [`desktopexporter/exporter.go`](../desktopexporter/exporter.go) |
@@ -34,6 +37,7 @@ Start here when following data through the code.
 | MCP server and inline visuals | [`internal/mcpserver/`](../internal/mcpserver/) |
 | Generated skills and guides | [`skills/`](../skills/) |
 | Frontend pages and layout | [`desktopexporter/internal/frontend/src/App.svelte`](../desktopexporter/internal/frontend/src/App.svelte) |
+| Interactive MCP App canvas (`mcp-app.html`) | [`desktopexporter/internal/frontend/src/mcp-app/`](../desktopexporter/internal/frontend/src/mcp-app/) |
 | Frontend data requests | [`desktopexporter/internal/frontend/src/services/telemetry-service.ts`](../desktopexporter/internal/frontend/src/services/telemetry-service.ts) |
 
 ## Ingestion
@@ -148,7 +152,7 @@ DuckDB filters and reduces data before sending it to the frontend.
   trees into SQL. Conditions keep the attribute owner, exact key and type.
   Two event conditions joined by AND must match one event. Conditions on its
   span's Resource can match alongside them.
-- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records structured attribute discovery metadata in `search_paths`, `search_values` and `search_postings`, and untargeted word-and-trigram tokens in `search_tokens` and `search_token_postings`. It updates in ingestion, deletion and retention transactions.
+- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records discovery and search metadata across eight catalogue tables: ownership and service mappings in `search_owners`, `search_services`, and `search_service_resources`; structured attribute metadata in `search_paths`, `search_values`, and `search_postings`; and untargeted word-and-trigram tokens in `search_tokens` and `search_token_postings`. It updates in ingestion, deletion and retention transactions.
 - DuckDB computes metric reductions, histogram merges, rates and quantiles.
   [Metric charts](metric-charts.md) defines the calculations and precision.
 
@@ -166,7 +170,10 @@ connection shows its child spans.
 The frontend and CLI query the store through the HTTP server.
 
 [`server.go`](../desktopexporter/internal/server/server.go) handles construction,
-lifecycle and route registration.
+lifecycle, route registration, and `originGuard` security checks (enforcing
+loopback or explicit bind-host `Host` headers on `/mcp` to prevent DNS
+rebinding, and blocking cross-origin requests on `/mcp` and non-GET/HEAD
+routes).
 [`rpc_http.go`](../desktopexporter/internal/server/rpc_http.go) handles JSON-RPC
 over HTTP, [`frontend.go`](../desktopexporter/internal/server/frontend.go) serves
 frontend files and the client-side route fallback, and
@@ -175,8 +182,11 @@ downloads.
 
 The server delegates protocol and settings work across these packages:
 
-- [`server/rpc`](../desktopexporter/internal/server/rpc/) owns telemetry JSON-RPC
-  dispatch ([`handler.go`](../desktopexporter/internal/server/rpc/handler.go)),
+- [`server/rpc`](../desktopexporter/internal/server/rpc/) owns the unified RPC
+  and Arrow operation registry
+  ([`registry.go`](../desktopexporter/internal/server/rpc/registry.go)),
+  telemetry JSON-RPC dispatch
+  ([`handler.go`](../desktopexporter/internal/server/rpc/handler.go)),
   Arrow IPC reads ([`arrow.go`](../desktopexporter/internal/server/rpc/arrow.go)),
   shared parameter normalization and validation
   ([`params.go`](../desktopexporter/internal/server/rpc/params.go)), and signal
