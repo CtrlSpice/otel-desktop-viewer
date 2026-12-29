@@ -18,14 +18,37 @@ const PATTERN_FLAGS = new Set([
 
 const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
 
-const INVALID_BOOLEAN_ATTEMPTS = new Set(['0', '1', 'yes', 'no', 'on', 'off'])
+const INVALID_BOOLEAN_ATTEMPTS = new Set([
+  '0',
+  '1',
+  't',
+  'f',
+  'yes',
+  'no',
+  'on',
+  'off',
+])
 
-function parseOpenBrowserBoolean(value: string): 'true' | 'false' | null {
-  const normalized = value.toLowerCase()
+type OpenBrowserTokenClassification =
+  | { kind: 'valid'; value: 'true' | 'false' }
+  | { kind: 'invalid' }
+  | { kind: 'unrelated' }
+
+function classifyOpenBrowserToken(raw: string): OpenBrowserTokenClassification {
+  const normalized = raw.toLowerCase()
   if (normalized === 'true' || normalized === 'false') {
-    return normalized
+    return { kind: 'valid', value: normalized }
   }
-  return null
+  if (INVALID_BOOLEAN_ATTEMPTS.has(normalized)) {
+    return { kind: 'invalid' }
+  }
+  return { kind: 'unrelated' }
+}
+
+function invalidOpenBrowserBooleanError(raw: string): Error {
+  return new Error(
+    `Invalid boolean "${raw}" for --open-browser: expected "true" or "false".`
+  )
 }
 
 const IGNORED_EXACT_ARGS = new Set([
@@ -157,29 +180,26 @@ export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
     if (arg === '--open-browser' || arg.startsWith('--open-browser=')) {
       if (arg === '--open-browser') {
         const next = rawArgs[i + 1]
-        const parsed = next === undefined ? null : parseOpenBrowserBoolean(next)
-        if (parsed !== null) {
-          i++
-          forwarded.push(`--open-browser=${parsed}`)
-        } else if (
-          next !== undefined &&
-          INVALID_BOOLEAN_ATTEMPTS.has(next.toLowerCase())
-        ) {
-          throw new Error(
-            `Invalid boolean "${next}" for --open-browser: expected "true" or "false".`
-          )
-        } else {
+        if (next === undefined) {
           forwarded.push('--open-browser')
+        } else {
+          const classified = classifyOpenBrowserToken(next)
+          if (classified.kind === 'valid') {
+            i++
+            forwarded.push(`--open-browser=${classified.value}`)
+          } else if (classified.kind === 'invalid') {
+            throw invalidOpenBrowserBooleanError(next)
+          } else {
+            forwarded.push('--open-browser')
+          }
         }
       } else {
         const value = arg.slice('--open-browser='.length)
-        const parsed = parseOpenBrowserBoolean(value)
-        if (parsed === null) {
-          throw new Error(
-            `Invalid boolean "${value}" for --open-browser: expected "true" or "false".`
-          )
+        const classified = classifyOpenBrowserToken(value)
+        if (classified.kind !== 'valid') {
+          throw invalidOpenBrowserBooleanError(value)
         }
-        forwarded.push(`--open-browser=${parsed}`)
+        forwarded.push(`--open-browser=${classified.value}`)
       }
       continue
     }

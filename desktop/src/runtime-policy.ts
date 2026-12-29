@@ -30,7 +30,7 @@ export type RestartSenderOptions = {
   sameWebContents: boolean
   sameMainFrame: boolean
   frameUrl: string
-  trustedOrigin: string | null
+  collectorState: CollectorLifecycleState
 }
 
 export type ImportConfigPayload = {
@@ -53,11 +53,36 @@ export type WindowAllClosedPolicyOptions = {
   platform: NodeJS.Platform
 }
 
-export type TrayCollectorStatus =
-  'idle' | 'starting' | 'running' | 'failed' | 'restarting' | 'quitting'
+export type CollectorStatus =
+  'idle' | 'starting' | 'running' | 'restarting' | 'failed' | 'quitting'
+
+export type CollectorLifecycleState =
+  | { status: 'idle' }
+  | { status: 'starting' }
+  | { status: 'running'; origin: string }
+  | {
+      status: 'restarting'
+      previousOrigin: string | null
+      nextOrigin: string | null
+    }
+  | { status: 'failed' }
+  | { status: 'quitting' }
+
+export type FocusSurfaceAction =
+  | 'none'
+  | 'focus-or-open-recovery'
+  | 'open-or-focus-main'
+  | 'focus-existing-main'
+  | 'defer-open-until-ready'
+
+export type FocusSurfacePolicyOptions = {
+  status: CollectorStatus
+  isQuitting: boolean
+  hasMainWindow: boolean
+}
 
 export type TrayMenuCapabilitiesOptions = {
-  status: TrayCollectorStatus
+  status: CollectorStatus
   viewerBrowserUrl: string | null
 }
 
@@ -70,6 +95,8 @@ export type TrayMenuCapabilities = {
 }
 
 export type LinuxStatusNotifierTool = 'dbus-send' | 'gdbus'
+
+export type LinuxDbusReplyKind = 'boolean' | 'variant-boolean'
 
 export type LinuxTrayProbeExecOptions = {
   encoding: 'utf8'
@@ -90,6 +117,7 @@ export type TrayHostAvailabilityOptions = {
   runCommand?: LinuxTrayProbeCommandRunner
   fileExists?: (filePath: string) => boolean
   timeoutMs?: number
+  now?: () => number
 }
 
 const MAX_EXTERNAL_URL_LENGTH = 2048
@@ -104,7 +132,7 @@ const STRIPPED_LINUX_PROBE_ENV_KEYS = new Set([
   'LD_PRELOAD',
   'GIO_MODULE_DIR',
 ])
-const DBUS_SEND_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
+const DBUS_SEND_WATCHER_OWNER_ARGS: ReadonlyArray<string> = [
   '--session',
   '--dest=org.freedesktop.DBus',
   '--type=method_call',
@@ -113,7 +141,17 @@ const DBUS_SEND_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
   'org.freedesktop.DBus.NameHasOwner',
   'string:org.kde.StatusNotifierWatcher',
 ]
-const GDBUS_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
+const DBUS_SEND_HOST_REGISTERED_ARGS: ReadonlyArray<string> = [
+  '--session',
+  '--dest=org.kde.StatusNotifierWatcher',
+  '--type=method_call',
+  '--print-reply=literal',
+  '/StatusNotifierWatcher',
+  'org.freedesktop.DBus.Properties.Get',
+  'string:org.kde.StatusNotifierWatcher',
+  'string:IsStatusNotifierHostRegistered',
+]
+const GDBUS_WATCHER_OWNER_ARGS: ReadonlyArray<string> = [
   'call',
   '--session',
   '--dest',
@@ -123,6 +161,18 @@ const GDBUS_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
   '--method',
   'org.freedesktop.DBus.NameHasOwner',
   'org.kde.StatusNotifierWatcher',
+]
+const GDBUS_HOST_REGISTERED_ARGS: ReadonlyArray<string> = [
+  'call',
+  '--session',
+  '--dest',
+  'org.kde.StatusNotifierWatcher',
+  '--object-path',
+  '/StatusNotifierWatcher',
+  '--method',
+  'org.freedesktop.DBus.Properties.Get',
+  'org.kde.StatusNotifierWatcher',
+  'IsStatusNotifierHostRegistered',
 ]
 const INVALID_IMPORT_CONFIG_ERROR =
   'The bundled viewer returned an invalid import-config payload.'
@@ -389,15 +439,76 @@ export function formatCollectorExitError(
   )
 }
 
+export function resolveTrustedNavigationOrigin(
+  state: CollectorLifecycleState
+): string | null {
+  switch (state.status) {
+    case 'running':
+      return state.origin
+    case 'restarting':
+      return state.nextOrigin
+    default:
+      return null
+  }
+}
+
+export function resolveAuthorizedRestartOrigins(
+  state: CollectorLifecycleState
+): ReadonlyArray<string> {
+  if (state.status === 'running') {
+    return [state.origin]
+  }
+  if (state.status === 'restarting') {
+    const origins: string[] = []
+    if (state.previousOrigin !== null) {
+      origins.push(state.previousOrigin)
+    }
+    if (
+      state.nextOrigin !== null &&
+      state.nextOrigin !== state.previousOrigin
+    ) {
+      origins.push(state.nextOrigin)
+    }
+    return origins
+  }
+  return []
+}
+
+export function resolveFocusSurfaceAction(
+  options: FocusSurfacePolicyOptions
+): FocusSurfaceAction {
+  if (options.isQuitting || options.status === 'quitting') {
+    return 'none'
+  }
+  switch (options.status) {
+    case 'failed':
+      return 'focus-or-open-recovery'
+    case 'running':
+      return 'open-or-focus-main'
+    case 'restarting':
+      return options.hasMainWindow
+        ? 'focus-existing-main'
+        : 'defer-open-until-ready'
+    case 'idle':
+    case 'starting':
+      return 'defer-open-until-ready'
+  }
+}
+
 export function isAuthorizedRestartSender(
   options: RestartSenderOptions
 ): boolean {
-  return (
-    options.hasWindow &&
-    options.sameWebContents &&
-    options.sameMainFrame &&
-    sameOrigin(options.frameUrl, options.trustedOrigin)
+  if (
+    !options.hasWindow ||
+    !options.sameWebContents ||
+    !options.sameMainFrame
+  ) {
+    return false
+  }
+  const authorizedOrigins = resolveAuthorizedRestartOrigins(
+    options.collectorState
   )
+  return authorizedOrigins.some(origin => sameOrigin(options.frameUrl, origin))
 }
 
 export function buildCleanLinuxProbeEnv(
@@ -413,14 +524,19 @@ export function buildCleanLinuxProbeEnv(
   return cleanEnv
 }
 
-export function parseLinuxStatusNotifierOutput(
+export function parseLinuxDbusBooleanReply(
   tool: LinuxStatusNotifierTool,
+  kind: LinuxDbusReplyKind,
   stdout: string
 ): boolean {
   if (tool === 'dbus-send') {
-    return /^\s*boolean\s+true\s*$/.test(stdout)
+    return kind === 'boolean'
+      ? /^\s*boolean\s+true\s*$/.test(stdout)
+      : /^\s*(?:variant\s+)?boolean\s+true\s*$/.test(stdout)
   }
-  return /^\s*\(\s*true\s*,?\s*\)\s*$/.test(stdout)
+  return kind === 'boolean'
+    ? /^\s*\(\s*true\s*,?\s*\)\s*$/.test(stdout)
+    : /^\s*\(\s*<\s*true\s*>\s*,?\s*\)\s*$/.test(stdout)
 }
 
 const defaultLinuxTrayProbeRunner: LinuxTrayProbeCommandRunner = (
@@ -462,29 +578,74 @@ export function hasLinuxStatusNotifierHost(
   }
 
   const runCommand = options.runCommand ?? defaultLinuxTrayProbeRunner
-  const probeOptions: LinuxTrayProbeExecOptions = {
-    encoding: 'utf8',
-    timeout: options.timeoutMs ?? DEFAULT_LINUX_TRAY_PROBE_TIMEOUT_MS,
-    env: buildCleanLinuxProbeEnv(options.env),
-    stdio: ['ignore', 'pipe', 'ignore'],
+  const now = options.now ?? Date.now
+  const deadline =
+    now() + (options.timeoutMs ?? DEFAULT_LINUX_TRAY_PROBE_TIMEOUT_MS)
+  const cleanEnv = buildCleanLinuxProbeEnv(options.env)
+
+  const invokeProbe = (
+    tool: LinuxStatusNotifierTool,
+    args: ReadonlyArray<string>
+  ): string | null => {
+    const remaining = Math.floor(deadline - now())
+    if (remaining < 1) {
+      return null
+    }
+    return runCommand(tool, args, {
+      encoding: 'utf8',
+      timeout: remaining,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
   }
 
+  let selectedTool: LinuxStatusNotifierTool | null = null
+  let ownerStdout: string | null = null
   try {
-    const stdout = runCommand(
-      'dbus-send',
-      DBUS_SEND_STATUS_NOTIFIER_ARGS,
-      probeOptions
-    )
-    return parseLinuxStatusNotifierOutput('dbus-send', stdout)
+    ownerStdout = invokeProbe('dbus-send', DBUS_SEND_WATCHER_OWNER_ARGS)
+    if (ownerStdout === null) {
+      return false
+    }
+    selectedTool = 'dbus-send'
   } catch (err) {
     if (!isCommandNotFoundError(err)) {
       return false
     }
   }
 
+  if (selectedTool === null) {
+    try {
+      ownerStdout = invokeProbe('gdbus', GDBUS_WATCHER_OWNER_ARGS)
+      if (ownerStdout === null) {
+        return false
+      }
+      selectedTool = 'gdbus'
+    } catch {
+      return false
+    }
+  }
+
+  if (
+    ownerStdout === null ||
+    !parseLinuxDbusBooleanReply(selectedTool, 'boolean', ownerStdout)
+  ) {
+    return false
+  }
+
+  const hostArgs =
+    selectedTool === 'dbus-send'
+      ? DBUS_SEND_HOST_REGISTERED_ARGS
+      : GDBUS_HOST_REGISTERED_ARGS
   try {
-    const stdout = runCommand('gdbus', GDBUS_STATUS_NOTIFIER_ARGS, probeOptions)
-    return parseLinuxStatusNotifierOutput('gdbus', stdout)
+    const hostStdout = invokeProbe(selectedTool, hostArgs)
+    if (hostStdout === null) {
+      return false
+    }
+    return parseLinuxDbusBooleanReply(
+      selectedTool,
+      'variant-boolean',
+      hostStdout
+    )
   } catch {
     return false
   }

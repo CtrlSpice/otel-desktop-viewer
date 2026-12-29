@@ -65,6 +65,11 @@ test('buildCollectorArgs forwards --open-browser in bare, =, and space-separated
     buildCollectorArgs(['--open-browser', '--browser-port', '9000']),
     ['--open-browser', '--browser-port', '9000']
   )
+  assert.deepEqual(buildCollectorArgs(['--open-browser', '--http', '4318']), [
+    '--open-browser',
+    '--http',
+    '4318',
+  ])
   assert.deepEqual(
     buildCollectorArgs(['--open-browser', '/tmp/report=1.json']),
     ['--open-browser']
@@ -153,12 +158,53 @@ test('buildCollectorArgs rejects invalid --open-browser values, out-of-range por
     () => buildCollectorArgs(['--open-browser', 'ON']),
     /Invalid boolean "ON" for --open-browser/
   )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 't']),
+    /Invalid boolean "t" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'T']),
+    /Invalid boolean "T" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'f']),
+    /Invalid boolean "f" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'F']),
+    /Invalid boolean "F" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=t']),
+    /Invalid boolean "t" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=T']),
+    /Invalid boolean "T" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=f']),
+    /Invalid boolean "f" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=F']),
+    /Invalid boolean "F" for --open-browser/
+  )
   assert.throws(() => buildCollectorArgs(['--browser-port=0']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--http', '70000']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--grpc', 'abc']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--db']), /Missing value/)
   assert.throws(
     () => buildCollectorArgs(['--redact-key-pattern', '--browser-port']),
+    /Missing value/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--redact-value-pattern', '--open-browser']),
+    /Missing value/
+  )
+  assert.throws(
+    () =>
+      buildCollectorArgs(['--redact-value-pattern', '--open-browser=false']),
     /Missing value/
   )
   assert.throws(

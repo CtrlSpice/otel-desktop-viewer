@@ -8,11 +8,14 @@ import {
   isTrayHostAvailable,
   normalizeExternalHttpsUrl,
   normalizeLocalViewerUrl,
-  parseLinuxStatusNotifierOutput,
+  parseLinuxDbusBooleanReply,
+  resolveAuthorizedRestartOrigins,
   resolveBinaryPath,
+  resolveFocusSurfaceAction,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
   resolveTrayMenuCapabilities,
+  resolveTrustedNavigationOrigin,
   sameOrigin,
   shouldOpenWindowOnStartup,
   shouldQuitOnAllWindowsClosed,
@@ -200,14 +203,198 @@ test('formatCollectorExitError surfaces busy port, last stderr line, or fallback
   )
 })
 
-test('isAuthorizedRestartSender requires live window, mainFrame match, and trusted origin', () => {
+test('resolveTrustedNavigationOrigin exposes only active or next restart origins', () => {
+  assert.equal(resolveTrustedNavigationOrigin({ status: 'idle' }), null)
+  assert.equal(resolveTrustedNavigationOrigin({ status: 'starting' }), null)
+  assert.equal(
+    resolveTrustedNavigationOrigin({
+      status: 'running',
+      origin: 'http://127.0.0.1:8000',
+    }),
+    'http://127.0.0.1:8000'
+  )
+  assert.equal(
+    resolveTrustedNavigationOrigin({
+      status: 'restarting',
+      previousOrigin: 'http://127.0.0.1:8000',
+      nextOrigin: null,
+    }),
+    null
+  )
+  assert.equal(
+    resolveTrustedNavigationOrigin({
+      status: 'restarting',
+      previousOrigin: 'http://127.0.0.1:8000',
+      nextOrigin: 'http://127.0.0.1:8001',
+    }),
+    'http://127.0.0.1:8001'
+  )
+  assert.equal(resolveTrustedNavigationOrigin({ status: 'failed' }), null)
+  assert.equal(resolveTrustedNavigationOrigin({ status: 'quitting' }), null)
+})
+
+test('resolveAuthorizedRestartOrigins deduplicates restart origins and rejects inactive states', () => {
+  assert.deepEqual(resolveAuthorizedRestartOrigins({ status: 'idle' }), [])
+  assert.deepEqual(resolveAuthorizedRestartOrigins({ status: 'starting' }), [])
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'running',
+      origin: 'http://127.0.0.1:8000',
+    }),
+    ['http://127.0.0.1:8000']
+  )
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'restarting',
+      previousOrigin: null,
+      nextOrigin: null,
+    }),
+    []
+  )
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'restarting',
+      previousOrigin: 'http://127.0.0.1:8000',
+      nextOrigin: null,
+    }),
+    ['http://127.0.0.1:8000']
+  )
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'restarting',
+      previousOrigin: null,
+      nextOrigin: 'http://127.0.0.1:8001',
+    }),
+    ['http://127.0.0.1:8001']
+  )
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'restarting',
+      previousOrigin: 'http://127.0.0.1:8000',
+      nextOrigin: 'http://127.0.0.1:8000',
+    }),
+    ['http://127.0.0.1:8000']
+  )
+  assert.deepEqual(
+    resolveAuthorizedRestartOrigins({
+      status: 'restarting',
+      previousOrigin: 'http://127.0.0.1:8000',
+      nextOrigin: 'http://127.0.0.1:8001',
+    }),
+    ['http://127.0.0.1:8000', 'http://127.0.0.1:8001']
+  )
+  assert.deepEqual(resolveAuthorizedRestartOrigins({ status: 'failed' }), [])
+  assert.deepEqual(resolveAuthorizedRestartOrigins({ status: 'quitting' }), [])
+})
+
+test('resolveFocusSurfaceAction maps all collector statuses, quitting, and window presence', () => {
+  for (const status of [
+    'idle',
+    'starting',
+    'running',
+    'restarting',
+    'failed',
+    'quitting',
+  ] as const) {
+    for (const hasMainWindow of [false, true]) {
+      assert.equal(
+        resolveFocusSurfaceAction({
+          status,
+          isQuitting: true,
+          hasMainWindow,
+        }),
+        'none'
+      )
+    }
+  }
+
+  assert.equal(
+    resolveFocusSurfaceAction({
+      status: 'quitting',
+      isQuitting: false,
+      hasMainWindow: true,
+    }),
+    'none'
+  )
+  assert.equal(
+    resolveFocusSurfaceAction({
+      status: 'quitting',
+      isQuitting: false,
+      hasMainWindow: false,
+    }),
+    'none'
+  )
+
+  for (const hasMainWindow of [false, true]) {
+    assert.equal(
+      resolveFocusSurfaceAction({
+        status: 'failed',
+        isQuitting: false,
+        hasMainWindow,
+      }),
+      'focus-or-open-recovery'
+    )
+    assert.equal(
+      resolveFocusSurfaceAction({
+        status: 'running',
+        isQuitting: false,
+        hasMainWindow,
+      }),
+      'open-or-focus-main'
+    )
+    assert.equal(
+      resolveFocusSurfaceAction({
+        status: 'idle',
+        isQuitting: false,
+        hasMainWindow,
+      }),
+      'defer-open-until-ready'
+    )
+    assert.equal(
+      resolveFocusSurfaceAction({
+        status: 'starting',
+        isQuitting: false,
+        hasMainWindow,
+      }),
+      'defer-open-until-ready'
+    )
+  }
+
+  assert.equal(
+    resolveFocusSurfaceAction({
+      status: 'restarting',
+      isQuitting: false,
+      hasMainWindow: true,
+    }),
+    'focus-existing-main'
+  )
+  assert.equal(
+    resolveFocusSurfaceAction({
+      status: 'restarting',
+      isQuitting: false,
+      hasMainWindow: false,
+    }),
+    'defer-open-until-ready'
+  )
+})
+
+test('isAuthorizedRestartSender requires live window, mainFrame match, and authorized collector origin', () => {
+  const runningState = {
+    status: 'running' as const,
+    origin: 'http://127.0.0.1:8000',
+  }
+  const restartingState = {
+    status: 'restarting' as const,
+    previousOrigin: 'http://127.0.0.1:8000',
+    nextOrigin: 'http://127.0.0.1:8001',
+  }
   assert.equal(
     isAuthorizedRestartSender({
       hasWindow: true,
       sameWebContents: true,
       sameMainFrame: true,
       frameUrl: 'http://127.0.0.1:8000/settings',
-      trustedOrigin: 'http://127.0.0.1:8000',
+      collectorState: runningState,
     }),
     true
   )
@@ -215,9 +402,76 @@ test('isAuthorizedRestartSender requires live window, mainFrame match, and trust
     isAuthorizedRestartSender({
       hasWindow: true,
       sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'http://127.0.0.1:8000/settings',
+      collectorState: restartingState,
+    }),
+    true
+  )
+  assert.equal(
+    isAuthorizedRestartSender({
+      hasWindow: true,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'http://127.0.0.1:8001/settings',
+      collectorState: restartingState,
+    }),
+    true
+  )
+  assert.equal(
+    isAuthorizedRestartSender({
+      hasWindow: true,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'https://evil.example',
+      collectorState: restartingState,
+    }),
+    false
+  )
+  for (const inactiveState of [
+    { status: 'idle' as const },
+    { status: 'starting' as const },
+    { status: 'failed' as const },
+    { status: 'quitting' as const },
+  ]) {
+    assert.equal(
+      isAuthorizedRestartSender({
+        hasWindow: true,
+        sameWebContents: true,
+        sameMainFrame: true,
+        frameUrl: 'http://127.0.0.1:8000/settings',
+        collectorState: inactiveState,
+      }),
+      false
+    )
+  }
+  assert.equal(
+    isAuthorizedRestartSender({
+      hasWindow: false,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'http://127.0.0.1:8000/settings',
+      collectorState: runningState,
+    }),
+    false
+  )
+  assert.equal(
+    isAuthorizedRestartSender({
+      hasWindow: true,
+      sameWebContents: false,
+      sameMainFrame: true,
+      frameUrl: 'http://127.0.0.1:8000/settings',
+      collectorState: runningState,
+    }),
+    false
+  )
+  assert.equal(
+    isAuthorizedRestartSender({
+      hasWindow: true,
+      sameWebContents: true,
       sameMainFrame: false,
       frameUrl: 'http://127.0.0.1:8000/settings',
-      trustedOrigin: 'http://127.0.0.1:8000',
+      collectorState: runningState,
     }),
     false
   )
@@ -227,7 +481,7 @@ test('isAuthorizedRestartSender requires live window, mainFrame match, and trust
       sameWebContents: true,
       sameMainFrame: true,
       frameUrl: 'https://evil.example',
-      trustedOrigin: 'http://127.0.0.1:8000',
+      collectorState: runningState,
     }),
     false
   )
@@ -586,30 +840,108 @@ test('buildCleanLinuxProbeEnv strips AppImage loader variables and undefined ent
   assert.equal('UNSET_VAR' in cleaned, false)
 })
 
-test('parseLinuxStatusNotifierOutput handles dbus-send and gdbus replies strictly', () => {
+test('parseLinuxDbusBooleanReply handles boolean and variant-boolean replies strictly', () => {
   assert.equal(
-    parseLinuxStatusNotifierOutput('dbus-send', '   boolean true\n'),
+    parseLinuxDbusBooleanReply('dbus-send', 'boolean', '   boolean true\n'),
     true
   )
   assert.equal(
-    parseLinuxStatusNotifierOutput('dbus-send', 'boolean true'),
+    parseLinuxDbusBooleanReply('dbus-send', 'boolean', 'boolean true'),
     true
   )
   assert.equal(
-    parseLinuxStatusNotifierOutput('dbus-send', '   boolean false\n'),
+    parseLinuxDbusBooleanReply('dbus-send', 'boolean', 'variant boolean true'),
     false
   )
   assert.equal(
-    parseLinuxStatusNotifierOutput('dbus-send', 'boolean true extra'),
+    parseLinuxDbusBooleanReply('dbus-send', 'boolean', '   boolean false\n'),
     false
   )
-  assert.equal(parseLinuxStatusNotifierOutput('dbus-send', ''), false)
+  assert.equal(
+    parseLinuxDbusBooleanReply('dbus-send', 'boolean', 'boolean true extra'),
+    false
+  )
+  assert.equal(parseLinuxDbusBooleanReply('dbus-send', 'boolean', ''), false)
 
-  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(true,)\n'), true)
-  assert.equal(parseLinuxStatusNotifierOutput('gdbus', ' ( true ) '), true)
-  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(false,)\n'), false)
-  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(true, true)'), false)
-  assert.equal(parseLinuxStatusNotifierOutput('gdbus', ''), false)
+  assert.equal(
+    parseLinuxDbusBooleanReply(
+      'dbus-send',
+      'variant-boolean',
+      '   boolean true\n'
+    ),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply(
+      'dbus-send',
+      'variant-boolean',
+      '   variant boolean true\n'
+    ),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply(
+      'dbus-send',
+      'variant-boolean',
+      'variant boolean false\n'
+    ),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply(
+      'dbus-send',
+      'variant-boolean',
+      'variant boolean true extra'
+    ),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('dbus-send', 'variant-boolean', ''),
+    false
+  )
+
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'boolean', '(true,)\n'),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'boolean', ' ( true ) '),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'boolean', '(<true>,)\n'),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'boolean', '(false,)\n'),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'boolean', '(true, true)'),
+    false
+  )
+  assert.equal(parseLinuxDbusBooleanReply('gdbus', 'boolean', ''), false)
+
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'variant-boolean', '(<true>,)\n'),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'variant-boolean', ' ( < true > ) '),
+    true
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'variant-boolean', '(true,)\n'),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'variant-boolean', '(<false>,)\n'),
+    false
+  )
+  assert.equal(
+    parseLinuxDbusBooleanReply('gdbus', 'variant-boolean', ''),
+    false
+  )
 })
 
 test('hasLinuxStatusNotifierHost honors env overrides and headless CI default', () => {
@@ -678,7 +1010,7 @@ test('hasLinuxStatusNotifierHost returns false without DBus address or runtime b
   assert.equal(called, false)
 })
 
-test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env for dbus-send', () => {
+test('hasLinuxStatusNotifierHost verifies watcher ownership and host registration via dbus-send with clean env', () => {
   const seen: Array<{
     file: string
     args: ReadonlyArray<string>
@@ -687,6 +1019,8 @@ test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env fo
     encoding: string
     stdio: ReadonlyArray<string>
   }> = []
+  let tick = 0
+  const clock = [1000, 1000, 1120]
   const result = hasLinuxStatusNotifierHost({
     env: {
       PATH: '/usr/bin',
@@ -695,6 +1029,7 @@ test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env fo
       LD_LIBRARY_PATH: '/tmp/lib',
     },
     timeoutMs: 250,
+    now: () => clock[tick++] ?? 1120,
     fileExists: filePath => filePath === '/run/user/1000/bus',
     runCommand: (file, args, options) => {
       seen.push({
@@ -705,11 +1040,13 @@ test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env fo
         encoding: options.encoding,
         stdio: options.stdio,
       })
-      return '   boolean true\n'
+      return seen.length === 1
+        ? '   boolean true\n'
+        : '   variant boolean true\n'
     },
   })
   assert.equal(result, true)
-  assert.equal(seen.length, 1)
+  assert.equal(seen.length, 2)
   assert.equal(seen[0]?.file, 'dbus-send')
   assert.deepEqual(seen[0]?.args, [
     '--session',
@@ -727,9 +1064,40 @@ test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env fo
     PATH: '/usr/bin',
     XDG_RUNTIME_DIR: '/run/user/1000',
   })
+
+  assert.equal(seen[1]?.file, 'dbus-send')
+  assert.deepEqual(seen[1]?.args, [
+    '--session',
+    '--dest=org.kde.StatusNotifierWatcher',
+    '--type=method_call',
+    '--print-reply=literal',
+    '/StatusNotifierWatcher',
+    'org.freedesktop.DBus.Properties.Get',
+    'string:org.kde.StatusNotifierWatcher',
+    'string:IsStatusNotifierHostRegistered',
+  ])
+  assert.equal(seen[1]?.timeout, 130)
+
+  const literalHostResult = hasLinuxStatusNotifierHost({
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runCommand: (_file, args) =>
+      args.includes('org.freedesktop.DBus.Properties.Get')
+        ? 'boolean true\n'
+        : 'boolean true\n',
+  })
+  assert.equal(literalHostResult, true)
+
+  const hostUnregisteredResult = hasLinuxStatusNotifierHost({
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runCommand: (_file, args) =>
+      args.includes('org.freedesktop.DBus.Properties.Get')
+        ? 'variant boolean false\n'
+        : 'boolean true\n',
+  })
+  assert.equal(hostUnregisteredResult, false)
 })
 
-test('hasLinuxStatusNotifierHost handles dbus-send false and non-ENOENT failures without fallback', () => {
+test('hasLinuxStatusNotifierHost stops on unowned watcher, Step 2 errors, or exhausted timeout budget', () => {
   const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' }
   const callsFalse: string[] = []
   assert.equal(
@@ -756,9 +1124,68 @@ test('hasLinuxStatusNotifierHost handles dbus-send false and non-ENOENT failures
     false
   )
   assert.deepEqual(callsError, ['dbus-send'])
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: (_file, args) => {
+        if (args.includes('org.freedesktop.DBus.Properties.Get')) {
+          throw new Error('dbus error')
+        }
+        return 'boolean true\n'
+      },
+    }),
+    false
+  )
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: (_file, args) =>
+        args.includes('org.freedesktop.DBus.Properties.Get')
+          ? 'unexpected output'
+          : 'boolean true\n',
+    }),
+    false
+  )
+
+  let step2Calls = 0
+  let tick = 0
+  const exhaustedClock = [1000, 1000, 1250]
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      timeoutMs: 250,
+      now: () => exhaustedClock[tick++] ?? 1250,
+      runCommand: (_file, args, options) => {
+        assert.ok(options.timeout > 0)
+        if (args.includes('org.freedesktop.DBus.Properties.Get')) {
+          step2Calls += 1
+        }
+        return 'boolean true\n'
+      },
+    }),
+    false
+  )
+  assert.equal(step2Calls, 0)
+
+  let zeroBudgetCalls = 0
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      timeoutMs: 0,
+      now: () => 1000,
+      runCommand: () => {
+        zeroBudgetCalls += 1
+        return 'boolean true\n'
+      },
+    }),
+    false
+  )
+  assert.equal(zeroBudgetCalls, 0)
 })
 
-test('hasLinuxStatusNotifierHost falls back to gdbus only when dbus-send throws ENOENT', () => {
+test('hasLinuxStatusNotifierHost falls back to gdbus only on ENOENT and reuses gdbus for Step 2', () => {
   const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' }
   const seenCalls: Array<{ file: string; args: ReadonlyArray<string> }> = []
   assert.equal(
@@ -769,14 +1196,16 @@ test('hasLinuxStatusNotifierHost falls back to gdbus only when dbus-send throws 
         if (file === 'dbus-send') {
           throw makeEnoentError()
         }
-        return '(true,)\n'
+        return args.includes('org.freedesktop.DBus.Properties.Get')
+          ? '(<true>,)\n'
+          : '(true,)\n'
       },
     }),
     true
   )
   assert.deepEqual(
     seenCalls.map(entry => entry.file),
-    ['dbus-send', 'gdbus']
+    ['dbus-send', 'gdbus', 'gdbus']
   )
   assert.deepEqual(seenCalls[1]?.args, [
     'call',
@@ -789,15 +1218,45 @@ test('hasLinuxStatusNotifierHost falls back to gdbus only when dbus-send throws 
     'org.freedesktop.DBus.NameHasOwner',
     'org.kde.StatusNotifierWatcher',
   ])
+  assert.deepEqual(seenCalls[2]?.args, [
+    'call',
+    '--session',
+    '--dest',
+    'org.kde.StatusNotifierWatcher',
+    '--object-path',
+    '/StatusNotifierWatcher',
+    '--method',
+    'org.freedesktop.DBus.Properties.Get',
+    'org.kde.StatusNotifierWatcher',
+    'IsStatusNotifierHostRegistered',
+  ])
 
+  const gdbusOwnerFalseCalls: string[] = []
   assert.equal(
     hasLinuxStatusNotifierHost({
       env,
       runCommand: file => {
+        gdbusOwnerFalseCalls.push(file)
         if (file === 'dbus-send') {
           throw makeEnoentError()
         }
         return '(false,)\n'
+      },
+    }),
+    false
+  )
+  assert.deepEqual(gdbusOwnerFalseCalls, ['dbus-send', 'gdbus'])
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: (file, args) => {
+        if (file === 'dbus-send') {
+          throw makeEnoentError()
+        }
+        return args.includes('org.freedesktop.DBus.Properties.Get')
+          ? '(<false>,)\n'
+          : '(true,)\n'
       },
     }),
     false

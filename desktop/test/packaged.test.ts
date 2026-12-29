@@ -233,6 +233,27 @@ test('packaged desktop app honors settings.json, imports via menu, restarts onto
         .poll(queryCounts, { timeout: 15_000 })
         .toEqual([manifest.storedCounts.spans, 0, 0])
 
+      // Concurrent renderer restart requests join the same in-flight restart cleanly
+      const beforeConcurrentRestart = await inspectLiveTray(electronApp)
+      assert.ok(beforeConcurrentRestart.collectorGeneration !== null)
+      const expectedConcurrentGeneration =
+        beforeConcurrentRestart.collectorGeneration + 1
+      await page.evaluate(async () => {
+        const api = (
+          globalThis as unknown as {
+            otelDesktop: { restartServer: () => Promise<void> }
+          }
+        ).otelDesktop
+        await Promise.all([api.restartServer(), api.restartServer()])
+      })
+      await page.locator('main').waitFor({ timeout: 15_000 })
+      await expect
+        .poll(
+          async () => (await inspectLiveTray(electronApp)).collectorGeneration,
+          { timeout: 15_000 }
+        )
+        .toBe(expectedConcurrentGeneration)
+
       // 2. Native Settings menu item shows desktop window-on-startup toggle and restarts cleanly onto a free port
       await electronApp.evaluate(({ Menu }) => {
         const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
@@ -550,6 +571,7 @@ type LiveTraySnapshot = {
   hasActiveTray: boolean
   isDestroyed: boolean
   hasContextMenu: boolean
+  collectorStatus: string | null
   collectorGeneration: number | null
   collectorPid: number | null
   items: TrayMenuItemSnapshot[]
@@ -607,6 +629,7 @@ async function inspectLiveTray(
             }>
           } | null
           hasActiveTray: () => boolean
+          getCollectorStatus: () => string
           getCollectorGeneration: () => number | null
           getCollectorPid: () => number | null
         }
@@ -619,6 +642,7 @@ async function inspectLiveTray(
       hasActiveTray: inspector?.hasActiveTray() ?? false,
       isDestroyed: liveTray ? liveTray.isDestroyed() : true,
       hasContextMenu: menu !== null,
+      collectorStatus: inspector?.getCollectorStatus() ?? null,
       collectorGeneration: inspector?.getCollectorGeneration() ?? null,
       collectorPid: inspector?.getCollectorPid() ?? null,
       items: (menu?.items ?? []).map(item =>
@@ -933,6 +957,47 @@ async function runBackgroundStartupCase(options: {
           )
           .toEqual([`${uiOrigin}/`])
         assert.equal(electronApp.windows().length, 0)
+
+        // Rejected shell.openExternal from tray "Open in Browser" does not raise an unhandled rejection
+        await electronApp.evaluate(({ shell }) => {
+          const rejections: string[] = []
+          ;(globalThis as Record<string, unknown>)['__openExternalRejections'] =
+            rejections
+          process.on('unhandledRejection', reason => {
+            rejections.push(
+              reason instanceof Error ? reason.message : String(reason)
+            )
+          })
+          let calls = 0
+          ;(globalThis as Record<string, unknown>)[
+            '__openExternalRejectCalls'
+          ] = (): number => calls
+          shell.openExternal = async (): Promise<void> => {
+            calls += 1
+            throw new Error('spawn xdg-open ENOENT')
+          }
+        })
+        await clickLiveTrayMenuItem(electronApp, 'tray-open-browser')
+        await expect
+          .poll(
+            async () =>
+              await electronApp.evaluate(() => {
+                const reader = (globalThis as Record<string, unknown>)[
+                  '__openExternalRejectCalls'
+                ] as (() => number) | undefined
+                return reader ? reader() : 0
+              }),
+            { timeout: 10_000 }
+          )
+          .toBe(1)
+        await new Promise<void>(resolve => setTimeout(resolve, 100))
+        const openExternalRejections = await electronApp.evaluate(
+          () =>
+            ((globalThis as Record<string, unknown>)[
+              '__openExternalRejections'
+            ] as string[] | undefined) ?? []
+        )
+        assert.deepEqual(openExternalRejections, [])
 
         // Real tray menu "Open OTel Desktop Viewer" opens mainWindow and loads the viewer UI
         const openedWindowPromise = electronApp.waitForEvent('window', {
@@ -1452,5 +1517,292 @@ test('packaged desktop app avoids stranding when no tray host is available', asy
   await runNoTrayHostFallbackCase()
   if (process.platform === 'linux') {
     await runLinuxTrayHostLostMidSessionCase()
+  }
+})
+
+test('packaged desktop app lets --open-browser=true override saved openBrowser false', async () => {
+  const { electronExecutable } = resolvePackagedPaths()
+  const [uiPort, httpPort, grpcPort] = await reservePorts(3)
+  assert.ok(uiPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-open-override-')
+  )
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(
+      path.join(sandboxRoot, 'home', 'Library', 'Application Support'),
+      { recursive: true, mode: 0o700 }
+    )
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: uiPort,
+          httpPort,
+          grpcPort,
+          openBrowser: false,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [
+      `--user-data-dir=${electronUserData}`,
+      '--open-browser=true',
+    ]
+    if (process.platform === 'linux' && process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+    const getDiagnostics = captureElectronDiagnostics(electronApp)
+
+    try {
+      const uiOrigin = `http://127.0.0.1:${uiPort}`
+      const page = await electronApp.firstWindow({ timeout: 35_000 })
+      await page.locator('main').waitFor({ timeout: 15_000 })
+      assert.equal(new URL(page.url()).origin, uiOrigin)
+
+      const settingsRes = await fetch(`${uiOrigin}/api/settings`)
+      assert.equal(settingsRes.status, 200)
+      const settingsBody = (await settingsRes.json()) as {
+        effective?: { openBrowser?: boolean }
+      }
+      assert.equal(settingsBody.effective?.openBrowser, true)
+
+      await electronApp.evaluate(({ Menu }) => {
+        const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
+        item?.click(item, undefined, {})
+      })
+      const dialogLoc = page.getByRole('dialog', { name: 'Settings' })
+      await dialogLoc.waitFor({ state: 'visible', timeout: 15_000 })
+      await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
+      const startupToggle = dialogLoc.getByRole('checkbox', {
+        name: 'Open window on startup',
+      })
+      await expect(startupToggle).toBeVisible()
+      await expect(startupToggle).not.toBeChecked()
+      await expect(dialogLoc.getByText('currently: On (flag)')).toBeVisible()
+    } catch (err) {
+      console.error(getDiagnostics())
+      throw err
+    } finally {
+      await electronApp.close()
+    }
+
+    await assertPortsReleased([uiPort, httpPort, grpcPort])
+  } finally {
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+  }
+})
+
+test('packaged desktop app stays alive when recovery window closes mid-load and reopens it from tray', async () => {
+  const { electronExecutable } = resolvePackagedPaths()
+  const [uiPort, busyPort, httpPort, grpcPort] = await reservePorts(4)
+  assert.ok(uiPort && busyPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-recovery-close-')
+  )
+  const blocker = net.createServer()
+  blocker.listen(busyPort, '127.0.0.1')
+  await once(blocker, 'listening')
+
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(
+      path.join(sandboxRoot, 'home', 'Library', 'Application Support'),
+      { recursive: true, mode: 0o700 }
+    )
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    const settingsFile = path.join(settingsDir, 'settings.json')
+    await writeFile(
+      settingsFile,
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: uiPort,
+          httpPort,
+          grpcPort,
+          openBrowser: false,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [`--user-data-dir=${electronUserData}`]
+    if (process.platform === 'linux' && process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+    const getDiagnostics = captureElectronDiagnostics(electronApp)
+
+    try {
+      await expect
+        .poll(
+          async () => {
+            const snap = await inspectLiveTray(electronApp)
+            return {
+              collectorStatus: snap.collectorStatus,
+              hasTray: snap.hasTray,
+            }
+          },
+          { timeout: 35_000 }
+        )
+        .toEqual({ collectorStatus: 'running', hasTray: true })
+
+      await electronApp.evaluate(({ app }) => {
+        const rejections: string[] = []
+        ;(globalThis as Record<string, unknown>)['__recoveryCloseRejections'] =
+          rejections
+        ;(globalThis as Record<string, unknown>)['__recoveryClosedMidLoad'] =
+          false
+        process.on('unhandledRejection', reason => {
+          rejections.push(
+            reason instanceof Error ? reason.message : String(reason)
+          )
+        })
+        app.once(
+          'browser-window-created',
+          (
+            _event: unknown,
+            win: {
+              isDestroyed: () => boolean
+              close: () => void
+              webContents: {
+                once: (event: string, listener: () => void) => void
+              }
+            }
+          ) => {
+            let closed = false
+            win.webContents.once('did-start-loading', () => {
+              if (!closed && !win.isDestroyed()) {
+                closed = true
+                ;(globalThis as Record<string, unknown>)[
+                  '__recoveryClosedMidLoad'
+                ] = true
+                win.close()
+              }
+            })
+          }
+        )
+      })
+
+      await writeFile(
+        settingsFile,
+        JSON.stringify(
+          {
+            host: '127.0.0.1',
+            browserPort: busyPort,
+            httpPort,
+            grpcPort,
+            openBrowser: false,
+          },
+          null,
+          2
+        ),
+        { mode: 0o600 }
+      )
+
+      await clickLiveTrayMenuItem(electronApp, 'tray-restart-viewer')
+
+      await expect
+        .poll(
+          async () => {
+            const snap = await inspectLiveTray(electronApp)
+            const closedMidLoad = await electronApp.evaluate(() =>
+              Boolean(
+                (globalThis as Record<string, unknown>)[
+                  '__recoveryClosedMidLoad'
+                ]
+              )
+            )
+            return {
+              collectorStatus: snap.collectorStatus,
+              closedMidLoad,
+              windowCount: electronApp.windows().length,
+            }
+          },
+          { timeout: 35_000 }
+        )
+        .toEqual({
+          collectorStatus: 'failed',
+          closedMidLoad: true,
+          windowCount: 0,
+        })
+
+      await new Promise<void>(resolve => setTimeout(resolve, 100))
+      assert.equal(electronApp.process().exitCode, null)
+      const rejections = await electronApp.evaluate(
+        () =>
+          ((globalThis as Record<string, unknown>)[
+            '__recoveryCloseRejections'
+          ] as string[] | undefined) ?? []
+      )
+      assert.deepEqual(rejections, [])
+
+      const reopenedRecoveryPromise = electronApp.waitForEvent('window', {
+        timeout: 20_000,
+      })
+      await clickLiveTrayMenuItem(electronApp, 'tray-open-window')
+      const recoveryPage = await reopenedRecoveryPromise
+      await expect(
+        recoveryPage.getByRole('heading', {
+          name: 'Could not start OTel Desktop Viewer',
+        })
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(recoveryPage.getByRole('alert')).toContainText(
+        `Port ${busyPort} is already in use.`,
+        { timeout: 15_000 }
+      )
+    } catch (err) {
+      console.error(getDiagnostics())
+      throw err
+    } finally {
+      await electronApp.close()
+    }
+
+    await assertPortsReleased([uiPort, httpPort, grpcPort])
+  } finally {
+    await new Promise<void>(resolve => {
+      blocker.close(() => resolve())
+    })
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
   }
 })
