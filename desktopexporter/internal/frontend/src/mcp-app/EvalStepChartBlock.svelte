@@ -8,6 +8,7 @@
     paneTabID,
     type PaneTab,
   } from '@/components/shared/Layout/PaneHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import EvalStepChart from '@/features/evals/Detail/EvalStepChart.svelte'
   import {
     buildEvalStepChartModel,
@@ -658,9 +659,7 @@
   {#if loadingFrames}
     <p class="mcp-eval-step-block__state">Loading eval step chart…</p>
   {:else if decodeError}
-    <p class="mcp-eval-step-block__state text-papaya" role="alert">
-      {decodeError}
-    </p>
+    <ErrorNotice message={decodeError} />
   {:else if !caseDetail || groups.length === 0}
     <p class="mcp-eval-step-block__state">No eval step data available.</p>
   {:else}

@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import { createRead } from '@/services/reads'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
@@ -213,18 +214,12 @@
       label="Loading connected spans…"
       {requestKey}
     />
-    {#each failures as failure (failure.kind)}<p
-        role="alert"
-        class="text-papaya"
-      >
-        {failure.error}
-      </p>
-      <button
-        class="btn btn-ghost btn-sm"
-        onclick={() => load(failure.reading, failure.kind)}
-      >
-        Retry
-      </button>
+    {#each failures as failure (failure.kind)}
+      <ErrorNotice
+        message={failure.error}
+        onRetry={() => load(failure.reading, failure.kind)}
+        class="mb-2"
+      />
     {/each}
     {#each spans as span (`${span.traceId}:${span.spanId}`)}
       <SignalCard

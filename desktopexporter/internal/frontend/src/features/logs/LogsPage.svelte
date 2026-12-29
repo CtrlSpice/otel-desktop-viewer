@@ -66,6 +66,7 @@
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
   import { createDebouncedDetailFetcher } from '@/components/shared/utils/debounced-detail-fetcher.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
   import OverviewBubbleChart, {
@@ -645,77 +646,87 @@
 {/snippet}
 
 {#snippet overview()}
+  {#snippet overviewNotice()}
+    {#if overviewRead.error}
+      <ErrorNotice
+        surface="inset"
+        message={overviewRead.error}
+        onRetry={() => {
+          const req = lastOverviewRequest
+          void loadOverview(
+            req?.startTime ?? null,
+            req?.endTime ?? null,
+            req?.query ?? null
+          )
+        }}
+      />
+    {/if}
+  {/snippet}
   <OverviewSection open={showOverview} ariaLabel="Logs overview">
-    <OverviewBubbleChart
-      items={overviewItems}
-      mode="categorical"
-      categories={LOG_SEVERITY_CATEGORIES}
-      height={210}
-      legendGroups={overviewLegendGroups}
-      startMs={overviewStartMs}
-      endMs={overviewEndMs}
-      ariaLabel="Logs severity overview"
-      emptyMessage={overviewEmptyMessage}
-      bind:hiddenGroupKeys={hiddenServiceIdentities}
-      bind:hoveredGroupKey={hoveredServiceIdentity}
-      onZoomRange={handleZoomRange}
-      bubbleLabel={formatLogBubbleLabel}
-    >
-      {#snippet controls()}
-        {#if overviewRead.error}
-          <div class="flex items-center gap-2 text-xs text-error" role="alert">
-            <span>{overviewRead.error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs shrink-0 font-normal"
-              onclick={() => {
-                const req = lastOverviewRequest
-                void loadOverview(
-                  req?.startTime ?? null,
-                  req?.endTime ?? null,
-                  req?.query ?? null
-                )
-              }}
-            >
-              Retry
-            </button>
+    {#if overviewItems.length === 0 && overviewRead.error}
+      <ErrorNotice
+        message={overviewRead.error}
+        onRetry={() => {
+          const req = lastOverviewRequest
+          void loadOverview(
+            req?.startTime ?? null,
+            req?.endTime ?? null,
+            req?.query ?? null
+          )
+        }}
+      />
+    {:else}
+      <OverviewBubbleChart
+        items={overviewItems}
+        mode="categorical"
+        categories={LOG_SEVERITY_CATEGORIES}
+        height={210}
+        legendGroups={overviewLegendGroups}
+        startMs={overviewStartMs}
+        endMs={overviewEndMs}
+        ariaLabel="Logs severity overview"
+        emptyMessage={overviewEmptyMessage}
+        bind:hiddenGroupKeys={hiddenServiceIdentities}
+        bind:hoveredGroupKey={hoveredServiceIdentity}
+        onZoomRange={handleZoomRange}
+        bubbleLabel={formatLogBubbleLabel}
+        notice={overviewRead.error ? overviewNotice : undefined}
+      >
+        {#snippet tooltip(datum)}
+          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+          {@const bucket = datum.bucket}
+          <div class="logs-tooltip__header">
+            <span
+              class="logs-tooltip__dot"
+              style:background-color={datum.color}
+              aria-hidden="true"
+            ></span>
+            <span class="min-w-0 truncate">
+              {bucket.serviceName ||
+                'Unnamed service'}{#if bucket.serviceNamespace}<span
+                  class="text-subtle"
+                >
+                  · {bucket.serviceNamespace}
+                </span>{/if}
+            </span>
           </div>
-        {/if}
-      {/snippet}
-      {#snippet tooltip(datum)}
-        {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
-        {@const bucket = datum.bucket}
-        <div class="logs-tooltip__header">
-          <span
-            class="logs-tooltip__dot"
-            style:background-color={datum.color}
-            aria-hidden="true"
-          ></span>
-          <span class="min-w-0 truncate">
-            {bucket.serviceName ||
-              'Unnamed service'}{#if bucket.serviceNamespace}<span
-                class="text-subtle"
-              >
-                · {bucket.serviceNamespace}
-              </span>{/if}
-          </span>
-        </div>
-        <div class="text-xs text-subtle tabular-nums">
-          {bucket.severityCategory} · {formatted.dateTime}
-          {formatted.timezone}
-        </div>
-        <div class="text-xs text-base-content tabular-nums">
-          {bucket.logCount.toLocaleString()}
-          {bucket.logCount === 1 ? 'log' : 'logs'}
-        </div>
-        {#if bucket.errorCount > 0}
-          <div class="text-xs text-error tabular-nums">
-            {bucket.errorCount.toLocaleString()}
-            {bucket.errorCount === 1 ? 'error' : 'errors'}
+          <div class="text-xs text-subtle tabular-nums">
+            {bucket.severityCategory} · {formatted.dateTime}
+            {formatted.timezone}
           </div>
-        {/if}
-      {/snippet}
-    </OverviewBubbleChart>
+          <div class="text-xs text-base-content tabular-nums">
+            {bucket.logCount.toLocaleString()}
+            {bucket.logCount === 1 ? 'log' : 'logs'}
+          </div>
+          {#if bucket.errorCount > 0}
+            <div class="text-xs text-error tabular-nums">
+              {bucket.errorCount.toLocaleString()}
+              {bucket.errorCount === 1 ? 'error' : 'errors'}
+            </div>
+          {/if}
+        {/snippet}
+      </OverviewBubbleChart>
+    {/if}
   </OverviewSection>
 {/snippet}
 
@@ -765,17 +776,22 @@
   {/snippet}
 
   {#snippet main()}
-    {#if displayError || importFailure}
-      <div class="logs-page__placeholder alert alert-error">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     <div class="logs-page__table">
       <LogTable
@@ -848,10 +864,6 @@
 
 <style lang="postcss">
   @reference "../../app.css";
-
-  .logs-page__placeholder {
-    @apply m-[var(--layout-gap)];
-  }
 
   .logs-page__table {
     @apply min-h-0 min-w-0 flex-1;

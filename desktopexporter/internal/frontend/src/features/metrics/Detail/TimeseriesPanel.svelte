@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import { untrack } from 'svelte'
   import { createRead, createReadMap } from '@/services/reads'
@@ -310,14 +311,13 @@
     requestKey={`${metricRef}:${sort?.key}:${sort?.direction}`}
     class="block px-3 py-2 text-subtle"
   />
-  {#if sortError}<p role="alert" class="px-3 py-2 text-papaya">{sortError}</p>
-    <button
-      type="button"
-      class="btn btn-ghost mx-3"
-      onclick={() => sortRetry++}
-    >
-      Retry sort
-    </button>
+  {#if sortError}
+    <ErrorNotice
+      message={sortError}
+      onRetry={() => sortRetry++}
+      retryLabel="Retry sort"
+      class="mt-[var(--layout-gap)] shrink-0"
+    />
   {/if}
   <ResizableTable
     {columns}
@@ -526,16 +526,12 @@
                 />
               {/if}
               {#if attributeErrors.has(ts.key)}
-                <p role="alert" class="px-3 py-2 text-papaya">
-                  {attributeErrors.get(ts.key)}
-                </p>
-                <button
-                  type="button"
-                  class="btn btn-ghost mx-3"
-                  onclick={() => loadAttributes(ts.key)}
-                >
-                  Retry attributes
-                </button>
+                <ErrorNotice
+                  message={attributeErrors.get(ts.key) ?? ''}
+                  onRetry={() => loadAttributes(ts.key)}
+                  retryLabel="Retry attributes"
+                  class="my-2"
+                />
               {/if}
               {#if receivedAttributes.has(ts.key) || series?.attributesComplete !== false}
                 <table

@@ -139,6 +139,7 @@
     paneTabID,
   } from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import type { AggregationView } from '@/features/metrics/Charts/aggregation'
   import { aggregationViewTabs } from '@/features/metrics/Charts/aggregation-view-tabs'
@@ -1339,69 +1340,68 @@
 
 {#snippet overview()}
   {#if showOverview}
+    {#snippet overviewNotice()}
+      {#if overviewRead.error}
+        <ErrorNotice
+          surface="inset"
+          message={overviewRead.error}
+          onRetry={() => void loadOverview(overviewRange, submittedPredicate)}
+        />
+      {/if}
+    {/snippet}
     <OverviewSection open={overviewOpen} ariaLabel="Metrics overview">
-      <OverviewBubbleChart
-        items={overviewItems}
-        mode="beeswarm"
-        legendGroups={overviewLegendGroups}
-        startMs={overviewStartMs}
-        endMs={overviewEndMs}
-        ariaLabel="Metrics activity over time"
-        emptyMessage={hasActiveMetricQuery
-          ? 'No metrics match this search and time range.'
-          : 'No metrics in this time range.'}
-        bubbleLabel={formatMetricBubbleLabel}
-        bind:hiddenGroupKeys={hiddenServiceIdentities}
-        bind:hoveredGroupKey={hoveredServiceIdentity}
-        onZoomRange={handleOverviewZoomRange}
-      >
-        {#snippet controls()}
-          {#if overviewRead.error}
-            <div
-              class="flex items-center gap-2 text-xs text-error"
-              role="alert"
-            >
-              <span>{overviewRead.error}</span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs shrink-0 font-normal"
-                onclick={() =>
-                  void loadOverview(overviewRange, submittedPredicate)}
-              >
-                Retry
-              </button>
+      {#if overviewItems.length === 0 && overviewRead.error}
+        <ErrorNotice
+          message={overviewRead.error}
+          onRetry={() => void loadOverview(overviewRange, submittedPredicate)}
+        />
+      {:else}
+        <OverviewBubbleChart
+          items={overviewItems}
+          mode="beeswarm"
+          legendGroups={overviewLegendGroups}
+          startMs={overviewStartMs}
+          endMs={overviewEndMs}
+          ariaLabel="Metrics activity over time"
+          emptyMessage={hasActiveMetricQuery
+            ? 'No metrics match this search and time range.'
+            : 'No metrics in this time range.'}
+          bubbleLabel={formatMetricBubbleLabel}
+          bind:hiddenGroupKeys={hiddenServiceIdentities}
+          bind:hoveredGroupKey={hoveredServiceIdentity}
+          onZoomRange={handleOverviewZoomRange}
+          notice={overviewRead.error ? overviewNotice : undefined}
+        >
+          {#snippet tooltip(datum)}
+            {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+            {@const bucket = datum.bucket}
+            <div class="metrics-overview-tooltip__header">
+              <span
+                class="metrics-overview-tooltip__dot"
+                style:background-color={datum.color}
+                aria-hidden="true"
+              ></span>
+              <span class="min-w-0 truncate">
+                {bucket.serviceName ||
+                  'Unnamed service'}{#if bucket.serviceNamespace}<span
+                    class="text-subtle"
+                  >
+                    · {bucket.serviceNamespace}
+                  </span>{/if}
+              </span>
             </div>
-          {/if}
-        {/snippet}
-        {#snippet tooltip(datum)}
-          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
-          {@const bucket = datum.bucket}
-          <div class="metrics-overview-tooltip__header">
-            <span
-              class="metrics-overview-tooltip__dot"
-              style:background-color={datum.color}
-              aria-hidden="true"
-            ></span>
-            <span class="min-w-0 truncate">
-              {bucket.serviceName ||
-                'Unnamed service'}{#if bucket.serviceNamespace}<span
-                  class="text-subtle"
-                >
-                  · {bucket.serviceNamespace}
-                </span>{/if}
-            </span>
-          </div>
-          <div class="text-xs text-subtle tabular-nums">
-            {formatted.dateTime}
-            {formatted.timezone}
-          </div>
-          <div class="text-xs text-base-content tabular-nums">
-            {bucket.metricCount.toLocaleString()}
-            {bucket.metricCount === 1 ? 'metric' : 'metrics'} · {bucket.datapointCount.toLocaleString()}
-            {bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'}
-          </div>
-        {/snippet}
-      </OverviewBubbleChart>
+            <div class="text-xs text-subtle tabular-nums">
+              {formatted.dateTime}
+              {formatted.timezone}
+            </div>
+            <div class="text-xs text-base-content tabular-nums">
+              {bucket.metricCount.toLocaleString()}
+              {bucket.metricCount === 1 ? 'metric' : 'metrics'} · {bucket.datapointCount.toLocaleString()}
+              {bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'}
+            </div>
+          {/snippet}
+        </OverviewBubbleChart>
+      {/if}
     </OverviewSection>
   {/if}
 {/snippet}
@@ -1581,34 +1581,34 @@
       {/if}
     {/if}
     {#if detailError}
-      <p class="metrics-page__placeholder" role="alert">{detailError}</p>
+      <ErrorNotice
+        message={detailError}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {/if}
     {#if summaryError}
-      <div
-        class="metrics-page__placeholder flex items-center gap-2"
-        role="alert"
-      >
-        <span>{summaryError}</span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          onclick={() => summaryRetry++}
-        >
-          Retry
-        </button>
-      </div>
+      <ErrorNotice
+        message={summaryError}
+        onRetry={() => summaryRetry++}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {/if}
-    {#if displayError || importFailure}
-      <div class="metrics-page__placeholder alert alert-error" role="alert">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     {#if !selectedMetric && (displayError || importFailure || (page.loading && !hasMetricRows && !selectedSummary))}
       <div
@@ -1633,9 +1633,10 @@
           label="Loading chart series…"
           class="block p-3 text-subtle"
         />
-        {#if chartSeriesError}<p role="alert" class="p-3 text-papaya">
-            {chartSeriesError}
-          </p>{/if}
+        {#if chartSeriesError}<ErrorNotice
+            message={chartSeriesError}
+            class="mt-[var(--layout-gap)] shrink-0"
+          />{/if}
         {#if selectedMetric || !page.selectedID}<MetricChartView
             {aggregateLoading}
             {aggregateSummaryLoading}

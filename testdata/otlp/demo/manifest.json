@@ -181,14 +181,6 @@
     },
     {
       "signal": "metrics",
-      "file": "metrics-04.json"
-    },
-    {
-      "signal": "metrics",
-      "file": "metrics-05.json"
-    },
-    {
-      "signal": "metrics",
       "file": "metrics-06.json"
     },
     {
@@ -205,10 +197,6 @@
     },
     {
       "signal": "metrics",
-      "file": "metrics-10.json"
-    },
-    {
-      "signal": "metrics",
       "file": "metrics-11.json"
     },
     {
@@ -219,6 +207,6 @@
   "storedCounts": {
     "spans": 101,
     "logs": 23,
-    "datapoints": 9901
+    "datapoints": 9808
   }
 }

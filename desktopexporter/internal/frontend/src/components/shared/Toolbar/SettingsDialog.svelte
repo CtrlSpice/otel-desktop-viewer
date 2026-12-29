@@ -12,6 +12,7 @@
   } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
+  import ErrorNotice from '../ErrorNotice.svelte'
   import FieldErrorMessage from '../Detail/FieldErrorMessage.svelte'
   import InlineFieldActions from '../InlineFieldActions.svelte'
   import PaneHeader, {
@@ -1045,9 +1046,7 @@
       <SettingsAppearanceSection />
     {:else if showingFormTab && !snapshot}
       {#if errorMessage}
-        <div class="settings-error">
-          <FieldErrorMessage message={errorMessage} />
-        </div>
+        <ErrorNotice surface="inset" message={errorMessage} />
       {:else}
         <p class="text-sm text-subtle" role="status">Loading settings…</p>
       {/if}
@@ -1294,9 +1293,7 @@
       class="settings-dialog__status"
       class:settings-dialog__status--no-footer={!hasVisibleFooter}
     >
-      <div class="settings-error settings-error--status">
-        <FieldErrorMessage message={errorMessage} />
-      </div>
+      <ErrorNotice surface="inset" message={errorMessage} />
     </div>
   {/if}
 
@@ -1578,10 +1575,6 @@
 
   .settings-error {
     background-color: color-mix(in oklab, var(--color-error) 12%, transparent);
-  }
-
-  .settings-error--status {
-    margin-top: 0;
   }
 
   .settings-error :global(.field-error-message) {

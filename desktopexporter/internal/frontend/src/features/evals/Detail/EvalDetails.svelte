@@ -3,6 +3,7 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Download01Icon, TestTube01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
@@ -647,21 +648,11 @@
         leading={evalIcon}
         ariaLabel={regionLabel}
       />
-      <div
-        class="flex items-center justify-between gap-2 p-4 text-sm text-error"
-        role="alert"
-      >
-        <span class="min-w-0">{error}</span>
-        {#if onRetry}
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs font-normal"
-            onclick={onRetry}
-          >
-            Retry
-          </button>
-        {/if}
-      </div>
+      <ErrorNotice
+        message={error}
+        {onRetry}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {:else if !loading && experimentAnnotationTarget && run}
       {@const expState = resolveAnnotationStatus(
         experimentAnnotationTarget,
@@ -806,27 +797,19 @@
         action={topDetailActions}
       >
         {#if error}
-          <div
-            class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-            role="alert"
-          >
-            <span class="min-w-0 truncate">{error}</span>
-            {#if onRetry}
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs font-normal"
-                onclick={onRetry}
-              >
-                Retry
-              </button>
-            {/if}
-          </div>
+          <ErrorNotice
+            truncate
+            message={error}
+            {onRetry}
+            class="mt-[var(--layout-gap)] shrink-0"
+          />
         {/if}
 
         {#if downloadRead.error}
-          <p class="px-4 pt-2 text-xs text-error" role="alert">
-            {downloadRead.error}
-          </p>
+          <ErrorNotice
+            message={downloadRead.error}
+            class="mt-[var(--layout-gap)] shrink-0"
+          />
         {/if}
 
         {#if activeSelection.kind === 'step'}
