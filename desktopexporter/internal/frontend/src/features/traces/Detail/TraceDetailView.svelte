@@ -55,7 +55,6 @@
   import type { SpanData, TraceLogSummary } from '@/types/api-types'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
-    BiohazardIcon,
     BarChartHorizontalIcon,
     Flag01Icon,
     Link01Icon,
@@ -69,6 +68,7 @@
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import ActivityPanel from './ActivityPanel.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LinksPanel from './LinksPanel.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import { formatDuration, formatTimestamp } from '@/utils/time'
@@ -301,8 +301,10 @@
             />{/if}{/snippet}
       </DetailViewTabs>
     {/snippet}
-    {#if error}<p class="p-3 text-papaya" role="alert">{error}</p>
-    {/if}
+    {#if error}<ErrorNotice
+        message={error}
+        class="mt-[var(--layout-gap)]"
+      />{/if}
     {#if span}<DetailViews
         id={detailViewID}
         showTabs={false}
@@ -321,24 +323,19 @@
         reveal={fieldTarget}
       >
         {#if cyclePoint}
-          <div
-            class="detail-view__paradox detail-view__paradox--cycle-point"
-            role="alert"
-          >
-            <HugeiconsIcon
-              icon={BiohazardIcon}
-              size="1em"
-              strokeWidth={1.5}
-              aria-hidden="true"
-            /> Cycle detected: this span's reported parent is at or below it in the
-            recovered branch, so following parent IDs would loop instead of reaching
-            the trace root. Check the parent assignments in the emitting service.
-          </div>
+          <ErrorNotice
+            tone="error"
+            message="Cycle detected"
+            detail="Following parent IDs loops in this branch instead of reaching the trace root."
+            class="mt-[var(--layout-gap)]"
+          />
         {:else if salvaged}
-          <div class="detail-view__paradox" role="alert">
-            {'\u26A0'} Recovered from a broken part of this trace: a parent link forms
-            a loop, so this span has no place under the root.
-          </div>
+          <ErrorNotice
+            tone="warning"
+            message="Recovered from a broken branch"
+            detail="A parent link forms a cycle, so this span has no place under the root."
+            class="mt-[var(--layout-gap)]"
+          />
         {/if}
         <table
           class="detail-fields span-fields w-full"
@@ -587,17 +584,12 @@
       requestKey={activity.logsRequestKey}
       class="block px-3 py-2 text-subtle"
     />
-    {#if activity.logsError}<p class="p-3 text-papaya" role="alert">
-        {activity.logsError}
-      </p>
-      {#if activity.onRetryLogs}<button
-          type="button"
-          class="btn btn-ghost mx-3"
-          onclick={activity.onRetryLogs}
-        >
-          Retry correlated logs
-        </button>{/if}
-    {/if}
+    {#if activity.logsError}<ErrorNotice
+        message={activity.logsError}
+        onRetry={activity.onRetryLogs}
+        retryLabel="Retry correlated logs"
+        class="mt-[var(--layout-gap)]"
+      />{/if}
     {#if actionSpan && activity.logsKnown && numCombinedEvents === 0}
       <p class="detail-view__section-empty">No events recorded for this span</p>
     {:else if actionSpan}
@@ -637,25 +629,6 @@
 
 <style lang="postcss">
   @reference "../../../app.css";
-
-  /* Repeats the waterfall's cycle marks where the reader is actually
-     looking. Same split as the rows: warning gold for every stranded span,
-     error red for the retained cycle point. */
-  .detail-view__paradox {
-    @apply m-2 rounded px-3 py-2 text-xs text-base-content;
-    background: color-mix(in srgb, var(--color-warning) 12%, transparent);
-  }
-
-  .detail-view__paradox--cycle-point {
-    @apply text-error;
-    background: color-mix(in srgb, var(--color-error) 12%, transparent);
-  }
-
-  /* The icon component's SVG is outside scoped selectors. */
-  .detail-view__paradox :global(svg) {
-    display: inline-block;
-    vertical-align: -0.125em;
-  }
 
   .detail-view__section-empty {
     @apply m-0 px-3 py-6 text-center text-sm italic;

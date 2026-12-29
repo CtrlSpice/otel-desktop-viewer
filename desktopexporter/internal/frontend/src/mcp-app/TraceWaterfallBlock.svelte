@@ -1,5 +1,6 @@
 <script lang="ts">
   import WaterfallView from '@/features/traces/Waterfall/WaterfallView.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import { getTraceBounds } from '@/features/traces/Waterfall/waterfall-layout'
   import type { TimelineRecord } from '@/features/traces/Waterfall/timeline-markers'
   import { createRead } from '@/services/reads'
@@ -230,9 +231,7 @@
   {#if loadingFrames}
     <p class="mcp-waterfall-block__state">Loading trace waterfall…</p>
   {:else if decodeError}
-    <p class="mcp-waterfall-block__state text-papaya" role="alert">
-      {decodeError}
-    </p>
+    <ErrorNotice message={decodeError} />
   {:else if waterfall}
     <div class="mcp-waterfall-block__canvas" style:height="{canvasHeightPx}px">
       <WaterfallView

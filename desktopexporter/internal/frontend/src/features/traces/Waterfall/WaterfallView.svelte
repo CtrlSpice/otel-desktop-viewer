@@ -263,7 +263,7 @@
     ...selectedColumns.map(column =>
       flex(columnID(column), columnMinimumWidth(column), 1)
     ),
-    flex('timeline', 240, 4),
+    flex('timeline', 160, 4),
   ])
 
   /* Widths key by column id, never position: the column set
@@ -280,14 +280,14 @@
     specs = wfCols
   ): ColumnWidths {
     const minSpecsWidth = specs.reduce((sum, spec) => sum + spec.min, 0)
-    const width = Math.max(576, containerPx, minSpecsWidth)
+    const width = Math.max(containerPx, minSpecsWidth)
     const widths = {
       ...Object.fromEntries(specs.map(column => [column.id, column.min])),
       ...stored,
     }
     if (!Number.isFinite(stored.timeline)) {
       widths.timeline = Math.max(
-        240,
+        160,
         width -
           specs
             .filter(column => column.id !== 'timeline')
@@ -436,11 +436,33 @@
 
   let scrollContainerEl = $state<HTMLDivElement | null>(null)
   let scrollContainerW = $state(800)
+  let scrollLeft = $state(0)
+  let vlistScrollbarW = $state(0)
+  let hasHorizontalOverflow = $derived(
+    scrollContainerW > 0 && gridWidth > scrollContainerW + 1
+  )
+  let effectiveScrollLeft = $derived(
+    hasHorizontalOverflow
+      ? Math.min(
+          Math.max(0, scrollLeft),
+          Math.max(0, gridWidth - scrollContainerW)
+        )
+      : 0
+  )
+  let rowWidth = $derived(Math.max(0, gridWidth - vlistScrollbarW))
+  let clipLeftPx = $derived(hasHorizontalOverflow ? effectiveScrollLeft : 0)
+  let clipRightPx = $derived(
+    hasHorizontalOverflow
+      ? Math.max(0, rowWidth - effectiveScrollLeft - scrollContainerW)
+      : 0
+  )
 
   $effect(() => {
     const container = scrollContainerEl
     if (!container) return
     untrack(() => {
+      if (container.clientWidth > 0) scrollContainerW = container.clientWidth
+      scrollLeft = container.scrollLeft
       colWidths = reconcileColumnWidths(
         container.clientWidth,
         loadStoredWidths()
@@ -449,14 +471,11 @@
     const ro = new ResizeObserver(entries => {
       const w = entries[0]?.contentRect.width ?? 800
       scrollContainerW = w
+      scrollLeft = container.scrollLeft
       queueStickyUpdate()
       if (activeResizeCol === null) {
         const minSpecsWidth = wfCols.reduce((sum, spec) => sum + spec.min, 0)
-        colWidths = fitWidths(
-          wfCols,
-          colWidths,
-          Math.max(576, w, minSpecsWidth)
-        )
+        colWidths = fitWidths(wfCols, colWidths, Math.max(w, minSpecsWidth))
       }
     })
     ro.observe(container)
@@ -693,6 +712,7 @@
     }
     stickyRowHeight = height
     stickyViewportWidth = rowBounds?.width || viewport.clientWidth || gridWidth
+    vlistScrollbarW = Math.max(0, viewport.offsetWidth - viewport.clientWidth)
     stickyMaxHeight = maxHeight
     treeScrollTop = viewport.scrollTop
   }
@@ -1076,6 +1096,9 @@
     <div
       class="waterfall-view__scroll"
       bind:this={scrollContainerEl}
+      onscroll={event => {
+        scrollLeft = event.currentTarget.scrollLeft
+      }}
       onscrollcapture={handleTreeScroll}
     >
       <div
@@ -1105,7 +1128,7 @@
           </div>
         {/each}
         <table
-          class="split-table waterfall-view__header-table table table-sm w-full min-w-[36rem] border-collapse"
+          class="split-table waterfall-view__header-table table table-sm w-full border-collapse"
         >
           <thead class="waterfall-view__thead">
             <WaterfallTimeAxisHeader
@@ -1122,6 +1145,9 @@
         <div
           bind:this={gridHostEl}
           class="waterfall-view__vlist-host"
+          class:waterfall-view__vlist-host--clipped={hasHorizontalOverflow}
+          style:--wf-clip-left="{clipLeftPx}px"
+          style:--wf-clip-right="{clipRightPx}px"
           onkeydown={handleGridKeydown}
         >
           {#if pinnedAncestors.length}
@@ -1273,7 +1299,29 @@
   }
 
   .waterfall-view__vlist-host {
-    @apply relative min-h-0 flex-1 overflow-hidden outline-none;
+    @apply relative min-h-0 flex-1 overflow-hidden rounded-xl outline-none;
+  }
+
+  .waterfall-view__vlist-host--clipped
+    :global(
+      tr.waterfall-row:not(:has(.subtree-action:is(:hover, :focus-visible)))
+    ) {
+    --wf-r-top: 0.75rem;
+    --wf-r-bottom: 0.75rem;
+    clip-path: inset(
+      0 var(--wf-clip-right, 0px) 0 var(--wf-clip-left, 0px) round
+        var(--wf-r-top) var(--wf-r-top) var(--wf-r-bottom) var(--wf-r-bottom)
+    );
+  }
+
+  .waterfall-view__vlist-host--clipped
+    :global(tr.waterfall-row.waterfall-row--joined-before) {
+    --wf-r-top: 0px;
+  }
+
+  .waterfall-view__vlist-host--clipped
+    :global(tr.waterfall-row.waterfall-row--joined-after) {
+    --wf-r-bottom: 0px;
   }
 
   .waterfall-view__sticky {

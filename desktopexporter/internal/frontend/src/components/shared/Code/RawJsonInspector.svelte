@@ -13,6 +13,7 @@
   import { createRead } from '@/services/reads'
   import JsonEditor from './JsonEditor.svelte'
   import LoadingStatus from '../LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import RawJsonStatus, { type RawJsonStatusData } from './RawJsonStatus.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
@@ -304,18 +305,15 @@
   {#if !scope?.url}<p class="p-3 text-sm">
       {scope?.unavailable ?? 'Select a record to inspect its raw JSON.'}
     </p>
-  {:else if error}<p class="p-3 text-sm text-error" role="alert">{error}</p>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm"
-      onclick={() => {
+  {:else if error}<ErrorNotice
+      message={error}
+      onRetry={() => {
         currentURL = ''
         requestedURL = ''
         retry++
       }}
-    >
-      Retry
-    </button>
+      class="mt-2"
+    />
   {:else if loading}<LoadingStatus
       pending
       label="Loading JSON…"
@@ -334,11 +332,15 @@
       </button>
     </div>{/if}
   {#if formatted}
-    {#if partial}<p class="raw-inspector__notice" role="status">
-        Partial preview: first 2 MiB only. Search applies only to this preview.
-        The JSON may end mid-value. Download contains the complete selected
-        scope.
-      </p>{/if}
+    {#if partial}
+      <ErrorNotice
+        tone="warning"
+        role="status"
+        message="Partial preview (first 2 MiB)"
+        detail="Search applies to this preview only. Download for complete OTLP JSON."
+        class="mt-2"
+      />
+    {/if}
     <JsonEditor raw label="Raw OTLP JSON" text={formatted} bind:this={editor} />
   {/if}
 </section>
@@ -355,8 +357,5 @@
     @apply rounded-full;
     width: var(--header-control-height, 2rem);
     padding-inline: 0;
-  }
-  .raw-inspector__notice {
-    @apply m-2 rounded-lg bg-warning/10 p-3 text-sm text-base-content;
   }
 </style>

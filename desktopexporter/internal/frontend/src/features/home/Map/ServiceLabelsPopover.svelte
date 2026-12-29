@@ -4,6 +4,7 @@
   import { createLoadingNotice } from '@/components/shared/utils/loading-notice.svelte'
   import { createRead } from '@/services/reads'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import {
     createPopoverID,
     setupAnchorPopover,
@@ -85,7 +86,9 @@
         {loadingNotice.visible ? 'Loading labels…' : 'Show full labels'}
       </button>
     {/if}
-    {#if error}<p role="alert" class="text-papaya">{error}</p>{/if}
+    {#if error}<div class="p-2">
+        <ErrorNotice surface="inset" message={error} />
+      </div>{/if}
     <table class="detail-fields w-full" aria-label="Service labels">
       <tbody>
         <DetailProperty

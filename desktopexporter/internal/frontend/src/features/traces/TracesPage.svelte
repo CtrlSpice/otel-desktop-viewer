@@ -107,6 +107,7 @@
   import { createSignalListPage } from '@/contexts/signal-list-page.svelte'
 
   import IconButton from '@/components/shared/IconButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
   import OverviewBubbleChart, {
@@ -959,85 +960,93 @@
 {/snippet}
 
 {#snippet overview()}
+  {#snippet overviewNotice()}
+    {#if overviewRead.error}
+      <ErrorNotice
+        surface="inset"
+        message={overviewRead.error}
+        onRetry={() =>
+          void loadOverview(
+            lastOverviewRequest.startTime,
+            lastOverviewRequest.endTime,
+            lastOverviewRequest.query
+          )}
+      />
+    {/if}
+  {/snippet}
   <OverviewSection open={showOverviewSection} ariaLabel="Traces overview">
-    <OverviewBubbleChart
-      items={overviewItems}
-      mode="continuous"
-      legendGroups={overviewLegendGroups}
-      startMs={overviewStartMs}
-      endMs={overviewEndMs}
-      yMin={overviewYMinMs}
-      yMax={overviewYMaxMs}
-      formatYTick={formatDurationTickMs}
-      ariaLabel="Traces duration overview"
-      emptyMessage={activeOverviewQuery
-        ? 'No traces match the active filters.'
-        : 'No traces in this time range.'}
-      bind:hiddenGroupKeys={hiddenServiceIdentities}
-      bind:hoveredGroupKey={hoveredServiceIdentity}
-      onZoomRange={handleZoomRange}
-      bubbleLabel={formatTraceBubbleLabel}
-    >
-      {#snippet controls()}
-        {#if overviewRead.error}
-          <div class="flex items-center gap-2 text-xs text-error" role="alert">
-            <span>{overviewRead.error}</span>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs shrink-0 font-normal"
-              onclick={() =>
-                void loadOverview(
-                  lastOverviewRequest.startTime,
-                  lastOverviewRequest.endTime,
-                  lastOverviewRequest.query
-                )}
-            >
-              Retry
-            </button>
+    {#if overviewItems.length === 0 && overviewRead.error}
+      <ErrorNotice
+        message={overviewRead.error}
+        onRetry={() =>
+          void loadOverview(
+            lastOverviewRequest.startTime,
+            lastOverviewRequest.endTime,
+            lastOverviewRequest.query
+          )}
+      />
+    {:else}
+      <OverviewBubbleChart
+        items={overviewItems}
+        mode="continuous"
+        legendGroups={overviewLegendGroups}
+        startMs={overviewStartMs}
+        endMs={overviewEndMs}
+        yMin={overviewYMinMs}
+        yMax={overviewYMaxMs}
+        formatYTick={formatDurationTickMs}
+        ariaLabel="Traces duration overview"
+        emptyMessage={activeOverviewQuery
+          ? 'No traces match the active filters.'
+          : 'No traces in this time range.'}
+        bind:hiddenGroupKeys={hiddenServiceIdentities}
+        bind:hoveredGroupKey={hoveredServiceIdentity}
+        onZoomRange={handleZoomRange}
+        bubbleLabel={formatTraceBubbleLabel}
+        notice={overviewRead.error ? overviewNotice : undefined}
+      >
+        {#snippet tooltip(datum)}
+          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+          {@const bucket = datum.bucket}
+          <div class="traces-tooltip__header">
+            <span
+              class="traces-tooltip__dot"
+              style:background-color={datum.color}
+              aria-hidden="true"
+            ></span>
+            <span class="min-w-0 truncate">
+              {bucket.serviceName ||
+                'Unnamed service'}{#if bucket.serviceNamespace}<span
+                  class="text-subtle"
+                >
+                  · {bucket.serviceNamespace}
+                </span>{/if}
+            </span>
           </div>
-        {/if}
-      {/snippet}
-      {#snippet tooltip(datum)}
-        {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
-        {@const bucket = datum.bucket}
-        <div class="traces-tooltip__header">
-          <span
-            class="traces-tooltip__dot"
-            style:background-color={datum.color}
-            aria-hidden="true"
-          ></span>
-          <span class="min-w-0 truncate">
-            {bucket.serviceName ||
-              'Unnamed service'}{#if bucket.serviceNamespace}<span
-                class="text-subtle"
-              >
-                · {bucket.serviceNamespace}
-              </span>{/if}
-          </span>
-        </div>
-        <div class="text-xs text-subtle tabular-nums">
-          {formatted.dateTime}
-          {formatted.timezone}
-        </div>
-        <div class="text-xs text-base-content tabular-nums">
-          {bucket.traceCount.toLocaleString()}
-          {bucket.traceCount === 1
-            ? 'trace'
-            : 'traces'}{#if bucket.errorCount > 0}<span class="text-error">
-              {' '}· {bucket.errorCount.toLocaleString()}
-              {bucket.errorCount === 1 ? 'error trace' : 'error traces'}
-            </span>{/if}
-        </div>
-        {#if bucket.medianDurationNs !== null || bucket.maxDurationNs !== null}
           <div class="text-xs text-subtle tabular-nums">
-            {#if bucket.medianDurationNs !== null}median {formatDuration(
-                BigInt(bucket.medianDurationNs)
-              )}{/if}{#if bucket.medianDurationNs !== null && bucket.maxDurationNs !== null}{' · '}{/if}{#if bucket.maxDurationNs !== null}max
-              {formatDuration(BigInt(bucket.maxDurationNs))}{/if}
+            {formatted.dateTime}
+            {formatted.timezone}
           </div>
-        {/if}
-      {/snippet}
-    </OverviewBubbleChart>
+          <div class="text-xs text-base-content tabular-nums">
+            {bucket.traceCount.toLocaleString()}
+            {bucket.traceCount === 1
+              ? 'trace'
+              : 'traces'}{#if bucket.errorCount > 0}<span class="text-error">
+                {' '}· {bucket.errorCount.toLocaleString()}
+                {bucket.errorCount === 1 ? 'error trace' : 'error traces'}
+              </span>{/if}
+          </div>
+          {#if bucket.medianDurationNs !== null || bucket.maxDurationNs !== null}
+            <div class="text-xs text-subtle tabular-nums">
+              {#if bucket.medianDurationNs !== null}median {formatDuration(
+                  BigInt(bucket.medianDurationNs)
+                )}{/if}{#if bucket.medianDurationNs !== null && bucket.maxDurationNs !== null}{' · '}{/if}{#if bucket.maxDurationNs !== null}max
+                {formatDuration(BigInt(bucket.maxDurationNs))}{/if}
+            </div>
+          {/if}
+        {/snippet}
+      </OverviewBubbleChart>
+    {/if}
   </OverviewSection>
 {/snippet}
 
@@ -1125,22 +1134,33 @@
 
   {#snippet main()}
     {#if detailError}
-      <p class="traces-page__placeholder" role="alert">{detailError}</p>
+      <ErrorNotice
+        message={detailError}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {/if}
-    {#if previewError}<p class="traces-page__placeholder" role="alert">
-        {previewError}
-      </p>{/if}
-    {#if displayError || importFailure}
-      <div class="traces-page__placeholder alert alert-error">
-        {#if displayError}
-          <span>Error: {displayError}</span>
-        {:else if importFailure}
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+    {#if previewError}
+      <ErrorNotice
+        message={previewError}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
+    {/if}
+    {#if displayError}
+      <ErrorNotice
+        message={`Error: ${displayError}`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
+    {:else if importFailure}
+      <ErrorNotice
+        message={`Import issue in ${importFailure.fileName}.`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      >
+        {#snippet action()}
+          <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
             View issue
           </a>
-        {/if}
-      </div>
+        {/snippet}
+      </ErrorNotice>
     {/if}
     {#if page.loading && !hasTraceRows && !currentTraceData}
       <div class="traces-page__placeholder traces-empty"></div>
@@ -1153,15 +1173,12 @@
       </div>
     {:else if currentTraceData}
       {#if currentTraceData.unplacedSpanCount > 0}
-        <div class="traces-page__unplaced alert alert-warning" role="alert">
-          <span>
-            {currentTraceData.unplacedSpanCount}
-            {currentTraceData.unplacedSpanCount === 1 ? 'span is' : 'spans are'} missing
-            from this trace. Their parent links form a loop, so they have no place
-            in the tree — usually an instrumentation bug in the service that emitted
-            them.
-          </span>
-        </div>
+        <ErrorNotice
+          tone="warning"
+          message={`${currentTraceData.unplacedSpanCount} ${currentTraceData.unplacedSpanCount === 1 ? 'span' : 'spans'} omitted from tree`}
+          detail="Parent links form a cycle."
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
       <WaterfallView
         traceId={currentTraceData?.traceId ?? ''}
@@ -1238,13 +1255,6 @@
 
   .traces-page__placeholder {
     @apply m-[var(--layout-gap)];
-  }
-
-  /* Sits above the waterfall rather than replacing it: the spans that could
-     be placed are still worth looking at, and the notice explains why the
-     trace is short. */
-  .traces-page__unplaced {
-    @apply mx-[var(--layout-gap)] mt-[var(--layout-gap)] mb-0 text-sm;
   }
 
   .traces-empty {

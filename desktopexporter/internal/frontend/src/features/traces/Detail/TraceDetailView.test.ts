@@ -566,17 +566,16 @@ describe('TraceDetailView paradox banner', () => {
 
   it('shows nothing for a healthy span', () => {
     renderWithContexts(TraceDetailView, { span: makeSpan() })
-    expect(document.querySelector('.detail-view__paradox')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('repeats the salvage warning for a stranded span', () => {
     renderWithContexts(TraceDetailView, { span: makeSpan(), salvaged: true })
-    const banner = document.querySelector('.detail-view__paradox')
-    expect(banner).not.toBeNull()
-    expect(banner!.textContent).toContain('Recovered from a broken part')
-    expect(
-      banner!.classList.contains('detail-view__paradox--cycle-point')
-    ).toBe(false)
+    const banner = screen.getByRole('alert')
+    expect(banner).toHaveClass('error-notice', 'error-notice--warning')
+    expect(banner).not.toHaveClass('error-notice--error')
+    expect(banner).toHaveTextContent('Recovered from a broken branch')
+    expect(banner).toHaveTextContent('parent link forms a cycle')
   })
 
   it('escalates for the retained cycle point', () => {
@@ -585,12 +584,10 @@ describe('TraceDetailView paradox banner', () => {
       salvaged: true,
       cyclePoint: true,
     })
-    const banner = document.querySelector('.detail-view__paradox')
-    expect(banner).not.toBeNull()
-    expect(banner!.textContent).toContain('Cycle detected')
-    expect(banner!.textContent).toContain('following parent IDs would loop')
-    expect(
-      banner!.classList.contains('detail-view__paradox--cycle-point')
-    ).toBe(true)
+    const banner = screen.getByRole('alert')
+    expect(banner).toHaveClass('error-notice', 'error-notice--error')
+    expect(banner).not.toHaveClass('error-notice--warning')
+    expect(banner).toHaveTextContent('Cycle detected')
+    expect(banner).toHaveTextContent('Following parent IDs loops')
   })
 })

@@ -4,7 +4,6 @@
   import {
     Alert02Icon,
     BarChartHorizontalIcon,
-    BiohazardIcon,
     BubbleChatAddIcon,
     BubbleChatDoneIcon,
     Cancel01Icon,
@@ -14,6 +13,7 @@
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import DetailPropertyAttachScope from '@/components/shared/Detail/DetailPropertyAttachScope.svelte'
   import {
@@ -766,24 +766,19 @@
     {/snippet}
 
     {#if spanNode.cyclePoint}
-      <div
-        class="detail-view__paradox detail-view__paradox--cycle-point"
-        role="alert"
-      >
-        <HugeiconsIcon
-          icon={BiohazardIcon}
-          size="1em"
-          strokeWidth={1.5}
-          aria-hidden="true"
-        /> Cycle detected: this span's reported parent is at or below it in the recovered
-        branch, so following parent IDs would loop instead of reaching the trace root.
-        Check the parent assignments in the emitting service.
-      </div>
+      <ErrorNotice
+        tone="error"
+        message="Cycle detected"
+        detail="Following parent IDs loops in this branch instead of reaching the trace root."
+        class="mt-[var(--layout-gap)]"
+      />
     {:else if spanNode.salvaged}
-      <div class="detail-view__paradox" role="alert">
-        {'\u26A0'} Recovered from a broken part of this trace: a parent link forms
-        a loop, so this span has no place under the root.
-      </div>
+      <ErrorNotice
+        tone="warning"
+        message="Recovered from a broken branch"
+        detail="A parent link forms a cycle, so this span has no place under the root."
+        class="mt-[var(--layout-gap)]"
+      />
     {/if}
 
     <div class="mcp-span-summary">
@@ -841,7 +836,7 @@
     </div>
 
     {#if error}
-      <p class="px-4 pb-2 text-sm text-papaya" role="alert">{error}</p>
+      <ErrorNotice message={error} class="mb-2" />
     {/if}
 
     {#if resolvedRows.length > 0}
@@ -1235,20 +1230,5 @@
         > .signal-row:not(:disabled)
     ) {
     background-color: var(--item-state-bg);
-  }
-
-  .detail-view__paradox {
-    @apply m-2 rounded px-3 py-2 text-xs text-base-content;
-    background: color-mix(in srgb, var(--color-warning) 12%, transparent);
-  }
-
-  .detail-view__paradox--cycle-point {
-    @apply text-error;
-    background: color-mix(in srgb, var(--color-error) 12%, transparent);
-  }
-
-  .detail-view__paradox :global(svg) {
-    display: inline-block;
-    vertical-align: -0.125em;
   }
 </style>

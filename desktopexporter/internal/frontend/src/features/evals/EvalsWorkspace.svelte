@@ -265,6 +265,7 @@
     Tag01Icon,
   } from '@hugeicons/core-free-icons'
   import IconButton from '@/components/shared/IconButton.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import SearchEditor from '@/components/shared/Search/SearchEditor.svelte'
   import type { SearchEditorAPI } from '@/components/shared/Search/search-editor-api'
@@ -3635,19 +3636,11 @@
 {#snippet evalOverviewLegend()}
   <div class="eval-overview-legend" aria-label="Overview legend">
     {#if overviewRead.error}
-      <div
-        class="eval-overview-legend__error flex items-center justify-between gap-2 text-xs text-error"
-        role="alert"
-      >
-        <span class="min-w-0">{overviewRead.error}</span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs shrink-0 font-normal"
-          onclick={() => void loadOverviewData()}
-        >
-          Retry
-        </button>
-      </div>
+      <ErrorNotice
+        surface="inset"
+        message={overviewRead.error}
+        onRetry={() => void loadOverviewData()}
+      />
     {/if}
 
     {#if overviewLegendModel.families.length > 0}
@@ -3969,21 +3962,13 @@
           {/if}
 
           {#if datasetErrorFacetsRead.error}
-            <div
-              class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
-              role="alert"
-            >
-              <span class="min-w-0 truncate">
-                Could not load step error filters.
-              </span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs shrink-0 font-normal"
-                onclick={() => void loadDatasetStepErrorFacets()}
-              >
-                Retry
-              </button>
-            </div>
+            <ErrorNotice
+              surface="inset"
+              truncate
+              message="Could not load step error filters."
+              onRetry={() => void loadDatasetStepErrorFacets()}
+              class="mb-2"
+            />
           {/if}
 
           <ListFilter
@@ -4350,46 +4335,46 @@
   {#snippet main()}
     <div class="eval-workspace-main">
       {#if importFailure}
-        <div class="m-4 shrink-0 alert alert-error">
-          <span>Import issue in {importFailure.fileName}.</span>
-          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
-            View issue
-          </a>
-        </div>
+        <ErrorNotice
+          message={`Import issue in ${importFailure.fileName}.`}
+          class="mt-[var(--layout-gap)] shrink-0"
+        >
+          {#snippet action()}
+            <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+              View issue
+            </a>
+          {/snippet}
+        </ErrorNotice>
       {/if}
 
       {#if actionError}
-        <p class="shrink-0 px-6 py-3 text-sm text-error" role="alert">
-          {actionError}
-        </p>
+        <ErrorNotice
+          message={actionError}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
 
       {#if retainedListError || retainedRunError}
-        <div
-          class="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-xs text-error"
-          role="alert"
-        >
-          <span class="min-w-0 truncate">
-            {retainedRunError ?? retainedListError}
-          </span>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs font-normal"
-            onclick={() => void refreshWorkspace()}
-          >
-            Retry
-          </button>
-        </div>
+        <ErrorNotice
+          truncate
+          message={retainedRunError ?? retainedListError ?? ''}
+          onRetry={() => void refreshWorkspace()}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
 
       {#if listRead.error && runs.length === 0}
-        <p class="p-6 text-sm text-error" role="alert">{listRead.error}</p>
+        <ErrorNotice
+          message={listRead.error}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {:else}
         <div class="eval-workspace-table-slot">
           {#if runDetailRead.error && !displayedRun}
-            <p class="p-6 text-sm text-error" role="alert">
-              {runDetailRead.error}
-            </p>
+            <ErrorNotice
+              message={runDetailRead.error}
+              class="mt-[var(--layout-gap)] shrink-0"
+            />
           {:else if compareMode && effectiveRun}
             <EvalCompareTree
               baseRun={effectiveRun}
@@ -4554,10 +4539,6 @@
   .eval-overview-legend {
     @apply flex min-w-0 flex-col items-start;
     gap: 0.25rem;
-  }
-
-  .eval-overview-legend__error {
-    @apply w-full;
   }
 
   .eval-overview-legend__families {

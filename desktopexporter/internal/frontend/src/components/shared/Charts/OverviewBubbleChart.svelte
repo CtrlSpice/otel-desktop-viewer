@@ -45,6 +45,7 @@
     bare?: boolean
     leading?: Snippet
     controls?: Snippet
+    notice?: Snippet
     tooltip?: Snippet<[datum: T]>
   }
 
@@ -87,6 +88,7 @@
     bare = false,
     leading,
     controls,
+    notice,
     tooltip,
   }: Props = $props()
 
@@ -514,6 +516,11 @@
     {/if}
 
     <div class="overview-bubble__main">
+      {#if notice}
+        <div class="overview-bubble__notice">
+          {@render notice()}
+        </div>
+      {/if}
       {#if legendGroups.length > 0 || controls}
         <div class="overview-bubble__header">
           {#if legendGroups.length > 0}
@@ -567,274 +574,277 @@
         </div>
       {/if}
 
-      <div class="overview-bubble__plot-wrap" bind:clientWidth={plotWidth}>
-        {#if placedBubbles.length === 0}
-          <div class="overview-bubble__empty" style:min-height="{height}px">
-            <p class="text-sm text-subtle">
-              {items.length > 0 ? filteredEmptyMessage : emptyMessage}
-            </p>
-          </div>
-        {:else}
-          <svg
-            bind:this={svgEl}
-            class="overview-bubble__svg"
-            class:overview-bubble__svg--brushable={Boolean(onZoomRange)}
-            width="100%"
-            {height}
-            viewBox={`0 0 ${effectiveWidth} ${height}`}
-            role="group"
-            aria-label={ariaLabel}
-          >
-            <g class="overview-bubble__grid" aria-hidden="true">
-              {#if isBeeswarm}
-                <line
-                  x1={0}
-                  x2={effectiveWidth}
-                  y1={centerLineY}
-                  y2={centerLineY}
-                  class="overview-bubble__grid-line"
-                />
-              {/if}
-              {#if mode === 'continuous'}
-                {#each yAxisTicks as tick (tick.y)}
-                  {#if tick.y < plotBottomY - 0.5}
+      {#if placedBubbles.length > 0 || !notice}
+        <div class="overview-bubble__plot-wrap" bind:clientWidth={plotWidth}>
+          {#if placedBubbles.length === 0}
+            <div class="overview-bubble__empty" style:min-height="{height}px">
+              <p class="text-sm text-subtle">
+                {items.length > 0 ? filteredEmptyMessage : emptyMessage}
+              </p>
+            </div>
+          {:else}
+            <svg
+              bind:this={svgEl}
+              class="overview-bubble__svg"
+              class:overview-bubble__svg--brushable={Boolean(onZoomRange)}
+              width="100%"
+              {height}
+              viewBox={`0 0 ${effectiveWidth} ${height}`}
+              role="group"
+              aria-label={ariaLabel}
+            >
+              <g class="overview-bubble__grid" aria-hidden="true">
+                {#if isBeeswarm}
+                  <line
+                    x1={0}
+                    x2={effectiveWidth}
+                    y1={centerLineY}
+                    y2={centerLineY}
+                    class="overview-bubble__grid-line"
+                  />
+                {/if}
+                {#if mode === 'continuous'}
+                  {#each yAxisTicks as tick (tick.y)}
+                    {#if tick.y < plotBottomY - 0.5}
+                      <line
+                        x1={horizontalGridStartX(tick.y)}
+                        x2={effectiveWidth}
+                        y1={tick.y}
+                        y2={tick.y}
+                        class="overview-bubble__grid-line overview-bubble__grid-line--horizontal"
+                      />
+                    {/if}
+                  {/each}
+                {/if}
+                {#each categoryLanes as lane (lane.label)}
+                  <line
+                    x1={horizontalGridStartX(lane.y)}
+                    x2={effectiveWidth}
+                    y1={lane.y}
+                    y2={lane.y}
+                    class="overview-bubble__grid-line overview-bubble__grid-line--lane"
+                  />
+                {/each}
+                {#if isBeeswarm}
+                  <line
+                    x1={axisStartX}
+                    x2={effectiveWidth}
+                    y1={plotBottomY}
+                    y2={plotBottomY}
+                    class="overview-bubble__grid-line"
+                  />
+                {:else}
+                  <path d={axisFramePath} class="overview-bubble__axis-frame" />
+                {/if}
+                {#each axisTicks as tick (tick.ms)}
+                  {#if isBeeswarm || tick.x > padLeft + 0.5}
                     <line
-                      x1={horizontalGridStartX(tick.y)}
-                      x2={effectiveWidth}
-                      y1={tick.y}
-                      y2={tick.y}
-                      class="overview-bubble__grid-line overview-bubble__grid-line--horizontal"
+                      x1={tick.x}
+                      x2={tick.x}
+                      y1={padTop}
+                      y2={verticalGridEndY(tick.x)}
+                      class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
                     />
                   {/if}
                 {/each}
-              {/if}
-              {#each categoryLanes as lane (lane.label)}
-                <line
-                  x1={horizontalGridStartX(lane.y)}
-                  x2={effectiveWidth}
-                  y1={lane.y}
-                  y2={lane.y}
-                  class="overview-bubble__grid-line overview-bubble__grid-line--lane"
-                />
-              {/each}
-              {#if isBeeswarm}
-                <line
-                  x1={axisStartX}
-                  x2={effectiveWidth}
-                  y1={plotBottomY}
-                  y2={plotBottomY}
-                  class="overview-bubble__grid-line"
-                />
-              {:else}
-                <path d={axisFramePath} class="overview-bubble__axis-frame" />
-              {/if}
-              {#each axisTicks as tick (tick.ms)}
-                {#if isBeeswarm || tick.x > padLeft + 0.5}
-                  <line
-                    x1={tick.x}
-                    x2={tick.x}
-                    y1={padTop}
-                    y2={verticalGridEndY(tick.x)}
-                    class="overview-bubble__grid-line overview-bubble__grid-line--vertical"
-                  />
-                {/if}
-              {/each}
-            </g>
+              </g>
 
-            <!-- Horizontal drag-to-zoom complements keyboard-focusable bubbles and the time picker. -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <rect
-              x={axisStartX}
-              y={padTop}
-              width={brushSurfaceWidth}
-              height={innerHeight}
-              fill="transparent"
-              stroke="none"
-              class="overview-bubble__brush-surface"
-              onpointerdown={handleBrushPointerDown}
-              onpointermove={handleBrushPointerMove}
-              onpointerup={handleBrushPointerUp}
-              onpointercancel={handleBrushPointerCancel}
-            />
-
-            {#if brushRect}
+              <!-- Horizontal drag-to-zoom complements keyboard-focusable bubbles and the time picker. -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
               <rect
-                x={brushRect.x}
+                x={axisStartX}
                 y={padTop}
-                width={brushRect.width}
+                width={brushSurfaceWidth}
                 height={innerHeight}
-                class="overview-bubble__brush-range"
-                pointer-events="none"
+                fill="transparent"
+                stroke="none"
+                class="overview-bubble__brush-surface"
+                onpointerdown={handleBrushPointerDown}
+                onpointermove={handleBrushPointerMove}
+                onpointerup={handleBrushPointerUp}
+                onpointercancel={handleBrushPointerCancel}
               />
-            {/if}
 
-            {#if errorRingBubbles.length > 0}
-              <defs>
-                <mask
-                  id={errorRingMaskID}
-                  maskUnits="userSpaceOnUse"
-                  x={0}
-                  y={0}
-                  width={effectiveWidth}
-                  {height}
-                  style="mask-type: luminance"
-                >
-                  <rect
+              {#if brushRect}
+                <rect
+                  x={brushRect.x}
+                  y={padTop}
+                  width={brushRect.width}
+                  height={innerHeight}
+                  class="overview-bubble__brush-range"
+                  pointer-events="none"
+                />
+              {/if}
+
+              {#if errorRingBubbles.length > 0}
+                <defs>
+                  <mask
+                    id={errorRingMaskID}
+                    maskUnits="userSpaceOnUse"
                     x={0}
                     y={0}
                     width={effectiveWidth}
                     {height}
-                    fill="white"
-                  />
-                  {#each stackedBubbles as bubble (bubble.datum.id)}
+                    style="mask-type: luminance"
+                  >
+                    <rect
+                      x={0}
+                      y={0}
+                      width={effectiveWidth}
+                      {height}
+                      fill="white"
+                    />
+                    {#each stackedBubbles as bubble (bubble.datum.id)}
+                      <circle
+                        cx={bubble.cx}
+                        cy={bubble.cy}
+                        r={bubble.datum.errorCount > 0
+                          ? bubble.r + 1.5
+                          : bubble.r + 1}
+                        fill="black"
+                      />
+                    {/each}
+                  </mask>
+                </defs>
+                <g
+                  class="overview-bubble__error-rings"
+                  mask={`url(#${errorRingMaskID})`}
+                  aria-hidden="true"
+                >
+                  {#each errorRingBubbles as bubble (bubble.datum.id)}
+                    {@const isActive =
+                      activeBubble?.datum.id === bubble.datum.id}
+                    {@const isDimmed =
+                      hoveredGroupKey !== null &&
+                      bubble.datum.groupKey !== hoveredGroupKey &&
+                      !isActive}
                     <circle
                       cx={bubble.cx}
                       cy={bubble.cy}
-                      r={bubble.datum.errorCount > 0
-                        ? bubble.r + 1.5
-                        : bubble.r + 1}
-                      fill="black"
+                      r={bubble.r + 3.5}
+                      fill="none"
+                      stroke="var(--color-error)"
+                      stroke-width="1.75"
+                      class="overview-bubble__error-ring"
+                      class:overview-bubble__node--dimmed={isDimmed}
+                      data-error-ring-for={bubble.datum.id}
                     />
                   {/each}
-                </mask>
-              </defs>
-              <g
-                class="overview-bubble__error-rings"
-                mask={`url(#${errorRingMaskID})`}
-                aria-hidden="true"
-              >
-                {#each errorRingBubbles as bubble (bubble.datum.id)}
+                </g>
+              {/if}
+
+              <g class="overview-bubble__bubbles">
+                {#each stackedBubbles as bubble (bubble.datum.id)}
                   {@const isActive = activeBubble?.datum.id === bubble.datum.id}
                   {@const isDimmed =
                     hoveredGroupKey !== null &&
                     bubble.datum.groupKey !== hoveredGroupKey &&
                     !isActive}
-                  <circle
-                    cx={bubble.cx}
-                    cy={bubble.cy}
-                    r={bubble.r + 3.5}
-                    fill="none"
-                    stroke="var(--color-error)"
-                    stroke-width="1.75"
-                    class="overview-bubble__error-ring"
+                  {@const hasError = bubble.datum.errorCount > 0}
+                  <g
+                    class="overview-bubble__node"
                     class:overview-bubble__node--dimmed={isDimmed}
-                    data-error-ring-for={bubble.datum.id}
-                  />
+                    role="button"
+                    tabindex="0"
+                    aria-label={bubbleLabel
+                      ? bubbleLabel(bubble.datum)
+                      : defaultBubbleLabel(bubble.datum)}
+                    data-bubble-id={bubble.datum.id}
+                    data-group-key={bubble.datum.groupKey}
+                    data-dimmed={isDimmed ? 'true' : undefined}
+                    onmouseenter={() => handleBubbleEnter(bubble)}
+                    onmouseleave={() => handleBubbleLeave(bubble)}
+                    onfocus={() => handleBubbleEnter(bubble)}
+                    onblur={() => handleBubbleLeave(bubble)}
+                    onclick={() => handleBubbleActivate(bubble.datum)}
+                    onkeydown={event => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        onBubbleClick?.(bubble.datum)
+                      }
+                    }}
+                  >
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={Math.max(bubble.r + 4, 12)}
+                      fill="transparent"
+                      stroke="none"
+                      class="overview-bubble__hit"
+                    />
+                    <circle
+                      cx={bubble.cx}
+                      cy={bubble.cy}
+                      r={bubble.r}
+                      fill={bubble.datum.color}
+                      fill-opacity={isActive ? 1 : 0.9}
+                      stroke={hasError
+                        ? isActive
+                          ? 'var(--color-base-content)'
+                          : 'none'
+                        : isActive
+                          ? 'var(--color-base-content)'
+                          : bare
+                            ? 'none'
+                            : 'var(--color-base-200)'}
+                      stroke-width={hasError
+                        ? isActive
+                          ? 1.5
+                          : 0
+                        : isActive
+                          ? 1.5
+                          : bare
+                            ? 0
+                            : 1.5}
+                      class="overview-bubble__circle"
+                    />
+                  </g>
                 {/each}
               </g>
-            {/if}
 
-            <g class="overview-bubble__bubbles">
-              {#each stackedBubbles as bubble (bubble.datum.id)}
-                {@const isActive = activeBubble?.datum.id === bubble.datum.id}
-                {@const isDimmed =
-                  hoveredGroupKey !== null &&
-                  bubble.datum.groupKey !== hoveredGroupKey &&
-                  !isActive}
-                {@const hasError = bubble.datum.errorCount > 0}
-                <g
-                  class="overview-bubble__node"
-                  class:overview-bubble__node--dimmed={isDimmed}
-                  role="button"
-                  tabindex="0"
-                  aria-label={bubbleLabel
-                    ? bubbleLabel(bubble.datum)
-                    : defaultBubbleLabel(bubble.datum)}
-                  data-bubble-id={bubble.datum.id}
-                  data-group-key={bubble.datum.groupKey}
-                  data-dimmed={isDimmed ? 'true' : undefined}
-                  onmouseenter={() => handleBubbleEnter(bubble)}
-                  onmouseleave={() => handleBubbleLeave(bubble)}
-                  onfocus={() => handleBubbleEnter(bubble)}
-                  onblur={() => handleBubbleLeave(bubble)}
-                  onclick={() => handleBubbleActivate(bubble.datum)}
-                  onkeydown={event => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      onBubbleClick?.(bubble.datum)
-                    }
-                  }}
-                >
-                  <circle
-                    cx={bubble.cx}
-                    cy={bubble.cy}
-                    r={Math.max(bubble.r + 4, 12)}
-                    fill="transparent"
-                    stroke="none"
-                    class="overview-bubble__hit"
-                  />
-                  <circle
-                    cx={bubble.cx}
-                    cy={bubble.cy}
-                    r={bubble.r}
-                    fill={bubble.datum.color}
-                    fill-opacity={isActive ? 1 : 0.9}
-                    stroke={hasError
-                      ? isActive
-                        ? 'var(--color-base-content)'
-                        : 'none'
-                      : isActive
-                        ? 'var(--color-base-content)'
-                        : bare
-                          ? 'none'
-                          : 'var(--color-base-200)'}
-                    stroke-width={hasError
-                      ? isActive
-                        ? 1.5
-                        : 0
-                      : isActive
-                        ? 1.5
-                        : bare
-                          ? 0
-                          : 1.5}
-                    class="overview-bubble__circle"
-                  />
+              {#if mode === 'continuous' && yAxisTicks.length > 0}
+                <g class="overview-bubble__y-axis" aria-hidden="true">
+                  {#each yAxisTicks as tick (tick.y)}
+                    <text
+                      x={padLeft - 8}
+                      y={tick.y}
+                      text-anchor="end"
+                      dominant-baseline="central"
+                      class="overview-bubble__tick-label overview-bubble__y-tick-label"
+                    >
+                      {tick.label}
+                    </text>
+                  {/each}
                 </g>
-              {/each}
-            </g>
+              {/if}
 
-            {#if mode === 'continuous' && yAxisTicks.length > 0}
-              <g class="overview-bubble__y-axis" aria-hidden="true">
-                {#each yAxisTicks as tick (tick.y)}
+              <g class="overview-bubble__axis" aria-hidden="true">
+                {#each categoryLanes as lane (lane.label)}
                   <text
-                    x={padLeft - 8}
-                    y={tick.y}
+                    x={padLeft - 22}
+                    y={lane.y}
                     text-anchor="end"
-                    dominant-baseline="central"
-                    class="overview-bubble__tick-label overview-bubble__y-tick-label"
+                    dominant-baseline="middle"
+                    class="overview-bubble__category-label"
+                  >
+                    {lane.label}
+                  </text>
+                {/each}
+                {#each axisTicks as tick (tick.ms)}
+                  <text
+                    x={tick.x}
+                    y={height - 4}
+                    text-anchor={tick.anchor}
+                    class="overview-bubble__tick-label"
                   >
                     {tick.label}
                   </text>
                 {/each}
               </g>
-            {/if}
-
-            <g class="overview-bubble__axis" aria-hidden="true">
-              {#each categoryLanes as lane (lane.label)}
-                <text
-                  x={padLeft - 22}
-                  y={lane.y}
-                  text-anchor="end"
-                  dominant-baseline="middle"
-                  class="overview-bubble__category-label"
-                >
-                  {lane.label}
-                </text>
-              {/each}
-              {#each axisTicks as tick (tick.ms)}
-                <text
-                  x={tick.x}
-                  y={height - 4}
-                  text-anchor={tick.anchor}
-                  class="overview-bubble__tick-label"
-                >
-                  {tick.label}
-                </text>
-              {/each}
-            </g>
-          </svg>
-        {/if}
-      </div>
+            </svg>
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
 
@@ -901,6 +911,10 @@
     @apply flex min-w-0 flex-col;
     flex: 1 1 22rem;
     gap: 0.375rem;
+  }
+
+  .overview-bubble__notice {
+    @apply w-full min-w-0;
   }
 
   .overview-bubble__header {
