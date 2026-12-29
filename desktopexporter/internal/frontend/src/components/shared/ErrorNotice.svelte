@@ -43,12 +43,6 @@
   class="error-notice error-notice--{tone} error-notice--{surface} {className}"
   {role}
 >
-  <span
-    class="error-notice__dot"
-    class:error-notice__dot--error={tone === 'error'}
-    class:error-notice__dot--warning={tone === 'warning'}
-    aria-hidden="true"
-  ></span>
   <div
     class="error-notice__header"
     class:error-notice__header--truncate={truncate}
@@ -71,8 +65,17 @@
           </button>
         {/if}
       {/if}
-      <span class="badge-count error-notice__badge" aria-hidden="true">
-        {badgeText}
+      <span
+        class="badge-count inline-flex shrink-0 items-center gap-2 error-notice__badge"
+        aria-hidden="true"
+      >
+        <span
+          class="size-2 shrink-0 rounded-full error-notice__dot"
+          class:error-notice__dot--error={tone === 'error'}
+          class:error-notice__dot--warning={tone === 'warning'}
+          aria-hidden="true"
+        ></span>
+        <span>{badgeText}</span>
       </span>
     </span>
   </div>
@@ -103,12 +106,7 @@
   @reference "../../app.css";
 
   :where(.error-notice) {
-    display: grid;
-    grid-template-columns: 0.5rem minmax(0, 1fr);
-    column-gap: var(--header-gap);
-    row-gap: 0.125rem;
-    align-items: start;
-    @apply w-full min-w-0 border-0 py-2.5 text-left text-sm font-normal text-base-content tabular-nums;
+    @apply flex w-full min-w-0 flex-col gap-0.5 border-0 py-2.5 text-left text-sm font-normal text-base-content tabular-nums;
     padding-inline: var(--pane-inline-inset);
   }
 
@@ -122,13 +120,6 @@
     background-color: var(--color-base-100);
   }
 
-  .error-notice__dot {
-    grid-column: 1;
-    grid-row: 1;
-    @apply size-2 shrink-0 rounded-full;
-    margin-top: calc((1lh - 0.5rem) / 2);
-  }
-
   .error-notice__dot--error {
     background-color: var(--color-error);
   }
@@ -138,8 +129,6 @@
   }
 
   .error-notice__header {
-    grid-column: 2;
-    grid-row: 1;
     display: flex;
     flex-wrap: wrap;
     align-items: flex-start;
@@ -170,9 +159,13 @@
   }
 
   .error-notice__badge {
-    @apply shrink-0;
     font-size: var(--text-sm);
     line-height: 1.5;
+    white-space: nowrap;
+  }
+
+  .error-notice__badge:not(:first-child) {
+    margin-inline-start: 0.5rem;
   }
 
   .error-notice__retry {
@@ -186,14 +179,12 @@
   }
 
   .error-notice__detail {
-    grid-column: 2;
     @apply m-0 min-w-0 text-sm font-normal text-subtle break-words;
     line-height: 1.5;
   }
 
   .error-notice__actions {
-    grid-column: 2;
-    @apply flex flex-wrap items-center pt-1;
+    @apply flex min-w-0 flex-wrap items-center pt-1;
     gap: var(--header-gap);
   }
 

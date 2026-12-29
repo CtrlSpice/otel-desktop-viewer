@@ -31,17 +31,35 @@ describe('ErrorNotice', () => {
     expect(alert.querySelectorAll('[role="img"]')).toHaveLength(0)
     expect(alert.querySelectorAll('strong')).toHaveLength(0)
 
-    const dot = alert.querySelector('.error-notice__dot')
-    expect(dot).toHaveClass('error-notice__dot--error')
-    expect(dot).toHaveAttribute('aria-hidden', 'true')
+    expect(alert.querySelector(':scope > .error-notice__dot')).toBeNull()
+    expect(alert.firstElementChild).toHaveClass('error-notice__header')
 
     const title = screen.getByText('Could not load records.')
     expect(title.tagName).toBe('P')
     expect(title).toHaveClass('error-notice__title', 'break-words')
 
     const badge = alert.querySelector('.error-notice__badge')
-    expect(badge).toHaveTextContent('[error]')
+    expect(badge).toHaveClass(
+      'badge-count',
+      'inline-flex',
+      'shrink-0',
+      'items-center',
+      'gap-2',
+      'error-notice__badge'
+    )
     expect(badge).toHaveAttribute('aria-hidden', 'true')
+    const dot = badge?.firstElementChild
+    expect(dot).toHaveClass(
+      'size-2',
+      'shrink-0',
+      'rounded-full',
+      'error-notice__dot',
+      'error-notice__dot--error'
+    )
+    expect(dot).toHaveAttribute('aria-hidden', 'true')
+    expect(dot?.nextElementSibling?.tagName).toBe('SPAN')
+    expect(dot?.nextElementSibling).toHaveTextContent('[error]')
+    expect(badge).toHaveTextContent('[error]')
   })
 
   it('supports warning tone, inset surface, and status role', () => {
@@ -61,13 +79,32 @@ describe('ErrorNotice', () => {
       'error-notice--inset'
     )
 
-    const dot = notice.querySelector('.error-notice__dot')
-    expect(dot).toHaveClass('error-notice__dot--warning')
-    expect(dot).not.toHaveClass('error-notice__dot--error')
+    expect(notice.querySelector(':scope > .error-notice__dot')).toBeNull()
+    expect(notice.firstElementChild).toHaveClass('error-notice__header')
 
     const badge = notice.querySelector('.error-notice__badge')
-    expect(badge).toHaveTextContent('[warning]')
+    expect(badge).toHaveClass(
+      'badge-count',
+      'inline-flex',
+      'shrink-0',
+      'items-center',
+      'gap-2',
+      'error-notice__badge'
+    )
     expect(badge).toHaveAttribute('aria-hidden', 'true')
+    const dot = badge?.firstElementChild
+    expect(dot).toHaveClass(
+      'size-2',
+      'shrink-0',
+      'rounded-full',
+      'error-notice__dot',
+      'error-notice__dot--warning'
+    )
+    expect(dot).not.toHaveClass('error-notice__dot--error')
+    expect(dot).toHaveAttribute('aria-hidden', 'true')
+    expect(dot?.nextElementSibling?.tagName).toBe('SPAN')
+    expect(dot?.nextElementSibling).toHaveTextContent('[warning]')
+    expect(badge).toHaveTextContent('[warning]')
   })
 
   it('renders single-line onRetry inside trailing alongside the badge when no detail is present', async () => {
@@ -92,9 +129,9 @@ describe('ErrorNotice', () => {
     expect(retry).toHaveTextContent('Retry sort')
     expect(retry).toHaveClass('error-notice__retry', 'font-normal')
     expect(retry).not.toHaveClass('error-notice__retry--block')
-    expect(trailing?.querySelector('.error-notice__badge')).toHaveTextContent(
-      '[error]'
-    )
+    const badge = trailing?.querySelector('.error-notice__badge')
+    expect(badge).toHaveTextContent('[error]')
+    expect(retry.nextElementSibling).toBe(badge)
     expect(alert.querySelector('.error-notice__actions')).toBeNull()
 
     await fireEvent.click(retry)
@@ -124,6 +161,13 @@ describe('ErrorNotice', () => {
 
     const actions = alert.querySelector('.error-notice__actions')
     expect(actions).not.toBeNull()
+    expect(
+      [...alert.children].map(child => child.className.split(' ')[0])
+    ).toEqual([
+      'error-notice__header',
+      'error-notice__detail',
+      'error-notice__actions',
+    ])
     const retry = within(actions as HTMLElement).getByRole('button', {
       name: 'Retry',
     })
@@ -148,11 +192,13 @@ describe('ErrorNotice', () => {
     const singleAlert = screen.getByRole('alert')
     expect(singleAlert).toHaveTextContent('Inline custom')
     const singleTrailing = singleAlert.querySelector('.error-notice__trailing')
-    expect(
-      within(singleTrailing as HTMLElement).getByRole('link', {
-        name: 'Learn more',
-      })
-    ).toHaveAttribute('href', '#help')
+    const singleLink = within(singleTrailing as HTMLElement).getByRole('link', {
+      name: 'Learn more',
+    })
+    expect(singleLink).toHaveAttribute('href', '#help')
+    expect(singleLink.nextElementSibling).toBe(
+      singleTrailing?.querySelector('.error-notice__badge')
+    )
     expect(within(singleAlert).queryByRole('button')).not.toBeInTheDocument()
     singleLine.unmount()
 

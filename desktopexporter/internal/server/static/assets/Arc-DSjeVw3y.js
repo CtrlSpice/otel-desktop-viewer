@@ -1,0 +1,1 @@
+import{Ei as e,Ji as t,Ti as n,Wi as r,ba as i,dt as a,lt as o,qi as s,ua as c,vn as l,ya as u}from"./index-DRL6JKPy.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){i(p,!0);let m=l(),h=n(p,d);var g=t(),_=c(g),v=t=>{a(t,e(()=>h))},y=t=>{o(t,e(()=>h))};r(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),s(f,g),u()}export{f as default};
