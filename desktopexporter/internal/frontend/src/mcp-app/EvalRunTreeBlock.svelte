@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import EvalCompareTree from '@/features/evals/EvalCompareTree.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import EvalRunTree from '@/features/evals/EvalRunTree.svelte'
   import {
     assignEvalRunColors,
@@ -1138,12 +1139,10 @@
   {#if loadingFrames}
     <p class="mcp-eval-tree-block__state">Loading eval runs…</p>
   {:else if decodeError}
-    <p class="mcp-eval-tree-block__state text-papaya" role="alert">
-      {decodeError}
-    </p>
+    <ErrorNotice message={decodeError} />
   {:else if baseRun}
     {#if inspectError}
-      <p class="px-4 py-1 text-xs text-papaya" role="alert">{inspectError}</p>
+      <ErrorNotice message={inspectError} />
     {/if}
     <div class="mcp-eval-tree-block__tree" use:observeTreeRowInteraction>
       {#if isCompareMode}

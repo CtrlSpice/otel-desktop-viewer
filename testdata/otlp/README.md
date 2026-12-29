@@ -7,7 +7,7 @@ defined in the data rather than regenerated at runtime.
 | Dataset | Contents | Stored records after one load |
 | --- | --- | --- |
 | `small/` | Shared shop workload with failure/success/latency comparisons, deployment groups, log correlations and all supported Metric types | 48 spans, 40 logs, 96 datapoints |
-| `demo/` | Captured synthetic dev data: multi-service traces, errors, deep/orphan traces, scalar and histogram Metric series, logs | 101 spans, 23 logs, 9,901 datapoints |
+| `demo/` | Captured synthetic dev data: multi-service traces, errors, deep/orphan traces, scalar and histogram Metric series, logs | 101 spans, 23 logs, 9,808 datapoints |
 | `heatmap-playground/` | Six paired histogram/exponential-histogram distributions, with three series per metric | 3,858 datapoints |
 | `heatmap-density/` | Paired histogram/exponential-histogram colour patterns at four densities | 768 datapoints |
 | `gauge-gaps/` | Three Gauge series with independent outages, a continuous comparison and real zeros | 653 datapoints |

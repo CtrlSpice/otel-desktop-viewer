@@ -3,6 +3,7 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { PaintBucketIcon, TestTube01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
@@ -1244,21 +1245,11 @@
       ariaLabel="Evaluation comparison details"
     />
     {#if error}
-      <div
-        class="flex items-center justify-between gap-2 p-4 text-sm text-error"
-        role="alert"
-      >
-        <span class="min-w-0">{error}</span>
-        {#if onRetry}
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs font-normal"
-            onclick={onRetry}
-          >
-            Retry
-          </button>
-        {/if}
-      </div>
+      <ErrorNotice
+        message={error}
+        {onRetry}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {:else}
       <p class="eval-compare-details__empty">
         Select a test case to compare run details
@@ -1974,21 +1965,12 @@
         action={compareTopActions}
       >
         {#if error}
-          <div
-            class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-            role="alert"
-          >
-            <span class="min-w-0 truncate">{error}</span>
-            {#if onRetry}
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs font-normal"
-                onclick={onRetry}
-              >
-                Retry
-              </button>
-            {/if}
-          </div>
+          <ErrorNotice
+            truncate
+            message={error}
+            {onRetry}
+            class="mt-[var(--layout-gap)] shrink-0"
+          />
         {/if}
 
         {#if hasCompareResultsBody}

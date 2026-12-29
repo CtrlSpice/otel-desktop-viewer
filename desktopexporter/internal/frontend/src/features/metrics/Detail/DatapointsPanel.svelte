@@ -4,6 +4,7 @@
   import SeriesDatapointList, {
     type DatapointSeries,
   } from './SeriesDatapointList.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
 
@@ -69,14 +70,12 @@
   >
     {#if series}
       {#if error}
-        <p role="alert" class="px-3 py-2 text-sm text-papaya">{error}</p>
-        {#if onretry}<button
-            type="button"
-            class="btn btn-ghost mx-3"
-            onclick={onretry}
-          >
-            Retry datapoints
-          </button>{/if}
+        <ErrorNotice
+          message={error}
+          onRetry={onretry}
+          retryLabel="Retry datapoints"
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
       {#if !response && !error}
         <LoadingStatus

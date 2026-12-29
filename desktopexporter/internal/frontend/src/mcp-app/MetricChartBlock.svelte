@@ -8,6 +8,7 @@
   import PaneHeader, {
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import MetricChartView from '@/features/metrics/Charts/MetricChartView.svelte'
   import ChartStatOverlaysToggle from '@/features/metrics/Charts/ChartStatOverlaysToggle.svelte'
@@ -391,9 +392,7 @@
   {#if loadingFrames}
     <p class="mcp-metric-block__state">Loading metric chart…</p>
   {:else if decodeError}
-    <p class="mcp-metric-block__state text-papaya" role="alert">
-      {decodeError}
-    </p>
+    <ErrorNotice message={decodeError} />
   {:else if metric}
     {@const histogramChartTabs = histogramViewTabs().map(tab => ({
       ...tab,

@@ -846,7 +846,7 @@ describe('TracesPage unplaced spans banner', () => {
       screen.getAllByRole('button', { name: 'Download trace' })
     ).toHaveLength(1)
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      '2 spans are missing'
+      '2 spans omitted from tree'
     )
   })
 
@@ -876,17 +876,17 @@ describe('TracesPage unplaced spans banner', () => {
   it('renders the banner with singular copy for exactly one unplaced span', async () => {
     await renderSelectedTrace(1)
     const alert = await screen.findByRole('alert')
-    expect(normalizedText(alert)).toContain('1 span is missing from this trace')
-    expect(normalizedText(alert)).not.toContain('spans are missing')
+    expect(normalizedText(alert)).toContain('1 span omitted from tree')
+    expect(normalizedText(alert)).not.toContain('spans omitted')
+    expect(normalizedText(alert)).toContain('Parent links form a cycle.')
   })
 
   it('renders the banner with plural copy for more than one unplaced span', async () => {
     await renderSelectedTrace(3)
     const alert = await screen.findByRole('alert')
-    expect(normalizedText(alert)).toContain(
-      '3 spans are missing from this trace'
-    )
-    expect(normalizedText(alert)).not.toContain('3 span is')
+    expect(normalizedText(alert)).toContain('3 spans omitted from tree')
+    expect(normalizedText(alert)).not.toContain('3 span omitted')
+    expect(normalizedText(alert)).toContain('Parent links form a cycle.')
   })
 })
 
@@ -1490,7 +1490,7 @@ describe('TracesPage trace detail lifecycle', () => {
       expect(within(detail).getByText('old activity')).toBe(activity)
       expect(within(detail).queryByText('replacement activity')).toBeNull()
       expect(within(detail).getByText('· root')).toBeInTheDocument()
-      expect(within(detail).getByText(/Cycle detected:/)).toBeInTheDocument()
+      expect(within(detail).getByText(/Cycle detected/)).toBeInTheDocument()
       expect(rootLink).toHaveAttribute('href', '/traces/trace-1?span=root')
       expect(linkSection.open).toBe(true)
       expect(
@@ -1517,7 +1517,7 @@ describe('TracesPage trace detail lifecycle', () => {
         'trace-3'
       )
       expect(within(detail).queryByText('old activity')).toBeNull()
-      expect(within(detail).queryByText(/Cycle detected:/)).toBeNull()
+      expect(within(detail).queryByText(/Cycle detected/)).toBeNull()
       expect(
         within(detail).getByRole('link', {
           name: 'Open root span in trace trace-3',

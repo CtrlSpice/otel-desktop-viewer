@@ -38,6 +38,7 @@
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
   } from '@/components/shared/Import/IngestionIssues.svelte'
@@ -561,6 +562,16 @@
   </IconButton>
 {/snippet}
 
+{#snippet overviewNotice()}
+  {#if overviewRead.error}
+    <ErrorNotice
+      surface="inset"
+      message={overviewRead.error}
+      onRetry={() => void loadOverview(range, queries)}
+    />
+  {/if}
+{/snippet}
+
 {#snippet overview()}
   <OverviewSection open={storeEmpty || overviewOpen} ariaLabel="Home overview">
     {#if storeEmpty}
@@ -589,6 +600,7 @@
         onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
         onZoomRange={handleZoomRange}
         onBubbleClick={handleBubbleClick}
+        notice={overviewRead.error ? overviewNotice : undefined}
       >
         {#snippet leading()}
           <div class="home-brand">
@@ -607,23 +619,6 @@
               </div>
             {/if}
           </div>
-        {/snippet}
-        {#snippet controls()}
-          {#if overviewRead.error}
-            <div
-              class="flex items-center gap-2 text-xs text-error"
-              role="alert"
-            >
-              <span>{overviewRead.error}</span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs shrink-0 font-normal"
-                onclick={() => void loadOverview(range, queries)}
-              >
-                Retry
-              </button>
-            </div>
-          {/if}
         {/snippet}
         {#snippet tooltip(datum)}
           {@const formatted = formatDateTimeMs(datum.timeMs, time.tz)}
@@ -722,9 +717,10 @@
         class="block px-3 text-subtle"
       />
       {#if error || pageError}
-        <p class="px-3 text-papaya" role="alert">
-          {[error, pageError].filter(Boolean).join(' · ')}
-        </p>
+        <ErrorNotice
+          message={[error, pageError].filter(Boolean).join(' · ')}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
       <div class="home-services__list">
         {#each services as service (serviceIdentity(service))}
@@ -825,9 +821,10 @@
       label="Loading ingestion issues…"
       class="block px-3 text-subtle"
     />
-    {#if statsError}<p class="px-3 text-papaya" role="alert">
-        {statsError}{stats ? ' · Showing the last successful reading.' : ''}
-      </p>{/if}
+    {#if statsError}<ErrorNotice
+        message={`${statsError}${stats ? ' · Showing the last successful reading.' : ''}`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />{/if}
     <IngestionIssues
       {rejections}
       {importFailures}
