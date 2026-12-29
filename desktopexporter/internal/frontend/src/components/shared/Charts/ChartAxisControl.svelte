@@ -80,6 +80,7 @@
     secondaryGroup?: ChartAxisSecondaryGroup<S>
     anchor?: PopoverAnchor
     menuMinWidth?: string
+    bare?: boolean
     class?: string
   }
 
@@ -91,6 +92,7 @@
     secondaryGroup,
     anchor = 'inward',
     menuMinWidth = '10rem',
+    bare = false,
     class: className = '',
   }: Props<V, S> = $props()
 
@@ -111,7 +113,7 @@
     {anchor}
     showHeader={false}
     focusSelected={true}
-    triggerClass={`chart-axis-control__trigger ${className}`.trim()}
+    triggerClass={`chart-axis-control__trigger${bare ? ' chart-axis-control__trigger--bare' : ''} ${className}`.trim()}
     popoverClass="chart-axis-control__menu"
   >
     {#snippet indicator(open)}
@@ -213,6 +215,10 @@
       var(--color-highlight-low) 65%,
       transparent
     );
+  }
+
+  :global(.chart-axis-control__trigger--bare) {
+    background-color: transparent;
   }
 
   :global(.chart-axis-control__trigger:hover) {

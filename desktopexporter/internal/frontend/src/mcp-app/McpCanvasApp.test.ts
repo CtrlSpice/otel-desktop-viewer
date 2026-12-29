@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { App } from '@modelcontextprotocol/ext-apps'
+import { App, type McpUiStyles } from '@modelcontextprotocol/ext-apps'
 import {
   fireEvent,
   render,
@@ -21,6 +21,7 @@ import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
 import { resetEvalCollapseStoreForTests } from '@/features/evals/eval-collapse-store'
 import { SERVICE_MAP_ARROW_PATH } from '@/features/home/Map/service-map'
 import type { ServiceSummary } from '@/services/discovery/discovery-types'
+import { setThemeMode } from '@/state/theme.svelte'
 import McpCanvasApp from './McpCanvasApp.svelte'
 import {
   isEvalCaseInspectResult,
@@ -5865,5 +5866,597 @@ describe('McpCanvasApp host bridge', () => {
     expect(screen.getByText('No services observed.')).toBeVisible()
     await fireEvent.click(screen.getByRole('tab', { name: 'Trace view' }))
     expect(fetchFrame).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders bare transparent surfaces across MCP blocks and detail bubbles without carried-over pill or join chrome', async () => {
+    resetEvalCollapseStoreForTests()
+    const runsTable = evalRunSummariesTable([
+      {
+        id: 'pareto-a',
+        evaluation: 'bench',
+        name: 'alpha',
+        source: 'harbor',
+        model: 'claude-sonnet-4-6',
+        observedTimestamp: 1_700_000_100_000_000_000n,
+        duration: 20_000_000_000n,
+        totalTokens: 5_000n,
+        totalCost: 0.05,
+        costCurrency: 'USD',
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 1,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.5,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+      {
+        id: 'pareto-b',
+        evaluation: 'bench',
+        name: 'beta',
+        source: 'harbor',
+        model: 'openai/gpt-5-mini',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        duration: 10_000_000_000n,
+        totalTokens: 3_000n,
+        totalCost: 0.02,
+        costCurrency: 'USD',
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 2,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 1,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ])
+    const runFrame = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalRunViewTable({
+            run: {
+              id: 'pareto-a',
+              evaluation: 'bench',
+              name: 'alpha',
+              source: 'harbor',
+              model: 'claude-sonnet-4-6',
+              observedTimestamp: 1_700_000_100_000_000_000n,
+              caseCount: 1,
+              resultCount: 1,
+              passedCount: 1,
+              failedCount: 0,
+              hasPassRule: true,
+              hasError: false,
+              toolCallCount: 0,
+              hasToolError: false,
+            },
+            comparableRunIDs: [],
+            graders: ['reward'],
+            cases: [
+              {
+                id: 'c1',
+                sourceCaseID: 'c1',
+                compareKey: 'c1',
+                ordinal: 0,
+                name: 'Case one',
+                hasError: false,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+            ],
+            results: [
+              {
+                id: 'r1',
+                caseID: 'c1',
+                ordinal: 0,
+                status: 'passed',
+                hasError: false,
+                stepCount: 0,
+                turnCount: 0,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+            ],
+            grades: [
+              {
+                id: 'g1',
+                resultID: 'r1',
+                caseID: 'c1',
+                name: 'reward',
+                score: 1,
+                passed: true,
+              },
+            ],
+            steps: [],
+          }),
+          'stream'
+        )
+      )
+    )
+    const runFrameB = encodeBase64(
+      new Uint8Array(
+        tableToIPC(
+          evalRunViewTable({
+            run: {
+              id: 'pareto-b',
+              evaluation: 'bench',
+              name: 'beta',
+              source: 'harbor',
+              model: 'openai/gpt-5-mini',
+              observedTimestamp: 1_700_000_200_000_000_000n,
+              caseCount: 1,
+              resultCount: 1,
+              passedCount: 1,
+              failedCount: 0,
+              hasPassRule: true,
+              hasError: false,
+              toolCallCount: 0,
+              hasToolError: false,
+            },
+            comparableRunIDs: [],
+            graders: ['reward'],
+            cases: [
+              {
+                id: 'c1-b',
+                sourceCaseID: 'c1',
+                compareKey: 'c1',
+                ordinal: 0,
+                name: 'Case one',
+                hasError: false,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+            ],
+            results: [
+              {
+                id: 'r1-b',
+                caseID: 'c1-b',
+                ordinal: 0,
+                status: 'passed',
+                hasError: false,
+                stepCount: 0,
+                turnCount: 0,
+                toolCallCount: 0,
+                hasToolError: false,
+              },
+            ],
+            grades: [
+              {
+                id: 'g1-b',
+                resultID: 'r1-b',
+                caseID: 'c1-b',
+                name: 'reward',
+                score: 1,
+                passed: true,
+              },
+            ],
+            steps: [],
+          }),
+          'stream'
+        )
+      )
+    )
+    const { container } = render(McpCanvasApp, {
+      props: {
+        initialIllustration: {
+          version: 1,
+          title: 'Bare surface check',
+          mode: 'stack',
+          blocks: [
+            {
+              id: 'wf',
+              kind: 'trace_waterfall',
+              status: 'ok',
+              summary: 'Trace',
+              overlay: {
+                highlightSpanIds: ['0000000000000001', '0000000000000002'],
+              },
+              traceWaterfall: {
+                traceId: TRACE_ID,
+                spanCount: 2,
+                logCount: 0,
+                encoding: 'arrow-ipc-base64',
+                traceFrame: buildTraceArrowBase64(),
+              },
+            },
+            {
+              id: 'err',
+              kind: 'trace_waterfall',
+              status: 'error',
+              notice: 'Trace load failed.',
+              summary: 'Error',
+            },
+            {
+              id: 'pareto',
+              kind: 'eval_pareto',
+              status: 'ok',
+              summary: 'Pareto',
+              evalPareto: {
+                datasets: ['bench'],
+                runCount: 2,
+                encoding: 'arrow-ipc-base64',
+                runsFrame: encodeBase64(
+                  new Uint8Array(tableToIPC(runsTable, 'stream'))
+                ),
+              },
+            },
+            {
+              id: 'tree-single',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: 'Single run',
+              evalRunTree: {
+                baseRunId: 'pareto-a',
+                encoding: 'arrow-ipc-base64',
+                runFrames: [{ runId: 'pareto-a', frame: runFrame }],
+              },
+            },
+            {
+              id: 'tree-compare',
+              kind: 'eval_run_tree',
+              status: 'ok',
+              summary: 'Compare runs',
+              evalRunTree: {
+                baseRunId: 'pareto-a',
+                compareRunIds: ['pareto-b'],
+                encoding: 'arrow-ipc-base64',
+                runFrames: [
+                  { runId: 'pareto-a', frame: runFrame },
+                  { runId: 'pareto-b', frame: runFrameB },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('tr[data-span-id="0000000000000002"]')
+      ).toBeInTheDocument()
+      expect(container.querySelector('.eval-pareto-chart')).toBeInTheDocument()
+      expect(container.querySelector('.eval-run-tree')).toBeInTheDocument()
+      expect(container.querySelector('.eval-compare-tree')).toBeInTheDocument()
+    })
+
+    expect(container.querySelectorAll('.pane-header--pill')).toHaveLength(0)
+    expect(container.querySelector('.waterfall-view--bare')).toBeInTheDocument()
+    expect(
+      container.querySelector('.eval-pareto-chart--bare')
+    ).toBeInTheDocument()
+    expect(container.querySelector('.eval-pareto-frontier-halo')).toBeNull()
+    expect(container.querySelector('.eval-run-tree--bare')).toBeInTheDocument()
+    expect(
+      container.querySelector('.eval-compare-tree--bare')
+    ).toBeInTheDocument()
+    expect(
+      container.querySelectorAll('.resizable-table--bare').length
+    ).toBeGreaterThanOrEqual(2)
+    expect(container.querySelector('.error-notice--bare')).toBeInTheDocument()
+    expect(
+      container.querySelectorAll('.chart-axis-control__trigger--bare')
+    ).toHaveLength(1)
+    expect(
+      container.querySelectorAll(
+        '.chart-axis-control__trigger:not(.chart-axis-control__trigger--bare)'
+      )
+    ).toHaveLength(0)
+    expect(
+      container.querySelector('.eval-overview-base-picker__trigger--bare')
+    ).toBeInTheDocument()
+
+    const rootRow = container.querySelector(
+      'tr[data-span-id="0000000000000001"]'
+    )
+    const dbRow = container.querySelector('tr[data-span-id="0000000000000002"]')
+    expect(rootRow).toHaveAttribute('data-highlighted', 'true')
+    expect(dbRow).toHaveAttribute('data-highlighted', 'true')
+    expect(rootRow).not.toHaveClass('waterfall-row--joined-after')
+    expect(dbRow).not.toHaveClass('waterfall-row--joined-before')
+
+    await fireEvent.click(dbRow!)
+    const spanDetail = await screen.findByRole('region', {
+      name: 'Selected span details',
+    })
+    expect(
+      spanDetail.querySelector('.detail-bubble__disclosure--bare')
+    ).toBeInTheDocument()
+    expect(
+      spanDetail.querySelector('.detail-bubble__heading--bare')
+    ).toBeInTheDocument()
+  })
+
+  it('does not persist theme mode when persist is false and tracks live host context changes', async () => {
+    localStorage.clear()
+    setThemeMode('dark', { animate: false, persist: false })
+    expect(localStorage.getItem('theme-mode')).toBeNull()
+    expect(localStorage.getItem('theme')).toBeNull()
+
+    function hostStyles(overrides: Partial<McpUiStyles>) {
+      // SAFETY: McpUiStyles is typed as a total record of optional style values
+      // (`Record<key, string | undefined>`), so omitted keys mean undefined at runtime.
+      return { variables: overrides as McpUiStyles }
+    }
+
+    const bridge = stubAppBridge()
+    vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({
+      theme: 'dark',
+      styles: hostStyles({
+        '--color-background-primary': '#181a1f',
+        '--color-text-primary': '#e6e8ec',
+      }),
+    })
+    const { unmount } = render(McpCanvasApp)
+
+    await waitFor(() => {
+      expect(bridge.connected).toBe(true)
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'dark'
+      )
+    })
+    expect(
+      document.documentElement.style.getPropertyValue(
+        '--color-background-primary'
+      )
+    ).toBe('#181a1f')
+    expect(localStorage.getItem('theme-mode')).toBeNull()
+
+    // Switch to light with no styles.variables: stale dark host vars are pruned.
+    bridge.app.onhostcontextchanged?.({ theme: 'light' })
+    expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+      'light'
+    )
+    expect(
+      document.documentElement.style.getPropertyValue(
+        '--color-background-primary'
+      )
+    ).toBe('')
+    expect(
+      document.documentElement.style.getPropertyValue('--color-text-primary')
+    ).toBe('')
+    expect(localStorage.getItem('theme-mode')).toBeNull()
+
+    // Partial variables update prunes omitted tracked keys.
+    bridge.app.onhostcontextchanged?.({
+      theme: 'dark',
+      styles: hostStyles({
+        '--color-background-primary': '#101216',
+        '--color-border-primary': '#2c313c',
+      }),
+    })
+    bridge.app.onhostcontextchanged?.({
+      styles: hostStyles({
+        '--color-background-primary': '#12151b',
+      }),
+    })
+    expect(
+      document.documentElement.style.getPropertyValue(
+        '--color-background-primary'
+      )
+    ).toBe('#12151b')
+    expect(
+      document.documentElement.style.getPropertyValue('--color-border-primary')
+    ).toBe('')
+
+    unmount()
+    expect(
+      document.documentElement.style.getPropertyValue(
+        '--color-background-primary'
+      )
+    ).toBe('')
+  })
+
+  it('infers scheme from host background colour and keeps system mode when host sends neither', async () => {
+    const matchListeners: Array<(event: MediaQueryListEvent) => void> = []
+    let prefersDark = false
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(prefers-color-scheme: dark)' ? prefersDark : false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: (
+        _event: string,
+        listener: (event: MediaQueryListEvent) => void
+      ) => {
+        matchListeners.push(listener)
+      },
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    }))
+
+    try {
+      const bridge = stubAppBridge()
+      vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({})
+      const { unmount } = render(McpCanvasApp)
+
+      await waitFor(() => {
+        expect(bridge.connected).toBe(true)
+        expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+          'light'
+        )
+      })
+
+      // OS dark change propagates because host sent no explicit theme or bg.
+      prefersDark = true
+      for (const listener of matchListeners) {
+        listener({ matches: true } as MediaQueryListEvent)
+      }
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'dark'
+      )
+
+      // Host sends only a light background variable -> switches to light.
+      // SAFETY: McpUiStyles is a total record of optional values at runtime.
+      bridge.app.onhostcontextchanged?.({
+        styles: {
+          variables: {
+            '--color-background-primary': '#fefefe',
+          } as McpUiStyles,
+        },
+      })
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'light'
+      )
+
+      // Teardown clears applied host CSS variables.
+      await bridge.app.onteardown?.({}, {} as never)
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('')
+      unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
+  })
+
+  it('preserves inferred theme on unrelated partial updates, keeps same-scheme vars, and prunes on opposite-scheme flip', async () => {
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    }))
+
+    function hostStyles(overrides: Partial<McpUiStyles>) {
+      // SAFETY: McpUiStyles is typed as a total record of optional style values
+      // (`Record<key, string | undefined>`), so omitted keys mean undefined at runtime.
+      return { variables: overrides as McpUiStyles }
+    }
+
+    try {
+      const bridge = stubAppBridge()
+      vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({
+        styles: hostStyles({
+          '--color-background-primary': '#141926',
+          '--color-text-primary': '#e6e8ec',
+        }),
+      })
+      const { unmount } = render(McpCanvasApp)
+
+      await waitFor(() => {
+        expect(bridge.connected).toBe(true)
+        expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+          'dark'
+        )
+      })
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('#141926')
+      expect(
+        document.documentElement.style.getPropertyValue('--color-text-primary')
+      ).toBe('#e6e8ec')
+
+      // Unrelated partial update keeps inferred dark scheme even though OS is light.
+      bridge.app.onhostcontextchanged?.({
+        containerDimensions: { maxHeight: 500 },
+      })
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'dark'
+      )
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('#141926')
+
+      // Same-scheme explicit theme with no variables preserves active host CSS vars.
+      bridge.app.onhostcontextchanged?.({ theme: 'dark' })
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'dark'
+      )
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('#141926')
+      expect(
+        document.documentElement.style.getPropertyValue('--color-text-primary')
+      ).toBe('#e6e8ec')
+
+      // Opposite-scheme explicit theme with no variables prunes stale dark vars and flips.
+      bridge.app.onhostcontextchanged?.({ theme: 'light' })
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'light'
+      )
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('')
+      expect(
+        document.documentElement.style.getPropertyValue('--color-text-primary')
+      ).toBe('')
+      unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
+  })
+
+  it('prunes stale dark host CSS variables when flipping directly from inferred dark to explicit light', async () => {
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    }))
+
+    function hostStyles(overrides: Partial<McpUiStyles>) {
+      // SAFETY: McpUiStyles is typed as a total record of optional style values
+      // (`Record<key, string | undefined>`), so omitted keys mean undefined at runtime.
+      return { variables: overrides as McpUiStyles }
+    }
+
+    try {
+      const bridge = stubAppBridge()
+      vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({
+        styles: hostStyles({
+          '--color-background-primary': '#141926',
+          '--color-text-primary': '#e6e8ec',
+        }),
+      })
+      const { unmount } = render(McpCanvasApp)
+      await waitFor(() => {
+        expect(bridge.connected).toBe(true)
+        expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+          'dark'
+        )
+      })
+      bridge.app.onhostcontextchanged?.({ theme: 'light' })
+      expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+        'light'
+      )
+      expect(
+        document.documentElement.style.getPropertyValue(
+          '--color-background-primary'
+        )
+      ).toBe('')
+      expect(
+        document.documentElement.style.getPropertyValue('--color-text-primary')
+      ).toBe('')
+      unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
   })
 })

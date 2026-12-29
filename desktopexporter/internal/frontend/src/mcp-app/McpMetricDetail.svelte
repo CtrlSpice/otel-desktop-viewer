@@ -85,7 +85,7 @@
 {/snippet}
 
 <section class="mcp-metric-detail" aria-label="Selected chart reading">
-  <DetailBubble label={bubbleLabel} icon={bubbleIcon}>
+  <DetailBubble bare label={bubbleLabel} icon={bubbleIcon}>
     {#snippet labelSuffix()}
       {#if selection.timestamp}
         <span class="text-subtle tabular-nums"> · {selection.timestamp}</span>

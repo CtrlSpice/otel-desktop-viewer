@@ -20,10 +20,11 @@
   type Props = {
     baseRunID: string
     options: readonly OverviewCompareBaseOption[]
+    bare?: boolean
     onSelectBase: (runID: string) => void
   }
 
-  let { baseRunID, options, onSelectBase }: Props = $props()
+  let { baseRunID, options, bare = false, onSelectBase }: Props = $props()
 
   const popoverID = createPopoverID('eval-overview-base')
   let trigger = $state<HTMLButtonElement>()
@@ -64,6 +65,7 @@
     bind:this={trigger}
     type="button"
     class="eval-overview-base-picker__trigger"
+    class:eval-overview-base-picker__trigger--bare={bare}
     aria-label={`Base ${currentBase.label}`}
     aria-expanded={open}
     aria-controls={popoverID}
@@ -136,6 +138,10 @@
       var(--color-highlight-low) 65%,
       transparent
     );
+  }
+
+  .eval-overview-base-picker__trigger--bare {
+    background-color: transparent;
   }
 
   @media (hover: hover) {

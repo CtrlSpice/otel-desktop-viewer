@@ -76,6 +76,7 @@
     onToggleCompareRun?: (runID: string) => void
     onAddCompareRuns?: (runIDs: readonly string[], additive: boolean) => void
     onHoverRunChange?: (runID: string | null) => void
+    bare?: boolean
   }
 
   const PLOT_HEIGHT = 122
@@ -116,6 +117,7 @@
     onToggleCompareRun,
     onAddCompareRuns,
     onHoverRunChange,
+    bare = false,
   }: Props = $props()
 
   let parentWidth = $state(0)
@@ -819,7 +821,11 @@
   })
 </script>
 
-<section class="eval-pareto-chart" aria-label="Pareto scatter overview">
+<section
+  class="eval-pareto-chart"
+  class:eval-pareto-chart--bare={bare}
+  aria-label="Pareto scatter overview"
+>
   <div class="eval-pareto-chart__header">
     {#if legend}
       <div class="eval-pareto-chart__legend">
@@ -837,6 +843,7 @@
       <div class="eval-pareto-chart__axis-group">
         <div class="eval-pareto-chart__y-control">
           <ChartAxisControl
+            {bare}
             label={scatter.yAxisLabel}
             value={yMetric}
             options={yAxisOptions}
@@ -853,6 +860,7 @@
         </span>
         <div class="eval-pareto-chart__x-control">
           <ChartAxisControl
+            {bare}
             label={xAxisControlLabel}
             value={xMetric}
             options={xAxisOptions}
@@ -947,13 +955,15 @@
 
                 {#snippet marks()}
                   {#if scatter.frontierLine.length >= 2}
-                    <Spline
-                      data={scatter.frontierLine}
-                      x="x"
-                      y="y"
-                      curve={curveStepAfter}
-                      class="eval-pareto-frontier-halo"
-                    />
+                    {#if !bare}
+                      <Spline
+                        data={scatter.frontierLine}
+                        x="x"
+                        y="y"
+                        curve={curveStepAfter}
+                        class="eval-pareto-frontier-halo"
+                      />
+                    {/if}
                     <Spline
                       data={scatter.frontierLine}
                       x="x"
@@ -1051,8 +1061,8 @@
                         cy={yPx}
                         r={isEmphasized ? 5 : 4}
                         fill={pt.color}
-                        stroke="var(--color-base-200)"
-                        stroke-width="1.5"
+                        stroke={bare ? 'none' : 'var(--color-base-200)'}
+                        stroke-width={bare ? 0 : 1.5}
                         class="eval-pareto-dot"
                         data-hovered={isHovered ? 'true' : undefined}
                         data-dimmed={isDimmed ? 'true' : undefined}
@@ -1195,6 +1205,11 @@
   .eval-pareto-chart {
     @apply relative flex w-full flex-col rounded-xl bg-base-200;
     padding: var(--header-padding) var(--header-padding-inline);
+  }
+
+  .eval-pareto-chart--bare {
+    background-color: transparent;
+    border-radius: 0;
   }
 
   .eval-pareto-chart__header {

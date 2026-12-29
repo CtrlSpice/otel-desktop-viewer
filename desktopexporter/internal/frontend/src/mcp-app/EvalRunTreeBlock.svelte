@@ -1139,14 +1139,15 @@
   {#if loadingFrames}
     <p class="mcp-eval-tree-block__state">Loading eval runs…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} />
+    <ErrorNotice surface="bare" message={decodeError} />
   {:else if baseRun}
     {#if inspectError}
-      <ErrorNotice message={inspectError} />
+      <ErrorNotice surface="bare" message={inspectError} />
     {/if}
     <div class="mcp-eval-tree-block__tree" use:observeTreeRowInteraction>
       {#if isCompareMode}
         <EvalCompareTree
+          bare
           {baseRun}
           title={stackTitle}
           baseDisplayName={displayNames.get(baseRun.id)}
@@ -1164,6 +1165,7 @@
         />
       {:else}
         <EvalRunTree
+          bare
           run={baseRun}
           displayName={stackTitle || displayNames.get(baseRun.id)}
           runColor={runColors.get(baseRun.id)}
@@ -1248,9 +1250,8 @@
   }
 
   .mcp-eval-tree-block__tree {
+    @apply flex min-h-0 flex-col overflow-hidden;
     max-height: 28rem;
-    overflow: auto;
-    scrollbar-width: thin;
   }
 
   .mcp-eval-tree-block__state {

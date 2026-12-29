@@ -101,6 +101,8 @@
     onClearSelection?: () => void
     /** When true, displayed quantile overlays stay bright with no per-quantile dim/lit toggle. */
     alwaysEmphasizeQuantiles?: boolean
+    /** Render transparently without empty swatch fills, line backings, or pill label surfaces. */
+    bare?: boolean
   }
 
   let {
@@ -113,6 +115,7 @@
     unit = '',
     onClearSelection,
     alwaysEmphasizeQuantiles = false,
+    bare = false,
   }: Props = $props()
 
   const keyboardSurfaceID = `${blobClipPrefix}-keyboard-surface`
@@ -230,6 +233,7 @@
       maxCount,
       distinctNonZeroCount: distinctNonZeroCounts,
       theme: themeSignal.value,
+      emptySwatch: bare ? 'transparent' : undefined,
     })
   )
 
@@ -930,7 +934,9 @@
                     class:chart-overlay--emphasized={alwaysEmphasizeQuantiles ||
                       emphasis.has(quantile.key)}
                   >
-                    <path d={quantile.path} class="quantile-line-backing" />
+                    {#if !bare}
+                      <path d={quantile.path} class="quantile-line-backing" />
+                    {/if}
                     <path
                       d={quantile.path}
                       class="heatmap-quantile-line"
@@ -1035,7 +1041,10 @@
           <MetricAxes padding={heatmapPlotPadding} />
           {#each quantileLabels as quantile (quantile.key)}
             <div
-              class="heatmap-quantile-label chart-selection-legend chart-selection-legend--stat"
+              class="heatmap-quantile-label"
+              class:chart-selection-legend={!bare}
+              class:chart-selection-legend--stat={!bare}
+              class:heatmap-quantile-label--bare={bare}
               style:left="{heatmapPlotPadding.left + quantile.end.x + 8}px"
               style:top="{heatmapPlotPadding.top + quantile.labelY}px"
             >
@@ -1151,6 +1160,14 @@
   .heatmap-quantile-label {
     @apply pointer-events-none absolute z-[2] inline-flex items-center gap-1.5;
     transform: translateY(-50%);
+  }
+
+  .heatmap-quantile-label--bare {
+    background-color: transparent;
+    border: 0;
+    padding: 0.125rem 0.25rem;
+    font-size: var(--text-base);
+    line-height: 1.25;
   }
 
   .heatmap-quantile-label__text {

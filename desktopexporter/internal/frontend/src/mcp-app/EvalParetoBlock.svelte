@@ -599,12 +599,12 @@
   {#if loadingFrames}
     <p class="mcp-eval-pareto-block__state">Loading eval overview…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} />
+    <ErrorNotice surface="bare" message={decodeError} />
   {:else if allRuns.length === 0}
     <p class="mcp-eval-pareto-block__state">No evaluation runs available.</p>
   {:else}
     <PaneHeader
-      pill
+      bare
       mode="title"
       title={headerTitle}
       ariaLabel="Evaluation Pareto overview"
@@ -612,6 +612,7 @@
     />
     <div class="mcp-eval-pareto-block__chart">
       <EvalParetoChart
+        bare
         {scatter}
         {yMetric}
         {xMetric}
@@ -656,7 +657,7 @@
       />
     {:else if selectedRuns.length > 1}
       <section class="mcp-eval-selection" aria-label="Selected runs">
-        <DetailBubble label="Selected runs" icon={runsIcon}>
+        <DetailBubble bare label="Selected runs" icon={runsIcon}>
           {#snippet labelSuffix()}
             <span class="badge-count tabular-nums">
               [{selectedRuns.length} runs]
@@ -874,7 +875,7 @@
 
   .mcp-eval-selection__row {
     @apply flex w-full min-w-0 cursor-pointer flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-0 px-2.5 py-1.5 text-left font-sans text-sm font-normal transition-colors;
-    background: color-mix(in srgb, var(--run-color) 6%, transparent);
+    background: transparent;
     border-radius: var(--radius-lg);
   }
 

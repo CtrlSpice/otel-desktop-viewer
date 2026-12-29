@@ -113,6 +113,7 @@
     showHeader?: boolean
     showColumnPicker?: boolean
     persistLayout?: boolean
+    bare?: boolean
     onVisibleRowCountChange?: (count: number) => void
     onSelectSpan: (spanId: string, focus?: string | null) => void
     onInspectColumn?: (spanId: string, column: WaterfallColumn) => void
@@ -135,6 +136,7 @@
     showHeader = true,
     showColumnPicker = true,
     persistLayout = true,
+    bare = false,
     onVisibleRowCountChange,
     onSelectSpan,
     onInspectColumn,
@@ -1005,6 +1007,7 @@
 
 <div
   class="waterfall-view"
+  class:waterfall-view--bare={bare}
   data-unmatched-log-count={logPartition.unmatched.length}
 >
   {#snippet subtreeBreadcrumb()}
@@ -1018,7 +1021,8 @@
 
   {#if showHeader}
     <PaneHeader
-      pill
+      {bare}
+      pill={!bare}
       mode="title"
       title={providedTitle?.trim() || headerName}
       subrow={subtree ? subtreeBreadcrumb : undefined}
@@ -1206,16 +1210,16 @@
                 subtreeCollapsed={effectiveCollapsed.has(sid)}
                 rowIndex={rowIndexBySpanId.get(sid) ?? index + 1}
                 matched={searchActive && matchedIDs.has(sid)}
-                matchBefore={spotlightIDs !== null &&
-                  spotlightIDs.has(sid) &&
+                matchBefore={searchActive &&
+                  matchedIDs.has(sid) &&
                   !!visibleRows[index - 1] &&
-                  spotlightIDs.has(
+                  matchedIDs.has(
                     visibleRows[index - 1]!.spanNode.spanData.spanId
                   )}
-                matchAfter={spotlightIDs !== null &&
-                  spotlightIDs.has(sid) &&
+                matchAfter={searchActive &&
+                  matchedIDs.has(sid) &&
                   !!visibleRows[index + 1] &&
-                  spotlightIDs.has(
+                  matchedIDs.has(
                     visibleRows[index + 1]!.spanNode.spanData.spanId
                   )}
                 {spanColWidth}
@@ -1262,6 +1266,11 @@
   .waterfall-view {
     --table-cell-inline-padding: 1rem;
     @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-base-100;
+  }
+
+  .waterfall-view--bare {
+    background-color: transparent;
+    --tree-hub-bg: transparent;
   }
 
   .waterfall-view__scroll {
