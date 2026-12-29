@@ -35,15 +35,17 @@ and migration chain.
 Migrations follow releases rather than intermediate pull requests:
 
 1. Migrations that shipped in a release tag are immutable (`028` and `029`
-   shipped in `v0.9.1`).
-2. Unreleased schema changes targeting the next release fold into the single
-   open release migration (`030`) and the current definitions in
+   shipped in `v0.9.1`; `030`, `030_token_search_and_flat_eval_steps.sql`,
+   shipped in `v0.10.0`).
+2. There is currently no open release migration. The next schema change must
+   bump `schema.Version` to `31`, update
+   [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/) including
+   `_order` manifests, and add `031_*.sql` under
+   [`schema/migrations`](../desktopexporter/internal/store/schema/migrations/).
+3. Subsequent unreleased schema changes targeting that release fold into that
+   single open release migration (`031_*.sql`) and the current definitions in
    [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/) until that
    release is tagged.
-3. When starting schema changes after a tagged release, increment
-   `schema.Version`, update [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/)
-   including `_order` manifests, and add the next `NNN_description.sql` under
-   [`schema/migrations`](../desktopexporter/internal/store/schema/migrations/).
 4. Test populated upgrades, data preservation, equivalence with a fresh schema,
    reopening without replay, and rollback.
 

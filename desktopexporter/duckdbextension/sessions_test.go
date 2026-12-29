@@ -19,6 +19,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction/redactiontest"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -701,4 +702,35 @@ func TestManagedSessionsHardLinkedAliasSyncsPersistedAndLiveActiveName(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, "alias.duckdb", list2.Active)
 	assert.Equal(t, []string{"after-alias-link", "before-alias-link"}, readTestLogBodies(t, ext2.Store()))
+}
+
+func TestExtensionMCPReportsBuildVersion(t *testing.T) {
+	ctx := context.Background()
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
+	cfg.Endpoint = "127.0.0.1:0"
+	cfg.ManagedDir = filepath.Join(t.TempDir(), "app-data")
+	cfg.DbMaxSize = "0"
+
+	set := extensiontest.NewNopSettings(Type)
+	set.BuildInfo.Version = "0.11.0"
+
+	comp, err := factory.Create(ctx, set, cfg)
+	require.NoError(t, err)
+	ext := comp.(*DuckDBExtension)
+	require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, ext.Shutdown(context.Background())) })
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "extension-version-test", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: "http://" + ext.server.ListenAddr() + "/mcp",
+	}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	initRes := session.InitializeResult()
+	require.NotNil(t, initRes)
+	require.NotNil(t, initRes.ServerInfo)
+	assert.Equal(t, "otel-desktop-viewer", initRes.ServerInfo.Name)
+	assert.Equal(t, "0.11.0", initRes.ServerInfo.Version)
 }

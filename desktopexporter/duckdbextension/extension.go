@@ -51,9 +51,10 @@ const (
 // creation cannot fail on a bad db path -- that surfaces at Start, where the
 // collector reports component startup errors coherently.
 type DuckDBExtension struct {
-	cfg    *Config
-	logger *zap.Logger
-	tel    *telemetry.Telemetry
+	cfg     *Config
+	logger  *zap.Logger
+	tel     *telemetry.Telemetry
+	version string
 
 	store     *store.Store
 	server    *server.Server
@@ -69,15 +70,16 @@ var (
 	_ redaction.Provider                    = (*DuckDBExtension)(nil)
 )
 
-func newDuckDBExtension(cfg *Config, set component.TelemetrySettings) (*DuckDBExtension, error) {
+func newDuckDBExtension(cfg *Config, set component.TelemetrySettings, version string) (*DuckDBExtension, error) {
 	tel, err := telemetry.New(set, cfg.SelfTelemetry(), false)
 	if err != nil {
 		return nil, err
 	}
 	return &DuckDBExtension{
-		cfg:    cfg,
-		logger: set.Logger,
-		tel:    tel,
+		cfg:     cfg,
+		logger:  set.Logger,
+		tel:     tel,
+		version: strings.TrimSpace(version),
 	}, nil
 }
 
@@ -203,6 +205,7 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		server.WithDatabaseManager(dbMgr),
 		server.WithStorageID(storageID),
 		server.WithRedactorProvider(e.Redactor),
+		server.WithVersion(e.version),
 	}
 	if settingsMgr != nil {
 		serverOpts = append(serverOpts, server.WithSettingsManager(settingsMgr))

@@ -43,5 +43,5 @@ func createExtension(_ context.Context, set extension.Settings, cfg component.Co
 	if err := extCfg.Validate(); err != nil {
 		return nil, err
 	}
-	return newDuckDBExtension(extCfg, set.TelemetrySettings)
+	return newDuckDBExtension(extCfg, set.TelemetrySettings, set.BuildInfo.Version)
 }
