@@ -39,6 +39,7 @@
     aggregateSummaryMetric,
     requestKey,
     alwaysEmphasizeQuantiles = false,
+    bare = false,
   }: {
     aggregateLoading?: boolean
     aggregateSummaryLoading?: boolean
@@ -48,6 +49,7 @@
     aggregateSummaryMetric?: MetricViewData
     requestKey?: number
     alwaysEmphasizeQuantiles?: boolean
+    bare?: boolean
   } = $props()
 
   const SPEC_URL =
@@ -105,7 +107,7 @@
 </script>
 
 {#snippet unspecifiedTemporalityNotice()}
-  <ErrorNotice>
+  <ErrorNotice surface={bare ? 'bare' : 'panel'}>
     Cannot chart aggregationTemporality <span class="whitespace-nowrap">
       0 (Unspecified)
     </span>
@@ -126,11 +128,12 @@
     {@render unspecifiedTemporalityNotice()}
   {:else if err.kind === 'boundsMismatch'}
     <ErrorNotice
+      surface={bare ? 'bare' : 'panel'}
       message="Histogram bounds disagree"
       detail="Buckets in this window use incompatible boundaries."
     />
   {:else}
-    <ErrorNotice message={err.message} />
+    <ErrorNotice surface={bare ? 'bare' : 'panel'} message={err.message} />
   {/if}
 {/snippet}
 
@@ -175,6 +178,7 @@
               onClearSelection={ctx.clearChartSelection}
               selectedTimestamp={ctx.heatmapColumnStartNs}
               {alwaysEmphasizeQuantiles}
+              {bare}
             />
           {/if}
         {:else if ctx.activeHistogramTab === 'histogram'}
@@ -194,6 +198,7 @@
               height={plotHeight}
               onClearSelection={ctx.clearChartSelection}
               {alwaysEmphasizeQuantiles}
+              {bare}
             />
           {/if}
         {/if}
@@ -232,6 +237,7 @@
         onRateChartPointClick={ctx.onRateChartPointClick}
         onClearSelection={ctx.clearChartSelection}
         seriesStats={ctx.chartSeriesStatsByKey}
+        {bare}
         emptyMessage={ctx.gaugeSumSeriesKeys.length === 0
           ? 'No datapoints to chart'
           : ctx.visibleSeries.size === 0
@@ -251,6 +257,7 @@
   />
 {/key}
 {#if error}<ErrorNotice
+    surface={bare ? 'bare' : 'panel'}
     message={error}
     class="mt-[var(--layout-gap)] shrink-0"
   />{/if}
@@ -264,14 +271,17 @@
     {#if unsafeTemporalityCode === 0}
       {@render unspecifiedTemporalityNotice()}
     {:else if unsafeTemporalityCode === null}
-      <ErrorNotice message="Cannot chart missing aggregationTemporality">
+      <ErrorNotice
+        surface={bare ? 'bare' : 'panel'}
+        message="Cannot chart missing aggregationTemporality"
+      >
         {#snippet detailContent()}
           Datapoints require <span class="whitespace-nowrap">1 (Delta)</span> or
           <span class="whitespace-nowrap">2 (Cumulative)</span> temporality.
         {/snippet}
       </ErrorNotice>
     {:else}
-      <ErrorNotice>
+      <ErrorNotice surface={bare ? 'bare' : 'panel'}>
         Cannot chart aggregationTemporality <span class="whitespace-nowrap">
           {unsafeTemporalityCode} (Unknown)
         </span>

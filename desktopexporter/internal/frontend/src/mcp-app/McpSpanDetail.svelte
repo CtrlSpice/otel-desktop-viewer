@@ -711,7 +711,7 @@
 {/snippet}
 
 <section class="mcp-span-detail" aria-label="Selected span details">
-  <DetailBubble label="Span" icon={spanIcon}>
+  <DetailBubble bare label="Span" icon={spanIcon}>
     {#snippet labelSuffix()}
       {#if isRoot}
         <span class="text-secondary"> · root</span>
@@ -767,6 +767,7 @@
 
     {#if spanNode.cyclePoint}
       <ErrorNotice
+        surface="bare"
         tone="error"
         message="Cycle detected"
         detail="Following parent IDs loops in this branch instead of reaching the trace root."
@@ -774,6 +775,7 @@
       />
     {:else if spanNode.salvaged}
       <ErrorNotice
+        surface="bare"
         tone="warning"
         message="Recovered from a broken branch"
         detail="A parent link forms a cycle, so this span has no place under the root."
@@ -836,7 +838,7 @@
     </div>
 
     {#if error}
-      <ErrorNotice message={error} class="mb-2" />
+      <ErrorNotice surface="bare" message={error} class="mb-2" />
     {/if}
 
     {#if resolvedRows.length > 0}
@@ -893,7 +895,7 @@
   </DetailBubble>
 
   {#if activityCount > 0}
-    <DetailBubble label="Events" icon={eventsIcon} count={activityCount}>
+    <DetailBubble bare label="Events" icon={eventsIcon} count={activityCount}>
       <div class="mcp-span-subsection__list" aria-label="Span events and logs">
         <EventsPanel
           events={spanEvents}
@@ -1001,7 +1003,7 @@
   {/if}
 
   {#if spanLinks.length > 0}
-    <DetailBubble label="Links" icon={linksIcon} count={spanLinks.length}>
+    <DetailBubble bare label="Links" icon={linksIcon} count={spanLinks.length}>
       <div class="mcp-span-subsection__list" aria-label="Span links">
         {#each spanLinks as link, index (index)}
           {@const invalid = !link.traceId || !link.spanId}

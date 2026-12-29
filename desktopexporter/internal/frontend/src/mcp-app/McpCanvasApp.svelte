@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { App, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps'
+  import { App } from '@modelcontextprotocol/ext-apps'
   import PaneHeader, {
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
   import ErrorNotice from '@/components/shared/ErrorNotice.svelte'
   import { createReadonlyTimeContext } from '@/contexts/time-context.svelte'
   import { setThemeMode } from '@/state/theme.svelte'
+  import { resolveHostThemeMode, syncHostStyleVariables } from './host-theme'
   import TraceWaterfallBlock from './TraceWaterfallBlock.svelte'
   import MetricChartBlock from './MetricChartBlock.svelte'
   import OverviewBubbleBlock from './OverviewBubbleBlock.svelte'
@@ -158,10 +159,57 @@
     }
   })
 
-  function applyHostTheme(theme: string | undefined) {
-    if (theme === 'dark' || theme === 'light') {
-      setThemeMode(theme, { animate: false })
+  const appliedHostVars = new Set<string>()
+  let explicitHostTheme: 'dark' | 'light' | null = null
+  let inferredHostTheme: 'dark' | 'light' | null = null
+
+  function clearHostStyleVariables() {
+    syncHostStyleVariables(
+      document.documentElement,
+      appliedHostVars,
+      undefined,
+      true
+    )
+  }
+
+  function applyHostContext(
+    ctx:
+      | {
+          theme?: string
+          styles?: { variables?: Record<string, string | undefined> }
+        }
+      | undefined
+  ) {
+    const previousEffectiveTheme = explicitHostTheme ?? inferredHostTheme
+    const nextExplicit =
+      ctx?.theme === 'dark' || ctx?.theme === 'light' ? ctx.theme : null
+    const themeFlipped =
+      nextExplicit !== null &&
+      previousEffectiveTheme !== null &&
+      nextExplicit !== previousEffectiveTheme
+    const nextVariables = ctx?.styles?.variables
+    const shouldResetVars = themeFlipped && !nextVariables
+    syncHostStyleVariables(
+      document.documentElement,
+      appliedHostVars,
+      nextVariables,
+      shouldResetVars
+    )
+    if (nextVariables || shouldResetVars) {
+      const activeBg =
+        document.documentElement.style
+          .getPropertyValue('--color-background-primary')
+          .trim() || undefined
+      inferredHostTheme = resolveHostThemeMode(
+        undefined,
+        activeBg ? { '--color-background-primary': activeBg } : undefined
+      )
     }
+    if (nextExplicit !== null) {
+      explicitHostTheme = nextExplicit
+    }
+    const effectiveTheme = explicitHostTheme ?? inferredHostTheme
+    setThemeMode(effectiveTheme ?? 'system', { animate: false, persist: false })
   }
 
   function isTextContentItem(
@@ -243,27 +291,23 @@
     }
     app.onhostcontextchanged = ctx => {
       if (disposed) return
-      applyHostTheme(ctx.theme)
-      if (ctx.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables)
-      }
+      applyHostContext(ctx)
     }
     app.onteardown = () => {
       disposed = true
       contextGeneration += 1
       mcpApp = null
       canAttachContext = false
+      explicitHostTheme = null
+      inferredHostTheme = null
+      clearHostStyleVariables()
       return {}
     }
 
     void app.connect().then(
       () => {
         if (disposed) return
-        const ctx = app.getHostContext()
-        applyHostTheme(ctx?.theme)
-        if (ctx?.styles?.variables) {
-          applyHostStyleVariables(ctx.styles.variables)
-        }
+        applyHostContext(app.getHostContext())
         const caps = app.getHostCapabilities()
         canAttachContext = Boolean(caps?.updateModelContext)
       },
@@ -284,6 +328,9 @@
       contextGeneration += 1
       mcpApp = null
       canAttachContext = false
+      explicitHostTheme = null
+      inferredHostTheme = null
+      clearHostStyleVariables()
       void app.close().catch(() => undefined)
     }
   })
@@ -526,7 +573,7 @@
         data-block-kind={block.kind}
       >
         {#if block.status === 'error'}
-          <ErrorNotice message={block.notice || block.summary} />
+          <ErrorNotice surface="bare" message={block.notice || block.summary} />
         {:else if block.status !== 'ok'}
           <p class="px-4 py-3 text-sm text-subtle" role="status">
             {block.notice || block.summary}
@@ -619,10 +666,10 @@
 
 <main class="mcp-canvas">
   {#if contextError}
-    <ErrorNotice message={contextError} />
+    <ErrorNotice surface="bare" message={contextError} />
   {/if}
   {#if toolError}
-    <ErrorNotice message={toolError} />
+    <ErrorNotice surface="bare" message={toolError} />
   {:else if loading && !illustration}
     <p class="mcp-canvas__empty">Loading telemetry illustration…</p>
   {:else if !illustration}
@@ -663,26 +710,28 @@
 
   :global(html),
   :global(body) {
-    background: transparent !important;
+    background: transparent;
     margin: 0;
   }
 
   :global(html) {
-    --color-base-200: var(
-      --color-background-secondary,
-      color-mix(in oklch, var(--color-base-content) 5%, transparent)
-    );
+    --color-base-200: transparent;
     --color-base-300: var(
       --color-border-primary,
       color-mix(in oklch, var(--color-base-content) 14%, transparent)
     );
     --color-border: var(
       --color-border-primary,
-      color-mix(in oklch, var(--color-base-content) 12%, transparent)
+      color-mix(in oklch, var(--color-base-content) 14%, transparent)
     );
     --color-subtle: var(
       --color-text-secondary,
       color-mix(in oklch, var(--color-base-content) 68%, transparent)
+    );
+    --color-muted: color-mix(
+      in oklch,
+      var(--color-base-content) 48%,
+      transparent
     );
     --color-highlight-low: color-mix(
       in oklch,
@@ -699,25 +748,29 @@
       var(--color-base-content) 18%,
       transparent
     );
+    --tree-hub-bg: transparent;
+    --timeline-marker-cutout: var(--color-base-100);
+    --readonly-code-bg: transparent;
+    --json-editor-background: transparent;
   }
 
   :global(html[data-color-scheme='dark']) {
-    --color-base-100: var(--color-background-primary, #211f1d);
-    --color-base-content: var(--color-text-primary, #e8d3c1);
+    --color-base-100: var(--color-background-primary, #181a1f);
+    --color-base-content: var(--color-text-primary, #e6e8ec);
     --mcp-popover-bg: color-mix(
       in oklch,
-      var(--color-background-primary, #211f1d),
-      oklch(1 0 0) 5%
+      var(--color-background-primary, #181a1f),
+      oklch(1 0 0) 6%
     );
   }
 
   :global(html[data-color-scheme='light']) {
-    --color-base-100: var(--color-background-primary, #f3f1f0);
-    --color-base-content: var(--color-text-primary, #5d4c3c);
+    --color-base-100: var(--color-background-primary, #ffffff);
+    --color-base-content: var(--color-text-primary, #1f2328);
     --mcp-popover-bg: color-mix(
       in oklch,
-      var(--color-background-primary, #f3f1f0),
-      oklch(1 0 0) 40%
+      var(--color-background-primary, #ffffff),
+      oklch(0 0 0) 3%
     );
   }
 
@@ -736,6 +789,7 @@
   :global(.chart-keyboard-readout),
   :global(.madoromi-tooltip) {
     background-color: var(--mcp-popover-bg);
+    border: 1px solid var(--color-border);
   }
 
   .mcp-canvas__blocks {

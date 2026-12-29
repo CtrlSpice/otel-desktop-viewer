@@ -74,6 +74,8 @@
 
   type CommonProps = {
     inert?: boolean
+    /** Render without a pane-heading surface fill or rounded outer corners. */
+    bare?: boolean
     /** Optional identity mark before the title. Actions belong in metaRight. */
     leading?: Snippet
     /** Right-aligned badges (counts, severity, offsets) as
@@ -127,8 +129,6 @@
 
   type TabsProps = CommonProps & {
     mode: 'tabs'
-    /** Render only the shared tab controls, without a pane-heading surface. */
-    bare?: boolean
     tabs: PaneTab[]
     activeID: string
     onSelect: (id: string, event?: MouseEvent) => void
@@ -215,11 +215,13 @@
     }
   }
   let roundedClass = $derived(
-    props.pill
-      ? 'pane-header--pill'
-      : props.rounded !== false
-        ? 'pane-header--rounded'
-        : 'pane-header--flush'
+    props.bare
+      ? 'pane-header--bare'
+      : props.pill
+        ? 'pane-header--pill'
+        : props.rounded !== false
+          ? 'pane-header--rounded'
+          : 'pane-header--flush'
   )
 
   function tabbableTabID(
@@ -453,6 +455,7 @@
   {/snippet}
   <div
     class="pane-header pane-header--{props.mode} {roundedClass}"
+    class:pane-header--bare={props.bare}
     class:pane-header--stacked={stacked}
     use:headerOverflow
     inert={props.inert}
@@ -481,7 +484,11 @@
     props.tabPanelID
   )}
 {:else if props.mode === 'tabs'}
-  <div class="pane-header pane-header--tabs {roundedClass}" use:headerOverflow>
+  <div
+    class="pane-header pane-header--tabs {roundedClass}"
+    class:pane-header--bare={props.bare}
+    use:headerOverflow
+  >
     <div class="pane-header__top">
       {@render tabStrip(
         props.tabs,
@@ -503,6 +510,7 @@
 {:else if props.mode === 'toolbar'}
   <div
     class="pane-header pane-header--toolbar {roundedClass}"
+    class:pane-header--bare={props.bare}
     role="toolbar"
     aria-label={props.ariaLabel}
   >
@@ -540,6 +548,11 @@
   }
 
   .pane-header--flush {
+    border-radius: 0;
+  }
+
+  .pane-header--bare {
+    background-color: transparent;
     border-radius: 0;
   }
 

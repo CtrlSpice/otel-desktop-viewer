@@ -112,6 +112,7 @@
     contained = false,
     headerless = false,
     hideLabel = false,
+    bare = false,
   }: {
     label: string
     /** Preserve stored section sizing when its visible heading changes. */
@@ -134,6 +135,8 @@
     headerless?: boolean
     /** Keep the section's accessible name while its controls identify the content. */
     hideLabel?: boolean
+    /** Render transparently without carried-over surface or heading fills. */
+    bare?: boolean
   } = $props()
   let unavailable = $state(untrack(() => pending || disabled || count === 0))
   $effect.pre(() => {
@@ -219,6 +222,7 @@
         role="button"
         aria-disabled="true"
         class="collapse-title detail-bubble__heading detail-bubble__heading--disabled"
+        class:detail-bubble__heading--bare={bare}
       >
         {@render heading()}
       </div>
@@ -227,6 +231,7 @@
     <details
       class="collapse detail-bubble__disclosure min-h-0 overflow-y-auto bg-base-100"
       class:detail-bubble__disclosure--contained={contained}
+      class:detail-bubble__disclosure--bare={bare}
       bind:this={disclosure}
       style:scroll-padding-block-start={headingHeight
         ? `${headingHeight}px`
@@ -250,6 +255,7 @@
         bind:clientHeight={headingHeight}
         class="collapse-title detail-bubble__heading"
         class:detail-bubble__heading--action={Boolean(action)}
+        class:detail-bubble__heading--bare={bare}
         class:detail-bubble__heading--resizable={!!resizable}
         class:detail-bubble__heading--pointer-focus={pointerFocus}
         data-resize-before={resizable ? previousSection?.element.id : undefined}
@@ -366,6 +372,15 @@
      the stack and leaves stray marks at the section corners. */
   .detail-bubble__disclosure {
     outline: none;
+  }
+
+  .detail-bubble__disclosure--bare {
+    background-color: transparent;
+  }
+
+  .detail-bubble__heading--bare {
+    background-color: transparent;
+    border-radius: 0;
   }
 
   .detail-bubble--resizable {

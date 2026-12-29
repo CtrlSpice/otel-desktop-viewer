@@ -125,6 +125,7 @@
     onFilterFocus?: (target: EvalFocusedStep | null) => void
     onFocusFailedStep?: (target: EvalFocusFailedStepTarget | null) => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
+    bare?: boolean
   }
 
   let {
@@ -145,6 +146,7 @@
     onFilterFocus,
     onFocusFailedStep,
     onStepErrorSelectionChange,
+    bare = false,
   }: Props = $props()
 
   // Retain the last valid run across outgoing branch teardown when the
@@ -1285,9 +1287,10 @@
   {/if}
 {/snippet}
 
-<div bind:this={hostEl} class="eval-run-tree">
+<div bind:this={hostEl} class="eval-run-tree" class:eval-run-tree--bare={bare}>
   <PaneHeader
-    pill
+    {bare}
+    pill={!bare}
     mode="title"
     title={displayName}
     ariaLabel="Evaluation results"
@@ -1574,6 +1577,7 @@
     </div>
   {:else}
     <ResizableTable
+      {bare}
       columns={resizableColumns}
       storageKey="eval-run-tree:widths:v15"
       caption={`${displayName} test cases`}
@@ -2120,6 +2124,11 @@
     --waterfall-gutter-col: 18px;
     --waterfall-gutter-tail: 2px;
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
+  }
+
+  .eval-run-tree--bare {
+    background-color: transparent;
+    --tree-hub-bg: transparent;
   }
 
   .eval-run-tree :global(.table-cell) {

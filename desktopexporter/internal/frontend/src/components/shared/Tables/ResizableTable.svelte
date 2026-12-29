@@ -50,6 +50,7 @@
     constrainToViewport = false,
     selectable = false,
     tableRole = 'grid',
+    bare = false,
   }: {
     columns: ResizableTableColumn[]
     storageKey: string
@@ -65,6 +66,8 @@
     /** Rows use selectableTableRow for pointer and keyboard selection. */
     selectable?: boolean
     tableRole?: 'grid' | 'treegrid'
+    /** Render transparently without idle row, header, or pinned-cell fills. */
+    bare?: boolean
   } = $props()
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
@@ -255,7 +258,9 @@
 
 <div
   class="resizable-table"
+  class:resizable-table--bare={bare}
   class:resizable-table--scrolled-x={pinColumns && scrollLeft > 0}
+  class:resizable-table--scrolled-y={scrollTop > 0}
 >
   {#each bars as bar (bar.id)}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -345,6 +350,29 @@
     position: sticky;
     z-index: 2;
     background-color: var(--item-state-bg, var(--color-base-100));
+  }
+  .resizable-table--bare .resizable-table__table {
+    --item-idle-bg: transparent;
+  }
+  .resizable-table--bare .resizable-table__table thead {
+    background-color: transparent;
+  }
+  .resizable-table--bare.resizable-table--scrolled-y
+    .resizable-table__table
+    thead {
+    background-color: var(--color-base-100);
+  }
+  .resizable-table--bare .resizable-table__table :global(.table-cell--pinned) {
+    background-color: var(--item-state-bg, transparent);
+  }
+  .resizable-table--bare.resizable-table--scrolled-x
+    .resizable-table__table
+    :global(.table-cell--pinned) {
+    background-color: var(--color-base-100);
+    background-image: linear-gradient(
+      var(--item-state-bg, transparent),
+      var(--item-state-bg, transparent)
+    );
   }
   :where(.resizable-table--scrolled-x)
     .resizable-table__table

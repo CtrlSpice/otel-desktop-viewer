@@ -9,7 +9,7 @@
     '&': {
       fontSize: 'var(--text-base)',
       fontFamily: '"Atkinson Hyperlegible Mono", ui-monospace, monospace',
-      backgroundColor: c.base,
+      backgroundColor: `var(--readonly-code-bg, ${c.base})`,
       color: c.text,
     },
     '&.cm-focused': {
@@ -178,7 +178,8 @@
   @reference "../../../app.css";
 
   .readonly-code-panel {
-    @apply relative w-full overflow-hidden rounded-xl border-0 bg-base-100;
+    @apply relative w-full overflow-hidden rounded-xl border-0;
+    background-color: var(--readonly-code-bg, var(--color-base-100));
   }
 
   .readonly-code-panel--embedded {

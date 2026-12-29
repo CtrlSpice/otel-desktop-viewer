@@ -95,6 +95,8 @@
     onClearSelection?: () => void
     /** When true, displayed quantile overlays stay bright with no per-quantile dim/lit toggle. */
     alwaysEmphasizeQuantiles?: boolean
+    /** Render transparently without line backings or pill label surfaces. */
+    bare?: boolean
   }
 
   let {
@@ -103,6 +105,7 @@
     height = DEFAULT_METRIC_CHART_HEIGHT,
     onClearSelection,
     alwaysEmphasizeQuantiles = false,
+    bare = false,
   }: Props = $props()
 
   let plotAreaHeight = $state(0)
@@ -838,13 +841,15 @@
                     <title>
                       {`${m.label} ${formatMetricHoverValue(m.value)} ${unit}`.trimEnd()}
                     </title>
-                    <Line
-                      x1={px}
-                      x2={px}
-                      y1={yTop}
-                      y2={yBot}
-                      class="quantile-line-backing"
-                    />
+                    {#if !bare}
+                      <Line
+                        x1={px}
+                        x2={px}
+                        y1={yTop}
+                        y2={yBot}
+                        class="quantile-line-backing"
+                      />
+                    {/if}
                     <Line
                       x1={px}
                       x2={px}
@@ -904,7 +909,9 @@
                 title={mark.title}
               >
                 <div
-                  class="chart-selection-legend chart-selection-legend--stat"
+                  class:chart-selection-legend={!bare}
+                  class:chart-selection-legend--stat={!bare}
+                  class:histogram-quantile-label--bare={bare}
                 >
                   <ul class="chart-selection-legend__rows">
                     <li class="chart-selection-legend__row">
@@ -1078,5 +1085,13 @@
 
   .quantile-label--static {
     @apply font-normal text-base-content;
+  }
+
+  .histogram-quantile-label--bare {
+    background-color: transparent;
+    border: 0;
+    padding: 0.125rem 0.25rem;
+    font-size: var(--text-base);
+    line-height: 1.25;
   }
 </style>

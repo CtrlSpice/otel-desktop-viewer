@@ -41,6 +41,7 @@
     topRight?: Snippet
     onChangeMetric?: (next: EvalStepChartMetric) => void
     onSelectStep: (groupKey: string, stepIndex: number) => void
+    bare?: boolean
   }
 
   type TooltipAnchor = {
@@ -76,6 +77,7 @@
     topRight,
     onChangeMetric,
     onSelectStep,
+    bare = false,
   }: Props = $props()
 
   const componentUID = $props.id()
@@ -541,6 +543,7 @@
       {#if showMetricControl}
         <div class="eval-step-chart__y-control">
           <ChartAxisControl
+            {bare}
             label={yAxisControlLabel}
             value={model.metric}
             options={yAxisOptions}
@@ -697,8 +700,8 @@
                       cy={yPx}
                       r={isEmphasized ? 4.5 : 3.5}
                       fill={pt.color}
-                      stroke="var(--color-base-100)"
-                      stroke-width="1.25"
+                      stroke={bare ? 'none' : 'var(--color-base-100)'}
+                      stroke-width={bare ? 0 : 1.25}
                       class="eval-step-scatter-dot"
                       class:eval-step-scatter-dot--error={pt.hasError}
                       class:eval-step-scatter-dot--muted={isMuted}

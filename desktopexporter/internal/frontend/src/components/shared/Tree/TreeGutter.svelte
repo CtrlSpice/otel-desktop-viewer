@@ -174,7 +174,10 @@
     height: var(--waterfall-gutter-hub);
     padding-inline: 0;
     border: 1px solid var(--tree-accent);
-    background-color: var(--item-state-bg, var(--color-base-100));
+    background-color: var(
+      --tree-hub-bg,
+      var(--item-state-bg, var(--color-base-100))
+    );
   }
 
   .gutter__dot--hub--wide {

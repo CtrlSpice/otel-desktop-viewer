@@ -347,7 +347,7 @@
 {/snippet}
 
 <section class="mcp-eval-detail" aria-label={ariaLabel}>
-  <DetailBubble {label} icon={bubbleIcon}>
+  <DetailBubble bare {label} icon={bubbleIcon}>
     {#snippet labelSuffix()}
       {#if labelSuffixText}
         <span class="text-subtle tabular-nums"> · {labelSuffixText}</span>
@@ -453,7 +453,7 @@
     </div>
 
     {#if error}
-      <ErrorNotice message={error} class="mb-2" />
+      <ErrorNotice surface="bare" message={error} class="mb-2" />
     {/if}
 
     {#if visiblePayloads.length > 0}
@@ -574,7 +574,7 @@
 
   .mcp-eval-compare-row {
     @apply flex flex-col gap-0.5 px-2.5 py-1.5 text-sm font-normal;
-    background: color-mix(in srgb, var(--run-color) 6%, transparent);
+    background: transparent;
     border-radius: var(--radius-lg);
   }
 

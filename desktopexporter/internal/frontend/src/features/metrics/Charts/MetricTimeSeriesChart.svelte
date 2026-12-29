@@ -173,6 +173,8 @@
     onClearSelection?: () => void
     /** Store-computed selected-series stats for the source window or rate line. */
     seriesStats?: ReadonlyMap<string, SeriesStats>
+    /** Render transparently without line backings or pill label surfaces. */
+    bare?: boolean
   }
 
   let {
@@ -192,6 +194,7 @@
     onRateChartPointClick,
     onClearSelection,
     seriesStats,
+    bare = false,
   }: Props = $props()
 
   const timeContext = getTimeContext()
@@ -1265,13 +1268,15 @@
                 aria-hidden="true"
               >
                 <title>{average.title}</title>
-                <Line
-                  x1={context.xRange[0]}
-                  x2={context.xRange[1]}
-                  y1={averageY}
-                  y2={averageY}
-                  class="series-average-line-backing"
-                />
+                {#if !bare}
+                  <Line
+                    x1={context.xRange[0]}
+                    x2={context.xRange[1]}
+                    y1={averageY}
+                    y2={averageY}
+                    class="series-average-line-backing"
+                  />
+                {/if}
                 <Line
                   x1={context.xRange[0]}
                   x2={context.xRange[1]}
@@ -1433,7 +1438,11 @@
             style:top="{mark.top}px"
             title={mark.title}
           >
-            <div class="chart-selection-legend chart-selection-legend--stat">
+            <div
+              class:chart-selection-legend={!bare}
+              class:chart-selection-legend--stat={!bare}
+              class:series-stat-label--bare={bare}
+            >
               <ul class="chart-selection-legend__rows">
                 <li class="chart-selection-legend__row">
                   <span
@@ -1466,7 +1475,11 @@
             title={mark.title}
             aria-hidden={mark.placement === 'right' ? undefined : true}
           >
-            <div class="chart-selection-legend chart-selection-legend--stat">
+            <div
+              class:chart-selection-legend={!bare}
+              class:chart-selection-legend--stat={!bare}
+              class:series-stat-label--bare={bare}
+            >
               <ul class="chart-selection-legend__rows">
                 <li class="chart-selection-legend__row">
                   <span
@@ -1578,5 +1591,13 @@
   /* Selection rule + dots must not steal clicks from the chart surface. */
   :global(.selection-overlay) {
     pointer-events: none;
+  }
+
+  .series-stat-label--bare {
+    background-color: transparent;
+    border: 0;
+    padding: 0.125rem 0.25rem;
+    font-size: var(--text-base);
+    line-height: 1.25;
   }
 </style>

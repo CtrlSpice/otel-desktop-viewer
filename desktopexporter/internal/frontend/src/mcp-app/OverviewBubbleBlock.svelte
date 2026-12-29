@@ -469,7 +469,7 @@
 
 <div class="mcp-overview-block">
   <PaneHeader
-    pill
+    bare
     mode="title"
     title={headerTitle}
     subtitleService={data.serviceName || undefined}
@@ -631,6 +631,7 @@
         : 'Selected time window details'}
     >
       <DetailBubble
+        bare
         label={selection.kind === 'bubble' ? 'Bucket' : 'Time window'}
         icon={detailBubbleIcon}
       >
@@ -943,6 +944,6 @@
   }
 
   .mcp-overview-detail__service {
-    @apply inline-flex min-w-0 items-center gap-1.5 rounded-full bg-base-200 px-2.5 py-0.5 text-xs;
+    @apply inline-flex min-w-0 items-center gap-1.5 rounded-full bg-transparent px-0 py-0.5 text-xs;
   }
 </style>

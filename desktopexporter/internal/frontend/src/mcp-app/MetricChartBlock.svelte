@@ -392,7 +392,7 @@
   {#if loadingFrames}
     <p class="mcp-metric-block__state">Loading metric chart…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} />
+    <ErrorNotice surface="bare" message={decodeError} />
   {:else if metric}
     {@const histogramChartTabs = histogramViewTabs().map(tab => ({
       ...tab,
@@ -402,7 +402,7 @@
     <div class="mcp-metric-block__surface" bind:this={surfaceEl}>
       {#if showChartTitleTabs}
         <PaneHeader
-          pill
+          bare
           mode="title-tabs"
           title={stackTitle || metric.name}
           subtitleService={data.serviceName || undefined}
@@ -434,7 +434,7 @@
         </PaneHeader>
       {:else}
         <PaneHeader
-          pill
+          bare
           mode="title"
           title={stackTitle || metric.name}
           subtitleService={data.serviceName || undefined}
@@ -453,6 +453,7 @@
         class:mcp-metric-block__chart--histogram={metricCtx.isHistogramKind}
       >
         <MetricChartView
+          bare
           aggregateMetric={metric}
           aggregateSummaryMetric={metric}
           alwaysEmphasizeQuantiles

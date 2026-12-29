@@ -121,8 +121,8 @@
   class:waterfall-row--highlighted={highlighted}
   class:waterfall-row--matched={matched}
   class:waterfall-row--dimmed={dimmed}
-  class:waterfall-row--joined-before={(matched || highlighted) && matchBefore}
-  class:waterfall-row--joined-after={(matched || highlighted) && matchAfter}
+  class:waterfall-row--joined-before={matched && matchBefore}
+  class:waterfall-row--joined-after={matched && matchAfter}
   data-span-id={span.spanId}
   data-highlighted={highlighted ? 'true' : undefined}
   style:visibility={visible ? 'visible' : 'collapse'}
@@ -321,15 +321,13 @@
     color: var(--color-base-content);
   }
 
-  .waterfall-row--matched,
-  .waterfall-row--highlighted {
+  .waterfall-row--matched {
     --item-idle-bg: var(--color-highlight-low);
     --item-hover-bg: var(--color-highlight-med);
     --item-selected-bg: var(--color-highlight-high);
   }
 
-  .waterfall-row--matched.table-row--selected,
-  .waterfall-row--highlighted.table-row--selected {
+  .waterfall-row--matched.table-row--selected {
     --item-hover-bg: var(--color-highlight-high);
   }
 

@@ -361,12 +361,12 @@
     width: var(--marker-glyph);
     height: var(--marker-glyph);
     fill: var(--marker-color);
-    color: var(--color-base-200);
+    color: var(--timeline-marker-cutout, var(--color-base-200));
   }
 
   .timeline-marker :global(.timeline-marker__plus) {
     @apply pointer-events-none absolute;
-    color: var(--color-base-200);
+    color: var(--timeline-marker-cutout, var(--color-base-200));
   }
 
   .activity-popover {

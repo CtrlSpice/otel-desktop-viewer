@@ -181,6 +181,7 @@
     onFocusFailedStep?: (target: EvalFocusFailedStepTarget | null) => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
     onExitCompare?: () => void
+    bare?: boolean
   }
 
   let {
@@ -215,6 +216,7 @@
     onFocusFailedStep,
     onStepErrorSelectionChange,
     onExitCompare,
+    bare = false,
   }: Props = $props()
 
   // Retain the last valid base run across outgoing branch teardown when the
@@ -1587,11 +1589,16 @@
   {/if}
 {/snippet}
 
-<div bind:this={hostEl} class="eval-compare-tree">
+<div
+  bind:this={hostEl}
+  class="eval-compare-tree"
+  class:eval-compare-tree--bare={bare}
+>
   {#snippet compareTitleActions()}
     <div class="eval-compare-tree__title-actions">
       {#if showBasePicker && onChangeBase}
         <OverviewCompareBasePicker
+          {bare}
           baseRunID={baseRun.id}
           options={resolvedBaseOptions}
           onSelectBase={onChangeBase}
@@ -1621,7 +1628,8 @@
   {/snippet}
 
   <PaneHeader
-    pill
+    {bare}
+    pill={!bare}
     mode="title"
     title={title ??
       (showBasePicker
@@ -1959,6 +1967,7 @@
     </div>
   {:else}
     <ResizableTable
+      {bare}
       columns={resizableColumns}
       storageKey="eval-compare-tree:widths:v18"
       caption="Evaluation run comparison"
@@ -2663,6 +2672,11 @@
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
   }
 
+  .eval-compare-tree--bare {
+    background-color: transparent;
+    --tree-hub-bg: transparent;
+  }
+
   .eval-compare-tree :global(.pane-header__top > .pane-header__title-action) {
     min-width: 0;
     flex: 0 1 auto;
@@ -2685,6 +2699,10 @@
       var(--color-highlight-low) 65%,
       transparent
     );
+  }
+
+  .eval-compare-tree--bare .eval-compare-tree__exit-pill {
+    background-color: transparent;
   }
 
   @media (hover: hover) {

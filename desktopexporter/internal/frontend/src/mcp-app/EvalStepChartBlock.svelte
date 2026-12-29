@@ -659,14 +659,14 @@
   {#if loadingFrames}
     <p class="mcp-eval-step-block__state">Loading eval step chart…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} />
+    <ErrorNotice surface="bare" message={decodeError} />
   {:else if !caseDetail || groups.length === 0}
     <p class="mcp-eval-step-block__state">No eval step data available.</p>
   {:else}
     <div class="mcp-eval-step-block__surface" bind:this={surfaceEl}>
       {#if showMetricTabs}
         <PaneHeader
-          pill
+          bare
           mode="title-tabs"
           title={headerTitle}
           ariaLabel="Eval step chart"
@@ -682,7 +682,7 @@
         />
       {:else}
         <PaneHeader
-          pill
+          bare
           mode="title"
           title={headerTitle}
           ariaLabel="Eval step chart"
@@ -698,6 +698,7 @@
           : undefined}
       >
         <EvalStepChart
+          bare
           model={chartModel}
           {groups}
           {activeGroupKey}

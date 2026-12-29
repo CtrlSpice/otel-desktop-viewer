@@ -147,11 +147,18 @@ const subscribe = createSubscriber(update => {
   }
 })
 
-function setPreference(mode: ThemeMode, season: Season, animate = true) {
+function setPreference(
+  mode: ThemeMode,
+  season: Season,
+  animate = true,
+  persist = true
+) {
   currentMode = mode
   currentSeason = season
   const resolved = currentResolvedTheme()
-  persistSelection(mode, season, resolved)
+  if (persist) {
+    persistSelection(mode, season, resolved)
+  }
   ensureSystemThemeListener()
   notifyListeners()
   if (animate && readDataTheme() !== resolved) {
@@ -162,8 +169,16 @@ function setPreference(mode: ThemeMode, season: Season, animate = true) {
 }
 
 /** Update theme mode (`system`, `light`, or `dark`) while keeping the season. */
-export function setThemeMode(mode: ThemeMode, options?: { animate?: boolean }) {
-  setPreference(mode, currentSeason, options?.animate ?? true)
+export function setThemeMode(
+  mode: ThemeMode,
+  options?: { animate?: boolean; persist?: boolean }
+) {
+  setPreference(
+    mode,
+    currentSeason,
+    options?.animate ?? true,
+    options?.persist ?? true
+  )
 }
 
 /** Update theme season while keeping the active mode (`system`, `light`, or `dark`). */

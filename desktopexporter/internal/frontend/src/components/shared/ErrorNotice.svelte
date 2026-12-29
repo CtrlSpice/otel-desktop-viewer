@@ -5,8 +5,8 @@
     message?: string
     detail?: string
     tone?: 'error' | 'warning'
-    /** `panel` (bg-base-200) on bg-base-100 panes; `inset` (bg-base-100) inside bg-base-200 containers. */
-    surface?: 'panel' | 'inset'
+    /** `panel` (bg-base-200) on bg-base-100 panes; `inset` (bg-base-100) inside bg-base-200 containers; `bare` renders transparently. */
+    surface?: 'panel' | 'inset' | 'bare'
     /** Default 'alert'; use 'status' for non-urgent informational warnings (e.g. partial preview). */
     role?: 'alert' | 'status'
     truncate?: boolean
@@ -118,6 +118,11 @@
   :where(.error-notice--inset) {
     @apply rounded-lg;
     background-color: var(--color-base-100);
+  }
+
+  :where(.error-notice--bare) {
+    background-color: transparent;
+    border-radius: 0;
   }
 
   .error-notice__dot--error {

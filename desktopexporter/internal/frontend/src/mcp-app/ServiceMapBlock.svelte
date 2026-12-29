@@ -80,6 +80,36 @@
   const markerID = $props.id()
   const markerPrimaryID = `${markerID}-primary`
   const markerErrorID = `${markerID}-error`
+  const edgeMaskID = `${markerID}-edge-mask`
+  const EDGE_MASK_MARGIN = 2000
+  const EDGE_MASK_PAD = 2
+
+  function computeEdgeMaskBounds(positions: ReadonlyMap<string, ServicePoint>) {
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const point of positions.values()) {
+      if (point.x < minX) minX = point.x
+      if (point.y < minY) minY = point.y
+      if (point.x > maxX) maxX = point.x
+      if (point.y > maxY) maxY = point.y
+    }
+    if (!Number.isFinite(minX)) {
+      return {
+        x: -EDGE_MASK_MARGIN,
+        y: -EDGE_MASK_MARGIN,
+        width: EDGE_MASK_MARGIN * 2,
+        height: EDGE_MASK_MARGIN * 2,
+      }
+    }
+    return {
+      x: minX - EDGE_MASK_MARGIN,
+      y: minY - EDGE_MASK_MARGIN,
+      width: maxX - minX + EDGE_MASK_MARGIN * 2,
+      height: maxY - minY + EDGE_MASK_MARGIN * 2,
+    }
+  }
 
   let chart = $state<ChartState>()
   let layoutController = $state<ServiceMapLayout>()
@@ -436,7 +466,7 @@
 {/snippet}
 
 <div class="mcp-service-map-block">
-  <PaneHeader pill mode="title" title={headerTitle} ariaLabel="Service map">
+  <PaneHeader bare mode="title" title={headerTitle} ariaLabel="Service map">
     {#snippet metaLeft()}
       <span class="mcp-service-map__meta">
         <span class="mcp-service-map__subtitle">
@@ -604,82 +634,121 @@
             orientation={activeOrientation}
           >
             {#snippet children({ positions, paths })}
-              {#each data.connections as edge (connectionIdentity(edge))}
-                {@const sourceID = serviceIdentity(edge.source)}
-                {@const targetID = serviceIdentity(edge.target)}
-                {@const edgeKey = connectionIdentity(edge)}
-                {@const chosen =
-                  selected?.kind === 'connection' &&
-                  connectionIdentity(selected.connection) === edgeKey}
-                {@const hasError = edge.errorSpanCount > 0}
-                {@const edgeFocused = focusedEdgeKey === edgeKey}
-                {@const spotlit =
-                  edgeFocused ||
-                  (spotlightIdentity !== null &&
-                    (sourceID === spotlightIdentity ||
-                      targetID === spotlightIdentity))}
-                {@const dimmed = hasSpotlight && !spotlit && !chosen}
-                {@const edgeColor = hasError
-                  ? 'var(--color-error)'
-                  : chosen || spotlit
-                    ? 'var(--color-primary)'
-                    : 'var(--color-muted)'}
-                {@const edgeMarker = hasError
-                  ? markerErrorID
-                  : chosen || spotlit
-                    ? markerPrimaryID
-                    : markerID}
-                {@const path = paths.get(edgeKey) ?? ''}
-                <g
-                  class="service-map__edge"
-                  class:service-map__edge--selected={chosen}
-                  class:service-map__edge--dimmed={dimmed}
-                  data-dimmed={dimmed ? 'true' : undefined}
-                  data-edge-error={hasError ? 'true' : undefined}
+              {@const maskBounds = computeEdgeMaskBounds(positions)}
+              <defs>
+                <mask
+                  id={edgeMaskID}
+                  maskUnits="userSpaceOnUse"
+                  x={maskBounds.x}
+                  y={maskBounds.y}
+                  width={maskBounds.width}
+                  height={maskBounds.height}
+                  style="mask-type: luminance"
+                  stroke="none"
                 >
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke={edgeColor}
-                    stroke-width={chosen || edgeFocused
-                      ? 2
-                      : hasError || spotlit
-                        ? 1.5
-                        : 1}
-                    marker-end={`url(#${edgeMarker})`}
+                  <rect
+                    x={maskBounds.x}
+                    y={maskBounds.y}
+                    width={maskBounds.width}
+                    height={maskBounds.height}
+                    fill="white"
+                    stroke="none"
                   />
-                  <path
-                    class="service-map__edge-target"
-                    d={path}
-                    fill="none"
-                    stroke="transparent"
-                    stroke-width="16"
-                    role="button"
-                    tabindex="0"
-                    aria-pressed={chosen}
-                    aria-label={`${displayServiceName(edge.source)} → ${displayServiceName(edge.target)}: ${edge.spanCount.toLocaleString()} spans in ${edge.traceCount.toLocaleString()} traces${hasError ? `, ${edge.errorSpanCount.toLocaleString()} error spans` : ''}`}
-                    onfocus={() => (focusedEdgeKey = edgeKey)}
-                    onblur={() => {
-                      if (focusedEdgeKey === edgeKey) focusedEdgeKey = null
-                    }}
-                    onclick={() => handleSelectConnection(edge)}
-                    onkeydown={event => {
-                      panKey(event)
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        handleSelectConnection(edge)
-                      }
-                    }}
+                  {#each connectedNodes as node (serviceIdentity(node))}
+                    {@const point = positions.get(serviceIdentity(node))}
+                    {#if point}
+                      <rect
+                        x={point.x - SERVICE_PILL_WIDTH / 2 - EDGE_MASK_PAD}
+                        y={point.y - SERVICE_PILL_HEIGHT / 2 - EDGE_MASK_PAD}
+                        width={SERVICE_PILL_WIDTH + EDGE_MASK_PAD * 2}
+                        height={SERVICE_PILL_HEIGHT + EDGE_MASK_PAD * 2}
+                        rx={SERVICE_PILL_HEIGHT / 2 + EDGE_MASK_PAD}
+                        ry={SERVICE_PILL_HEIGHT / 2 + EDGE_MASK_PAD}
+                        fill="black"
+                        stroke="none"
+                      />
+                    {/if}
+                  {/each}
+                </mask>
+              </defs>
+              <g class="service-map__edges" mask={`url(#${edgeMaskID})`}>
+                {#each data.connections as edge (connectionIdentity(edge))}
+                  {@const sourceID = serviceIdentity(edge.source)}
+                  {@const targetID = serviceIdentity(edge.target)}
+                  {@const edgeKey = connectionIdentity(edge)}
+                  {@const chosen =
+                    selected?.kind === 'connection' &&
+                    connectionIdentity(selected.connection) === edgeKey}
+                  {@const hasError = edge.errorSpanCount > 0}
+                  {@const edgeFocused = focusedEdgeKey === edgeKey}
+                  {@const spotlit =
+                    edgeFocused ||
+                    (spotlightIdentity !== null &&
+                      (sourceID === spotlightIdentity ||
+                        targetID === spotlightIdentity))}
+                  {@const dimmed = hasSpotlight && !spotlit && !chosen}
+                  {@const edgeColor = hasError
+                    ? 'var(--color-error)'
+                    : chosen || spotlit
+                      ? 'var(--color-primary)'
+                      : 'var(--color-muted)'}
+                  {@const edgeMarker = hasError
+                    ? markerErrorID
+                    : chosen || spotlit
+                      ? markerPrimaryID
+                      : markerID}
+                  {@const path = paths.get(edgeKey) ?? ''}
+                  <g
+                    class="service-map__edge"
+                    class:service-map__edge--selected={chosen}
+                    class:service-map__edge--dimmed={dimmed}
+                    data-dimmed={dimmed ? 'true' : undefined}
+                    data-edge-error={hasError ? 'true' : undefined}
                   >
-                    <title>
-                      {edge.spanCount.toLocaleString()} spans · {edge.traceCount.toLocaleString()}
-                      traces{hasError
-                        ? ` · ${edge.errorSpanCount.toLocaleString()} error spans`
-                        : ''}
-                    </title>
-                  </path>
-                </g>
-              {/each}
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={edgeColor}
+                      stroke-width={chosen || edgeFocused
+                        ? 2
+                        : hasError || spotlit
+                          ? 1.5
+                          : 1}
+                      marker-end={`url(#${edgeMarker})`}
+                    />
+                    <path
+                      class="service-map__edge-target"
+                      d={path}
+                      fill="none"
+                      stroke="transparent"
+                      stroke-width="16"
+                      role="button"
+                      tabindex="0"
+                      aria-pressed={chosen}
+                      aria-label={`${displayServiceName(edge.source)} → ${displayServiceName(edge.target)}: ${edge.spanCount.toLocaleString()} spans in ${edge.traceCount.toLocaleString()} traces${hasError ? `, ${edge.errorSpanCount.toLocaleString()} error spans` : ''}`}
+                      onfocus={() => (focusedEdgeKey = edgeKey)}
+                      onblur={() => {
+                        if (focusedEdgeKey === edgeKey) focusedEdgeKey = null
+                      }}
+                      onclick={() => handleSelectConnection(edge)}
+                      onkeydown={event => {
+                        panKey(event)
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          handleSelectConnection(edge)
+                        }
+                      }}
+                    >
+                      <title>
+                        {edge.spanCount.toLocaleString()} spans · {edge.traceCount.toLocaleString()}
+                        traces{hasError
+                          ? ` · ${edge.errorSpanCount.toLocaleString()} error spans`
+                          : ''}
+                      </title>
+                    </path>
+                  </g>
+                {/each}
+              </g>
 
               {#each connectedNodes as node (serviceIdentity(node))}
                 {@const identity = serviceIdentity(node)}
@@ -732,6 +801,7 @@
         : 'Selected connection details'}
     >
       <DetailBubble
+        bare
         label={selected.kind === 'service' ? 'Service' : 'Connection'}
         icon={detailBubbleIcon}
       >
@@ -1137,7 +1207,7 @@
   }
 
   .service-pill {
-    @apply flex h-full w-full cursor-pointer items-center gap-2 rounded-full bg-base-200 px-3 text-left font-sans text-sm font-normal text-base-content;
+    @apply flex h-full w-full cursor-pointer items-center gap-2 rounded-full bg-transparent px-3 text-left font-sans text-sm font-normal text-base-content;
     border: 1px solid var(--color-border);
     transition:
       background-color var(--motion-feedback-duration)
