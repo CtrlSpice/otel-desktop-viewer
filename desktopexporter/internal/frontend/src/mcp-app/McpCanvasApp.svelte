@@ -526,10 +526,7 @@
         data-block-kind={block.kind}
       >
         {#if block.status === 'error'}
-          <ErrorNotice
-            message={block.notice || block.summary}
-            class="px-4 py-3"
-          />
+          <ErrorNotice message={block.notice || block.summary} />
         {:else if block.status !== 'ok'}
           <p class="px-4 py-3 text-sm text-subtle" role="status">
             {block.notice || block.summary}
@@ -622,10 +619,10 @@
 
 <main class="mcp-canvas">
   {#if contextError}
-    <ErrorNotice message={contextError} class="px-4 py-3" />
+    <ErrorNotice message={contextError} />
   {/if}
   {#if toolError}
-    <ErrorNotice message={toolError} class="px-4 py-3" />
+    <ErrorNotice message={toolError} />
   {:else if loading && !illustration}
     <p class="mcp-canvas__empty">Loading telemetry illustration…</p>
   {:else if !illustration}

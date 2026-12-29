@@ -646,72 +646,87 @@
 {/snippet}
 
 {#snippet overview()}
+  {#snippet overviewNotice()}
+    {#if overviewRead.error}
+      <ErrorNotice
+        surface="inset"
+        message={overviewRead.error}
+        onRetry={() => {
+          const req = lastOverviewRequest
+          void loadOverview(
+            req?.startTime ?? null,
+            req?.endTime ?? null,
+            req?.query ?? null
+          )
+        }}
+      />
+    {/if}
+  {/snippet}
   <OverviewSection open={showOverview} ariaLabel="Logs overview">
-    <OverviewBubbleChart
-      items={overviewItems}
-      mode="categorical"
-      categories={LOG_SEVERITY_CATEGORIES}
-      height={210}
-      legendGroups={overviewLegendGroups}
-      startMs={overviewStartMs}
-      endMs={overviewEndMs}
-      ariaLabel="Logs severity overview"
-      emptyMessage={overviewEmptyMessage}
-      bind:hiddenGroupKeys={hiddenServiceIdentities}
-      bind:hoveredGroupKey={hoveredServiceIdentity}
-      onZoomRange={handleZoomRange}
-      bubbleLabel={formatLogBubbleLabel}
-    >
-      {#snippet controls()}
-        {#if overviewRead.error}
-          <ErrorNotice
-            size="xs"
-            message={overviewRead.error}
-            onRetry={() => {
-              const req = lastOverviewRequest
-              void loadOverview(
-                req?.startTime ?? null,
-                req?.endTime ?? null,
-                req?.query ?? null
-              )
-            }}
-          />
-        {/if}
-      {/snippet}
-      {#snippet tooltip(datum)}
-        {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
-        {@const bucket = datum.bucket}
-        <div class="logs-tooltip__header">
-          <span
-            class="logs-tooltip__dot"
-            style:background-color={datum.color}
-            aria-hidden="true"
-          ></span>
-          <span class="min-w-0 truncate">
-            {bucket.serviceName ||
-              'Unnamed service'}{#if bucket.serviceNamespace}<span
-                class="text-subtle"
-              >
-                · {bucket.serviceNamespace}
-              </span>{/if}
-          </span>
-        </div>
-        <div class="text-xs text-subtle tabular-nums">
-          {bucket.severityCategory} · {formatted.dateTime}
-          {formatted.timezone}
-        </div>
-        <div class="text-xs text-base-content tabular-nums">
-          {bucket.logCount.toLocaleString()}
-          {bucket.logCount === 1 ? 'log' : 'logs'}
-        </div>
-        {#if bucket.errorCount > 0}
-          <div class="text-xs text-error tabular-nums">
-            {bucket.errorCount.toLocaleString()}
-            {bucket.errorCount === 1 ? 'error' : 'errors'}
+    {#if overviewItems.length === 0 && overviewRead.error}
+      <ErrorNotice
+        message={overviewRead.error}
+        onRetry={() => {
+          const req = lastOverviewRequest
+          void loadOverview(
+            req?.startTime ?? null,
+            req?.endTime ?? null,
+            req?.query ?? null
+          )
+        }}
+      />
+    {:else}
+      <OverviewBubbleChart
+        items={overviewItems}
+        mode="categorical"
+        categories={LOG_SEVERITY_CATEGORIES}
+        height={210}
+        legendGroups={overviewLegendGroups}
+        startMs={overviewStartMs}
+        endMs={overviewEndMs}
+        ariaLabel="Logs severity overview"
+        emptyMessage={overviewEmptyMessage}
+        bind:hiddenGroupKeys={hiddenServiceIdentities}
+        bind:hoveredGroupKey={hoveredServiceIdentity}
+        onZoomRange={handleZoomRange}
+        bubbleLabel={formatLogBubbleLabel}
+        notice={overviewRead.error ? overviewNotice : undefined}
+      >
+        {#snippet tooltip(datum)}
+          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+          {@const bucket = datum.bucket}
+          <div class="logs-tooltip__header">
+            <span
+              class="logs-tooltip__dot"
+              style:background-color={datum.color}
+              aria-hidden="true"
+            ></span>
+            <span class="min-w-0 truncate">
+              {bucket.serviceName ||
+                'Unnamed service'}{#if bucket.serviceNamespace}<span
+                  class="text-subtle"
+                >
+                  · {bucket.serviceNamespace}
+                </span>{/if}
+            </span>
           </div>
-        {/if}
-      {/snippet}
-    </OverviewBubbleChart>
+          <div class="text-xs text-subtle tabular-nums">
+            {bucket.severityCategory} · {formatted.dateTime}
+            {formatted.timezone}
+          </div>
+          <div class="text-xs text-base-content tabular-nums">
+            {bucket.logCount.toLocaleString()}
+            {bucket.logCount === 1 ? 'log' : 'logs'}
+          </div>
+          {#if bucket.errorCount > 0}
+            <div class="text-xs text-error tabular-nums">
+              {bucket.errorCount.toLocaleString()}
+              {bucket.errorCount === 1 ? 'error' : 'errors'}
+            </div>
+          {/if}
+        {/snippet}
+      </OverviewBubbleChart>
+    {/if}
   </OverviewSection>
 {/snippet}
 
@@ -764,12 +779,12 @@
     {#if displayError}
       <ErrorNotice
         message={`Error: ${displayError}`}
-        class="m-[var(--layout-gap)]"
+        class="mt-[var(--layout-gap)] shrink-0"
       />
     {:else if importFailure}
       <ErrorNotice
         message={`Import issue in ${importFailure.fileName}.`}
-        class="m-[var(--layout-gap)]"
+        class="mt-[var(--layout-gap)] shrink-0"
       >
         {#snippet action()}
           <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>

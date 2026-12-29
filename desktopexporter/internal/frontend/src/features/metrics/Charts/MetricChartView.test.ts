@@ -73,18 +73,24 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
+    )
+    expect(alert).not.toHaveClass('error-notice--centered')
     expect(alert.querySelectorAll('pre')).toHaveLength(0)
     expect(alert.querySelectorAll('[role="img"]')).toHaveLength(0)
     expect(alert.querySelectorAll('strong')).toHaveLength(0)
     expect(alert).toHaveTextContent(
-      'Cannot chart metric with aggregationTemporality 0 (Unspecified)'
+      'Cannot chart aggregationTemporality 0 (Unspecified)'
     )
     expect(alert).toHaveTextContent(
-      'OpenTelemetry forbids AGGREGATION_TEMPORALITY_UNSPECIFIED because datapoints cannot be interpreted as delta intervals or cumulative totals.'
+      'Datapoints require 1 (Delta) or 2 (Cumulative) temporality.'
     )
 
     const link = screen.getByRole('link', {
-      name: 'OpenTelemetry metrics specification',
+      name: 'OpenTelemetry specification',
     })
     expect(link).toHaveAttribute(
       'href',
@@ -106,14 +112,20 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
+    )
+    expect(alert).not.toHaveClass('error-notice--centered')
     expect(alert).toHaveTextContent(
-      'Cannot chart metric with aggregationTemporality 99 (Unknown)'
+      'Cannot chart aggregationTemporality 99 (Unknown)'
     )
     expect(alert).not.toHaveTextContent('99 (Unknown (99))')
     expect(alert).toHaveTextContent(
-      'Charting requires 1 (Delta) or 2 (Cumulative) aggregation temporality.'
+      'Datapoints require 1 (Delta) or 2 (Cumulative) temporality.'
     )
-    expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(alert).not.toHaveTextContent('Unspecified')
     expect(screen.queryByRole('link')).not.toBeInTheDocument()
   })
 
@@ -129,11 +141,16 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveTextContent(
-      'Cannot chart metric with aggregationTemporality -1 (Unknown)'
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
     )
-    expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
-    expect(alert).not.toHaveTextContent('forbids')
+    expect(alert).not.toHaveClass('error-notice--centered')
+    expect(alert).toHaveTextContent(
+      'Cannot chart aggregationTemporality -1 (Unknown)'
+    )
+    expect(alert).not.toHaveTextContent('Unspecified')
     expect(screen.queryByRole('link')).not.toBeInTheDocument()
   })
 
@@ -149,14 +166,20 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
+    )
+    expect(alert).not.toHaveClass('error-notice--centered')
     expect(alert).toHaveTextContent(
-      'Cannot chart metric with missing aggregationTemporality'
+      'Cannot chart missing aggregationTemporality'
     )
     expect(alert).not.toHaveTextContent('(Unknown)')
-    expect(alert).not.toHaveTextContent('AGGREGATION_TEMPORALITY_UNSPECIFIED')
+    expect(alert).not.toHaveTextContent('Unspecified')
     expect(screen.queryByRole('link')).not.toBeInTheDocument()
     expect(alert).toHaveTextContent(
-      'Charting requires 1 (Delta) or 2 (Cumulative) aggregation temporality.'
+      'Datapoints require 1 (Delta) or 2 (Cumulative) temporality.'
     )
   })
 
@@ -171,11 +194,15 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveTextContent(
-      'Histogram bounds disagree across datapoints in this window.'
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
     )
+    expect(alert).not.toHaveClass('error-notice--centered')
+    expect(alert).toHaveTextContent('Histogram bounds disagree')
     expect(alert).toHaveTextContent(
-      'The backend cannot merge mismatched bucket boundaries.'
+      'Buckets in this window use incompatible boundaries.'
     )
     expect(alert.textContent).not.toContain('—')
     expect(alert.querySelectorAll('pre')).toHaveLength(0)
@@ -201,11 +228,15 @@ describe('MetricChartView error notices', () => {
     await tick()
 
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveTextContent(
-      'Histogram bounds disagree across datapoints in this window.'
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
     )
+    expect(alert).not.toHaveClass('error-notice--centered')
+    expect(alert).toHaveTextContent('Histogram bounds disagree')
     expect(alert).toHaveTextContent(
-      'The backend cannot merge mismatched bucket boundaries.'
+      'Buckets in this window use incompatible boundaries.'
     )
     expect(alert.textContent).not.toContain('—')
   })
@@ -251,8 +282,14 @@ describe('MetricChartView error notices', () => {
     })
 
     const alert = screen.getByRole('alert')
+    expect(alert).toHaveClass(
+      'error-notice',
+      'error-notice--error',
+      'error-notice--panel'
+    )
+    expect(alert).not.toHaveClass('error-notice--centered')
     expect(alert).toHaveTextContent(
-      'Cannot chart metric with aggregationTemporality 0 (Unspecified)'
+      'Cannot chart aggregationTemporality 0 (Unspecified)'
     )
   })
 })

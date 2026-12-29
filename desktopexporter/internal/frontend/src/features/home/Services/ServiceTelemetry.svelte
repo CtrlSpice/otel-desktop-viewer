@@ -292,7 +292,10 @@
         label={`Loading matching ${active?.signal ?? 'telemetry'}…`}
         requestKey={`${requestKey}:${active?.signal ?? ''}`}
       />
-      {#if active?.read.error}<ErrorNotice message={active.read.error} />{/if}
+      {#if active?.read.error}<ErrorNotice
+          message={active.read.error}
+          class="mt-2 mb-2 shrink-0"
+        />{/if}
       {#if active}
         {#each page as card (cardID(card))}
           {#if card.signal === 'traces'}

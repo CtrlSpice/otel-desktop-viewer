@@ -392,7 +392,7 @@
   {#if loadingFrames}
     <p class="mcp-metric-block__state">Loading metric chart…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} class="px-4 py-6" />
+    <ErrorNotice message={decodeError} />
   {:else if metric}
     {@const histogramChartTabs = histogramViewTabs().map(tab => ({
       ...tab,

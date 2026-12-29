@@ -312,7 +312,7 @@
         requestedURL = ''
         retry++
       }}
-      class="p-3"
+      class="mt-2"
     />
   {:else if loading}<LoadingStatus
       pending
@@ -332,11 +332,15 @@
       </button>
     </div>{/if}
   {#if formatted}
-    {#if partial}<p class="raw-inspector__notice" role="status">
-        Partial preview: first 2 MiB only. Search applies only to this preview.
-        The JSON may end mid-value. Download contains the complete selected
-        scope.
-      </p>{/if}
+    {#if partial}
+      <ErrorNotice
+        tone="warning"
+        role="status"
+        message="Partial preview (first 2 MiB)"
+        detail="Search applies to this preview only. Download for complete OTLP JSON."
+        class="mt-2"
+      />
+    {/if}
     <JsonEditor raw label="Raw OTLP JSON" text={formatted} bind:this={editor} />
   {/if}
 </section>
@@ -353,8 +357,5 @@
     @apply rounded-full;
     width: var(--header-control-height, 2rem);
     padding-inline: 0;
-  }
-  .raw-inspector__notice {
-    @apply m-2 rounded-lg bg-warning/10 p-3 text-sm text-base-content;
   }
 </style>

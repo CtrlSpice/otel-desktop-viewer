@@ -45,7 +45,7 @@
   >
     {#snippet main()}<ErrorNotice
         message="Could not load Evals. Reload the page to try again."
-        class="p-6"
+        class="mt-[var(--layout-gap)] shrink-0"
       />{/snippet}
     {#snippet detail()}<EvalDetailPlaceholder />{/snippet}
   </PageLayout>

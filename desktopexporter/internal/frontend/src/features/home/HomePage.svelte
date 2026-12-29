@@ -562,6 +562,16 @@
   </IconButton>
 {/snippet}
 
+{#snippet overviewNotice()}
+  {#if overviewRead.error}
+    <ErrorNotice
+      surface="inset"
+      message={overviewRead.error}
+      onRetry={() => void loadOverview(range, queries)}
+    />
+  {/if}
+{/snippet}
+
 {#snippet overview()}
   <OverviewSection open={storeEmpty || overviewOpen} ariaLabel="Home overview">
     {#if storeEmpty}
@@ -590,6 +600,7 @@
         onHoverGroupChange={key => setHoveredService(key, key ? 'chart' : null)}
         onZoomRange={handleZoomRange}
         onBubbleClick={handleBubbleClick}
+        notice={overviewRead.error ? overviewNotice : undefined}
       >
         {#snippet leading()}
           <div class="home-brand">
@@ -608,15 +619,6 @@
               </div>
             {/if}
           </div>
-        {/snippet}
-        {#snippet controls()}
-          {#if overviewRead.error}
-            <ErrorNotice
-              size="xs"
-              message={overviewRead.error}
-              onRetry={() => void loadOverview(range, queries)}
-            />
-          {/if}
         {/snippet}
         {#snippet tooltip(datum)}
           {@const formatted = formatDateTimeMs(datum.timeMs, time.tz)}
@@ -717,7 +719,7 @@
       {#if error || pageError}
         <ErrorNotice
           message={[error, pageError].filter(Boolean).join(' · ')}
-          class="px-3"
+          class="mt-[var(--layout-gap)] shrink-0"
         />
       {/if}
       <div class="home-services__list">
@@ -821,7 +823,7 @@
     />
     {#if statsError}<ErrorNotice
         message={`${statsError}${stats ? ' · Showing the last successful reading.' : ''}`}
-        class="px-3"
+        class="mt-[var(--layout-gap)] shrink-0"
       />{/if}
     <IngestionIssues
       {rejections}

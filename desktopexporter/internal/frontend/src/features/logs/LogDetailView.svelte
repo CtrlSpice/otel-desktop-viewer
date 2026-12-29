@@ -127,7 +127,10 @@
 
 {#snippet logSection()}
   <DetailBubble label="Log" icon={logIcon} action={logActions} contained>
-    {#if error}<ErrorNotice message={`Error: ${error}`} class="p-3" />{/if}
+    {#if error}<ErrorNotice
+        message={`Error: ${error}`}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />{/if}
     {#if log}
       {#if actionLog?.traceId}
         <div class="log-detail-panel__trace">

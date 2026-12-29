@@ -316,7 +316,7 @@
       message={sortError}
       onRetry={() => sortRetry++}
       retryLabel="Retry sort"
-      class="px-3 py-2"
+      class="mt-[var(--layout-gap)] shrink-0"
     />
   {/if}
   <ResizableTable
@@ -530,7 +530,7 @@
                   message={attributeErrors.get(ts.key) ?? ''}
                   onRetry={() => loadAttributes(ts.key)}
                   retryLabel="Retry attributes"
-                  class="px-3 py-2"
+                  class="my-2"
                 />
               {/if}
               {#if receivedAttributes.has(ts.key) || series?.attributesComplete !== false}

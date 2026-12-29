@@ -218,6 +218,7 @@
       <ErrorNotice
         message={failure.error}
         onRetry={() => load(failure.reading, failure.kind)}
+        class="mb-2"
       />
     {/each}
     {#each spans as span (`${span.traceId}:${span.spanId}`)}

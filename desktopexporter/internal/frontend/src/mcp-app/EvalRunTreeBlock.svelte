@@ -1139,10 +1139,10 @@
   {#if loadingFrames}
     <p class="mcp-eval-tree-block__state">Loading eval runs…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} class="px-4 py-6" />
+    <ErrorNotice message={decodeError} />
   {:else if baseRun}
     {#if inspectError}
-      <ErrorNotice size="xs" message={inspectError} class="px-4 py-1" />
+      <ErrorNotice message={inspectError} />
     {/if}
     <div class="mcp-eval-tree-block__tree" use:observeTreeRowInteraction>
       {#if isCompareMode}

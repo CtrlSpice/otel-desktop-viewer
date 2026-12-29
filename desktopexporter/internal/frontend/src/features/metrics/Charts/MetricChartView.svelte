@@ -104,80 +104,102 @@
   }
 </script>
 
+{#snippet unspecifiedTemporalityNotice()}
+  <ErrorNotice>
+    Cannot chart aggregationTemporality <span class="whitespace-nowrap">
+      0 (Unspecified)
+    </span>
+    {#snippet detailContent()}
+      Datapoints require <span class="whitespace-nowrap">1 (Delta)</span> or
+      <span class="whitespace-nowrap">2 (Cumulative)</span> temporality.
+    {/snippet}
+    {#snippet action()}
+      <a href={SPEC_URL} target="_blank" rel="noreferrer noopener">
+        OpenTelemetry specification
+      </a>
+    {/snippet}
+  </ErrorNotice>
+{/snippet}
+
 {#snippet bucketSeriesErrorMessage(err: BucketSeriesError)}
   {#if err.kind === 'unspecified'}
-    <ErrorNotice
-      layout="centered"
-      message="Aggregation temporality is Unspecified."
-      detail="The backend cannot safely combine these datapoints."
-    />
+    {@render unspecifiedTemporalityNotice()}
   {:else if err.kind === 'boundsMismatch'}
     <ErrorNotice
-      layout="centered"
-      message="Histogram bounds disagree across datapoints in this window."
-      detail="The backend cannot merge mismatched bucket boundaries."
+      message="Histogram bounds disagree"
+      detail="Buckets in this window use incompatible boundaries."
     />
   {:else}
-    <ErrorNotice layout="centered" message={err.message} />
+    <ErrorNotice message={err.message} />
   {/if}
 {/snippet}
 
 {#snippet histogramChartSlot()}
-  <div class="metric-chart-view metric-chart-view--fill">
-    <HistogramCountLegend />
-    <div
-      class="metric-chart-view__plot-host"
-      bind:clientHeight={plotHostHeight}
-    >
-      {#if ctx.activeHistogramTab === 'heatmap'}
-        {#if ctx.bucketSeriesError}
-          {@render bucketSeriesErrorMessage(ctx.bucketSeriesError)}
-        {:else if (pending || error) && !ctx.heatmapBucketSeries?.length}
-          <div class="metric-chart-view__placeholder"></div>
-        {:else if ctx.heatmapBucketSeries === null}
-          <div class="metric-chart-view__placeholder">No histogram data</div>
-        {:else if ctx.heatmapBucketSeries.length === 0 || ctx.heatmapBucketSeries.every(point => point.totals.count === 0)}
-          <MetricChartEmpty
-            height={plotHeight}
-            message={histogramEmptyMessage(ctx.heatmapBucketSeries.length > 0)}
-          />
-        {:else}
-          <HistogramHeatmap
-            points={ctx.heatmapBucketSeries}
-            height={plotHeight}
-            unit={(aggregateMetric ?? ctx.metric)!.unit}
-            timeRange={ctx.chartDataTimeRange ?? null}
-            plotPaddingBottom={chartPadding.bottom}
-            onSelect={ctx.onHeatmapSelect}
-            onClearSelection={ctx.clearChartSelection}
-            selectedTimestamp={ctx.heatmapColumnStartNs}
-            {alwaysEmphasizeQuantiles}
-          />
-        {/if}
-      {:else if ctx.activeHistogramTab === 'histogram'}
-        {#if ctx.histogramChartError}
-          {@render bucketSeriesErrorMessage(ctx.histogramChartError)}
-        {:else if (pending || error) && !ctx.histogramChartDatapoint}
-          <div class="metric-chart-view__placeholder"></div>
-        {:else if !ctx.histogramChartDatapoint || ctx.histogramChartDatapoint.count === 0}
-          <MetricChartEmpty
-            height={plotHeight}
-            message={histogramEmptyMessage(
-              Boolean(ctx.histogramChartDatapoint)
-            )}
-          />
-        {:else}
-          <HistogramChart
-            datapoint={ctx.histogramChartDatapoint}
-            unit={(aggregateSummaryMetric ?? ctx.metric)!.unit}
-            height={plotHeight}
-            onClearSelection={ctx.clearChartSelection}
-            {alwaysEmphasizeQuantiles}
-          />
-        {/if}
-      {/if}
+  {@const activeBucketError =
+    ctx.activeHistogramTab === 'heatmap'
+      ? ctx.bucketSeriesError
+      : ctx.activeHistogramTab === 'histogram'
+        ? ctx.histogramChartError
+        : null}
+  {#if activeBucketError}
+    <div class="metric-chart-view__notice-slot">
+      {@render bucketSeriesErrorMessage(activeBucketError)}
     </div>
-  </div>
+  {:else}
+    <div class="metric-chart-view metric-chart-view--fill">
+      <HistogramCountLegend />
+      <div
+        class="metric-chart-view__plot-host"
+        bind:clientHeight={plotHostHeight}
+      >
+        {#if ctx.activeHistogramTab === 'heatmap'}
+          {#if (pending || error) && !ctx.heatmapBucketSeries?.length}
+            <div class="metric-chart-view__placeholder"></div>
+          {:else if ctx.heatmapBucketSeries === null}
+            <div class="metric-chart-view__placeholder">No histogram data</div>
+          {:else if ctx.heatmapBucketSeries.length === 0 || ctx.heatmapBucketSeries.every(point => point.totals.count === 0)}
+            <MetricChartEmpty
+              height={plotHeight}
+              message={histogramEmptyMessage(
+                ctx.heatmapBucketSeries.length > 0
+              )}
+            />
+          {:else}
+            <HistogramHeatmap
+              points={ctx.heatmapBucketSeries}
+              height={plotHeight}
+              unit={(aggregateMetric ?? ctx.metric)!.unit}
+              timeRange={ctx.chartDataTimeRange ?? null}
+              plotPaddingBottom={chartPadding.bottom}
+              onSelect={ctx.onHeatmapSelect}
+              onClearSelection={ctx.clearChartSelection}
+              selectedTimestamp={ctx.heatmapColumnStartNs}
+              {alwaysEmphasizeQuantiles}
+            />
+          {/if}
+        {:else if ctx.activeHistogramTab === 'histogram'}
+          {#if (pending || error) && !ctx.histogramChartDatapoint}
+            <div class="metric-chart-view__placeholder"></div>
+          {:else if !ctx.histogramChartDatapoint || ctx.histogramChartDatapoint.count === 0}
+            <MetricChartEmpty
+              height={plotHeight}
+              message={histogramEmptyMessage(
+                Boolean(ctx.histogramChartDatapoint)
+              )}
+            />
+          {:else}
+            <HistogramChart
+              datapoint={ctx.histogramChartDatapoint}
+              unit={(aggregateSummaryMetric ?? ctx.metric)!.unit}
+              height={plotHeight}
+              onClearSelection={ctx.clearChartSelection}
+              {alwaysEmphasizeQuantiles}
+            />
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet timeSeriesChartSlot()}
@@ -228,50 +250,34 @@
     class="block p-3 text-subtle"
   />
 {/key}
-{#if error}<ErrorNotice message={error} class="p-3" />{/if}
+{#if error}<ErrorNotice
+    message={error}
+    class="mt-[var(--layout-gap)] shrink-0"
+  />{/if}
 {#if !ctx.metric}
   <div class="metric-chart-view metric-chart-view--empty">
     <p class="text-base-content/40 text-sm">Select a metric to view details</p>
   </div>
 {:else if chartUnsafeTemporality}
   <!-- ErrorNotice replaces the chart surface while any sibling detail view renders independently. -->
-  <div class="metric-chart-view--fill">
+  <div class="metric-chart-view__notice-slot">
     {#if unsafeTemporalityCode === 0}
-      <ErrorNotice
-        layout="centered"
-        detail="OpenTelemetry forbids AGGREGATION_TEMPORALITY_UNSPECIFIED because datapoints cannot be interpreted as delta intervals or cumulative totals."
-      >
-        Cannot chart metric with aggregationTemporality <span
-          class="whitespace-nowrap"
-        >
-          0 (Unspecified)
-        </span>
-        {#snippet action()}
-          <a href={SPEC_URL} target="_blank" rel="noreferrer noopener">
-            OpenTelemetry metrics specification
-          </a>
-        {/snippet}
-      </ErrorNotice>
+      {@render unspecifiedTemporalityNotice()}
     {:else if unsafeTemporalityCode === null}
-      <ErrorNotice
-        layout="centered"
-        message="Cannot chart metric with missing aggregationTemporality"
-      >
+      <ErrorNotice message="Cannot chart missing aggregationTemporality">
         {#snippet detailContent()}
-          Charting requires <span class="whitespace-nowrap">1 (Delta)</span> or
-          <span class="whitespace-nowrap">2 (Cumulative)</span> aggregation temporality.
+          Datapoints require <span class="whitespace-nowrap">1 (Delta)</span> or
+          <span class="whitespace-nowrap">2 (Cumulative)</span> temporality.
         {/snippet}
       </ErrorNotice>
     {:else}
-      <ErrorNotice layout="centered">
-        Cannot chart metric with aggregationTemporality <span
-          class="whitespace-nowrap"
-        >
+      <ErrorNotice>
+        Cannot chart aggregationTemporality <span class="whitespace-nowrap">
           {unsafeTemporalityCode} (Unknown)
         </span>
         {#snippet detailContent()}
-          Charting requires <span class="whitespace-nowrap">1 (Delta)</span> or
-          <span class="whitespace-nowrap">2 (Cumulative)</span> aggregation temporality.
+          Datapoints require <span class="whitespace-nowrap">1 (Delta)</span> or
+          <span class="whitespace-nowrap">2 (Cumulative)</span> temporality.
         {/snippet}
       </ErrorNotice>
     {/if}
@@ -315,6 +321,10 @@
 
   .metric-chart-view--empty {
     @apply flex h-full items-center justify-center;
+  }
+
+  .metric-chart-view__notice-slot {
+    @apply mt-[var(--layout-gap)] flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto;
   }
 
   .metric-chart-view__plot-host {

@@ -1340,61 +1340,68 @@
 
 {#snippet overview()}
   {#if showOverview}
+    {#snippet overviewNotice()}
+      {#if overviewRead.error}
+        <ErrorNotice
+          surface="inset"
+          message={overviewRead.error}
+          onRetry={() => void loadOverview(overviewRange, submittedPredicate)}
+        />
+      {/if}
+    {/snippet}
     <OverviewSection open={overviewOpen} ariaLabel="Metrics overview">
-      <OverviewBubbleChart
-        items={overviewItems}
-        mode="beeswarm"
-        legendGroups={overviewLegendGroups}
-        startMs={overviewStartMs}
-        endMs={overviewEndMs}
-        ariaLabel="Metrics activity over time"
-        emptyMessage={hasActiveMetricQuery
-          ? 'No metrics match this search and time range.'
-          : 'No metrics in this time range.'}
-        bubbleLabel={formatMetricBubbleLabel}
-        bind:hiddenGroupKeys={hiddenServiceIdentities}
-        bind:hoveredGroupKey={hoveredServiceIdentity}
-        onZoomRange={handleOverviewZoomRange}
-      >
-        {#snippet controls()}
-          {#if overviewRead.error}
-            <ErrorNotice
-              size="xs"
-              message={overviewRead.error}
-              onRetry={() =>
-                void loadOverview(overviewRange, submittedPredicate)}
-            />
-          {/if}
-        {/snippet}
-        {#snippet tooltip(datum)}
-          {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
-          {@const bucket = datum.bucket}
-          <div class="metrics-overview-tooltip__header">
-            <span
-              class="metrics-overview-tooltip__dot"
-              style:background-color={datum.color}
-              aria-hidden="true"
-            ></span>
-            <span class="min-w-0 truncate">
-              {bucket.serviceName ||
-                'Unnamed service'}{#if bucket.serviceNamespace}<span
-                  class="text-subtle"
-                >
-                  · {bucket.serviceNamespace}
-                </span>{/if}
-            </span>
-          </div>
-          <div class="text-xs text-subtle tabular-nums">
-            {formatted.dateTime}
-            {formatted.timezone}
-          </div>
-          <div class="text-xs text-base-content tabular-nums">
-            {bucket.metricCount.toLocaleString()}
-            {bucket.metricCount === 1 ? 'metric' : 'metrics'} · {bucket.datapointCount.toLocaleString()}
-            {bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'}
-          </div>
-        {/snippet}
-      </OverviewBubbleChart>
+      {#if overviewItems.length === 0 && overviewRead.error}
+        <ErrorNotice
+          message={overviewRead.error}
+          onRetry={() => void loadOverview(overviewRange, submittedPredicate)}
+        />
+      {:else}
+        <OverviewBubbleChart
+          items={overviewItems}
+          mode="beeswarm"
+          legendGroups={overviewLegendGroups}
+          startMs={overviewStartMs}
+          endMs={overviewEndMs}
+          ariaLabel="Metrics activity over time"
+          emptyMessage={hasActiveMetricQuery
+            ? 'No metrics match this search and time range.'
+            : 'No metrics in this time range.'}
+          bubbleLabel={formatMetricBubbleLabel}
+          bind:hiddenGroupKeys={hiddenServiceIdentities}
+          bind:hoveredGroupKey={hoveredServiceIdentity}
+          onZoomRange={handleOverviewZoomRange}
+          notice={overviewRead.error ? overviewNotice : undefined}
+        >
+          {#snippet tooltip(datum)}
+            {@const formatted = formatDateTimeMs(datum.timeMs, timeContext.tz)}
+            {@const bucket = datum.bucket}
+            <div class="metrics-overview-tooltip__header">
+              <span
+                class="metrics-overview-tooltip__dot"
+                style:background-color={datum.color}
+                aria-hidden="true"
+              ></span>
+              <span class="min-w-0 truncate">
+                {bucket.serviceName ||
+                  'Unnamed service'}{#if bucket.serviceNamespace}<span
+                    class="text-subtle"
+                  >
+                    · {bucket.serviceNamespace}
+                  </span>{/if}
+              </span>
+            </div>
+            <div class="text-xs text-subtle tabular-nums">
+              {formatted.dateTime}
+              {formatted.timezone}
+            </div>
+            <div class="text-xs text-base-content tabular-nums">
+              {bucket.metricCount.toLocaleString()}
+              {bucket.metricCount === 1 ? 'metric' : 'metrics'} · {bucket.datapointCount.toLocaleString()}
+              {bucket.datapointCount === 1 ? 'datapoint' : 'datapoints'}
+            </div>
+          {/snippet}
+        </OverviewBubbleChart>
+      {/if}
     </OverviewSection>
   {/if}
 {/snippet}
@@ -1574,24 +1581,27 @@
       {/if}
     {/if}
     {#if detailError}
-      <ErrorNotice message={detailError} class="m-[var(--layout-gap)]" />
+      <ErrorNotice
+        message={detailError}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {/if}
     {#if summaryError}
       <ErrorNotice
         message={summaryError}
         onRetry={() => summaryRetry++}
-        class="m-[var(--layout-gap)]"
+        class="mt-[var(--layout-gap)] shrink-0"
       />
     {/if}
     {#if displayError}
       <ErrorNotice
         message={`Error: ${displayError}`}
-        class="m-[var(--layout-gap)]"
+        class="mt-[var(--layout-gap)] shrink-0"
       />
     {:else if importFailure}
       <ErrorNotice
         message={`Import issue in ${importFailure.fileName}.`}
-        class="m-[var(--layout-gap)]"
+        class="mt-[var(--layout-gap)] shrink-0"
       >
         {#snippet action()}
           <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
@@ -1625,7 +1635,7 @@
         />
         {#if chartSeriesError}<ErrorNotice
             message={chartSeriesError}
-            class="p-3"
+            class="mt-[var(--layout-gap)] shrink-0"
           />{/if}
         {#if selectedMetric || !page.selectedID}<MetricChartView
             {aggregateLoading}

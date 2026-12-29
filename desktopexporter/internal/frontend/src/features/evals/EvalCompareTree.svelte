@@ -1744,11 +1744,11 @@
 
           {#if stepErrorFacetsError}
             <ErrorNotice
-              size="xs"
+              surface="inset"
               truncate
               message="Could not load step error filters."
               onRetry={onRetryStepErrorFacets}
-              class="justify-between px-2 py-1"
+              class="mb-2"
             />
           {/if}
 
@@ -1912,17 +1912,14 @@
   </PaneHeader>
 
   {#if compareErrors.length > 0}
-    <div class="eval-compare-tree__errors" role="alert">
+    <div class="mt-[var(--layout-gap)] flex shrink-0 flex-col gap-2">
       {#each compareErrors as err (err.runID)}
-        <div class="eval-compare-tree__error-row">
-          <span class="min-w-0 truncate text-error">
-            {err.label}: {err.error}
-          </span>
-          <div class="flex shrink-0 items-center gap-1">
+        <ErrorNotice truncate message={`${err.label}: ${err.error}`}>
+          {#snippet action()}
             {#if onRetryCompareRun}
               <button
                 type="button"
-                class="btn btn-ghost btn-xs font-normal"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
                 aria-label={`Retry ${err.label}`}
                 onclick={() => onRetryCompareRun(err.runID)}
               >
@@ -1932,15 +1929,15 @@
             {#if onRemoveCompareRun}
               <button
                 type="button"
-                class="btn btn-ghost btn-xs font-normal"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
                 aria-label={`Uncheck ${err.label}`}
                 onclick={() => onRemoveCompareRun(err.runID)}
               >
                 Uncheck
               </button>
             {/if}
-          </div>
-        </div>
+          {/snippet}
+        </ErrorNotice>
       {/each}
     </div>
   {/if}
@@ -2737,14 +2734,6 @@
 
   .eval-compare-tree__empty {
     @apply flex flex-1 items-center justify-center p-6 text-center;
-  }
-
-  .eval-compare-tree__errors {
-    @apply flex flex-col gap-1 px-4 py-2 text-xs;
-  }
-
-  .eval-compare-tree__error-row {
-    @apply flex min-w-0 items-center justify-between gap-2;
   }
 
   .eval-compare-tree__tree-cell {

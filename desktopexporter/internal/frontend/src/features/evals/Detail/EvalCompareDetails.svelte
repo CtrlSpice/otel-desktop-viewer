@@ -1245,7 +1245,11 @@
       ariaLabel="Evaluation comparison details"
     />
     {#if error}
-      <ErrorNotice message={error} {onRetry} class="justify-between p-4" />
+      <ErrorNotice
+        message={error}
+        {onRetry}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {:else}
       <p class="eval-compare-details__empty">
         Select a test case to compare run details
@@ -1962,11 +1966,10 @@
       >
         {#if error}
           <ErrorNotice
-            size="xs"
             truncate
             message={error}
             {onRetry}
-            class="justify-between px-4 pt-2"
+            class="mt-[var(--layout-gap)] shrink-0"
           />
         {/if}
 

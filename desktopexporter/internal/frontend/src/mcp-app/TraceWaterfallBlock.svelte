@@ -231,7 +231,7 @@
   {#if loadingFrames}
     <p class="mcp-waterfall-block__state">Loading trace waterfall…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} class="px-4 py-6" />
+    <ErrorNotice message={decodeError} />
   {:else if waterfall}
     <div class="mcp-waterfall-block__canvas" style:height="{canvasHeightPx}px">
       <WaterfallView

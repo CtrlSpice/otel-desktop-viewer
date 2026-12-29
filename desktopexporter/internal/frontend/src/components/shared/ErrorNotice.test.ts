@@ -11,7 +11,7 @@ function textSnippet(html: string) {
 }
 
 describe('ErrorNotice', () => {
-  it('renders an inline alert without bold text, ASCII art, or DaisyUI alert chrome', () => {
+  it('renders a unified panel error card by default without alert chrome, ASCII art, or bold text', () => {
     render(ErrorNotice, {
       props: { message: 'Could not load records.' },
     })
@@ -19,9 +19,8 @@ describe('ErrorNotice', () => {
     const alert = screen.getByRole('alert')
     expect(alert).toHaveClass(
       'error-notice',
-      'error-notice--inline',
-      'text-sm',
-      'flex-wrap'
+      'error-notice--error',
+      'error-notice--panel'
     )
     expect(
       [...alert.classList].some(
@@ -31,50 +30,78 @@ describe('ErrorNotice', () => {
     expect(alert.querySelectorAll('pre')).toHaveLength(0)
     expect(alert.querySelectorAll('[role="img"]')).toHaveLength(0)
     expect(alert.querySelectorAll('strong')).toHaveLength(0)
-    expect(alert).toHaveTextContent('Could not load records.')
+
+    const dot = alert.querySelector('.error-notice__dot')
+    expect(dot).toHaveClass('error-notice__dot--error')
+    expect(dot).toHaveAttribute('aria-hidden', 'true')
+
+    const title = screen.getByText('Could not load records.')
+    expect(title.tagName).toBe('P')
+    expect(title).toHaveClass('error-notice__title', 'break-words')
+
+    const badge = alert.querySelector('.error-notice__badge')
+    expect(badge).toHaveTextContent('[error]')
+    expect(badge).toHaveAttribute('aria-hidden', 'true')
   })
 
-  it('keeps message and retry button as direct siblings in inline mode without detail', async () => {
+  it('supports warning tone, inset surface, and status role', () => {
+    render(ErrorNotice, {
+      props: {
+        message: 'Partial preview (first 2 MiB)',
+        tone: 'warning',
+        surface: 'inset',
+        role: 'status',
+      },
+    })
+
+    const notice = screen.getByRole('status')
+    expect(notice).toHaveClass(
+      'error-notice',
+      'error-notice--warning',
+      'error-notice--inset'
+    )
+
+    const dot = notice.querySelector('.error-notice__dot')
+    expect(dot).toHaveClass('error-notice__dot--warning')
+    expect(dot).not.toHaveClass('error-notice__dot--error')
+
+    const badge = notice.querySelector('.error-notice__badge')
+    expect(badge).toHaveTextContent('[warning]')
+    expect(badge).toHaveAttribute('aria-hidden', 'true')
+  })
+
+  it('renders single-line onRetry inside trailing alongside the badge when no detail is present', async () => {
     const onRetry = vi.fn()
     render(ErrorNotice, {
       props: {
         message: 'Could not load overview.',
-        onRetry,
-      },
-    })
-
-    const alert = screen.getByRole('alert')
-    const messageEl = screen.getByText('Could not load overview.')
-    expect(messageEl.parentElement).toBe(alert)
-
-    const retry = within(messageEl.parentElement!).getByRole('button', {
-      name: 'Retry',
-    })
-    expect(retry).toHaveAttribute('type', 'button')
-    await fireEvent.click(retry)
-    expect(onRetry).toHaveBeenCalledTimes(1)
-  })
-
-  it('supports custom retryLabel and retryAriaLabel', async () => {
-    const onRetry = vi.fn()
-    render(ErrorNotice, {
-      props: {
-        message: 'Sort failed.',
         onRetry,
         retryLabel: 'Retry sort',
         retryAriaLabel: 'Retry sorting timeseries',
       },
     })
 
-    const retry = screen.getByRole('button', {
+    const alert = screen.getByRole('alert')
+    const trailing = alert.querySelector('.error-notice__trailing')
+    expect(trailing).not.toBeNull()
+
+    const retry = within(trailing as HTMLElement).getByRole('button', {
       name: 'Retry sorting timeseries',
     })
+    expect(retry).toHaveAttribute('type', 'button')
     expect(retry).toHaveTextContent('Retry sort')
+    expect(retry).toHaveClass('error-notice__retry', 'font-normal')
+    expect(retry).not.toHaveClass('error-notice__retry--block')
+    expect(trailing?.querySelector('.error-notice__badge')).toHaveTextContent(
+      '[error]'
+    )
+    expect(alert.querySelector('.error-notice__actions')).toBeNull()
+
     await fireEvent.click(retry)
     expect(onRetry).toHaveBeenCalledTimes(1)
   })
 
-  it('wraps message and detail inside error-notice__body in inline mode', () => {
+  it('renders detail in error-notice__detail and places retry in error-notice__actions below detail', async () => {
     const onRetry = vi.fn()
     render(ErrorNotice, {
       props: {
@@ -85,53 +112,51 @@ describe('ErrorNotice', () => {
     })
 
     const alert = screen.getByRole('alert')
-    const messageEl = screen.getByText('Request failed.')
-    const detailEl = screen.getByText('Check the local collector connection.')
-    expect(messageEl.parentElement).toBe(detailEl.parentElement)
-    expect(messageEl.parentElement).toHaveClass('error-notice__body')
-    expect(messageEl.parentElement?.parentElement).toBe(alert)
-    expect(
-      within(alert).getByRole('button', { name: 'Retry' }).parentElement
-    ).toBe(alert)
-  })
+    const detail = screen.getByText('Check the local collector connection.')
+    expect(detail.tagName).toBe('P')
+    expect(detail).toHaveClass('error-notice__detail')
 
-  it('renders centered layout with detail and retry action without bold or ASCII art', async () => {
-    const onRetry = vi.fn()
-    render(ErrorNotice, {
-      props: {
-        layout: 'centered',
-        message: 'Unable to chart histogram.',
-        detail: 'Bucket boundaries do not match.',
-        onRetry,
-      },
-    })
-
-    const alert = screen.getByRole('alert')
-    expect(alert).toHaveClass('error-notice', 'error-notice--centered')
-    expect(
-      [...alert.classList].some(
-        name => name === 'alert' || name.startsWith('alert-')
-      )
-    ).toBe(false)
-    expect(alert.querySelectorAll('pre')).toHaveLength(0)
-    expect(alert.querySelectorAll('[role="img"]')).toHaveLength(0)
-    expect(alert.querySelectorAll('strong')).toHaveLength(0)
-
-    const content = alert.querySelector('.error-notice__content')
-    expect(content).not.toBeNull()
-    expect(screen.getByText('Unable to chart histogram.').tagName).toBe('P')
-    expect(screen.getByText('Bucket boundaries do not match.').tagName).toBe(
-      'P'
+    const trailing = alert.querySelector('.error-notice__trailing')
+    expect(within(trailing as HTMLElement).queryByRole('button')).toBeNull()
+    expect(trailing?.querySelector('.error-notice__badge')).toHaveTextContent(
+      '[error]'
     )
 
-    const retry = within(alert).getByRole('button', { name: 'Retry' })
-    expect(retry.parentElement).toBe(content)
+    const actions = alert.querySelector('.error-notice__actions')
+    expect(actions).not.toBeNull()
+    const retry = within(actions as HTMLElement).getByRole('button', {
+      name: 'Retry',
+    })
+    expect(retry).toHaveClass(
+      'error-notice__retry',
+      'error-notice__retry--block'
+    )
+
     await fireEvent.click(retry)
     expect(onRetry).toHaveBeenCalledTimes(1)
   })
 
-  it('renders children, detailContent, and action snippets in both layouts', () => {
-    const inlineView = render(ErrorNotice, {
+  it('renders children, detailContent, and action snippets with action taking precedence over onRetry', () => {
+    const singleLine = render(ErrorNotice, {
+      props: {
+        children: textSnippet('<span>Inline custom</span>'),
+        action: textSnippet('<a href="#help">Learn more</a>'),
+        onRetry: vi.fn(),
+      },
+    })
+
+    const singleAlert = screen.getByRole('alert')
+    expect(singleAlert).toHaveTextContent('Inline custom')
+    const singleTrailing = singleAlert.querySelector('.error-notice__trailing')
+    expect(
+      within(singleTrailing as HTMLElement).getByRole('link', {
+        name: 'Learn more',
+      })
+    ).toHaveAttribute('href', '#help')
+    expect(within(singleAlert).queryByRole('button')).not.toBeInTheDocument()
+    singleLine.unmount()
+
+    render(ErrorNotice, {
       props: {
         children: textSnippet('<span>Custom message</span>'),
         detailContent: textSnippet('<span>Custom detail</span>'),
@@ -140,56 +165,35 @@ describe('ErrorNotice', () => {
       },
     })
 
-    const inlineAlert = screen.getByRole('alert')
-    expect(inlineAlert).toHaveTextContent('Custom message')
-    expect(inlineAlert).toHaveTextContent('Custom detail')
-    expect(
-      within(inlineAlert).getByRole('link', { name: 'View issue' })
-    ).toHaveAttribute('href', '#issues')
-    expect(within(inlineAlert).queryByRole('button')).not.toBeInTheDocument()
-    inlineView.unmount()
-
-    render(ErrorNotice, {
-      props: {
-        layout: 'centered',
-        size: 'xs',
-        children: textSnippet('<span>Centered snippet</span>'),
-        detailContent: textSnippet('<span>Centered detail</span>'),
-        action: textSnippet('<a href="https://example.com">Read docs</a>'),
-      },
-    })
-
-    const centeredAlert = screen.getByRole('alert')
-    expect(centeredAlert).toHaveTextContent('Centered snippet')
-    expect(centeredAlert).toHaveTextContent('Centered detail')
-    expect(screen.getByText('Centered snippet').closest('p')).toHaveClass(
-      'text-xs'
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('Custom message')
+    expect(alert.querySelector('.error-notice__detail')).toHaveTextContent(
+      'Custom detail'
     )
+    const actions = alert.querySelector('.error-notice__actions')
     expect(
-      within(centeredAlert).getByRole('link', { name: 'Read docs' })
-    ).toHaveAttribute('href', 'https://example.com')
+      within(actions as HTMLElement).getByRole('link', { name: 'View issue' })
+    ).toHaveAttribute('href', '#issues')
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument()
   })
 
-  it('applies size, truncate, and custom class props', () => {
+  it('applies truncate and custom class props', () => {
     render(ErrorNotice, {
       props: {
         message: 'Very long error text',
-        size: 'xs',
         truncate: true,
-        class: 'px-4 py-2 justify-between',
+        class: 'mt-2 custom-notice',
       },
     })
 
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveClass(
-      'text-xs',
-      'flex-nowrap',
-      'px-4',
-      'py-2',
-      'justify-between'
-    )
-    const messageEl = screen.getByText('Very long error text')
-    expect(messageEl).toHaveClass('truncate')
-    expect(messageEl).not.toHaveClass('break-words')
+    expect(alert).toHaveClass('mt-2', 'custom-notice')
+
+    const header = alert.querySelector('.error-notice__header')
+    expect(header).toHaveClass('error-notice__header--truncate')
+
+    const title = screen.getByText('Very long error text')
+    expect(title).toHaveClass('truncate')
+    expect(title).not.toHaveClass('break-words')
   })
 })

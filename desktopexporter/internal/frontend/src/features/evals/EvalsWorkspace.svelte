@@ -3637,10 +3637,9 @@
   <div class="eval-overview-legend" aria-label="Overview legend">
     {#if overviewRead.error}
       <ErrorNotice
-        size="xs"
+        surface="inset"
         message={overviewRead.error}
         onRetry={() => void loadOverviewData()}
-        class="w-full justify-between"
       />
     {/if}
 
@@ -3964,11 +3963,11 @@
 
           {#if datasetErrorFacetsRead.error}
             <ErrorNotice
-              size="xs"
+              surface="inset"
               truncate
               message="Could not load step error filters."
               onRetry={() => void loadDatasetStepErrorFacets()}
-              class="justify-between px-2 py-1"
+              class="mb-2"
             />
           {/if}
 
@@ -4338,7 +4337,7 @@
       {#if importFailure}
         <ErrorNotice
           message={`Import issue in ${importFailure.fileName}.`}
-          class="m-4 shrink-0"
+          class="mt-[var(--layout-gap)] shrink-0"
         >
           {#snippet action()}
             <a href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
@@ -4349,25 +4348,33 @@
       {/if}
 
       {#if actionError}
-        <ErrorNotice message={actionError} class="shrink-0 px-6 py-3" />
+        <ErrorNotice
+          message={actionError}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {/if}
 
       {#if retainedListError || retainedRunError}
         <ErrorNotice
-          size="xs"
           truncate
           message={retainedRunError ?? retainedListError ?? ''}
           onRetry={() => void refreshWorkspace()}
-          class="shrink-0 justify-between px-4 py-2"
+          class="mt-[var(--layout-gap)] shrink-0"
         />
       {/if}
 
       {#if listRead.error && runs.length === 0}
-        <ErrorNotice message={listRead.error} class="p-6" />
+        <ErrorNotice
+          message={listRead.error}
+          class="mt-[var(--layout-gap)] shrink-0"
+        />
       {:else}
         <div class="eval-workspace-table-slot">
           {#if runDetailRead.error && !displayedRun}
-            <ErrorNotice message={runDetailRead.error} class="p-6" />
+            <ErrorNotice
+              message={runDetailRead.error}
+              class="mt-[var(--layout-gap)] shrink-0"
+            />
           {:else if compareMode && effectiveRun}
             <EvalCompareTree
               baseRun={effectiveRun}

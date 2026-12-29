@@ -453,10 +453,7 @@
     </div>
 
     {#if error}
-      <ErrorNotice
-        message={error}
-        class="pb-2 [padding-inline:var(--pane-inline-inset)]"
-      />
+      <ErrorNotice message={error} class="mb-2" />
     {/if}
 
     {#if visiblePayloads.length > 0}

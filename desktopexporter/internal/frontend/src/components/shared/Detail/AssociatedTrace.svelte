@@ -205,6 +205,7 @@
             pending={loading}
             label="Loading trace context…"
             requestKey={`${requestedTraceId}:${requestedSpanId ?? ''}:${retry}`}
+            class="px-[var(--pane-inline-inset)] text-sm text-subtle"
           />
         {/if}
         {#if error}
@@ -391,7 +392,6 @@
 
   .trace-context__status {
     @apply flex flex-col gap-1;
-    padding-inline: var(--pane-inline-inset);
   }
 
   .trace-context__status:not(:empty) {

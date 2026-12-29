@@ -599,7 +599,7 @@
   {#if loadingFrames}
     <p class="mcp-eval-pareto-block__state">Loading eval overview…</p>
   {:else if decodeError}
-    <ErrorNotice message={decodeError} class="px-4 py-6" />
+    <ErrorNotice message={decodeError} />
   {:else if allRuns.length === 0}
     <p class="mcp-eval-pareto-block__state">No evaluation runs available.</p>
   {:else}

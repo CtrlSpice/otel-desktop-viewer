@@ -4,8 +4,11 @@
   type Props = {
     message?: string
     detail?: string
-    layout?: 'inline' | 'centered'
-    size?: 'sm' | 'xs'
+    tone?: 'error' | 'warning'
+    /** `panel` (bg-base-200) on bg-base-100 panes; `inset` (bg-base-100) inside bg-base-200 containers. */
+    surface?: 'panel' | 'inset'
+    /** Default 'alert'; use 'status' for non-urgent informational warnings (e.g. partial preview). */
+    role?: 'alert' | 'status'
     truncate?: boolean
     onRetry?: () => void
     retryLabel?: string
@@ -19,8 +22,9 @@
   let {
     message = '',
     detail,
-    layout = 'inline',
-    size = 'sm',
+    tone = 'error',
+    surface = 'panel',
+    role = 'alert',
     truncate = false,
     onRetry,
     retryLabel = 'Retry',
@@ -31,123 +35,184 @@
     action,
   }: Props = $props()
 
-  const sizeClass = $derived(size === 'xs' ? 'text-xs' : 'text-sm')
+  const badgeText = $derived(tone === 'warning' ? '[warning]' : '[error]')
   const hasDetail = $derived(Boolean(detailContent || detail))
 </script>
 
-{#if layout === 'centered'}
-  <div class="error-notice error-notice--centered {className}" role="alert">
-    <div class="error-notice__content">
-      <p
-        class="error-notice__message error-notice__message--centered {sizeClass}"
-      >
-        {#if children}{@render children()}{:else}{message}{/if}
-      </p>
-      {#if hasDetail}
-        <p class="error-notice__detail">
-          {#if detailContent}{@render detailContent()}{:else}{detail}{/if}
-        </p>
-      {/if}
-      {#if action}
-        {@render action()}
-      {:else if onRetry}
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs shrink-0 font-normal"
-          aria-label={retryAriaLabel}
-          onclick={onRetry}
-        >
-          {retryLabel}
-        </button>
-      {/if}
-    </div>
-  </div>
-{:else}
+<div
+  class="error-notice error-notice--{tone} error-notice--{surface} {className}"
+  {role}
+>
+  <span
+    class="error-notice__dot"
+    class:error-notice__dot--error={tone === 'error'}
+    class:error-notice__dot--warning={tone === 'warning'}
+    aria-hidden="true"
+  ></span>
   <div
-    class="error-notice error-notice--inline {sizeClass} {truncate
-      ? 'flex-nowrap'
-      : 'flex-wrap'} {className}"
-    role="alert"
+    class="error-notice__header"
+    class:error-notice__header--truncate={truncate}
   >
-    {#if hasDetail}
-      <div class="error-notice__body">
-        <span
-          class="error-notice__message {truncate ? 'truncate' : 'break-words'}"
-        >
-          {#if children}{@render children()}{:else}{message}{/if}
-        </span>
-        <span class="error-notice__detail">
-          {#if detailContent}{@render detailContent()}{:else}{detail}{/if}
-        </span>
-      </div>
-    {:else}
-      <span
-        class="error-notice__message {truncate ? 'truncate' : 'break-words'}"
-      >
-        {#if children}{@render children()}{:else}{message}{/if}
+    <p class="error-notice__title" class:truncate class:break-words={!truncate}>
+      {#if children}{@render children()}{:else}{message}{/if}
+    </p>
+    <span class="error-notice__trailing">
+      {#if !hasDetail}
+        {#if action}
+          {@render action()}
+        {:else if onRetry}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs shrink-0 font-normal error-notice__retry"
+            aria-label={retryAriaLabel}
+            onclick={onRetry}
+          >
+            {retryLabel}
+          </button>
+        {/if}
+      {/if}
+      <span class="badge-count error-notice__badge" aria-hidden="true">
+        {badgeText}
       </span>
-    {/if}
-    {#if action}
-      {@render action()}
-    {:else if onRetry}
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs shrink-0 font-normal"
-        aria-label={retryAriaLabel}
-        onclick={onRetry}
-      >
-        {retryLabel}
-      </button>
-    {/if}
+    </span>
   </div>
-{/if}
+  {#if hasDetail}
+    <p class="error-notice__detail">
+      {#if detailContent}{@render detailContent()}{:else}{detail}{/if}
+    </p>
+    {#if action || onRetry}
+      <div class="error-notice__actions">
+        {#if action}
+          {@render action()}
+        {:else if onRetry}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs shrink-0 font-normal error-notice__retry error-notice__retry--block"
+            aria-label={retryAriaLabel}
+            onclick={onRetry}
+          >
+            {retryLabel}
+          </button>
+        {/if}
+      </div>
+    {/if}
+  {/if}
+</div>
 
 <style lang="postcss">
   @reference "../../app.css";
 
-  :where(.error-notice--inline) {
-    @apply flex min-w-0 items-center gap-2 font-normal;
+  :where(.error-notice) {
+    display: grid;
+    grid-template-columns: 0.5rem minmax(0, 1fr);
+    column-gap: var(--header-gap);
+    row-gap: 0.125rem;
+    align-items: start;
+    @apply w-full min-w-0 border-0 py-2.5 text-left text-sm font-normal text-base-content tabular-nums;
+    padding-inline: var(--pane-inline-inset);
   }
 
-  :where(.error-notice--centered) {
-    @apply flex h-full w-full min-h-0 min-w-0 flex-col items-center overflow-y-auto px-3 py-2 text-center;
+  :where(.error-notice--panel) {
+    @apply rounded-xl;
+    background-color: var(--color-base-200);
   }
 
-  :where(.error-notice__content) {
-    @apply my-auto flex w-full max-w-md flex-col items-center gap-1;
+  :where(.error-notice--inset) {
+    @apply rounded-lg;
+    background-color: var(--color-base-100);
   }
 
-  :where(.error-notice__body) {
-    @apply flex min-w-0 flex-col gap-0.5;
+  .error-notice__dot {
+    grid-column: 1;
+    grid-row: 1;
+    @apply size-2 shrink-0 rounded-full;
+    margin-top: calc((1lh - 0.5rem) / 2);
   }
 
-  .error-notice__message {
-    @apply m-0 min-w-0 max-w-full font-normal text-error tabular-nums;
+  .error-notice__dot--error {
+    background-color: var(--color-error);
   }
 
-  .error-notice__message--centered {
-    @apply leading-snug text-balance;
+  .error-notice__dot--warning {
+    background-color: var(--color-warning);
+  }
+
+  .error-notice__header {
+    grid-column: 2;
+    grid-row: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    min-width: 0;
+    column-gap: var(--header-gap);
+    row-gap: 0.25rem;
+  }
+
+  .error-notice__header--truncate {
+    flex-wrap: nowrap;
+    align-items: center;
+  }
+
+  .error-notice__title {
+    @apply m-0 min-w-0 flex-1 text-sm font-normal text-base-content;
+    line-height: 1.5;
+    flex-basis: 9rem;
+  }
+
+  .error-notice__header--truncate .error-notice__title {
+    flex-basis: 0;
+  }
+
+  .error-notice__trailing {
+    @apply ml-auto inline-flex max-w-full shrink-0 flex-wrap items-center justify-end;
+    gap: var(--header-gap);
+    min-height: 1lh;
+  }
+
+  .error-notice__badge {
+    @apply shrink-0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+
+  .error-notice__retry {
+    font-weight: 400;
+    margin-block: -0.34375rem;
+  }
+
+  .error-notice__retry--block {
+    margin-block: 0;
+    margin-inline-start: -0.5rem;
   }
 
   .error-notice__detail {
-    @apply m-0 max-w-full text-xs leading-snug font-normal text-subtle tabular-nums break-words;
+    grid-column: 2;
+    @apply m-0 min-w-0 text-sm font-normal text-subtle break-words;
+    line-height: 1.5;
   }
 
-  .error-notice--centered .error-notice__detail {
-    @apply text-balance;
+  .error-notice__actions {
+    grid-column: 2;
+    @apply flex flex-wrap items-center pt-1;
+    gap: var(--header-gap);
   }
 
   :where(.error-notice) :global(a) {
-    @apply shrink-0 font-normal text-subtle underline decoration-dotted underline-offset-4 hover:text-base-content;
-  }
-
-  :where(.error-notice--centered) :global(a) {
-    @apply text-xs;
+    @apply shrink-0 text-sm font-normal text-subtle underline decoration-dotted underline-offset-4 hover:text-base-content;
+    line-height: 1.5;
   }
 
   :where(.error-notice) :global(a:focus-visible) {
     outline: var(--focus-ring-width) solid var(--focus-ring-color);
     outline-offset: var(--focus-ring-offset);
     border-radius: 2px;
+  }
+
+  :where(.error-notice) :global(.btn) {
+    font-weight: 400;
+  }
+
+  :where(.error-notice__trailing) :global(.btn) {
+    margin-block: -0.34375rem;
   }
 </style>

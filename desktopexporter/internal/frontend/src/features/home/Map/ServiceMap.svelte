@@ -622,12 +622,17 @@
   {/snippet}
 </WorkspaceHeader>
 <div class="service-map" aria-busy={busy}>
-  {#if servicesError}<ErrorNotice message={servicesError} class="p-3" />{/if}
-  {#each Object.entries(failures) as [key, failure] (key)}
+  {#if servicesError}<ErrorNotice
+      message={servicesError}
+      class="mt-[var(--layout-gap)] shrink-0"
+    />{/if}
+  {#each Object.entries(failures) as [key, failure], index (key)}
     <ErrorNotice
       message={`${failure.service.serviceName || 'Unnamed service'}: ${failure.message}`}
       onRetry={() => loadConnections(failure)}
-      class="p-3"
+      class={servicesError || index > 0
+        ? 'mt-2 shrink-0'
+        : 'mt-[var(--layout-gap)] shrink-0'}
     />
   {/each}
   <LoadingStatus

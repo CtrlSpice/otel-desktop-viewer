@@ -74,7 +74,7 @@
           message={error}
           onRetry={onretry}
           retryLabel="Retry datapoints"
-          class="px-3 py-2"
+          class="mt-[var(--layout-gap)] shrink-0"
         />
       {/if}
       {#if !response && !error}

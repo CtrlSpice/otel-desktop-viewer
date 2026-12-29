@@ -86,7 +86,9 @@
         {loadingNotice.visible ? 'Loading labels…' : 'Show full labels'}
       </button>
     {/if}
-    {#if error}<ErrorNotice message={error} />{/if}
+    {#if error}<div class="p-2">
+        <ErrorNotice surface="inset" message={error} />
+      </div>{/if}
     <table class="detail-fields w-full" aria-label="Service labels">
       <tbody>
         <DetailProperty

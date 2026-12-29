@@ -648,7 +648,11 @@
         leading={evalIcon}
         ariaLabel={regionLabel}
       />
-      <ErrorNotice message={error} {onRetry} class="justify-between p-4" />
+      <ErrorNotice
+        message={error}
+        {onRetry}
+        class="mt-[var(--layout-gap)] shrink-0"
+      />
     {:else if !loading && experimentAnnotationTarget && run}
       {@const expState = resolveAnnotationStatus(
         experimentAnnotationTarget,
@@ -794,19 +798,17 @@
       >
         {#if error}
           <ErrorNotice
-            size="xs"
             truncate
             message={error}
             {onRetry}
-            class="justify-between px-4 pt-2"
+            class="mt-[var(--layout-gap)] shrink-0"
           />
         {/if}
 
         {#if downloadRead.error}
           <ErrorNotice
-            size="xs"
             message={downloadRead.error}
-            class="px-4 pt-2"
+            class="mt-[var(--layout-gap)] shrink-0"
           />
         {/if}
 

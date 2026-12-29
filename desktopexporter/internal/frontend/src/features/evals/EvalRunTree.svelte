@@ -1408,11 +1408,11 @@
 
         {#if stepErrorFacetsError}
           <ErrorNotice
-            size="xs"
+            surface="inset"
             truncate
             message="Could not load step error filters."
             onRetry={onRetryStepErrorFacets}
-            class="justify-between px-2 py-1"
+            class="mb-2"
           />
         {/if}
 
