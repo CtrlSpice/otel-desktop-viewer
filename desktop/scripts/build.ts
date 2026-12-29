@@ -184,6 +184,18 @@ function compileTypeScript(): void {
     path.join(outDir, 'icon.png')
   )
   copyFileSync(
+    path.join(desktopDir, 'build', 'icons', '16x16.png'),
+    path.join(outDir, 'tray-icon.png')
+  )
+  copyFileSync(
+    path.join(desktopDir, 'build', 'icons', '32x32.png'),
+    path.join(outDir, 'tray-icon@2x.png')
+  )
+  copyFileSync(
+    path.join(desktopDir, 'build', 'icons', '48x48.png'),
+    path.join(outDir, 'tray-icon@3x.png')
+  )
+  copyFileSync(
     path.join(desktopDir, 'src', 'recovery.html'),
     path.join(outDir, 'recovery.html')
   )

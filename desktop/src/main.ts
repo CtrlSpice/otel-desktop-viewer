@@ -4,14 +4,20 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   protocol,
   session,
   shell,
+  Tray,
+  type Event as ElectronEvent,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
+  type NativeImage,
+  type WebContents,
 } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,14 +39,22 @@ import {
   type StartupPortsInput,
 } from './recovery-settings.js'
 import {
+  type CollectorStatus,
   type DesktopMenuAction,
   formatCollectorExitError,
   isAuthorizedRestartSender,
+  isTrayHostAvailable,
   normalizeExternalHttpsUrl,
+  normalizeLocalViewerUrl,
   resolveBinaryPath,
+  resolveFocusSurfaceAction,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
+  resolveTrayMenuCapabilities,
+  resolveTrustedNavigationOrigin,
   sameOrigin,
+  shouldOpenWindowOnStartup,
+  shouldQuitOnAllWindowsClosed,
   verifyViewerOriginRequest,
 } from './runtime-policy.js'
 
@@ -52,6 +66,21 @@ const STARTUP_TIMEOUT_MS = 30_000
 const SHUTDOWN_TIMEOUT_MS = 15_000
 const VIEWER_VERIFY_TIMEOUT_MS = 5_000
 const HEADLESS_MODE = process.env['OTEL_DESKTOP_HEADLESS'] === '1'
+const TRAY_DISABLED = process.env['OTEL_DESKTOP_DISABLE_TRAY'] === '1'
+
+type HeadlessTrayInspector = {
+  getTray: () => Tray | null
+  getTrayIcon: () => NativeImage | null
+  getContextMenu: () => Menu | null
+  hasActiveTray: () => boolean
+  getCollectorStatus: () => CollectorStatus
+  getCollectorGeneration: () => number | null
+  getCollectorPid: () => number | null
+}
+
+declare global {
+  var __otelDesktopHeadlessTray: HeadlessTrayInspector | undefined
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -64,6 +93,7 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 type RunningCollector = {
+  generation: number
   child: ChildProcess
   ready: ViewerReadyInfo
   stopping: boolean
@@ -77,10 +107,12 @@ type CollectorState =
       controller: AbortController
       promise: Promise<void>
     }
-  | { status: 'running'; collector: RunningCollector }
+  | { status: 'running'; origin: string; collector: RunningCollector }
   | { status: 'failed'; error: string }
   | {
       status: 'restarting'
+      previousOrigin: string | null
+      nextOrigin: string | null
       controller: AbortController
       promise: Promise<void>
     }
@@ -88,18 +120,32 @@ type CollectorState =
 
 type StartupPhase = 'waiting' | 'verifying' | 'settled'
 
+const ERR_ABORTED_CODE = -3
+
+type TrackedWindowLoad = {
+  id: number
+  win: BrowserWindow
+  origin: string
+  settled: Promise<void>
+}
+
 const liveCollectors = new Set<RunningCollector>()
 
 let collectorState: CollectorState = { status: 'idle' }
-let trustedWindowOrigin: string | null = null
 let mainWindow: BrowserWindow | null = null
-let mainWindowLoadingOrigin: string | null = null
+let mainWindowLoadSeq = 0
+let activeMainWindowLoad: TrackedWindowLoad | null = null
 let recoveryWindow: BrowserWindow | null = null
+let tray: Tray | null = null
+let trayIcon: NativeImage | null = null
+let trayContextMenu: Menu | null = null
+let openWindowWhenReady = false
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
 let fatalQuitTriggered = false
 let quitCleanupDone = false
+let collectorSeq = 0
 let tempFileSeq = 0
 
 function resolvePreloadPath(): string {
@@ -121,14 +167,231 @@ function resolveLinuxWindowIcon(): string | undefined {
   return path.join(import.meta.dirname, 'icon.png')
 }
 
+function hasTrayHost(): boolean {
+  return isTrayHostAvailable({
+    platform: process.platform,
+    env: process.env,
+  })
+}
+
+function hasActiveTray(): boolean {
+  if (tray === null || tray.isDestroyed()) {
+    return false
+  }
+  return hasTrayHost()
+}
+
+function getCollectorState(): CollectorState {
+  return collectorState
+}
+
+function setCollectorState(next: CollectorState): void {
+  collectorState = next
+  refreshTrayMenu()
+}
+
+function loadTrayIcon(): NativeImage | null {
+  try {
+    if (process.platform === 'linux') {
+      const icon = nativeImage.createFromBuffer(
+        readFileSync(path.join(import.meta.dirname, 'tray-icon@2x.png'))
+      )
+      return icon.isEmpty() ? null : icon
+    }
+
+    const icon = nativeImage.createEmpty()
+    icon.addRepresentation({
+      scaleFactor: 1.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon.png')),
+    })
+    icon.addRepresentation({
+      scaleFactor: 2.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon@2x.png')),
+    })
+    icon.addRepresentation({
+      scaleFactor: 3.0,
+      buffer: readFileSync(path.join(import.meta.dirname, 'tray-icon@3x.png')),
+    })
+    if (icon.isEmpty()) {
+      return null
+    }
+    return icon
+  } catch (err) {
+    console.warn(`[${APP_NAME}] Failed to load tray icon:`, err)
+    return null
+  }
+}
+
+function openExternalUrl(url: string): void {
+  void shell.openExternal(url).catch(err => {
+    const label = err instanceof Error ? err.name : 'unknown error'
+    console.warn(`[${APP_NAME}] Failed to open external URL (${label}).`)
+  })
+}
+
+function activeViewerBrowserUrl(): string | null {
+  if (collectorState.status !== 'running') {
+    return null
+  }
+  return normalizeLocalViewerUrl(
+    collectorState.collector.ready.url,
+    collectorState.origin
+  )
+}
+
+function openViewerInBrowser(): void {
+  if (isQuitting()) {
+    return
+  }
+  const url = activeViewerBrowserUrl()
+  if (url) {
+    openExternalUrl(url)
+  }
+}
+
+function buildTrayMenuTemplate(): MenuItemConstructorOptions[] {
+  const capabilities = resolveTrayMenuCapabilities({
+    status: collectorState.status,
+    viewerBrowserUrl: activeViewerBrowserUrl(),
+  })
+
+  return [
+    {
+      id: 'tray-open-window',
+      label: 'Open OTel Desktop Viewer',
+      enabled: capabilities.canOpenWindow,
+      click: () => {
+        focusActiveSurface()
+      },
+    },
+    {
+      id: 'tray-open-browser',
+      label: 'Open in Browser',
+      enabled: capabilities.canOpenInBrowser,
+      click: () => {
+        openViewerInBrowser()
+      },
+    },
+    { type: 'separator' },
+    {
+      id: 'tray-open-settings',
+      label: 'Settings…',
+      enabled: capabilities.canOpenSettings,
+      click: () => {
+        void sendMenuAction('open-settings')
+      },
+    },
+    {
+      id: 'tray-restart-viewer',
+      label: 'Restart Viewer',
+      enabled: capabilities.canRestart,
+      click: () => {
+        triggerRestartViewer()
+      },
+    },
+    { type: 'separator' },
+    {
+      id: 'tray-quit',
+      label: 'Quit',
+      enabled: capabilities.canQuit,
+      click: () => {
+        app.quit()
+      },
+    },
+  ]
+}
+
+function refreshTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) {
+    trayContextMenu = null
+    return
+  }
+  const menu = Menu.buildFromTemplate(buildTrayMenuTemplate())
+  trayContextMenu = menu
+  tray.setContextMenu(menu)
+}
+
+function setupTray(): void {
+  if (
+    TRAY_DISABLED ||
+    (tray !== null && !tray.isDestroyed()) ||
+    !hasTrayHost()
+  ) {
+    return
+  }
+  const icon = loadTrayIcon()
+  if (!icon) {
+    return
+  }
+  let nextTray: Tray
+  try {
+    nextTray = new Tray(icon)
+  } catch (err) {
+    console.warn(`[${APP_NAME}] Could not create tray icon:`, err)
+    tray = null
+    trayIcon = null
+    trayContextMenu = null
+    return
+  }
+  nextTray.setToolTip(APP_NAME)
+  if (process.platform !== 'darwin') {
+    nextTray.on('click', () => {
+      focusActiveSurface()
+    })
+  }
+  tray = nextTray
+  trayIcon = icon
+  refreshTrayMenu()
+}
+
+function destroyTray(): void {
+  trayContextMenu = null
+  trayIcon = null
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy()
+  }
+  tray = null
+}
+
 function activeRunningCollector(): RunningCollector | null {
   return collectorState.status === 'running' ? collectorState.collector : null
 }
 
 function activeRunningOrigin(): string | null {
-  return collectorState.status === 'running'
-    ? collectorState.collector.ready.origin
-    : null
+  return collectorState.status === 'running' ? collectorState.origin : null
+}
+
+function trustedNavigationOrigin(): string | null {
+  return resolveTrustedNavigationOrigin(collectorState)
+}
+
+function getLiveWindowWebContents(
+  win: BrowserWindow | null
+): WebContents | null {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+    return null
+  }
+  return win.webContents
+}
+
+function clearMainWindowState(win: BrowserWindow): void {
+  if (mainWindow === win) {
+    mainWindow = null
+  }
+  if (activeMainWindowLoad?.win === win) {
+    activeMainWindowLoad = null
+  }
+}
+
+function isIgnorableLoadFailure(
+  win: BrowserWindow,
+  err: Error | null
+): boolean {
+  return (
+    getLiveWindowWebContents(win) === null ||
+    isQuitting() ||
+    (err !== null && isAbortLoadError(err))
+  )
 }
 
 function isQuitting(): boolean {
@@ -175,16 +438,20 @@ async function writeSettingsSnapshot(
   }
 }
 
-function failAndQuit(message: string): void {
-  if (isQuitting()) {
-    return
-  }
-  fatalQuitTriggered = true
+function reportError(message: string): void {
   if (HEADLESS_MODE) {
     console.error(`[${APP_NAME}] ${message}`)
   } else {
     dialog.showErrorBox(APP_NAME, message)
   }
+}
+
+function failAndQuit(message: string): void {
+  if (isQuitting()) {
+    return
+  }
+  fatalQuitTriggered = true
+  reportError(message)
   app.quit()
 }
 
@@ -203,7 +470,7 @@ function configureDefaultSession(): void {
     callback(false)
   })
   defaultSession.setPermissionCheckHandler(() => false)
-  void defaultSession.setProxy({ mode: 'direct' })
+  void defaultSession.setProxy({ mode: 'direct' }).catch(() => {})
   defaultSession.protocol.handle(RECOVERY_SCHEME, async request => {
     const url = new URL(request.url)
     if (url.hostname !== 'app') {
@@ -228,9 +495,9 @@ function configureDefaultSession(): void {
 }
 
 function openExternalIfHttps(url: string): void {
-  const normalized = normalizeExternalHttpsUrl(url, trustedWindowOrigin)
+  const normalized = normalizeExternalHttpsUrl(url, trustedNavigationOrigin())
   if (normalized) {
-    void shell.openExternal(normalized)
+    openExternalUrl(normalized)
   }
 }
 
@@ -249,53 +516,73 @@ function focusAppAndWindow(win: BrowserWindow): void {
   win.focus()
 }
 
-function loadViewerUrl(
+function startMainWindowLoad(
   win: BrowserWindow,
   targetUrl: string,
-  targetOrigin: string
-): void {
-  mainWindowLoadingOrigin = targetOrigin
-  win
+  targetOrigin: string,
+  shouldFailOnError: () => boolean
+): Promise<void> {
+  const loadId = ++mainWindowLoadSeq
+  const settled = win
     .loadURL(targetUrl)
     .catch(err => {
+      const error = err instanceof Error ? err : null
       if (
         mainWindow === win &&
-        !win.isDestroyed() &&
-        !(err instanceof Error && isAbortLoadError(err)) &&
-        !isQuitting() &&
-        collectorState.status !== 'restarting' &&
-        collectorState.status !== 'failed'
+        activeMainWindowLoad?.id === loadId &&
+        !isIgnorableLoadFailure(win, error) &&
+        shouldFailOnError()
       ) {
         failAndQuit('Could not open the local viewer window.')
       }
     })
     .finally(() => {
-      if (mainWindow === win && mainWindowLoadingOrigin === targetOrigin) {
-        mainWindowLoadingOrigin = null
+      if (activeMainWindowLoad?.id === loadId) {
+        activeMainWindowLoad = null
       }
     })
+  activeMainWindowLoad = { id: loadId, win, origin: targetOrigin, settled }
+  return settled
+}
+
+function loadViewerUrl(
+  win: BrowserWindow,
+  targetUrl: string,
+  targetOrigin: string
+): void {
+  void startMainWindowLoad(
+    win,
+    targetUrl,
+    targetOrigin,
+    () =>
+      !isQuitting() &&
+      collectorState.status !== 'restarting' &&
+      collectorState.status !== 'failed'
+  )
 }
 
 function openOrFocusWindow(): BrowserWindow | null {
-  const initialOrigin = trustedWindowOrigin ?? activeRunningOrigin()
-  if (!initialOrigin || isQuitting()) {
+  const collector = activeRunningCollector()
+  if (!collector || isQuitting()) {
     return null
   }
-  trustedWindowOrigin = initialOrigin
-  const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
+  const initialOrigin = collector.ready.origin
+  const targetUrl = collector.ready.url
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  const existingMain = mainWindow
+  const existingWc = getLiveWindowWebContents(existingMain)
+  if (existingMain && existingWc) {
     const alreadyLoadingInitialOrigin =
-      mainWindow.webContents.isLoadingMainFrame() &&
-      mainWindowLoadingOrigin === initialOrigin
+      activeMainWindowLoad?.win === existingMain &&
+      activeMainWindowLoad.origin === initialOrigin
     if (
-      !sameOrigin(mainWindow.webContents.mainFrame.url, initialOrigin) &&
+      !sameOrigin(existingWc.mainFrame.url, initialOrigin) &&
       !alreadyLoadingInitialOrigin
     ) {
-      loadViewerUrl(mainWindow, targetUrl, initialOrigin)
+      loadViewerUrl(existingMain, targetUrl, initialOrigin)
     }
-    focusAppAndWindow(mainWindow)
-    return mainWindow
+    focusAppAndWindow(existingMain)
+    return existingMain
   }
 
   const win = new BrowserWindow({
@@ -319,29 +606,26 @@ function openOrFocusWindow(): BrowserWindow | null {
   })
 
   win.webContents.on('will-navigate', (event, url) => {
-    if (!sameOrigin(url, trustedWindowOrigin)) {
+    if (!sameOrigin(url, trustedNavigationOrigin())) {
       event.preventDefault()
       openExternalIfHttps(url)
     }
   })
 
   win.webContents.on('will-redirect', (event, url) => {
-    if (!sameOrigin(url, trustedWindowOrigin)) {
+    if (!sameOrigin(url, trustedNavigationOrigin())) {
       event.preventDefault()
     }
   })
 
   win.webContents.on('will-frame-navigate', details => {
-    if (!sameOrigin(details.url, trustedWindowOrigin)) {
+    if (!sameOrigin(details.url, trustedNavigationOrigin())) {
       details.preventDefault()
     }
   })
 
   win.on('closed', () => {
-    if (mainWindow === win) {
-      mainWindow = null
-      mainWindowLoadingOrigin = null
-    }
+    clearMainWindowState(win)
   })
 
   focusAppAndWindow(win)
@@ -351,24 +635,93 @@ function openOrFocusWindow(): BrowserWindow | null {
 }
 
 async function waitForMainFrameLoad(win: BrowserWindow): Promise<void> {
-  if (win.isDestroyed() || !win.webContents.isLoadingMainFrame()) {
+  if (win.isDestroyed()) {
     return
   }
-  await new Promise<void>(resolve => {
-    const settle = (): void => {
-      win.webContents.removeListener('did-finish-load', settle)
-      win.webContents.removeListener('did-fail-load', settle)
-      win.removeListener('closed', settle)
-      resolve()
+  if (activeMainWindowLoad?.win === win) {
+    while (!win.isDestroyed()) {
+      const activeLoad = activeMainWindowLoad
+      if (activeLoad?.win !== win) {
+        return
+      }
+      await new Promise<void>(resolve => {
+        const onClosed = (): void => {
+          resolve()
+        }
+        win.once('closed', onClosed)
+        void activeLoad.settled.finally(() => {
+          if (!win.isDestroyed()) {
+            win.removeListener('closed', onClosed)
+          }
+          resolve()
+        })
+      })
     }
-    win.webContents.once('did-finish-load', settle)
-    win.webContents.once('did-fail-load', settle)
-    win.once('closed', settle)
+    return
+  }
+
+  const wc = getLiveWindowWebContents(win)
+  if (!wc || !wc.isLoadingMainFrame()) {
+    return
+  }
+  const shouldWaitForActiveLoad = await new Promise<boolean>(resolve => {
+    let done = false
+    const settle = (retryWithActiveLoad: boolean): void => {
+      if (done) {
+        return
+      }
+      done = true
+      if (!wc.isDestroyed()) {
+        wc.removeListener('did-finish-load', onFinish)
+        wc.removeListener('did-stop-loading', onStopLoading)
+        wc.removeListener('did-fail-load', onFail)
+      }
+      if (!win.isDestroyed()) {
+        win.removeListener('closed', onClosed)
+      }
+      resolve(retryWithActiveLoad)
+    }
+    const onFinish = (): void => {
+      settle(activeMainWindowLoad?.win === win)
+    }
+    const onStopLoading = (): void => {
+      settle(activeMainWindowLoad?.win === win)
+    }
+    const onClosed = (): void => {
+      settle(false)
+    }
+    const onFail = (
+      _event: ElectronEvent,
+      errorCode: number,
+      _errorDescription: string,
+      _validatedURL: string,
+      isMainFrame: boolean
+    ): void => {
+      if (!isMainFrame) {
+        return
+      }
+      if (
+        errorCode === ERR_ABORTED_CODE &&
+        win === mainWindow &&
+        activeMainWindowLoad?.win === win
+      ) {
+        settle(true)
+        return
+      }
+      settle(false)
+    }
+    wc.once('did-finish-load', onFinish)
+    wc.once('did-stop-loading', onStopLoading)
+    wc.on('did-fail-load', onFail)
+    win.once('closed', onClosed)
   })
+  if (shouldWaitForActiveLoad) {
+    await waitForMainFrameLoad(win)
+  }
 }
 
 async function sendMenuAction(action: DesktopMenuAction): Promise<void> {
-  if (collectorState.status !== 'running') {
+  if (!activeRunningOrigin()) {
     return
   }
   const win = openOrFocusWindow()
@@ -376,29 +729,45 @@ async function sendMenuAction(action: DesktopMenuAction): Promise<void> {
     return
   }
   await waitForMainFrameLoad(win)
-  if (win.isDestroyed()) {
-    return
-  }
-  const frameUrl = win.webContents.mainFrame.url
-  if (!sameOrigin(frameUrl, trustedWindowOrigin)) {
+  const originBeforeActivation = activeRunningOrigin()
+  const wcBeforeActivation = getLiveWindowWebContents(win)
+  if (
+    !originBeforeActivation ||
+    !wcBeforeActivation ||
+    !sameOrigin(wcBeforeActivation.mainFrame.url, originBeforeActivation)
+  ) {
     return
   }
   if (action === 'import-otlp') {
     // Grant transient user activation so `<input type="file">.click()` succeeds outside Playwright.
-    await win.webContents.mainFrame.executeJavaScript('0', true)
+    try {
+      await wcBeforeActivation.mainFrame.executeJavaScript('0', true)
+    } catch {
+      return
+    }
   }
+  const originAfterActivation = activeRunningOrigin()
+  const wcAfterActivation = getLiveWindowWebContents(win)
   if (
-    !win.isDestroyed() &&
-    sameOrigin(win.webContents.mainFrame.url, trustedWindowOrigin)
+    !originAfterActivation ||
+    !wcAfterActivation ||
+    !sameOrigin(wcAfterActivation.mainFrame.url, originAfterActivation)
   ) {
-    win.webContents.send('otel-desktop:menu-action', action)
+    return
   }
+  wcAfterActivation.send('otel-desktop:menu-action', action)
 }
 
 async function stopCollector(instance: RunningCollector): Promise<void> {
   instance.stopping = true
   const { child } = instance
-  if (instance.closed || child.pid === undefined) {
+  if (instance.closed) {
+    liveCollectors.delete(instance)
+    return
+  }
+  if (child.pid === undefined) {
+    instance.closed = true
+    liveCollectors.delete(instance)
     return
   }
 
@@ -448,6 +817,7 @@ async function startCollector(
     child.stdin?.on('error', () => {})
 
     const instance: RunningCollector = {
+      generation: ++collectorSeq,
       child,
       ready: { url: '', origin: '' },
       stopping: false,
@@ -473,9 +843,11 @@ async function startCollector(
       }
       phase = 'settled'
       cleanupListeners()
-      void stopCollector(instance).finally(() => {
-        reject(err)
-      })
+      void stopCollector(instance)
+        .catch(() => {})
+        .finally(() => {
+          reject(err)
+        })
     }
 
     const onAbort = (): void => {
@@ -533,6 +905,10 @@ async function startCollector(
     }
 
     child.once('error', () => {
+      if (child.pid === undefined) {
+        instance.closed = true
+        liveCollectors.delete(instance)
+      }
       finishReject(
         new Error('Could not start the bundled otel-desktop-viewer executable.')
       )
@@ -563,7 +939,7 @@ async function startCollector(
         collectorState.status === 'running' &&
         collectorState.collector === instance
       ) {
-        collectorState = { status: 'idle' }
+        setCollectorState({ status: 'idle' })
       }
 
       if (!instance.stopping && !isQuitting()) {
@@ -586,10 +962,11 @@ async function syncWindowAfterRestart(
   started: RunningCollector
 ): Promise<void> {
   const win = mainWindow
-  if (!win || win.isDestroyed()) {
+  const wc = getLiveWindowWebContents(win)
+  if (!win || !wc) {
     return
   }
-  const currentUrl = win.webContents.mainFrame.url
+  const currentUrl = wc.mainFrame.url
   if (sameOrigin(currentUrl, started.ready.origin)) {
     return
   }
@@ -599,26 +976,18 @@ async function syncWindowAfterRestart(
     started.ready.url,
     started.ready.origin
   )
-  try {
-    await win.loadURL(nextUrl)
-  } catch (err) {
-    if (
-      mainWindow === win &&
-      !win.isDestroyed() &&
-      !(err instanceof Error && isAbortLoadError(err)) &&
-      !isQuitting() &&
-      !started.stopping &&
-      !started.closed
-    ) {
-      failAndQuit('Could not open the local viewer window.')
-    }
-  }
+  await startMainWindowLoad(
+    win,
+    nextUrl,
+    started.ready.origin,
+    () => !isQuitting() && !started.stopping && !started.closed
+  )
 }
 
 function closeMainWindow(): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    const win = mainWindow
-    mainWindow = null
+  const win = mainWindow
+  if (win && !win.isDestroyed()) {
+    clearMainWindowState(win)
     win.close()
   }
 }
@@ -634,14 +1003,11 @@ async function restartViewer(): Promise<void> {
     throw new Error('The viewer is not running.')
   }
 
+  const previousOrigin = collectorState.origin
+  const current = collectorState.collector
   const controller = new AbortController()
-  const run = (async (): Promise<void> => {
-    const previousOrigin = trustedWindowOrigin ?? activeRunningOrigin()
-    const current = activeRunningCollector()
-    trustedWindowOrigin = null
-    if (current) {
-      await stopCollector(current)
-    }
+  const run = Promise.resolve().then(async (): Promise<void> => {
+    await stopCollector(current)
     if (isQuitting() || controller.signal.aborted) {
       return
     }
@@ -659,8 +1025,7 @@ async function restartViewer(): Promise<void> {
           startErr instanceof Error
             ? startErr.message
             : 'Could not launch the viewer.'
-        collectorState = { status: 'failed', error: message }
-        trustedWindowOrigin = null
+        setCollectorState({ status: 'failed', error: message })
         try {
           await openOrFocusRecoveryWindow(message)
         } catch {
@@ -678,28 +1043,75 @@ async function restartViewer(): Promise<void> {
       await stopCollector(started)
       return
     }
-    trustedWindowOrigin = started.ready.origin
+    if (
+      collectorState.status === 'restarting' &&
+      collectorState.promise === run
+    ) {
+      setCollectorState({
+        status: 'restarting',
+        previousOrigin,
+        nextOrigin: started.ready.origin,
+        controller,
+        promise: run,
+      })
+    }
     await syncWindowAfterRestart(previousOrigin, started)
     if (isQuitting() || controller.signal.aborted) {
       await stopCollector(started)
       return
     }
     if (!started.closed) {
-      collectorState = { status: 'running', collector: started }
+      setCollectorState({
+        status: 'running',
+        origin: started.ready.origin,
+        collector: started,
+      })
+      if (openWindowWhenReady) {
+        openWindowWhenReady = false
+        openOrFocusWindow()
+      }
     }
-  })()
+  })
 
-  collectorState = { status: 'restarting', controller, promise: run }
+  setCollectorState({
+    status: 'restarting',
+    previousOrigin,
+    nextOrigin: null,
+    controller,
+    promise: run,
+  })
   try {
     await run
   } finally {
-    if (
-      collectorState.status === 'restarting' &&
-      collectorState.promise === run
-    ) {
-      collectorState = { status: 'idle' }
+    openWindowWhenReady = false
+    const state = getCollectorState()
+    if (state.status === 'restarting' && state.promise === run) {
+      setCollectorState({ status: 'idle' })
     }
   }
+}
+
+function triggerRestartViewer(): void {
+  if (collectorState.status === 'failed') {
+    retryStartupFromRecovery().catch(err => {
+      const message = err instanceof Error ? err.message : String(err)
+      void openOrFocusRecoveryWindow(message).catch(() => {})
+    })
+    return
+  }
+  if (collectorState.status !== 'running') {
+    return
+  }
+  restartViewer().catch(err => {
+    if (collectorState.status === 'failed' || isQuitting()) {
+      return
+    }
+    const message = err instanceof Error ? err.message : String(err)
+    reportError(message)
+    if (!activeRunningCollector() && liveCollectors.size === 0) {
+      app.quit()
+    }
+  })
 }
 
 function buildMenuTemplate(): MenuItemConstructorOptions[] {
@@ -727,30 +1139,7 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
     id: 'restart-viewer',
     label: 'Restart Viewer',
     click: () => {
-      if (collectorState.status === 'failed') {
-        retryStartupFromRecovery().catch(err => {
-          const message = err instanceof Error ? err.message : String(err)
-          void openOrFocusRecoveryWindow(message).catch(() => {})
-        })
-        return
-      }
-      if (collectorState.status !== 'running') {
-        return
-      }
-      restartViewer().catch(err => {
-        if (collectorState.status === 'failed' || isQuitting()) {
-          return
-        }
-        const message = err instanceof Error ? err.message : String(err)
-        if (HEADLESS_MODE) {
-          console.error(`[${APP_NAME}] ${message}`)
-        } else {
-          dialog.showErrorBox(APP_NAME, message)
-        }
-        if (!activeRunningCollector() && liveCollectors.size === 0) {
-          app.quit()
-        }
-      })
+      triggerRestartViewer()
     },
   }
 
@@ -805,14 +1194,14 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
 }
 
 ipcMain.handle('otel-desktop:restart', async (event: IpcMainInvokeEvent) => {
-  const hasWindow = Boolean(mainWindow && !mainWindow.isDestroyed())
+  const wc = getLiveWindowWebContents(mainWindow)
   if (
     !isAuthorizedRestartSender({
-      hasWindow,
-      sameWebContents: event.sender === mainWindow?.webContents,
-      sameMainFrame: event.senderFrame === mainWindow?.webContents.mainFrame,
+      hasWindow: wc !== null,
+      sameWebContents: wc !== null && event.sender === wc,
+      sameMainFrame: wc !== null && event.senderFrame === wc.mainFrame,
       frameUrl: event.senderFrame?.url ?? '',
-      trustedOrigin: trustedWindowOrigin,
+      collectorState,
     })
   ) {
     throw new Error('Unauthorized restart request.')
@@ -821,13 +1210,12 @@ ipcMain.handle('otel-desktop:restart', async (event: IpcMainInvokeEvent) => {
 })
 
 function assertAuthorizedRecoverySender(event: IpcMainInvokeEvent): void {
-  const hasWindow = Boolean(recoveryWindow && !recoveryWindow.isDestroyed())
+  const wc = getLiveWindowWebContents(recoveryWindow)
   if (
     !isAuthorizedRecoverySender({
-      hasWindow,
-      sameWebContents: event.sender === recoveryWindow?.webContents,
-      sameMainFrame:
-        event.senderFrame === recoveryWindow?.webContents.mainFrame,
+      hasWindow: wc !== null,
+      sameWebContents: wc !== null && event.sender === wc,
+      sameMainFrame: wc !== null && event.senderFrame === wc.mainFrame,
       frameUrl: event.senderFrame?.url ?? '',
     })
   ) {
@@ -863,9 +1251,11 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
   if (isQuitting() || activeRunningCollector() !== null) {
     return
   }
-  if (recoveryWindow && !recoveryWindow.isDestroyed()) {
-    recoveryWindow.webContents.send('otel-recovery:state', state)
-    focusAppAndWindow(recoveryWindow)
+  const existingRecovery = recoveryWindow
+  const existingWc = getLiveWindowWebContents(existingRecovery)
+  if (existingRecovery && existingWc) {
+    existingWc.send('otel-recovery:state', state)
+    focusAppAndWindow(existingRecovery)
     return
   }
 
@@ -901,7 +1291,23 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
     }
   })
 
-  await win.loadURL(RECOVERY_URL)
+  try {
+    await win.loadURL(RECOVERY_URL)
+  } catch (err) {
+    const errorObj = err instanceof Error ? err : null
+    const ignorable =
+      isIgnorableLoadFailure(win, errorObj) || activeRunningCollector() !== null
+    if (recoveryWindow === win) {
+      recoveryWindow = null
+    }
+    if (!win.isDestroyed()) {
+      win.destroy()
+    }
+    if (ignorable) {
+      return
+    }
+    throw err
+  }
   if (isQuitting() || activeRunningCollector() !== null) {
     if (!win.isDestroyed()) {
       win.close()
@@ -913,12 +1319,9 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
       collectorState.status === 'failed' && collectorState.error !== error
         ? await buildRecoveryState(collectorState.error)
         : state
-    if (
-      !win.isDestroyed() &&
-      !isQuitting() &&
-      activeRunningCollector() === null
-    ) {
-      win.webContents.send('otel-recovery:state', latestState)
+    const liveWc = getLiveWindowWebContents(win)
+    if (liveWc && !isQuitting() && activeRunningCollector() === null) {
+      liveWc.send('otel-recovery:state', latestState)
       focusAppAndWindow(win)
     }
   }
@@ -941,8 +1344,11 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
   }
 
   const controller = new AbortController()
-  const run = (async (): Promise<void> => {
+  const run = Promise.resolve().then(async (): Promise<void> => {
     try {
+      if (isQuitting() || controller.signal.aborted) {
+        return
+      }
       if (ports) {
         const saved = await saveStartupPortsSnapshot(
           {
@@ -967,8 +1373,11 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
         await stopCollector(started)
         return
       }
-      collectorState = { status: 'running', collector: started }
-      trustedWindowOrigin = started.ready.origin
+      setCollectorState({
+        status: 'running',
+        origin: started.ready.origin,
+        collector: started,
+      })
       openOrFocusWindow()
       closeRecoveryWindow()
     } catch (err) {
@@ -977,20 +1386,19 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
       }
       const message =
         err instanceof Error ? err.message : 'Could not launch the viewer.'
-      collectorState = { status: 'failed', error: message }
+      setCollectorState({ status: 'failed', error: message })
       throw new Error(message)
     }
-  })()
+  })
 
-  collectorState = { status: 'starting', controller, promise: run }
+  setCollectorState({ status: 'starting', controller, promise: run })
   try {
     await run
   } finally {
-    if (
-      collectorState.status === 'starting' &&
-      collectorState.promise === run
-    ) {
-      collectorState = { status: 'idle' }
+    openWindowWhenReady = false
+    const state = getCollectorState()
+    if (state.status === 'starting' && state.promise === run) {
+      setCollectorState({ status: 'idle' })
     }
   }
 }
@@ -1027,57 +1435,83 @@ ipcMain.handle('otel-recovery:quit', (event: IpcMainInvokeEvent) => {
 })
 
 function focusActiveSurface(): void {
-  if (isQuitting()) {
-    return
-  }
-  if (collectorState.status === 'failed') {
-    if (recoveryWindow && !recoveryWindow.isDestroyed()) {
-      focusAppAndWindow(recoveryWindow)
-    } else {
-      void openOrFocusRecoveryWindow(collectorState.error).catch(() => {})
-    }
-    return
-  }
-  if (collectorState.status === 'running') {
-    openOrFocusWindow()
-    return
-  }
-  if (!HEADLESS_MODE && process.platform === 'darwin') {
-    app.show()
-    app.focus({ steal: true })
+  const action = resolveFocusSurfaceAction({
+    status: collectorState.status,
+    isQuitting: isQuitting(),
+    hasMainWindow: getLiveWindowWebContents(mainWindow) !== null,
+  })
+  switch (action) {
+    case 'none':
+      return
+    case 'focus-or-open-recovery':
+      if (collectorState.status !== 'failed') {
+        return
+      }
+      if (recoveryWindow && getLiveWindowWebContents(recoveryWindow) !== null) {
+        focusAppAndWindow(recoveryWindow)
+      } else {
+        void openOrFocusRecoveryWindow(collectorState.error).catch(() => {})
+      }
+      return
+    case 'open-or-focus-main':
+      openOrFocusWindow()
+      return
+    case 'focus-existing-main':
+      if (mainWindow && getLiveWindowWebContents(mainWindow) !== null) {
+        focusAppAndWindow(mainWindow)
+      }
+      return
+    case 'defer-open-until-ready':
+      openWindowWhenReady = true
+      if (!HEADLESS_MODE && process.platform === 'darwin') {
+        app.show()
+        app.focus({ steal: true })
+      }
+      return
   }
 }
 
-async function performQuitCleanup(): Promise<void> {
+async function performQuitCleanup(
+  previousState: CollectorState
+): Promise<void> {
+  destroyTray()
   if (
-    collectorState.status === 'starting' ||
-    collectorState.status === 'restarting'
+    previousState.status === 'starting' ||
+    previousState.status === 'restarting'
   ) {
-    collectorState.controller.abort()
-    await Promise.allSettled([collectorState.promise])
+    previousState.controller.abort()
+    await Promise.allSettled([previousState.promise])
   }
   const active = Array.from(liveCollectors)
   await Promise.allSettled(active.map(instance => stopCollector(instance)))
-  trustedWindowOrigin = null
 }
 
 app.on('before-quit', event => {
-  if (quitCleanupDone && liveCollectors.size === 0) {
+  if (quitCleanupDone) {
     return
   }
   event.preventDefault()
   if (collectorState.status === 'quitting') {
     return
   }
-  const cleanupPromise = performQuitCleanup().finally(() => {
-    quitCleanupDone = true
-    app.quit()
-  })
-  collectorState = { status: 'quitting', promise: cleanupPromise }
+  const previousState = collectorState
+  const cleanupPromise = Promise.resolve()
+    .then(() => performQuitCleanup(previousState))
+    .catch(() => {})
+    .finally(() => {
+      quitCleanupDone = true
+      app.quit()
+    })
+  setCollectorState({ status: 'quitting', promise: cleanupPromise })
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (
+    shouldQuitOnAllWindowsClosed({
+      hasTray: hasActiveTray(),
+      platform: process.platform,
+    })
+  ) {
     app.quit()
   }
 })
@@ -1096,12 +1530,26 @@ if (!app.requestSingleInstanceLock()) {
   app
     .whenReady()
     .then(async () => {
+      if (isQuitting()) {
+        return
+      }
       app.setName(APP_NAME)
       if (HEADLESS_MODE) {
         app.dock?.hide()
+        globalThis.__otelDesktopHeadlessTray = {
+          getTray: () => tray,
+          getTrayIcon: () => trayIcon,
+          getContextMenu: () => trayContextMenu,
+          hasActiveTray,
+          getCollectorStatus: () => collectorState.status,
+          getCollectorGeneration: () =>
+            activeRunningCollector()?.generation ?? null,
+          getCollectorPid: () => activeRunningCollector()?.child.pid ?? null,
+        }
       }
       configureDefaultSession()
       Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()))
+      setupTray()
 
       const rawArgs = app.isPackaged
         ? process.argv.slice(1)
@@ -1124,8 +1572,11 @@ if (!app.requestSingleInstanceLock()) {
       )
 
       const controller = new AbortController()
-      const startupPromise = (async (): Promise<void> => {
+      const startupPromise = Promise.resolve().then(async (): Promise<void> => {
         try {
+          if (isQuitting() || controller.signal.aborted) {
+            return
+          }
           const started = await startCollector(
             resolvedBinaryPath,
             resolvedCollectorArgs,
@@ -1135,24 +1586,43 @@ if (!app.requestSingleInstanceLock()) {
             await stopCollector(started)
             return
           }
-          collectorState = { status: 'running', collector: started }
-          trustedWindowOrigin = started.ready.origin
-          openOrFocusWindow()
+          setCollectorState({
+            status: 'running',
+            origin: started.ready.origin,
+            collector: started,
+          })
+          const shouldOpen =
+            openWindowWhenReady ||
+            shouldOpenWindowOnStartup({
+              openBrowser: started.ready.openBrowser,
+              hasTray: hasActiveTray(),
+              platform: process.platform,
+            })
+          openWindowWhenReady = false
+          if (shouldOpen) {
+            openOrFocusWindow()
+          }
         } catch (err) {
           if (isQuitting() || controller.signal.aborted) {
             return
           }
           const message =
             err instanceof Error ? err.message : 'Could not launch the viewer.'
-          collectorState = { status: 'failed', error: message }
+          setCollectorState({ status: 'failed', error: message })
           await openOrFocusRecoveryWindow(message)
+        } finally {
+          openWindowWhenReady = false
+          const state = getCollectorState()
+          if (state.status === 'starting' && state.promise === startupPromise) {
+            setCollectorState({ status: 'idle' })
+          }
         }
-      })()
-      collectorState = {
+      })
+      setCollectorState({
         status: 'starting',
         controller,
         promise: startupPromise,
-      }
+      })
       await startupPromise
     })
     .catch(err => {

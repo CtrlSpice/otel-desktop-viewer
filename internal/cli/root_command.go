@@ -138,12 +138,13 @@ func newRootCommandWithDefaults(
 				FlagBlockedValues:      flagValues,
 			})
 			runCtx := cmd.Context()
-			if os.Getenv("OTEL_DESKTOP_WATCH_STDIN") == "1" {
+			watchStdin := os.Getenv("OTEL_DESKTOP_WATCH_STDIN") == "1"
+			if watchStdin {
 				var cancel context.CancelFunc
 				runCtx, cancel = watchStdinEOF(runCtx, cmd.InOrStdin())
 				defer cancel()
 			}
-			if effectiveOpenBrowser {
+			if effectiveOpenBrowser && !watchStdin {
 				go openViewerAfterDelay(runCtx, resolved.Effective.Host, resolved.Effective.BrowserPort, openURL)
 			}
 			return runViewer(runCtx, collectorSettings)

@@ -979,6 +979,9 @@ describe('SettingsButton', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Settings' })
     expect(dialog).toBeInTheDocument()
     expect(
+      within(dialog).getByRole('checkbox', { name: 'Open window on startup' })
+    ).toBeVisible()
+    expect(
       within(dialog).queryByLabelText('Open browser on startup')
     ).not.toBeInTheDocument()
     const restartBtn = await within(dialog).findByRole('button', {
@@ -1366,6 +1369,93 @@ describe('SettingsButton', () => {
       within(dialog).queryByRole('button', {
         name: 'Apply Open browser on startup',
       })
+    ).not.toBeInTheDocument()
+  })
+
+  it('toggles, discards, saves, and resets Open window on startup in desktop mode', async () => {
+    const user = userEvent.setup()
+    window.otelDesktop = {
+      restartServer: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
+      onMenuAction: () => () => {},
+    }
+
+    const savedSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: { openBrowser: false },
+      restartRequired: true,
+      restartRequiredFields: ['openBrowser'],
+    }
+    const resetSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: {},
+      restartRequired: false,
+      restartRequiredFields: [],
+    }
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(initialSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    const updateSpy = vi
+      .spyOn(telemetryAPI, 'updateSettings')
+      .mockResolvedValueOnce(savedSnapshot)
+      .mockResolvedValueOnce(resetSnapshot)
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+
+    const checkbox = within(dialog).getByRole('checkbox', {
+      name: 'Open window on startup',
+    })
+    expect(checkbox).toBeVisible()
+    expect(checkbox).toBeChecked()
+    expect(
+      within(dialog).queryByRole('checkbox', {
+        name: 'Open browser on startup',
+      })
+    ).not.toBeInTheDocument()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Reset' })
+    ).not.toBeInTheDocument()
+
+    // Inline Discard reverts the desktop checkbox without saving.
+    await user.click(checkbox)
+    expect(checkbox).not.toBeChecked()
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Discard Open window on startup changes',
+      })
+    )
+    expect(checkbox).toBeChecked()
+    expect(checkbox).toHaveFocus()
+    expect(updateSpy).not.toHaveBeenCalled()
+
+    // Inline Apply persists { openBrowser: false } and exposes Reset.
+    await user.click(checkbox)
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Apply Open window on startup',
+      })
+    )
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenNthCalledWith(
+        1,
+        { openBrowser: false },
+        expect.any(AbortSignal)
+      )
+    )
+    expect(checkbox).not.toBeChecked()
+
+    // Reset clears openBrowser back to default in desktop mode.
+    await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenNthCalledWith(2, {}, expect.any(AbortSignal))
+    )
+    expect(checkbox).toBeChecked()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Reset' })
     ).not.toBeInTheDocument()
   })
 

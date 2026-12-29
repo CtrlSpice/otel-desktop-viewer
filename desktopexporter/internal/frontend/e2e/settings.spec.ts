@@ -972,9 +972,29 @@ test('opens Settings from Electron menu bridge and runs Restart now cleanly', as
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
+  const openWindowCheckbox = dialog.getByRole('checkbox', {
+    name: 'Open window on startup',
+  })
+  await expect(openWindowCheckbox).toBeVisible()
+  await expect(openWindowCheckbox).toBeChecked()
   await expect(
     dialog.getByRole('checkbox', { name: 'Open browser on startup' })
   ).toHaveCount(0)
+
+  await openWindowCheckbox.uncheck()
+  await expect(
+    dialog.getByRole('button', { name: 'Apply Open window on startup' })
+  ).toBeVisible()
+  const discardOpenWindow = dialog.getByRole('button', {
+    name: 'Discard Open window on startup changes',
+  })
+  await expect(discardOpenWindow).toBeVisible()
+  const openWindowAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(openWindowAxe.violations).toEqual([])
+  await discardOpenWindow.click()
+  await expect(openWindowCheckbox).toBeChecked()
 
   await dialog.getByRole('textbox', { name: 'Browser UI port' }).fill('8095')
   await dialog.getByRole('button', { name: 'Apply Browser UI port' }).click()
