@@ -7,18 +7,12 @@
 
 <p>
   <a href="docs/screenshots/home.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/home-light-preview.png"><img src="docs/screenshots/home-preview.png" width="100%" alt="Home: service activity bubbles, topology map, and correlated telemetry. Open the full-size screenshot."></picture></a>
-  <br>
-  <sub><strong>Home</strong> · Service activity bubbles, topology map, and correlated telemetry</sub>
 </p>
 <p>
   <a href="docs/screenshots/traces.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traces-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traces-light-preview.png"><img src="docs/screenshots/traces-preview.png" width="49%" alt="Traces: multi-service agent waterfall with nested attributes and span events. Open the full-size screenshot."></picture></a>&nbsp;&nbsp;<a href="docs/screenshots/metrics.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/metrics-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/metrics-light-preview.png"><img src="docs/screenshots/metrics-preview.png" width="49%" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></picture></a>
-  <br>
-  <sub><strong>Traces</strong> · Agent waterfall, nested attributes, and events &nbsp;|&nbsp; <strong>Metrics</strong> · Latency heatmap, percentiles, and datapoints</sub>
 </p>
 <p>
   <a href="docs/screenshots/logs.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/logs-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/logs-light-preview.png"><img src="docs/screenshots/logs-preview.png" width="49%" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></picture></a>&nbsp;&nbsp;<a href="docs/screenshots/evals.png"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/evals-preview.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/evals-light-preview.png"><img src="docs/screenshots/evals-preview.png" width="49%" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></picture></a>
-  <br>
-  <sub><strong>Logs</strong> · Severity overview, trace context, and retries &nbsp;|&nbsp; <strong>Evals</strong> · Cost-versus-pass Pareto, barcodes, and trials</sub>
 </p>
 
 ## 1. Install the viewer
