@@ -686,6 +686,30 @@ async function postFixtureRequest(
   assert.equal(ingestRes.status, 200)
 }
 
+function captureElectronDiagnostics(
+  electronApp: ElectronApplication
+): () => string {
+  const stderrChunks: string[] = []
+  let exitInfo: string | null = null
+  const proc = electronApp.process()
+  proc.stderr?.on('data', chunk => {
+    stderrChunks.push(String(chunk))
+    if (stderrChunks.length > 40) {
+      stderrChunks.shift()
+    }
+  })
+  proc.once('exit', (code, signal) => {
+    exitInfo = `code=${String(code)} signal=${String(signal)}`
+  })
+  return () => {
+    const stderr = stderrChunks.join('').trim()
+    return [
+      `electron exit: ${exitInfo ?? 'still running'}`,
+      stderr ? `electron stderr:\n${stderr}` : 'electron stderr: <empty>',
+    ].join('\n')
+  }
+}
+
 async function runBackgroundStartupCase(options: {
   settingsOpenBrowser: boolean
   extraLaunchArgs: ReadonlyArray<string>
@@ -739,6 +763,7 @@ async function runBackgroundStartupCase(options: {
       args: launchArgs,
       env,
     })
+    const getDiagnostics = captureElectronDiagnostics(electronApp)
 
     let exitedViaTrayQuit = false
     try {
@@ -1052,6 +1077,9 @@ async function runBackgroundStartupCase(options: {
       exitedViaTrayQuit = true
       assert.equal(exitCode, 0)
       assert.equal(exitSignal, null)
+    } catch (err) {
+      console.error(getDiagnostics())
+      throw err
     } finally {
       if (!exitedViaTrayQuit) {
         await electronApp.close()
