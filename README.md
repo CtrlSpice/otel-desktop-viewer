@@ -6,16 +6,19 @@
 `otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, a queryable CLI, and a built-in Model Context Protocol (MCP) server into one local install.
 
 <p align="center">
-  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: multi-service activity bubbles, service map, and correlated logs. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Traces: a multi-service agent investigation waterfall with nested attributes and span events. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="100%" alt="Home: service activity bubbles, topology map, and correlated telemetry. Open the full-size screenshot."></a>
+  <br>
+  <sub><strong>Home</strong> · Service activity bubbles, topology map, and correlated telemetry</sub>
 </p>
 <p align="center">
-  <a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" alt="Traces: multi-service agent waterfall with nested attributes and span events. Open the full-size screenshot."></a>&nbsp;&nbsp;<a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></a>
+  <br>
+  <sub><strong>Traces</strong> · Agent waterfall, nested attributes, and events &nbsp;|&nbsp; <strong>Metrics</strong> · Latency heatmap, percentiles, and datapoints</sub>
 </p>
 <p align="center">
-  <a href="docs/screenshots/evals.png"><img src="docs/screenshots/evals-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/mcp.png"><img src="docs/screenshots/mcp-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="MCP: inline DuckDB-backed latency heatmap and checkout trace waterfall rendered by draw_telemetry. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></a>&nbsp;&nbsp;<a href="docs/screenshots/evals.png"><img src="docs/screenshots/evals-preview.png" width="49%" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></a>
+  <br>
+  <sub><strong>Logs</strong> · Severity overview, trace context, and retries &nbsp;|&nbsp; <strong>Evals</strong> · Cost-versus-pass Pareto, barcodes, and trials</sub>
 </p>
 
 ## 1. Install the viewer
@@ -213,10 +216,6 @@ otel-desktop-viewer mcp
 ```
 
 The MCP server exposes 10 read-only telemetry tools (`discover_telemetry`, `search_traces`, `get_trace`, `search_logs`, `get_log`, `search_metrics`, `get_metric`, `search_evals`, `get_eval`, and `query_telemetry`) plus `draw_telemetry` for live DuckDB-backed inline visuals in hosts that advertise MCP Apps UI support (`io.modelcontextprotocol/ui`). See the [MCP plugin skill](plugins/otel-desktop-viewer/skills/otel/SKILL.md) for the recommended tool workflow.
-
-<a href="docs/screenshots/walkthrough-mcp.png"><img src="docs/screenshots/walkthrough-mcp.png" width="100%" alt="Annotated MCP canvas showing read tools and draw_telemetry rendering a live DuckDB-backed Pareto scatter, baseline comparison tree, and context attachment."></a>
-
-<p align="center"><em>Query DuckDB through structured MCP tools and render interactive telemetry visuals inline.</em></p>
 
 Agents can also inspect stored telemetry through the CLI:
 
