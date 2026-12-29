@@ -9,6 +9,7 @@ import {
   session,
   shell,
   Tray,
+  type Event as ElectronEvent,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
   type NativeImage,
@@ -40,6 +41,7 @@ import {
   type DesktopMenuAction,
   formatCollectorExitError,
   isAuthorizedRestartSender,
+  isTrayHostAvailable,
   normalizeExternalHttpsUrl,
   normalizeLocalViewerUrl,
   resolveBinaryPath,
@@ -64,7 +66,9 @@ const TRAY_DISABLED = process.env['OTEL_DESKTOP_DISABLE_TRAY'] === '1'
 
 type HeadlessTrayInspector = {
   getTray: () => Tray | null
+  getTrayIcon: () => NativeImage | null
   getContextMenu: () => Menu | null
+  hasActiveTray: () => boolean
   getCollectorGeneration: () => number | null
   getCollectorPid: () => number | null
 }
@@ -109,14 +113,26 @@ type CollectorState =
 
 type StartupPhase = 'waiting' | 'verifying' | 'settled'
 
+const ERR_ABORTED_CODE = -3
+
+type ActiveMainWindowLoad = {
+  id: number
+  win: BrowserWindow
+  settled: Promise<void>
+}
+
 const liveCollectors = new Set<RunningCollector>()
 
 let collectorState: CollectorState = { status: 'idle' }
 let trustedWindowOrigin: string | null = null
 let mainWindow: BrowserWindow | null = null
+let mainWindowLoadSeq = 0
+let mainWindowLoadId = 0
 let mainWindowLoadingOrigin: string | null = null
+let activeMainWindowLoad: ActiveMainWindowLoad | null = null
 let recoveryWindow: BrowserWindow | null = null
 let tray: Tray | null = null
+let trayIcon: NativeImage | null = null
 let trayContextMenu: Menu | null = null
 let openWindowWhenReady = false
 let resolvedBinaryPath = ''
@@ -146,8 +162,18 @@ function resolveLinuxWindowIcon(): string | undefined {
   return path.join(import.meta.dirname, 'icon.png')
 }
 
+function hasTrayHost(): boolean {
+  return isTrayHostAvailable({
+    platform: process.platform,
+    env: process.env,
+  })
+}
+
 function hasActiveTray(): boolean {
-  return tray !== null && !tray.isDestroyed()
+  if (tray === null || tray.isDestroyed()) {
+    return false
+  }
+  return hasTrayHost()
 }
 
 function getCollectorState(): CollectorState {
@@ -183,12 +209,6 @@ function loadTrayIcon(): NativeImage | null {
     })
     if (icon.isEmpty()) {
       return null
-    }
-    if (process.platform === 'darwin') {
-      const { width, height } = icon.getSize()
-      if (width > 18 || height > 18) {
-        return icon.resize({ width: 16, height: 16 })
-      }
     }
     return icon
   } catch (err) {
@@ -283,7 +303,11 @@ function refreshTrayMenu(): void {
 }
 
 function setupTray(): void {
-  if (TRAY_DISABLED || hasActiveTray()) {
+  if (
+    TRAY_DISABLED ||
+    (tray !== null && !tray.isDestroyed()) ||
+    !hasTrayHost()
+  ) {
     return
   }
   const icon = loadTrayIcon()
@@ -296,6 +320,7 @@ function setupTray(): void {
   } catch (err) {
     console.warn(`[${APP_NAME}] Could not create tray icon:`, err)
     tray = null
+    trayIcon = null
     trayContextMenu = null
     return
   }
@@ -306,11 +331,13 @@ function setupTray(): void {
     })
   }
   tray = nextTray
+  trayIcon = icon
   refreshTrayMenu()
 }
 
 function destroyTray(): void {
   trayContextMenu = null
+  trayIcon = null
   if (tray && !tray.isDestroyed()) {
     tray.destroy()
   }
@@ -445,31 +472,54 @@ function focusAppAndWindow(win: BrowserWindow): void {
   win.focus()
 }
 
-function loadViewerUrl(
+function startMainWindowLoad(
   win: BrowserWindow,
   targetUrl: string,
-  targetOrigin: string
-): void {
+  targetOrigin: string,
+  shouldFailOnError: () => boolean
+): Promise<void> {
+  const loadId = ++mainWindowLoadSeq
+  mainWindowLoadId = loadId
   mainWindowLoadingOrigin = targetOrigin
-  win
+  const settled = win
     .loadURL(targetUrl)
     .catch(err => {
       if (
         mainWindow === win &&
+        mainWindowLoadId === loadId &&
         !win.isDestroyed() &&
         !(err instanceof Error && isAbortLoadError(err)) &&
-        !isQuitting() &&
-        collectorState.status !== 'restarting' &&
-        collectorState.status !== 'failed'
+        shouldFailOnError()
       ) {
         failAndQuit('Could not open the local viewer window.')
       }
     })
     .finally(() => {
-      if (mainWindow === win && mainWindowLoadingOrigin === targetOrigin) {
+      if (mainWindow === win && mainWindowLoadId === loadId) {
         mainWindowLoadingOrigin = null
       }
+      if (activeMainWindowLoad?.id === loadId) {
+        activeMainWindowLoad = null
+      }
     })
+  activeMainWindowLoad = { id: loadId, win, settled }
+  return settled
+}
+
+function loadViewerUrl(
+  win: BrowserWindow,
+  targetUrl: string,
+  targetOrigin: string
+): void {
+  void startMainWindowLoad(
+    win,
+    targetUrl,
+    targetOrigin,
+    () =>
+      !isQuitting() &&
+      collectorState.status !== 'restarting' &&
+      collectorState.status !== 'failed'
+  )
 }
 
 function openOrFocusWindow(): BrowserWindow | null {
@@ -482,7 +532,6 @@ function openOrFocusWindow(): BrowserWindow | null {
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     const alreadyLoadingInitialOrigin =
-      mainWindow.webContents.isLoadingMainFrame() &&
       mainWindowLoadingOrigin === initialOrigin
     if (
       !sameOrigin(mainWindow.webContents.mainFrame.url, initialOrigin) &&
@@ -536,7 +585,11 @@ function openOrFocusWindow(): BrowserWindow | null {
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      mainWindowLoadId = 0
       mainWindowLoadingOrigin = null
+    }
+    if (activeMainWindowLoad?.win === win) {
+      activeMainWindowLoad = null
     }
   })
 
@@ -550,24 +603,88 @@ async function waitForMainFrameLoad(win: BrowserWindow): Promise<void> {
   if (win.isDestroyed()) {
     return
   }
-  const awaitingInitialOrigin =
-    win === mainWindow &&
-    mainWindowLoadingOrigin !== null &&
-    !sameOrigin(win.webContents.mainFrame.url, mainWindowLoadingOrigin)
-  if (!win.webContents.isLoadingMainFrame() && !awaitingInitialOrigin) {
+  if (activeMainWindowLoad?.win === win) {
+    while (!win.isDestroyed()) {
+      const activeLoad = activeMainWindowLoad
+      if (activeLoad?.win !== win) {
+        return
+      }
+      await new Promise<void>(resolve => {
+        const onClosed = (): void => {
+          resolve()
+        }
+        win.once('closed', onClosed)
+        void activeLoad.settled.finally(() => {
+          if (!win.isDestroyed()) {
+            win.removeListener('closed', onClosed)
+          }
+          resolve()
+        })
+      })
+    }
     return
   }
-  await new Promise<void>(resolve => {
-    const settle = (): void => {
-      win.webContents.removeListener('did-finish-load', settle)
-      win.webContents.removeListener('did-fail-load', settle)
-      win.removeListener('closed', settle)
-      resolve()
+
+  const wc = win.webContents
+  if (wc.isDestroyed() || !wc.isLoadingMainFrame()) {
+    return
+  }
+  const shouldWaitForActiveLoad = await new Promise<boolean>(resolve => {
+    let done = false
+    const settle = (retryWithActiveLoad: boolean): void => {
+      if (done) {
+        return
+      }
+      done = true
+      if (!wc.isDestroyed()) {
+        wc.removeListener('did-finish-load', onFinish)
+        wc.removeListener('did-stop-loading', onStopLoading)
+        wc.removeListener('did-fail-load', onFail)
+      }
+      if (!win.isDestroyed()) {
+        win.removeListener('closed', onClosed)
+      }
+      resolve(retryWithActiveLoad)
     }
-    win.webContents.once('did-finish-load', settle)
-    win.webContents.once('did-fail-load', settle)
-    win.once('closed', settle)
+    const onFinish = (): void => {
+      settle(false)
+    }
+    const onStopLoading = (): void => {
+      settle(activeMainWindowLoad?.win === win)
+    }
+    const onClosed = (): void => {
+      settle(false)
+    }
+    const onFail = (
+      _event: ElectronEvent,
+      errorCode: number,
+      _errorDescription: string,
+      _validatedURL: string,
+      isMainFrame: boolean
+    ): void => {
+      if (!isMainFrame) {
+        return
+      }
+      if (
+        errorCode === ERR_ABORTED_CODE &&
+        win === mainWindow &&
+        mainWindowLoadingOrigin !== null
+      ) {
+        if (activeMainWindowLoad?.win === win) {
+          settle(true)
+        }
+        return
+      }
+      settle(false)
+    }
+    wc.once('did-finish-load', onFinish)
+    wc.once('did-stop-loading', onStopLoading)
+    wc.on('did-fail-load', onFail)
+    win.once('closed', onClosed)
   })
+  if (shouldWaitForActiveLoad) {
+    await waitForMainFrameLoad(win)
+  }
 }
 
 async function sendMenuAction(action: DesktopMenuAction): Promise<void> {
@@ -601,7 +718,13 @@ async function sendMenuAction(action: DesktopMenuAction): Promise<void> {
 async function stopCollector(instance: RunningCollector): Promise<void> {
   instance.stopping = true
   const { child } = instance
-  if (instance.closed || child.pid === undefined) {
+  if (instance.closed) {
+    liveCollectors.delete(instance)
+    return
+  }
+  if (child.pid === undefined) {
+    instance.closed = true
+    liveCollectors.delete(instance)
     return
   }
 
@@ -737,6 +860,10 @@ async function startCollector(
     }
 
     child.once('error', () => {
+      if (child.pid === undefined) {
+        instance.closed = true
+        liveCollectors.delete(instance)
+      }
       finishReject(
         new Error('Could not start the bundled otel-desktop-viewer executable.')
       )
@@ -803,26 +930,23 @@ async function syncWindowAfterRestart(
     started.ready.url,
     started.ready.origin
   )
-  try {
-    await win.loadURL(nextUrl)
-  } catch (err) {
-    if (
-      mainWindow === win &&
-      !win.isDestroyed() &&
-      !(err instanceof Error && isAbortLoadError(err)) &&
-      !isQuitting() &&
-      !started.stopping &&
-      !started.closed
-    ) {
-      failAndQuit('Could not open the local viewer window.')
-    }
-  }
+  await startMainWindowLoad(
+    win,
+    nextUrl,
+    started.ready.origin,
+    () => !isQuitting() && !started.stopping && !started.closed
+  )
 }
 
 function closeMainWindow(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     const win = mainWindow
     mainWindow = null
+    mainWindowLoadId = 0
+    mainWindowLoadingOrigin = null
+    if (activeMainWindowLoad?.win === win) {
+      activeMainWindowLoad = null
+    }
     win.close()
   }
 }
@@ -1283,7 +1407,7 @@ async function performQuitCleanup(): Promise<void> {
 }
 
 app.on('before-quit', event => {
-  if (quitCleanupDone && liveCollectors.size === 0) {
+  if (quitCleanupDone) {
     return
   }
   event.preventDefault()
@@ -1330,7 +1454,9 @@ if (!app.requestSingleInstanceLock()) {
         app.dock?.hide()
         globalThis.__otelDesktopHeadlessTray = {
           getTray: () => tray,
+          getTrayIcon: () => trayIcon,
           getContextMenu: () => trayContextMenu,
+          hasActiveTray,
           getCollectorGeneration: () =>
             activeRunningCollector()?.generation ?? null,
           getCollectorPid: () => activeRunningCollector()?.child.pid ?? null,

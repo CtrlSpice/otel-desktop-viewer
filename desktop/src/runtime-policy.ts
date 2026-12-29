@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 
 export type DesktopMenuAction = 'open-settings' | 'import-otlp'
@@ -67,10 +69,61 @@ export type TrayMenuCapabilities = {
   canQuit: boolean
 }
 
+export type LinuxStatusNotifierTool = 'dbus-send' | 'gdbus'
+
+export type LinuxTrayProbeExecOptions = {
+  encoding: 'utf8'
+  timeout: number
+  env: NodeJS.ProcessEnv
+  stdio: ['ignore', 'pipe', 'ignore']
+}
+
+export type LinuxTrayProbeCommandRunner = (
+  file: LinuxStatusNotifierTool,
+  args: ReadonlyArray<string>,
+  options: LinuxTrayProbeExecOptions
+) => string
+
+export type TrayHostAvailabilityOptions = {
+  platform: NodeJS.Platform
+  env: NodeJS.ProcessEnv
+  runCommand?: LinuxTrayProbeCommandRunner
+  fileExists?: (filePath: string) => boolean
+  timeoutMs?: number
+}
+
 const MAX_EXTERNAL_URL_LENGTH = 2048
 const PORT_MIN = 1
 const PORT_MAX = 65535
 const DEFAULT_VIEWER_VERIFY_TIMEOUT_MS = 5_000
+const DEFAULT_LINUX_TRAY_PROBE_TIMEOUT_MS = 500
+const STRIPPED_LINUX_PROBE_ENV_KEYS = new Set([
+  'APPIMAGE',
+  'APPDIR',
+  'LD_LIBRARY_PATH',
+  'LD_PRELOAD',
+  'GIO_MODULE_DIR',
+])
+const DBUS_SEND_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
+  '--session',
+  '--dest=org.freedesktop.DBus',
+  '--type=method_call',
+  '--print-reply=literal',
+  '/org/freedesktop/DBus',
+  'org.freedesktop.DBus.NameHasOwner',
+  'string:org.kde.StatusNotifierWatcher',
+]
+const GDBUS_STATUS_NOTIFIER_ARGS: ReadonlyArray<string> = [
+  'call',
+  '--session',
+  '--dest',
+  'org.freedesktop.DBus',
+  '--object-path',
+  '/org/freedesktop/DBus',
+  '--method',
+  'org.freedesktop.DBus.NameHasOwner',
+  'org.kde.StatusNotifierWatcher',
+]
 const INVALID_IMPORT_CONFIG_ERROR =
   'The bundled viewer returned an invalid import-config payload.'
 
@@ -345,4 +398,103 @@ export function isAuthorizedRestartSender(
     options.sameMainFrame &&
     sameOrigin(options.frameUrl, options.trustedOrigin)
   )
+}
+
+export function buildCleanLinuxProbeEnv(
+  env: NodeJS.ProcessEnv
+): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || STRIPPED_LINUX_PROBE_ENV_KEYS.has(key)) {
+      continue
+    }
+    cleanEnv[key] = value
+  }
+  return cleanEnv
+}
+
+export function parseLinuxStatusNotifierOutput(
+  tool: LinuxStatusNotifierTool,
+  stdout: string
+): boolean {
+  if (tool === 'dbus-send') {
+    return /^\s*boolean\s+true\s*$/.test(stdout)
+  }
+  return /^\s*\(\s*true\s*,?\s*\)\s*$/.test(stdout)
+}
+
+const defaultLinuxTrayProbeRunner: LinuxTrayProbeCommandRunner = (
+  file,
+  args,
+  options
+) => execFileSync(file, args, options)
+
+function isCommandNotFoundError(cause: unknown): boolean {
+  return cause instanceof Error && 'code' in cause && cause.code === 'ENOENT'
+}
+
+export function hasLinuxStatusNotifierHost(
+  options: Omit<TrayHostAvailabilityOptions, 'platform'>
+): boolean {
+  const override = options.env['OTEL_DESKTOP_LINUX_TRAY_HOST']?.trim()
+  if (override === '1') {
+    return true
+  }
+  if (override === '0') {
+    return false
+  }
+  if (options.env['OTEL_DESKTOP_HEADLESS'] === '1') {
+    return true
+  }
+
+  const fileExists = options.fileExists ?? existsSync
+  const hasDbusAddress = Boolean(
+    options.env['DBUS_SESSION_BUS_ADDRESS']?.trim()
+  )
+  const xdgRuntimeDir = options.env['XDG_RUNTIME_DIR']?.trim()
+  const hasRuntimeBusSocket =
+    xdgRuntimeDir !== undefined &&
+    xdgRuntimeDir !== '' &&
+    path.posix.isAbsolute(xdgRuntimeDir) &&
+    fileExists(path.posix.join(xdgRuntimeDir, 'bus'))
+  if (!hasDbusAddress && !hasRuntimeBusSocket) {
+    return false
+  }
+
+  const runCommand = options.runCommand ?? defaultLinuxTrayProbeRunner
+  const probeOptions: LinuxTrayProbeExecOptions = {
+    encoding: 'utf8',
+    timeout: options.timeoutMs ?? DEFAULT_LINUX_TRAY_PROBE_TIMEOUT_MS,
+    env: buildCleanLinuxProbeEnv(options.env),
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }
+
+  try {
+    const stdout = runCommand(
+      'dbus-send',
+      DBUS_SEND_STATUS_NOTIFIER_ARGS,
+      probeOptions
+    )
+    return parseLinuxStatusNotifierOutput('dbus-send', stdout)
+  } catch (err) {
+    if (!isCommandNotFoundError(err)) {
+      return false
+    }
+  }
+
+  try {
+    const stdout = runCommand('gdbus', GDBUS_STATUS_NOTIFIER_ARGS, probeOptions)
+    return parseLinuxStatusNotifierOutput('gdbus', stdout)
+  } catch {
+    return false
+  }
+}
+
+export function isTrayHostAvailable(
+  options: TrayHostAvailabilityOptions
+): boolean {
+  if (options.platform !== 'linux') {
+    return true
+  }
+  return hasLinuxStatusNotifierHost(options)
 }

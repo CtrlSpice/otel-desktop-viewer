@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildCleanLinuxProbeEnv,
   formatCollectorExitError,
+  hasLinuxStatusNotifierHost,
   isAuthorizedRestartSender,
+  isTrayHostAvailable,
   normalizeExternalHttpsUrl,
   normalizeLocalViewerUrl,
+  parseLinuxStatusNotifierOutput,
   resolveBinaryPath,
   resolveRestartTargetUrl,
   resolveSettingsFilePath,
@@ -556,4 +560,282 @@ test('resolveTrayMenuCapabilities gates each item on collector status and viewer
       canQuit: false,
     }
   )
+})
+
+function makeEnoentError(): Error & { code: string } {
+  return Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })
+}
+
+test('buildCleanLinuxProbeEnv strips AppImage loader variables and undefined entries', () => {
+  const cleaned = buildCleanLinuxProbeEnv({
+    PATH: '/usr/bin:/bin',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+    XDG_RUNTIME_DIR: '/run/user/1000',
+    APPIMAGE: '/tmp/app.AppImage',
+    APPDIR: '/tmp/.mount_app',
+    LD_LIBRARY_PATH: '/tmp/.mount_app/usr/lib',
+    LD_PRELOAD: '/tmp/.mount_app/preload.so',
+    GIO_MODULE_DIR: '/tmp/.mount_app/gio',
+    UNSET_VAR: undefined,
+  })
+  assert.deepEqual(cleaned, {
+    PATH: '/usr/bin:/bin',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+    XDG_RUNTIME_DIR: '/run/user/1000',
+  })
+  assert.equal('UNSET_VAR' in cleaned, false)
+})
+
+test('parseLinuxStatusNotifierOutput handles dbus-send and gdbus replies strictly', () => {
+  assert.equal(
+    parseLinuxStatusNotifierOutput('dbus-send', '   boolean true\n'),
+    true
+  )
+  assert.equal(
+    parseLinuxStatusNotifierOutput('dbus-send', 'boolean true'),
+    true
+  )
+  assert.equal(
+    parseLinuxStatusNotifierOutput('dbus-send', '   boolean false\n'),
+    false
+  )
+  assert.equal(
+    parseLinuxStatusNotifierOutput('dbus-send', 'boolean true extra'),
+    false
+  )
+  assert.equal(parseLinuxStatusNotifierOutput('dbus-send', ''), false)
+
+  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(true,)\n'), true)
+  assert.equal(parseLinuxStatusNotifierOutput('gdbus', ' ( true ) '), true)
+  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(false,)\n'), false)
+  assert.equal(parseLinuxStatusNotifierOutput('gdbus', '(true, true)'), false)
+  assert.equal(parseLinuxStatusNotifierOutput('gdbus', ''), false)
+})
+
+test('hasLinuxStatusNotifierHost honors env overrides and headless CI default', () => {
+  let called = false
+  const runCommand = () => {
+    called = true
+    return 'boolean false\n'
+  }
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env: { OTEL_DESKTOP_LINUX_TRAY_HOST: ' 1 ' },
+      runCommand,
+    }),
+    true
+  )
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env: { OTEL_DESKTOP_LINUX_TRAY_HOST: '0', OTEL_DESKTOP_HEADLESS: '1' },
+      runCommand,
+    }),
+    false
+  )
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env: { OTEL_DESKTOP_HEADLESS: '1' },
+      runCommand,
+    }),
+    true
+  )
+  assert.equal(called, false)
+})
+
+test('hasLinuxStatusNotifierHost returns false without DBus address or runtime bus socket', () => {
+  let called = false
+  const runCommand = () => {
+    called = true
+    return 'boolean true\n'
+  }
+  const checkedPaths: string[] = []
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env: {
+        DBUS_SESSION_BUS_ADDRESS: '   ',
+        XDG_RUNTIME_DIR: '/run/user/1000',
+      },
+      fileExists: filePath => {
+        checkedPaths.push(filePath)
+        return false
+      },
+      runCommand,
+    }),
+    false
+  )
+  assert.deepEqual(checkedPaths, ['/run/user/1000/bus'])
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env: { XDG_RUNTIME_DIR: 'relative/dir' },
+      fileExists: () => {
+        throw new Error('relative XDG_RUNTIME_DIR should not be probed')
+      },
+      runCommand,
+    }),
+    false
+  )
+  assert.equal(called, false)
+})
+
+test('hasLinuxStatusNotifierHost discovers XDG_RUNTIME_DIR/bus and cleans env for dbus-send', () => {
+  const seen: Array<{
+    file: string
+    args: ReadonlyArray<string>
+    env: NodeJS.ProcessEnv
+    timeout: number
+    encoding: string
+    stdio: ReadonlyArray<string>
+  }> = []
+  const result = hasLinuxStatusNotifierHost({
+    env: {
+      PATH: '/usr/bin',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      APPIMAGE: '/tmp/viewer.AppImage',
+      LD_LIBRARY_PATH: '/tmp/lib',
+    },
+    timeoutMs: 250,
+    fileExists: filePath => filePath === '/run/user/1000/bus',
+    runCommand: (file, args, options) => {
+      seen.push({
+        file,
+        args,
+        env: options.env,
+        timeout: options.timeout,
+        encoding: options.encoding,
+        stdio: options.stdio,
+      })
+      return '   boolean true\n'
+    },
+  })
+  assert.equal(result, true)
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0]?.file, 'dbus-send')
+  assert.deepEqual(seen[0]?.args, [
+    '--session',
+    '--dest=org.freedesktop.DBus',
+    '--type=method_call',
+    '--print-reply=literal',
+    '/org/freedesktop/DBus',
+    'org.freedesktop.DBus.NameHasOwner',
+    'string:org.kde.StatusNotifierWatcher',
+  ])
+  assert.equal(seen[0]?.timeout, 250)
+  assert.equal(seen[0]?.encoding, 'utf8')
+  assert.deepEqual(seen[0]?.stdio, ['ignore', 'pipe', 'ignore'])
+  assert.deepEqual(seen[0]?.env, {
+    PATH: '/usr/bin',
+    XDG_RUNTIME_DIR: '/run/user/1000',
+  })
+})
+
+test('hasLinuxStatusNotifierHost handles dbus-send false and non-ENOENT failures without fallback', () => {
+  const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' }
+  const callsFalse: string[] = []
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: file => {
+        callsFalse.push(file)
+        return '   boolean false\n'
+      },
+    }),
+    false
+  )
+  assert.deepEqual(callsFalse, ['dbus-send'])
+
+  const callsError: string[] = []
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: file => {
+        callsError.push(file)
+        throw new Error('timeout')
+      },
+    }),
+    false
+  )
+  assert.deepEqual(callsError, ['dbus-send'])
+})
+
+test('hasLinuxStatusNotifierHost falls back to gdbus only when dbus-send throws ENOENT', () => {
+  const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' }
+  const seenCalls: Array<{ file: string; args: ReadonlyArray<string> }> = []
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: (file, args) => {
+        seenCalls.push({ file, args })
+        if (file === 'dbus-send') {
+          throw makeEnoentError()
+        }
+        return '(true,)\n'
+      },
+    }),
+    true
+  )
+  assert.deepEqual(
+    seenCalls.map(entry => entry.file),
+    ['dbus-send', 'gdbus']
+  )
+  assert.deepEqual(seenCalls[1]?.args, [
+    'call',
+    '--session',
+    '--dest',
+    'org.freedesktop.DBus',
+    '--object-path',
+    '/org/freedesktop/DBus',
+    '--method',
+    'org.freedesktop.DBus.NameHasOwner',
+    'org.kde.StatusNotifierWatcher',
+  ])
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: file => {
+        if (file === 'dbus-send') {
+          throw makeEnoentError()
+        }
+        return '(false,)\n'
+      },
+    }),
+    false
+  )
+
+  assert.equal(
+    hasLinuxStatusNotifierHost({
+      env,
+      runCommand: () => {
+        throw makeEnoentError()
+      },
+    }),
+    false
+  )
+})
+
+test('isTrayHostAvailable gates probing to linux only', () => {
+  let called = false
+  const runCommand = () => {
+    called = true
+    return 'boolean false\n'
+  }
+  assert.equal(
+    isTrayHostAvailable({ platform: 'darwin', env: {}, runCommand }),
+    true
+  )
+  assert.equal(
+    isTrayHostAvailable({ platform: 'win32', env: {}, runCommand }),
+    true
+  )
+  assert.equal(called, false)
+  assert.equal(
+    isTrayHostAvailable({
+      platform: 'linux',
+      env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+      runCommand,
+    }),
+    false
+  )
+  assert.equal(called, true)
 })

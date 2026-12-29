@@ -18,6 +18,16 @@ const PATTERN_FLAGS = new Set([
 
 const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
 
+const INVALID_BOOLEAN_ATTEMPTS = new Set(['0', '1', 'yes', 'no', 'on', 'off'])
+
+function parseOpenBrowserBoolean(value: string): 'true' | 'false' | null {
+  const normalized = value.toLowerCase()
+  if (normalized === 'true' || normalized === 'false') {
+    return normalized
+  }
+  return null
+}
+
 const IGNORED_EXACT_ARGS = new Set([
   '--allow-file-access-from-files',
   '--no-sandbox',
@@ -147,20 +157,29 @@ export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
     if (arg === '--open-browser' || arg.startsWith('--open-browser=')) {
       if (arg === '--open-browser') {
         const next = rawArgs[i + 1]
-        if (next === 'true' || next === 'false') {
+        const parsed = next === undefined ? null : parseOpenBrowserBoolean(next)
+        if (parsed !== null) {
           i++
-          forwarded.push(`--open-browser=${next}`)
+          forwarded.push(`--open-browser=${parsed}`)
+        } else if (
+          next !== undefined &&
+          INVALID_BOOLEAN_ATTEMPTS.has(next.toLowerCase())
+        ) {
+          throw new Error(
+            `Invalid boolean "${next}" for --open-browser: expected "true" or "false".`
+          )
         } else {
           forwarded.push('--open-browser')
         }
       } else {
         const value = arg.slice('--open-browser='.length)
-        if (value !== 'true' && value !== 'false') {
+        const parsed = parseOpenBrowserBoolean(value)
+        if (parsed === null) {
           throw new Error(
             `Invalid boolean "${value}" for --open-browser: expected "true" or "false".`
           )
         }
-        forwarded.push(`--open-browser=${value}`)
+        forwarded.push(`--open-browser=${parsed}`)
       }
       continue
     }

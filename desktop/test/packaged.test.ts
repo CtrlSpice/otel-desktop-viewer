@@ -547,6 +547,7 @@ type TrayMenuItemSnapshot =
 
 type LiveTraySnapshot = {
   hasTray: boolean
+  hasActiveTray: boolean
   isDestroyed: boolean
   hasContextMenu: boolean
   collectorGeneration: number | null
@@ -605,6 +606,7 @@ async function inspectLiveTray(
               enabled: boolean
             }>
           } | null
+          hasActiveTray: () => boolean
           getCollectorGeneration: () => number | null
           getCollectorPid: () => number | null
         }
@@ -614,6 +616,7 @@ async function inspectLiveTray(
     const menu = inspector?.getContextMenu() ?? null
     return {
       hasTray: liveTray !== null,
+      hasActiveTray: inspector?.hasActiveTray() ?? false,
       isDestroyed: liveTray ? liveTray.isDestroyed() : true,
       hasContextMenu: menu !== null,
       collectorGeneration: inspector?.getCollectorGeneration() ?? null,
@@ -795,6 +798,7 @@ async function runBackgroundStartupCase(options: {
             const snap = await inspectLiveTray(electronApp)
             return {
               hasTray: snap.hasTray,
+              hasActiveTray: snap.hasActiveTray,
               isDestroyed: snap.isDestroyed,
               hasContextMenu: snap.hasContextMenu,
               hasPid: snap.collectorPid !== null && snap.collectorPid > 0,
@@ -805,6 +809,7 @@ async function runBackgroundStartupCase(options: {
         )
         .toEqual({
           hasTray: true,
+          hasActiveTray: true,
           isDestroyed: false,
           hasContextMenu: true,
           hasPid: true,
@@ -820,34 +825,40 @@ async function runBackgroundStartupCase(options: {
         0
       )
 
-      // Packaged tray icons load cleanly from app.asar
-      const trayIconCheck = await electronApp.evaluate(
-        ({ app, nativeImage }) => {
-          const fs = process.getBuiltinModule('node:fs')
-          const pathMod = process.getBuiltinModule('node:path')
-          const outDir = pathMod.join(app.getAppPath(), 'out')
-          const icon = nativeImage.createEmpty()
-          icon.addRepresentation({
-            scaleFactor: 1.0,
-            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon.png')),
-          })
-          icon.addRepresentation({
-            scaleFactor: 2.0,
-            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon@2x.png')),
-          })
-          icon.addRepresentation({
-            scaleFactor: 3.0,
-            buffer: fs.readFileSync(pathMod.join(outDir, 'tray-icon@3x.png')),
-          })
-          return {
-            isEmpty: icon.isEmpty(),
-            size: icon.getSize(),
-            scaleFactors: icon.getScaleFactors(),
+      // Live tray icon loads cleanly from app.asar and preserves Retina scales on macOS
+      const trayIconCheck = await electronApp.evaluate(() => {
+        const inspector = (
+          globalThis as {
+            __otelDesktopHeadlessTray?: {
+              getTrayIcon: () => {
+                isEmpty: () => boolean
+                getSize: () => { width: number; height: number }
+                getScaleFactors: () => number[]
+              } | null
+              hasActiveTray: () => boolean
+            }
           }
+        ).__otelDesktopHeadlessTray
+        const icon = inspector?.getTrayIcon() ?? null
+        if (!icon) {
+          return null
         }
-      )
+        return {
+          hasActiveTray: inspector?.hasActiveTray() ?? false,
+          isEmpty: icon.isEmpty(),
+          size: icon.getSize(),
+          scaleFactors: icon.getScaleFactors(),
+        }
+      })
+      assert.ok(trayIconCheck, 'Expected live tray icon to be loaded')
+      assert.equal(trayIconCheck.hasActiveTray, true)
       assert.equal(trayIconCheck.isEmpty, false)
-      assert.deepEqual(trayIconCheck.size, { width: 16, height: 16 })
+      assert.deepEqual(
+        trayIconCheck.size,
+        process.platform === 'linux'
+          ? { width: 32, height: 32 }
+          : { width: 16, height: 16 }
+      )
       if (process.platform === 'darwin') {
         assert.deepEqual(trayIconCheck.scaleFactors, [1, 2, 3])
       }
@@ -966,11 +977,53 @@ async function runBackgroundStartupCase(options: {
           .toEqual([manifest.storedCounts.spans, manifest.storedCounts.logs, 0])
       }
 
-      // Real tray menu "Settings…" opens mainWindow straight into Settings from 0 windows
+      // Real tray menu "Settings…" opens mainWindow straight into Settings from 0 windows.
+      // In the full lifecycle run, fire Open Window and Settings… in one tick to exercise the double-open race.
       const settingsWindowPromise = electronApp.waitForEvent('window', {
         timeout: 20_000,
       })
-      await clickLiveTrayMenuItem(electronApp, 'tray-open-settings')
+      if (options.exerciseFullTrayLifecycle) {
+        const clickedBoth = await electronApp.evaluate(() => {
+          const inspector = (
+            globalThis as {
+              __otelDesktopHeadlessTray?: {
+                getTray: () => { isDestroyed: () => boolean } | null
+                getContextMenu: () => {
+                  getMenuItemById: (targetId: string) => {
+                    enabled: boolean
+                    click: (...args: unknown[]) => void
+                  } | null
+                } | null
+              }
+            }
+          ).__otelDesktopHeadlessTray
+          const liveTray = inspector?.getTray() ?? null
+          const menu = inspector?.getContextMenu() ?? null
+          if (!liveTray || liveTray.isDestroyed() || !menu) {
+            return false
+          }
+          const openItem = menu.getMenuItemById('tray-open-window')
+          const settingsItem = menu.getMenuItemById('tray-open-settings')
+          if (
+            !openItem ||
+            !openItem.enabled ||
+            !settingsItem ||
+            !settingsItem.enabled
+          ) {
+            return false
+          }
+          openItem.click(openItem, undefined, {})
+          settingsItem.click(settingsItem, undefined, {})
+          return true
+        })
+        assert.equal(
+          clickedBoth,
+          true,
+          'Expected enabled tray-open-window and tray-open-settings menu items'
+        )
+      } else {
+        await clickLiveTrayMenuItem(electronApp, 'tray-open-settings')
+      }
       const settingsPage = await settingsWindowPromise
       const dialogLoc = settingsPage.getByRole('dialog', { name: 'Settings' })
       await dialogLoc.waitFor({ state: 'visible', timeout: 15_000 })
@@ -1115,4 +1168,289 @@ test('packaged desktop app runs real tray lifecycle across background startup, w
     extraLaunchArgs: ['--open-browser=false'],
     exerciseFullTrayLifecycle: true,
   })
+})
+
+async function assertPortsReleased(
+  ports: ReadonlyArray<number>
+): Promise<void> {
+  for (const port of ports) {
+    const probe = net.createServer()
+    probe.listen(port, '127.0.0.1')
+    await once(probe, 'listening')
+    await new Promise<void>(resolve => {
+      probe.close(() => resolve())
+    })
+  }
+}
+
+async function runNoTrayHostFallbackCase(): Promise<void> {
+  const { electronExecutable } = resolvePackagedPaths()
+  const [uiPort, httpPort, grpcPort] = await reservePorts(3)
+  assert.ok(uiPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-no-tray-')
+  )
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    if (process.platform === 'linux') {
+      env['OTEL_DESKTOP_LINUX_TRAY_HOST'] = '0'
+    } else {
+      env['OTEL_DESKTOP_DISABLE_TRAY'] = '1'
+    }
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(
+      path.join(sandboxRoot, 'home', 'Library', 'Application Support'),
+      { recursive: true, mode: 0o700 }
+    )
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: uiPort,
+          httpPort,
+          grpcPort,
+          openBrowser: false,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [`--user-data-dir=${electronUserData}`]
+    if (process.platform === 'linux' && process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+    const getDiagnostics = captureElectronDiagnostics(electronApp)
+
+    let exitedOnClose = false
+    try {
+      const uiOrigin = `http://127.0.0.1:${uiPort}`
+      if (process.platform === 'darwin') {
+        const settingsUrl = `${uiOrigin}/api/settings`
+        const fetchEffectiveOpenBrowser = async (): Promise<boolean | null> => {
+          try {
+            const res = await fetch(settingsUrl)
+            if (!res.ok) {
+              return null
+            }
+            const body = (await res.json()) as {
+              effective?: { openBrowser?: boolean }
+            }
+            return body.effective?.openBrowser ?? null
+          } catch {
+            return null
+          }
+        }
+        await expect
+          .poll(fetchEffectiveOpenBrowser, { timeout: 35_000 })
+          .toBe(false)
+        await expect
+          .poll(
+            async () => {
+              const snap = await inspectLiveTray(electronApp)
+              return {
+                hasTray: snap.hasTray,
+                hasActiveTray: snap.hasActiveTray,
+                isDestroyed: snap.isDestroyed,
+                hasContextMenu: snap.hasContextMenu,
+                hasPid: snap.collectorPid !== null && snap.collectorPid > 0,
+              }
+            },
+            { timeout: 15_000 }
+          )
+          .toEqual({
+            hasTray: false,
+            hasActiveTray: false,
+            isDestroyed: true,
+            hasContextMenu: false,
+            hasPid: true,
+          })
+        assert.equal(electronApp.windows().length, 0)
+        assert.equal(
+          await electronApp.evaluate(
+            ({ BrowserWindow }) => BrowserWindow.getAllWindows().length
+          ),
+          0
+        )
+      } else {
+        const viewerPage = await electronApp.firstWindow({ timeout: 35_000 })
+        await viewerPage.locator('main').waitFor({ timeout: 15_000 })
+        assert.equal(new URL(viewerPage.url()).origin, uiOrigin)
+        const snap = await inspectLiveTray(electronApp)
+        assert.equal(snap.hasTray, false)
+        assert.equal(snap.hasActiveTray, false)
+        assert.equal(snap.isDestroyed, true)
+        assert.equal(snap.hasContextMenu, false)
+
+        const exitPromise = once(electronApp.process(), 'exit', {
+          signal: AbortSignal.timeout(20_000),
+        }) as Promise<[number | null, NodeJS.Signals | null]>
+        const appClosePromise = electronApp.waitForEvent('close', {
+          timeout: 20_000,
+        })
+        const [[exitCode, exitSignal]] = await Promise.all([
+          exitPromise,
+          appClosePromise,
+          viewerPage.close(),
+        ])
+        exitedOnClose = true
+        assert.equal(exitCode, 0)
+        assert.equal(exitSignal, null)
+      }
+    } catch (err) {
+      console.error(getDiagnostics())
+      throw err
+    } finally {
+      if (!exitedOnClose) {
+        await electronApp.close()
+      }
+    }
+
+    await assertPortsReleased([uiPort, httpPort, grpcPort])
+  } finally {
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+  }
+}
+
+async function runLinuxTrayHostLostMidSessionCase(): Promise<void> {
+  const { electronExecutable } = resolvePackagedPaths()
+  const [uiPort, httpPort, grpcPort] = await reservePorts(3)
+  assert.ok(uiPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-tray-lost-')
+  )
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: uiPort,
+          httpPort,
+          grpcPort,
+          openBrowser: false,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [`--user-data-dir=${electronUserData}`]
+    if (process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+    const getDiagnostics = captureElectronDiagnostics(electronApp)
+
+    let exitedOnClose = false
+    try {
+      const uiOrigin = `http://127.0.0.1:${uiPort}`
+      await expect
+        .poll(
+          async () => {
+            const snap = await inspectLiveTray(electronApp)
+            return {
+              hasTray: snap.hasTray,
+              hasActiveTray: snap.hasActiveTray,
+              isDestroyed: snap.isDestroyed,
+              hasContextMenu: snap.hasContextMenu,
+              hasPid: snap.collectorPid !== null && snap.collectorPid > 0,
+            }
+          },
+          { timeout: 35_000 }
+        )
+        .toEqual({
+          hasTray: true,
+          hasActiveTray: true,
+          isDestroyed: false,
+          hasContextMenu: true,
+          hasPid: true,
+        })
+
+      const openedWindowPromise = electronApp.waitForEvent('window', {
+        timeout: 20_000,
+      })
+      await clickLiveTrayMenuItem(electronApp, 'tray-open-window')
+      const viewerPage = await openedWindowPromise
+      await viewerPage.locator('main').waitFor({ timeout: 15_000 })
+      assert.equal(new URL(viewerPage.url()).origin, uiOrigin)
+
+      await electronApp.evaluate(() => {
+        process.env['OTEL_DESKTOP_LINUX_TRAY_HOST'] = '0'
+      })
+      const afterHostLoss = await inspectLiveTray(electronApp)
+      assert.equal(afterHostLoss.hasActiveTray, false)
+
+      const exitPromise = once(electronApp.process(), 'exit', {
+        signal: AbortSignal.timeout(20_000),
+      }) as Promise<[number | null, NodeJS.Signals | null]>
+      const appClosePromise = electronApp.waitForEvent('close', {
+        timeout: 20_000,
+      })
+      const [[exitCode, exitSignal]] = await Promise.all([
+        exitPromise,
+        appClosePromise,
+        viewerPage.close(),
+      ])
+      exitedOnClose = true
+      assert.equal(exitCode, 0)
+      assert.equal(exitSignal, null)
+    } catch (err) {
+      console.error(getDiagnostics())
+      throw err
+    } finally {
+      if (!exitedOnClose) {
+        await electronApp.close()
+      }
+    }
+
+    await assertPortsReleased([uiPort, httpPort, grpcPort])
+  } finally {
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+  }
+}
+
+test('packaged desktop app avoids stranding when no tray host is available', async () => {
+  await runNoTrayHostFallbackCase()
+  if (process.platform === 'linux') {
+    await runLinuxTrayHostLostMidSessionCase()
+  }
 })

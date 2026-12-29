@@ -46,6 +46,21 @@ test('buildCollectorArgs forwards --open-browser in bare, =, and space-separated
   assert.deepEqual(buildCollectorArgs(['--open-browser', 'false']), [
     '--open-browser=false',
   ])
+  assert.deepEqual(buildCollectorArgs(['--open-browser', 'FALSE']), [
+    '--open-browser=false',
+  ])
+  assert.deepEqual(buildCollectorArgs(['--open-browser', 'True']), [
+    '--open-browser=true',
+  ])
+  assert.deepEqual(buildCollectorArgs(['--open-browser=FALSE']), [
+    '--open-browser=false',
+  ])
+  assert.deepEqual(buildCollectorArgs(['--open-browser=TRUE']), [
+    '--open-browser=true',
+  ])
+  assert.deepEqual(buildCollectorArgs(['--open-browser=False']), [
+    '--open-browser=false',
+  ])
   assert.deepEqual(
     buildCollectorArgs(['--open-browser', '--browser-port', '9000']),
     ['--open-browser', '--browser-port', '9000']
@@ -105,6 +120,38 @@ test('buildCollectorArgs rejects invalid --open-browser values, out-of-range por
   assert.throws(
     () => buildCollectorArgs(['--open-browser=1']),
     /Invalid boolean "1" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=0']),
+    /Invalid boolean "0" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser=no']),
+    /Invalid boolean "no" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', '0']),
+    /Invalid boolean "0" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', '1']),
+    /Invalid boolean "1" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'no']),
+    /Invalid boolean "no" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'YES']),
+    /Invalid boolean "YES" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'off']),
+    /Invalid boolean "off" for --open-browser/
+  )
+  assert.throws(
+    () => buildCollectorArgs(['--open-browser', 'ON']),
+    /Invalid boolean "ON" for --open-browser/
   )
   assert.throws(() => buildCollectorArgs(['--browser-port=0']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--http', '70000']), /Invalid port/)
