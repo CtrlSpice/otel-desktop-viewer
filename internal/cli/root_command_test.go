@@ -480,6 +480,154 @@ func TestViewerCancelsOnStdinEOFWhenWatchEnvSet(t *testing.T) {
 	})
 }
 
+func TestViewerWatchStdinSuppressesExternalBrowserLaunch(t *testing.T) {
+	boolVal := func(v bool) *bool { return &v }
+	defaultSources := func(openBrowserSource settings.Source) settings.Sources {
+		return settings.Sources{
+			Host:                  settings.SourceDefault,
+			HTTPPort:              settings.SourceDefault,
+			GRPCPort:              settings.SourceDefault,
+			BrowserPort:           settings.SourceDefault,
+			OpenBrowser:           openBrowserSource,
+			DBMaxSize:             settings.SourceDefault,
+			DBMaxMemory:           settings.SourceDefault,
+			SelfTelemetryEndpoint: settings.SourceDefault,
+			BlockedKeyPatterns:    settings.SourceDefault,
+			BlockedValues:         settings.SourceDefault,
+		}
+	}
+
+	cases := []struct {
+		name        string
+		watchEnv    string
+		savedOpen   *bool
+		args        []string
+		wantOpen    bool
+		wantSource  settings.Source
+		wantBrowser bool
+	}{
+		{
+			name:        "watch stdin skips launch with default openBrowser",
+			watchEnv:    "1",
+			wantOpen:    true,
+			wantSource:  settings.SourceDefault,
+			wantBrowser: false,
+		},
+		{
+			name:        "watch stdin skips launch with explicit --open-browser=true",
+			watchEnv:    "1",
+			args:        []string{"--open-browser=true"},
+			wantOpen:    true,
+			wantSource:  settings.SourceFlag,
+			wantBrowser: false,
+		},
+		{
+			name:        "watch stdin preserves saved openBrowser true",
+			watchEnv:    "1",
+			savedOpen:   boolVal(true),
+			wantOpen:    true,
+			wantSource:  settings.SourceFile,
+			wantBrowser: false,
+		},
+		{
+			name:        "watch stdin preserves saved openBrowser false",
+			watchEnv:    "1",
+			savedOpen:   boolVal(false),
+			wantOpen:    false,
+			wantSource:  settings.SourceFile,
+			wantBrowser: false,
+		},
+		{
+			name:        "watch stdin preserves --open-browser=false",
+			watchEnv:    "1",
+			args:        []string{"--open-browser=false"},
+			wantOpen:    false,
+			wantSource:  settings.SourceFlag,
+			wantBrowser: false,
+		},
+		{
+			name:        "unset watch stdin launches browser when openBrowser resolves true",
+			watchEnv:    "",
+			wantOpen:    true,
+			wantSource:  settings.SourceDefault,
+			wantBrowser: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_DESKTOP_WATCH_STDIN", tc.watchEnv)
+			settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+			if tc.savedOpen != nil {
+				require.NoError(t, settings.SaveFile(settingsPath, settings.FileValues{
+					OpenBrowser: tc.savedOpen,
+				}))
+			}
+
+			pr, pw := io.Pipe()
+			t.Cleanup(func() {
+				_ = pw.Close()
+				_ = pr.Close()
+			})
+
+			opened := make(chan string, 1)
+			var received otelcol.CollectorSettings
+			_, _, err := execCLI(t, cliOptions{
+				settingsPath: settingsPath,
+				stdin:        pr,
+				runViewer: func(runContext context.Context, set otelcol.CollectorSettings) error {
+					received = set
+					if !tc.wantBrowser {
+						select {
+						case url := <-opened:
+							t.Fatalf("expected external browser launch to be suppressed, got %q", url)
+						case <-runContext.Done():
+							return runContext.Err()
+						case <-time.After(450 * time.Millisecond):
+						}
+					}
+					return nil
+				},
+				openURL: func(url string) error {
+					opened <- url
+					return nil
+				},
+			}, tc.args...)
+			require.NoError(t, err)
+
+			expected := collector.ConfigOptions{
+				Host:               "localhost",
+				HTTPPort:           4318,
+				GRPCPort:           4317,
+				BrowserPort:        8000,
+				DBMaxSize:          settings.DefaultDBMaxSize,
+				DBMaxMemory:        settings.DefaultDBMaxMemory(),
+				OpenBrowser:        boolVal(tc.wantOpen),
+				SettingsFile:       settingsPath,
+				BlockedKeyPatterns: []string{},
+				BlockedValues:      []string{},
+				SettingSources:     defaultSources(tc.wantSource),
+			}
+			assert.Equal(t, collector.URIs(expected), received.ConfigProviderSettings.ResolverSettings.URIs)
+
+			if tc.wantBrowser {
+				select {
+				case url := <-opened:
+					assert.Equal(t, "http://localhost:8000/", url)
+				case <-time.After(time.Second):
+					t.Fatal("viewer browser URL was not opened")
+				}
+			} else {
+				select {
+				case url := <-opened:
+					t.Fatalf("expected external browser launch to be suppressed, got %q", url)
+				default:
+				}
+			}
+		})
+	}
+}
+
 func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 	strVal := func(v string) *string { return &v }
 	intVal := func(v int) *int { return &v }

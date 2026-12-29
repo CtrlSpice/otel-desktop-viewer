@@ -709,11 +709,9 @@ describe('settings-form', () => {
             openBrowser: false,
             blockedKeyPatterns: ['(?i)^token$'],
           },
-        }),
-        { ignoreOpenBrowser: true }
+        })
       )
     ).toEqual({
-      openBrowser: false,
       blockedKeyPatterns: ['(?i)^token$'],
     })
     expect(

@@ -269,11 +269,16 @@ func (e *DuckDBExtension) Ready() error {
 	if readyURL == "" {
 		return nil
 	}
+	openBrowser := settings.Defaults().OpenBrowser
+	if e.cfg.OpenBrowser != nil {
+		openBrowser = *e.cfg.OpenBrowser
+	}
 	e.logger.Info(
 		"Viewer ready",
 		zap.String("url", readyURL),
 		zap.Int("otlp_http_port", e.cfg.OTLPHTTPPort),
 		zap.Int("otlp_grpc_port", e.cfg.OTLPGRPCPort),
+		zap.Bool("open_browser", openBrowser),
 	)
 	return nil
 }

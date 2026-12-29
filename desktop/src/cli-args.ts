@@ -18,6 +18,39 @@ const PATTERN_FLAGS = new Set([
 
 const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
 
+const INVALID_BOOLEAN_ATTEMPTS = new Set([
+  '0',
+  '1',
+  't',
+  'f',
+  'yes',
+  'no',
+  'on',
+  'off',
+])
+
+type OpenBrowserTokenClassification =
+  | { kind: 'valid'; value: 'true' | 'false' }
+  | { kind: 'invalid' }
+  | { kind: 'unrelated' }
+
+function classifyOpenBrowserToken(raw: string): OpenBrowserTokenClassification {
+  const normalized = raw.toLowerCase()
+  if (normalized === 'true' || normalized === 'false') {
+    return { kind: 'valid', value: normalized }
+  }
+  if (INVALID_BOOLEAN_ATTEMPTS.has(normalized)) {
+    return { kind: 'invalid' }
+  }
+  return { kind: 'unrelated' }
+}
+
+function invalidOpenBrowserBooleanError(raw: string): Error {
+  return new Error(
+    `Invalid boolean "${raw}" for --open-browser: expected "true" or "false".`
+  )
+}
+
 const IGNORED_EXACT_ARGS = new Set([
   '--allow-file-access-from-files',
   '--no-sandbox',
@@ -112,11 +145,11 @@ function isRecognizedFlagToken(token: string): boolean {
 
 /**
  * Builds the argument array passed to the bundled `otel-desktop-viewer` binary.
- * Only user-supplied CLI flags are forwarded alongside `--open-browser=false`,
- * leaving saved `settings.json` values in charge whenever flags are omitted.
+ * Only user-supplied CLI flags are forwarded, leaving saved `settings.json`
+ * values in charge whenever flags (including `--open-browser`) are omitted.
  */
 export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
-  const forwarded: string[] = ['--open-browser=false']
+  const forwarded: string[] = []
 
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i]
@@ -147,9 +180,26 @@ export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
     if (arg === '--open-browser' || arg.startsWith('--open-browser=')) {
       if (arg === '--open-browser') {
         const next = rawArgs[i + 1]
-        if (next === 'true' || next === 'false') {
-          i++
+        if (next === undefined) {
+          forwarded.push('--open-browser')
+        } else {
+          const classified = classifyOpenBrowserToken(next)
+          if (classified.kind === 'valid') {
+            i++
+            forwarded.push(`--open-browser=${classified.value}`)
+          } else if (classified.kind === 'invalid') {
+            throw invalidOpenBrowserBooleanError(next)
+          } else {
+            forwarded.push('--open-browser')
+          }
         }
+      } else {
+        const value = arg.slice('--open-browser='.length)
+        const classified = classifyOpenBrowserToken(value)
+        if (classified.kind !== 'valid') {
+          throw invalidOpenBrowserBooleanError(value)
+        }
+        forwarded.push(`--open-browser=${classified.value}`)
       }
       continue
     }

@@ -436,14 +436,10 @@ export function isDraftDirty(
   )
 }
 
-export function hasNonDefaultSavedStartup(
-  snapshot: SettingsSnapshot,
-  options?: { ignoreOpenBrowser?: boolean }
-): boolean {
+export function hasNonDefaultSavedStartup(snapshot: SettingsSnapshot): boolean {
   return hasNonDefaultStartupValues(
     draftFromSnapshot(snapshot),
-    snapshot.defaults,
-    options
+    snapshot.defaults
   )
 }
 
@@ -458,18 +454,14 @@ export function hasNonDefaultSavedRedaction(
 
 export function hasNonDefaultStartupValues(
   draft: SettingsDraft,
-  defaults: SettingsValues,
-  options?: { ignoreOpenBrowser?: boolean }
+  defaults: SettingsValues
 ): boolean {
-  const openBrowserChanged = options?.ignoreOpenBrowser
-    ? false
-    : draft.openBrowser !== defaults.openBrowser
   return (
     draft.host.trim() !== defaults.host ||
     draft.httpPort.trim() !== String(defaults.httpPort) ||
     draft.grpcPort.trim() !== String(defaults.grpcPort) ||
     draft.browserPort.trim() !== String(defaults.browserPort) ||
-    openBrowserChanged ||
+    draft.openBrowser !== defaults.openBrowser ||
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       normalizedDefaultDBMaxSize(defaults.dbMaxSize) ||
     formatDBMaxSize(draft.dbMaxMemory, draft.dbMaxMemoryUnit) !==
@@ -496,11 +488,10 @@ export function hasNonDefaultRedactionValues(
 
 export function hasNonDefaultValues(
   draft: SettingsDraft,
-  defaults: SettingsValues,
-  options?: { ignoreOpenBrowser?: boolean }
+  defaults: SettingsValues
 ): boolean {
   return (
-    hasNonDefaultStartupValues(draft, defaults, options) ||
+    hasNonDefaultStartupValues(draft, defaults) ||
     hasNonDefaultRedactionValues(draft, defaults)
   )
 }
@@ -1080,14 +1071,9 @@ export function buildSavedSingleFieldPayload(
 }
 
 export function buildResetStartupPayload(
-  snapshot: SettingsSnapshot,
-  options?: { ignoreOpenBrowser?: boolean }
+  snapshot: SettingsSnapshot
 ): SavedSettings {
   const defaultDraft = draftFromValues(snapshot.defaults)
-  if (options?.ignoreOpenBrowser) {
-    defaultDraft.openBrowser =
-      snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
-  }
   return buildSavedStartupPayload(
     defaultDraft,
     snapshot.defaults,

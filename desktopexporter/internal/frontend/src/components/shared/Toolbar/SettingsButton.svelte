@@ -366,7 +366,7 @@
   bind:element={dialogElement}
   {snapshot}
   {sessions}
-  hideOpenBrowser={desktop !== null}
+  desktopMode={desktop !== null}
   {saving}
   {restarting}
   {sessionsBusy}
