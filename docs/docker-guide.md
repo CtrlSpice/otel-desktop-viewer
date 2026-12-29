@@ -20,12 +20,12 @@ docker pull ghcr.io/ctrlspice/otel-desktop-viewer:latest
 
 | Purpose | Container port | Host address |
 | --- | --- | --- |
-| Web UI and viewer API | `8000` | `http://localhost:8000` |
+| Web UI, viewer API, and Streamable HTTP MCP (`/mcp`) | `8000` | `http://localhost:8000` |
 | OTLP gRPC receiver | `4317` | `http://localhost:4317` |
 | OTLP HTTP receiver | `4318` | `http://localhost:4318` |
 
 Port mappings use `HOST_PORT:CONTAINER_PORT`. For example, `-p 8001:8000` serves
-the web UI and viewer API at `http://localhost:8001`.
+the web UI, viewer API, and Streamable HTTP MCP endpoint at `http://localhost:8001`.
 
 Applications on the host use the published OTLP receiver addresses. Applications
 in the same Compose network use the service name and OTLP receiver ports.

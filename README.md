@@ -3,15 +3,19 @@
   otel-desktop-viewer
 </h1>
 
-`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, and a queryable CLI into one local install.
+`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, a queryable CLI, and a built-in Model Context Protocol (MCP) server into one local install.
 
 <p align="center">
-  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: service map and matching logs. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Traces: an agent investigation with nested tool-call attributes. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: multi-service activity bubbles, service map, and correlated logs. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/traces.png"><img src="docs/screenshots/traces-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Traces: a multi-service agent investigation waterfall with nested attributes and span events. Open the full-size screenshot."></a>
 </p>
 <p align="center">
-  <a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Metrics: latency heatmap, percentile curves and datapoints. Open the full-size screenshot."></a>
-  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Logs: structured records with expanded retry details. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/metrics.png"><img src="docs/screenshots/metrics-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Metrics: exponential histogram latency heatmap, percentile curves, series, and datapoints. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/logs.png"><img src="docs/screenshots/logs-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Logs: severity overview, structured log stream, trace context, and expanded retry details. Open the full-size screenshot."></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/evals.png"><img src="docs/screenshots/evals-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Evals: log-scale cost-versus-pass Pareto frontier, case step barcodes, and trial grading details. Open the full-size screenshot."></a>
+  <a href="docs/screenshots/mcp.png"><img src="docs/screenshots/mcp-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="MCP: inline DuckDB-backed latency heatmap and checkout trace waterfall rendered by draw_telemetry. Open the full-size screenshot."></a>
 </p>
 
 ## 1. Install the viewer
@@ -95,7 +99,7 @@ checkout. Prebuilt release binaries do not need a compiler.
 
 **On Linux/macOS**: the checks above are sufficient.
 
-`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.9.0`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
+`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.10.1`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
 
 ```bash
 # install the CLI tool
@@ -166,7 +170,9 @@ See [SDK configuration](docs/sdk-configuration.md) for more options and examples
 
 ## 3. Start the viewer
 
-Launch **OTel Desktop Viewer** from Applications (macOS), the Start menu (Windows), or your AppImage (Linux). You can also start the CLI directly from a terminal, which opens your browser at `http://localhost:8000`:
+Launch **OTel Desktop Viewer** from Applications (macOS), the Start menu (Windows), or your AppImage (Linux). Where a menu bar or system tray is available, closing the window leaves the bundled collector running in the background so you can reopen the window, open the viewer in a browser, open Settings, restart the viewer, or quit from the tray icon. Turn off **Open window on startup** in `Settings > Startup` (or pass `--open-browser=false`) to start quietly in the background without opening a window.
+
+You can also start the CLI directly from a terminal, which opens your browser at `http://localhost:8000`:
 
 ```sh
 otel-desktop-viewer
@@ -186,51 +192,52 @@ otel-desktop-viewer --db ./telemetry.duckdb
 
 Open the desktop app (or <http://localhost:8000> when running the CLI) to view telemetry as it arrives from your application, or drop OTLP JSON files or evaluation runs (Harbor folders, Inspect `.eval` archives, Promptfoo files, Parquet, or JSON and JSONL) onto the window to inspect saved data.
 
-**Traces**
+**Cross-signal correlation**
 
-https://github.com/user-attachments/assets/f3a23ac0-d112-4560-b09d-ab284b0e9aaf
+<a href="docs/screenshots/walkthrough-correlation.png"><img src="docs/screenshots/walkthrough-correlation.png" width="100%" alt="Annotated checkout trace waterfall showing three timed-out payment retries, centered timeline markers, span events, and the correlated ERROR log."></a>
 
-<p align="center"><em>Inspect an AI agent's tool calls and recorded answer.</em></p>
+<p align="center"><em>Trace retry spans, timeline markers, span events, and correlated error logs in one view.</em></p>
 
-**Metrics**
+**Evaluation comparison**
 
-https://github.com/user-attachments/assets/9e18264d-58f6-47a7-a248-892a008cf8cd
+<a href="docs/screenshots/walkthrough-evals.png"><img src="docs/screenshots/walkthrough-evals.png" width="100%" alt="Annotated Evals comparison view showing the log-scale Pareto frontier, multi-run step barcodes, and side-by-side Pass versus Fail trial outputs."></a>
 
-<p align="center"><em>See how one time interval contributes to the histogram.</em></p>
-
-**Logs**
-
-https://github.com/user-attachments/assets/f62da1fb-c926-434e-bbff-c5c3b8072df5
-
-<p align="center"><em>Explore retry details in a structured log.</em></p>
+<p align="center"><em>Compare runs on the cost-versus-pass Pareto frontier and drill into failing trials and grader explanations.</em></p>
 
 ### 🤖 For agents
+
+Connect an MCP client directly to the built-in Model Context Protocol server over stdio (`otel-desktop-viewer mcp`, which attaches to a matching local viewer or starts a quiet background viewer automatically) or over Streamable HTTP at <http://localhost:8000/mcp>:
+
+```sh
+otel-desktop-viewer mcp
+```
+
+The MCP server exposes 10 read-only telemetry tools (`discover_telemetry`, `search_traces`, `get_trace`, `search_logs`, `get_log`, `search_metrics`, `get_metric`, `search_evals`, `get_eval`, and `query_telemetry`) plus `draw_telemetry` for live DuckDB-backed inline visuals in hosts that advertise MCP Apps UI support (`io.modelcontextprotocol/ui`). See the [MCP plugin skill](plugins/otel-desktop-viewer/skills/otel/SKILL.md) for the recommended tool workflow.
+
+<a href="docs/screenshots/walkthrough-mcp.png"><img src="docs/screenshots/walkthrough-mcp.png" width="100%" alt="Annotated MCP canvas showing read tools and draw_telemetry rendering a live DuckDB-backed Pareto scatter, baseline comparison tree, and context attachment."></a>
+
+<p align="center"><em>Query DuckDB through structured MCP tools and render interactive telemetry visuals inline.</em></p>
+
+Agents can also inspect stored telemetry through the CLI:
 
 1. Read CLI help for available commands and options:
 
    ```sh
    otel-desktop-viewer --help
-   ```
-
-   For help with a specific command, add `--help`:
-
-   ```sh
    otel-desktop-viewer query --help
    ```
 
-2. Read the bundled agent guide for instructions on connecting to the viewer and inspecting telemetry:
+2. Read the bundled CLI agent guide (also served at <http://localhost:8000/llms.txt> while the viewer is running):
 
    ```sh
    otel-desktop-viewer skills
    ```
 
-3. **Optional:** Install the [agent skill](skills/otel-desktop-viewer/SKILL.md):
+3. **Optional:** Install the [CLI agent skill](skills/otel-desktop-viewer/SKILL.md):
 
    ```sh
    npx skills add CtrlSpice/otel-desktop-viewer --skill otel-desktop-viewer
    ```
-
-The guide is also available at <http://localhost:8000/llms.txt> while the viewer is running.
 
 ## 5. Learn more
 
