@@ -81,7 +81,7 @@ pub fn verify_pure_framing(wire: [u8]) -> Option<ingest.SignalKind> fails { Grpc
 '
 
 # 67. Providing live `std.sys.Net` inside the `caps: []` framing package must fail capability checking.
-run_pure_framing_negative "grpc_framing_cannot_provide_net_cap" "cap|capability|Net|forbidden|grant|service_wiring" 'namespace probe
+run_pure_framing_negative "grpc_framing_cannot_provide_net_cap" "service_wiring.*does not declare capability.*\.Net" 'namespace probe
 
 pub fn illegal_net_in_framing() -> std.os.Fd fails { std.sys.IoError } {
     provide { std.sys.Net.Live } {
@@ -91,7 +91,7 @@ pub fn illegal_net_in_framing() -> std.os.Fd fails { std.sys.IoError } {
 '
 
 # 68. Providing live `std.sys.Clock` inside the `caps: []` framing package must fail capability checking.
-run_pure_framing_negative "grpc_framing_cannot_provide_clock_cap" "cap|capability|Clock|forbidden|grant|service_wiring" 'namespace probe
+run_pure_framing_negative "grpc_framing_cannot_provide_clock_cap" "service_wiring.*does not declare capability.*\.Clock" 'namespace probe
 
 pub fn illegal_clock_in_framing() -> u64 {
     provide { std.sys.Clock.Live } {
@@ -101,7 +101,7 @@ pub fn illegal_clock_in_framing() -> u64 {
 '
 
 # 68b. Calling `std.sys.Net` directly inside a pure framing function (no `needs`) must fail effect checking.
-run_pure_framing_negative "grpc_framing_pure_fn_cannot_call_net" "service_wiring|std.sys.Net|needs" 'namespace probe
+run_pure_framing_negative "grpc_framing_pure_fn_cannot_call_net" "service_wiring.*needs.*std\.sys\.Net" 'namespace probe
 
 pub fn pure_fn_calling_net() -> std.os.Fd fails { std.sys.IoError } {
     std.sys.Net.connect(std.sys.SocketAddr.localhost(4317u16), .None)?
@@ -130,7 +130,7 @@ pub fn valid_grpc_serve(
 '
 
 # 69. Calling `receiver_otlp_grpc.serve` without `needs { ingest.TelemetrySink }` must fail effect checking.
-run_negative "grpc_serve_missing_telemetry_sink_effect" "missing_service|TelemetrySink|needs" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_serve_missing_telemetry_sink_effect" "service_wiring.*ingest\.TelemetrySink" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn serve_without_sink(
     listener: std.os.Fd,
@@ -150,7 +150,7 @@ pub fn serve_without_sink(
 '
 
 # 70. Receiver package dependencies cannot access `duckdb_sys` or `store` directly.
-run_negative "grpc_receiver_cannot_touch_duckdb" "unbound_name|duckdb_sys|unknown" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_receiver_cannot_touch_duckdb" "undeclared_dep.*duckdb_sys" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn bypass_sink_to_duckdb() -> u64 {
     let _db = duckdb_sys.Database.open_memory()
@@ -159,7 +159,7 @@ pub fn bypass_sink_to_duckdb() -> u64 {
 '
 
 # 71. Decoded linear `UnredactedTraces` from OTLP proto cannot be dropped without submitting to `TelemetrySink` or redacting.
-run_negative "grpc_drop_decoded_unredacted_traces" "linear_not_consumed|linear" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_drop_decoded_unredacted_traces" "linear_not_consumed" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn leak_decoded_grpc_traces(body: [u8]) fails { receiver_otlp_http.DecodeError } {
     let decoded = receiver_otlp_http.decode_traces_proto_with_budget(body, redaction.IngestBudget.default())?
@@ -168,7 +168,7 @@ pub fn leak_decoded_grpc_traces(body: [u8]) fails { receiver_otlp_http.DecodeErr
 '
 
 # 72. `TelemetrySink.submit_logs` rejects pre-redacted `RedactedLogs` so gRPC cannot bypass redaction/sink contract.
-run_negative "grpc_sink_rejects_redacted_logs_bypass" "type_mismatch|UnredactedLogs|RedactedLogs" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_sink_rejects_redacted_logs_bypass" "type_mismatch.*UnredactedLogs.*RedactedLogs" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn bypass_logs_sink(move red: redaction.RedactedLogs) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     ingest.TelemetrySink.submit_logs(move red)?
