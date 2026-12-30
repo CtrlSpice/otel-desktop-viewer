@@ -500,6 +500,23 @@ test "Engine.Live matches PR #807 fine-scale sub-bucket fold and atomic positive
             assert atomic_det.series[0u64].reset_count == 1u64
             assert atomic_det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(10u64))
             assert atomic_det.series[0u64].histogram_sum == .Some(40.0)
+            if atomic_det.series[0u64].histogram_extents is .Some(ext) {
+                assert std.f64.abs(ext.min - 1.0) <= 1e-9
+                assert std.f64.abs(ext.max - 4.0) <= 1e-9
+            } else {
+                assert false
+            }
+            let cells = atomic_det.series[0u64].density_cells.view_of()
+            assert cells.len == 3u64
+            assert cells[0u64].lo == 0.0 && cells[0u64].hi == 0.0
+            assert cells[0u64].count == metrics_math.Count128.zero()
+            assert std.f64.abs(cells[0u64].fraction - 0.0) <= 1e-12
+            assert std.f64.abs(cells[1u64].lo - 1.0) <= 1e-9 && std.f64.abs(cells[1u64].hi - 2.0) <= 1e-9
+            assert cells[1u64].count == metrics_math.Count128.from_u64(2u64)
+            assert std.f64.abs(cells[1u64].fraction - 0.2) <= 1e-12
+            assert std.f64.abs(cells[2u64].lo - 2.0) <= 1e-9 && std.f64.abs(cells[2u64].hi - 4.0) <= 1e-9
+            assert cells[2u64].count == metrics_math.Count128.from_u64(8u64)
+            assert std.f64.abs(cells[2u64].fraction - 0.8) <= 1e-12
         }
     }
 }

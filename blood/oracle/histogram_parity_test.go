@@ -38,6 +38,7 @@ type expHistParityDP struct {
 	negCounts     []uint64
 	count         uint64
 	sum           float64
+	omitSum       bool
 }
 
 type explicitHistParityDP struct {
@@ -47,6 +48,7 @@ type explicitHistParityDP struct {
 	counts    []uint64
 	count     uint64
 	sum       float64
+	omitSum   bool
 }
 
 type parityQuantileSpec struct {
@@ -98,6 +100,7 @@ func cumulativeHistogramParityCases() []histogramParityCase {
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	ts1 := base.Add(10 * time.Second)
 	ts2 := base.Add(20 * time.Second)
+	ts3 := base.Add(30 * time.Second)
 	start1 := base
 	start2 := base.Add(30 * time.Second)
 	ts2Reset := base.Add(40 * time.Second)
@@ -284,15 +287,15 @@ func cumulativeHistogramParityCases() []histogramParityCase {
 			explicitPoints: []explicitHistParityDP{
 				{
 					timestamp: ts1,
-					bounds:    []float64{10.0},
-					counts:    []uint64{8, 0},
-					count:     8, sum: 12.0,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{8, 0, 0},
+					count:     8, sum: 40.0,
 				},
 				{
 					timestamp: ts2,
-					bounds:    []float64{10.0},
-					counts:    []uint64{2, 8},
-					count:     10, sum: 40.0,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{0, 6, 4},
+					count:     10, sum: 170.0,
 				},
 			},
 		},
@@ -312,6 +315,209 @@ func cumulativeHistogramParityCases() []histogramParityCase {
 					bounds: []float64{10.0},
 					counts: []uint64{4, 5},
 					count:  9, sum: 22.0,
+				},
+			},
+		},
+		{
+			name:        "exp.reset.then_normal_diff",
+			exponential: true,
+			expectReset: 1,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: 0,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{8, 2},
+					count: 10, sum: 18.0,
+				},
+				{
+					timestamp: ts2, scale: 0,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{2, 3},
+					count: 5, sum: 12.0,
+				},
+				{
+					timestamp: ts3, scale: 0,
+					zeroCount: 1, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{5, 7},
+					count: 13, sum: 30.0,
+				},
+			},
+		},
+		{
+			name:        "hist.reset.then_normal_diff",
+			exponential: false,
+			expectReset: 1,
+			explicitPoints: []explicitHistParityDP{
+				{
+					timestamp: ts1,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{6, 4, 2},
+					count:     12, sum: 140.0,
+				},
+				{
+					timestamp: ts2,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{1, 2, 1},
+					count:     4, sum: 55.0,
+				},
+				{
+					timestamp: ts3,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{3, 5, 3},
+					count:     11, sum: 165.0,
+				},
+			},
+		},
+		{
+			name:        "exp.nonreset.zero_to_nonzero_start",
+			exponential: true,
+			expectReset: 0,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: 0,
+					zeroCount: 1, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{2, 3},
+					count: 6, sum: 10.0,
+				},
+				{
+					startTime: start2, timestamp: ts2Reset, scale: 0,
+					zeroCount: 2, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{4, 5},
+					count: 11, sum: 25.0,
+				},
+			},
+		},
+		{
+			name:        "hist.nonreset.zero_to_nonzero_start",
+			exponential: false,
+			expectReset: 0,
+			explicitPoints: []explicitHistParityDP{
+				{
+					timestamp: ts1,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{2, 3, 1},
+					count:     6, sum: 65.0,
+				},
+				{
+					startTime: start2, timestamp: ts2Reset,
+					bounds: []float64{10.0, 20.0},
+					counts: []uint64{4, 6, 2},
+					count:  12, sum: 140.0,
+				},
+			},
+		},
+		{
+			name:        "exp.reset.count_drop",
+			exponential: true,
+			expectReset: 1,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: 0,
+					zeroCount: 2, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{4, 6},
+					count: 12, sum: 24.0,
+				},
+				{
+					timestamp: ts2, scale: 0,
+					zeroCount: 1, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{1, 2},
+					count: 4, sum: 8.0,
+				},
+			},
+		},
+		{
+			name:        "hist.reset.count_drop",
+			exponential: false,
+			expectReset: 1,
+			explicitPoints: []explicitHistParityDP{
+				{
+					timestamp: ts1,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{5, 5, 2},
+					count:     12, sum: 150.0,
+				},
+				{
+					timestamp: ts2,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{1, 2, 1},
+					count:     4, sum: 55.0,
+				},
+			},
+		},
+		{
+			name:        "exp.reset.shrinking_vector",
+			exponential: true,
+			expectReset: 1,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: 0,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{5},
+					count: 5, sum: 7.5,
+				},
+				{
+					timestamp: ts2, scale: 0,
+					zeroCount: 6, zeroThreshold: 0,
+					count: 6, sum: 0.0,
+				},
+			},
+		},
+		{
+			name:        "exp.omitted_sum",
+			exponential: true,
+			expectReset: 0,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: 0,
+					zeroCount: 1, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{2, 3},
+					count: 6, omitSum: true,
+				},
+				{
+					timestamp: ts2, scale: 0,
+					zeroCount: 2, zeroThreshold: 0,
+					posOffset: 0, posCounts: []uint64{5, 4},
+					count: 11, omitSum: true,
+				},
+			},
+		},
+		{
+			name:        "hist.omitted_sum",
+			exponential: false,
+			expectReset: 0,
+			explicitPoints: []explicitHistParityDP{
+				{
+					timestamp: ts1,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{2, 3, 1},
+					count:     6, sum: 65.0,
+				},
+				{
+					timestamp: ts2,
+					bounds:    []float64{10.0, 20.0},
+					counts:    []uint64{4, 5, 2},
+					count:     11, omitSum: true,
+				},
+			},
+		},
+		{
+			name:        "exp.neg_offset_and_scale",
+			exponential: true,
+			expectReset: 0,
+			expPoints: []expHistParityDP{
+				{
+					timestamp: ts1, scale: -1,
+					zeroCount: 0, zeroThreshold: 0,
+					posOffset: -2, posCounts: []uint64{3, 4},
+					negOffset: -2, negCounts: []uint64{2, 1},
+					count: 10, sum: 1.5,
+				},
+				{
+					timestamp: ts2, scale: -2,
+					zeroCount: 6, zeroThreshold: 0.25,
+					posOffset: -1, posCounts: []uint64{6},
+					negOffset: -1, negCounts: []uint64{3},
+					count: 15, sum: 2.5,
 				},
 			},
 		},
@@ -335,10 +541,12 @@ func buildHistogramParityRequest(cases []histogramParityCase) (otlpRequest, erro
 				dp := map[string]any{
 					"timeUnixNano":  strconv.FormatInt(p.timestamp.UnixNano(), 10),
 					"count":         strconv.FormatUint(p.count, 10),
-					"sum":           p.sum,
 					"scale":         p.scale,
 					"zeroCount":     strconv.FormatUint(p.zeroCount, 10),
 					"zeroThreshold": p.zeroThreshold,
+				}
+				if !p.omitSum {
+					dp["sum"] = p.sum
 				}
 				if !p.startTime.IsZero() {
 					dp["startTimeUnixNano"] = strconv.FormatInt(p.startTime.UnixNano(), 10)
@@ -370,9 +578,11 @@ func buildHistogramParityRequest(cases []histogramParityCase) (otlpRequest, erro
 				dp := map[string]any{
 					"timeUnixNano":   strconv.FormatInt(p.timestamp.UnixNano(), 10),
 					"count":          strconv.FormatUint(p.count, 10),
-					"sum":            p.sum,
 					"bucketCounts":   uint64sToStrings(p.counts),
 					"explicitBounds": p.bounds,
+				}
+				if !p.omitSum {
+					dp["sum"] = p.sum
 				}
 				if !p.startTime.IsZero() {
 					dp["startTimeUnixNano"] = strconv.FormatInt(p.startTime.UnixNano(), 10)
@@ -803,6 +1013,7 @@ func TestOracleCumulativeHistogramParity(t *testing.T) {
 			}
 
 			var blBucketSum uint64
+			var blFracSum float64
 			blCounts := make([]uint64, len(blSeries.DensityCells))
 			for i, cell := range blSeries.DensityCells {
 				c, err := parseExactUint64Field(cell.Count, fmt.Sprintf("blood.densityCells[%d].count", i))
@@ -811,10 +1022,21 @@ func TestOracleCumulativeHistogramParity(t *testing.T) {
 				}
 				blCounts[i] = c
 				blBucketSum += c
+				wantFrac := 0.0
+				if blCount > 0 {
+					wantFrac = float64(c) / float64(blCount)
+				}
+				assertNear(t, fmt.Sprintf("blood.densityCells[%d].fraction", i), wantFrac, cell.Fraction, 1e-12)
+				blFracSum += cell.Fraction
 			}
 			if blCount != blBucketSum {
 				t.Errorf("Blood mass conservation failed: histogramCount=%d sum(densityCells)=%d", blCount, blBucketSum)
 			}
+			wantFracSum := 0.0
+			if blCount > 0 {
+				wantFracSum = 1.0
+			}
+			assertNear(t, "blood.densityCells.fractionSum", wantFracSum, blFracSum, 1e-12)
 
 			if tc.exponential {
 				goScale, err := parseExactInt64Field(dp["scale"], "go.scale")

@@ -4,6 +4,28 @@ priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
+// --- Zero-allocation budget wrappers for pure scalar helpers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_exp_zero_cutoff(zero_threshold: f64, scale: i32) -> Option<i64> {
+    exp_zero_cutoff(zero_threshold, scale)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scale_diff_clamped(src_scale: i32, target_scale: i32) -> i32 {
+    scale_diff_clamped(src_scale, target_scale)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_max_finite_threshold(acc: Option<f64>, cand: f64) -> Option<f64> {
+    max_finite_threshold(acc, cand)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_max_f64_threshold(a: f64, b: f64) -> f64 {
+    max_f64_threshold(a, b)
+}
+
 priv fn u64_vec_to_c128(xs: [u64]) -> Vec<Count128> {
     let out: Vec<Count128> = Vec.with_capacity<Count128>(xs.len)
     for i in 0u64..xs.len {
@@ -1362,4 +1384,61 @@ test "cumulative ExponentialHistogram widening zero_threshold avoids false reset
     assert m_merged.zero_count() == Count128.from_u64(3u64)
     assert m_merged.positive_offset() == 2i64
     assert m_merged.positive_counts() == [Count128.from_u64(4u64)]
+}
+
+test "exp_zero_cutoff subnormal underflow, pad_left_to_offset span error, and zero-alloc scalar budgets" {
+    // 1. Subnormal underflow to -0.0 for 0 < zero_threshold < 1 must return Some(-2), never -1
+    //    (bucket -1 covers up to 1.0, which exceeds zero_threshold < 1.0).
+    assert zero_alloc_exp_zero_cutoff(0.5, -1075i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.5, -1074i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.9999999999999999, -1075i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.5, std.i32.MIN) == .Some(-2i64)
+    // For zero_threshold > 1.0, positive underflow to +0.0 lies in (0, 1) -> floor(0) - 1 = -1.
+    assert zero_alloc_exp_zero_cutoff(2.0, -1075i32) == .Some(-1i64)
+    assert zero_alloc_exp_zero_cutoff(1.0, 1024i32) == .Some(-1i64)
+    assert zero_alloc_exp_zero_cutoff(0.0, 0i32) == .None
+    assert zero_alloc_exp_zero_cutoff(std.f64.NAN, 0i32) == .None
+    assert zero_alloc_exp_zero_cutoff(std.f64.INFINITY, 0i32) == .None
+
+    // 2. Zero-alloc scalar helpers obey clamping and finite > ±Inf > NaN ordering.
+    assert zero_alloc_scale_diff_clamped(5i32, 2i32) == 3i32
+    assert zero_alloc_scale_diff_clamped(2i32, 5i32) == 0i32
+    assert zero_alloc_scale_diff_clamped(std.i32.MAX, std.i32.MIN) == 62i32
+
+    assert zero_alloc_max_finite_threshold(.None, std.f64.INFINITY) == .None
+    assert zero_alloc_max_finite_threshold(.None, std.f64.NAN) == .None
+    assert zero_alloc_max_finite_threshold(.None, 1.5) == .Some(1.5)
+    assert zero_alloc_max_finite_threshold(.Some(1.5), 2.5) == .Some(2.5)
+    assert zero_alloc_max_finite_threshold(.Some(2.5), std.f64.INFINITY) == .Some(2.5)
+
+    assert zero_alloc_max_f64_threshold(1.0, 2.5) == 2.5
+    assert zero_alloc_max_f64_threshold(1.0, std.f64.INFINITY) == 1.0
+    assert zero_alloc_max_f64_threshold(std.f64.NAN, 1.0) == 1.0
+    assert zero_alloc_max_f64_threshold(std.f64.NEG_INFINITY, std.f64.INFINITY) == std.f64.INFINITY
+    assert zero_alloc_max_f64_threshold(std.f64.NAN, std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+    assert zero_alloc_max_f64_threshold(std.f64.NEG_INFINITY, std.f64.NAN) == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(zero_alloc_max_f64_threshold(std.f64.NAN, std.f64.NAN))
+
+    // 3. pad_left_to_offset reports full total span (pad + counts.len) when exceeding MAX_EXP_BUCKET_SPAN.
+    let counts_10 = u64_vec_to_c128([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64])
+    let err_span = try pad_left_to_offset(counts_10.view_of(), 65_530i64, 0i64)
+    assert err_span is .Err(ExpHistogramError.BucketSpanTooLarge { span: 65_540u64, max_span: 65_536u64 })
+
+    let err_huge = try pad_left_to_offset(counts_10.view_of(), std.i64.MAX, std.i64.MIN)
+    assert err_huge is .Err(ExpHistogramError.BucketSpanTooLarge { span: std.u64.MAX, max_span: 65_536u64 })
+
+    // 4. fold_and_downscale_u64_buckets matches two-pass fold_below_cutoff + downscale_exp_buckets.
+    let sample_u64: [u64] = [3u64, 5u64, 7u64, 11u64, 13u64, 17u64]
+    let sample_c128 = u64_vec_to_c128(sample_u64)
+    let cuts: [Option<i64>; 5] = [.None, .Some(-5i64), .Some(-2i64), .Some(0i64), .Some(10i64)]
+    for lev in [0i32, 1i32, 2i32, 62i32] {
+        for cut in cuts {
+            let (fo, rem, f_exp) = fold_below_cutoff(sample_c128.view_of(), -3i64, cut)
+            let (do_exp, dv_exp) = downscale_exp_buckets(rem.view_of(), fo, lev)
+            let (do_got, dv_got, f_got) = fold_and_downscale_u64_buckets(sample_u64, -3i64, cut, lev)
+            assert do_got == do_exp
+            assert dv_got == dv_exp
+            assert f_got == f_exp
+        }
+    }
 }
