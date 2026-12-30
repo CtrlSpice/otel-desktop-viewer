@@ -1,0 +1,1306 @@
+namespace read_state
+
+// ============================================================================
+// Pure capability-helper examples proving Displayed<T> prevents access to
+// idle, loading, failed, or forged values.
+// ============================================================================
+
+priv fn copy_displayed_text(d: Displayed<str>) -> str {
+    d.value().to_owned()
+}
+
+priv fn download_displayed_len(d: Displayed<str>) -> u64 {
+    d.value().len()
+}
+
+priv fn encode_val(req: u8, epoch: u8) -> u64 {
+    req.to_u64() * 100u64 + epoch.to_u64()
+}
+
+priv fn epoch_from_u8(target: u8) -> ingest.SessionEpoch {
+    let e = ingest.SessionEpoch.initial()
+    let cur: u8 = 1u8
+    while cur < target {
+        e = e.next()
+        cur += 1u8
+    }
+    e
+}
+
+// ============================================================================
+// Formal Model<ReadModelState, ReadAction> + Conformance + Mutation Gate
+// ============================================================================
+
+priv const MODEL_MAX_REQS: u8 = 5u8
+priv const MODEL_MAX_EPOCH: u8 = 2u8
+priv const MODEL_KEY: u8 = 7u8
+
+@derive(Copy, Eq)
+priv enum ReadMutant {
+    None
+    AcceptStaleReq
+    AcceptStaleEpoch
+    ClobberDisplayedOnRefreshErr
+    LeakDisplayedOnEpochChange
+    WipeOnEpochRegression
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ReadAction {
+    BeginLoad
+    BeginRefresh
+    ApplyOkActive
+    ApplyErrActive
+    ApplyOkStale
+    ApplyErrStale
+    Cancel
+    AdvanceEpoch
+    RegressEpoch
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ReadModelState {
+    active_epoch: u8
+    next_req: u8
+    // 0 = Idle, 1 = Loading, 2 = Ready, 3 = Failed
+    slot_kind: u8
+    slot_epoch: u8
+    shown_req: u8
+    shown_val: u64
+    active_req: u8
+    has_err: bool
+    stale_req: u8
+    stale_epoch: u8
+    stale_accepted: bool
+    bad_epoch_regression: bool
+    bad_refresh_clobber: bool
+}
+
+@derive(Copy)
+priv struct ReadModel {
+    mutant: ReadMutant
+}
+
+priv fn init_read_model_state() -> ReadModelState {
+    ReadModelState {
+        active_epoch: 1u8
+        next_req: 1u8
+        slot_kind: 0u8
+        slot_epoch: 0u8
+        shown_req: 0u8
+        shown_val: 0u64
+        active_req: 0u8
+        has_err: false
+        stale_req: 0u8
+        stale_epoch: 0u8
+        stale_accepted: false
+        bad_epoch_regression: false
+        bad_refresh_clobber: false
+    }
+}
+
+impl verify.Named<ReadAction> for ReadModel {
+    fn action_name(_m: Self, a: ReadAction) -> str {
+        match a {
+            .BeginLoad => "begin_load"
+            .BeginRefresh => "begin_refresh"
+            .ApplyOkActive => "apply_ok_active"
+            .ApplyErrActive => "apply_err_active"
+            .ApplyOkStale => "apply_ok_stale"
+            .ApplyErrStale => "apply_err_stale"
+            .Cancel => "cancel"
+            .AdvanceEpoch => "advance_epoch"
+            .RegressEpoch => "regress_epoch"
+        }
+    }
+}
+
+impl verify.Model<ReadModelState, ReadAction> for ReadModel {
+    fn init(_m: Self, mut out: Vec<ReadModelState>) {
+        out.push(init_read_model_state())
+    }
+
+    fn actions(_m: Self, s: ReadModelState, mut out: Vec<ReadAction>) {
+        if s.next_req <= MODEL_MAX_REQS {
+            out.push(.BeginLoad)
+            out.push(.BeginRefresh)
+        }
+        if s.active_req > 0u8 {
+            out.push(.ApplyOkActive)
+            out.push(.ApplyErrActive)
+            out.push(.Cancel)
+        }
+        if s.stale_req > 0u8 {
+            out.push(.ApplyOkStale)
+            out.push(.ApplyErrStale)
+        }
+        if s.active_epoch < MODEL_MAX_EPOCH {
+            out.push(.AdvanceEpoch)
+        } else {
+            out.push(.RegressEpoch)
+        }
+    }
+
+    fn step(m: Self, s: ReadModelState, a: ReadAction) -> Option<ReadModelState> {
+        match a {
+            .BeginLoad => {
+                if s.next_req > MODEL_MAX_REQS {
+                    return .None
+                }
+                let req = s.next_req
+                let stale_req = if s.active_req > 0u8 { s.active_req } else { s.stale_req }
+                let stale_ep = if s.active_req > 0u8 { s.slot_epoch } else { s.stale_epoch }
+                .Some(ReadModelState {
+                    active_epoch: s.active_epoch
+                    next_req: req + 1u8
+                    slot_kind: 1u8
+                    slot_epoch: s.active_epoch
+                    shown_req: 0u8
+                    shown_val: 0u64
+                    active_req: req
+                    has_err: false
+                    stale_req: stale_req
+                    stale_epoch: stale_ep
+                    stale_accepted: s.stale_accepted
+                    bad_epoch_regression: s.bad_epoch_regression
+                    bad_refresh_clobber: s.bad_refresh_clobber
+                })
+            }
+            .BeginRefresh => {
+                if s.next_req > MODEL_MAX_REQS {
+                    return .None
+                }
+                let req = s.next_req
+                let stale_req = if s.active_req > 0u8 { s.active_req } else { s.stale_req }
+                let stale_ep = if s.active_req > 0u8 { s.slot_epoch } else { s.stale_epoch }
+                if s.slot_kind == 2u8 && s.slot_epoch == s.active_epoch {
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: req + 1u8
+                        slot_kind: 2u8
+                        slot_epoch: s.slot_epoch
+                        shown_req: s.shown_req
+                        shown_val: s.shown_val
+                        active_req: req
+                        has_err: false
+                        stale_req: stale_req
+                        stale_epoch: stale_ep
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                } else {
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: req + 1u8
+                        slot_kind: 1u8
+                        slot_epoch: s.active_epoch
+                        shown_req: 0u8
+                        shown_val: 0u64
+                        active_req: req
+                        has_err: false
+                        stale_req: stale_req
+                        stale_epoch: stale_ep
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+            }
+            .ApplyOkActive => {
+                if s.active_req == 0u8 {
+                    return .None
+                }
+                let req = s.active_req
+                .Some(ReadModelState {
+                    active_epoch: s.active_epoch
+                    next_req: s.next_req
+                    slot_kind: 2u8
+                    slot_epoch: s.active_epoch
+                    shown_req: req
+                    shown_val: encode_val(req, s.active_epoch)
+                    active_req: 0u8
+                    has_err: false
+                    stale_req: s.stale_req
+                    stale_epoch: s.stale_epoch
+                    stale_accepted: s.stale_accepted
+                    bad_epoch_regression: s.bad_epoch_regression
+                    bad_refresh_clobber: s.bad_refresh_clobber
+                })
+            }
+            .ApplyErrActive => {
+                if s.active_req == 0u8 {
+                    return .None
+                }
+                if s.slot_kind == 2u8 {
+                    if m.mutant is .ClobberDisplayedOnRefreshErr {
+                        return .Some(ReadModelState {
+                            active_epoch: s.active_epoch
+                            next_req: s.next_req
+                            slot_kind: 3u8
+                            slot_epoch: s.active_epoch
+                            shown_req: 0u8
+                            shown_val: 0u64
+                            active_req: 0u8
+                            has_err: true
+                            stale_req: s.stale_req
+                            stale_epoch: s.stale_epoch
+                            stale_accepted: s.stale_accepted
+                            bad_epoch_regression: s.bad_epoch_regression
+                            bad_refresh_clobber: true
+                        })
+                    }
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 2u8
+                        slot_epoch: s.slot_epoch
+                        shown_req: s.shown_req
+                        shown_val: s.shown_val
+                        active_req: 0u8
+                        has_err: true
+                        stale_req: s.stale_req
+                        stale_epoch: s.stale_epoch
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                } else {
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 3u8
+                        slot_epoch: s.active_epoch
+                        shown_req: 0u8
+                        shown_val: 0u64
+                        active_req: 0u8
+                        has_err: true
+                        stale_req: s.stale_req
+                        stale_epoch: s.stale_epoch
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+            }
+            .ApplyOkStale => {
+                if s.stale_req == 0u8 {
+                    return .None
+                }
+                let wrong_epoch = s.stale_epoch != s.active_epoch
+                let wrong_req = s.stale_req != s.active_req
+                if (m.mutant is .AcceptStaleReq && !wrong_epoch && wrong_req)
+                    || (m.mutant is .AcceptStaleEpoch && wrong_epoch)
+                {
+                    return .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 2u8
+                        slot_epoch: s.stale_epoch
+                        shown_req: s.stale_req
+                        shown_val: encode_val(s.stale_req, s.stale_epoch)
+                        active_req: 0u8
+                        has_err: false
+                        stale_req: s.stale_req
+                        stale_epoch: s.stale_epoch
+                        stale_accepted: true
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+                .Some(s)
+            }
+            .ApplyErrStale => {
+                if s.stale_req == 0u8 {
+                    return .None
+                }
+                .Some(s)
+            }
+            .Cancel => {
+                if s.active_req == 0u8 {
+                    return .None
+                }
+                let stale_req = s.active_req
+                let stale_ep = s.slot_epoch
+                if s.slot_kind == 2u8 {
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 2u8
+                        slot_epoch: s.slot_epoch
+                        shown_req: s.shown_req
+                        shown_val: s.shown_val
+                        active_req: 0u8
+                        has_err: s.has_err
+                        stale_req: stale_req
+                        stale_epoch: stale_ep
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                } else {
+                    .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 0u8
+                        slot_epoch: 0u8
+                        shown_req: 0u8
+                        shown_val: 0u64
+                        active_req: 0u8
+                        has_err: false
+                        stale_req: stale_req
+                        stale_epoch: stale_ep
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+            }
+            .AdvanceEpoch => {
+                if s.active_epoch >= MODEL_MAX_EPOCH {
+                    return .None
+                }
+                let next_ep = s.active_epoch + 1u8
+                let stale_req = if s.active_req > 0u8 { s.active_req } else { s.stale_req }
+                let stale_ep = if s.active_req > 0u8 { s.slot_epoch } else { s.stale_epoch }
+                if m.mutant is .LeakDisplayedOnEpochChange && s.slot_kind == 2u8 {
+                    return .Some(ReadModelState {
+                        active_epoch: next_ep
+                        next_req: s.next_req
+                        slot_kind: s.slot_kind
+                        slot_epoch: s.slot_epoch
+                        shown_req: s.shown_req
+                        shown_val: s.shown_val
+                        active_req: 0u8
+                        has_err: s.has_err
+                        stale_req: stale_req
+                        stale_epoch: stale_ep
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+                .Some(ReadModelState {
+                    active_epoch: next_ep
+                    next_req: s.next_req
+                    slot_kind: 0u8
+                    slot_epoch: 0u8
+                    shown_req: 0u8
+                    shown_val: 0u64
+                    active_req: 0u8
+                    has_err: false
+                    stale_req: stale_req
+                    stale_epoch: stale_ep
+                    stale_accepted: s.stale_accepted
+                    bad_epoch_regression: s.bad_epoch_regression
+                    bad_refresh_clobber: s.bad_refresh_clobber
+                })
+            }
+            .RegressEpoch => {
+                if s.active_epoch <= 1u8 {
+                    return .None
+                }
+                if m.mutant is .WipeOnEpochRegression && s.slot_kind == 2u8 {
+                    return .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: 0u8
+                        slot_epoch: 0u8
+                        shown_req: 0u8
+                        shown_val: 0u64
+                        active_req: 0u8
+                        has_err: false
+                        stale_req: s.stale_req
+                        stale_epoch: s.stale_epoch
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: true
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+                .Some(s)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ReadModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant("stale_delivery", verify.FailureKind.Custom("stale_accepted")))
+        }
+        if s.bad_refresh_clobber {
+            broken.push(verify.FailureId.invariant("refresh_error", verify.FailureKind.Custom("displayed_clobbered")))
+        }
+        if s.bad_epoch_regression {
+            broken.push(verify.FailureId.invariant("epoch_regression", verify.FailureKind.Custom("regression_wiped")))
+        }
+        if s.slot_kind != 0u8 && s.slot_epoch != s.active_epoch {
+            broken.push(verify.FailureId.invariant("epoch_fence", verify.FailureKind.Custom("stale_epoch_state")))
+        }
+        if s.slot_kind == 2u8 {
+            if s.shown_req == 0u8 || s.shown_val != encode_val(s.shown_req, s.slot_epoch) {
+                broken.push(verify.FailureId.invariant("displayed_provenance", verify.FailureKind.Custom("provenance_mismatch")))
+            }
+            if s.active_req > 0u8 && s.active_req <= s.shown_req {
+                broken.push(verify.FailureId.invariant("monotonic_req", verify.FailureKind.Custom("non_monotonic_refresh")))
+            }
+        } else if s.shown_req != 0u8 || s.shown_val != 0u64 {
+            broken.push(verify.FailureId.invariant("displayed_provenance", verify.FailureKind.Custom("orphan_displayed")))
+        }
+        if s.slot_kind == 1u8 && s.active_req == 0u8 {
+            broken.push(verify.FailureId.invariant("loading_req", verify.FailureKind.Custom("loading_without_req")))
+        }
+    }
+}
+
+// ============================================================================
+// Lockstep Production SUT driving Read<u64>, RefreshGroup<u8>, and SlotMap<u8, u64>
+// ============================================================================
+
+priv struct ReadSut {
+    epoch: ingest.SessionEpoch
+    alloc: ReqAlloc
+    slot: Read<u64>
+    group: RefreshGroup<u8>
+    map: SlotMap<u8, u64>
+    stale_req: Option<ReqId>
+    stale_epoch: ingest.SessionEpoch
+    stale_accepted: bool
+    bad_epoch_regression: bool
+    bad_refresh_clobber: bool
+}
+
+priv fn ReadSut.new() -> ReadSut {
+    let ep = ingest.SessionEpoch.initial()
+    ReadSut {
+        epoch: ep
+        alloc: ReqAlloc.new()
+        slot: Read.idle<u64>()
+        group: RefreshGroup.new<u8>(ep)
+        map: SlotMap.new<u8, u64>(ep)
+        stale_req: .None
+        stale_epoch: ep
+        stale_accepted: false
+        bad_epoch_regression: false
+        bad_refresh_clobber: false
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SlotSnap {
+    slot_kind: u8
+    slot_epoch: u8
+    shown_req: u8
+    shown_val: u64
+    active_req: u8
+    has_err: bool
+}
+
+priv fn encode_slot_state(r: Read<u64>) -> SlotSnap {
+    match r {
+        .Idle => SlotSnap {
+            slot_kind: 0u8
+            slot_epoch: 0u8
+            shown_req: 0u8
+            shown_val: 0u64
+            active_req: 0u8
+            has_err: false
+        }
+        .Loading { req, epoch } => SlotSnap {
+            slot_kind: 1u8
+            slot_epoch: epoch.id().to_u8()
+            shown_req: 0u8
+            shown_val: 0u64
+            active_req: req.as_u64().to_u8()
+            has_err: false
+        }
+        .Ready { shown, refresh, err } => {
+            let active = match refresh {
+                .Some(id) => id.as_u64().to_u8()
+                .None => 0u8
+            }
+            SlotSnap {
+                slot_kind: 2u8
+                slot_epoch: shown.epoch().id().to_u8()
+                shown_req: shown.req_id().as_u64().to_u8()
+                shown_val: shown.clone_value()
+                active_req: active
+                has_err: err.is_some()
+            }
+        }
+        .Failed { epoch, .. } => SlotSnap {
+            slot_kind: 3u8
+            slot_epoch: epoch.id().to_u8()
+            shown_req: 0u8
+            shown_val: 0u64
+            active_req: 0u8
+            has_err: true
+        }
+    }
+}
+
+impl verify.Sut<ReadModelState, ReadAction> for ReadSut {
+    fn reset(mut sut: Self) {
+        let ep = ingest.SessionEpoch.initial()
+        sut.epoch = ep
+        sut.alloc = ReqAlloc.new()
+        sut.slot = Read.idle<u64>()
+        sut.group = RefreshGroup.new<u8>(ep)
+        sut.map = SlotMap.new<u8, u64>(ep)
+        sut.stale_req = .None
+        sut.stale_epoch = ep
+        sut.stale_accepted = false
+        sut.bad_epoch_regression = false
+        sut.bad_refresh_clobber = false
+    }
+
+    fn apply(mut sut: Self, a: ReadAction) fails { verify.Refused } {
+        match a {
+            .BeginLoad => {
+                if sut.slot.active_req() is .Some(prev) {
+                    sut.stale_req = .Some(prev)
+                    sut.stale_epoch = sut.epoch
+                }
+                let req = sut.alloc.next()
+                let (g_req, _) = sut.group.begin(MODEL_KEY)
+                let (m_req, _) = sut.map.begin_load(MODEL_KEY)
+                if g_req != req || m_req != req {
+                    fail verify.Refused {}
+                }
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                sut.slot = prev_slot.begin_load(req, sut.epoch)
+            }
+            .BeginRefresh => {
+                if sut.slot.active_req() is .Some(prev) {
+                    sut.stale_req = .Some(prev)
+                    sut.stale_epoch = sut.epoch
+                }
+                let req = sut.alloc.next()
+                let (g_req, _) = sut.group.begin(MODEL_KEY)
+                let (m_req, _) = sut.map.begin_refresh(MODEL_KEY)
+                if g_req != req || m_req != req {
+                    fail verify.Refused {}
+                }
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                sut.slot = prev_slot.begin_refresh(req, sut.epoch)
+            }
+            .ApplyOkActive => {
+                let .Some(req) = sut.slot.active_req() else { fail verify.Refused {} }
+                let val = encode_val(req.as_u64().to_u8(), sut.epoch.id().to_u8())
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                let (next_slot, ok_s) = prev_slot.apply_ok(req, sut.epoch, sut.epoch, val)
+                sut.slot = move next_slot
+                let ok_g = sut.group.complete(MODEL_KEY, req, sut.epoch)
+                let ok_m = sut.map.apply_ok(MODEL_KEY, req, sut.epoch, val)
+                if !ok_s || !ok_g || !ok_m {
+                    fail verify.Refused {}
+                }
+            }
+            .ApplyErrActive => {
+                let .Some(req) = sut.slot.active_req() else { fail verify.Refused {} }
+                let was_ready = sut.slot.has_displayed()
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                let (next_slot, ok_s) = prev_slot.apply_err(req, sut.epoch, sut.epoch, ReadError.query("boom"))
+                sut.slot = move next_slot
+                let ok_g = sut.group.complete(MODEL_KEY, req, sut.epoch)
+                let ok_m = sut.map.apply_err(MODEL_KEY, req, sut.epoch, ReadError.query("boom"))
+                if !ok_s || !ok_g || !ok_m {
+                    fail verify.Refused {}
+                }
+                if was_ready && !sut.slot.has_displayed() {
+                    sut.bad_refresh_clobber = true
+                }
+            }
+            .ApplyOkStale => {
+                let .Some(req) = sut.stale_req else { fail verify.Refused {} }
+                let val = encode_val(req.as_u64().to_u8(), sut.stale_epoch.id().to_u8())
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                let (next_slot, ok_s) = prev_slot.apply_ok(req, sut.stale_epoch, sut.epoch, val)
+                sut.slot = move next_slot
+                let ok_g = sut.group.complete(MODEL_KEY, req, sut.stale_epoch)
+                let ok_m = sut.map.apply_ok(MODEL_KEY, req, sut.stale_epoch, val)
+                if ok_s || ok_g || ok_m {
+                    sut.stale_accepted = true
+                }
+            }
+            .ApplyErrStale => {
+                let .Some(req) = sut.stale_req else { fail verify.Refused {} }
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                let (next_slot, ok_s) = prev_slot.apply_err(req, sut.stale_epoch, sut.epoch, ReadError.timeout("late"))
+                sut.slot = move next_slot
+                let ok_g = sut.group.complete(MODEL_KEY, req, sut.stale_epoch)
+                let ok_m = sut.map.apply_err(MODEL_KEY, req, sut.stale_epoch, ReadError.timeout("late"))
+                if ok_s || ok_g || ok_m {
+                    sut.stale_accepted = true
+                }
+            }
+            .Cancel => {
+                let .Some(req) = sut.slot.active_req() else { fail verify.Refused {} }
+                sut.stale_req = .Some(req)
+                sut.stale_epoch = sut.epoch
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                sut.slot = prev_slot.cancel()
+                let _ = sut.group.cancel(MODEL_KEY)
+                let _ = sut.map.cancel(MODEL_KEY)
+            }
+            .AdvanceEpoch => {
+                if sut.slot.active_req() is .Some(prev) {
+                    sut.stale_req = .Some(prev)
+                    sut.stale_epoch = sut.epoch
+                }
+                let next_ep = sut.epoch.next()
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                sut.slot = prev_slot.on_epoch_change(next_ep)
+                let _ = sut.group.on_epoch_change(next_ep)
+                let _ = sut.map.on_epoch_change(next_ep)
+                sut.epoch = next_ep
+            }
+            .RegressEpoch => {
+                let prev_ep = ingest.SessionEpoch.initial()
+                let had_displayed = sut.map.displayed(MODEL_KEY).is_some()
+                let cancelled_g = sut.group.on_epoch_change(prev_ep)
+                let cancelled_m = sut.map.on_epoch_change(prev_ep)
+                if !cancelled_g.is_empty() || !cancelled_m.is_empty()
+                    || (had_displayed && sut.map.displayed(MODEL_KEY).is_none())
+                {
+                    sut.bad_epoch_regression = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ReadModelState {
+        let snap = encode_slot_state(sut.slot)
+        let map_matches = match sut.map.get(MODEL_KEY) {
+            .None => snap.slot_kind == 0u8
+            .Some(ms) => encode_slot_state(ms) == snap
+        }
+        let group_matches = sut.group.epoch() == sut.epoch
+            && sut.group.active_req(MODEL_KEY) == sut.slot.active_req()
+        let next_req: u8 = match sut.alloc.last_issued() {
+            .None => 1u8
+            .Some(r) => r.as_u64().to_u8() + 1u8
+        }
+        let stale_req: u8 = match sut.stale_req {
+            .None => 0u8
+            .Some(r) => r.as_u64().to_u8()
+        }
+        let stale_epoch: u8 = match sut.stale_req {
+            .None => 0u8
+            .Some(_) => sut.stale_epoch.id().to_u8()
+        }
+        ReadModelState {
+            active_epoch: sut.epoch.id().to_u8()
+            next_req: next_req
+            slot_kind: if map_matches && group_matches { snap.slot_kind } else { 99u8 }
+            slot_epoch: snap.slot_epoch
+            shown_req: snap.shown_req
+            shown_val: snap.shown_val
+            active_req: snap.active_req
+            has_err: snap.has_err
+            stale_req: stale_req
+            stale_epoch: stale_epoch
+            stale_accepted: sut.stale_accepted
+            bad_epoch_regression: sut.bad_epoch_regression
+            bad_refresh_clobber: sut.bad_refresh_clobber
+        }
+    }
+}
+
+test "verify: Read, RefreshGroup, and SlotMap exhaustive model exploration and conformance" {
+    let m = ReadModel { mutant: ReadMutant.None }
+    let sp = verify.spec<ReadModel, ReadModelState, ReadAction>(m)
+    let space = sp.explore(.{ name: "read_state_model", deadlock: false })
+    let n_states = space.states_len()
+    assert n_states > 100u64
+    assert n_states <= 20_000u64
+
+    let saw_refresh_err = false
+    let saw_cross_epoch = false
+    let saw_stale = false
+    for i in 0u64..n_states {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        if st.slot_kind == 2u8 && st.has_err && st.active_req == 0u8 {
+            saw_refresh_err = true
+        }
+        if st.active_epoch == 2u8 && st.stale_epoch == 1u8 && st.stale_req > 0u8 {
+            saw_cross_epoch = true
+        }
+        if st.stale_req > 0u8 && st.slot_kind == 2u8 {
+            saw_stale = true
+        }
+    }
+    assert saw_refresh_err
+    assert saw_cross_epoch
+    assert saw_stale
+
+    let sut = ReadSut.new()
+    sp.conform(space, mut sut, .{ name: "read_state_conform" })
+}
+
+test "verify: mutation gate catches 5 injected read_state bugs" {
+    let v_req = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.AcceptStaleReq })
+        .try_explore(.{ name: "mut_accept_stale_req", deadlock: false }).verdict
+    let v_ep = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.AcceptStaleEpoch })
+        .try_explore(.{ name: "mut_accept_stale_epoch", deadlock: false }).verdict
+    let v_clobber = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.ClobberDisplayedOnRefreshErr })
+        .try_explore(.{ name: "mut_clobber_refresh_err", deadlock: false }).verdict
+    let v_leak = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.LeakDisplayedOnEpochChange })
+        .try_explore(.{ name: "mut_leak_epoch", deadlock: false }).verdict
+    let v_reg = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.WipeOnEpochRegression })
+        .try_explore(.{ name: "mut_wipe_regression", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "accept_stale_req"
+            v_req
+            op: .Some("stale_delivery")
+            kind: .Some(verify.FailureKind.Custom("stale_accepted"))
+        )
+        verify.breaks(
+            "accept_stale_epoch"
+            v_ep
+            op: .Some("stale_delivery")
+            kind: .Some(verify.FailureKind.Custom("stale_accepted"))
+        )
+        verify.breaks(
+            "clobber_displayed_on_refresh_err"
+            v_clobber
+            op: .Some("refresh_error")
+            kind: .Some(verify.FailureKind.Custom("displayed_clobbered"))
+        )
+        verify.breaks(
+            "leak_displayed_on_epoch_change"
+            v_leak
+            op: .Some("epoch_fence")
+            kind: .Some(verify.FailureKind.Custom("stale_epoch_state"))
+        )
+        verify.breaks(
+            "wipe_on_epoch_regression"
+            v_reg
+            op: .Some("epoch_regression")
+            kind: .Some(verify.FailureKind.Custom("regression_wiped"))
+        )
+    ])
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "Displayed capability witness binds Copy/Download helpers and preserves provenance" {
+    let e1 = ingest.SessionEpoch.initial()
+    let e2 = e1.next()
+    let alloc = ReqAlloc.new()
+    assert alloc.last_issued().is_none()
+
+    let r1 = alloc.next()
+    let r2 = alloc.next()
+    let r3 = alloc.next()
+    assert r1.as_u64() == 1u64
+    assert r2.as_u64() == 2u64
+    assert r3.as_u64() == 3u64
+    assert r1 < r2 && r2 < r3
+    assert alloc.last_issued() == .Some(r3)
+
+    let slot = Read.idle<str>()
+    assert slot.is_idle()
+    assert !slot.is_in_flight()
+    assert !slot.is_refreshing()
+    assert !slot.has_displayed()
+    assert slot.displayed().is_none()
+    assert slot.active_req().is_none()
+    assert slot.last_error().is_none()
+
+    slot = slot.begin_load(r1, e1)
+    assert !slot.is_idle()
+    assert slot.is_in_flight()
+    assert !slot.is_refreshing()
+    assert slot.displayed().is_none()
+    assert slot.active_req() == .Some(r1)
+
+    let (slot_after_ok, ok) = slot.apply_ok(r1, e1, e1, "trace-alpha")
+    assert ok
+    slot = move slot_after_ok
+    assert slot.has_displayed()
+    assert !slot.is_in_flight()
+    let .Some(d1) = slot.displayed() else {
+        assert false
+        return
+    }
+    assert copy_displayed_text(d1) == "trace-alpha"
+    assert download_displayed_len(d1) == 11u64
+    assert d1.clone_value() == "trace-alpha"
+    assert d1.provenance() == (e1, r1)
+
+    // Refresh failure pins the previously displayed record and records the error.
+    slot = slot.begin_refresh(r2, e1)
+    assert slot.is_refreshing()
+    assert slot.is_in_flight()
+    assert slot.last_error().is_none()
+    let (slot_after_err, err_ok) = slot.apply_err(r2, e1, e1, ReadError.transport("offline"))
+    assert err_ok
+    slot = move slot_after_err
+    assert !slot.is_in_flight()
+    let .Some(d_pinned) = slot.displayed() else {
+        assert false
+        return
+    }
+    assert copy_displayed_text(d_pinned) == "trace-alpha"
+    assert d_pinned.provenance() == (e1, r1)
+    let .Some(last_err) = slot.last_error() else {
+        assert false
+        return
+    }
+    assert last_err.code == "transport"
+    assert last_err.message == "offline"
+
+    // Cancel during refresh preserves both displayed record and prior error.
+    slot = slot.begin_refresh(r3, e1)
+    let (slot_err_cleared, ok_cleared) = slot.apply_err(r3, e1, e1, ReadError.timeout("slow"))
+    assert ok_cleared
+    slot = move slot_err_cleared
+    let .Some(err2) = slot.last_error() else {
+        assert false
+        return
+    }
+    assert err2.code == "timeout"
+    assert ReadError.new("custom", "x") == ReadError { code: "custom", message: "x" }
+
+    // Same-epoch on_epoch_change retains state; cross-epoch drops it to Idle.
+    slot = slot.on_epoch_change(e1)
+    assert slot.has_displayed()
+    slot = slot.on_epoch_change(e2)
+    assert slot.is_idle()
+    assert slot.displayed().is_none()
+}
+
+test "Read rejects non-monotonic refresh req, mismatched epoch, and cross-epoch refresh" {
+    let e1 = ingest.SessionEpoch.initial()
+    let e2 = e1.next()
+    let alloc = ReqAlloc.new()
+    let r1 = alloc.next()
+    let r2 = alloc.next()
+    let r3 = alloc.next()
+
+    // Direct apply_ok and apply_err with non-monotonic req_id <= shown.req_id must be rejected.
+    let (loaded, ok1) = Read.idle<u64>().begin_load(r2, e1).apply_ok(r2, e1, e1, 200u64)
+    assert ok1
+    let (refreshed_bad, ok_bad) = loaded.begin_refresh(r1, e1).apply_ok(r1, e1, e1, 100u64)
+    assert !ok_bad
+    let .Some(d) = refreshed_bad.displayed() else {
+        assert false
+        return
+    }
+    assert d.value() == 200u64
+    assert d.req_id() == r2
+
+    let (refreshed_err_lt, err_bad_lt) = refreshed_bad.begin_refresh(r1, e1).apply_err(r1, e1, e1, ReadError.query("old"))
+    assert !err_bad_lt
+    assert refreshed_err_lt.last_error().is_none()
+    assert refreshed_err_lt.active_req() == .Some(r1)
+    let (refreshed_err_eq, err_bad_eq) = refreshed_err_lt.begin_refresh(r2, e1).apply_err(r2, e1, e1, ReadError.query("dup"))
+    assert !err_bad_eq
+    assert refreshed_err_eq.last_error().is_none()
+    assert refreshed_err_eq.active_req() == .Some(r2)
+    let .Some(d_after_err) = refreshed_err_eq.displayed() else {
+        assert false
+        return
+    }
+    assert d_after_err.value() == 200u64
+    assert d_after_err.req_id() == r2
+
+    // begin_refresh across epoch drops old displayed value immediately and enters Loading.
+    let cross = refreshed_err_eq.begin_refresh(r3, e2)
+    assert !cross.has_displayed()
+    assert cross.is_in_flight()
+    assert cross.active_req() == .Some(r3)
+
+    // apply_ok with mismatched req_ep vs epoch is rejected even when epoch == active_epoch.
+    let loading_e1 = Read.idle<u64>().begin_load(r3, e1)
+    let (still_loading, ok_mismatch) = loading_e1.apply_ok(r3, e2, e2, 999u64)
+    assert !ok_mismatch
+    assert still_loading.is_in_flight()
+    assert still_loading.active_req() == .Some(r3)
+
+    // cancel on Idle and Failed leaves them intact; cancel on Loading returns Idle.
+    assert Read.idle<u64>().cancel().is_idle()
+    let (failed, fail_ok) = still_loading.apply_err(r3, e1, e1, ReadError.query("syntax"))
+    assert fail_ok
+    let kept_failed = failed.cancel()
+    assert kept_failed.last_error().is_some()
+    kept_failed = kept_failed.on_epoch_change(e1)
+    assert kept_failed.last_error().is_some()
+    assert kept_failed.on_epoch_change(e2).is_idle()
+    assert Read.idle<u64>().begin_load(r3, e1).cancel().is_idle()
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ViewKey {
+    Traces
+    Logs
+    Metrics
+    Spans
+}
+
+test "RefreshGroup preserves deterministic order, supersedes, and ignores epoch regressions" {
+    let e1 = ingest.SessionEpoch.initial()
+    let e2 = e1.next()
+    let g = RefreshGroup.new<ViewKey>(e1)
+    assert g.epoch() == e1
+    assert g.in_flight_count() == 0u64
+
+    let (r_a1, prev_a1) = g.begin(ViewKey.Traces)
+    let (r_b1, prev_b1) = g.begin(ViewKey.Logs)
+    let (r_c1, prev_c1) = g.begin(ViewKey.Metrics)
+    assert prev_a1.is_none() && prev_b1.is_none() && prev_c1.is_none()
+    assert g.in_flight_count() == 3u64
+
+    let (r_a2, prev_a2) = g.begin(ViewKey.Traces)
+    assert prev_a2 == .Some(r_a1)
+    assert !g.is_current(ViewKey.Traces, r_a1, e1)
+    assert g.is_current(ViewKey.Traces, r_a2, e1)
+    assert !g.complete(ViewKey.Traces, r_a1, e1)
+    assert g.in_flight_count() == 3u64
+
+    assert g.cancel(ViewKey.Logs) == .Some(r_b1)
+    assert g.cancel(ViewKey.Logs).is_none()
+    assert g.in_flight_count() == 2u64
+
+    let cancelled_on_advance = g.on_epoch_change(e2)
+    assert g.epoch() == e2
+    assert g.in_flight_count() == 0u64
+    assert cancelled_on_advance.len() == 2u64
+    assert cancelled_on_advance[0u64] == (ViewKey.Traces, r_a2)
+    assert cancelled_on_advance[1u64] == (ViewKey.Metrics, r_c1)
+
+    let (r_d1, _) = g.begin(ViewKey.Spans)
+    assert r_d1 > r_c1
+    assert g.on_epoch_change(e1).is_empty()
+    assert g.epoch() == e2
+    assert g.is_current(ViewKey.Spans, r_d1, e2)
+    assert !g.complete(ViewKey.Spans, r_d1, e1)
+
+    let all_cancelled = g.cancel_all()
+    assert all_cancelled.len() == 1u64
+    assert all_cancelled[0u64] == (ViewKey.Spans, r_d1)
+    assert g.in_flight_count() == 0u64
+}
+
+test "SlotMap isolates multiple keys, keeps deterministic cancellation order, and avoids phantom inserts" {
+    let e1 = ingest.SessionEpoch.initial()
+    let e2 = e1.next()
+    let m = SlotMap.new<u8, u64>(e1)
+    assert m.len() == 0u64
+
+    // Operations on absent keys must not insert phantom slots.
+    let probe_alloc = ReqAlloc.new()
+    let probe_req = probe_alloc.next()
+    assert !m.apply_ok(1u8, probe_req, e1, 10u64)
+    assert !m.apply_err(1u8, probe_req, e1, ReadError.query("nope"))
+    assert m.cancel(1u8).is_none()
+    assert m.remove(1u8).is_none()
+    assert m.len() == 0u64
+
+    let (ra1, _) = m.begin_load(10u8)
+    let (rb1, _) = m.begin_load(20u8)
+    let (rc1, _) = m.begin_load(30u8)
+    assert m.len() == 3u64
+    assert m.apply_ok(10u8, ra1, e1, 1000u64)
+    assert m.apply_err(20u8, rb1, e1, ReadError.timeout("t"))
+    assert m.displayed(10u8).is_some()
+    assert m.displayed(20u8).is_none()
+    assert m.active_req(30u8) == .Some(rc1)
+
+    // Refreshing key 10 while failing keeps key 10's displayed value and leaves key 30 in flight.
+    let (ra2, sup_a2) = m.begin_refresh(10u8)
+    assert sup_a2.is_none()
+    assert m.apply_err(10u8, ra2, e1, ReadError.transport("drop"))
+    let .Some(d10) = m.displayed(10u8) else {
+        assert false
+        return
+    }
+    assert d10.value() == 1000u64
+    assert d10.req_id() == ra1
+    assert m.active_req(30u8) == .Some(rc1)
+
+    // Start refresh on 10, supersede it, remove 20, verify deterministic advance order.
+    let (ra3, _) = m.begin_refresh(10u8)
+    let (ra4, sup_a4) = m.begin_refresh(10u8)
+    assert sup_a4 == .Some(ra3)
+    assert m.remove(20u8).is_none()
+    assert m.len() == 2u64
+
+    // Regression must be ignored.
+    assert m.on_epoch_change(e1).is_empty()
+    assert m.epoch() == e1
+    assert m.len() == 2u64
+
+    // Strict advance cancels in insertion order (10 then 30) and clears all slots.
+    let cancelled = m.on_epoch_change(e2)
+    assert m.epoch() == e2
+    assert m.len() == 0u64
+    assert cancelled.len() == 2u64
+    assert cancelled[0u64] == (10u8, ra4)
+    assert cancelled[1u64] == (30u8, rc1)
+
+    // New request IDs stay strictly monotonic across epochs.
+    let (ra5, _) = m.begin_load(10u8)
+    assert ra5 > ra4
+    assert !m.apply_ok(10u8, ra4, e1, 9999u64)
+    assert m.apply_ok(10u8, ra5, e2, 5000u64)
+}
+
+// ============================================================================
+// Property & VM Fuzz Tests across SlotMap<u8, u64> and RefreshGroup<u8>
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct StaleTicket {
+    key: u8
+    req: ReqId
+    epoch: ingest.SessionEpoch
+}
+
+priv fn same_cancel_set(a: [(u8, ReqId)], b: [(u8, ReqId)]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        let found = false
+        for j in 0u64..b.len {
+            if a[i] == b[j] {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_random_sequence(mut t: std.Tape) -> bool {
+    let steps = t.pick(48u64)
+    let ep = ingest.SessionEpoch.initial()
+    let m = SlotMap.new<u8, u64>(ep)
+    let g = RefreshGroup.new<u8>(ep)
+    let stale: Vec<StaleTicket> = []
+    let last_req: Option<ReqId> = .None
+    let displayed_snap: std.OrderedMap<u8, (ingest.SessionEpoch, ReqId, u64)> = std.OrderedMap.new<u8, (ingest.SessionEpoch, ReqId, u64)>()
+    let expected_slot_order: Vec<u8> = []
+    let expected_active_order: Vec<u8> = []
+    let expected_active_reqs: std.OrderedMap<u8, ReqId> = std.OrderedMap.new<u8, ReqId>()
+
+    for _ in 0u64..steps {
+        let key = t.pick(4u64).to_u8()
+        match t.pick(8u64) {
+            0u64 => {
+                // BeginLoad
+                let (req, sup_m) = m.begin_load(key)
+                let (req_g, sup_g) = g.begin(key)
+                if req != req_g || sup_m != sup_g {
+                    return false
+                }
+                if last_req is .Some(prev_r) {
+                    if req <= prev_r {
+                        return false
+                    }
+                }
+                last_req = .Some(req)
+                if sup_m is .Some(old) {
+                    stale.push(StaleTicket { key, req: old, epoch: ep })
+                }
+                if !expected_slot_order.contains(key) {
+                    expected_slot_order.push(key)
+                }
+                if !expected_active_order.contains(key) {
+                    expected_active_order.push(key)
+                }
+                expected_active_reqs.insert(key, req)
+                let _ = displayed_snap.remove(key)
+            }
+            1u64 => {
+                // BeginRefresh
+                let (req, sup_m) = m.begin_refresh(key)
+                let (req_g, sup_g) = g.begin(key)
+                if req != req_g || sup_m != sup_g {
+                    return false
+                }
+                if last_req is .Some(prev_r) {
+                    if req <= prev_r {
+                        return false
+                    }
+                }
+                last_req = .Some(req)
+                if sup_m is .Some(old) {
+                    stale.push(StaleTicket { key, req: old, epoch: ep })
+                }
+                if !expected_slot_order.contains(key) {
+                    expected_slot_order.push(key)
+                }
+                if !expected_active_order.contains(key) {
+                    expected_active_order.push(key)
+                }
+                expected_active_reqs.insert(key, req)
+            }
+            2u64 => {
+                // ApplyOkActive
+                let .Some(req) = m.active_req(key) else { continue }
+                let val = encode_val(req.as_u64().to_u8(), ep.id().to_u8())
+                if !m.apply_ok(key, req, ep, val) || !g.complete(key, req, ep) {
+                    return false
+                }
+                displayed_snap.insert(key, (ep, req, val))
+                let _ = expected_active_reqs.remove(key)
+                let kept: Vec<u8> = []
+                for k in expected_active_order {
+                    if k != key {
+                        kept.push(k)
+                    }
+                }
+                expected_active_order = move kept
+                stale.push(StaleTicket { key, req, epoch: ep })
+            }
+            3u64 => {
+                // ApplyErrActive (must preserve displayed record if refreshing)
+                let .Some(req) = m.active_req(key) else { continue }
+                let before = displayed_snap.get_cloned(key)
+                if !m.apply_err(key, req, ep, ReadError.query("err")) || !g.complete(key, req, ep) {
+                    return false
+                }
+                let _ = expected_active_reqs.remove(key)
+                let kept: Vec<u8> = []
+                for k in expected_active_order {
+                    if k != key {
+                        kept.push(k)
+                    }
+                }
+                expected_active_order = move kept
+                stale.push(StaleTicket { key, req, epoch: ep })
+                match before {
+                    .Some((want_ep, want_req, want_val)) => {
+                        let .Some(d) = m.displayed(key) else { return false }
+                        if d.epoch() != want_ep || d.req_id() != want_req || d.value() != want_val {
+                            return false
+                        }
+                    }
+                    .None => {
+                        if m.displayed(key).is_some() {
+                            return false
+                        }
+                    }
+                }
+            }
+            4u64 => {
+                // Replay stale ticket (must always be rejected without altering state)
+                if stale.is_empty() {
+                    continue
+                }
+                let tk = stale[t.pick(stale.len())]
+                let before = displayed_snap.get_cloned(tk.key)
+                if m.apply_ok(tk.key, tk.req, tk.epoch, 999999u64) {
+                    return false
+                }
+                if m.apply_err(tk.key, tk.req, tk.epoch, ReadError.timeout("stale")) {
+                    return false
+                }
+                if g.complete(tk.key, tk.req, tk.epoch) {
+                    return false
+                }
+                match before {
+                    .Some((want_ep, want_req, want_val)) => {
+                        let .Some(d) = m.displayed(tk.key) else { return false }
+                        if d.epoch() != want_ep || d.req_id() != want_req || d.value() != want_val {
+                            return false
+                        }
+                    }
+                    .None => {
+                        if m.displayed(tk.key).is_some() {
+                            return false
+                        }
+                    }
+                }
+            }
+            5u64 => {
+                // Cancel
+                let cm = m.cancel(key)
+                let cg = g.cancel(key)
+                if cm != cg {
+                    return false
+                }
+                if cm is .Some(old) {
+                    let _ = expected_active_reqs.remove(key)
+                    let kept: Vec<u8> = []
+                    for k in expected_active_order {
+                        if k != key {
+                            kept.push(k)
+                        }
+                    }
+                    expected_active_order = move kept
+                    stale.push(StaleTicket { key, req: old, epoch: ep })
+                }
+            }
+            6u64 => {
+                // Advance epoch (must clear all slots and cancel all active requests)
+                // SlotMap preserves slot insertion order; RefreshGroup preserves active-request insertion order.
+                let want_m: Vec<(u8, ReqId)> = []
+                for k in expected_slot_order {
+                    if expected_active_reqs.get_cloned(k) is .Some(req) {
+                        want_m.push((k, req))
+                    }
+                }
+                let want_g: Vec<(u8, ReqId)> = []
+                for k in expected_active_order {
+                    if expected_active_reqs.get_cloned(k) is .Some(req) {
+                        want_g.push((k, req))
+                    }
+                }
+                let next_ep = ep.next()
+                let cm = m.on_epoch_change(next_ep)
+                let cg = g.on_epoch_change(next_ep)
+                if cm != want_m || cg != want_g || !same_cancel_set(cm.view_of(), cg.view_of()) {
+                    return false
+                }
+                if m.len() != 0u64 || g.in_flight_count() != 0u64 {
+                    return false
+                }
+                for (ck, cr) in cm {
+                    stale.push(StaleTicket { key: ck, req: cr, epoch: ep })
+                }
+                displayed_snap.clear()
+                expected_slot_order.clear()
+                expected_active_order.clear()
+                expected_active_reqs.clear()
+                ep = next_ep
+            }
+            _ => {
+                // Epoch regression (must be ignored)
+                let old_id = if ep.id() > 1u64 {
+                    t.uint_span(1u64, ep.id()).to_u8()
+                } else {
+                    1u8
+                }
+                let reg_ep = epoch_from_u8(old_id)
+                let len_before = m.len()
+                let inflight_before = g.in_flight_count()
+                if !m.on_epoch_change(reg_ep).is_empty() || !g.on_epoch_change(reg_ep).is_empty() {
+                    return false
+                }
+                if m.epoch() != ep || g.epoch() != ep || m.len() != len_before || g.in_flight_count() != inflight_before {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "property: SlotMap and RefreshGroup preserve monotonicity, epoch fencing, and pinned displayed records" {
+    verify.property(.{ name: "read_state_random_sequences", seed: 301u64, trials: 256u64 }) { mut t =>
+        check_random_sequence(mut t)
+    }
+}
+
+test "fuzz: SlotMap and RefreshGroup adversarial interleaved schedules" (_seed: u64, mut t: std.Tape) {
+    assert check_random_sequence(mut t)
+}

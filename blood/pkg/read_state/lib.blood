@@ -1,0 +1,564 @@
+namespace read_state
+
+/// Strictly monotonic, unforgeable request identifier issued by `ReqAlloc`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ReqId {
+    priv id: u64
+}
+
+pub fn ReqId.as_u64(r: ReqId) -> u64 {
+    r.id
+}
+
+/// Strictly monotonic allocator for `ReqId` values starting at `1`.
+/// Traps before reaching `std.u64.MAX` so issued IDs can never wrap or duplicate.
+@derive(Copy, Eq, Show)
+pub struct ReqAlloc {
+    priv next: u64
+}
+
+pub fn ReqAlloc.new() -> ReqAlloc {
+    ReqAlloc { next: 1u64 }
+}
+
+pub fn ReqAlloc.next(mut a: ReqAlloc) -> ReqId {
+    assert a.next < std.u64.MAX
+    let id = a.next
+    a.next = id + 1u64
+    ReqId { id: id }
+}
+
+pub fn ReqAlloc.last_issued(a: ReqAlloc) -> Option<ReqId> {
+    if a.next <= 1u64 {
+        .None
+    } else {
+        .Some(ReqId { id: a.next - 1u64 })
+    }
+}
+
+/// Typed read failure carrying a machine-readable code and message.
+@derive(Eq, Show)
+pub struct ReadError {
+    pub code: str
+    pub message: str
+}
+
+pub fn ReadError.new(code: str, message: str) -> ReadError {
+    ReadError {
+        code: code.clone()
+        message: message.clone()
+    }
+}
+
+pub fn ReadError.query(message: str) -> ReadError {
+    ReadError {
+        code: "query"
+        message: message.clone()
+    }
+}
+
+pub fn ReadError.transport(message: str) -> ReadError {
+    ReadError {
+        code: "transport"
+        message: message.clone()
+    }
+}
+
+pub fn ReadError.timeout(message: str) -> ReadError {
+    ReadError {
+        code: "timeout"
+        message: message.clone()
+    }
+}
+
+/// Opaque witness proving `value` was accepted into `Read.Ready` for `(epoch, req_id)`.
+///
+/// Only `Read.apply_ok` can construct `Displayed<T>`, so helpers such as Copy or Download
+/// accepting `Displayed<T>` cannot operate on idle, loading, failed, or forged values.
+@derive(Copy, Eq, Show)
+pub struct Displayed<T> {
+    priv value: T
+    priv epoch: ingest.SessionEpoch
+    priv req_id: ReqId
+}
+
+pub fn Displayed.value<T>(d: Displayed<T>) -> view T {
+    d.value
+}
+
+pub fn Displayed.clone_value<T: std.Clone>(d: Displayed<T>) -> T {
+    d.value.clone()
+}
+
+pub fn Displayed.epoch<T>(d: Displayed<T>) -> ingest.SessionEpoch {
+    d.epoch
+}
+
+pub fn Displayed.req_id<T>(d: Displayed<T>) -> ReqId {
+    d.req_id
+}
+
+pub fn Displayed.provenance<T>(d: Displayed<T>) -> (ingest.SessionEpoch, ReqId) {
+    (d.epoch, d.req_id)
+}
+
+/// Pure asynchronous read slot fenced by `ingest.SessionEpoch` and monotonic `ReqId`.
+///
+/// During a same-epoch refresh, `Ready` retains its previously accepted `Displayed<T>`
+/// record alongside the active `refresh` request and optional last refresh error.
+@derive(Eq, Show)
+pub enum Read<T> {
+    Idle
+    Loading { req: ReqId, epoch: ingest.SessionEpoch }
+    Ready { shown: Displayed<T>, refresh: Option<ReqId>, err: Option<ReadError> }
+    Failed { err: ReadError, epoch: ingest.SessionEpoch }
+}
+
+pub fn Read.idle<T>() -> Read<T> {
+    .Idle
+}
+
+pub fn Read.displayed<T>(r: Read<T>) -> Option<view Displayed<T>> {
+    match r {
+        .Ready { shown, .. } => .Some(shown)
+        .Idle | .Loading { .. } | .Failed { .. } => .None
+    }
+}
+
+pub fn Read.active_req<T>(r: Read<T>) -> Option<ReqId> {
+    match r {
+        .Loading { req, .. } => .Some(req)
+        .Ready { refresh: .Some(req), .. } => .Some(req)
+        .Idle | .Ready { refresh: .None, .. } | .Failed { .. } => .None
+    }
+}
+
+pub fn Read.is_idle<T>(r: Read<T>) -> bool {
+    r is .Idle
+}
+
+pub fn Read.is_in_flight<T>(r: Read<T>) -> bool {
+    match r {
+        .Loading { .. } | .Ready { refresh: .Some(_), .. } => true
+        .Idle | .Ready { refresh: .None, .. } | .Failed { .. } => false
+    }
+}
+
+pub fn Read.is_refreshing<T>(r: Read<T>) -> bool {
+    r is .Ready { refresh: .Some(_), .. }
+}
+
+pub fn Read.has_displayed<T>(r: Read<T>) -> bool {
+    r is .Ready { .. }
+}
+
+pub fn Read.last_error<T>(r: Read<T>) -> Option<view ReadError> {
+    match r {
+        .Ready { err: .Some(err), .. } => .Some(err)
+        .Failed { err, .. } => .Some(err)
+        .Idle | .Loading { .. } | .Ready { err: .None, .. } => .None
+    }
+}
+
+/// Starts a fresh initial load for `(req, epoch)`, replacing any previous slot state.
+pub fn Read.begin_load<T>(move _r: Read<T>, req: ReqId, epoch: ingest.SessionEpoch) -> Read<T> {
+    .Loading { req, epoch }
+}
+
+/// Starts a refresh for `(req, epoch)`.
+///
+/// Pins the current `Displayed<T>` and clears any prior refresh error when already `Ready`
+/// in the same epoch; otherwise starts a fresh `Loading` state.
+pub fn Read.begin_refresh<T>(move r: Read<T>, req: ReqId, epoch: ingest.SessionEpoch) -> Read<T> {
+    match move r {
+        .Ready { shown, refresh: _, err: _ } => {
+            if shown.epoch == epoch {
+                .Ready { shown: move shown, refresh: .Some(req), err: .None }
+            } else {
+                .Loading { req, epoch }
+            }
+        }
+        .Idle | .Loading { .. } | .Failed { .. } => .Loading { req, epoch }
+    }
+}
+
+/// Delivers a successful result for `(req, epoch)` checked against `active_epoch`.
+///
+/// Accepts only when `epoch == active_epoch` and either:
+/// - `Loading { req: active, epoch: req_ep }` matches `req == active && epoch == req_ep`, or
+/// - `Ready { shown, refresh: .Some(active), .. }` matches `req == active && shown.epoch == active_epoch && req > shown.req_id`.
+///
+/// Returns `(move r, false)` unchanged when stale.
+pub fn Read.apply_ok<T>(
+    move r: Read<T>
+    req: ReqId
+    epoch: ingest.SessionEpoch
+    active_epoch: ingest.SessionEpoch
+    move value: T
+) -> (Read<T>, bool) {
+    if epoch != active_epoch {
+        return (move r, false)
+    }
+    match move r {
+        .Loading { req: active, epoch: req_ep } => {
+            if req == active && epoch == req_ep {
+                let shown = Displayed { value: move value, epoch, req_id: req }
+                (.Ready { shown: move shown, refresh: .None, err: .None }, true)
+            } else {
+                (.Loading { req: active, epoch: req_ep }, false)
+            }
+        }
+        .Ready { shown, refresh, err } => {
+            match refresh {
+                .Some(active) => {
+                    if req == active && shown.epoch == active_epoch && req > shown.req_id {
+                        let next_shown = Displayed { value: move value, epoch, req_id: req }
+                        (.Ready { shown: move next_shown, refresh: .None, err: .None }, true)
+                    } else {
+                        (.Ready { shown: move shown, refresh: .Some(active), err: move err }, false)
+                    }
+                }
+                .None => (.Ready { shown: move shown, refresh: .None, err: move err }, false)
+            }
+        }
+        .Idle => (.Idle, false)
+        .Failed { err, epoch: fail_ep } => (.Failed { err: move err, epoch: fail_ep }, false)
+    }
+}
+
+/// Delivers a failed result for `(req, epoch)` checked against `active_epoch`.
+///
+/// On a matching `Loading` slot, transitions to `Failed`. On a matching same-epoch `Ready`
+/// refresh, pins `shown` intact and records `err`. Returns `(move r, false)` when stale.
+pub fn Read.apply_err<T>(
+    move r: Read<T>
+    req: ReqId
+    epoch: ingest.SessionEpoch
+    active_epoch: ingest.SessionEpoch
+    move err: ReadError
+) -> (Read<T>, bool) {
+    if epoch != active_epoch {
+        return (move r, false)
+    }
+    match move r {
+        .Loading { req: active, epoch: req_ep } => {
+            if req == active && epoch == req_ep {
+                (.Failed { err: move err, epoch }, true)
+            } else {
+                (.Loading { req: active, epoch: req_ep }, false)
+            }
+        }
+        .Ready { shown, refresh, err: prev_err } => {
+            match refresh {
+                .Some(active) => {
+                    if req == active && shown.epoch == active_epoch && req > shown.req_id {
+                        (.Ready { shown: move shown, refresh: .None, err: .Some(move err) }, true)
+                    } else {
+                        (.Ready { shown: move shown, refresh: .Some(active), err: move prev_err }, false)
+                    }
+                }
+                .None => (.Ready { shown: move shown, refresh: .None, err: move prev_err }, false)
+            }
+        }
+        .Idle => (.Idle, false)
+        .Failed { err: prev_err, epoch: fail_ep } => (.Failed { err: move prev_err, epoch: fail_ep }, false)
+    }
+}
+
+/// Cancels any in-flight request while preserving a displayed `Ready` record and its error.
+pub fn Read.cancel<T>(move r: Read<T>) -> Read<T> {
+    match move r {
+        .Loading { .. } => .Idle
+        .Ready { shown, refresh: _, err } => .Ready { shown: move shown, refresh: .None, err: move err }
+        .Idle => .Idle
+        .Failed { err, epoch } => .Failed { err: move err, epoch }
+    }
+}
+
+/// Retains state belonging to `next_epoch` and drops any state from another epoch to `Idle`.
+pub fn Read.on_epoch_change<T>(move r: Read<T>, next_epoch: ingest.SessionEpoch) -> Read<T> {
+    match move r {
+        .Idle => .Idle
+        .Loading { req, epoch } => {
+            if epoch == next_epoch {
+                .Loading { req, epoch }
+            } else {
+                .Idle
+            }
+        }
+        .Ready { shown, refresh, err } => {
+            if shown.epoch == next_epoch {
+                .Ready { shown: move shown, refresh, err: move err }
+            } else {
+                .Idle
+            }
+        }
+        .Failed { err, epoch } => {
+            if epoch == next_epoch {
+                .Failed { err: move err, epoch }
+            } else {
+                .Idle
+            }
+        }
+    }
+}
+
+/// Tracks one active monotonic `ReqId` per key, fenced by `ingest.SessionEpoch`.
+///
+/// Preserves deterministic insertion order across removals and cancellations.
+pub struct RefreshGroup<K> {
+    priv epoch: ingest.SessionEpoch
+    priv alloc: ReqAlloc
+    priv active: std.OrderedMap<K, ReqId>
+}
+
+pub fn RefreshGroup.new<K>(epoch: ingest.SessionEpoch) -> RefreshGroup<K> {
+    RefreshGroup {
+        epoch: epoch
+        alloc: ReqAlloc.new()
+        active: std.OrderedMap.new<K, ReqId>()
+    }
+}
+
+pub fn RefreshGroup.epoch<K>(g: RefreshGroup<K>) -> ingest.SessionEpoch {
+    g.epoch
+}
+
+pub fn RefreshGroup.active_req<K: std.Eq + std.Hash>(g: RefreshGroup<K>, key: K) -> Option<ReqId> {
+    g.active.get_cloned(key)
+}
+
+pub fn RefreshGroup.in_flight_count<K>(g: RefreshGroup<K>) -> u64 {
+    g.active.len()
+}
+
+/// Allocates a strictly newer `ReqId` for `key` and returns `(new_req, superseded_old_req)`.
+pub fn RefreshGroup.begin<K: std.Eq + std.Hash + std.Copy>(
+    mut g: RefreshGroup<K>
+    key: K
+) -> (ReqId, Option<ReqId>) {
+    let req = g.alloc.next()
+    let prev = g.active.replace(key.clone(), req)
+    (req, prev)
+}
+
+/// True only when `epoch` equals the group's epoch and `req` is the active request for `key`.
+pub fn RefreshGroup.is_current<K: std.Eq + std.Hash>(
+    g: RefreshGroup<K>
+    key: K
+    req: ReqId
+    epoch: ingest.SessionEpoch
+) -> bool {
+    if epoch != g.epoch {
+        return false
+    }
+    match g.active.get_cloned(key) {
+        .Some(active) => active == req
+        .None => false
+    }
+}
+
+/// Clears the active request for `key` only when `(key, req, epoch)` is still current.
+pub fn RefreshGroup.complete<K: std.Eq + std.Hash>(
+    mut g: RefreshGroup<K>
+    key: K
+    req: ReqId
+    epoch: ingest.SessionEpoch
+) -> bool {
+    if !g.is_current(key, req, epoch) {
+        return false
+    }
+    let _ = g.active.remove(key)
+    true
+}
+
+/// Cancels and returns the active request for `key`, if any.
+pub fn RefreshGroup.cancel<K: std.Eq + std.Hash>(mut g: RefreshGroup<K>, key: K) -> Option<ReqId> {
+    g.active.remove(key)
+}
+
+/// Cancels all active requests and returns them in deterministic insertion order.
+pub fn RefreshGroup.cancel_all<K: std.Copy>(mut g: RefreshGroup<K>) -> Vec<(K, ReqId)> {
+    let out: Vec<(K, ReqId)> = Vec.with_capacity<(K, ReqId)>(g.active.len())
+    g.active.for_each { k, req =>
+        out.push((k, req))
+    }
+    g.active.clear()
+    out
+}
+
+/// Advances the group epoch and cancels all active requests in deterministic order.
+/// `ingest.SessionEpoch` is strictly monotonic without `u64::MAX` wraparound during a viewer lifetime,
+/// so `next_epoch.id() <= g.epoch.id()` is rejected as stale or regressive.
+pub fn RefreshGroup.on_epoch_change<K: std.Copy>(
+    mut g: RefreshGroup<K>
+    next_epoch: ingest.SessionEpoch
+) -> Vec<(K, ReqId)> {
+    if next_epoch.id() <= g.epoch.id() {
+        return []
+    }
+    g.epoch = next_epoch
+    g.cancel_all()
+}
+
+/// Keyed map of `Read<T>` slots sharing one monotonic `ReqAlloc` and `ingest.SessionEpoch`.
+///
+/// Preserves deterministic key insertion order on updates and epoch cancellations.
+pub struct SlotMap<K, T> {
+    priv epoch: ingest.SessionEpoch
+    priv alloc: ReqAlloc
+    priv slots: std.OrderedMap<K, Read<T>>
+}
+
+pub fn SlotMap.new<K, T>(epoch: ingest.SessionEpoch) -> SlotMap<K, T> {
+    SlotMap {
+        epoch: epoch
+        alloc: ReqAlloc.new()
+        slots: std.OrderedMap.new<K, Read<T>>()
+    }
+}
+
+pub fn SlotMap.epoch<K, T>(m: SlotMap<K, T>) -> ingest.SessionEpoch {
+    m.epoch
+}
+
+pub fn SlotMap.len<K, T>(m: SlotMap<K, T>) -> u64 {
+    m.slots.len()
+}
+
+pub fn SlotMap.get<K: std.Eq + std.Hash, T>(m: SlotMap<K, T>, key: K) -> Option<view Read<T>> {
+    m.slots.get_view(key)
+}
+
+pub fn SlotMap.displayed<K: std.Eq + std.Hash, T>(
+    m: SlotMap<K, T>
+    key: K
+) -> Option<view Displayed<T>> {
+    match m.slots.get_view(key) {
+        .Some(slot) => slot.displayed()
+        .None => .None
+    }
+}
+
+pub fn SlotMap.active_req<K: std.Eq + std.Hash, T>(m: SlotMap<K, T>, key: K) -> Option<ReqId> {
+    match m.slots.get_view(key) {
+        .Some(slot) => slot.active_req()
+        .None => .None
+    }
+}
+
+/// Starts a fresh load on `key` and returns `(new_req, superseded_old_req)`.
+pub fn SlotMap.begin_load<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+) -> (ReqId, Option<ReqId>) {
+    let req = m.alloc.next()
+    // Swap via `replace` instead of `remove` + `insert` to preserve deterministic key insertion order.
+    let prev = m.slots.replace(key.clone(), Read.idle<T>()).unwrap_or(Read.idle<T>())
+    let superseded = prev.active_req()
+    let next = prev.begin_load(req, m.epoch)
+    let _ = m.slots.replace(key.clone(), move next)
+    (req, superseded)
+}
+
+/// Starts a refresh on `key` and returns `(new_req, superseded_old_req)`.
+pub fn SlotMap.begin_refresh<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+) -> (ReqId, Option<ReqId>) {
+    let req = m.alloc.next()
+    let prev = m.slots.replace(key.clone(), Read.idle<T>()).unwrap_or(Read.idle<T>())
+    let superseded = prev.active_req()
+    let next = prev.begin_refresh(req, m.epoch)
+    let _ = m.slots.replace(key.clone(), move next)
+    (req, superseded)
+}
+
+/// Applies a successful result to `key` if `(req, epoch)` matches the active request and epoch.
+pub fn SlotMap.apply_ok<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+    req: ReqId
+    epoch: ingest.SessionEpoch
+    move value: T
+) -> bool {
+    if epoch != m.epoch || !m.slots.contains(key) {
+        return false
+    }
+    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
+        .Some(existing) => existing
+        .None => return false
+    }
+    let (next, accepted) = prev.apply_ok(req, epoch, m.epoch, move value)
+    let _ = m.slots.replace(key.clone(), move next)
+    accepted
+}
+
+/// Applies an error to `key` if `(req, epoch)` matches the active request and epoch.
+pub fn SlotMap.apply_err<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+    req: ReqId
+    epoch: ingest.SessionEpoch
+    move err: ReadError
+) -> bool {
+    if epoch != m.epoch || !m.slots.contains(key) {
+        return false
+    }
+    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
+        .Some(existing) => existing
+        .None => return false
+    }
+    let (next, accepted) = prev.apply_err(req, epoch, m.epoch, move err)
+    let _ = m.slots.replace(key.clone(), move next)
+    accepted
+}
+
+/// Cancels any active request on `key` while preserving a displayed `Ready` value.
+pub fn SlotMap.cancel<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+) -> Option<ReqId> {
+    if !m.slots.contains(key) {
+        return .None
+    }
+    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
+        .Some(existing) => existing
+        .None => return .None
+    }
+    let cancelled = prev.active_req()
+    let next = prev.cancel()
+    let _ = m.slots.replace(key.clone(), move next)
+    cancelled
+}
+
+/// Removes `key` from the map and returns its active request ID, if any.
+pub fn SlotMap.remove<K: std.Eq + std.Hash, T>(mut m: SlotMap<K, T>, key: K) -> Option<ReqId> {
+    match m.slots.remove(key) {
+        .Some(slot) => slot.active_req()
+        .None => .None
+    }
+}
+
+/// Advances the map epoch, clears all stale-epoch slots, and returns cancelled `(key, req)` pairs
+/// in deterministic insertion order.
+/// `ingest.SessionEpoch` is strictly monotonic without `u64::MAX` wraparound during a viewer lifetime,
+/// so `next_epoch.id() <= m.epoch.id()` is rejected as stale or regressive.
+pub fn SlotMap.on_epoch_change<K: std.Copy, T>(
+    mut m: SlotMap<K, T>
+    next_epoch: ingest.SessionEpoch
+) -> Vec<(K, ReqId)> {
+    if next_epoch.id() <= m.epoch.id() {
+        return []
+    }
+    let cancelled: Vec<(K, ReqId)> = []
+    m.slots.for_each { k, slot =>
+        match slot.active_req() {
+            .Some(req) => cancelled.push((k, req))
+            .None => {}
+        }
+    }
+    m.slots.clear()
+    m.epoch = next_epoch
+    cancelled
+}
