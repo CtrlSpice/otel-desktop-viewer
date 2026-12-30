@@ -422,6 +422,88 @@ test "Engine.Live reduces cumulative ExponentialHistogram with widening zero_thr
     }
 }
 
+test "Engine.Live matches PR #807 fine-scale sub-bucket fold and atomic positive bucket drop reset" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, metrics_math.TimeZone.Utc } {
+        let ddl = test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", ddl)?
+        defer session.Coordinator.close(move coord)
+
+        // 1. Fine-scale sub-bucket fold before downscale: scale 1 -> 0, zt 0 -> 1.5, pos [2,3] -> [3], zero 0 -> 2.
+        let fs1 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+            5u64
+            1i32
+        )
+        fs1.set_sum(.Some(7.5))
+        fs1.set_zero(0u64, 0.0)
+        fs1.set_positive(0i32, [2u64, 3u64])
+
+        let fs2 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64)
+            5u64
+            0i32
+        )
+        fs2.set_sum(.Some(7.5))
+        fs2.set_zero(2u64, 1.5)
+        fs2.set_positive(0i32, [3u64])
+
+        let fine_m = redaction.RawMetricBuilder.new("cum.exp.subbucket", "fine-scale sub-bucket fold", "ms")
+            .build_exponential_histogram([fs1.build(), fs2.build()], 2i32)
+
+        // 2. Atomic reset on positive bucket drop with higher total count: [8,0] -> [2,8], count 8 -> 10, sum 12 -> 40.
+        let ar1 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_010_000_000_000u64)
+            8u64
+            0i32
+        )
+        ar1.set_sum(.Some(12.0))
+        ar1.set_zero(0u64, 0.0)
+        ar1.set_positive(0i32, [8u64, 0u64])
+
+        let ar2 = redaction.RawExpHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64)
+            10u64
+            0i32
+        )
+        ar2.set_sum(.Some(40.0))
+        ar2.set_zero(0u64, 0.0)
+        ar2.set_positive(0i32, [2u64, 8u64])
+
+        let atomic_m = redaction.RawMetricBuilder.new("cum.exp.atomic_reset", "atomic positive bucket drop reset", "ms")
+            .build_exponential_histogram([ar1.build(), ar2.build()], 2i32)
+
+        let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.new("meter", "1.0", redaction.RawMap.empty()))
+        sm.push_metric(fine_m)
+        sm.push_metric(atomic_m)
+        let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.new(make_raw_map([("service.name", "gateway")])))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let redacted = policy.redact_metrics(mb.build())
+
+        let wl = coord.acquire_write_lease()?
+        let (_rep, _gen) = session.WriteLease.commit_metrics(move wl, redacted)?
+
+        let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+        provide { Engine.Live(shared) } {
+            let fine_det = Engine.get_metric(GetMetricRequest { name: .Some("cum.exp.subbucket") })?
+            assert fine_det.series.len() == 1u64
+            assert fine_det.series[0u64].reset_count == 0u64
+            assert fine_det.series[0u64].histogram_count == .Some(metrics_math.Count128.zero())
+            assert fine_det.series[0u64].histogram_sum == .Some(0.0)
+            assert fine_det.series[0u64].histogram_extents.is_none()
+
+            let atomic_det = Engine.get_metric(GetMetricRequest { name: .Some("cum.exp.atomic_reset") })?
+            assert atomic_det.series.len() == 1u64
+            assert atomic_det.series[0u64].reset_count == 1u64
+            assert atomic_det.series[0u64].histogram_count == .Some(metrics_math.Count128.from_u64(10u64))
+            assert atomic_det.series[0u64].histogram_sum == .Some(40.0)
+        }
+    }
+}
+
 test "Engine.Fixture operates purely in memory without DuckDB or Fs" {
     provide { duckdb_sys.DuckDbLive, std.sys.Host } {
         let ddl = test_ddl_dir()?

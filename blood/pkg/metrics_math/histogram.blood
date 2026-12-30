@@ -351,8 +351,8 @@ pub fn AlignedHistogram.try_merge(a: AlignedHistogram, b: AlignedHistogram) -> A
 /// `AlignedHistogram` activities.
 ///
 /// The first reading establishes the baseline and emits no interval. Any counter reset
-/// (`start_time` reset, `count` decrease, or any bucket decrease) retains the full current
-/// reading consistently across count, sum, and bucket vectors.
+/// (`start_time` advance after a non-zero start, `count` decrease, or any bucket decrease)
+/// resets count, sum, and bucket vectors atomically to the current reading.
 pub fn AlignedHistogram.diff_cumulative(points: [RawHistogramPoint]) -> Vec<AlignedHistogram> fails { MixedExplicitBounds } {
     let out: Vec<AlignedHistogram> = []
     if points.len == 0u64 {
@@ -376,33 +376,33 @@ pub fn AlignedHistogram.diff_cumulative(points: [RawHistogramPoint]) -> Vec<Alig
         let count_diff = Count128.checked_sub(curr_count, prev_count)
         let vec_diff = diff_bucket_vectors(curr_counts.view_of(), prev_counts.view_of())
 
-        let is_reset = start_reset || count_diff.is_none() || vec_diff.is_none()
-        if is_reset {
-            out.push(AlignedHistogram {
-                timestamp: pt.timestamp
-                start_time: pt.start_time
-                count: curr_count
-                sum: pt.sum
-                explicit_bounds: ref_bounds.clone()
-                bucket_counts: curr_counts.clone()
-                was_reset: true
-            })
-        } else {
-            let .Some(dc) = count_diff else { fail .EmptyInput }
-            let .Some(dv) = vec_diff else { fail .EmptyInput }
-            let ds: Option<f64> = match (pt.sum, prev_sum) {
-                (.Some(cs), .Some(ps)) => .Some(cs - ps)
-                _ => .None
+        match (start_reset, count_diff, vec_diff) {
+            (false, .Some(dc), .Some(dv)) => {
+                let ds: Option<f64> = match (pt.sum, prev_sum) {
+                    (.Some(cs), .Some(ps)) => .Some(cs - ps)
+                    _ => .None
+                }
+                out.push(AlignedHistogram {
+                    timestamp: pt.timestamp
+                    start_time: pt.start_time
+                    count: dc
+                    sum: ds
+                    explicit_bounds: ref_bounds.clone()
+                    bucket_counts: move dv
+                    was_reset: false
+                })
             }
-            out.push(AlignedHistogram {
-                timestamp: pt.timestamp
-                start_time: pt.start_time
-                count: dc
-                sum: ds
-                explicit_bounds: ref_bounds.clone()
-                bucket_counts: move dv
-                was_reset: false
-            })
+            _ => {
+                out.push(AlignedHistogram {
+                    timestamp: pt.timestamp
+                    start_time: pt.start_time
+                    count: curr_count
+                    sum: pt.sum
+                    explicit_bounds: ref_bounds.clone()
+                    bucket_counts: curr_counts.clone()
+                    was_reset: true
+                })
+            }
         }
 
         prev_counts = move curr_counts
@@ -837,8 +837,26 @@ priv fn scale_diff_clamped(src_scale: i32, target_scale: i32) -> i32 {
     }
 }
 
+priv fn max_finite_threshold(acc: Option<f64>, cand: f64) -> Option<f64> {
+    if !std.f64.is_finite(cand) {
+        return acc
+    }
+    match acc {
+        .Some(cur) => if cand > cur { .Some(cand) } else { .Some(cur) }
+        .None => .Some(cand)
+    }
+}
+
 priv fn max_f64_threshold(a: f64, b: f64) -> f64 {
-    if std.f64.is_nan(a) {
+    let a_fin = std.f64.is_finite(a)
+    let b_fin = std.f64.is_finite(b)
+    if a_fin && b_fin {
+        if b > a { b } else { a }
+    } else if a_fin {
+        a
+    } else if b_fin {
+        b
+    } else if std.f64.is_nan(a) {
         b
     } else if std.f64.is_nan(b) {
         a
@@ -849,136 +867,22 @@ priv fn max_f64_threshold(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Aligns a pair `(prev, curr)` of `Cumulative` `RawExpBuckets` onto their common coarsest
-/// scale, unified `zero_threshold`, and minimum non-empty offsets before cumulative differencing.
-pub fn align_exp_pair(
-    prev: RawExpBuckets
-    curr: RawExpBuckets
-) -> (ScaleAlignedExpBuckets, ScaleAlignedExpBuckets) fails { ExpHistogramError } {
-    if prev.temporality != .Cumulative {
-        fail .TemporalityMismatch { expected: .Cumulative, actual: prev.temporality }
-    }
-    if curr.temporality != .Cumulative {
-        fail .TemporalityMismatch { expected: .Cumulative, actual: curr.temporality }
-    }
-    let target_scale = if prev.scale <= curr.scale { prev.scale } else { curr.scale }
-    let shared_thresh = max_f64_threshold(prev.zero_threshold, curr.zero_threshold)
-    let cutoff = exp_zero_cutoff(shared_thresh, target_scale)
-
-    let (p_pos_off_d, p_pos_d) = downscale_exp_buckets(
-        u64_slice_to_count128(prev.positive_counts.view_of()).view_of()
-        prev.positive_offset.to_i64()
-        scale_diff_clamped(prev.scale, target_scale)
-    )
-    let (p_neg_off_d, p_neg_d) = downscale_exp_buckets(
-        u64_slice_to_count128(prev.negative_counts.view_of()).view_of()
-        prev.negative_offset.to_i64()
-        scale_diff_clamped(prev.scale, target_scale)
-    )
-    let (c_pos_off_d, c_pos_d) = downscale_exp_buckets(
-        u64_slice_to_count128(curr.positive_counts.view_of()).view_of()
-        curr.positive_offset.to_i64()
-        scale_diff_clamped(curr.scale, target_scale)
-    )
-    let (c_neg_off_d, c_neg_d) = downscale_exp_buckets(
-        u64_slice_to_count128(curr.negative_counts.view_of()).view_of()
-        curr.negative_offset.to_i64()
-        scale_diff_clamped(curr.scale, target_scale)
-    )
-
-    // Unify zero_threshold before padding and differencing so widening zero_threshold across
-    // cumulative scrapes does not drop sub-cutoff buckets below prev and trigger a false reset.
-    let (p_pos_off, p_pos_f, p_pos_fold) = fold_below_cutoff(p_pos_d.view_of(), p_pos_off_d, cutoff)
-    let (p_neg_off, p_neg_f, p_neg_fold) = fold_below_cutoff(p_neg_d.view_of(), p_neg_off_d, cutoff)
-    let (c_pos_off, c_pos_f, c_pos_fold) = fold_below_cutoff(c_pos_d.view_of(), c_pos_off_d, cutoff)
-    let (c_neg_off, c_neg_f, c_neg_fold) = fold_below_cutoff(c_neg_d.view_of(), c_neg_off_d, cutoff)
-
-    let p_zero = Count128.saturating_add(
-        Count128.saturating_add(Count128.from_u64(prev.zero_count), p_pos_fold)
-        p_neg_fold
-    )
-    let c_zero = Count128.saturating_add(
-        Count128.saturating_add(Count128.from_u64(curr.zero_count), c_pos_fold)
-        c_neg_fold
-    )
-
-    let pos_target = if !p_pos_f.is_empty() && !c_pos_f.is_empty() {
-        if p_pos_off <= c_pos_off { p_pos_off } else { c_pos_off }
-    } else if !p_pos_f.is_empty() {
-        p_pos_off
-    } else if !c_pos_f.is_empty() {
-        c_pos_off
-    } else {
-        0i64
-    }
-
-    let neg_target = if !p_neg_f.is_empty() && !c_neg_f.is_empty() {
-        if p_neg_off <= c_neg_off { p_neg_off } else { c_neg_off }
-    } else if !p_neg_f.is_empty() {
-        p_neg_off
-    } else if !c_neg_f.is_empty() {
-        c_neg_off
-    } else {
-        0i64
-    }
-
-    let p_pos_p = pad_left_to_offset(p_pos_f.view_of(), p_pos_off, pos_target)?
-    let c_pos_p = pad_left_to_offset(c_pos_f.view_of(), c_pos_off, pos_target)?
-    let p_neg_p = pad_left_to_offset(p_neg_f.view_of(), p_neg_off, neg_target)?
-    let c_neg_p = pad_left_to_offset(c_neg_f.view_of(), c_neg_off, neg_target)?
-
-    let a_prev = ScaleAlignedExpBuckets {
-        row: AlignedExpRow {
-            timestamp: prev.timestamp
-            start_time: prev.start_time
-            scale: target_scale
-            count: Count128.from_u64(prev.count)
-            sum: prev.sum
-            zero_count: p_zero
-            zero_threshold: shared_thresh
-            positive_offset: pos_target
-            positive_counts: move p_pos_p
-            negative_offset: neg_target
-            negative_counts: move p_neg_p
-        }
-    }
-    let a_curr = ScaleAlignedExpBuckets {
-        row: AlignedExpRow {
-            timestamp: curr.timestamp
-            start_time: curr.start_time
-            scale: target_scale
-            count: Count128.from_u64(curr.count)
-            sum: curr.sum
-            zero_count: c_zero
-            zero_threshold: shared_thresh
-            positive_offset: pos_target
-            positive_counts: move c_pos_p
-            negative_offset: neg_target
-            negative_counts: move c_neg_p
-        }
-    }
-    (move a_prev, move a_curr)
-}
-
-/// Aligns a full `Cumulative` `ExponentialHistogram` series onto its common coarsest scale,
-/// unified `zero_threshold`, and shared positive/negative offsets, producing a linear
-/// `ScaleAlignedExpSeries`.
-pub fn align_cumulative_scales(points: [RawExpBuckets]) -> ScaleAlignedExpSeries fails { ExpHistogramError } {
+priv fn align_cumulative_rows(points: [RawExpBuckets]) -> Vec<AlignedExpRow> fails { ExpHistogramError } {
     if points.len == 0u64 {
         fail .EmptyInput
     }
     let min_scale = points[0u64].scale
-    let max_thresh = points[0u64].zero_threshold
+    let target_thresh: Option<f64> = .None
     for i in 0u64..points.len {
-        if points[i].temporality != .Cumulative {
-            fail .TemporalityMismatch { expected: .Cumulative, actual: points[i].temporality }
+        let pt = points[i]
+        if pt.temporality != .Cumulative {
+            fail .TemporalityMismatch { expected: .Cumulative, actual: pt.temporality }
         }
-        if points[i].scale < min_scale {
-            min_scale = points[i].scale
+        if pt.scale < min_scale {
+            min_scale = pt.scale
         }
-        max_thresh = max_f64_threshold(max_thresh, points[i].zero_threshold)
+        target_thresh = max_finite_threshold(target_thresh, pt.zero_threshold)
     }
-    let cutoff = exp_zero_cutoff(max_thresh, min_scale)
 
     let ds_pos_offs: Vec<i64> = Vec.with_capacity<i64>(points.len)
     let ds_pos_vecs: Vec<Vec<Count128>> = Vec.with_capacity<Vec<Count128>>(points.len)
@@ -993,25 +897,30 @@ pub fn align_cumulative_scales(points: [RawExpBuckets]) -> ScaleAlignedExpSeries
 
     for i in 0u64..points.len {
         let pt = points[i]
-        let lev = scale_diff_clamped(pt.scale, min_scale)
-        let (po_d, pv_d) = downscale_exp_buckets(
+        let pt_cutoff: Option<i64> = match target_thresh {
+            .Some(t) => exp_zero_cutoff(t, pt.scale)
+            .None => .None
+        }
+        // Fold to the series' widest finite zero_threshold at this point's native scale
+        // before downscaling so fine-scale sub-buckets fold into zero_count instead of
+        // merging into a coarser bucket and producing a negative delta.
+        let (po_f, pv_f, pos_fold) = fold_below_cutoff(
             u64_slice_to_count128(pt.positive_counts.view_of()).view_of()
             pt.positive_offset.to_i64()
-            lev
+            pt_cutoff
         )
-        let (no_d, nv_d) = downscale_exp_buckets(
+        let (no_f, nv_f, neg_fold) = fold_below_cutoff(
             u64_slice_to_count128(pt.negative_counts.view_of()).view_of()
             pt.negative_offset.to_i64()
-            lev
+            pt_cutoff
         )
-        // Fold sub-cutoff buckets into zero_count BEFORE computing shared offsets and
-        // subtracting consecutive cumulative scrapes.
-        let (po, pv, pos_fold) = fold_below_cutoff(pv_d.view_of(), po_d, cutoff)
-        let (no, nv, neg_fold) = fold_below_cutoff(nv_d.view_of(), no_d, cutoff)
         let z = Count128.saturating_add(
             Count128.saturating_add(Count128.from_u64(pt.zero_count), pos_fold)
             neg_fold
         )
+        let lev = scale_diff_clamped(pt.scale, min_scale)
+        let (po, pv) = downscale_exp_buckets(pv_f.view_of(), po_f, lev)
+        let (no, nv) = downscale_exp_buckets(nv_f.view_of(), no_f, lev)
         if !pv.is_empty() {
             if !has_pos || po < pos_target {
                 pos_target = po
@@ -1031,11 +940,13 @@ pub fn align_cumulative_scales(points: [RawExpBuckets]) -> ScaleAlignedExpSeries
         folded_zeros.push(z)
     }
 
+    let eff_pos_target = if has_pos { pos_target } else { 0i64 }
+    let eff_neg_target = if has_neg { neg_target } else { 0i64 }
     let rows: Vec<AlignedExpRow> = Vec.with_capacity<AlignedExpRow>(points.len)
     for i in 0u64..points.len {
         let pt = points[i]
-        let pos_p = pad_left_to_offset(ds_pos_vecs[i].view_of(), ds_pos_offs[i], pos_target)?
-        let neg_p = pad_left_to_offset(ds_neg_vecs[i].view_of(), ds_neg_offs[i], neg_target)?
+        let pos_p = pad_left_to_offset(ds_pos_vecs[i].view_of(), ds_pos_offs[i], eff_pos_target)?
+        let neg_p = pad_left_to_offset(ds_neg_vecs[i].view_of(), ds_neg_offs[i], eff_neg_target)?
         rows.push(AlignedExpRow {
             timestamp: pt.timestamp
             start_time: pt.start_time
@@ -1043,16 +954,33 @@ pub fn align_cumulative_scales(points: [RawExpBuckets]) -> ScaleAlignedExpSeries
             count: Count128.from_u64(pt.count)
             sum: pt.sum
             zero_count: folded_zeros[i]
-            zero_threshold: max_thresh
-            positive_offset: pos_target
+            zero_threshold: target_thresh ?? pt.zero_threshold
+            positive_offset: eff_pos_target
             positive_counts: move pos_p
-            negative_offset: neg_target
+            negative_offset: eff_neg_target
             negative_counts: move neg_p
         })
     }
+    rows
+}
 
+/// Aligns a pair `(prev, curr)` of `Cumulative` `RawExpBuckets` by folding each point to
+/// the widest finite `zero_threshold` at its native scale before downscaling and padding.
+pub fn align_exp_pair(
+    prev: RawExpBuckets
+    curr: RawExpBuckets
+) -> (ScaleAlignedExpBuckets, ScaleAlignedExpBuckets) fails { ExpHistogramError } {
+    let rows = align_cumulative_rows([prev.clone(), curr.clone()])?
+    let curr_row = try { rows.pop()? } catch { std.NotFound { .. } => fail .EmptyInput }
+    let prev_row = try { rows.pop()? } catch { std.NotFound { .. } => fail .EmptyInput }
+    (ScaleAlignedExpBuckets { row: move prev_row }, ScaleAlignedExpBuckets { row: move curr_row })
+}
+
+/// Aligns a full `Cumulative` `ExponentialHistogram` series by folding each point to the
+/// widest finite `zero_threshold` at its native scale before downscaling and padding.
+pub fn align_cumulative_scales(points: [RawExpBuckets]) -> ScaleAlignedExpSeries fails { ExpHistogramError } {
     ScaleAlignedExpSeries {
-        rows: move rows
+        rows: align_cumulative_rows(points)?
     }
 }
 
@@ -1063,51 +991,43 @@ priv fn diff_aligned_rows(prev: AlignedExpRow, curr: AlignedExpRow) -> DeltaExpB
     let pos_diff = diff_bucket_vectors(curr.positive_counts.view_of(), prev.positive_counts.view_of())
     let neg_diff = diff_bucket_vectors(curr.negative_counts.view_of(), prev.negative_counts.view_of())
 
-    let is_reset = start_reset
-        || count_diff.is_none()
-        || zero_diff.is_none()
-        || pos_diff.is_none()
-        || neg_diff.is_none()
-
-    if is_reset {
-        return DeltaExpBuckets {
-            timestamp: curr.timestamp
-            start_time: curr.start_time
-            scale: curr.scale
-            count: curr.count
-            sum: curr.sum
-            zero_count: curr.zero_count
-            zero_threshold: curr.zero_threshold
-            positive_offset: curr.positive_offset
-            positive_counts: curr.positive_counts.clone()
-            negative_offset: curr.negative_offset
-            negative_counts: curr.negative_counts.clone()
-            was_reset: true
+    match (start_reset, count_diff, zero_diff, pos_diff, neg_diff) {
+        (false, .Some(dc), .Some(dz), .Some(dp), .Some(dn)) => {
+            let ds: Option<f64> = match (curr.sum, prev.sum) {
+                (.Some(cs), .Some(ps)) => .Some(cs - ps)
+                _ => .None
+            }
+            DeltaExpBuckets {
+                timestamp: curr.timestamp
+                start_time: curr.start_time
+                scale: curr.scale
+                count: dc
+                sum: ds
+                zero_count: dz
+                zero_threshold: curr.zero_threshold
+                positive_offset: curr.positive_offset
+                positive_counts: move dp
+                negative_offset: curr.negative_offset
+                negative_counts: move dn
+                was_reset: false
+            }
         }
-    }
-
-    let dc = count_diff ?? curr.count
-    let dz = zero_diff ?? curr.zero_count
-    let dp = pos_diff ?? curr.positive_counts.clone()
-    let dn = neg_diff ?? curr.negative_counts.clone()
-    let ds: Option<f64> = match (curr.sum, prev.sum) {
-        (.Some(cs), .Some(ps)) => .Some(cs - ps)
-        _ => .None
-    }
-
-    DeltaExpBuckets {
-        timestamp: curr.timestamp
-        start_time: curr.start_time
-        scale: curr.scale
-        count: dc
-        sum: ds
-        zero_count: dz
-        zero_threshold: curr.zero_threshold
-        positive_offset: curr.positive_offset
-        positive_counts: move dp
-        negative_offset: curr.negative_offset
-        negative_counts: move dn
-        was_reset: false
+        _ => {
+            DeltaExpBuckets {
+                timestamp: curr.timestamp
+                start_time: curr.start_time
+                scale: curr.scale
+                count: curr.count
+                sum: curr.sum
+                zero_count: curr.zero_count
+                zero_threshold: curr.zero_threshold
+                positive_offset: curr.positive_offset
+                positive_counts: curr.positive_counts.clone()
+                negative_offset: curr.negative_offset
+                negative_counts: curr.negative_counts.clone()
+                was_reset: true
+            }
+        }
     }
 }
 
@@ -1172,8 +1092,8 @@ pub fn DeltaExpBuckets.negative_counts(d: DeltaExpBuckets) -> [Count128] { d.neg
 pub fn DeltaExpBuckets.was_reset(d: DeltaExpBuckets) -> bool { d.was_reset }
 
 /// Stage 2 merge: Sums `DeltaExpBuckets` inside one time bucket onto their coarsest scale
-/// and shared offsets, taking `max(zero_threshold)` and requiring all inputs to have `sum`
-/// for merged `sum` to be `.Some`.
+/// and shared offsets, taking the maximum finite `zero_threshold` (so non-finite values
+/// cannot suppress folding) and requiring all inputs to have `sum` for merged `sum` to be `.Some`.
 ///
 /// Only accepts `DeltaExpBuckets`, making it a compile-time error to sum undifferenced
 /// `Cumulative` points (`RawExpBuckets` or `ScaleAlignedExpBuckets`).
