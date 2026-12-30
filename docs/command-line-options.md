@@ -19,11 +19,11 @@ Client commands connect to a running viewer via `--endpoint` (default `http://lo
 | `stats` | Show stored record counts, storage usage, latest timestamps, and rejections. |
 | `services` | List services and telemetry counts (`services connections <service-identity>` shows parent-child edges). |
 | `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports time window, `--service`, `--where`, `--limit`, `--json`, and signal-specific flags. Run `<command> --help` for full options. |
-| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--service`, `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, time flags, and `--json`). |
+| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--service`, `--series`, `--metadata`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, time flags, and `--json`). |
 | `evals` | Search evaluation runs (all stored time by default), summarize dataset rollups and hardest cases (`evals overview`), aggregate failing tools and error patterns (`evals errors`), or manage local tags and notes (`evals tags`, `evals tag`, `evals note`). |
 | `eval [run-id...]` | Inspect or compare evaluation runs, drill into a case (`--case`) or step (`--step`), or delete runs (`--delete`, `--all`). |
 | `attributes keys`, `attributes values <key>` | List distinct attribute keys and types, or count typed values for one key. |
-| `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables and evaluation views (`eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`). |
+| `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables and evaluation views and tables (`eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps`, `eval_tags`, `eval_notes`). |
 | `export <signal> <id>` | Write one complete stored `trace`, `log`, or `metric` as OTLP JSON to stdout. |
 | `import <path> [path...]` | Send OTLP JSON/JSONL files or evaluation inputs (Harbor directories, Inspect `.eval`/SQLite/JSON, Promptfoo SQLite/JSON/JSONL, Parquet, and JSON/JSONL) sequentially to the viewer. |
 | `settings` | Inspect or update saved startup settings and live custom redaction rules. |

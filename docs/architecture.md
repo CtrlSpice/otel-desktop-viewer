@@ -209,8 +209,9 @@ The server delegates protocol and settings work across these packages:
   `/api/evals/import`).
 - [`internal/settings`](../internal/settings/) resolves startup settings with
   `default -> file -> flag` precedence from `settings/settings.json` inside the
-  private app-data directory. Saved changes take effect after restarting the
-  viewer.
+  private app-data directory. Saved startup settings take effect after
+  restarting the viewer, while saved custom redaction rules apply immediately to
+  newly received telemetry.
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
   serves `/openrpc.json`, `/openrpc/index.json`, `/openrpc/{method}.json`,
   `/openapi.json`, `/openapi/{operationId}.json`, and `/llms.txt`.

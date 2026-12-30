@@ -1236,3 +1236,58 @@ func TestRPCHandlerDirectDispatch(t *testing.T) {
 	_, _, err = h.ReadArrowDirect(ctx, "noSuchArrowMethod", nil)
 	require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
 }
+
+func TestMCPStreamableHTTPInitializeServerVersion(t *testing.T) {
+	tests := []struct {
+		name        string
+		options     []Option
+		wantVersion string
+	}{
+		{
+			name:        "defaults to dev when unset",
+			wantVersion: "dev",
+		},
+		{
+			name:        "defaults to dev when blank",
+			options:     []Option{WithVersion("   ")},
+			wantVersion: "dev",
+		},
+		{
+			name:        "reports configured build version",
+			options:     []Option{WithVersion("0.11.0")},
+			wantVersion: "0.11.0",
+		},
+		{
+			name:        "trims surrounding whitespace on build version",
+			options:     []Option{WithVersion(" 0.11.0 ")},
+			wantVersion: "0.11.0",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			str, _ := storetest.New(t)
+			s, err := NewServer("localhost:8000", 0, str, zap.NewNop(), nil, tc.options...)
+			require.NoError(t, err)
+			testServer := httptest.NewServer(s.server.Handler)
+			t.Cleanup(func() {
+				testServer.Close()
+				_ = s.Shutdown(context.Background())
+			})
+
+			ctx := context.Background()
+			client := mcp.NewClient(&mcp.Implementation{Name: "version-test-client", Version: "0.0.1"}, nil)
+			session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+				Endpoint: testServer.URL + "/mcp",
+			}, nil)
+			require.NoError(t, err)
+			defer session.Close()
+
+			initRes := session.InitializeResult()
+			require.NotNil(t, initRes)
+			require.NotNil(t, initRes.ServerInfo)
+			assert.Equal(t, "otel-desktop-viewer", initRes.ServerInfo.Name)
+			assert.Equal(t, tc.wantVersion, initRes.ServerInfo.Version)
+		})
+	}
+}

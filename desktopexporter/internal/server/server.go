@@ -34,6 +34,7 @@ type Host struct {
 	storageID    string
 	settings     SettingsManager
 	redactor     func() *redaction.Redactor
+	version      string
 	otlpHTTPPort int
 	otlpGRPCPort int
 	rpcHandler   *rpc.Handler
@@ -85,6 +86,11 @@ func WithSettingsManager(manager SettingsManager) Option {
 // WithRedactorProvider supplies the active Redactor shared with OTLP ingestion.
 func WithRedactorProvider(fn func() *redaction.Redactor) Option {
 	return func(h *Host) { h.redactor = fn }
+}
+
+// WithVersion sets the viewer build version reported by transport endpoints such as /mcp.
+func WithVersion(version string) Option {
+	return func(h *Host) { h.version = strings.TrimSpace(version) }
 }
 
 func (h *Host) activeRedactor() (*redaction.Redactor, error) {
@@ -151,7 +157,7 @@ func NewHTTPServer(endpoint string, host *Host) (*HTTPServer, error) {
 			// bounded by cancellation instead: the client aborts, and the
 			// context tears the DuckDB query down.
 		},
-		mcpHandler: newMCPHandler(host.rpcHandler),
+		mcpHandler: newMCPHandler(host.rpcHandler, host.version),
 		cancelBase: cancelBase,
 		streamDone: make(chan struct{}),
 	}

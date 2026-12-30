@@ -58,9 +58,9 @@ func isRPCNotFound(err error) bool {
 		errors.Is(err, rpc.ErrEvalAnnotationTargetNotFound)
 }
 
-func newMCPHandler(rpcHandler *rpc.Handler) http.Handler {
+func newMCPHandler(rpcHandler *rpc.Handler, version string) http.Handler {
 	ds := &serverDataSource{handler: rpcHandler}
-	srv := mcpserver.NewServer(ds, mcpserver.WithLocalTimezone())
+	srv := mcpserver.NewServer(ds, mcpserver.WithVersion(strings.TrimSpace(version)), mcpserver.WithLocalTimezone())
 	return mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return srv
 	}, &mcp.StreamableHTTPOptions{
