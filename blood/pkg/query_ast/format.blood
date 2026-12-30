@@ -1,0 +1,228 @@
+namespace query_ast
+
+priv fn push_hex_lower_nibble(mut out: str, n: u8) {
+    match n & 0x0Fu8 {
+        0u8 => out.push_byte('0')
+        1u8 => out.push_byte('1')
+        2u8 => out.push_byte('2')
+        3u8 => out.push_byte('3')
+        4u8 => out.push_byte('4')
+        5u8 => out.push_byte('5')
+        6u8 => out.push_byte('6')
+        7u8 => out.push_byte('7')
+        8u8 => out.push_byte('8')
+        9u8 => out.push_byte('9')
+        10u8 => out.push_byte('a')
+        11u8 => out.push_byte('b')
+        12u8 => out.push_byte('c')
+        13u8 => out.push_byte('d')
+        14u8 => out.push_byte('e')
+        _ => out.push_byte('f')
+    }
+}
+
+priv fn push_quoted_str(mut out: str, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 {
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b == 0x08u8 {
+                out.push("\\b")
+            } else if b == 0x0Cu8 {
+                out.push("\\f")
+            } else if b < 0x20u8 {
+                out.push("\\u00")
+                push_hex_lower_nibble(mut out, b >> 4u8)
+                push_hex_lower_nibble(mut out, b & 0x0Fu8)
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, d.c)
+            i += d.len
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_field_ref(mut out: str, f: FieldRef) {
+    match f {
+        .Simple { name, .. } => out.push(name)
+        .Attribute { root, segments, type_annotation, .. } => {
+            out.push(root)
+            for seg in segments {
+                out.push_byte('[')
+                match seg {
+                    .Key(k) => push_quoted_str(mut out, k)
+                    .Index(idx) => std.text.push_u64(mut out, idx)
+                }
+                out.push_byte(']')
+            }
+            if type_annotation is .Some(ty) {
+                out.push("::")
+                out.push(ty)
+            }
+        }
+    }
+}
+
+priv fn format_compare_op(op: CompareOp) -> str {
+    match op {
+        .Eq => "="
+        .Neq => "!="
+        .Gt => ">"
+        .Lt => "<"
+        .Gte => ">="
+        .Lte => "<="
+        .Contains => "CONTAINS"
+        .NotContains => "NOT CONTAINS"
+        .Like => "LIKE"
+        .NotLike => "NOT LIKE"
+        .Regexp => "REGEXP"
+        .NotRegexp => "NOT REGEXP"
+        .In => "IN"
+        .NotIn => "NOT IN"
+        .IsNull => "IS NULL"
+        .IsNotNull => "IS NOT NULL"
+    }
+}
+
+priv fn push_value(mut out: str, v: Value) {
+    match v {
+        .Quoted { value, .. } => push_quoted_str(mut out, value)
+        .Null { .. } => out.push("NULL")
+        .Bool { value, .. } => {
+            if value {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        }
+        .Int { value, .. } => std.text.push_i64(mut out, value)
+        .Float { raw, .. } => out.push(raw)
+        .Duration { raw, .. } => out.push(raw)
+        .Word { text, .. } => out.push(text)
+        .List { items, .. } => {
+            out.push_byte('(')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                push_value(mut out, items[i])
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+priv fn push_expr(mut out: str, expr: QueryExpr) {
+    match expr {
+        .Or { terms, .. } => {
+            for i in 0u64..terms.len() {
+                if i > 0u64 {
+                    out.push(" OR ")
+                }
+                let child = terms[i]
+                if child is .Or {
+                    out.push_byte('(')
+                    push_expr(mut out, child)
+                    out.push_byte(')')
+                } else {
+                    push_expr(mut out, child)
+                }
+            }
+        }
+        .And { terms, .. } => {
+            for i in 0u64..terms.len() {
+                if i > 0u64 {
+                    out.push(" AND ")
+                }
+                let child = terms[i]
+                if child is .Or || child is .And {
+                    out.push_byte('(')
+                    push_expr(mut out, child)
+                    out.push_byte(')')
+                } else {
+                    push_expr(mut out, child)
+                }
+            }
+        }
+        .Not { inner, .. } => {
+            out.push("NOT ")
+            let child = inner.view()
+            if child is .Or || child is .And {
+                out.push_byte('(')
+                push_expr(mut out, child)
+                out.push_byte(')')
+            } else {
+                push_expr(mut out, child)
+            }
+        }
+        .Compare { field, op, value, .. } => {
+            push_field_ref(mut out, field)
+            out.push_byte(' ')
+            out.push(format_compare_op(op))
+            if op != .IsNull && op != .IsNotNull {
+                out.push_byte(' ')
+                push_value(mut out, value)
+            }
+        }
+        .Between { field, lower, upper, .. } => {
+            push_field_ref(mut out, field)
+            out.push(" BETWEEN ")
+            push_value(mut out, lower)
+            out.push(" AND ")
+            push_value(mut out, upper)
+        }
+        .Exists { field, .. } => {
+            out.push("EXISTS(")
+            push_field_ref(mut out, field)
+            out.push_byte(')')
+        }
+        .TextSearch { text, .. } => {
+            out.push("search(")
+            push_quoted_str(mut out, text)
+            out.push_byte(')')
+        }
+    }
+}
+
+/// Pretty-prints a `QueryExpr` canonically with uppercase keywords, minimal parentheses,
+/// double-quoted escaped strings, and `search("...")` for text search nodes.
+pub fn format(expr: QueryExpr) -> str {
+    let out = std.text.with_capacity(64u64)
+    push_expr(mut out, expr)
+    out
+}
+
+/// Pretty-prints an optional predicate expression and optional `LIMIT` clause canonically.
+pub fn format_request(expr: Option<QueryExpr>, limit: Option<u64>) -> str {
+    let out = std.text.with_capacity(64u64)
+    let has_expr = false
+    if expr is .Some(e) {
+        push_expr(mut out, e)
+        has_expr = true
+    }
+    if limit is .Some(n) {
+        if has_expr {
+            out.push_byte(' ')
+        }
+        out.push("LIMIT ")
+        std.text.push_u64(mut out, n)
+    }
+    out
+}

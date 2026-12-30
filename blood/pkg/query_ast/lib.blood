@@ -1,0 +1,343 @@
+namespace query_ast
+
+// --- Spans, Budget, and Diagnostics ---
+
+/// Half-open byte span `[start, end)` within the input `str`.
+///
+/// Invariant: `start <= end <= src.len()`, and both endpoints lie on valid UTF-8 boundaries.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteSpan.new(start: u64, end: u64) -> ByteSpan {
+    ByteSpan { start, end }
+}
+
+pub fn ByteSpan.empty_at(at: u64) -> ByteSpan {
+    ByteSpan { start: at, end: at }
+}
+
+pub fn ByteSpan.join(a: ByteSpan, b: ByteSpan) -> ByteSpan {
+    let start = if a.start < b.start { a.start } else { b.start }
+    let end = if a.end > b.end { a.end } else { b.end }
+    ByteSpan { start, end }
+}
+
+/// Deterministic resource limits enforced by the lexer and parser.
+@derive(Copy, Eq, Show)
+pub struct QueryBudget {
+    pub max_input_bytes: u64 = 16_384u64
+    pub max_tokens: u64 = 2_048u64
+    pub max_depth: u64 = 64u64
+}
+
+pub fn QueryBudget.default() -> QueryBudget {
+    QueryBudget {
+        max_input_bytes: 16_384u64
+        max_tokens: 2_048u64
+        max_depth: 64u64
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DiagKind {
+    InputTooLarge
+    TooManyTokens
+    MaxDepthExceeded
+    UnterminatedString
+    UnexpectedChar
+    UnexpectedToken
+    MissingOperator
+    ExpectedValue
+    ExpectedClosingParen
+    ExpectedClosingBracket
+    InvalidAttributePath
+    InvalidList
+    NestedList
+    NullInList
+    InvalidNullOperator
+    InvalidBetween
+    InvalidLimit
+    DuplicateLimit
+    TrailingAfterLimit
+    EmptyGroup
+    IncompleteExpression
+}
+
+@derive(Eq, Show)
+pub struct ParseDiag {
+    pub kind: DiagKind
+    pub span: ByteSpan
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub expr: Option<QueryExpr>
+    pub limit: Option<u64>
+    pub diagnostics: Vec<ParseDiag>
+}
+
+pub fn ParseResult.is_ok(r: ParseResult) -> bool {
+    r.diagnostics.is_empty()
+}
+
+// --- Tokens ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Word
+    QuotedString
+    OpEq
+    OpNeq
+    OpGt
+    OpLt
+    OpGte
+    OpLte
+    TypeSep
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Comma
+    Invalid
+    Eof
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: ByteSpan
+    pub text: str
+}
+
+// --- AST Types ---
+
+@derive(Eq, Show)
+pub enum PathSegment {
+    Key(str)
+    Index(u64)
+}
+
+@derive(Eq, Show)
+pub enum FieldRef {
+    Simple { name: str, span: ByteSpan }
+    Attribute {
+        root: str
+        segments: Vec<PathSegment>
+        type_annotation: Option<str>
+        span: ByteSpan
+    }
+}
+
+pub fn FieldRef.span(f: FieldRef) -> ByteSpan {
+    match f {
+        .Simple { span, .. } => span
+        .Attribute { span, .. } => span
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompareOp {
+    Eq
+    Neq
+    Gt
+    Lt
+    Gte
+    Lte
+    Contains
+    NotContains
+    Like
+    NotLike
+    Regexp
+    NotRegexp
+    In
+    NotIn
+    IsNull
+    IsNotNull
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Quoted { value: str, span: ByteSpan }
+    Null { span: ByteSpan }
+    Bool { value: bool, raw: str, span: ByteSpan }
+    Int { value: i64, raw: str, span: ByteSpan }
+    Float { raw: str, span: ByteSpan }
+    Duration { nanos: u64, raw: str, span: ByteSpan }
+    Word { text: str, span: ByteSpan }
+    List { items: Vec<Value>, span: ByteSpan }
+}
+
+pub fn Value.span(v: Value) -> ByteSpan {
+    match v {
+        .Quoted { span, .. } => span
+        .Null { span } => span
+        .Bool { span, .. } => span
+        .Int { span, .. } => span
+        .Float { span, .. } => span
+        .Duration { span, .. } => span
+        .Word { span, .. } => span
+        .List { span, .. } => span
+    }
+}
+
+/// Parses a `Value.Float`'s raw spelling as a finite `f64`, returning `.None` for other variants
+/// or non-finite values.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float { raw, .. } => {
+            let .Ok(parsed) = try std.num.parse_f64(raw) else { return .None }
+            if std.f64.is_finite(parsed) { .Some(parsed) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum QueryExpr {
+    Or { terms: Vec<QueryExpr>, span: ByteSpan }
+    And { terms: Vec<QueryExpr>, span: ByteSpan }
+    Not { inner: std.Box<QueryExpr>, span: ByteSpan }
+    Compare { field: FieldRef, op: CompareOp, value: Value, span: ByteSpan }
+    Between { field: FieldRef, lower: Value, upper: Value, span: ByteSpan }
+    Exists { field: FieldRef, span: ByteSpan }
+    TextSearch { text: str, span: ByteSpan }
+}
+
+pub fn QueryExpr.span(e: QueryExpr) -> ByteSpan {
+    match e {
+        .Or { span, .. } => span
+        .And { span, .. } => span
+        .Not { span, .. } => span
+        .Compare { span, .. } => span
+        .Between { span, .. } => span
+        .Exists { span, .. } => span
+        .TextSearch { span, .. } => span
+    }
+}
+
+// --- Completion Types ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionKind {
+    Field
+    Operator
+    Value
+    BetweenAnd
+    LogicalOrLimit
+    LogicalOnly
+    TypeAnnotation
+    TraceOrSpanId
+    LimitValue
+    None
+}
+
+@derive(Eq, Show)
+pub struct CompletionContext {
+    pub kind: CompletionKind
+    pub replace_span: ByteSpan
+    pub prefix: str
+    pub field: Option<FieldRef>
+    pub operator: Option<CompareOp>
+    pub in_quotes: bool
+    pub unclosed_parens: u64
+}
+
+// --- Span-Ignoring Structural Equality ---
+
+pub fn field_eq_ignoring_spans(a: FieldRef, b: FieldRef) -> bool {
+    match (a, b) {
+        (.Simple { name: na, .. }, .Simple { name: nb, .. }) => na == nb
+        (
+            .Attribute { root: ra, segments: sa, type_annotation: ta, .. },
+            .Attribute { root: rb, segments: sb, type_annotation: tb, .. },
+        ) => {
+            if ra != rb || ta != tb || sa.len() != sb.len() {
+                return false
+            }
+            for i in 0u64..sa.len() {
+                if sa[i] != sb[i] {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn value_eq_ignoring_spans(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Quoted { value: va, .. }, .Quoted { value: vb, .. }) => va == vb
+        (.Null { .. }, .Null { .. }) => true
+        (.Bool { value: va, .. }, .Bool { value: vb, .. }) => va == vb
+        (.Int { value: va, .. }, .Int { value: vb, .. }) => va == vb
+        (.Float { raw: ra, .. }, .Float { raw: rb, .. }) => ra == rb
+        (.Duration { nanos: na, raw: ra, .. }, .Duration { nanos: nb, raw: rb, .. }) => na == nb && ra == rb
+        (.Word { text: ta, .. }, .Word { text: tb, .. }) => ta == tb
+        (.List { items: ia, .. }, .List { items: ib, .. }) => {
+            if ia.len() != ib.len() {
+                return false
+            }
+            for i in 0u64..ia.len() {
+                if !value_eq_ignoring_spans(ia[i], ib[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn expr_eq_ignoring_spans(a: QueryExpr, b: QueryExpr) -> bool {
+    match (a, b) {
+        (.Or { terms: ta, .. }, .Or { terms: tb, .. }) => {
+            if ta.len() != tb.len() {
+                return false
+            }
+            for i in 0u64..ta.len() {
+                if !expr_eq_ignoring_spans(ta[i], tb[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        (.And { terms: ta, .. }, .And { terms: tb, .. }) => {
+            if ta.len() != tb.len() {
+                return false
+            }
+            for i in 0u64..ta.len() {
+                if !expr_eq_ignoring_spans(ta[i], tb[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        (.Not { inner: ia, .. }, .Not { inner: ib, .. }) => {
+            expr_eq_ignoring_spans(ia.view(), ib.view())
+        }
+        (
+            .Compare { field: fa, op: oa, value: va, .. },
+            .Compare { field: fb, op: ob, value: vb, .. },
+        ) => {
+            oa == ob && field_eq_ignoring_spans(fa, fb) && value_eq_ignoring_spans(va, vb)
+        }
+        (
+            .Between { field: fa, lower: la, upper: ua, .. },
+            .Between { field: fb, lower: lb, upper: ub, .. },
+        ) => {
+            field_eq_ignoring_spans(fa, fb)
+                && value_eq_ignoring_spans(la, lb)
+                && value_eq_ignoring_spans(ua, ub)
+        }
+        (.Exists { field: fa, .. }, .Exists { field: fb, .. }) => {
+            field_eq_ignoring_spans(fa, fb)
+        }
+        (.TextSearch { text: ta, .. }, .TextSearch { text: tb, .. }) => ta == tb
+        _ => false
+    }
+}

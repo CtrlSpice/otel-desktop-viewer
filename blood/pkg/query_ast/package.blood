@@ -1,0 +1,7 @@
+Package {
+    name: "query_ast"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
