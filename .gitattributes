@@ -26,3 +26,7 @@ desktop/build/** linguist-generated=true -text
 # Keep desktop TypeScript sources LF-terminated across Windows and POSIX checkouts.
 desktop/**/*.ts text eol=lf
 desktop/**/*.cts text eol=lf
+
+# Keep Go module files LF-terminated so `go mod tidy -diff` matches on Windows checkouts.
+go.mod text eol=lf
+go.sum text eol=lf
