@@ -25,7 +25,7 @@ pub fn valid_mcp_dispatch(
 '
 
 # 59. Calling mcp_server.dispatch_jsonrpc without declaring `needs { query.Engine }` must fail effect checking.
-run_negative "mcp_dispatch_missing_query_engine_effect" "missing_service|QueryEngine|needs" "$SLICE_B4_MCP_DEPS" 'namespace probe
+run_negative "mcp_dispatch_missing_query_engine_effect" "service_wiring.*query\.Engine" "$SLICE_B4_MCP_DEPS" 'namespace probe
 
 pub fn bypass_query_engine_effect(
     state: std.sync.Shared<std.sync.Mutex<mcp_server.McpState>>
@@ -36,7 +36,7 @@ pub fn bypass_query_engine_effect(
 '
 
 # 60. An MCP/CLI handler package without duckdb_sys cannot touch raw DuckDB directly.
-run_negative "mcp_handler_cannot_touch_raw_duckdb" "unbound_name|duckdb_sys|unknown" "$SLICE_B4_MCP_DEPS" 'namespace probe
+run_negative "mcp_handler_cannot_touch_raw_duckdb" "undeclared_dep.*duckdb_sys" "$SLICE_B4_MCP_DEPS" 'namespace probe
 
 pub fn raw_duckdb_from_mcp() -> u64 {
     let _db = duckdb_sys.Database.open_memory()
@@ -85,9 +85,13 @@ pub fn leak_leased_handle(move h: session.LeasedReadHandle) {
 '
 
 # 66. Forging session.LeasedReadHandle directly must fail privacy check.
-run_negative "forge_leased_read_handle_b4" "privacy_violation|private|sealed" "$SLICE_B4_MCP_DEPS" 'namespace probe
+SLICE_B4_LEASE_DEPS='        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "store", allow_ffi: true }
+        Dep { name: "session", allow_ffi: true }'
 
-pub fn forge_leased(move l: session.ReadLease) -> session.LeasedReadHandle {
-    session.LeasedReadHandle { handle: move l, lease: move l }
+run_negative "forge_leased_read_handle_b4" "privacy_violation" "$SLICE_B4_LEASE_DEPS" 'namespace probe
+
+pub fn forge_leased(move h: store.ReadHandle, move l: session.ReadLease) -> session.LeasedReadHandle {
+    session.LeasedReadHandle { handle: move h, lease: move l }
 }
 '
