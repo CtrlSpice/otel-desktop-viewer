@@ -1,0 +1,1390 @@
+namespace shell_state
+
+// ============================================================================
+// Pure Helper Constants & Model Encoding
+// ============================================================================
+
+priv const VALID_QUERY: str = "status = ERROR"
+priv const INVALID_QUERY: str = "status =="
+
+priv const Q_EMPTY: u8 = 0u8
+priv const Q_VALID_DRAFT: u8 = 1u8
+priv const Q_VALID_APPLIED: u8 = 2u8
+priv const Q_INVALID_DRAFT: u8 = 3u8
+priv const Q_INVALID_WITH_APPLIED: u8 = 4u8
+
+priv const WIN_REL_H1_LIVE: u8 = 0u8
+priv const WIN_REL_H1_PAUSED: u8 = 1u8
+priv const WIN_LATEST_M15: u8 = 2u8
+priv const WIN_FROZEN_H1: u8 = 3u8
+priv const WIN_FROZEN_M15: u8 = 4u8
+priv const WIN_REL_M15_LIVE: u8 = 5u8
+
+priv fn route_from_u8(r: u8) -> Route {
+    match r {
+        0u8 => .Home
+        1u8 => .Traces
+        _ => .Logs
+    }
+}
+
+priv fn route_to_u8(r: Route) -> u8 {
+    match r {
+        .Home => 0u8
+        .Traces => 1u8
+        .Logs => 2u8
+        .Metrics => 3u8
+        .Evals => 4u8
+    }
+}
+
+priv fn epoch_from_u8(target: u8) -> ingest.SessionEpoch {
+    let e = ingest.SessionEpoch.initial()
+    let cur: u8 = 1u8
+    while cur < target {
+        e = e.next()
+        cur += 1u8
+    }
+    e
+}
+
+priv fn win_is_live(win: u8) -> bool {
+    win == WIN_REL_H1_LIVE || win == WIN_REL_M15_LIVE
+}
+
+priv fn win_from_state(w: TimeWindow, lp: DurationPreset) -> u8 {
+    match w {
+        .Relative { preset: .H1, live: true } => WIN_REL_H1_LIVE
+        .Relative { preset: .H1, live: false } => WIN_REL_H1_PAUSED
+        .Latest { preset: .M15 } => WIN_LATEST_M15
+        .Frozen { .. } => {
+            if lp == .M15 { WIN_FROZEN_M15 } else { WIN_FROZEN_H1 }
+        }
+        .Relative { preset: .M15, live: true } => WIN_REL_M15_LIVE
+        _ => 99u8
+    }
+}
+
+priv fn slot_code(q: QuerySlot) -> u8 {
+    let has_applied = q.applied == VALID_QUERY && q.applied_parsed.is_ok()
+    let empty_applied = q.applied == "" && q.applied_parsed.is_ok()
+    let empty_draft = q.draft == "" && q.draft_parsed.is_ok()
+    let valid_draft = q.draft == VALID_QUERY && q.draft_parsed.is_ok()
+    let invalid_draft = q.draft == INVALID_QUERY && !q.draft_parsed.is_ok()
+    if empty_draft && empty_applied {
+        Q_EMPTY
+    } else if valid_draft && empty_applied {
+        Q_VALID_DRAFT
+    } else if valid_draft && has_applied {
+        Q_VALID_APPLIED
+    } else if invalid_draft && empty_applied {
+        Q_INVALID_DRAFT
+    } else if invalid_draft && has_applied {
+        Q_INVALID_WITH_APPLIED
+    } else {
+        99u8
+    }
+}
+
+priv fn has_fetch_cmd(cmds: [ShellCmd], route: Route, epoch: ingest.SessionEpoch, query_raw: str) -> bool {
+    for c in cmds {
+        match c {
+            .FetchRoute { route: cr, epoch: ce, query_raw: cq, .. } => {
+                if cr == route && ce == epoch && cq == query_raw {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn has_fetch_for(cmds: [ShellCmd], route: Route) -> bool {
+    for c in cmds {
+        if c is .FetchRoute { route: cr, .. } && cr == route {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_cancel_for(cmds: [ShellCmd], route: Route, req_id: read_state.ReqId) -> bool {
+    for c in cmds {
+        if c is .CancelRoute { route: cr, req_id: cid } && cr == route && cid == req_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_clear_route(cmds: [ShellCmd], route: Route) -> bool {
+    for c in cmds {
+        if c is .ClearSelections { route: cr } && cr == route {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_clear_all(cmds: [ShellCmd]) -> bool {
+    for c in cmds {
+        if c is .ClearAllSelections {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Exhaustive Model<ShellModelState, ShellAction> + Conformance + Mutation Gate
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ShellMutant {
+    None
+    KeepLiveOnFixedWindow
+    DropDraftOnRouteSwitch
+    SkipCancelOnEpochSwitch
+    AcceptStaleEpochReply
+    ApplyInvalidDraft
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ShellAction {
+    GoHome
+    GoTraces
+    GoLogs
+    EditValid
+    EditInvalid
+    SubmitQuery
+    ClearQuery
+    SetLatestM15
+    SetFrozen
+    SetLiveTrue
+    SetLiveFalse
+    LiveTick
+    FinishActive
+    FinishStaleSame
+    FinishStalePrev
+    AdvanceEpoch
+    RegressEpoch
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ShellModelState {
+    epoch: u8
+    route: u8
+    win: u8
+    in_flight: bool
+    has_stale_same: bool
+    has_stale_prev: bool
+    q_home: u8
+    q_traces: u8
+    q_logs: u8
+    bad_live_on_fixed: bool
+    bad_dropped_draft: bool
+    bad_epoch_leak: bool
+    bad_stale_reply: bool
+    bad_invalid_applied: bool
+    bad_live_tick: bool
+    bad_cmd: bool
+}
+
+@derive(Copy)
+priv struct ShellModel {
+    mutant: ShellMutant
+}
+
+priv fn init_shell_model_state() -> ShellModelState {
+    ShellModelState {
+        epoch: 1u8
+        route: 0u8
+        win: WIN_REL_H1_LIVE
+        in_flight: true
+        has_stale_same: false
+        has_stale_prev: false
+        q_home: Q_EMPTY
+        q_traces: Q_EMPTY
+        q_logs: Q_EMPTY
+        bad_live_on_fixed: false
+        bad_dropped_draft: false
+        bad_epoch_leak: false
+        bad_stale_reply: false
+        bad_invalid_applied: false
+        bad_live_tick: false
+        bad_cmd: false
+    }
+}
+
+priv fn ShellModelState.get_q(s: ShellModelState, route: u8) -> u8 {
+    match route {
+        0u8 => s.q_home
+        1u8 => s.q_traces
+        _ => s.q_logs
+    }
+}
+
+priv fn ShellModelState.with_q(s: ShellModelState, route: u8, q: u8) -> ShellModelState {
+    match route {
+        0u8 => ShellModelState {
+            epoch: s.epoch, route: s.route, win: s.win, in_flight: s.in_flight
+            has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+            q_home: q, q_traces: s.q_traces, q_logs: s.q_logs
+            bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+            bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+            bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+        }
+        1u8 => ShellModelState {
+            epoch: s.epoch, route: s.route, win: s.win, in_flight: s.in_flight
+            has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+            q_home: s.q_home, q_traces: q, q_logs: s.q_logs
+            bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+            bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+            bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+        }
+        _ => ShellModelState {
+            epoch: s.epoch, route: s.route, win: s.win, in_flight: s.in_flight
+            has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+            q_home: s.q_home, q_traces: s.q_traces, q_logs: q
+            bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+            bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+            bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+        }
+    }
+}
+
+priv fn navigate_model(m: ShellMutant, s: ShellModelState, target: u8) -> ShellModelState {
+    if s.route == target {
+        return s
+    }
+    let next = ShellModelState {
+        epoch: s.epoch
+        route: target
+        win: s.win
+        in_flight: true
+        has_stale_same: s.has_stale_same || s.in_flight
+        has_stale_prev: s.has_stale_prev
+        q_home: s.q_home
+        q_traces: s.q_traces
+        q_logs: s.q_logs
+        bad_live_on_fixed: s.bad_live_on_fixed
+        bad_dropped_draft: s.bad_dropped_draft
+        bad_epoch_leak: s.bad_epoch_leak
+        bad_stale_reply: s.bad_stale_reply
+        bad_invalid_applied: s.bad_invalid_applied
+        bad_live_tick: s.bad_live_tick
+        bad_cmd: s.bad_cmd
+    }
+    if m is .DropDraftOnRouteSwitch && s.get_q(s.route) != Q_EMPTY {
+        let wiped = next.with_q(s.route, Q_EMPTY)
+        return ShellModelState {
+            epoch: wiped.epoch, route: wiped.route, win: wiped.win, in_flight: wiped.in_flight
+            has_stale_same: wiped.has_stale_same, has_stale_prev: wiped.has_stale_prev
+            q_home: wiped.q_home, q_traces: wiped.q_traces, q_logs: wiped.q_logs
+            bad_live_on_fixed: wiped.bad_live_on_fixed, bad_dropped_draft: true
+            bad_epoch_leak: wiped.bad_epoch_leak, bad_stale_reply: wiped.bad_stale_reply
+            bad_invalid_applied: wiped.bad_invalid_applied, bad_live_tick: wiped.bad_live_tick, bad_cmd: wiped.bad_cmd
+        }
+    }
+    next
+}
+
+impl verify.Named<ShellAction> for ShellModel {
+    fn action_name(_m: Self, a: ShellAction) -> str {
+        match a {
+            .GoHome => "go_home"
+            .GoTraces => "go_traces"
+            .GoLogs => "go_logs"
+            .EditValid => "edit_valid"
+            .EditInvalid => "edit_invalid"
+            .SubmitQuery => "submit_query"
+            .ClearQuery => "clear_query"
+            .SetLatestM15 => "set_latest_m15"
+            .SetFrozen => "set_frozen"
+            .SetLiveTrue => "set_live_true"
+            .SetLiveFalse => "set_live_false"
+            .LiveTick => "live_tick"
+            .FinishActive => "finish_active"
+            .FinishStaleSame => "finish_stale_same"
+            .FinishStalePrev => "finish_stale_prev"
+            .AdvanceEpoch => "advance_epoch"
+            .RegressEpoch => "regress_epoch"
+        }
+    }
+}
+
+impl verify.Model<ShellModelState, ShellAction> for ShellModel {
+    fn init(_m: Self, mut out: Vec<ShellModelState>) {
+        out.push(init_shell_model_state())
+    }
+
+    fn actions(_m: Self, s: ShellModelState, mut out: Vec<ShellAction>) {
+        if s.route != 0u8 { out.push(.GoHome) }
+        if s.route != 1u8 { out.push(.GoTraces) }
+        if s.route != 2u8 { out.push(.GoLogs) }
+
+        if s.route == 0u8 {
+            out.push(.EditValid)
+            out.push(.EditInvalid)
+            out.push(.SubmitQuery)
+            if s.q_home != Q_EMPTY {
+                out.push(.ClearQuery)
+            }
+        } else {
+            // Keep Traces/Logs compact while verifying independent query retention across switches.
+            if s.get_q(s.route) == Q_EMPTY {
+                out.push(.EditValid)
+            } else {
+                out.push(.ClearQuery)
+            }
+        }
+
+        out.push(.SetLatestM15)
+        out.push(.SetFrozen)
+        out.push(.SetLiveTrue)
+        out.push(.SetLiveFalse)
+        out.push(.LiveTick)
+
+        if s.in_flight {
+            out.push(.FinishActive)
+        }
+        if s.has_stale_same {
+            out.push(.FinishStaleSame)
+        }
+        if s.has_stale_prev {
+            out.push(.FinishStalePrev)
+        }
+        if s.epoch < 2u8 {
+            out.push(.AdvanceEpoch)
+        } else {
+            out.push(.RegressEpoch)
+        }
+    }
+
+    fn step(m: Self, s: ShellModelState, a: ShellAction) -> Option<ShellModelState> {
+        match a {
+            .GoHome => .Some(navigate_model(m.mutant, s, 0u8))
+            .GoTraces => .Some(navigate_model(m.mutant, s, 1u8))
+            .GoLogs => .Some(navigate_model(m.mutant, s, 2u8))
+            .EditValid => {
+                let cur = s.get_q(s.route)
+                let next_q = if cur == Q_VALID_APPLIED || cur == Q_INVALID_WITH_APPLIED {
+                    Q_VALID_APPLIED
+                } else {
+                    Q_VALID_DRAFT
+                }
+                .Some(s.with_q(s.route, next_q))
+            }
+            .EditInvalid => {
+                if s.route != 0u8 {
+                    return .None
+                }
+                let cur = s.get_q(s.route)
+                let next_q = if cur == Q_VALID_APPLIED || cur == Q_INVALID_WITH_APPLIED {
+                    Q_INVALID_WITH_APPLIED
+                } else {
+                    Q_INVALID_DRAFT
+                }
+                .Some(s.with_q(s.route, next_q))
+            }
+            .SubmitQuery => {
+                if s.route != 0u8 {
+                    return .None
+                }
+                let cur = s.get_q(s.route)
+                if cur == Q_INVALID_DRAFT || cur == Q_INVALID_WITH_APPLIED {
+                    if m.mutant is .ApplyInvalidDraft {
+                        return .Some(ShellModelState {
+                            epoch: s.epoch, route: s.route, win: s.win, in_flight: true
+                            has_stale_same: s.has_stale_same || s.in_flight, has_stale_prev: s.has_stale_prev
+                            q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                            bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                            bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                            bad_invalid_applied: true, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                        })
+                    }
+                    return .Some(s)
+                }
+                let next_q = if cur == Q_EMPTY { Q_EMPTY } else { Q_VALID_APPLIED }
+                let updated = s.with_q(s.route, next_q)
+                .Some(ShellModelState {
+                    epoch: updated.epoch, route: updated.route, win: updated.win, in_flight: true
+                    has_stale_same: updated.has_stale_same || updated.in_flight, has_stale_prev: updated.has_stale_prev
+                    q_home: updated.q_home, q_traces: updated.q_traces, q_logs: updated.q_logs
+                    bad_live_on_fixed: updated.bad_live_on_fixed, bad_dropped_draft: updated.bad_dropped_draft
+                    bad_epoch_leak: updated.bad_epoch_leak, bad_stale_reply: updated.bad_stale_reply
+                    bad_invalid_applied: updated.bad_invalid_applied, bad_live_tick: updated.bad_live_tick, bad_cmd: updated.bad_cmd
+                })
+            }
+            .ClearQuery => {
+                let updated = s.with_q(s.route, Q_EMPTY)
+                .Some(ShellModelState {
+                    epoch: updated.epoch, route: updated.route, win: updated.win, in_flight: true
+                    has_stale_same: updated.has_stale_same || updated.in_flight, has_stale_prev: updated.has_stale_prev
+                    q_home: updated.q_home, q_traces: updated.q_traces, q_logs: updated.q_logs
+                    bad_live_on_fixed: updated.bad_live_on_fixed, bad_dropped_draft: updated.bad_dropped_draft
+                    bad_epoch_leak: updated.bad_epoch_leak, bad_stale_reply: updated.bad_stale_reply
+                    bad_invalid_applied: updated.bad_invalid_applied, bad_live_tick: updated.bad_live_tick, bad_cmd: updated.bad_cmd
+                })
+            }
+            .SetLatestM15 => {
+                if s.win == WIN_LATEST_M15 {
+                    return .Some(s)
+                }
+                let bad_live = m.mutant is .KeepLiveOnFixedWindow
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: WIN_LATEST_M15, in_flight: true
+                    has_stale_same: s.has_stale_same || s.in_flight, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed || bad_live, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .SetFrozen => {
+                let target_win = if s.win == WIN_LATEST_M15 || s.win == WIN_REL_M15_LIVE || s.win == WIN_FROZEN_M15 {
+                    WIN_FROZEN_M15
+                } else {
+                    WIN_FROZEN_H1
+                }
+                if s.win == target_win {
+                    return .Some(s)
+                }
+                let bad_live = m.mutant is .KeepLiveOnFixedWindow
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: target_win, in_flight: true
+                    has_stale_same: s.has_stale_same || s.in_flight, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed || bad_live, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .SetLiveTrue => {
+                let target_win = match s.win {
+                    WIN_REL_H1_LIVE => WIN_REL_H1_LIVE
+                    WIN_REL_H1_PAUSED => WIN_REL_H1_LIVE
+                    WIN_LATEST_M15 => WIN_REL_M15_LIVE
+                    WIN_FROZEN_H1 => WIN_REL_H1_LIVE
+                    WIN_FROZEN_M15 => WIN_REL_M15_LIVE
+                    _ => WIN_REL_M15_LIVE
+                }
+                if target_win == s.win {
+                    return .Some(s)
+                }
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: target_win, in_flight: true
+                    has_stale_same: s.has_stale_same || s.in_flight, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .SetLiveFalse => {
+                let target_win = match s.win {
+                    WIN_REL_H1_LIVE | WIN_REL_H1_PAUSED => WIN_REL_H1_PAUSED
+                    WIN_REL_M15_LIVE => return .Some(s) // Kept out of model action set unless needed; handled below in SUT
+                    other => other
+                }
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: target_win, in_flight: s.in_flight
+                    has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .LiveTick => {
+                if !win_is_live(s.win) || s.in_flight {
+                    return .Some(s)
+                }
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: s.win, in_flight: true
+                    has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .FinishActive => {
+                if !s.in_flight {
+                    return .None
+                }
+                .Some(ShellModelState {
+                    epoch: s.epoch, route: s.route, win: s.win, in_flight: false
+                    has_stale_same: true, has_stale_prev: s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .FinishStaleSame => {
+                if !s.has_stale_same {
+                    return .None
+                }
+                .Some(s)
+            }
+            .FinishStalePrev => {
+                if !s.has_stale_prev {
+                    return .None
+                }
+                if m.mutant is .AcceptStaleEpochReply && s.in_flight {
+                    return .Some(ShellModelState {
+                        epoch: s.epoch, route: s.route, win: s.win, in_flight: false
+                        has_stale_same: s.has_stale_same, has_stale_prev: s.has_stale_prev
+                        q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                        bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                        bad_epoch_leak: s.bad_epoch_leak, bad_stale_reply: true
+                        bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                    })
+                }
+                .Some(s)
+            }
+            .AdvanceEpoch => {
+                if s.epoch >= 2u8 {
+                    return .None
+                }
+                let bad_leak = m.mutant is .SkipCancelOnEpochSwitch && s.in_flight
+                .Some(ShellModelState {
+                    epoch: s.epoch + 1u8, route: s.route, win: s.win, in_flight: true
+                    has_stale_same: false
+                    has_stale_prev: s.in_flight || s.has_stale_same || s.has_stale_prev
+                    q_home: s.q_home, q_traces: s.q_traces, q_logs: s.q_logs
+                    bad_live_on_fixed: s.bad_live_on_fixed, bad_dropped_draft: s.bad_dropped_draft
+                    bad_epoch_leak: s.bad_epoch_leak || bad_leak, bad_stale_reply: s.bad_stale_reply
+                    bad_invalid_applied: s.bad_invalid_applied, bad_live_tick: s.bad_live_tick, bad_cmd: s.bad_cmd
+                })
+            }
+            .RegressEpoch => {
+                if s.epoch <= 1u8 {
+                    return .None
+                }
+                .Some(s)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ShellModelState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_live_on_fixed {
+            broken.push(verify.FailureId.invariant("fixed_window_live", verify.FailureKind.Custom("live_on_fixed")))
+        }
+        if s.bad_dropped_draft {
+            broken.push(verify.FailureId.invariant("route_query_retention", verify.FailureKind.Custom("dropped_draft")))
+        }
+        if s.bad_epoch_leak {
+            broken.push(verify.FailureId.invariant("epoch_switch", verify.FailureKind.Custom("unclosed_old_req")))
+        }
+        if s.bad_stale_reply {
+            broken.push(verify.FailureId.invariant("stale_reply", verify.FailureKind.Custom("stale_accepted")))
+        }
+        if s.bad_invalid_applied {
+            broken.push(verify.FailureId.invariant("query_submit", verify.FailureKind.Custom("invalid_applied")))
+        }
+        if s.bad_live_tick {
+            broken.push(verify.FailureId.invariant("live_tick", verify.FailureKind.Custom("spurious_tick")))
+        }
+        if s.bad_cmd {
+            broken.push(verify.FailureId.invariant("command_contract", verify.FailureKind.Custom("wrong_cmd")))
+        }
+    }
+}
+
+// ============================================================================
+// Production SUT driving ShellState + pure step
+// ============================================================================
+
+priv struct ShellSut {
+    state: ShellState
+    stale_same: Option<(Route, read_state.ReqId)>
+    stale_prev: Option<(Route, read_state.ReqId, ingest.SessionEpoch)>
+    bad_live_on_fixed: bool
+    bad_dropped_draft: bool
+    bad_epoch_leak: bool
+    bad_stale_reply: bool
+    bad_invalid_applied: bool
+    bad_live_tick: bool
+    bad_cmd: bool
+}
+
+priv fn ShellSut.new() -> ShellSut {
+    let cmds: Vec<ShellCmd> = []
+    let ep = ingest.SessionEpoch.initial()
+    let st = ShellState.init(ep, mut cmds)
+    ShellSut {
+        state: move st
+        stale_same: .None
+        stale_prev: .None
+        bad_live_on_fixed: false
+        bad_dropped_draft: false
+        bad_epoch_leak: false
+        bad_stale_reply: false
+        bad_invalid_applied: false
+        bad_live_tick: false
+        bad_cmd: false
+    }
+}
+
+priv fn apply_nav(mut sut: ShellSut, target: Route) {
+    let old_route = sut.state.route()
+    let old_req = sut.state.active_req(old_route)
+    let old_q_home = sut.state.query(.Home).draft.clone()
+    let old_q_traces = sut.state.query(.Traces).draft.clone()
+    let old_q_logs = sut.state.query(.Logs).draft.clone()
+
+    let cmds: Vec<ShellCmd> = []
+    step(mut sut.state, .Navigate { route: target }, mut cmds)
+
+    if old_route == target {
+        if !cmds.is_empty() { sut.bad_cmd = true }
+        return
+    }
+    if old_req is .Some(r) {
+        if !has_cancel_for(cmds.view_of(), old_route, r) { sut.bad_cmd = true }
+        sut.stale_same = .Some((old_route, r))
+    }
+    let want_q = sut.state.query(target).applied.clone()
+    if !has_clear_route(cmds.view_of(), old_route)
+        || !has_fetch_cmd(cmds.view_of(), target, sut.state.epoch(), want_q)
+        || sut.state.in_flight_count() != 1u64
+    {
+        sut.bad_cmd = true
+    }
+    if sut.state.query(.Home).draft != old_q_home
+        || sut.state.query(.Traces).draft != old_q_traces
+        || sut.state.query(.Logs).draft != old_q_logs
+    {
+        sut.bad_dropped_draft = true
+    }
+}
+
+impl verify.Sut<ShellModelState, ShellAction> for ShellSut {
+    fn reset(mut sut: Self) {
+        let cmds: Vec<ShellCmd> = []
+        let ep = ingest.SessionEpoch.initial()
+        sut.state = ShellState.init(ep, mut cmds)
+        sut.stale_same = .None
+        sut.stale_prev = .None
+        sut.bad_live_on_fixed = false
+        sut.bad_dropped_draft = false
+        sut.bad_epoch_leak = false
+        sut.bad_stale_reply = false
+        sut.bad_invalid_applied = false
+        sut.bad_live_tick = false
+        sut.bad_cmd = false
+    }
+
+    fn apply(mut sut: Self, a: ShellAction) fails { verify.Refused } {
+        let cmds: Vec<ShellCmd> = []
+        match a {
+            .GoHome => apply_nav(mut sut, .Home)
+            .GoTraces => apply_nav(mut sut, .Traces)
+            .GoLogs => apply_nav(mut sut, .Logs)
+            .EditValid => {
+                step(mut sut.state, .EditQuery { text: VALID_QUERY }, mut cmds)
+                if !cmds.is_empty() { sut.bad_cmd = true }
+            }
+            .EditInvalid => {
+                step(mut sut.state, .EditQuery { text: INVALID_QUERY }, mut cmds)
+                if !cmds.is_empty() { sut.bad_cmd = true }
+            }
+            .SubmitQuery => {
+                let r = sut.state.route()
+                let was_ok = !sut.state.active_query().has_errors()
+                let before_applied = sut.state.active_query().applied.clone()
+                let old_req = sut.state.active_req(r)
+                step(mut sut.state, .SubmitQuery, mut cmds)
+                if was_ok {
+                    if old_req is .Some(id) {
+                        if !has_cancel_for(cmds.view_of(), r, id) { sut.bad_cmd = true }
+                        sut.stale_same = .Some((r, id))
+                    }
+                    let want_q = sut.state.active_query().applied.clone()
+                    if !has_fetch_cmd(cmds.view_of(), r, sut.state.epoch(), want_q) {
+                        sut.bad_cmd = true
+                    }
+                } else {
+                    if !cmds.is_empty() || sut.state.active_query().applied != before_applied {
+                        sut.bad_invalid_applied = true
+                    }
+                }
+            }
+            .ClearQuery => {
+                let r = sut.state.route()
+                let old_req = sut.state.active_req(r)
+                step(mut sut.state, .ClearQuery, mut cmds)
+                if old_req is .Some(id) {
+                    if !has_cancel_for(cmds.view_of(), r, id) { sut.bad_cmd = true }
+                    sut.stale_same = .Some((r, id))
+                }
+                if !has_fetch_cmd(cmds.view_of(), r, sut.state.epoch(), "") {
+                    sut.bad_cmd = true
+                }
+            }
+            .SetLatestM15 => {
+                let r = sut.state.route()
+                let prev_win = sut.state.window()
+                let target_win = TimeWindow.latest(.M15)
+                let old_req = sut.state.active_req(r)
+                step(mut sut.state, .SetTimeWindow { window: target_win }, mut cmds)
+                if sut.state.is_live() { sut.bad_live_on_fixed = true }
+                if prev_win == target_win {
+                    if !cmds.is_empty() { sut.bad_cmd = true }
+                } else {
+                    if old_req is .Some(id) {
+                        if !has_cancel_for(cmds.view_of(), r, id) { sut.bad_cmd = true }
+                        sut.stale_same = .Some((r, id))
+                    }
+                    if !has_fetch_for(cmds.view_of(), r) { sut.bad_cmd = true }
+                }
+            }
+            .SetFrozen => {
+                let r = sut.state.route()
+                let prev_win = sut.state.window()
+                let .Ok(target_win) = try TimeWindow.frozen(100i64, 200i64) else { fail verify.Refused {} }
+                let old_req = sut.state.active_req(r)
+                step(mut sut.state, .SetTimeWindow { window: target_win }, mut cmds)
+                if sut.state.is_live() { sut.bad_live_on_fixed = true }
+                if prev_win == target_win {
+                    if !cmds.is_empty() { sut.bad_cmd = true }
+                } else {
+                    if old_req is .Some(id) {
+                        if !has_cancel_for(cmds.view_of(), r, id) { sut.bad_cmd = true }
+                        sut.stale_same = .Some((r, id))
+                    }
+                    if !has_fetch_for(cmds.view_of(), r) { sut.bad_cmd = true }
+                }
+            }
+            .SetLiveTrue => {
+                let r = sut.state.route()
+                let prev_win = sut.state.window()
+                let old_req = sut.state.active_req(r)
+                step(mut sut.state, .SetLive { enabled: true }, mut cmds)
+                if !sut.state.is_live() { sut.bad_cmd = true }
+                if prev_win == sut.state.window() {
+                    if !cmds.is_empty() { sut.bad_cmd = true }
+                } else {
+                    if old_req is .Some(id) {
+                        if !has_cancel_for(cmds.view_of(), r, id) { sut.bad_cmd = true }
+                        sut.stale_same = .Some((r, id))
+                    }
+                    if !has_fetch_for(cmds.view_of(), r) { sut.bad_cmd = true }
+                }
+            }
+            .SetLiveFalse => {
+                // Keep model compact: only pause RelH1Live; for RelM15Live verify no-op separately.
+                if sut.state.window() == TimeWindow.relative(.M15, true) {
+                    return
+                }
+                step(mut sut.state, .SetLive { enabled: false }, mut cmds)
+                if sut.state.is_live() || !cmds.is_empty() {
+                    sut.bad_cmd = true
+                }
+            }
+            .LiveTick => {
+                let r = sut.state.route()
+                let seq_before = sut.state.live_tick_seq()
+                let should_fire = sut.state.is_live() && sut.state.active_req(r).is_none()
+                step(mut sut.state, .LiveTick, mut cmds)
+                if should_fire {
+                    if sut.state.live_tick_seq() != seq_before + 1u64 || !has_fetch_for(cmds.view_of(), r) {
+                        sut.bad_live_tick = true
+                    }
+                } else {
+                    if sut.state.live_tick_seq() != seq_before || !cmds.is_empty() {
+                        sut.bad_live_tick = true
+                    }
+                }
+            }
+            .FinishActive => {
+                let r = sut.state.route()
+                let .Some(req_id) = sut.state.active_req(r) else { fail verify.Refused {} }
+                let ep = sut.state.epoch()
+                step(mut sut.state, .FetchFinished { route: r, req_id, epoch: ep }, mut cmds)
+                if !cmds.is_empty() || sut.state.active_req(r).is_some() {
+                    sut.bad_cmd = true
+                }
+                sut.stale_same = .Some((r, req_id))
+            }
+            .FinishStaleSame => {
+                let .Some((sr, sid)) = sut.stale_same else { fail verify.Refused {} }
+                let ep = sut.state.epoch()
+                let active_before = sut.state.active_req(sut.state.route())
+                step(mut sut.state, .FetchFinished { route: sr, req_id: sid, epoch: ep }, mut cmds)
+                if !cmds.is_empty() || sut.state.active_req(sut.state.route()) != active_before {
+                    sut.bad_stale_reply = true
+                }
+            }
+            .FinishStalePrev => {
+                let .Some((sr, sid, sep)) = sut.stale_prev else { fail verify.Refused {} }
+                let active_before = sut.state.active_req(sut.state.route())
+                step(mut sut.state, .FetchFinished { route: sr, req_id: sid, epoch: sep }, mut cmds)
+                if !cmds.is_empty() || sut.state.active_req(sut.state.route()) != active_before {
+                    sut.bad_stale_reply = true
+                }
+            }
+            .AdvanceEpoch => {
+                let old_ep = sut.state.epoch()
+                let r = sut.state.route()
+                let old_req = sut.state.active_req(r)
+                let next_ep = old_ep.next()
+                step(mut sut.state, .SessionEpochChanged { next_epoch: next_ep }, mut cmds)
+                if sut.state.epoch() != next_ep || !has_clear_all(cmds.view_of()) || !has_fetch_cmd(cmds.view_of(), r, next_ep, sut.state.active_query().applied.clone()) {
+                    sut.bad_epoch_leak = true
+                }
+                if old_req is .Some(id) {
+                    if !has_cancel_for(cmds.view_of(), r, id) {
+                        sut.bad_epoch_leak = true
+                    }
+                    sut.stale_prev = .Some((r, id, old_ep))
+                } else if sut.stale_same is .Some((sr, sid)) {
+                    sut.stale_prev = .Some((sr, sid, old_ep))
+                }
+                sut.stale_same = .None
+            }
+            .RegressEpoch => {
+                let ep_before = sut.state.epoch()
+                let active_before = sut.state.active_req(sut.state.route())
+                step(mut sut.state, .SessionEpochChanged { next_epoch: ingest.SessionEpoch.initial() }, mut cmds)
+                if !cmds.is_empty() || sut.state.epoch() != ep_before || sut.state.active_req(sut.state.route()) != active_before {
+                    sut.bad_epoch_leak = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ShellModelState {
+        ShellModelState {
+            epoch: sut.state.epoch().id().to_u8()
+            route: route_to_u8(sut.state.route())
+            win: win_from_state(sut.state.window(), sut.state.last_preset())
+            in_flight: sut.state.active_req(sut.state.route()).is_some()
+            has_stale_same: sut.stale_same.is_some()
+            has_stale_prev: sut.stale_prev.is_some()
+            q_home: slot_code(sut.state.query(.Home))
+            q_traces: slot_code(sut.state.query(.Traces))
+            q_logs: slot_code(sut.state.query(.Logs))
+            bad_live_on_fixed: sut.bad_live_on_fixed
+            bad_dropped_draft: sut.bad_dropped_draft
+            bad_epoch_leak: sut.bad_epoch_leak
+            bad_stale_reply: sut.bad_stale_reply
+            bad_invalid_applied: sut.bad_invalid_applied
+            bad_live_tick: sut.bad_live_tick
+            bad_cmd: sut.bad_cmd
+        }
+    }
+}
+
+test "verify: ShellState exhaustive model exploration and conformance" {
+    let m = ShellModel { mutant: ShellMutant.None }
+    let sp = verify.spec<ShellModel, ShellModelState, ShellAction>(m)
+    let space = sp.explore(.{ name: "shell_state_model", deadlock: false })
+    let n_states = space.states_len()
+    assert n_states > 500u64
+    assert n_states <= 20_000u64
+
+    let saw_frozen_to_m15_live = false
+    let saw_invalid_kept_applied = false
+    let saw_epoch_2_stale_prev = false
+    for i in 0u64..n_states {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        if st.win == WIN_FROZEN_M15 {
+            saw_frozen_to_m15_live = true
+        }
+        if st.q_home == Q_INVALID_WITH_APPLIED {
+            saw_invalid_kept_applied = true
+        }
+        if st.epoch == 2u8 && st.has_stale_prev && st.in_flight {
+            saw_epoch_2_stale_prev = true
+        }
+    }
+    assert saw_frozen_to_m15_live
+    assert saw_invalid_kept_applied
+    assert saw_epoch_2_stale_prev
+
+    let sut = ShellSut.new()
+    sp.conform(space, mut sut, .{ name: "shell_state_conform" })
+}
+
+test "verify: mutation gate catches 5 injected shell_state bugs" {
+    let v_live = verify.spec<ShellModel, ShellModelState, ShellAction>(ShellModel { mutant: ShellMutant.KeepLiveOnFixedWindow })
+        .try_explore(.{ name: "mut_live_on_fixed", deadlock: false }).verdict
+    let v_draft = verify.spec<ShellModel, ShellModelState, ShellAction>(ShellModel { mutant: ShellMutant.DropDraftOnRouteSwitch })
+        .try_explore(.{ name: "mut_drop_draft", deadlock: false }).verdict
+    let v_epoch = verify.spec<ShellModel, ShellModelState, ShellAction>(ShellModel { mutant: ShellMutant.SkipCancelOnEpochSwitch })
+        .try_explore(.{ name: "mut_skip_cancel_epoch", deadlock: false }).verdict
+    let v_stale = verify.spec<ShellModel, ShellModelState, ShellAction>(ShellModel { mutant: ShellMutant.AcceptStaleEpochReply })
+        .try_explore(.{ name: "mut_accept_stale_epoch", deadlock: false }).verdict
+    let v_invalid = verify.spec<ShellModel, ShellModelState, ShellAction>(ShellModel { mutant: ShellMutant.ApplyInvalidDraft })
+        .try_explore(.{ name: "mut_apply_invalid_draft", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "keep_live_on_fixed"
+            v_live
+            op: .Some("fixed_window_live")
+            kind: .Some(verify.FailureKind.Custom("live_on_fixed"))
+        )
+        verify.breaks(
+            "drop_draft_on_route_switch"
+            v_draft
+            op: .Some("route_query_retention")
+            kind: .Some(verify.FailureKind.Custom("dropped_draft"))
+        )
+        verify.breaks(
+            "skip_cancel_on_epoch_switch"
+            v_epoch
+            op: .Some("epoch_switch")
+            kind: .Some(verify.FailureKind.Custom("unclosed_old_req"))
+        )
+        verify.breaks(
+            "accept_stale_epoch_reply"
+            v_stale
+            op: .Some("stale_reply")
+            kind: .Some(verify.FailureKind.Custom("stale_accepted"))
+        )
+        verify.breaks(
+            "apply_invalid_draft"
+            v_invalid
+            op: .Some("query_submit")
+            kind: .Some(verify.FailureKind.Custom("invalid_applied"))
+        )
+    ])
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "Route metadata and signal kind mapping" {
+    let all = Route.all()
+    assert all.len() == 5u64
+    assert Route.index(.Home) == 0u64
+    assert Route.index(.Traces) == 1u64
+    assert Route.index(.Metrics) == 2u64
+    assert Route.index(.Logs) == 3u64
+    assert Route.index(.Evals) == 4u64
+    assert Route.label(.Home) == "Home"
+    assert Route.label(.Traces) == "Traces"
+    assert Route.label(.Metrics) == "Metrics"
+    assert Route.label(.Logs) == "Logs"
+    assert Route.label(.Evals) == "Evals"
+    assert Route.signal_kind(.Home).is_none()
+    assert Route.signal_kind(.Evals).is_none()
+    assert Route.signal_kind(.Traces) == .Some(.Traces)
+    assert Route.signal_kind(.Logs) == .Some(.Logs)
+    assert Route.signal_kind(.Metrics) == .Some(.Metrics)
+}
+
+test "DurationPreset values and labels match ODV" {
+    assert DurationPreset.duration_ns(.M5) == 300_000_000_000i64
+    assert DurationPreset.duration_ns(.M15) == 900_000_000_000i64
+    assert DurationPreset.duration_ns(.M30) == 1_800_000_000_000i64
+    assert DurationPreset.duration_ns(.H1) == 3_600_000_000_000i64
+    assert DurationPreset.duration_ns(.H6) == 21_600_000_000_000i64
+    assert DurationPreset.duration_ns(.H24) == 86_400_000_000_000i64
+    assert DurationPreset.duration_ns(.D7) == 604_800_000_000_000i64
+
+    assert DurationPreset.short_label(.M5) == "5m"
+    assert DurationPreset.short_label(.M15) == "15m"
+    assert DurationPreset.short_label(.M30) == "30m"
+    assert DurationPreset.short_label(.H1) == "1h"
+    assert DurationPreset.short_label(.H6) == "6h"
+    assert DurationPreset.short_label(.H24) == "24h"
+    assert DurationPreset.short_label(.D7) == "7d"
+
+    assert DurationPreset.label(.M5) == "5 min"
+    assert DurationPreset.label(.M15) == "15 min"
+    assert DurationPreset.label(.M30) == "30 min"
+    assert DurationPreset.label(.H1) == "1 hr"
+    assert DurationPreset.label(.H6) == "6 hr"
+    assert DurationPreset.label(.H24) == "24 hr"
+    assert DurationPreset.label(.D7) == "7 days"
+}
+
+test "FrozenRange validation and overflow-free span_ns" {
+    let rej = try FrozenRange.new(20i64, 10i64)
+    assert rej is .Err(InvalidTimeRange { start_ns: 20i64, end_ns: 10i64 })
+
+    let eq = try FrozenRange.new(42i64, 42i64)
+    let .Ok(eq_r) = eq else { assert false; return }
+    assert eq_r.start_ns() == 42i64
+    assert eq_r.end_ns() == 42i64
+    assert eq_r.span_ns() == 0u64
+
+    let .Ok(full) = try FrozenRange.new(std.i64.MIN, std.i64.MAX) else { assert false; return }
+    assert full.span_ns() == std.u64.MAX
+
+    let .Ok(neg) = try FrozenRange.new(std.i64.MIN, -1i64) else { assert false; return }
+    assert neg.span_ns() == std.i64.MAX.to_u64()
+
+    let .Ok(cross) = try FrozenRange.new(-5i64, 7i64) else { assert false; return }
+    assert cross.span_ns() == 12u64
+
+    let .Ok(min_eq) = try FrozenRange.new(std.i64.MIN, std.i64.MIN) else { assert false; return }
+    assert min_eq.span_ns() == 0u64
+
+    let .Ok(max_eq) = try FrozenRange.new(std.i64.MAX, std.i64.MAX) else { assert false; return }
+    assert max_eq.span_ns() == 0u64
+}
+
+test "TimeWindow constructors, is_live, and saturating resolve_bounds_ns" {
+    assert TimeWindow.all(true).is_live()
+    assert !TimeWindow.all(false).is_live()
+    assert TimeWindow.relative(.H1, true).is_live()
+    assert !TimeWindow.relative(.H1, false).is_live()
+    assert !TimeWindow.latest(.H1).is_live()
+    let .Ok(fz) = try TimeWindow.frozen(100i64, 500i64) else { assert false; return }
+    assert !fz.is_live()
+    assert (try TimeWindow.frozen(500i64, 100i64)) is .Err(_)
+
+    assert TimeWindow.all(true).resolve_bounds_ns(1000i64, .Some(500i64)).is_none()
+
+    let .Some(rel_clamped) = TimeWindow.relative(.M5, true).resolve_bounds_ns(100i64, .None) else { assert false; return }
+    assert rel_clamped.start_ns() == 0i64
+    assert rel_clamped.end_ns() == 100i64
+
+    let .Some(rel_min) = TimeWindow.relative(.D7, true).resolve_bounds_ns(std.i64.MIN, .None) else { assert false; return }
+    assert rel_min.start_ns() == 0i64
+    assert rel_min.end_ns() == 0i64
+
+    let .Some(rel_max) = TimeWindow.relative(.H1, true).resolve_bounds_ns(std.i64.MAX, .None) else { assert false; return }
+    assert rel_max.end_ns() == std.i64.MAX
+    assert rel_max.start_ns() == std.i64.MAX - DurationPreset.duration_ns(.H1)
+
+    let .Some(lat_data) = TimeWindow.latest(.M5).resolve_bounds_ns(std.i64.MAX, .Some(500_000_000_000i64)) else { assert false; return }
+    assert lat_data.start_ns() == 200_000_000_000i64
+    assert lat_data.end_ns() == 500_000_000_000i64
+
+    let .Some(lat_fallback) = TimeWindow.latest(.M5).resolve_bounds_ns(400_000_000_000i64, .None) else { assert false; return }
+    assert lat_fallback.start_ns() == 100_000_000_000i64
+    assert lat_fallback.end_ns() == 400_000_000_000i64
+
+    let .Some(lat_neg) = TimeWindow.latest(.M5).resolve_bounds_ns(100i64, .Some(std.i64.MIN)) else { assert false; return }
+    assert lat_neg.start_ns() == 0i64
+    assert lat_neg.end_ns() == 0i64
+
+    let .Some(fz_b) = fz.resolve_bounds_ns(std.i64.MAX, .Some(0i64)) else { assert false; return }
+    assert fz_b.start_ns() == 100i64
+    assert fz_b.end_ns() == 500i64
+}
+
+test "ShellState.init and MVU command sequence invariants" {
+    let ep1 = ingest.SessionEpoch.initial()
+    let ep2 = ep1.next()
+    let cmds: Vec<ShellCmd> = []
+    let st = ShellState.init(ep1, mut cmds)
+    assert st.route() == .Home
+    assert st.window() == TimeWindow.relative(.H1, true)
+    assert st.last_preset() == .H1
+    assert st.epoch() == ep1
+    assert st.is_live()
+    assert st.live_tick_seq() == 0u64
+    assert st.in_flight_count() == 1u64
+    assert cmds.len() == 1u64
+    let .Some(r1) = st.active_req(.Home) else { assert false; return }
+    assert st.is_current_reply(.Home, r1, ep1)
+    assert !st.is_current_reply(.Home, r1, ep2)
+    assert has_fetch_cmd(cmds.view_of(), .Home, ep1, "")
+
+    // LiveTick ignored while Home fetch is active.
+    cmds.clear()
+    step(mut st, .LiveTick, mut cmds)
+    assert cmds.is_empty()
+    assert st.live_tick_seq() == 0u64
+
+    // Complete initial fetch, then LiveTick fires and increments live_tick_seq.
+    step(mut st, .FetchFinished { route: .Home, req_id: r1, epoch: ep1 }, mut cmds)
+    assert st.active_req(.Home).is_none()
+    step(mut st, .LiveTick, mut cmds)
+    assert st.live_tick_seq() == 1u64
+    let .Some(r2) = st.active_req(.Home) else { assert false; return }
+    assert r2 != r1
+    assert has_fetch_cmd(cmds.view_of(), .Home, ep1, "")
+
+    // RefreshActive cancels superseded req and issues fresh FetchRoute.
+    cmds.clear()
+    step(mut st, .RefreshActive, mut cmds)
+    let .Some(r3) = st.active_req(.Home) else { assert false; return }
+    assert has_cancel_for(cmds.view_of(), .Home, r2)
+    assert has_fetch_cmd(cmds.view_of(), .Home, ep1, "")
+
+    // Edit invalid query: draft dirty + has_errors, zero cmds, Submit keeps applied empty.
+    cmds.clear()
+    step(mut st, .EditQuery { text: INVALID_QUERY }, mut cmds)
+    assert cmds.is_empty()
+    assert st.active_query().has_errors()
+    assert st.active_query().is_dirty()
+    step(mut st, .SubmitQuery, mut cmds)
+    assert cmds.is_empty()
+    assert st.active_query().applied == ""
+
+    // Navigating away preserves Home's draft, cancels Home req, clears Home selections, fetches Traces.
+    cmds.clear()
+    step(mut st, .Navigate { route: .Traces }, mut cmds)
+    assert st.route() == .Traces
+    assert has_cancel_for(cmds.view_of(), .Home, r3)
+    assert has_clear_route(cmds.view_of(), .Home)
+    assert has_fetch_cmd(cmds.view_of(), .Traces, ep1, "")
+    assert st.query(.Home).draft == INVALID_QUERY
+    let .Some(r4) = st.active_req(.Traces) else { assert false; return }
+
+    // SetLive(false) pauses live without cancelling or refetching.
+    cmds.clear()
+    step(mut st, .SetLive { enabled: false }, mut cmds)
+    assert !st.is_live()
+    assert st.window() == TimeWindow.relative(.H1, false)
+    assert cmds.is_empty()
+
+    // SessionEpochChanged cancels in-flight Traces req, clears all selections, fetches under ep2.
+    cmds.clear()
+    step(mut st, .SessionEpochChanged { next_epoch: ep2 }, mut cmds)
+    assert st.epoch() == ep2
+    assert has_cancel_for(cmds.view_of(), .Traces, r4)
+    assert has_clear_all(cmds.view_of())
+    assert has_fetch_cmd(cmds.view_of(), .Traces, ep2, "")
+
+    // Custom tight QueryBudget is respected by ShellState.with_budget.
+    let tight = query_ast.QueryBudget { max_input_bytes: 4u64, max_tokens: 16u64, max_depth: 4u64 }
+    let bs = ShellState.with_budget(ep1, tight)
+    cmds.clear()
+    step(mut bs, .EditQuery { text: "status = ERROR" }, mut cmds)
+    assert bs.active_query().has_errors()
+    assert cmds.is_empty()
+}
+
+// ============================================================================
+// Property & Fuzz Tests
+// ============================================================================
+
+priv fn sample_i64(mut t: std.Tape) -> i64 {
+    match t.pick(8u64) {
+        0u64 => std.i64.MIN
+        1u64 => std.i64.MAX
+        2u64 => -1i64
+        3u64 => 0i64
+        4u64 => 1i64
+        5u64 => -(t.uint_span(0u64, std.i64.MAX.to_u64()).to_i64())
+        6u64 => t.uint_span(0u64, std.i64.MAX.to_u64()).to_i64()
+        _ => t.uint_span(0u64, 1_000_000_000_000u64).to_i64() - 500_000_000_000i64
+    }
+}
+
+priv fn check_random_bounds(mut t: std.Tape) -> bool {
+    let presets: [DurationPreset; 7] = [.M5, .M15, .M30, .H1, .H6, .H24, .D7]
+    let p = presets[t.pick(presets.len())]
+    let a = sample_i64(mut t)
+    let b = sample_i64(mut t)
+    let has_latest = t.bool()
+    let latest_opt: Option<i64> = if has_latest { .Some(b) } else { .None }
+
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let .Ok(r) = try FrozenRange.new(lo, hi) else { return false }
+    if r.start_ns() != lo || r.end_ns() != hi || r.start_ns() > r.end_ns() {
+        return false
+    }
+    let _ = r.span_ns()
+    if lo < hi {
+        if (try FrozenRange.new(hi, lo)) is .Ok(_) {
+            return false
+        }
+    }
+
+    let w_all = TimeWindow.all(t.bool())
+    if w_all.resolve_bounds_ns(a, latest_opt).is_some() {
+        return false
+    }
+    let w_rel = TimeWindow.relative(p, t.bool())
+    let .Some(rb) = w_rel.resolve_bounds_ns(a, latest_opt) else { return false }
+    if rb.start_ns() < 0i64 || rb.start_ns() > rb.end_ns() {
+        return false
+    }
+    let w_lat = TimeWindow.latest(p)
+    if w_lat.is_live() {
+        return false
+    }
+    let .Some(lb) = w_lat.resolve_bounds_ns(a, latest_opt) else { return false }
+    if lb.start_ns() < 0i64 || lb.start_ns() > lb.end_ns() {
+        return false
+    }
+    let .Ok(w_fz) = try TimeWindow.frozen(lo, hi) else { return false }
+    if w_fz.is_live() {
+        return false
+    }
+    let .Some(fb) = w_fz.resolve_bounds_ns(a, latest_opt) else { return false }
+    fb == r
+}
+
+priv fn check_random_mvu(mut t: std.Tape) -> bool {
+    let routes = Route.all()
+    let presets: [DurationPreset; 7] = [.M5, .M15, .M30, .H1, .H6, .H24, .D7]
+    let ep = ingest.SessionEpoch.initial()
+    let cmds: Vec<ShellCmd> = []
+    let st = ShellState.init(ep, mut cmds)
+    let stale: Vec<(Route, read_state.ReqId, ingest.SessionEpoch)> = []
+    let steps = t.uint_span(4u64, 32u64)
+
+    for _ in 0u64..steps {
+        cmds.clear()
+        let old_route = st.route()
+        let old_ep = st.epoch()
+        let old_active = st.active_req(old_route)
+        let old_seq = st.live_tick_seq()
+        let op = t.pick(11u64)
+        match op {
+            0u64 => {
+                let target = routes[t.pick(routes.len())]
+                step(mut st, .Navigate { route: target }, mut cmds)
+                if st.route() != target { return false }
+                if target != old_route && old_active is .Some(r) {
+                    if !has_cancel_for(cmds.view_of(), old_route, r) { return false }
+                    stale.push((old_route, r, old_ep))
+                }
+            }
+            1u64 => {
+                let text = match t.pick(4u64) {
+                    0u64 => ""
+                    1u64 => "status = ERROR"
+                    2u64 => "status =="
+                    _ => "duration > 100ms"
+                }
+                step(mut st, .EditQuery { text: text.clone() }, mut cmds)
+                if !cmds.is_empty() { return false }
+                if st.active_query().draft != text { return false }
+            }
+            2u64 => {
+                let was_err = st.active_query().has_errors()
+                let before_app = st.active_query().applied.clone()
+                step(mut st, .SubmitQuery, mut cmds)
+                if was_err {
+                    if !cmds.is_empty() || st.active_query().applied != before_app {
+                        return false
+                    }
+                } else {
+                    if old_active is .Some(r) {
+                        stale.push((old_route, r, old_ep))
+                    }
+                    if !has_fetch_for(cmds.view_of(), old_route) { return false }
+                }
+            }
+            3u64 => {
+                step(mut st, .ClearQuery, mut cmds)
+                if st.active_query().draft != "" || st.active_query().applied != "" {
+                    return false
+                }
+                if old_active is .Some(r) {
+                    stale.push((old_route, r, old_ep))
+                }
+                if !has_fetch_for(cmds.view_of(), old_route) { return false }
+            }
+            4u64 => {
+                let p = presets[t.pick(presets.len())]
+                let win = match t.pick(4u64) {
+                    0u64 => TimeWindow.all(t.bool())
+                    1u64 => TimeWindow.relative(p, t.bool())
+                    2u64 => TimeWindow.latest(p)
+                    _ => {
+                        let a = sample_i64(mut t)
+                        let b = sample_i64(mut t)
+                        let lo = if a <= b { a } else { b }
+                        let hi = if a <= b { b } else { a }
+                        let .Ok(fz) = try TimeWindow.frozen(lo, hi) else { return false }
+                        fz
+                    }
+                }
+                step(mut st, .SetTimeWindow { window: win }, mut cmds)
+                if st.window() != win { return false }
+                if win is .Latest { .. } || win is .Frozen { .. } {
+                    if st.is_live() { return false }
+                }
+            }
+            5u64 => {
+                let en = t.bool()
+                step(mut st, .SetLive { enabled: en }, mut cmds)
+                if st.is_live() != en { return false }
+            }
+            6u64 => {
+                let should_fire = st.is_live() && st.active_req(old_route).is_none()
+                step(mut st, .LiveTick, mut cmds)
+                if should_fire {
+                    if st.live_tick_seq() != old_seq + 1u64 || !has_fetch_for(cmds.view_of(), old_route) {
+                        return false
+                    }
+                } else if st.live_tick_seq() != old_seq || !cmds.is_empty() {
+                    return false
+                }
+            }
+            7u64 => {
+                step(mut st, .RefreshActive, mut cmds)
+                if old_active is .Some(r) {
+                    if !has_cancel_for(cmds.view_of(), old_route, r) { return false }
+                    stale.push((old_route, r, old_ep))
+                }
+                if !has_fetch_for(cmds.view_of(), old_route) { return false }
+            }
+            8u64 => {
+                if old_active is .Some(r) {
+                    step(mut st, .FetchFinished { route: old_route, req_id: r, epoch: old_ep }, mut cmds)
+                    if !cmds.is_empty() || st.active_req(old_route).is_some() { return false }
+                    stale.push((old_route, r, old_ep))
+                }
+            }
+            9u64 => {
+                if !stale.is_empty() {
+                    let (sr, sid, sep) = stale[t.pick(stale.len())]
+                    step(mut st, .FetchFinished { route: sr, req_id: sid, epoch: sep }, mut cmds)
+                    if !cmds.is_empty() || st.active_req(old_route) != old_active {
+                        return false
+                    }
+                }
+            }
+            _ => {
+                if t.bool() {
+                    let next_ep = old_ep.next()
+                    step(mut st, .SessionEpochChanged { next_epoch: next_ep }, mut cmds)
+                    if next_ep.id() > old_ep.id() {
+                        if st.epoch() != next_ep || !has_clear_all(cmds.view_of()) || !has_fetch_for(cmds.view_of(), old_route) {
+                            return false
+                        }
+                        if old_active is .Some(r) {
+                            if !has_cancel_for(cmds.view_of(), old_route, r) { return false }
+                            stale.push((old_route, r, old_ep))
+                        }
+                    }
+                } else {
+                    step(mut st, .SessionEpochChanged { next_epoch: ingest.SessionEpoch.initial() }, mut cmds)
+                    if st.epoch() != old_ep || !cmds.is_empty() {
+                        return false
+                    }
+                }
+            }
+        }
+        // Global invariant: at most one route fetch active at any point.
+        if st.in_flight_count() > 1u64 {
+            return false
+        }
+    }
+    true
+}
+
+test "property: FrozenRange and TimeWindow resolve_bounds_ns are overflow-free across i64" {
+    verify.property(.{ name: "shell_state_bounds", seed: 601u64, trials: 256u64 }) { mut t =>
+        check_random_bounds(mut t)
+    }
+}
+
+test "property: ShellState preserves live, query, epoch, and single-in-flight invariants" {
+    verify.property(.{ name: "shell_state_mvu_sequences", seed: 602u64, trials: 256u64 }) { mut t =>
+        check_random_mvu(mut t)
+    }
+}
+
+test "fuzz: ShellState adversarial MVU streams and arbitrary i64 time bounds" (_seed: u64, mut t: std.Tape) {
+    assert check_random_bounds(mut t)
+    assert check_random_mvu(mut t)
+}
