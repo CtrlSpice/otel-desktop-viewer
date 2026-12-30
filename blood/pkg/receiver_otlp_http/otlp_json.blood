@@ -21,16 +21,31 @@ pub linear struct DecodedTraces {
     pub rejected: u64
 }
 
+pub fn DecodedTraces.into_parts(move d: DecodedTraces) -> (redaction.UnredactedTraces, u64) {
+    let DecodedTraces { batch, rejected } = move d
+    (move batch, rejected)
+}
+
 /// Decoded log batch paired with the number of rejected log records for OTLP partial success.
 pub linear struct DecodedLogs {
     pub batch: redaction.UnredactedLogs
     pub rejected: u64
 }
 
+pub fn DecodedLogs.into_parts(move d: DecodedLogs) -> (redaction.UnredactedLogs, u64) {
+    let DecodedLogs { batch, rejected } = move d
+    (move batch, rejected)
+}
+
 /// Decoded metric batch paired with the number of rejected data points for OTLP partial success.
 pub linear struct DecodedMetrics {
     pub batch: redaction.UnredactedMetrics
     pub rejected: u64
+}
+
+pub fn DecodedMetrics.into_parts(move d: DecodedMetrics) -> (redaction.UnredactedMetrics, u64) {
+    let DecodedMetrics { batch, rejected } = move d
+    (move batch, rejected)
 }
 
 // --- Shared error and scalar parsing helpers ---

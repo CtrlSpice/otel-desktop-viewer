@@ -15,6 +15,7 @@ Workspace {
         "pkg/mcp_server"
         "pkg/coalescer"
         "pkg/receiver_otlp_http"
+        "pkg/receiver_otlp_grpc"
         "app/otel_blood_ingest"
     ]
     grants: [

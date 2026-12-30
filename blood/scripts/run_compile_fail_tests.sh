@@ -73,6 +73,9 @@ fi
 if [ -d "$ROOT/pkg/receiver_otlp_http" ]; then
   copy_pkg "pkg/receiver_otlp_http"
 fi
+if [ -d "$ROOT/pkg/receiver_otlp_grpc" ]; then
+  copy_pkg "pkg/receiver_otlp_grpc"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
@@ -332,6 +335,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b4.sh"
+fi
+
+# Slice gRPC compile-fail and caps:[] purity proofs for pkg/receiver_otlp_grpc.
+if [ -f "$ROOT/scripts/compile_fail_slice_grpc.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_grpc.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"
