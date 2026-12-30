@@ -82,7 +82,7 @@ fi
 
 cat > "$WS/workspace.blood" <<EOF
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: [
 $(printf "%b" "$MEMBERS")
         "probe"
