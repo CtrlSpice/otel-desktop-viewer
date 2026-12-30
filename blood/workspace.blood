@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: [
         "pkg/duckdb_sys"
         "pkg/ids"

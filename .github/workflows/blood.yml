@@ -29,8 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      BLOOD_VERSION: '0.0.23'
-      BLOOD_SHA256: '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'
+      BLOOD_VERSION: '0.0.26'
+      BLOOD_SHA256: '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6'
       BLOOD_JOBS: '2'
       CGO_ENABLED: '1'
 
