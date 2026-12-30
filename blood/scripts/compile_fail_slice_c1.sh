@@ -77,6 +77,27 @@ pub fn forge_alloc() -> read_state.ReqAlloc {
 }
 '
 
+# 68c. External callers cannot implicitly copy read_state.ReqAlloc to mint duplicate ReqIds.
+run_negative "copy_req_alloc_c1" 'use_after_move: use of moved value `a`' "$SLICE_C1_DEPS" 'namespace probe
+
+pub fn dup_alloc() -> (read_state.ReqId, read_state.ReqId) {
+    let a = read_state.ReqAlloc.new()
+    let b = a
+    (a.next(), b.next())
+}
+'
+
+# 68d. read_state.ReqAlloc does not implement std.Copy.
+run_negative "req_alloc_not_copy_c1" 'type_argument: a type not declared `@derive\(Copy\)`' "$SLICE_C1_DEPS" 'namespace probe
+
+priv fn require_copy<T: std.Copy>(_x: T) {}
+
+pub fn check_not_copy() {
+    let a = read_state.ReqAlloc.new()
+    require_copy(a)
+}
+'
+
 # 69. External callers cannot mutate Displayed<T> inner value.
 run_negative "mutate_displayed_value_c1" "sealed_field_write: value is sealed" "$SLICE_C1_DEPS" 'namespace probe
 

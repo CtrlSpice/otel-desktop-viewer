@@ -118,6 +118,59 @@ priv fn push_unicode_scalar(mut out: str, cp: u32) {
     }
 }
 
+priv fn decode_escape(src: str, at: u64, mut out: str) -> u64 {
+    let n = src.len()
+    let nb = src.byte(at)
+    if nb >= 128u8 {
+        let d = std.text.decode_char(src, at)
+        std.text.push_scalar(mut out, d.c)
+        return at + d.len
+    }
+    if nb == 'n' {
+        out.push_byte('\n')
+        return at + 1u64
+    } else if nb == 't' {
+        out.push_byte('\t')
+        return at + 1u64
+    } else if nb == 'r' {
+        out.push_byte('\r')
+        return at + 1u64
+    } else if nb == 'b' {
+        out.push_byte(0x08u8)
+        return at + 1u64
+    } else if nb == 'f' {
+        out.push_byte(0x0Cu8)
+        return at + 1u64
+    } else if nb != 'u' {
+        out.push_byte(nb)
+        return at + 1u64
+    }
+
+    let .Some(u1) = parse_u16_hex_at(src, at + 1u64) else {
+        out.push_byte('u')
+        return at + 1u64
+    }
+    let next = at + 5u64
+    if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+        // Check for a following low surrogate `\uDC00..\uDFFF`.
+        if next + 6u64 <= n && src.byte(next) == '\\' && src.byte(next + 1u64) == 'u' {
+            if parse_u16_hex_at(src, next + 2u64) is .Some(u2) && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                push_unicode_scalar(mut out, cp)
+                return next + 6u64
+            }
+        }
+        push_unicode_scalar(mut out, REPLACEMENT_CHAR)
+        return next
+    }
+    if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+        push_unicode_scalar(mut out, REPLACEMENT_CHAR)
+    } else {
+        push_unicode_scalar(mut out, u1)
+    }
+    next
+}
+
 /// Scans a single- or double-quoted string starting at `start` (where `src.byte(start)` is `"` or `'`).
 ///
 /// Returns `(decoded_text, next_byte_offset, terminated)`.
@@ -132,7 +185,7 @@ priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
         let b = src.byte(i)
         if b == quote {
             if i + 1u64 < n && src.byte(i + 1u64) == quote {
-                if quote == '"' { out.push_byte('"') } else { out.push_byte('\'') }
+                out.push_byte(quote)
                 i += 2u64
             } else {
                 i += 1u64
@@ -140,67 +193,11 @@ priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
                 break
             }
         } else if b == '\\' {
-            i += 1u64
-            if i >= n {
+            if i + 1u64 >= n {
+                i += 1u64
                 break
             }
-            let nb = src.byte(i)
-            if nb < 128u8 {
-                if nb == 'n' {
-                    out.push_byte('\n')
-                    i += 1u64
-                } else if nb == 't' {
-                    out.push_byte('\t')
-                    i += 1u64
-                } else if nb == 'r' {
-                    out.push_byte('\r')
-                    i += 1u64
-                } else if nb == 'b' {
-                    out.push_byte(0x08u8)
-                    i += 1u64
-                } else if nb == 'f' {
-                    out.push_byte(0x0Cu8)
-                    i += 1u64
-                } else if nb == 'u' {
-                    match parse_u16_hex_at(src, i + 1u64) {
-                        .Some(u1) => {
-                            i += 5u64
-                            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
-                                // Check for a following low surrogate `\uDC00..\uDFFF`.
-                                if i + 6u64 <= n && src.byte(i) == '\\' && src.byte(i + 1u64) == 'u' {
-                                    match parse_u16_hex_at(src, i + 2u64) {
-                                        .Some(u2) if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 => {
-                                            let cp = 0x10000u32
-                                                + ((u1 - 0xD800u32) << 10u32)
-                                                + (u2 - 0xDC00u32)
-                                            push_unicode_scalar(mut out, cp)
-                                            i += 6u64
-                                        }
-                                        _ => push_unicode_scalar(mut out, REPLACEMENT_CHAR)
-                                    }
-                                } else {
-                                    push_unicode_scalar(mut out, REPLACEMENT_CHAR)
-                                }
-                            } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
-                                push_unicode_scalar(mut out, REPLACEMENT_CHAR)
-                            } else {
-                                push_unicode_scalar(mut out, u1)
-                            }
-                        }
-                        .None => {
-                            out.push_byte('u')
-                            i += 1u64
-                        }
-                    }
-                } else {
-                    out.push_byte(nb)
-                    i += 1u64
-                }
-            } else {
-                let d = std.text.decode_char(src, i)
-                std.text.push_scalar(mut out, d.c)
-                i += d.len
-            }
+            i = decode_escape(src, i + 1u64, mut out)
         } else if b < 128u8 {
             out.push_byte(b)
             i += 1u64
@@ -293,15 +290,16 @@ priv fn is_finite_float_literal(s: str) -> bool {
 
 /// Scans forward from `at` to the end of a word token in `src`, keeping UTF-8 boundaries valid.
 priv fn scan_word_end(src: str, at: u64) -> u64 {
-    let n = src.len()
+    let bytes: [u8] = src
+    let n = bytes.len
     let i = at
     while i < n {
-        let wb = src.byte(i)
+        let wb = bytes[i]
         if wb < 128u8 {
             if !is_ascii_word_byte(wb) {
                 break
             }
-            if wb == ':' && i + 1u64 < n && src.byte(i + 1u64) == ':' {
+            if wb == ':' && i + 1u64 < n && bytes[i + 1u64] == ':' {
                 break
             }
             i += 1u64
@@ -316,22 +314,28 @@ priv fn scan_word_end(src: str, at: u64) -> u64 {
     i
 }
 
-/// Returns `(coeff, power_of_ten)` where `multiplier_ns = coeff * 10^power_of_ten`.
-priv fn duration_unit_factor(unit: str) -> Option<(u64, u64)> {
+@derive(Copy)
+priv struct DurationUnitFactor {
+    coeff: u64
+    p10: u64
+}
+
+/// Returns `DurationUnitFactor { coeff, p10 }` where `multiplier_ns = coeff * 10^p10`.
+priv fn duration_unit_factor(unit: str) -> Option<DurationUnitFactor> {
     if eq_kw(unit, "ns") {
-        .Some((1u64, 0u64))
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 0u64 })
     } else if eq_kw(unit, "us") {
-        .Some((1u64, 3u64))
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 3u64 })
     } else if unit == "\u{00B5}s" || unit == "\u{00B5}S" || unit == "\u{03BC}s" || unit == "\u{03BC}S" {
-        .Some((1u64, 3u64))
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 3u64 })
     } else if eq_kw(unit, "ms") {
-        .Some((1u64, 6u64))
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 6u64 })
     } else if eq_kw(unit, "s") {
-        .Some((1u64, 9u64))
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 9u64 })
     } else if eq_kw(unit, "m") || eq_kw(unit, "min") {
-        .Some((6u64, 10u64))
+        .Some(DurationUnitFactor { coeff: 6u64, p10: 10u64 })
     } else if eq_kw(unit, "h") {
-        .Some((36u64, 11u64))
+        .Some(DurationUnitFactor { coeff: 36u64, p10: 11u64 })
     } else {
         .None
     }
@@ -348,13 +352,14 @@ priv fn pow10_u64(exp: u64) -> u64 {
 /// Parses an exact duration literal with an explicit unit (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, `min`, `h`)
 /// into nanoseconds using exact integer arithmetic (rounding half-up, fitting in `i64::MAX`).
 pub fn parse_duration_nanos(raw: str) -> Option<u64> {
-    let n = raw.len()
+    let bytes: [u8] = raw
+    let n = bytes.len
     if n == 0u64 {
         return .None
     }
     let i: u64 = 0u64
     let whole_start = i
-    while i < n && is_ascii_digit(raw.byte(i)) {
+    while i < n && is_ascii_digit(bytes[i]) {
         i += 1u64
     }
     let whole_end = i
@@ -363,10 +368,10 @@ pub fn parse_duration_nanos(raw: str) -> Option<u64> {
     }
     let frac_start = i
     let frac_end = i
-    if i < n && raw.byte(i) == '.' {
+    if i < n && bytes[i] == '.' {
         i += 1u64
         frac_start = i
-        while i < n && is_ascii_digit(raw.byte(i)) {
+        while i < n && is_ascii_digit(bytes[i]) {
             i += 1u64
         }
         frac_end = i
@@ -378,15 +383,15 @@ pub fn parse_duration_nanos(raw: str) -> Option<u64> {
     if unit_start >= n {
         return .None
     }
-    let unit = raw[unit_start..n].clone()
-    let .Some((coeff, p10)) = duration_unit_factor(unit) else { return .None }
+    let unit = raw[unit_start..n]
+    let .Some(DurationUnitFactor { coeff, p10 }) = duration_unit_factor(unit) else { return .None }
     let multiplier = coeff * pow10_u64(p10)
 
     // Accumulate whole part with overflow guard against I64_MAX_U64.
     let max_whole = I64_MAX_U64 / multiplier
     let whole_val: u64 = 0u64
     for k in whole_start..whole_end {
-        let d = (raw.byte(k) - '0').to_u64()
+        let d = (bytes[k] - '0').to_u64()
         if whole_val > (max_whole - d) / 10u64 {
             return .None
         }
@@ -399,7 +404,7 @@ pub fn parse_duration_nanos(raw: str) -> Option<u64> {
     let head_len = if frac_len < p10 { frac_len } else { p10 }
     let head: u64 = 0u64
     for k in 0u64..p10 {
-        let d = if k < head_len { (raw.byte(frac_start + k) - '0').to_u64() } else { 0u64 }
+        let d = if k < head_len { (bytes[frac_start + k] - '0').to_u64() } else { 0u64 }
         head = head * 10u64 + d
     }
     let head_ns = head * coeff
@@ -415,7 +420,7 @@ pub fn parse_duration_nanos(raw: str) -> Option<u64> {
         let step: u64 = tail_len
         while step > 0u64 {
             step -= 1u64
-            let d = (raw.byte(tail_start + step) - '0').to_u64()
+            let d = (bytes[tail_start + step] - '0').to_u64()
             let prod = d * coeff + carry
             let res_digit = prod % 10u64
             carry = prod / 10u64

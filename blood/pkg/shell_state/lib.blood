@@ -178,6 +178,29 @@ pub fn TimeWindow.is_live(w: TimeWindow) -> bool {
     }
 }
 
+/// Pure transition for toggling live tailing on `w`, promoting `Latest` and `Frozen`
+/// back to a live `Relative` window (preserving `Latest`'s preset or falling back to `last_preset`).
+pub fn TimeWindow.with_live(
+    w: TimeWindow
+    enabled: bool
+    last_preset: DurationPreset
+) -> TimeWindow {
+    if enabled {
+        match w {
+            .All { .. } => .All { live: true }
+            .Relative { preset, .. } | .Latest { preset } => .Relative { preset, live: true }
+            .Frozen { .. } => .Relative { preset: last_preset, live: true }
+        }
+    } else {
+        match w {
+            .All { .. } => .All { live: false }
+            .Relative { preset, .. } => .Relative { preset, live: false }
+            .Latest { preset } => .Latest { preset }
+            .Frozen { range } => .Frozen { range }
+        }
+    }
+}
+
 /// Resolves `w` to concrete clamped nanosecond bounds anchored at `now_ns` or `latest_data_ns`.
 pub fn TimeWindow.resolve_bounds_ns(
     w: TimeWindow
@@ -249,64 +272,51 @@ priv fn RouteQueries.get_view(q: RouteQueries, route: Route) -> view QuerySlot {
     }
 }
 
-priv fn RouteQueries.set_draft(mut q: RouteQueries, route: Route, text: str, move parsed: query_ast.ParseResult) {
-    match route {
-        .Home => {
-            q.home.draft = text.clone()
-            q.home.draft_parsed = move parsed
+priv enum QueryOp {
+    SetDraft { text: str, parsed: query_ast.ParseResult }
+    CommitDraft
+    Clear
+}
+
+priv fn QuerySlot.apply(mut slot: QuerySlot, move op: QueryOp) {
+    match move op {
+        .SetDraft { text, parsed } => {
+            slot.draft = move text
+            slot.draft_parsed = move parsed
         }
-        .Traces => {
-            q.traces.draft = text.clone()
-            q.traces.draft_parsed = move parsed
+        .CommitDraft => {
+            slot.applied = slot.draft.clone()
+            slot.applied_parsed = slot.draft_parsed.clone()
         }
-        .Metrics => {
-            q.metrics.draft = text.clone()
-            q.metrics.draft_parsed = move parsed
-        }
-        .Logs => {
-            q.logs.draft = text.clone()
-            q.logs.draft_parsed = move parsed
-        }
-        .Evals => {
-            q.evals.draft = text.clone()
-            q.evals.draft_parsed = move parsed
-        }
+        .Clear => slot = QuerySlot.empty()
     }
+}
+
+priv fn RouteQueries.apply(mut q: RouteQueries, route: Route, move op: QueryOp) {
+    match route {
+        .Home => q.home.apply(move op)
+        .Traces => q.traces.apply(move op)
+        .Metrics => q.metrics.apply(move op)
+        .Logs => q.logs.apply(move op)
+        .Evals => q.evals.apply(move op)
+    }
+}
+
+priv fn RouteQueries.set_draft(
+    mut q: RouteQueries
+    route: Route
+    move text: str
+    move parsed: query_ast.ParseResult
+) {
+    q.apply(route, .SetDraft { text: move text, parsed: move parsed })
 }
 
 priv fn RouteQueries.commit_draft(mut q: RouteQueries, route: Route) {
-    match route {
-        .Home => {
-            q.home.applied = q.home.draft.clone()
-            q.home.applied_parsed = q.home.draft_parsed.clone()
-        }
-        .Traces => {
-            q.traces.applied = q.traces.draft.clone()
-            q.traces.applied_parsed = q.traces.draft_parsed.clone()
-        }
-        .Metrics => {
-            q.metrics.applied = q.metrics.draft.clone()
-            q.metrics.applied_parsed = q.metrics.draft_parsed.clone()
-        }
-        .Logs => {
-            q.logs.applied = q.logs.draft.clone()
-            q.logs.applied_parsed = q.logs.draft_parsed.clone()
-        }
-        .Evals => {
-            q.evals.applied = q.evals.draft.clone()
-            q.evals.applied_parsed = q.evals.draft_parsed.clone()
-        }
-    }
+    q.apply(route, .CommitDraft)
 }
 
 priv fn RouteQueries.clear(mut q: RouteQueries, route: Route) {
-    match route {
-        .Home => q.home = QuerySlot.empty()
-        .Traces => q.traces = QuerySlot.empty()
-        .Metrics => q.metrics = QuerySlot.empty()
-        .Logs => q.logs = QuerySlot.empty()
-        .Evals => q.evals = QuerySlot.empty()
-    }
+    q.apply(route, .Clear)
 }
 
 /// Pure shell navigation, query, time-window, and epoch-fenced refresh coordinator.
@@ -453,7 +463,7 @@ pub fn step(mut state: ShellState, move msg: ShellMsg, mut cmds: Vec<ShellCmd>) 
         }
         .EditQuery { text } => {
             let parsed = query_ast.parse_with_budget(text, state.query_budget)
-            state.queries.set_draft(state.route, text, move parsed)
+            state.queries.set_draft(state.route, move text, move parsed)
         }
         .SubmitQuery => {
             if !state.queries.get_view(state.route).draft_parsed.is_ok() {
@@ -478,24 +488,11 @@ pub fn step(mut state: ShellState, move msg: ShellMsg, mut cmds: Vec<ShellCmd>) 
             begin_route_fetch(mut state, state.route, mut cmds)
         }
         .SetLive { enabled } => {
-            if enabled {
-                let next = match state.window {
-                    .All { .. } => TimeWindow.All { live: true }
-                    .Relative { preset, .. } => TimeWindow.Relative { preset, live: true }
-                    .Latest { preset } => TimeWindow.Relative { preset, live: true }
-                    .Frozen { .. } => TimeWindow.Relative { preset: state.last_preset, live: true }
-                }
-                if next != state.window {
-                    state.window = next
-                    begin_route_fetch(mut state, state.route, mut cmds)
-                }
+            let next = state.window.with_live(enabled, state.last_preset)
+            if enabled && next != state.window {
+                state.window = next
+                begin_route_fetch(mut state, state.route, mut cmds)
             } else {
-                let next = match state.window {
-                    .All { .. } => TimeWindow.All { live: false }
-                    .Relative { preset, .. } => TimeWindow.Relative { preset, live: false }
-                    .Latest { preset } => TimeWindow.Latest { preset }
-                    .Frozen { range } => TimeWindow.Frozen { range }
-                }
                 state.window = next
             }
         }

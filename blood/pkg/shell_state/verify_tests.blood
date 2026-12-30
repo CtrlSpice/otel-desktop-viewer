@@ -20,14 +20,6 @@ priv const WIN_FROZEN_H1: u8 = 3u8
 priv const WIN_FROZEN_M15: u8 = 4u8
 priv const WIN_REL_M15_LIVE: u8 = 5u8
 
-priv fn route_from_u8(r: u8) -> Route {
-    match r {
-        0u8 => .Home
-        1u8 => .Traces
-        _ => .Logs
-    }
-}
-
 priv fn route_to_u8(r: Route) -> u8 {
     match r {
         .Home => 0u8
@@ -36,16 +28,6 @@ priv fn route_to_u8(r: Route) -> u8 {
         .Metrics => 3u8
         .Evals => 4u8
     }
-}
-
-priv fn epoch_from_u8(target: u8) -> ingest.SessionEpoch {
-    let e = ingest.SessionEpoch.initial()
-    let cur: u8 = 1u8
-    while cur < target {
-        e = e.next()
-        cur += 1u8
-    }
-    e
 }
 
 priv fn win_is_live(win: u8) -> bool {
@@ -1071,6 +1053,57 @@ test "TimeWindow constructors, is_live, and saturating resolve_bounds_ns" {
     let .Some(fz_b) = fz.resolve_bounds_ns(std.i64.MAX, .Some(0i64)) else { assert false; return }
     assert fz_b.start_ns() == 100i64
     assert fz_b.end_ns() == 500i64
+
+    // Pure TimeWindow.with_live transitions across all variants.
+    assert TimeWindow.all(false).with_live(true, .M15) == TimeWindow.all(true)
+    assert TimeWindow.all(true).with_live(false, .M15) == TimeWindow.all(false)
+    assert TimeWindow.relative(.H6, false).with_live(true, .M15) == TimeWindow.relative(.H6, true)
+    assert TimeWindow.relative(.H6, true).with_live(false, .M15) == TimeWindow.relative(.H6, false)
+    assert TimeWindow.latest(.M30).with_live(true, .H1) == TimeWindow.relative(.M30, true)
+    assert TimeWindow.latest(.M30).with_live(false, .H1) == TimeWindow.latest(.M30)
+    assert fz.with_live(true, .M15) == TimeWindow.relative(.M15, true)
+    assert fz.with_live(false, .M15) == fz
+}
+
+// ============================================================================
+// Zero-Allocation @budget Wrappers
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_frozen_range_new(start_ns: i64, end_ns: i64) -> FrozenRange fails { InvalidTimeRange } {
+    FrozenRange.new(start_ns, end_ns)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_frozen_range_span_ns(r: FrozenRange) -> u64 {
+    r.span_ns()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_resolve_bounds_ns(w: TimeWindow, now_ns: i64, latest_data_ns: Option<i64>) -> Option<FrozenRange> {
+    w.resolve_bounds_ns(now_ns, latest_data_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_window_with_live(w: TimeWindow, enabled: bool, last_preset: DurationPreset) -> TimeWindow {
+    w.with_live(enabled, last_preset)
+}
+
+test "zero-alloc @budget guards on FrozenRange and TimeWindow scalar helpers" {
+    let .Ok(full) = try zero_alloc_frozen_range_new(std.i64.MIN, std.i64.MAX) else { assert false; return }
+    assert zero_alloc_frozen_range_span_ns(full) == std.u64.MAX
+    assert (try zero_alloc_frozen_range_new(20i64, 10i64)) is .Err(_)
+
+    assert zero_alloc_resolve_bounds_ns(TimeWindow.all(true), 100i64, .None).is_none()
+    let .Some(rel) = zero_alloc_resolve_bounds_ns(TimeWindow.relative(.M5, true), 500_000_000_000i64, .None) else { assert false; return }
+    assert rel.start_ns() == 200_000_000_000i64 && rel.end_ns() == 500_000_000_000i64
+    let .Some(lat) = zero_alloc_resolve_bounds_ns(TimeWindow.latest(.M5), std.i64.MAX, .Some(500_000_000_000i64)) else { assert false; return }
+    assert lat.start_ns() == 200_000_000_000i64 && lat.end_ns() == 500_000_000_000i64
+    let .Some(fz_res) = zero_alloc_resolve_bounds_ns(.Frozen { range: full }, 0i64, .None) else { assert false; return }
+    assert fz_res == full
+
+    assert zero_alloc_window_with_live(.Frozen { range: full }, true, .H6) == TimeWindow.relative(.H6, true)
+    assert zero_alloc_window_with_live(TimeWindow.relative(.H6, true), false, .H1) == TimeWindow.relative(.H6, false)
 }
 
 test "ShellState.init and MVU command sequence invariants" {

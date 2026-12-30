@@ -43,12 +43,14 @@ priv enum ReadMutant {
     ClobberDisplayedOnRefreshErr
     LeakDisplayedOnEpochChange
     WipeOnEpochRegression
+    StrandedStaleRefresh
 }
 
 @derive(Copy, Eq, Hash)
 priv enum ReadAction {
     BeginLoad
     BeginRefresh
+    BeginRefreshStale
     ApplyOkActive
     ApplyErrActive
     ApplyOkStale
@@ -104,6 +106,7 @@ impl verify.Named<ReadAction> for ReadModel {
         match a {
             .BeginLoad => "begin_load"
             .BeginRefresh => "begin_refresh"
+            .BeginRefreshStale => "begin_refresh_stale"
             .ApplyOkActive => "apply_ok_active"
             .ApplyErrActive => "apply_err_active"
             .ApplyOkStale => "apply_ok_stale"
@@ -124,6 +127,9 @@ impl verify.Model<ReadModelState, ReadAction> for ReadModel {
         if s.next_req <= MODEL_MAX_REQS {
             out.push(.BeginLoad)
             out.push(.BeginRefresh)
+        }
+        if s.slot_kind == 2u8 {
+            out.push(.BeginRefreshStale)
         }
         if s.active_req > 0u8 {
             out.push(.ApplyOkActive)
@@ -206,6 +212,29 @@ impl verify.Model<ReadModelState, ReadAction> for ReadModel {
                         bad_refresh_clobber: s.bad_refresh_clobber
                     })
                 }
+            }
+            .BeginRefreshStale => {
+                if s.slot_kind != 2u8 {
+                    return .None
+                }
+                if m.mutant is .StrandedStaleRefresh {
+                    return .Some(ReadModelState {
+                        active_epoch: s.active_epoch
+                        next_req: s.next_req
+                        slot_kind: s.slot_kind
+                        slot_epoch: s.slot_epoch
+                        shown_req: s.shown_req
+                        shown_val: s.shown_val
+                        active_req: s.shown_req
+                        has_err: false
+                        stale_req: s.stale_req
+                        stale_epoch: s.stale_epoch
+                        stale_accepted: s.stale_accepted
+                        bad_epoch_regression: s.bad_epoch_regression
+                        bad_refresh_clobber: s.bad_refresh_clobber
+                    })
+                }
+                .Some(s)
             }
             .ApplyOkActive => {
                 if s.active_req == 0u8 {
@@ -582,6 +611,17 @@ impl verify.Sut<ReadModelState, ReadAction> for ReadSut {
                 let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
                 sut.slot = prev_slot.begin_refresh(req, sut.epoch)
             }
+            .BeginRefreshStale => {
+                let .Some(shown) = sut.slot.displayed() else { fail verify.Refused {} }
+                let eq_req = shown.req_id()
+                let prev_slot = std.mem.replace(mut sut.slot, Read.idle<u64>())
+                let after_eq = prev_slot.begin_refresh(eq_req, sut.epoch)
+                if sut.stale_req is .Some(st_req) && st_req <= eq_req {
+                    sut.slot = after_eq.begin_refresh(st_req, sut.epoch)
+                } else {
+                    sut.slot = move after_eq
+                }
+            }
             .ApplyOkActive => {
                 let .Some(req) = sut.slot.active_req() else { fail verify.Refused {} }
                 let val = encode_val(req.as_u64().to_u8(), sut.epoch.id().to_u8())
@@ -736,7 +776,7 @@ test "verify: Read, RefreshGroup, and SlotMap exhaustive model exploration and c
     sp.conform(space, mut sut, .{ name: "read_state_conform" })
 }
 
-test "verify: mutation gate catches 5 injected read_state bugs" {
+test "verify: mutation gate catches 6 injected read_state bugs" {
     let v_req = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.AcceptStaleReq })
         .try_explore(.{ name: "mut_accept_stale_req", deadlock: false }).verdict
     let v_ep = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.AcceptStaleEpoch })
@@ -747,6 +787,8 @@ test "verify: mutation gate catches 5 injected read_state bugs" {
         .try_explore(.{ name: "mut_leak_epoch", deadlock: false }).verdict
     let v_reg = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.WipeOnEpochRegression })
         .try_explore(.{ name: "mut_wipe_regression", deadlock: false }).verdict
+    let v_strand = verify.spec<ReadModel, ReadModelState, ReadAction>(ReadModel { mutant: ReadMutant.StrandedStaleRefresh })
+        .try_explore(.{ name: "mut_stranded_stale_refresh", deadlock: false }).verdict
 
     verify.assert_all_break([
         verify.breaks(
@@ -778,6 +820,12 @@ test "verify: mutation gate catches 5 injected read_state bugs" {
             v_reg
             op: .Some("epoch_regression")
             kind: .Some(verify.FailureKind.Custom("regression_wiped"))
+        )
+        verify.breaks(
+            "stranded_stale_refresh"
+            v_strand
+            op: .Some("monotonic_req")
+            kind: .Some(verify.FailureKind.Custom("non_monotonic_refresh"))
         )
     ])
 }
@@ -880,36 +928,57 @@ test "Read rejects non-monotonic refresh req, mismatched epoch, and cross-epoch 
     let r1 = alloc.next()
     let r2 = alloc.next()
     let r3 = alloc.next()
+    let r4 = alloc.next()
 
-    // Direct apply_ok and apply_err with non-monotonic req_id <= shown.req_id must be rejected.
+    // Load r2, then record a refresh error from a valid refresh r3 so prev_err is populated.
     let (loaded, ok1) = Read.idle<u64>().begin_load(r2, e1).apply_ok(r2, e1, e1, 200u64)
     assert ok1
-    let (refreshed_bad, ok_bad) = loaded.begin_refresh(r1, e1).apply_ok(r1, e1, e1, 100u64)
-    assert !ok_bad
-    let .Some(d) = refreshed_bad.displayed() else {
-        assert false
-        return
-    }
-    assert d.value() == 200u64
-    assert d.req_id() == r2
+    let (with_err, err_recorded) = loaded.begin_refresh(r3, e1).apply_err(r3, e1, e1, ReadError.transport("offline"))
+    assert err_recorded
+    assert with_err.last_error() == .Some(ReadError.transport("offline"))
 
-    let (refreshed_err_lt, err_bad_lt) = refreshed_bad.begin_refresh(r1, e1).apply_err(r1, e1, e1, ReadError.query("old"))
-    assert !err_bad_lt
-    assert refreshed_err_lt.last_error().is_none()
-    assert refreshed_err_lt.active_req() == .Some(r1)
-    let (refreshed_err_eq, err_bad_eq) = refreshed_err_lt.begin_refresh(r2, e1).apply_err(r2, e1, e1, ReadError.query("dup"))
-    assert !err_bad_eq
-    assert refreshed_err_eq.last_error().is_none()
-    assert refreshed_err_eq.active_req() == .Some(r2)
-    let .Some(d_after_err) = refreshed_err_eq.displayed() else {
+    // Direct begin_refresh with req < shown.req_id or req == shown.req_id must be a no-op:
+    // never strands the slot refreshing and preserves prev_err and shown untouched.
+    let after_lt = with_err.begin_refresh(r1, e1)
+    assert !after_lt.is_refreshing()
+    assert !after_lt.is_in_flight()
+    assert after_lt.active_req().is_none()
+    assert after_lt.last_error() == .Some(ReadError.transport("offline"))
+    let (after_lt_ok, ok_bad) = after_lt.apply_ok(r1, e1, e1, 100u64)
+    assert !ok_bad
+    let .Some(d_lt) = after_lt_ok.displayed() else {
         assert false
         return
     }
-    assert d_after_err.value() == 200u64
-    assert d_after_err.req_id() == r2
+    assert d_lt.value() == 200u64
+    assert d_lt.req_id() == r2
+
+    let after_eq = after_lt_ok.begin_refresh(r2, e1)
+    assert !after_eq.is_refreshing()
+    assert after_eq.active_req().is_none()
+    assert after_eq.last_error() == .Some(ReadError.transport("offline"))
+    let (after_eq_err, err_bad) = after_eq.apply_err(r2, e1, e1, ReadError.query("dup"))
+    assert !err_bad
+    assert after_eq_err.last_error() == .Some(ReadError.transport("offline"))
+    assert after_eq_err.active_req().is_none()
+
+    // While a valid refresh r4 > shown.req_id is in flight, a stale begin_refresh must not clobber r4.
+    let in_flight_r4 = after_eq_err.begin_refresh(r4, e1)
+    assert in_flight_r4.active_req() == .Some(r4)
+    assert in_flight_r4.last_error().is_none()
+    let still_r4 = in_flight_r4.begin_refresh(r1, e1).begin_refresh(r2, e1)
+    assert still_r4.active_req() == .Some(r4)
+    let (upgraded, ok_r4) = still_r4.apply_ok(r4, e1, e1, 400u64)
+    assert ok_r4
+    let .Some(d_r4) = upgraded.displayed() else {
+        assert false
+        return
+    }
+    assert d_r4.value() == 400u64
+    assert d_r4.req_id() == r4
 
     // begin_refresh across epoch drops old displayed value immediately and enters Loading.
-    let cross = refreshed_err_eq.begin_refresh(r3, e2)
+    let cross = upgraded.begin_refresh(r3, e2)
     assert !cross.has_displayed()
     assert cross.is_in_flight()
     assert cross.active_req() == .Some(r3)
@@ -931,6 +1000,54 @@ test "Read rejects non-monotonic refresh req, mismatched epoch, and cross-epoch 
     assert kept_failed.last_error().is_some()
     assert kept_failed.on_epoch_change(e2).is_idle()
     assert Read.idle<u64>().begin_load(r3, e1).cancel().is_idle()
+}
+
+// ============================================================================
+// Zero-Allocation @budget Wrappers
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_req_next(mut a: ReqAlloc) -> ReqId {
+    a.next()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_displayed_value(d: Displayed<u64>) -> u64 {
+    d.value()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_displayed_epoch(d: Displayed<u64>) -> ingest.SessionEpoch {
+    d.epoch()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_displayed_req_id(d: Displayed<u64>) -> ReqId {
+    d.req_id()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_displayed_provenance(d: Displayed<u64>) -> (ingest.SessionEpoch, ReqId) {
+    d.provenance()
+}
+
+test "zero-alloc @budget guards on ReqAlloc.next and Displayed accessors" {
+    let ep = ingest.SessionEpoch.initial()
+    let alloc = ReqAlloc.new()
+    let r1 = zero_alloc_req_next(mut alloc)
+    let r2 = zero_alloc_req_next(mut alloc)
+    assert r1.as_u64() == 1u64 && r2.as_u64() == 2u64
+
+    let (slot, ok) = Read.idle<u64>().begin_load(r2, ep).apply_ok(r2, ep, ep, 42u64)
+    assert ok
+    let .Some(d) = slot.displayed() else {
+        assert false
+        return
+    }
+    assert zero_alloc_displayed_value(d) == 42u64
+    assert zero_alloc_displayed_epoch(d) == ep
+    assert zero_alloc_displayed_req_id(d) == r2
+    assert zero_alloc_displayed_provenance(d) == (ep, r2)
 }
 
 @derive(Copy, Eq, Hash, Show)

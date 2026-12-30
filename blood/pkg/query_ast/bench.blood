@@ -1,0 +1,105 @@
+namespace query_ast
+
+pub fn bench_query_parse_simple(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "statusCode = Error AND duration > 250ms LIMIT 50"
+        "http.method = GET AND service.name = \"checkout-api\""
+        "severityNumber >= 17 OR body CONTAINS \"timeout\" LIMIT 100"
+        "duration BETWEEN 100ms AND 2s AND statusCode != Ok"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs[std.u64.black_box(iter & 3u64)]
+        let res = parse(s)
+        acc = acc.wrapping_add(res.diagnostics.len())
+        if res.limit is .Some(n) {
+            acc = acc.wrapping_add(n)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_parse_complex(mut b: std.perf.Bencher) -> u64 {
+    let query = "WHERE (span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration BETWEEN 50ms AND 2s) OR (statusCode NOT IN (Ok, Unset) AND EXISTS(span.attributes[\"error.type\"]) AND body NOT CONTAINS \"healthcheck\") LIMIT 100"
+    let acc: u64 = 0u64
+    while b.step() {
+        let res = parse(query)
+        acc = acc.wrapping_add(res.diagnostics.len())
+        if res.limit is .Some(n) {
+            acc = acc.wrapping_add(n)
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_completion_logical(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "(statusCode = Error AND duration > 250ms "
+        "span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration > 250ms A"
+        "(span.attributes[\"k\"]::VARCHAR = \"v\" OR body CONTAINS \"err\" "
+        "statusCode = Error AND body NOT LIKE \"health%\" "
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs[std.u64.black_box(iter & 3u64)]
+        let ctx = completion_context(s, s.len())
+        acc = acc.wrapping_add(ctx.replace_span.end)
+        acc = acc.wrapping_add(ctx.unclosed_parens)
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_completion_limit(mut b: std.perf.Bencher) -> u64 {
+    let query = "span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration > 250ms LIMIT 2"
+    let acc: u64 = 0u64
+    while b.step() {
+        let ctx = completion_context(query, query.len())
+        acc = acc.wrapping_add(ctx.replace_span.end)
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_completion_value(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "statusCode NOT IN (Ok, E"
+        "span.attributes[\"http.method\"]::VARCHAR = \"PO"
+        "duration BETWEEN 100ms AND 2"
+        "body NOT CONTAINS \"time"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs[std.u64.black_box(iter & 3u64)]
+        let ctx = completion_context(s, s.len())
+        acc = acc.wrapping_add(ctx.replace_span.end)
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_duration_parse(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "42ns"
+        "500\u{00B5}s"
+        "250ms"
+        "1.5s"
+        "2.25min"
+        "1.5h"
+        "0.000000000009h"
+        "100unknownunit"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs[std.u64.black_box(iter & 7u64)]
+        if parse_duration_nanos(s) is .Some(ns) {
+            acc = acc.wrapping_add(ns)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}

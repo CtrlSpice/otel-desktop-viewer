@@ -12,7 +12,8 @@ pub fn ReqId.as_u64(r: ReqId) -> u64 {
 
 /// Strictly monotonic allocator for `ReqId` values starting at `1`.
 /// Traps before reaching `std.u64.MAX` so issued IDs can never wrap or duplicate.
-@derive(Copy, Eq, Show)
+/// Intentionally not `Copy` so callers cannot duplicate an allocator and mint colliding `ReqId` values.
+@derive(Eq, Show)
 pub struct ReqAlloc {
     priv next: u64
 }
@@ -168,12 +169,18 @@ pub fn Read.begin_load<T>(move _r: Read<T>, req: ReqId, epoch: ingest.SessionEpo
 /// Starts a refresh for `(req, epoch)`.
 ///
 /// Pins the current `Displayed<T>` and clears any prior refresh error when already `Ready`
-/// in the same epoch; otherwise starts a fresh `Loading` state.
+/// in the same epoch and `req > shown.req_id`. Same-epoch refreshes with `req <= shown.req_id`
+/// are ignored so a direct `Read<T>` slot can never be stranded refreshing forever and any
+/// prior refresh error stays intact. Cross-epoch or non-`Ready` refreshes start a fresh `Loading`.
 pub fn Read.begin_refresh<T>(move r: Read<T>, req: ReqId, epoch: ingest.SessionEpoch) -> Read<T> {
     match move r {
-        .Ready { shown, refresh: _, err: _ } => {
+        .Ready { shown, refresh, err } => {
             if shown.epoch == epoch {
-                .Ready { shown: move shown, refresh: .Some(req), err: .None }
+                if req > shown.req_id {
+                    .Ready { shown: move shown, refresh: .Some(req), err: .None }
+                } else {
+                    .Ready { shown: move shown, refresh, err: move err }
+                }
             } else {
                 .Loading { req, epoch }
             }
@@ -447,18 +454,43 @@ pub fn SlotMap.active_req<K: std.Eq + std.Hash, T>(m: SlotMap<K, T>, key: K) -> 
     }
 }
 
-/// Starts a fresh load on `key` and returns `(new_req, superseded_old_req)`.
-pub fn SlotMap.begin_load<K: std.Eq + std.Hash + std.Copy, T>(
+/// Swaps an existing slot out of `m.slots` with `Read.idle()` without removing the key,
+/// preserving deterministic key insertion order. Returns `.None` when `key` is absent.
+priv fn SlotMap.take_existing<K: std.Eq + std.Hash + std.Copy, T>(
     mut m: SlotMap<K, T>
     key: K
+) -> Option<Read<T>> {
+    if !m.slots.contains(key) {
+        return .None
+    }
+    // Swap via `replace` instead of `remove` + `insert` to preserve deterministic key insertion order.
+    m.slots.replace(key.clone(), Read.idle<T>())
+}
+
+priv fn SlotMap.begin_slot<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+    refresh: bool
 ) -> (ReqId, Option<ReqId>) {
     let req = m.alloc.next()
     // Swap via `replace` instead of `remove` + `insert` to preserve deterministic key insertion order.
     let prev = m.slots.replace(key.clone(), Read.idle<T>()).unwrap_or(Read.idle<T>())
     let superseded = prev.active_req()
-    let next = prev.begin_load(req, m.epoch)
+    let next = if refresh {
+        prev.begin_refresh(req, m.epoch)
+    } else {
+        prev.begin_load(req, m.epoch)
+    }
     let _ = m.slots.replace(key.clone(), move next)
     (req, superseded)
+}
+
+/// Starts a fresh load on `key` and returns `(new_req, superseded_old_req)`.
+pub fn SlotMap.begin_load<K: std.Eq + std.Hash + std.Copy, T>(
+    mut m: SlotMap<K, T>
+    key: K
+) -> (ReqId, Option<ReqId>) {
+    m.begin_slot(key, false)
 }
 
 /// Starts a refresh on `key` and returns `(new_req, superseded_old_req)`.
@@ -466,12 +498,7 @@ pub fn SlotMap.begin_refresh<K: std.Eq + std.Hash + std.Copy, T>(
     mut m: SlotMap<K, T>
     key: K
 ) -> (ReqId, Option<ReqId>) {
-    let req = m.alloc.next()
-    let prev = m.slots.replace(key.clone(), Read.idle<T>()).unwrap_or(Read.idle<T>())
-    let superseded = prev.active_req()
-    let next = prev.begin_refresh(req, m.epoch)
-    let _ = m.slots.replace(key.clone(), move next)
-    (req, superseded)
+    m.begin_slot(key, true)
 }
 
 /// Applies a successful result to `key` if `(req, epoch)` matches the active request and epoch.
@@ -482,13 +509,10 @@ pub fn SlotMap.apply_ok<K: std.Eq + std.Hash + std.Copy, T>(
     epoch: ingest.SessionEpoch
     move value: T
 ) -> bool {
-    if epoch != m.epoch || !m.slots.contains(key) {
+    if epoch != m.epoch {
         return false
     }
-    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
-        .Some(existing) => existing
-        .None => return false
-    }
+    let .Some(prev) = m.take_existing(key) else { return false }
     let (next, accepted) = prev.apply_ok(req, epoch, m.epoch, move value)
     let _ = m.slots.replace(key.clone(), move next)
     accepted
@@ -502,13 +526,10 @@ pub fn SlotMap.apply_err<K: std.Eq + std.Hash + std.Copy, T>(
     epoch: ingest.SessionEpoch
     move err: ReadError
 ) -> bool {
-    if epoch != m.epoch || !m.slots.contains(key) {
+    if epoch != m.epoch {
         return false
     }
-    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
-        .Some(existing) => existing
-        .None => return false
-    }
+    let .Some(prev) = m.take_existing(key) else { return false }
     let (next, accepted) = prev.apply_err(req, epoch, m.epoch, move err)
     let _ = m.slots.replace(key.clone(), move next)
     accepted
@@ -519,16 +540,9 @@ pub fn SlotMap.cancel<K: std.Eq + std.Hash + std.Copy, T>(
     mut m: SlotMap<K, T>
     key: K
 ) -> Option<ReqId> {
-    if !m.slots.contains(key) {
-        return .None
-    }
-    let prev = match m.slots.replace(key.clone(), Read.idle<T>()) {
-        .Some(existing) => existing
-        .None => return .None
-    }
+    let .Some(prev) = m.take_existing(key) else { return .None }
     let cancelled = prev.active_req()
-    let next = prev.cancel()
-    let _ = m.slots.replace(key.clone(), move next)
+    let _ = m.slots.replace(key.clone(), prev.cancel())
     cancelled
 }
 

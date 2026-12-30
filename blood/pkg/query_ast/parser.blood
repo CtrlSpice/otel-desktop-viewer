@@ -1,54 +1,53 @@
 namespace query_ast
 
 priv struct Parser {
-    tokens: Vec<Token>
+    tokens: [Token]
     end_idx: u64
+    virtual_rparens: u64
     pos: u64
     max_depth: u64
+    depth_exceeded: bool
     diags: Vec<ParseDiag>
 }
 
 priv fn Parser.cur_kind(p: Parser) -> TokenKind {
-    if p.pos >= p.end_idx {
-        .Eof
-    } else {
+    if p.pos < p.end_idx {
         p.tokens[p.pos].kind
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        .RParen
+    } else {
+        .Eof
     }
 }
 
 priv fn Parser.cur_span(p: Parser) -> ByteSpan {
-    if p.pos >= p.end_idx {
-        if p.end_idx > 0u64 && p.end_idx <= p.tokens.len() {
-            ByteSpan.empty_at(p.tokens[p.end_idx - 1u64].span.end)
-        } else {
-            ByteSpan.empty_at(0u64)
-        }
-    } else {
+    if p.pos < p.end_idx {
         p.tokens[p.pos].span
+    } else if p.end_idx > 0u64 && p.end_idx <= p.tokens.len {
+        ByteSpan.empty_at(p.tokens[p.end_idx - 1u64].span.end)
+    } else {
+        ByteSpan.empty_at(0u64)
     }
 }
 
-priv fn Parser.cur_text(p: Parser) -> str {
-    if p.pos >= p.end_idx {
-        ""
+priv fn Parser.cur_text(p: Parser) -> view str {
+    if p.pos < p.end_idx {
+        p.tokens[p.pos].text
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        ")"
     } else {
-        p.tokens[p.pos].text.clone()
+        ""
     }
 }
 
 priv fn Parser.peek_kind(p: Parser, offset: u64) -> TokenKind {
-    if p.pos + offset >= p.end_idx {
+    let idx = p.pos + offset
+    if idx < p.end_idx {
+        p.tokens[idx].kind
+    } else if idx < p.end_idx + p.virtual_rparens {
+        .RParen
+    } else {
         .Eof
-    } else {
-        p.tokens[p.pos + offset].kind
-    }
-}
-
-priv fn Parser.peek_text(p: Parser, offset: u64) -> str {
-    if p.pos + offset >= p.end_idx {
-        ""
-    } else {
-        p.tokens[p.pos + offset].text.clone()
     }
 }
 
@@ -56,23 +55,40 @@ priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
     p.cur_kind() == .Word && eq_kw(p.cur_text(), kw)
 }
 
-priv fn Parser.peek_kw(p: Parser, offset: u64, kw: str) -> bool {
-    p.peek_kind(offset) == .Word && eq_kw(p.peek_text(offset), kw)
+priv fn Parser.bump(mut p: Parser) {
+    if p.pos < p.end_idx + p.virtual_rparens {
+        p.pos += 1u64
+    }
+}
+
+priv fn Parser.bump_span(mut p: Parser) -> ByteSpan {
+    let sp = p.cur_span()
+    p.bump()
+    sp
 }
 
 priv fn Parser.advance(mut p: Parser) -> Token {
-    if p.pos >= p.end_idx {
-        let sp = p.cur_span()
-        Token { kind: .Eof, span: sp, text: "" }
-    } else {
+    if p.pos < p.end_idx {
         let idx = p.pos
         p.pos += 1u64
         p.tokens[idx].clone()
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        let sp = p.cur_span()
+        p.pos += 1u64
+        Token { kind: .RParen, span: sp, text: ")" }
+    } else {
+        let sp = p.cur_span()
+        Token { kind: .Eof, span: sp, text: "" }
     }
 }
 
 priv fn Parser.emit(mut p: Parser, kind: DiagKind, span: ByteSpan, message: str) {
     p.diags.push(ParseDiag { kind, span, message: message.clone() })
+}
+
+priv fn Parser.emit_max_depth(mut p: Parser) {
+    p.depth_exceeded = true
+    p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
 }
 
 priv fn is_reserved_non_field_keyword(word: str) -> bool {
@@ -86,6 +102,91 @@ priv fn is_reserved_non_field_keyword(word: str) -> bool {
         || eq_kw(word, "IS")
         || eq_kw(word, "BETWEEN")
         || eq_kw(word, "WHERE")
+        || eq_kw(word, "LIMIT")
+}
+
+priv fn is_non_not_clause_boundary(tok: Token) -> bool {
+    match tok.kind {
+        .LParen => true
+        .Word => eq_kw(tok.text, "AND") || eq_kw(tok.text, "OR") || eq_kw(tok.text, "WHERE")
+        _ => false
+    }
+}
+
+/// True when `tokens[idx]` starts a new condition: `(`, `AND`, `OR`, `WHERE`, or a unary `NOT`
+/// at clause start (not a compound operator `field NOT ...` or stray `expr NOT`).
+priv fn is_clause_boundary_at(tokens: [Token], idx: u64) -> bool {
+    if is_non_not_clause_boundary(tokens[idx]) {
+        return true
+    }
+    if tokens[idx].kind != .Word || !eq_kw(tokens[idx].text, "NOT") {
+        return false
+    }
+    let cur = idx
+    while cur > 0u64 && tokens[cur - 1u64].kind == .Word && eq_kw(tokens[cur - 1u64].text, "NOT") {
+        cur -= 1u64
+    }
+    cur == 0u64 || is_non_not_clause_boundary(tokens[cur - 1u64])
+}
+
+/// Parses a `FieldRef` ending at token index `end_excl` (walking backward across optional `::TYPE`
+/// and `[...]` segments), or returns `.None` if no valid field ref ends there.
+priv fn field_ref_ending_at(tokens: [Token], end_excl: u64) -> Option<(FieldRef, u64)> {
+    if end_excl == 0u64 {
+        return .None
+    }
+    let i = end_excl
+    let has_type = false
+    if i >= 2u64 && tokens[i - 1u64].kind == .Word && tokens[i - 2u64].kind == .TypeSep {
+        has_type = true
+        i -= 2u64
+    }
+    if i > 0u64 && tokens[i - 1u64].kind == .RBracket {
+        while i >= 3u64 && tokens[i - 1u64].kind == .RBracket && tokens[i - 3u64].kind == .LBracket {
+            let seg_k = tokens[i - 2u64].kind
+            if seg_k != .QuotedString && seg_k != .Word {
+                return .None
+            }
+            i -= 3u64
+        }
+        if i == 0u64 || tokens[i - 1u64].kind != .Word {
+            return .None
+        }
+        let start_idx = i - 1u64
+        let root_tok = tokens[start_idx]
+        if is_reserved_non_field_keyword(root_tok.text) || eq_kw(root_tok.text, "EXISTS") {
+            return .None
+        }
+        let segs: Vec<PathSegment> = []
+        let j = start_idx + 1u64
+        while j + 2u64 < end_excl && tokens[j].kind == .LBracket && tokens[j + 2u64].kind == .RBracket {
+            let st = tokens[j + 1u64]
+            if st.kind == .QuotedString {
+                segs.push(.Key(st.text.clone()))
+            } else if st.kind == .Word && is_all_digits(st.text) {
+                let parsed: Option<u64> = try std.num.parse_u64(st.text)
+                if parsed is .Some(idx) {
+                    segs.push(.Index(idx))
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+            j += 3u64
+        }
+        let ty: Option<str> = if has_type { .Some(tokens[end_excl - 1u64].text.clone()) } else { .None }
+        let span = ByteSpan.join(root_tok.span, tokens[end_excl - 1u64].span)
+        .Some((FieldRef.Attribute { root: root_tok.text.clone(), segments: move segs, type_annotation: move ty, span }, start_idx))
+    } else if !has_type && tokens[i - 1u64].kind == .Word {
+        let tok = tokens[i - 1u64]
+        if is_reserved_non_field_keyword(tok.text) || eq_kw(tok.text, "EXISTS") {
+            return .None
+        }
+        .Some((FieldRef.Simple { name: tok.text.clone(), span: tok.span }, i - 1u64))
+    } else {
+        .None
+    }
 }
 
 priv fn is_structured_keyword(word: str) -> bool {
@@ -158,7 +259,7 @@ priv fn has_structured_tokens(tokens: [Token], end_idx: u64, has_lex_diags: bool
                         return true
                     }
                     if field_ref_ending_at(tokens, i) is .Some((_, f_start)) {
-                        if f_start == 0u64 || is_clause_boundary_token(tokens[f_start - 1u64]) {
+                        if f_start == 0u64 || is_clause_boundary_at(tokens, f_start - 1u64) {
                             return true
                         }
                     }
@@ -280,8 +381,7 @@ priv fn Parser.parse_field_ref(mut p: Parser) -> Option<FieldRef> {
     let ok = true
 
     while p.cur_kind() == .LBracket {
-        let lb = p.advance()
-        end_span = ByteSpan.join(end_span, lb.span)
+        end_span = ByteSpan.join(end_span, p.bump_span())
         let seg_opt: Option<PathSegment> = match p.cur_kind() {
             .QuotedString => {
                 let q = p.advance()
@@ -317,8 +417,7 @@ priv fn Parser.parse_field_ref(mut p: Parser) -> Option<FieldRef> {
             segments.push(move seg)
         }
         if p.cur_kind() == .RBracket {
-            let rb = p.advance()
-            end_span = ByteSpan.join(end_span, rb.span)
+            end_span = ByteSpan.join(end_span, p.bump_span())
         } else {
             p.emit(.ExpectedClosingBracket, p.cur_span(), "Expected closing \"]\" in attribute path")
             ok = false
@@ -327,8 +426,7 @@ priv fn Parser.parse_field_ref(mut p: Parser) -> Option<FieldRef> {
     }
 
     let type_annotation: Option<str> = if p.cur_kind() == .TypeSep {
-        let sep = p.advance()
-        end_span = ByteSpan.join(end_span, sep.span)
+        end_span = ByteSpan.join(end_span, p.bump_span())
         if p.cur_kind() == .Word {
             let ty = p.advance()
             end_span = ByteSpan.join(end_span, ty.span)
@@ -378,30 +476,30 @@ priv fn Parser.parse_word_value(move tok: Token) -> Value {
 }
 
 priv fn Parser.parse_list(mut p: Parser, depth: u64) -> Option<Value> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+    if depth > p.max_depth {
+        p.emit_max_depth()
         return .None
     }
-    let open = p.advance()
+    let open_span = p.bump_span()
     let items: Vec<Value> = []
 
     if p.cur_kind() == .RParen {
-        let close = p.advance()
-        return .Some(.List { items: move items, span: ByteSpan.join(open.span, close.span) })
+        let close_span = p.bump_span()
+        return .Some(.List { items: move items, span: ByteSpan.join(open_span, close_span) })
     }
 
-    let end_span = open.span
+    let end_span = open_span
     loop {
         if p.cur_kind() == .LParen {
             let nested_start = p.cur_span()
             let inner_depth: u64 = 0u64
             let last_span = nested_start
             while p.cur_kind() != .Eof {
-                let tk = p.advance()
-                last_span = tk.span
-                if tk.kind == .LParen {
+                let kind = p.cur_kind()
+                last_span = p.bump_span()
+                if kind == .LParen {
                     inner_depth += 1u64
-                } else if tk.kind == .RParen {
+                } else if kind == .RParen {
                     if inner_depth > 0u64 {
                         inner_depth -= 1u64
                     }
@@ -416,7 +514,7 @@ priv fn Parser.parse_list(mut p: Parser, depth: u64) -> Option<Value> {
             p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" for list")
             return .None
         } else {
-            let .Some(item) = p.parse_value(depth + 1u64) else {
+            let .Some(item) = p.parse_value(depth) else {
                 return .None
             }
             if item is .Null {
@@ -427,17 +525,15 @@ priv fn Parser.parse_list(mut p: Parser, depth: u64) -> Option<Value> {
         }
 
         if p.cur_kind() == .Comma {
-            let comma = p.advance()
-            end_span = ByteSpan.join(end_span, comma.span)
+            let comma_span = p.bump_span()
+            end_span = ByteSpan.join(end_span, comma_span)
             if p.cur_kind() == .RParen {
-                p.emit(.ExpectedValue, comma.span, "Expected list item after \",\"")
-                let close = p.advance()
-                end_span = ByteSpan.join(end_span, close.span)
+                p.emit(.ExpectedValue, comma_span, "Expected list item after \",\"")
+                end_span = ByteSpan.join(end_span, p.bump_span())
                 break
             }
         } else if p.cur_kind() == .RParen {
-            let close = p.advance()
-            end_span = ByteSpan.join(end_span, close.span)
+            end_span = ByteSpan.join(end_span, p.bump_span())
             break
         } else if p.cur_kind() == .Eof {
             p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" for list")
@@ -453,8 +549,8 @@ priv fn Parser.parse_list(mut p: Parser, depth: u64) -> Option<Value> {
 }
 
 priv fn Parser.parse_value(mut p: Parser, depth: u64) -> Option<Value> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+    if depth > p.max_depth {
+        p.emit_max_depth()
         return .None
     }
     match p.cur_kind() {
@@ -466,14 +562,16 @@ priv fn Parser.parse_value(mut p: Parser, depth: u64) -> Option<Value> {
         .Word => {
             let w = p.cur_text()
             if eq_kw(w, "AND") || eq_kw(w, "OR") {
-                p.emit(.ExpectedValue, p.cur_span(), "Expected value before \"${w}\"")
+                let msg = "Expected value before \"${w}\""
+                let sp = p.cur_span()
+                p.emit(.ExpectedValue, sp, msg)
                 return .None
             }
             let tok = p.advance()
             .Some(Parser.parse_word_value(move tok))
         }
         .Invalid => {
-            let _ = p.advance()
+            p.bump()
             .None
         }
         _ => {
@@ -485,68 +583,68 @@ priv fn Parser.parse_value(mut p: Parser, depth: u64) -> Option<Value> {
 
 priv fn Parser.parse_compare_op(mut p: Parser) -> Option<CompareOp> {
     match p.cur_kind() {
-        .OpEq => { let _ = p.advance(); .Some(.Eq) }
-        .OpNeq => { let _ = p.advance(); .Some(.Neq) }
-        .OpGt => { let _ = p.advance(); .Some(.Gt) }
-        .OpLt => { let _ = p.advance(); .Some(.Lt) }
-        .OpGte => { let _ = p.advance(); .Some(.Gte) }
-        .OpLte => { let _ = p.advance(); .Some(.Lte) }
+        .OpEq => { p.bump(); .Some(.Eq) }
+        .OpNeq => { p.bump(); .Some(.Neq) }
+        .OpGt => { p.bump(); .Some(.Gt) }
+        .OpLt => { p.bump(); .Some(.Lt) }
+        .OpGte => { p.bump(); .Some(.Gte) }
+        .OpLte => { p.bump(); .Some(.Lte) }
         .Word => {
             let w = p.cur_text()
             if eq_kw(w, "CONTAINS") {
-                let _ = p.advance()
+                p.bump()
                 .Some(.Contains)
             } else if eq_kw(w, "LIKE") {
-                let _ = p.advance()
+                p.bump()
                 .Some(.Like)
             } else if eq_kw(w, "REGEXP") {
-                let _ = p.advance()
+                p.bump()
                 .Some(.Regexp)
             } else if eq_kw(w, "IN") {
-                let _ = p.advance()
+                p.bump()
                 .Some(.In)
             } else if eq_kw(w, "NOT") {
-                let not_tok = p.advance()
+                let not_span = p.bump_span()
                 if p.is_kw("CONTAINS") {
-                    let _ = p.advance()
+                    p.bump()
                     .Some(.NotContains)
                 } else if p.is_kw("IN") {
-                    let _ = p.advance()
+                    p.bump()
                     .Some(.NotIn)
                 } else if p.is_kw("LIKE") {
-                    let _ = p.advance()
+                    p.bump()
                     .Some(.NotLike)
                 } else if p.is_kw("REGEXP") {
-                    let _ = p.advance()
+                    p.bump()
                     .Some(.NotRegexp)
                 } else {
                     p.emit(
                         .UnexpectedToken
-                        ByteSpan.join(not_tok.span, p.cur_span())
+                        ByteSpan.join(not_span, p.cur_span())
                         "Expected CONTAINS, IN, LIKE, or REGEXP after NOT"
                     )
                     .None
                 }
             } else if eq_kw(w, "IS") {
-                let is_tok = p.advance()
+                let is_span = p.bump_span()
                 if p.is_kw("NOT") {
-                    let not_tok = p.advance()
+                    let not_span = p.bump_span()
                     if p.is_kw("NULL") {
-                        let _ = p.advance()
+                        p.bump()
                         .Some(.IsNotNull)
                     } else {
                         p.emit(
                             .InvalidNullOperator
-                            ByteSpan.join(is_tok.span, not_tok.span)
+                            ByteSpan.join(is_span, not_span)
                             "IS NOT requires NULL"
                         )
                         .None
                     }
                 } else if p.is_kw("NULL") {
-                    let _ = p.advance()
+                    p.bump()
                     .Some(.IsNull)
                 } else {
-                    p.emit(.InvalidNullOperator, is_tok.span, "IS requires NULL or NOT NULL")
+                    p.emit(.InvalidNullOperator, is_span, "IS requires NULL or NOT NULL")
                     .None
                 }
             } else {
@@ -570,29 +668,33 @@ priv fn Parser.parse_compare_op(mut p: Parser) -> Option<CompareOp> {
 }
 
 priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+    if depth > p.max_depth {
+        p.emit_max_depth()
         return .None
     }
     match p.cur_kind() {
         .LParen => {
-            let _ = p.advance()
+            if depth >= p.max_depth {
+                p.emit_max_depth()
+                return .None
+            }
+            p.bump()
             if p.cur_kind() == .RParen {
-                let close = p.advance()
-                p.emit(.EmptyGroup, close.span, "Empty parenthesized group")
+                let close_span = p.bump_span()
+                p.emit(.EmptyGroup, close_span, "Empty parenthesized group")
                 return .None
             }
             let inner_opt = p.parse_or(depth + 1u64)
             if p.cur_kind() == .RParen {
-                let _ = p.advance()
-            } else {
+                p.bump()
+            } else if !p.depth_exceeded {
                 p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\"")
             }
             inner_opt
         }
         .Word if p.is_kw("search") && p.peek_kind(1u64) == .LParen => {
-            let kw = p.advance()
-            let _ = p.advance()
+            let kw_span = p.bump_span()
+            p.bump()
             if p.cur_kind() != .QuotedString {
                 p.emit(.ExpectedValue, p.cur_span(), "Global text uses search(\"text\")")
                 return .None
@@ -600,39 +702,37 @@ priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
             let q = p.advance()
             let end_span = q.span
             if p.cur_kind() == .RParen {
-                let rp = p.advance()
-                end_span = ByteSpan.join(end_span, rp.span)
+                end_span = ByteSpan.join(end_span, p.bump_span())
             } else {
                 p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" after search(\"text\")")
             }
-            .Some(.TextSearch { text: q.text, span: ByteSpan.join(kw.span, end_span) })
+            .Some(.TextSearch { text: q.text, span: ByteSpan.join(kw_span, end_span) })
         }
         .Word if p.is_kw("EXISTS") && p.peek_kind(1u64) == .LParen => {
-            let kw = p.advance()
-            let _ = p.advance()
+            let kw_span = p.bump_span()
+            p.bump()
             let .Some(field) = p.parse_field_ref() else { return .None }
             let end_span = field.span()
             if p.cur_kind() == .RParen {
-                let rp = p.advance()
-                end_span = ByteSpan.join(end_span, rp.span)
+                end_span = ByteSpan.join(end_span, p.bump_span())
             } else {
                 p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" after EXISTS(field)")
             }
-            .Some(.Exists { field: move field, span: ByteSpan.join(kw.span, end_span) })
+            .Some(.Exists { field: move field, span: ByteSpan.join(kw_span, end_span) })
         }
         .Word => {
             let .Some(field) = p.parse_field_ref() else { return .None }
             let field_span = field.span()
 
             if p.is_kw("EXISTS") {
-                let ex = p.advance()
-                return .Some(.Exists { field: move field, span: ByteSpan.join(field_span, ex.span) })
+                let ex_span = p.bump_span()
+                return .Some(.Exists { field: move field, span: ByteSpan.join(field_span, ex_span) })
             }
 
             if p.is_kw("BETWEEN") {
-                let bt = p.advance()
-                let .Some(lower) = p.parse_value(depth + 1u64) else {
-                    p.emit(.InvalidBetween, bt.span, "BETWEEN requires lower AND upper bounds")
+                let bt_span = p.bump_span()
+                let .Some(lower) = p.parse_value(depth) else {
+                    p.emit(.InvalidBetween, bt_span, "BETWEEN requires lower AND upper bounds")
                     return .None
                 }
                 if lower is .Null || lower is .List {
@@ -642,9 +742,9 @@ priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
                     p.emit(.InvalidBetween, p.cur_span(), "BETWEEN requires AND between lower and upper bounds")
                     return .None
                 }
-                let _ = p.advance()
-                let .Some(upper) = p.parse_value(depth + 1u64) else {
-                    p.emit(.InvalidBetween, bt.span, "BETWEEN requires lower AND upper bounds")
+                p.bump()
+                let .Some(upper) = p.parse_value(depth) else {
+                    p.emit(.InvalidBetween, bt_span, "BETWEEN requires lower AND upper bounds")
                     return .None
                 }
                 if upper is .Null || upper is .List {
@@ -665,7 +765,7 @@ priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
                 })
             }
 
-            let .Some(val) = p.parse_value(depth + 1u64) else { return .None }
+            let .Some(val) = p.parse_value(depth) else { return .None }
             let val_span = val.span()
             if op == .In || op == .NotIn {
                 match val {
@@ -696,7 +796,7 @@ priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
             .None
         }
         .Invalid => {
-            let _ = p.advance()
+            p.bump()
             .None
         }
         _ => {
@@ -708,33 +808,33 @@ priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
 }
 
 priv fn Parser.parse_not(mut p: Parser, depth: u64) -> Option<QueryExpr> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+    if depth > p.max_depth {
+        p.emit_max_depth()
         return .None
     }
     if p.is_kw("NOT") {
-        let not_tok = p.advance()
+        if depth >= p.max_depth {
+            p.emit_max_depth()
+            return .None
+        }
+        let not_span = p.bump_span()
         let .Some(inner) = p.parse_not(depth + 1u64) else { return .None }
-        let span = ByteSpan.join(not_tok.span, inner.span())
+        let span = ByteSpan.join(not_span, inner.span())
         .Some(.Not { inner: std.Box.new(move inner), span })
     } else {
-        p.parse_primary(depth + 1u64)
+        p.parse_primary(depth)
     }
 }
 
 priv fn Parser.parse_and(mut p: Parser, depth: u64) -> Option<QueryExpr> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
-        return .None
-    }
-    let .Some(first) = p.parse_not(depth + 1u64) else { return .None }
+    let .Some(first) = p.parse_not(depth) else { return .None }
     if !p.is_kw("AND") {
         return .Some(move first)
     }
     let terms: Vec<QueryExpr> = [move first]
     while p.is_kw("AND") {
-        let _ = p.advance()
-        let .Some(next) = p.parse_not(depth + 1u64) else { break }
+        p.bump()
+        let .Some(next) = p.parse_not(depth) else { break }
         terms.push(move next)
     }
     if terms.len() == 1u64 {
@@ -746,18 +846,18 @@ priv fn Parser.parse_and(mut p: Parser, depth: u64) -> Option<QueryExpr> {
 }
 
 priv fn Parser.parse_or(mut p: Parser, depth: u64) -> Option<QueryExpr> {
-    if depth >= p.max_depth {
-        p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+    if depth > p.max_depth {
+        p.emit_max_depth()
         return .None
     }
-    let .Some(first) = p.parse_and(depth + 1u64) else { return .None }
+    let .Some(first) = p.parse_and(depth) else { return .None }
     if !p.is_kw("OR") {
         return .Some(move first)
     }
     let terms: Vec<QueryExpr> = [move first]
     while p.is_kw("OR") {
-        let _ = p.advance()
-        let .Some(next) = p.parse_and(depth + 1u64) else { break }
+        p.bump()
+        let .Some(next) = p.parse_and(depth) else { break }
         terms.push(move next)
     }
     if terms.len() == 1u64 {
@@ -766,6 +866,98 @@ priv fn Parser.parse_or(mut p: Parser, depth: u64) -> Option<QueryExpr> {
         let span = ByteSpan.join(terms[0u64].span(), terms[terms.len() - 1u64].span())
         .Some(.Or { terms: move terms, span })
     }
+}
+
+/// Parses an already-tokenized slice `[0..non_eof_len)` with optional trailing virtual `)` tokens
+/// (used by completion to test balanced prefixes without re-lexing).
+priv fn parse_tokens(
+    src: str
+    tokens: [Token]
+    non_eof_len: u64
+    move diags: Vec<ParseDiag>
+    budget: QueryBudget
+    virtual_rparens: u64
+) -> ParseResult {
+    if non_eof_len == 0u64 {
+        return ParseResult { expr: .None, limit: .None, diagnostics: move diags }
+    }
+
+    let has_lex_diags = !diags.is_empty()
+    let limit_indices = find_limit_indices(tokens, non_eof_len, has_lex_diags)
+    let pred_end = if !limit_indices.is_empty() { limit_indices[0u64] } else { non_eof_len }
+
+    let limit: Option<u64> = if limit_indices.len() > 1u64 {
+        let dup_idx = limit_indices[1u64]
+        let dup_end = if dup_idx + 1u64 < non_eof_len {
+            tokens[dup_idx + 1u64].span.end
+        } else {
+            tokens[dup_idx].span.end
+        }
+        diags.push(ParseDiag {
+            kind: .DuplicateLimit
+            span: ByteSpan.new(tokens[dup_idx].span.start, dup_end)
+            message: "Only one LIMIT modifier is allowed"
+        })
+        parse_limit_clause(tokens, dup_idx, limit_indices[0u64], mut diags)
+    } else if limit_indices.len() == 1u64 {
+        parse_limit_clause(tokens, non_eof_len, limit_indices[0u64], mut diags)
+    } else {
+        .None
+    }
+
+    if pred_end == 0u64 {
+        return ParseResult { expr: .None, limit, diagnostics: move diags }
+    }
+
+    let structured = has_structured_tokens(tokens, pred_end, has_lex_diags)
+    if !structured {
+        let s = tokens[0u64].span.start
+        let e = tokens[pred_end - 1u64].span.end
+        let text = src[s..e].clone()
+        return ParseResult {
+            expr: .Some(.TextSearch { text, span: ByteSpan.new(s, e) })
+            limit
+            diagnostics: move diags
+        }
+    }
+
+    let p = Parser {
+        tokens
+        end_idx: pred_end
+        virtual_rparens
+        pos: 0u64
+        max_depth: budget.max_depth
+        depth_exceeded: false
+        diags: move diags
+    }
+
+    if p.is_kw("WHERE") {
+        let where_span = p.bump_span()
+        if p.pos >= p.end_idx {
+            p.emit(.IncompleteExpression, where_span, "Incomplete expression after WHERE")
+            return ParseResult { expr: .None, limit, diagnostics: move p.diags }
+        }
+    }
+
+    let expr_opt = p.parse_or(0u64)
+    if p.pos < p.end_idx + p.virtual_rparens {
+        let has_depth_or_lex = p.depth_exceeded
+        if !has_depth_or_lex {
+            for d in p.diags {
+                if d.kind == .MaxDepthExceeded || d.kind == .TooManyTokens || d.kind == .UnterminatedString {
+                    has_depth_or_lex = true
+                }
+            }
+        }
+        if !has_depth_or_lex {
+            let sp = p.cur_span()
+            let txt = p.cur_text()
+            let msg = "Unexpected \"${txt}\". Values containing spaces must be quoted"
+            p.emit(.UnexpectedToken, sp, msg)
+        }
+    }
+
+    ParseResult { expr: move expr_opt, limit, diagnostics: move p.diags }
 }
 
 /// Parses a search query string using `QueryBudget.default()`.
@@ -784,88 +976,11 @@ pub fn parse_with_budget(src: str, budget: QueryBudget) -> ParseResult {
         }
     }
 
-    let has_lex_diags = !diags.is_empty()
     let non_eof_len = if !tokens.is_empty() && tokens[tokens.len() - 1u64].kind == .Eof {
         tokens.len() - 1u64
     } else {
         tokens.len()
     }
 
-    if non_eof_len == 0u64 {
-        return ParseResult { expr: .None, limit: .None, diagnostics: move diags }
-    }
-
-    let limit_indices = find_limit_indices(tokens.view_of(), non_eof_len, has_lex_diags)
-    let pred_end = if !limit_indices.is_empty() { limit_indices[0u64] } else { non_eof_len }
-
-    let limit: Option<u64> = if limit_indices.len() > 1u64 {
-        let dup_idx = limit_indices[1u64]
-        let dup_end = if dup_idx + 1u64 < non_eof_len {
-            tokens[dup_idx + 1u64].span.end
-        } else {
-            tokens[dup_idx].span.end
-        }
-        diags.push(ParseDiag {
-            kind: .DuplicateLimit
-            span: ByteSpan.new(tokens[dup_idx].span.start, dup_end)
-            message: "Only one LIMIT modifier is allowed"
-        })
-        parse_limit_clause(tokens.view_of(), dup_idx, limit_indices[0u64], mut diags)
-    } else if limit_indices.len() == 1u64 {
-        parse_limit_clause(tokens.view_of(), non_eof_len, limit_indices[0u64], mut diags)
-    } else {
-        .None
-    }
-
-    if pred_end == 0u64 {
-        return ParseResult { expr: .None, limit, diagnostics: move diags }
-    }
-
-    let structured = has_structured_tokens(tokens.view_of(), pred_end, has_lex_diags)
-    if !structured {
-        let s = tokens[0u64].span.start
-        let e = tokens[pred_end - 1u64].span.end
-        let text = src[s..e].clone()
-        return ParseResult {
-            expr: .Some(.TextSearch { text, span: ByteSpan.new(s, e) })
-            limit
-            diagnostics: move diags
-        }
-    }
-
-    let p = Parser {
-        tokens: move tokens
-        end_idx: pred_end
-        pos: 0u64
-        max_depth: budget.max_depth
-        diags: move diags
-    }
-
-    if p.is_kw("WHERE") {
-        let where_tok = p.advance()
-        if p.pos >= p.end_idx {
-            p.emit(.IncompleteExpression, where_tok.span, "Incomplete expression after WHERE")
-            return ParseResult { expr: .None, limit, diagnostics: move p.diags }
-        }
-    }
-
-    let expr_opt = p.parse_or(0u64)
-    if p.pos < p.end_idx {
-        let tok = p.tokens[p.pos]
-        let has_depth_or_lex = false
-        for d in p.diags {
-            if d.kind == .MaxDepthExceeded || d.kind == .TooManyTokens || d.kind == .UnterminatedString {
-                has_depth_or_lex = true
-            }
-        }
-        if !has_depth_or_lex {
-            p.emit(
-                .UnexpectedToken
-                tok.span
-                "Unexpected \"${tok.text}\". Values containing spaces must be quoted"
-            )
-        }
-    }
-
-    ParseResult { expr: move expr_opt, limit, diagnostics: move p.diags }
+    parse_tokens(src, tokens.view_of(), non_eof_len, move diags, budget, 0u64)
 }

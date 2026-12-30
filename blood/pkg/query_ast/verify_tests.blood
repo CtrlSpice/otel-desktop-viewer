@@ -189,6 +189,13 @@ test "parser empty, free text, WHERE, and LIMIT behavior" {
         _ => assert false
     }
 
+    // LIMIT is consistently rejected as a reserved field name at top level, inside parens, and in EXISTS/attributes.
+    assert has_diag(parse("limit = 5"), .InvalidLimit)
+    assert has_diag(parse("limit[\"k\"] = 1"), .InvalidLimit)
+    assert has_diag(parse("(limit = 5)"), .UnexpectedToken)
+    assert has_diag(parse("(limit[\"k\"] = 1)"), .UnexpectedToken)
+    assert has_diag(parse("EXISTS(limit)"), .UnexpectedToken)
+
     for bad_lim in ["http.method = GET LIMIT", "http.method = GET LIMIT 0", "http.method = GET LIMIT -1", "http.method = GET LIMIT 1.5", "http.method = GET LIMIT 18446744073709551616", "LIMIT abc"] {
         let br = parse(bad_lim)
         assert has_diag(br, .InvalidLimit)
@@ -359,25 +366,53 @@ test "parser values, attributes, and structural diagnostics" {
     assert has_diag(parse("statusCode IN (\"a,b\", \"c\""), .ExpectedClosingParen)
 }
 
-test "parser enforces max_depth on deep parens, NOT chains, and nested lists" {
-    let deep_parens = std.text.with_capacity(200u64)
-    for _ in 0u64..80u64 { deep_parens.push_byte('(') }
-    deep_parens.push("a = 1")
-    for _ in 0u64..80u64 { deep_parens.push_byte(')') }
-    let rp = parse(deep_parens)
-    assert has_diag(rp, .MaxDepthExceeded)
-    assert assert_all_spans_ok(deep_parens, rp)
+priv fn repeat_parens(depth: u64, inner: str) -> str {
+    let out = std.text.with_capacity(depth * 2u64 + inner.len())
+    for _ in 0u64..depth { out.push_byte('(') }
+    out.push(inner)
+    for _ in 0u64..depth { out.push_byte(')') }
+    out
+}
 
-    let deep_not = std.text.with_capacity(400u64)
-    for _ in 0u64..80u64 { deep_not.push("NOT ") }
-    deep_not.push("a = 1")
-    let rn = parse(deep_not)
-    assert has_diag(rn, .MaxDepthExceeded)
-    assert assert_all_spans_ok(deep_not, rn)
+priv fn repeat_nots(depth: u64, inner: str) -> str {
+    let out = std.text.with_capacity(depth * 4u64 + inner.len())
+    for _ in 0u64..depth { out.push("NOT ") }
+    out.push(inner)
+    out
+}
 
-    let small_budget = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 8u64 }
-    let rl = parse_with_budget("((((((((a = 1))))))))", small_budget)
-    assert has_diag(rl, .MaxDepthExceeded)
+test "parser enforces exact max_depth on parens, NOT chains, and lists" {
+    // Linear precedence levels do not consume depth: max_depth = 1 parses flat, 1-paren, 1-NOT, and flat IN lists.
+    let d1 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 1u64 }
+    assert parse_with_budget("a = 1", d1).is_ok()
+    assert parse_with_budget("a = 1 AND b = 2 OR c = 3", d1).is_ok()
+    assert parse_with_budget("(a = 1)", d1).is_ok()
+    assert parse_with_budget("NOT a = 1", d1).is_ok()
+    assert parse_with_budget("a IN (1, 2, 3)", d1).is_ok()
+    assert has_diag(parse_with_budget("((a = 1))", d1), .MaxDepthExceeded)
+    assert has_diag(parse_with_budget("NOT NOT a = 1", d1), .MaxDepthExceeded)
+    assert has_diag(parse_with_budget("(a IN (1, 2))", d1), .MaxDepthExceeded)
+
+    let d2 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 2u64 }
+    assert parse_with_budget("(a IN (1, 2))", d2).is_ok()
+
+    // Exact boundary at small custom budget (8 succeeds, 9 fails).
+    let d8 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 8u64 }
+    assert parse_with_budget(repeat_parens(8u64, "a = 1"), d8).is_ok()
+    assert has_diag(parse_with_budget(repeat_parens(9u64, "a = 1"), d8), .MaxDepthExceeded)
+
+    // Default max_depth = 64 supports exactly 64 nested parens and 64 chained NOTs, rejecting 65.
+    assert parse(repeat_parens(64u64, "a = 1")).is_ok()
+    let rp65 = repeat_parens(65u64, "a = 1")
+    let res_p65 = parse(rp65)
+    assert has_diag(res_p65, .MaxDepthExceeded)
+    assert assert_all_spans_ok(rp65, res_p65)
+
+    assert parse(repeat_nots(64u64, "a = 1")).is_ok()
+    let rn65 = repeat_nots(65u64, "a = 1")
+    let res_n65 = parse(rn65)
+    assert has_diag(res_n65, .MaxDepthExceeded)
+    assert assert_all_spans_ok(rn65, res_n65)
 }
 
 test "format_request canonicalizes optional predicate and limit" {
@@ -487,7 +522,32 @@ test "completion_context covers every CompletionKind and edge case" {
     let l5 = completion_context(l5_src, l5_src.len())
     assert l5.kind == .LogicalOnly && l5.unclosed_parens == 1u64
 
-    // Type annotation & LIMIT value.
+    // Keyword operators without trailing space stay in Operator completion; trailing space enters Value.
+    let in_no_ws = completion_context("status IN", 9u64)
+    assert in_no_ws.kind == .Operator && in_no_ws.prefix == "IN" && in_no_ws.replace_span == ByteSpan.new(7u64, 9u64)
+    let not_in_no_ws = completion_context("status NOT IN", 13u64)
+    assert not_in_no_ws.kind == .Operator && not_in_no_ws.prefix == "IN" && not_in_no_ws.replace_span == ByteSpan.new(11u64, 13u64)
+    let in_ws = completion_context("status IN ", 10u64)
+    assert in_ws.kind == .Value && in_ws.operator == .Some(.In)
+    let not_in_ws = completion_context("status NOT IN ", 14u64)
+    assert not_in_ws.kind == .Value && not_in_ws.operator == .Some(.NotIn)
+    let contains_no_ws = completion_context("body CONTAINS", 13u64)
+    assert contains_no_ws.kind == .Operator && contains_no_ws.prefix == "CONTAINS"
+    let like_no_ws = completion_context("body LIKE", 9u64)
+    assert like_no_ws.kind == .Operator && like_no_ws.prefix == "LIKE"
+    let regexp_no_ws = completion_context("body REGEXP", 11u64)
+    assert regexp_no_ws.kind == .Operator && regexp_no_ws.prefix == "REGEXP"
+
+    // Post-expression NOT (without space) offers LogicalOrLimit with prefix "NOT"; trailing space is invalid (.None).
+    let post_not = completion_context("status = ERROR NOT", 18u64)
+    assert post_not.kind == .LogicalOrLimit && post_not.prefix == "NOT" && post_not.replace_span == ByteSpan.new(15u64, 18u64)
+    let post_not_paren = completion_context("(status = ERROR NOT", 19u64)
+    assert post_not_paren.kind == .LogicalOnly && post_not_paren.prefix == "NOT" && post_not_paren.unclosed_parens == 1u64
+    assert completion_context("status = ERROR NOT ", 19u64).kind == .None
+    assert completion_context("status = ERROR NOT f", 20u64).kind == .None
+    assert completion_context("NOT NOT ", 8u64).kind == .Field
+
+    // Type annotation & LIMIT value (never inside unclosed parens).
     assert completion_context("span.attributes[\"k\"]::", 22u64).kind == .TypeAnnotation
     let ty = completion_context("span.attributes[\"k\"]::VAR", 25u64)
     assert ty.kind == .TypeAnnotation && ty.prefix == "VAR"
@@ -495,6 +555,9 @@ test "completion_context covers every CompletionKind and edge case" {
     let lv = completion_context("kind = Server LIMIT 2", 21u64)
     assert lv.kind == .LimitValue && lv.prefix == "2"
     assert completion_context("LIMIT ", 6u64).kind == .LimitValue
+    assert completion_context("(status = ERROR) LIMIT ", 23u64).kind == .LimitValue
+    assert completion_context("(status = ERROR LIMIT ", 22u64).kind == .None
+    assert completion_context("(status = ERROR LIMIT 2", 23u64).kind == .None
 
     // Trace/Span ID hex detection.
     let sid = completion_context("69b92b2b89e59215", 16u64)
@@ -508,6 +571,43 @@ test "completion_context covers every CompletionKind and edge case" {
     assert assert_valid_span(uni, c_mid.replace_span)
     let c_over = completion_context(uni, 9999u64)
     assert assert_valid_span(uni, c_over.replace_span)
+}
+
+// --- Zero-Allocation @budget Wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_duration_nanos(raw: str) -> Option<u64> {
+    parse_duration_nanos(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_word_end(src: str, at: u64) -> u64 {
+    scan_word_end(src, at)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_quotes_and_parens(before: str) -> QuoteParenScan {
+    scan_quotes_and_parens(before)
+}
+
+test "zero-alloc @budget guards on parse_duration_nanos, scan_word_end, and scan_quotes_and_parens" {
+    assert zero_alloc_parse_duration_nanos("250ms") == .Some(250_000_000u64)
+    assert zero_alloc_parse_duration_nanos("500\u{00B5}s") == .Some(500_000u64)
+    assert zero_alloc_parse_duration_nanos("1.5h") == .Some(5_400_000_000_000u64)
+    // Long invalid unit must also stay zero-alloc (proves unit slice is borrowed, never cloned).
+    assert zero_alloc_parse_duration_nanos("100very_long_invalid_duration_unit_suffix").is_none()
+
+    let word_src = "span.attributes::VARCHAR http://example.com/path \u{96EA}tail "
+    assert zero_alloc_scan_word_end(word_src, 0u64) == 15u64
+    assert zero_alloc_scan_word_end(word_src, 25u64) == 48u64
+    assert zero_alloc_scan_word_end(word_src, 49u64) == 56u64
+
+    let qp_src = "(span.attributes[\"a\\\"(b)\"] = \"c\u{96EA}\" AND (x = 1"
+    let scan = zero_alloc_scan_quotes_and_parens(qp_src)
+    assert !scan.in_quotes
+    assert scan.unclosed_parens == 2u64
+    let open_q = zero_alloc_scan_quotes_and_parens("body = \"hello\\\"world")
+    assert open_q.in_quotes && open_q.quote_start == 7u64
 }
 
 // --- Property & Fuzz Generators ---
