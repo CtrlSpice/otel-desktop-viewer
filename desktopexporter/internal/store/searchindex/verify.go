@@ -3356,7 +3356,7 @@ func NeedsExperimentVerify(node *search.QueryNode) bool {
 
 func isNegativeQueryOp(op string) bool {
 	switch strings.ToUpper(op) {
-	case "!=", "NOT CONTAINS", "NOT LIKE", "NOT REGEXP", "NOT IN", "IS NULL":
+	case "!=", "NOT CONTAINS", "NOT REGEXP", "NOT IN", "IS NULL":
 		return true
 	default:
 		return false

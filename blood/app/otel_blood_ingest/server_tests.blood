@@ -242,6 +242,18 @@ test "parse_args, validate_queue_config, and parse_listen_addr cover Wave 5C fla
 
     let help_opts = parse_args(["--help"])?
     assert help_opts.help
+
+    assert ok_opts.grpc_listen is .None
+    let grpc_opts = parse_args([
+        "--db", "/tmp/a.duckdb",
+        "--listen", "127.0.0.1:4318",
+        "--grpc-listen", "127.0.0.1:4317",
+    ])?
+    assert grpc_opts.grpc_listen == .Some("127.0.0.1:4317")
+    let (gh, _ga) = parse_listen_addr_for("127.0.0.1:4317", "--grpc-listen")?
+    assert gh == "127.0.0.1"
+    assert (try { parse_args(["--db", "/tmp/a.duckdb", "--grpc-listen"])? }) is .Err(_)
+    assert (try { parse_listen_addr_for("invalid-addr", "--grpc-listen")? }) is .Err(_)
 }
 
 test "live supervisor coalesces 16 concurrent TCP clients, enforces duplicate rejection, and redacts secrets" {

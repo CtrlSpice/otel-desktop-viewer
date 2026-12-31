@@ -462,7 +462,7 @@ for (const searchActive of [false, true]) {
     const h = await holdConnections(page)
     try {
       await page.goto(
-        '/?start=1000&end=2000' + (searchActive ? '&q=search(%22A%22)' : '')
+        '/?start=1000&end=2000' + (searchActive ? '&q=%22A%22' : '')
       )
       await h.ok('services', 0, [service('api')], false, {
         home: 1,
@@ -674,7 +674,7 @@ test('service-map pagination keeps the displayed query and time range after fail
     const canvas = await page.locator('.service-map__canvas').elementHandle()
     const initial = requests[0].options
     const search = page.getByRole('searchbox', { name: 'Search telemetry' })
-    await search.fill('search("B")')
+    await search.fill('"B"')
     await search.press('Enter')
     await expect.poll(() => requests.length).toBe(3)
     expect(JSON.stringify(requests[2].options.queries)).toContain('B')

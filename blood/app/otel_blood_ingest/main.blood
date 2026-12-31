@@ -18,6 +18,7 @@ priv struct CliOptions {
     sessions_dir: str
     policy_path: Option<str>
     listen: str
+    grpc_listen: Option<str>
     ddl_dir: Option<str>
     max_body_bytes: u64
     max_queued_items: u64
@@ -35,7 +36,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db> (--db <path> | --sessions-dir <dir>) [options]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db> (--db <path> | --sessions-dir <dir>) [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -59,7 +60,7 @@ priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
     val
 }
 
-priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+priv fn parse_listen_addr_for(raw: str, flag: str) -> (str, std.sys.SocketAddr) fails { CliError } {
     let bytes: [u8] = raw
     let colon: Option<u64> = .None
     for i in 0..bytes.len {
@@ -68,16 +69,16 @@ priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliErro
         }
     }
     let .Some(idx) = colon else {
-        fail cli_err("invalid --listen address (expected host:port): ${raw}")
+        fail cli_err("invalid ${flag} address (expected host:port): ${raw}")
     }
     let host_bytes: [u8] = bytes[0..idx]
     let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
     let port_str = std.bytes.to_str(port_bytes) catch {
-        _ => fail cli_err("invalid port in --listen: ${raw}")
+        _ => fail cli_err("invalid port in ${flag}: ${raw}")
     }
-    let port_u64 = parse_u64_strict(port_str, "--listen")?
+    let port_u64 = parse_u64_strict(port_str, flag)?
     if port_u64 > 65_535u64 {
-        fail cli_err("port out of range in --listen: ${raw}")
+        fail cli_err("port out of range in ${flag}: ${raw}")
     }
     let port = port_u64.to_u16()
 
@@ -90,12 +91,16 @@ priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliErro
         return ("127.0.0.1", std.sys.SocketAddr.v4(ip, port))
     }
     let host_str = std.bytes.to_str(host_bytes) catch {
-        _ => fail cli_err("invalid host in --listen: ${raw}")
+        _ => fail cli_err("invalid host in ${flag}: ${raw}")
     }
     let ip = std.sys.Ipv4Addr.parse(host_str) catch {
-        _ => fail cli_err("invalid IPv4 host in --listen: ${raw}")
+        _ => fail cli_err("invalid IPv4 host in ${flag}: ${raw}")
     }
     (ip.text(), std.sys.SocketAddr.v4(ip, port))
+}
+
+priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    parse_listen_addr_for(raw, "--listen")?
 }
 
 priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
@@ -111,6 +116,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let sessions_dir: str = ""
     let policy_path: Option<str> = .None
     let listen: str = DEFAULT_LISTEN
+    let grpc_listen: Option<str> = .None
     let ddl_dir: Option<str> = .None
     let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
     let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
@@ -135,6 +141,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
         } else if arg == "--listen" {
             listen = next_flag_value(args, mut i, "--listen")?
+        } else if arg == "--grpc-listen" {
+            grpc_listen = .Some(next_flag_value(args, mut i, "--grpc-listen")?)
         } else if arg == "--ddl-dir" {
             ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
         } else if arg == "--max-body-bytes" {
@@ -181,6 +189,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         sessions_dir: move sessions_dir
         policy_path: move policy_path
         listen: move listen
+        grpc_listen: move grpc_listen
         ddl_dir: move ddl_dir
         max_body_bytes: max_body_bytes
         max_queued_items: max_queued_items
@@ -251,14 +260,17 @@ priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sy
 }
 
 /// Runs the unified non-blocking `http.Reactor` serving OTLP `/v1/traces`, `/v1/logs`,
-/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`.
+/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`,
+/// optionally alongside an OTLP/gRPC listener sharing the exact same `TelemetrySink` and shutdown.
 priv fn supervise_unified_receiver(
     listener: std.os.Fd,
+    grpc_raw_fd: Option<i32>,
     signals: std.sys.SignalWatcher,
     policy: redaction.Policy,
     client: coalescer.Client,
     coord: session.Coordinator,
     server_cfg: receiver_otlp_http.ServerConfig,
+    grpc_cfg: receiver_otlp_grpc.ServerConfig,
 ) -> Option<str> needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
@@ -293,10 +305,12 @@ priv fn supervise_unified_receiver(
     defer std.tasks.CancelSource.close(move cancel_src)
     let stop_tok = cancel_src.token()
 
-    let done_flag = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move done_flag)
+    let http_done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move http_done)
+    let grpc_done = std.sync.Shared.new_atomic<bool>(grpc_raw_fd is .None)
+    defer std.sync.Shared.release_atomic(move grpc_done)
 
-    let err_ch = std.sync.Channel.new<str>(1u64)
+    let err_ch = std.sync.Channel.new<str>(2u64)
     defer std.sync.Channel.release(move err_ch)
 
     provide {
@@ -330,12 +344,29 @@ priv fn supervise_unified_receiver(
                         let _ = err_ch.try_send("route backtrack limit exceeded (${worst_visits} > ${limit})")
                     }
                 }
-                std.sync.Shared.with(done_flag) { a => a.store(true, .Release) }
+                std.sync.Shared.with(http_done) { a => a.store(true, .Release) }
+            }
+
+            let grpc_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if grpc_raw_fd is .Some(raw_gfd) {
+                let gt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let gfd: std.os.Fd = std.os.from_raw(raw_gfd)
+                    defer { let _ = std.os.into_raw(move gfd) }
+                    receiver_otlp_grpc.serve(gfd, stop_tok, grpc_cfg) catch {
+                        std.sys.IoError { kind, path } => {
+                            let _ = err_ch.try_send("grpc ${kind}: ${path}")
+                        }
+                    }
+                    std.sync.Shared.with(grpc_done) { a => a.store(true, .Release) }
+                }
+                grpc_tasks.push_linear(move gt)
             }
 
             loop {
-                let is_done = std.sync.Shared.with(done_flag) { a => a.load(.Acquire) }
-                if is_done {
+                let h_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
+                let g_done = std.sync.Shared.with(grpc_done) { a => a.load(.Acquire) }
+                if h_done || (grpc_raw_fd is .Some { .. } && g_done) {
+                    cancel_src.cancel()
                     break
                 }
                 let sig_res = try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? }
@@ -357,6 +388,9 @@ priv fn supervise_unified_receiver(
             }
 
             std.tasks.Task.join_ok(move srv_task)
+            for gt in move grpc_tasks {
+                std.tasks.Task.join_ok<()>(move gt)
+            }
         }
     }
 
@@ -396,10 +430,22 @@ priv fn run_serve(args: [str]) -> u8 needs {
             return 1u8
         }
     }
-    let (host_str, listen_addr) = parse_listen_addr(opts.listen) catch {
+    let (host_str, listen_addr) = parse_listen_addr_for(opts.listen, "--listen") catch {
         e => {
             std.sys.Stdio.eprintln("error: ${e.message}")
             return 1u8
+        }
+    }
+    let grpc_listen_target: Option<(str, std.sys.SocketAddr)> = match opts.grpc_listen {
+        .None => .None
+        .Some(raw_grpc) => {
+            let parsed = parse_listen_addr_for(raw_grpc, "--grpc-listen") catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1u8
+                }
+            }
+            .Some(parsed)
         }
     }
     let ddl_dir = resolve_ddl_dir(opts.ddl_dir) catch {
@@ -429,6 +475,12 @@ priv fn run_serve(args: [str]) -> u8 needs {
     }
     let server_cfg = receiver_otlp_http.ServerConfig {
         max_body_bytes: opts.max_body_bytes
+        max_decompressed_bytes: max_decompressed
+        worker_count: opts.workers
+        profile: opts.profile
+    }
+    let grpc_cfg = receiver_otlp_grpc.ServerConfig {
+        max_compressed_bytes: opts.max_body_bytes
         max_decompressed_bytes: max_decompressed
         worker_count: opts.workers
         profile: opts.profile
@@ -471,8 +523,43 @@ priv fn run_serve(args: [str]) -> u8 needs {
         }
     }
 
+    let grpc_raw_fd: Option<i32> = .None
+    let grpc_announce: Option<str> = .None
+    if grpc_listen_target is .Some((grpc_host, grpc_addr)) {
+        let gfd = std.sys.Net.listen(grpc_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                session.Coordinator.close(move coord)
+                std.sys.Stdio.eprintln("error: failed to listen on --grpc-listen: ${e}")
+                return 1u8
+            }
+        }
+        let gnb = try { std.sys.Net.set_nonblocking(gfd, true)? }
+        if gnb is .Err(e) {
+            std.sys.Net.close_quiet(move gfd)
+            std.sys.Net.close_quiet(move listener)
+            session.Coordinator.close(move coord)
+            std.sys.Stdio.eprintln("error: failed to set gRPC listener non-blocking: ${e}")
+            return 1u8
+        }
+        let gport = std.sys.Net.local_port(gfd) catch {
+            e => {
+                std.sys.Net.close_quiet(move gfd)
+                std.sys.Net.close_quiet(move listener)
+                session.Coordinator.close(move coord)
+                std.sys.Stdio.eprintln("error: failed to read bound gRPC port: ${e}")
+                return 1u8
+            }
+        }
+        grpc_raw_fd = .Some(std.os.into_raw(move gfd))
+        grpc_announce = .Some("otel-blood-ingest listening on grpc://${grpc_host}:${gport} (db=${active_db})")
+    }
+
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
         e => {
+            if grpc_raw_fd is .Some(raw_gfd) {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_gfd))
+            }
             std.sys.Net.close_quiet(move listener)
             session.Coordinator.close(move coord)
             std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
@@ -481,12 +568,18 @@ priv fn run_serve(args: [str]) -> u8 needs {
     }
 
     std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db})")
+    if grpc_announce is .Some(line) {
+        std.sys.Stdio.eprintln(line)
+    }
 
     let serve_err = coalescer.with_coordinator(coord, queue_cfg) { client =>
-        supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg)
+        supervise_unified_receiver(listener, grpc_raw_fd, signals, policy, client, coord, server_cfg, grpc_cfg)
     }
 
     let _sig_closed = try { std.sys.Signals.close(move signals)? }
+    if grpc_raw_fd is .Some(raw_gfd) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_gfd))
+    }
     std.sys.Net.close_quiet(move listener)
     session.Coordinator.close(move coord)
 

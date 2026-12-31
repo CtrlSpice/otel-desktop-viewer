@@ -134,7 +134,7 @@ it.each(['query', 'time range', 'refresh'])(
     const canvas = view.container.querySelector('.service-map__canvas')
     const button = view.getByRole('button', { name: 'More services' })
 
-    if (change === 'query') await search('search("B")')
+    if (change === 'query') await search('"B"')
     else if (change === 'time range') navigate('/?start=3000&end=4000')
     else await fireEvent.click(view.getByRole('button', { name: 'Refresh' }))
     await waitFor(() => expect(discovery).toHaveBeenCalledTimes(3))
@@ -205,7 +205,7 @@ it('keeps replacement and page failures owned by their respective refresh and Mo
   const { view, discovery, requests, receive, search, more, expectNodes } =
     mountDiscovery()
   await receive(0, ['A-first'])
-  await search('search("B")')
+  await search('"B"')
   await waitFor(() => expect(discovery).toHaveBeenCalledTimes(2))
   await more()
   expect(discovery).toHaveBeenCalledTimes(3)
@@ -331,7 +331,7 @@ it.each(['query', 'time range'])(
     const links = publish.mock.lastCall![1]
     const canvas = view.container.querySelector('.service-map__canvas')
 
-    if (change === 'query') await search('search("B")')
+    if (change === 'query') await search('"B"')
     else navigate('/?start=3000&end=4000')
     await waitFor(() => expect(discovery).toHaveBeenCalledTimes(3))
     const replacement = discovery.mock.calls[2][0]!
@@ -408,7 +408,7 @@ it.each(['success', 'failure'])(
     await receive(0, ['A-first'])
     await more()
     expect(discovery.mock.calls[1][0]!.offset).toBe(100)
-    await search('search("B")')
+    await search('"B"')
     await waitFor(() => expect(discovery).toHaveBeenCalledTimes(3))
     expect(discovery.mock.calls[1][1]?.aborted).toBe(false)
     await search('')
@@ -438,7 +438,7 @@ it.each(['success', 'failure'])(
       ...discovery.mock.calls[0][0],
       offset: 100,
     })
-    await search('search("C")')
+    await search('"C"')
     expect(discovery).toHaveBeenCalledTimes(6)
     view.unmount()
     expect(discovery.mock.calls[4][1]?.aborted).toBe(true)

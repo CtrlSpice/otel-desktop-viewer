@@ -283,3 +283,65 @@ it('cancels in-flight field value, attribute value, and definition reads on unmo
   secondRender.unmount()
   expect(definitionsSignal?.aborted).toBe(true)
 })
+
+it('shows streamlined grammar help copy and surfaces targeted diagnostics on submit', async () => {
+  vi.spyOn(telemetryAPI, 'getTraceAttributeDefinitions').mockResolvedValue([])
+  const errors: Array<string | null> = []
+  const submitted = vi.fn()
+  setTestUrl('/traces')
+  const view = renderWithContexts(SearchEditor, {
+    signal: 'traces',
+    onSearchRequest: submitted,
+    onSearchError: err => errors.push(err),
+  })
+
+  const dialog = view.container.querySelector('dialog')!
+  expect(dialog.textContent).toContain('CONTAINS')
+  expect(dialog.textContent).toContain('NOT CONTAINS')
+  expect(dialog.textContent).toContain('"checkout" and statusCode = Error')
+  expect(dialog.textContent).not.toContain('LIKE')
+  expect(dialog.textContent).not.toContain('WHERE')
+  expect(dialog.textContent).not.toContain('search("checkout")')
+
+  const editor = EditorView.findFromDOM(
+    view.container.querySelector('.cm-editor')!
+  )!
+  const submitButton = view.getByRole('button', { name: 'Search (Enter)' })
+
+  // Trigger definition load before testing synchronous submit validation.
+  await fireEvent.focus(screen.getByRole('textbox', { name: 'Search traces' }))
+  await waitFor(() =>
+    expect(telemetryAPI.getTraceAttributeDefinitions).toHaveBeenCalledTimes(1)
+  )
+
+  for (const [query, expectedError] of [
+    ['statusCode <> Error', 'Use != for inequality'],
+    ["name LIKE 'GET %'", 'Use CONTAINS for substrings or REGEXP for patterns'],
+    ['WHERE statusCode = Error', 'Omit leading WHERE in search queries'],
+    [
+      'search("checkout")',
+      'Use a quoted string "..." directly instead of search("...")',
+    ],
+    [
+      'EXISTS(statusCode)',
+      'Use IS NOT NULL or IS NULL to check whether a field is present',
+    ],
+  ] as const) {
+    editor.dispatch({
+      changes: { from: 0, to: editor.state.doc.length, insert: query },
+    })
+    await fireEvent.click(submitButton)
+    await waitFor(() => expect(errors.at(-1)).toBe(expectedError))
+  }
+
+  editor.dispatch({
+    changes: {
+      from: 0,
+      to: editor.state.doc.length,
+      insert: '"checkout" and statusCode = Error',
+    },
+  })
+  await fireEvent.click(submitButton)
+  await waitFor(() => expect(submitted).toHaveBeenCalledTimes(1))
+  expect(errors.at(-1)).toBeNull()
+})

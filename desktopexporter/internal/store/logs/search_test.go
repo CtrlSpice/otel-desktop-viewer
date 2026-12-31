@@ -557,10 +557,21 @@ func TestRegexpSearchExecutes(t *testing.T) {
 	assert.Len(t, run("REGEXP", "checkout"), 0)
 	assert.Len(t, run("NOT REGEXP", "checkout"), 2)
 	assert.Len(t, run("REGEXP", ".*"), 2)
-	assert.Len(t, run("LIKE", "checkout%"), 1)
-	assert.Len(t, run("NOT LIKE", "checkout%"), 1)
-	assert.Len(t, run("LIKE", "payment o_"), 1)
-	assert.Len(t, run("LIKE", "checkout"), 0)
+
+	for _, rejected := range []string{"LIKE", "NOT LIKE", "<>"} {
+		tree := &search.QueryNode{
+			Type: "condition",
+			Query: &search.Query{
+				Field:         &search.FieldDefinition{Name: "body", SearchScope: "field", Type: "string"},
+				FieldOperator: rejected,
+				Value:         "checkout%",
+			},
+		}
+		_, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, time.Now().UnixNano()+int64(time.Hour)), tree)
+		})
+		assert.ErrorIs(t, err, search.ErrInvalidQuery, "%s must be rejected", rejected)
+	}
 }
 
 func TestLogErrorNavigation(t *testing.T) {

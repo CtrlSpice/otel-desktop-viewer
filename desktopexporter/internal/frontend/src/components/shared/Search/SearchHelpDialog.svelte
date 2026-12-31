@@ -106,11 +106,8 @@
           </tr>
           <tr>
             <th scope="row">Text</th><td>
-              <code>CONTAINS</code>, <code>NOT CONTAINS</code>,
-              <code>LIKE</code>, <code>NOT LIKE</code><span>
-                For a selected field or attribute, contains still matches
-                substrings. LIKE uses <code>%</code> for any text and
-                <code>_</code> for one character.
+              <code>CONTAINS</code>, <code>NOT CONTAINS</code><span>
+                For a selected field or attribute, contains matches substrings.
               </span>
             </td>
           </tr>
@@ -138,9 +135,7 @@
           <tr>
             <th scope="row">Combine</th><td>
               <code>AND</code>, <code>OR</code><span>
-                <code>AND</code> is evaluated first. An initial
-                <code>WHERE</code>
-                is optional.
+                <code>AND</code> is evaluated first.
               </span>
             </td>
           </tr>
@@ -161,10 +156,11 @@
           </tr>
           <tr>
             <th scope="row">Text with filters</th><td>
-              <code>search("checkout")</code><span>
-                Combine text search with a condition using <code>and</code> or
-                <code>or</code>. Text terms must match one record and its parent
-                context, not different events, datapoints or results.
+              <code>"checkout" and statusCode = Error</code><span>
+                Combine a quoted text search with conditions using
+                <code>and</code> or <code>or</code>. Text terms must match one
+                record and its parent context, not different events, datapoints
+                or results.
               </span>
             </td>
           </tr>

@@ -52,16 +52,12 @@ function findOperator(symbol: string): Operator | undefined {
   return undefined
 }
 
-const SIGIL_ALIASES = new Map<string, string>([['<>', '!=']])
-
 const KEYWORD_SYMBOLS = new Map<string, string>([
   ['Contains', 'CONTAINS'],
   ['Regexp', 'REGEXP'],
   ['In', 'IN'],
   ['NotContains', 'NOT CONTAINS'],
   ['NotIn', 'NOT IN'],
-  ['Like', 'LIKE'],
-  ['NotLike', 'NOT LIKE'],
   ['NotRegexp', 'NOT REGEXP'],
   ['Is', 'IS'],
   ['IsNot', 'IS NOT'],
@@ -74,10 +70,9 @@ const COMPAT_ALIASES = new Map<string, string>([
   ['NOT REGEXP', 'REGEXP'],
 ])
 
-/** Map sigil and compatibility aliases to the base operator listed on fields. */
+/** Map derived compatibility aliases to the base operator listed on fields. */
 export function baseOperatorSymbol(symbol: string): string {
-  const canonical = SIGIL_ALIASES.get(symbol) ?? symbol
-  return COMPAT_ALIASES.get(canonical) ?? canonical
+  return COMPAT_ALIASES.get(symbol) ?? symbol
 }
 
 const SIGNED_INTEGER_FIELDS = new Set([
@@ -204,40 +199,206 @@ function namedChildren(node: SyntaxNode): SyntaxNode[] {
   return out
 }
 
-// Operators make a query structured. Parentheses alone remain searchable text.
-type TreeSurvey = {
-  structured: boolean
-  firstError: { from: number; to: number } | null
+const LEADING_WHERE_PATTERN = /^(\s*)(where)(?=\s)/i
+
+const MSG_USE_NOT_EQUALS = 'Use != for inequality'
+const MSG_USE_CONTAINS_OR_REGEXP =
+  'Use CONTAINS for substrings or REGEXP for patterns'
+const MSG_USE_IS_NULL =
+  'Use IS NOT NULL or IS NULL to check whether a field is present'
+const MSG_USE_QUOTED_STRING =
+  'Use a quoted string "..." directly instead of search("...")'
+const MSG_OMIT_LEADING_WHERE = 'Omit leading WHERE in search queries'
+const MSG_NEGATE_WITH_OPERATORS =
+  'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL'
+
+const ACTIVE_COMPARISON_OPERATOR_NODES = new Set([
+  'Operator',
+  'KeywordOperator',
+  'RemovedOperator',
+  'Between',
+])
+
+const REMOVED_KEYWORD_COMPARISON_NODES = new Set([
+  'RemovedKeywordOperator',
+  'RemovedPostfixOperator',
+])
+
+type LegacyCallKind = 'search' | 'exists'
+
+type RemovedDiagnostic = {
+  from: number
+  to: number
+  message: string
+  kind: 'inequality' | 'syntax'
 }
 
-function surveyTree(
+function unwrapGroups(node: SyntaxNode | null): SyntaxNode | null {
+  let cur = node
+  while (cur?.name === 'Group') cur = cur.firstChild
+  return cur
+}
+
+function hasSyntaxError(node: SyntaxNode): boolean {
+  if (node.type.isError) return true
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (hasSyntaxError(child)) return true
+  }
+  return false
+}
+
+function findComparisonOperator(comparison: SyntaxNode): SyntaxNode | null {
+  for (let child = comparison.firstChild; child; child = child.nextSibling) {
+    if (
+      ACTIVE_COMPARISON_OPERATOR_NODES.has(child.name) ||
+      REMOVED_KEYWORD_COMPARISON_NODES.has(child.name)
+    ) {
+      return child
+    }
+  }
+  return null
+}
+
+function isCleanRemovedKeywordComparison(
+  input: string,
+  comparison: SyntaxNode,
+  op: SyntaxNode
+): boolean {
+  const field = comparison.getChild('FieldName')
+  if (
+    !field ||
+    field.from !== comparison.from ||
+    field.to === field.from ||
+    hasSyntaxError(field) ||
+    hasSyntaxError(op) ||
+    input.slice(field.to, op.from).trim() !== ''
+  ) {
+    return false
+  }
+  // Treat mid-phrase calls like "file exists(x)" or "file exists (x)" as plain
+  // text rather than postfix "file EXISTS" followed by a parenthesized group.
+  if (
+    op.name === 'RemovedPostfixOperator' &&
+    input.slice(op.to).trimStart().startsWith('(')
+  ) {
+    return false
+  }
+  return true
+}
+
+function isStructuredComparison(
+  input: string,
+  comparison: SyntaxNode
+): boolean {
+  const op = findComparisonOperator(comparison)
+  if (!op) return false
+  if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) return true
+  return isCleanRemovedKeywordComparison(input, comparison, op)
+}
+
+function legacyCallKind(
+  input: string,
+  node: SyntaxNode
+): LegacyCallKind | null {
+  if (node.name !== 'LegacyCall') return null
+  const callee = node.firstChild
+  if (
+    !callee ||
+    callee.name !== 'Word' ||
+    callee.from !== node.from ||
+    callee.to === callee.from
+  ) {
+    return null
+  }
+  if (!input.slice(callee.to, node.to).trimStart().startsWith('(')) {
+    return null
+  }
+  const lower = input.slice(callee.from, callee.to).toLowerCase()
+  if (lower === 'search' || lower === 'exists') return lower
+  return null
+}
+
+function prefixNotDiagnosticMessage(
+  input: string,
+  node: SyntaxNode
+): string | null {
+  if (node.name !== 'RemovedPrefixNot') return null
+  const notNode = node.getChild('Not')
+  if (
+    !notNode ||
+    notNode.from !== node.from ||
+    notNode.to === notNode.from ||
+    hasSyntaxError(notNode)
+  ) {
+    return null
+  }
+  const target = notNode.nextSibling
+  if (!target || input.slice(notNode.to, target.from).trim() !== '') {
+    return null
+  }
+  if (target.name === 'GlobalText') {
+    return target.getChild('QuotedString') ? MSG_NEGATE_WITH_OPERATORS : null
+  }
+  if (target.name === 'Group') {
+    return input[target.from] === '(' ? MSG_NEGATE_WITH_OPERATORS : null
+  }
+  if (target.name === 'LegacyCall') {
+    const kind = legacyCallKind(input, target)
+    if (kind === 'exists') return MSG_USE_IS_NULL
+    if (kind === 'search') return MSG_NEGATE_WITH_OPERATORS
+    return null
+  }
+  if (target.name === 'Comparison') {
+    return isStructuredComparison(input, target)
+      ? MSG_NEGATE_WITH_OPERATORS
+      : null
+  }
+  return null
+}
+
+function hasRealLogicalKeyword(node: SyntaxNode): boolean {
+  const kw = node.getChild(node.name === 'AndExpression' ? 'And' : 'Or')
+  return kw !== null && kw.to > kw.from && !hasSyntaxError(kw)
+}
+
+function isLeadingWhereUsedAsField(
   tree: ReturnType<typeof parser.parse>,
-  predicateEnd = Number.POSITIVE_INFINITY
-): TreeSurvey {
-  let structured = false
-  let firstError: { from: number; to: number } | null = null
-  tree.iterate({
-    enter(n) {
-      if (n.from > predicateEnd) return false
-      if (
-        n.name === 'Comparison' ||
-        n.name === 'GlobalText' ||
-        n.name === 'AndExpression' ||
-        n.name === 'OrExpression' ||
-        n.name === 'Operator' ||
-        n.name === 'KeywordOperator' ||
-        n.name === 'AttributeReference' ||
-        n.name === 'Between' ||
-        n.name === 'Where'
-      ) {
-        structured = true
-      }
-      if (n.type.isError && !firstError) {
-        firstError = { from: n.from, to: n.to }
-      }
-    },
-  })
-  return { structured, firstError }
+  input: string,
+  whereFrom: number,
+  whereTo: number
+): boolean {
+  let comparison: SyntaxNode | null = null
+  for (
+    let cur: SyntaxNode | null = tree.resolveInner(whereFrom, 1);
+    cur;
+    cur = cur.parent
+  ) {
+    if (cur.name === 'Comparison') {
+      comparison = cur
+      break
+    }
+  }
+  if (!comparison) return false
+  const field = comparison.getChild('FieldName')
+  if (!field || field.from !== whereFrom || hasSyntaxError(field)) {
+    return false
+  }
+  const firstChild = field.firstChild
+  const isBareWhere = field.to === whereTo
+  const isWhereAttribute =
+    firstChild?.name === 'AttributeReference' &&
+    firstChild.firstChild?.name === 'Word' &&
+    firstChild.firstChild.from === whereFrom &&
+    firstChild.firstChild.to === whereTo
+  if (!isBareWhere && !isWhereAttribute) return false
+  const op = findComparisonOperator(comparison)
+  return (
+    op !== null &&
+    !hasSyntaxError(op) &&
+    input.slice(field.to, op.from).trim() === '' &&
+    (!REMOVED_KEYWORD_COMPARISON_NODES.has(op.name) ||
+      isCleanRemovedKeywordComparison(input, comparison, op))
+  )
 }
 
 function searchRequestNode(tree: ReturnType<typeof parser.parse>): SyntaxNode {
@@ -246,41 +407,200 @@ function searchRequestNode(tree: ReturnType<typeof parser.parse>): SyntaxNode {
 
 function findPredicateNode(request: SyntaxNode): SyntaxNode | null {
   return (
-    namedChildren(request).find(
-      child => child.name !== 'LimitClause' && child.name !== 'Where'
-    ) ?? null
+    namedChildren(request).find(child => child.name !== 'LimitClause') ?? null
   )
 }
 
-function findLimitClauses(
+// Operators make a query structured. Parentheses alone remain searchable text.
+type AnalyzedInput = {
+  tree: ReturnType<typeof parser.parse>
+  request: SyntaxNode
+  limitClauses: SyntaxNode[]
+  limitClause: SyntaxNode | null
+  predicateEnd: number
+  predicateText: string
+  structured: boolean
+  firstError: { from: number; to: number } | null
+  removedDiagnostics: RemovedDiagnostic[]
+  leadingWhere: { from: number; to: number } | null
+}
+
+function analyzeTree(
   tree: ReturnType<typeof parser.parse>,
-  input: string
-): SyntaxNode[] {
-  const clauses: SyntaxNode[] = []
-  const structured = surveyTree(tree).structured
+  input: string,
+  leadingWhere: { from: number; to: number } | null = null
+): AnalyzedInput {
+  const request = searchRequestNode(tree)
+  const predicateNode = findPredicateNode(request)
+  const predicateIsGlobalText =
+    unwrapGroups(predicateNode)?.name === 'GlobalText'
+
+  const limitClauses: SyntaxNode[] = []
+  let limitStart = Number.POSITIVE_INFINITY
+  let structured = false
+  let firstError: { from: number; to: number } | null = null
+  const removedDiagnostics: RemovedDiagnostic[] = []
+
   tree.iterate({
-    enter(node) {
-      const keyword = node.node.getChild('Limit')
-      if (
-        node.name !== 'LimitClause' ||
-        !keyword ||
-        keyword.to === keyword.from
-      )
+    enter(n) {
+      if (n.name === 'LimitClause') {
+        const keyword = n.node.getChild('Limit')
+        if (!keyword || keyword.to === keyword.from) return
+        const value = n.node.getChild('LimitValue')
+        const predicateStructured =
+          structured || (predicateIsGlobalText && firstError === null)
+        // "rate limit reached" is ordinary text. A numeric limit, a standalone
+        // LIMIT clause or a clause after a structured predicate is a modifier.
+        if (
+          !predicateStructured &&
+          keyword.from > 0 &&
+          value &&
+          !/^[+-]?\d/.test(input.slice(value.from, value.to))
+        ) {
+          return
+        }
+        limitClauses.push(n.node)
+        if (limitClauses.length === 1) {
+          limitStart = n.from
+        }
+        return false
+      }
+
+      if (n.from >= limitStart) return
+
+      if (n.type.isError && !firstError) {
+        firstError = { from: n.from, to: n.to }
+      }
+
+      if (n.name === 'RemovedOperator') {
+        structured = true
+        removedDiagnostics.push({
+          from: n.from,
+          to: n.to,
+          message: MSG_USE_NOT_EQUALS,
+          kind: 'inequality',
+        })
         return
-      const value = node.node.getChild('LimitValue')
-      // "rate limit reached" is ordinary text. A numeric limit, a standalone
-      // LIMIT clause or a clause after a structured predicate is a modifier.
+      }
+
       if (
-        !structured &&
-        keyword.from > 0 &&
-        value &&
-        !/^[+-]?\d/.test(input.slice(value.from, value.to))
-      )
+        ACTIVE_COMPARISON_OPERATOR_NODES.has(n.name) ||
+        n.name === 'AttributeReference'
+      ) {
+        structured = true
         return
-      clauses.push(node.node)
+      }
+
+      if (n.name === 'AndExpression' || n.name === 'OrExpression') {
+        if (hasRealLogicalKeyword(n.node)) {
+          structured = true
+        }
+        return
+      }
+
+      if (n.name === 'Comparison') {
+        const op = findComparisonOperator(n.node)
+        if (!op) return
+        if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) {
+          structured = true
+          return
+        }
+        if (isCleanRemovedKeywordComparison(input, n.node, op)) {
+          structured = true
+          if (n.node.parent?.name !== 'RemovedPrefixNot') {
+            removedDiagnostics.push({
+              from: op.from,
+              to: op.to,
+              message:
+                op.name === 'RemovedPostfixOperator'
+                  ? MSG_USE_IS_NULL
+                  : MSG_USE_CONTAINS_OR_REGEXP,
+              kind: 'syntax',
+            })
+          }
+        }
+        return
+      }
+
+      if (n.name === 'RemovedPrefixNot') {
+        const message = prefixNotDiagnosticMessage(input, n.node)
+        if (message) {
+          structured = true
+          removedDiagnostics.push({
+            from: n.from,
+            to: n.to,
+            message,
+            kind: 'syntax',
+          })
+        }
+        return
+      }
+
+      if (n.name === 'LegacyCall') {
+        if (n.node.parent?.name === 'RemovedPrefixNot') return
+        const kind = legacyCallKind(input, n.node)
+        if (kind) {
+          structured = true
+          removedDiagnostics.push({
+            from: n.from,
+            to: n.to,
+            message:
+              kind === 'search' ? MSG_USE_QUOTED_STRING : MSG_USE_IS_NULL,
+            kind: 'syntax',
+          })
+        }
+      }
     },
   })
-  return clauses
+
+  if (!structured && predicateIsGlobalText && firstError === null) {
+    structured = true
+  }
+
+  const limitClause = limitClauses[0] ?? null
+  const predicateEnd = limitClause?.from ?? input.length
+  const predicateText = input.slice(0, predicateEnd).trim()
+
+  return {
+    tree,
+    request,
+    limitClauses,
+    limitClause,
+    predicateEnd,
+    predicateText,
+    structured,
+    firstError,
+    removedDiagnostics,
+    leadingWhere,
+  }
+}
+
+function analyzeInput(input: string): AnalyzedInput {
+  const tree = parser.parse(input)
+  const analyzed = analyzeTree(tree, input)
+
+  const whereMatch = LEADING_WHERE_PATTERN.exec(
+    input.slice(0, analyzed.predicateEnd)
+  )
+  if (whereMatch) {
+    const whereFrom = whereMatch[1].length
+    const whereTo = whereFrom + whereMatch[2].length
+    if (!isLeadingWhereUsedAsField(tree, input, whereFrom, whereTo)) {
+      const withoutWhere =
+        input.slice(0, whereFrom) +
+        ' '.repeat(whereTo - whereFrom) +
+        input.slice(whereTo)
+      const rest = analyzeTree(parser.parse(withoutWhere), withoutWhere, {
+        from: whereFrom,
+        to: whereTo,
+      })
+      if (rest.predicateText && rest.structured) {
+        return rest
+      }
+    }
+  }
+
+  return analyzed
 }
 
 function firstErrorFrom(
@@ -329,14 +649,25 @@ function walkLimit(ctx: WalkContext, clause: SyntaxNode): number | null {
 function walkExpression(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
   switch (node.name) {
     case 'GlobalText': {
-      const name = node.getChild('Word')
       const value = node.getChild('QuotedString')
-      if (!name || text(ctx, name).toLowerCase() !== 'search' || !value) {
-        fail(ctx, node.from, node.to, 'Global text uses search("text")')
+      if (!value) {
+        fail(ctx, node.from, node.to, 'Incomplete expression')
         return null
       }
       return createGlobalTextSearch(unquote(text(ctx, value)))
     }
+    case 'LegacyCall': {
+      if (legacyCallKind(ctx.input, node) !== null) return null
+      fail(
+        ctx,
+        node.from,
+        node.to,
+        `Unexpected "${text(ctx, node)}" — conditions take the form field operator value`
+      )
+      return null
+    }
+    case 'RemovedPrefixNot':
+      return null
     case 'AndExpression':
     case 'OrExpression': {
       const operator = node.name === 'AndExpression' ? 'AND' : 'OR'
@@ -377,7 +708,8 @@ function walkExpression(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
 
 function walkComparison(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
   const fieldNode = node.getChild('FieldName')
-  if (fieldNode && node.getChild('Between')) {
+  const opNode = findComparisonOperator(node)
+  if (fieldNode && opNode?.name === 'Between') {
     const bounds = namedChildren(node).filter(child =>
       ['Word', 'QuotedString', 'Null', 'Array'].includes(child.name)
     )
@@ -410,7 +742,13 @@ function walkComparison(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
       group: { operator: 'AND', children: [lower, upper] },
     }
   }
-  const opNode = node.getChild('Operator') ?? node.getChild('KeywordOperator')
+  if (
+    opNode &&
+    (opNode.name === 'RemovedOperator' ||
+      REMOVED_KEYWORD_COMPARISON_NODES.has(opNode.name))
+  ) {
+    return null
+  }
   const valueNode =
     node.getChild('QuotedString') ??
     node.getChild('Array') ??
@@ -471,8 +809,7 @@ function walkComparisonValue(
   let symbol: string
   if (operatorSymbol) symbol = operatorSymbol
   else if (opNode.name === 'Operator') {
-    const raw = text(ctx, opNode)
-    symbol = SIGIL_ALIASES.get(raw) ?? raw
+    symbol = text(ctx, opNode)
   } else {
     const kw = opNode.firstChild
     symbol = kw ? (KEYWORD_SYMBOLS.get(kw.name) ?? '') : ''
@@ -732,17 +1069,23 @@ export function parseSearchRequest(
 ): ParsedSearchRequest | null {
   if (!input.trim()) return null
 
-  const tree = parser.parse(input)
-  const request = searchRequestNode(tree)
-  const limitClauses = findLimitClauses(tree, input)
+  const {
+    tree,
+    request,
+    limitClauses,
+    limitClause,
+    predicateText,
+    structured,
+    firstError,
+    removedDiagnostics,
+    leadingWhere,
+  } = analyzeInput(input)
+  if (leadingWhere) {
+    throw new Error(MSG_OMIT_LEADING_WHERE)
+  }
   if (limitClauses.length > 1) {
     throw new Error('Only one LIMIT modifier is allowed')
   }
-
-  const limitClause = limitClauses[0] ?? null
-  const predicateEnd = limitClause?.from ?? input.length
-  const predicateText = input.slice(0, predicateEnd).trim()
-  const { structured, firstError } = surveyTree(tree, predicateEnd)
 
   const ctx: WalkContext = { input, availableFields, signal, errors: null }
   let predicate: QueryNode | null = null
@@ -751,8 +1094,17 @@ export function parseSearchRequest(
     if (!structured) {
       predicate = createGlobalTextSearch(predicateText)
     } else {
+      const removedInequality = removedDiagnostics.find(
+        d => d.kind === 'inequality'
+      )
+      if (removedInequality) {
+        throw new Error(removedInequality.message)
+      }
       if (firstError) {
         throw new Error(syntaxErrorMessage(input, firstError))
+      }
+      if (removedDiagnostics.length > 0) {
+        throw new Error(removedDiagnostics[0].message)
       }
       const predicateNode = findPredicateNode(request)
       predicate = predicateNode ? walkExpression(ctx, predicateNode) : null
@@ -793,18 +1145,40 @@ export function validateQuery(
 ): ValidationError[] {
   if (!input.trim()) return []
 
-  const tree = parser.parse(input)
-  const request = searchRequestNode(tree)
-  const limitClauses = findLimitClauses(tree, input)
-  const limitClause = limitClauses[0] ?? null
-  const predicateEnd = limitClause?.from ?? input.length
-  const predicateText = input.slice(0, predicateEnd).trim()
-  const { structured, firstError } = surveyTree(tree, predicateEnd)
+  const {
+    tree,
+    request,
+    limitClauses,
+    limitClause,
+    predicateText,
+    structured,
+    firstError,
+    removedDiagnostics,
+    leadingWhere,
+  } = analyzeInput(input)
 
   if (!structured && !limitClause) return []
 
   const errors: ValidationError[] = []
-  if (structured && firstError) {
+  if (leadingWhere) {
+    errors.push(
+      validationError(
+        leadingWhere.from,
+        leadingWhere.to,
+        input.length,
+        MSG_OMIT_LEADING_WHERE
+      )
+    )
+  }
+  const hasInequalityAtFirstError =
+    firstError !== null &&
+    removedDiagnostics.some(
+      d =>
+        d.kind === 'inequality' &&
+        firstError.from <= d.from &&
+        d.to <= firstError.to
+    )
+  if (structured && firstError && !hasInequalityAtFirstError) {
     errors.push(
       validationError(
         firstError.from,
@@ -813,6 +1187,18 @@ export function validateQuery(
         syntaxErrorMessage(input, firstError)
       )
     )
+  }
+  if (structured) {
+    for (const diagnostic of removedDiagnostics) {
+      errors.push(
+        validationError(
+          diagnostic.from,
+          diagnostic.to,
+          input.length,
+          diagnostic.message
+        )
+      )
+    }
   }
 
   const ctx: WalkContext = { input, availableFields, signal, errors }

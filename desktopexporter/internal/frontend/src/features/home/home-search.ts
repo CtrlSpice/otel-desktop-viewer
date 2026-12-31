@@ -73,8 +73,7 @@ export function queryText(node: QueryNode | false | null): string {
   if (!node) return ''
   if (node.type === 'group')
     return `(${node.group.children.map(queryText).join(` ${node.group.operator} `)})`
-  if (node.type === 'text')
-    return `search(${quoteQueryString(node.query.value)})`
+  if (node.type === 'text') return quoteQueryString(node.query.value)
   const { field, operator, value } = node.query
   const name = usesFieldToken(field)
     ? formatAttributeFieldReference(field)

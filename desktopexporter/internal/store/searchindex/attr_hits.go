@@ -130,8 +130,6 @@ func positiveCounterpart(op string) (string, bool) {
 		return "=", true
 	case "NOT CONTAINS":
 		return "CONTAINS", true
-	case "NOT LIKE":
-		return "LIKE", true
 	case "NOT REGEXP":
 		return "REGEXP", true
 	case "NOT IN":
