@@ -186,6 +186,7 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 		assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
 		assert.Contains(t, w.Body.String(), "disallowed Host header")
+		assert.Contains(t, w.Body.String(), "--allowed-host")
 
 		for _, target := range []string{"/api/evals/import", "//api//evals//import"} {
 			evalReq := httptest.NewRequest(http.MethodPost, "http://evil.example:8000"+target, strings.NewReader(`{}`))

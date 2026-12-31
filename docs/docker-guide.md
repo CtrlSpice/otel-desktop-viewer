@@ -49,6 +49,12 @@ on later runs, stopping the previous container before its replacement starts.
 Arguments after the published image name replace its defaults. Include
 `--host 0.0.0.0` when supplying flags so published ports remain reachable.
 
+With `--host 0.0.0.0`, loopback names (`localhost`, `*.localhost`) and direct
+container, pod, or host IP addresses work out of the box. When serving behind a
+custom hostname, reverse proxy, or Tailscale domain, pass `--allowed-host` (for
+example, `--host 0.0.0.0 --allowed-host otel.internal` or
+`--host 0.0.0.0 --allowed-host .ts.net`).
+
 If your existing volume contains `/data/telemetry.duckdb`, keep `--host 0.0.0.0 --db /data/telemetry.duckdb` after the image name to reopen it.
 For Compose, keep `command: ["--host", "0.0.0.0", "--db", "/data/telemetry.duckdb"]` under the viewer service.
 

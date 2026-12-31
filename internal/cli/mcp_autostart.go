@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/viewerquery"
 	"github.com/spf13/cobra"
@@ -33,6 +34,7 @@ type mcpAutostartOptions struct {
 	DBSet          bool
 	Host           string
 	HostSet        bool
+	AllowedHosts   []string
 	BrowserPort    int
 	BrowserPortSet bool
 	HTTPPort       int
@@ -50,12 +52,13 @@ type mcpAutostartRecord struct {
 	PID       int    `json:"pid"`
 }
 
-func mcpAutostartOptionsFromCommand(cmd *cobra.Command, db, host string, browserPort, httpPort, grpcPort int) mcpAutostartOptions {
+func mcpAutostartOptionsFromCommand(cmd *cobra.Command, db, host string, allowedHosts []string, browserPort, httpPort, grpcPort int) mcpAutostartOptions {
 	opts := mcpAutostartOptions{
 		DB:             strings.TrimSpace(db),
 		DBSet:          cmd.Flags().Changed("db"),
 		Host:           strings.TrimSpace(host),
 		HostSet:        cmd.Flags().Changed("host"),
+		AllowedHosts:   append([]string(nil), allowedHosts...),
 		BrowserPort:    browserPort,
 		BrowserPortSet: cmd.Flags().Changed("browser-port"),
 		HTTPPort:       httpPort,
@@ -76,6 +79,12 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 		}
 		if strings.EqualFold(opts.DB, ":memory:") {
 			return "", errors.New("in-memory mode (--db :memory:) is not supported. Omit --db for managed sessions or pass a database file path")
+		}
+	}
+
+	if len(opts.AllowedHosts) > 0 {
+		if _, err := hostguard.ParseAllowedHosts(opts.AllowedHosts); err != nil {
+			return "", fmt.Errorf("--allowed-host: %w", err)
 		}
 	}
 
@@ -186,6 +195,7 @@ func ensureMCPViewer(ctx context.Context, opts mcpAutostartOptions) (string, err
 			ctx,
 			probeClient,
 			effective.Host,
+			opts.AllowedHosts,
 			effective.BrowserPort,
 			opts.BrowserPortSet,
 			effective.HTTPPort,
@@ -215,6 +225,7 @@ func spawnAndWaitForViewer(
 	ctx context.Context,
 	probeClient *http.Client,
 	host string,
+	allowedHosts []string,
 	browserPref int,
 	browserExplicit bool,
 	httpPref int,
@@ -249,6 +260,9 @@ func spawnAndWaitForViewer(
 	}
 	if dbPath != "" {
 		args = append(args, "--db", dbPath)
+	}
+	for _, allowed := range allowedHosts {
+		args = append(args, "--allowed-host", allowed)
 	}
 
 	child := exec.Command(exePath, args...)

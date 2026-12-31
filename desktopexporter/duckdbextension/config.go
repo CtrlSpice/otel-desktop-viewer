@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
@@ -12,6 +13,10 @@ import (
 type Config struct {
 	// Endpoint defines the host and port where we serve our frontend app.
 	Endpoint string `mapstructure:"endpoint"`
+
+	// AllowedHosts lists additional hostnames, leading-dot domain suffixes, or
+	// IP literals allowed in incoming HTTP Host and Origin headers.
+	AllowedHosts []string `mapstructure:"allowed_hosts"`
 
 	// OTLPHTTPPort advertises the co-located receiver to browser file imports.
 	// Zero leaves import unavailable when this extension is used without that receiver.
@@ -153,6 +158,9 @@ func (cfg *Config) Validate() error {
 		return err
 	}
 	if err := redaction.ValidateCustomPatterns("flag_blocked_values", cfg.FlagBlockedValues); err != nil {
+		return err
+	}
+	if _, err := hostguard.ParseAllowedHosts(cfg.AllowedHosts); err != nil {
 		return err
 	}
 
