@@ -10,7 +10,8 @@
   import {
     autocompletion,
     closeBrackets,
-    type CompletionContext,
+    closeCompletion,
+    completionStatus,
   } from '@codemirror/autocomplete'
   import { forceLinting } from '@codemirror/lint'
   import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
@@ -31,7 +32,7 @@
   import { createFieldValueCache } from '@/components/shared/Search/codemirror/field-value-cache'
   import { createFieldValueSource } from '@/components/shared/Search/codemirror/field-value-completions'
   import { storedKindForField } from './attribute-field-reference'
-  import { createQueryLinter } from './codemirror/linter'
+  import { createQueryLinter, isCompletionPopupOpen } from './codemirror/linter'
   import { queryTheme } from './codemirror/theme'
   import { createQueryKeymap } from './codemirror/keymap'
   import { HugeiconsIcon } from '@hugeicons/svelte'
@@ -125,7 +126,8 @@
       : []),
   ])
   const fieldValues = createReadMap<string, string[]>()
-  const attributeValues = createReadMap<CompletionContext, string[]>()
+  const attributeValues = createReadMap<number, string[]>()
+  let nextAttributeReadId = 0
   let definitionsWanted = $state(false)
   let pendingRestoration: string | undefined
 
@@ -226,6 +228,9 @@
   }
 
   function onSubmit() {
+    if (editorView && completionStatus(editorView.state) !== null) {
+      closeCompletion(editorView)
+    }
     const text = editorView?.state.doc.toString() ?? ''
     if (signal && !definitionsLoaded && text.trim()) {
       pendingRestoration = text
@@ -269,9 +274,13 @@
 
   function clearSearch() {
     if (editorView) {
+      if (completionStatus(editorView.state) !== null) {
+        closeCompletion(editorView)
+      }
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: '' },
       })
+      forceLinting(editorView)
     }
     searchError = null
     onSubmit()
@@ -334,16 +343,23 @@
         autocompletion({
           // Fetch values only after the user selects an exact field.
           override: [
-            async context => {
-              let fields = availableFields
-              if (signal && !definitionsLoaded) {
+            context => {
+              if (!signal || definitionsLoaded) {
+                return createQueryCompletionSource(
+                  () => availableFields,
+                  signal
+                )(context)
+              }
+              return (async () => {
                 definitionsWanted = true
                 await tick()
                 await fieldRead.completion
-                fields = availableFields
-              }
-              if (context.aborted) return null
-              return createQueryCompletionSource(() => fields, signal)(context)
+                if (context.aborted) return null
+                return createQueryCompletionSource(
+                  () => availableFields,
+                  signal
+                )(context)
+              })()
             },
             ...(fieldValueCache
               ? [
@@ -352,46 +368,84 @@
                     fieldValueCache,
                     () => availableFields,
                     async (field, term, context) => {
-                      const read = attributeValues.for(context)
+                      const readId = nextAttributeReadId++
+                      const read = attributeValues.for(readId)
                       context.addEventListener('abort', () =>
-                        attributeValues.delete(context)
+                        attributeValues.delete(readId)
                       )
-                      await read.load(async abort => {
-                        const matches =
-                          await telemetryAPI.searchAttributeMatches(
-                            term,
-                            {
-                              signal,
-                              owner: field.owner,
-                              path: field.path,
-                              type: storedKindForField(field),
-                            },
-                            abort
+                      try {
+                        await read.load(async abort => {
+                          const matches =
+                            await telemetryAPI.searchAttributeMatches(
+                              term,
+                              {
+                                signal,
+                                owner: field.owner,
+                                path: field.path,
+                                type: storedKindForField(field),
+                              },
+                              abort
+                            )
+                          return matches.flatMap(match =>
+                            match.sampleValues.flatMap(attributeSampleText)
                           )
-                        return matches.flatMap(match =>
-                          match.sampleValues.flatMap(attributeSampleText)
-                        )
-                      })
-                      attributeValues.delete(context)
-                      return read.data ?? []
-                    }
+                        })
+                        return read.data ?? []
+                      } finally {
+                        attributeValues.delete(readId)
+                      }
+                    },
+                    signal
                   ),
                 ]
               : []),
           ],
+          defaultKeymap: false,
+          interactionDelay: 0,
           activateOnTyping: true,
           icons: false,
         }),
         createQueryLinter(() => availableFields, signal),
         createQueryKeymap(onSubmit),
         ...queryTheme,
-        tooltips({ position: 'fixed' }),
+        tooltips({
+          position: 'fixed',
+          tooltipSpace: view => {
+            const doc = view.dom.ownerDocument.documentElement
+            const pad = 12
+            const verticalPad = pad + 14
+            if (
+              doc.clientWidth <= pad * 2 ||
+              doc.clientHeight <= verticalPad * 2
+            ) {
+              return {
+                top: 0,
+                left: 0,
+                right: doc.clientWidth,
+                bottom: doc.clientHeight,
+              }
+            }
+            return {
+              top: verticalPad,
+              left: pad,
+              right: doc.clientWidth - pad,
+              bottom: doc.clientHeight - verticalPad,
+            }
+          },
+        }),
         closeBrackets(),
         history(),
         EditorView.updateListener.of(update => {
           if (update.docChanged) {
             pendingRestoration = undefined
+            searchError = null
             queryText = update.state.doc.toString()
+          }
+          if (
+            isCompletionPopupOpen(update.startState) !==
+            isCompletionPopupOpen(update.state)
+          ) {
+            forceLinting(update.view)
           }
         }),
         keymap.of([...defaultKeymap, ...historyKeymap]),
@@ -430,6 +484,9 @@
       const next = route.query.q ?? ''
       if (next === routeQuery || !editorView) return
       routeQuery = next
+      if (completionStatus(editorView.state) !== null) {
+        closeCompletion(editorView)
+      }
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: next },
       })
