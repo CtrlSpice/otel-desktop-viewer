@@ -250,18 +250,20 @@ func TestParseOriginAndSameOriginCanonicalIPv6(t *testing.T) {
 		}
 	})
 
-	t.Run("isSameOrigin compares canonical IPv6 host and effective port", func(t *testing.T) {
+	t.Run("isSameOrigin compares canonical IPv6 host and exact port", func(t *testing.T) {
 		assert.True(t, IsSameOrigin("http://[fd00:0:0:0:0:0:0:1]:8000", "[fd00::1]:8000"))
 		assert.True(t, IsSameOrigin("http://[fd00::1]:8000", "[FD00:0:0:0:0:0:0:1]:8000"))
 		assert.True(t, IsSameOrigin("http://[fd00::1]", "[fd00:0:0:0:0:0:0:1]"))
-		assert.True(t, IsSameOrigin("http://[fd00::1]", "[fd00::1]:80"))
-		assert.True(t, IsSameOrigin("https://otel.example.com", "otel.example.com:443"))
 		assert.True(t, IsSameOrigin("https://otel.example.com", "OTEL.EXAMPLE.COM"))
 
 		assert.False(t, IsSameOrigin("http://[fd00::1]:8000", "[fd00::1]:9000"))
 		assert.False(t, IsSameOrigin("http://[fd00::1]", "[fd00::1]:8000"))
+		assert.False(t, IsSameOrigin("http://[fd00::1]", "[fd00::1]:80"))
+		assert.False(t, IsSameOrigin("https://otel.example.com", "otel.example.com:443"))
 		assert.False(t, IsSameOrigin("https://otel.example.com", "otel.example.com:80"))
 		assert.False(t, IsSameOrigin("http://[fd00::1]:8000#", "[fd00::1]:8000"))
+		assert.False(t, IsSameOrigin("http://0.0.0.0:8000", "0.0.0.0:8000"))
+		assert.False(t, IsSameOrigin("http://[::]:8000", "[::]:8000"))
 		assert.False(t, IsSameOrigin("http://0x7f000001:8000", "0x7f000001:8000"))
 	})
 }

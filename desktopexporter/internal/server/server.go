@@ -357,9 +357,12 @@ func isAllowedHost(rawHost, bindAddr string) bool {
 	return hostguard.NewHostMatcher(bindAddr, hostguard.AllowedHosts{}).AllowHost(rawHost)
 }
 
-func parseHostHeader(rawHost string) (string, bool) {
-	host, _, ok := hostguard.ParseHostPort(rawHost)
-	return host, ok
+func parseBindHost(bindAddr string) (string, bool) {
+	return hostguard.ParseExplicitBindHost(bindAddr)
+}
+
+func parseHostPort(rawHost string) (string, string, bool) {
+	return hostguard.ParseHostPort(rawHost)
 }
 
 func isValidPort(port string) bool {

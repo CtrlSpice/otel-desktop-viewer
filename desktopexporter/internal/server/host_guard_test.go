@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 
@@ -45,27 +48,29 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 
 	t.Run("valid host headers", func(t *testing.T) {
 		for _, tc := range []struct {
-			raw  string
-			want string
+			raw      string
+			wantHost string
+			wantPort string
 		}{
-			{"localhost", "localhost"},
-			{"localhost:8000", "localhost"},
-			{"LOCALHOST:8000", "localhost"},
-			{"LocalHost", "localhost"},
-			{"127.0.0.1", "127.0.0.1"},
-			{"127.0.0.1:1", "127.0.0.1"},
-			{"127.0.0.1:65535", "127.0.0.1"},
-			{"[::1]", "::1"},
-			{"[::1]:8000", "::1"},
-			{"[0:0:0:0:0:0:0:1]:8000", "::1"},
-			{"[FD00::1]:8000", "fd00::1"},
-			{"[fd00:0:0:0:0:0:0:1]", "fd00::1"},
-			{"192.168.1.50:8000", "192.168.1.50"},
-			{"dev-box.local:8000", "dev-box.local"},
+			{"localhost", "localhost", ""},
+			{"localhost:8000", "localhost", "8000"},
+			{"LOCALHOST:8000", "localhost", "8000"},
+			{"LocalHost", "localhost", ""},
+			{"127.0.0.1", "127.0.0.1", ""},
+			{"127.0.0.1:1", "127.0.0.1", "1"},
+			{"127.0.0.1:65535", "127.0.0.1", "65535"},
+			{"[::1]", "::1", ""},
+			{"[::1]:8000", "::1", "8000"},
+			{"[0:0:0:0:0:0:0:1]:8000", "::1", "8000"},
+			{"[FD00::1]:8000", "fd00::1", "8000"},
+			{"[fd00:0:0:0:0:0:0:1]", "fd00::1", ""},
+			{"192.168.1.50:8000", "192.168.1.50", "8000"},
+			{"dev-box.local:8000", "dev-box.local", "8000"},
 		} {
-			got, ok := parseHostHeader(tc.raw)
+			gotHost, gotPort, ok := parseHostPort(tc.raw)
 			assert.True(t, ok, "raw=%q", tc.raw)
-			assert.Equal(t, tc.want, got, "raw=%q", tc.raw)
+			assert.Equal(t, tc.wantHost, gotHost, "raw=%q", tc.raw)
+			assert.Equal(t, tc.wantPort, gotPort, "raw=%q", tc.raw)
 		}
 	})
 
@@ -127,6 +132,66 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			"[::ffff:127.0.0.1]:8000",
 			"[::1%lo0]:8000",
 			"[::1%25lo0]:8000",
+			"0.0.0.0",
+			"0.0.0.0:8000",
+			"[::]",
+			"[::]:8000",
+			"[0:0:0:0:0:0:0:0]:8000",
+			"0",
+			"0:8000",
+			"0.0",
+			"0.0:8000",
+			"0x0",
+			"0x0:8000",
+			"0000.0.0.0",
+			"0000.0.0.0:8000",
+			"127.1",
+			"127.1:8000",
+			"0177.0.0.1",
+			"0177.0.0.1:8000",
+			"0x7f000001",
+			"0x7f000001:8000",
+			"2130706433",
+			"2130706433:8000",
+			"0x7f.0.0.1",
+			"0x7f.0.0.1:8000",
+			"l\xc3\xb6calhost:8000",
+		} {
+			gotHost, gotPort, ok := parseHostPort(raw)
+			assert.False(t, ok, "expected rejection for raw=%q (got %q:%q)", raw, gotHost, gotPort)
+		}
+	})
+}
+
+func TestParseBindHost(t *testing.T) {
+	t.Run("valid explicit bind hosts", func(t *testing.T) {
+		for _, tc := range []struct {
+			bindAddr string
+			want     string
+		}{
+			{"127.0.0.1:8000", "127.0.0.1"},
+			{"127.0.0.1:0", "127.0.0.1"},
+			{"localhost:8000", "localhost"},
+			{"[::1]:8000", "::1"},
+			{"192.168.1.50:8000", "192.168.1.50"},
+			{"192.168.1.50:0", "192.168.1.50"},
+			{"[fd00::1]:8000", "fd00::1"},
+			{"[FD00:0:0:0:0:0:0:1]:8000", "fd00::1"},
+			{"Dev-Box.Local:8000", "dev-box.local"},
+		} {
+			got, ok := parseBindHost(tc.bindAddr)
+			assert.True(t, ok, "bindAddr=%q", tc.bindAddr)
+			assert.Equal(t, tc.want, got, "bindAddr=%q", tc.bindAddr)
+		}
+	})
+
+	t.Run("rejected wildcard and non-canonical bind hosts", func(t *testing.T) {
+		for _, bindAddr := range []string{
+			"",
+			":8000",
+			"0.0.0.0:8000",
+			"[::]:8000",
+			"[0:0:0:0:0:0:0:0]:8000",
 			"0:8000",
 			"0.0:8000",
 			"0x0:8000",
@@ -134,10 +199,15 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			"127.1:8000",
 			"0177.0.0.1:8000",
 			"0x7f000001:8000",
-			"l\xc3\xb6calhost:8000",
+			"2130706433:8000",
+			"dev-box.local.:8000",
+			"[::ffff:127.0.0.1]:8000",
+			"[fe80::1%en0]:8000",
+			"[192.168.1.50]:8000",
+			"192.168.1.50",
 		} {
-			got, ok := parseHostHeader(raw)
-			assert.False(t, ok, "expected rejection for raw=%q (got %q)", raw, got)
+			got, ok := parseBindHost(bindAddr)
+			assert.False(t, ok, "expected rejection for bindAddr=%q (got %q)", bindAddr, got)
 		}
 	})
 }
@@ -184,7 +254,10 @@ func TestIsAllowedHost(t *testing.T) {
 				"127.0.0.2:8000",
 				"127.1:8000",
 				"0177.0.0.1:8000",
+				"0x7f000001",
 				"0x7f000001:8000",
+				"2130706433",
+				"2130706433:8000",
 				"0:8000",
 				"0.0:8000",
 				"0x0:8000",
@@ -320,6 +393,66 @@ func TestIsAllowedHost(t *testing.T) {
 			},
 		},
 		{
+			name:     "shorthand unspecified 0 bind allows loopback only",
+			bindAddr: "0:8000",
+			allowed: []string{
+				"localhost:8000",
+				"127.0.0.1:8000",
+				"[::1]:8000",
+			},
+			denied: []string{
+				"0",
+				"0:8000",
+				"0.0.0.0:8000",
+				"evil.example:8000",
+			},
+		},
+		{
+			name:     "shorthand unspecified 0.0 bind allows loopback only",
+			bindAddr: "0.0:8000",
+			allowed: []string{
+				"localhost:8000",
+				"127.0.0.1:8000",
+				"[::1]:8000",
+			},
+			denied: []string{
+				"0.0",
+				"0.0:8000",
+				"0.0.0.0:8000",
+				"evil.example:8000",
+			},
+		},
+		{
+			name:     "shorthand unspecified 0x0 bind allows loopback only",
+			bindAddr: "0x0:8000",
+			allowed: []string{
+				"localhost:8000",
+				"127.0.0.1:8000",
+				"[::1]:8000",
+			},
+			denied: []string{
+				"0x0",
+				"0x0:8000",
+				"0.0.0.0:8000",
+				"evil.example:8000",
+			},
+		},
+		{
+			name:     "leading-zero unspecified 0000.0.0.0 bind allows loopback only",
+			bindAddr: "0000.0.0.0:8000",
+			allowed: []string{
+				"localhost:8000",
+				"127.0.0.1:8000",
+				"[::1]:8000",
+			},
+			denied: []string{
+				"0000.0.0.0",
+				"0000.0.0.0:8000",
+				"0.0.0.0:8000",
+				"evil.example:8000",
+			},
+		},
+		{
 			name:     "empty or malformed bindAddr still allows loopback only",
 			bindAddr: "",
 			allowed: []string{
@@ -356,6 +489,7 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"http://127.0.0.1:3001",
 		"http://[::1]",
 		"http://[::1]:3001",
+		"http://[0:0:0:0:0:0:0:1]:3001",
 	} {
 		assert.True(t, isLoopbackOrigin(allowed), allowed)
 	}
@@ -382,10 +516,62 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"http://localhost:5173#frag",
 		"http://localhost:5173/path",
 		"http://user@localhost:5173",
+		"http://local%68ost:5173",
 		"http://0x7f000001:5173",
+		"http://2130706433:5173",
+		"http://127.1:5173",
+		"http://0177.0.0.1:5173",
+		"http://0.0.0.0:5173",
+		"http://[::]:5173",
 	} {
 		assert.False(t, isLoopbackOrigin(blocked), blocked)
 	}
+}
+
+func TestIsSameOrigin(t *testing.T) {
+	t.Run("matching canonical host and port", func(t *testing.T) {
+		for _, tc := range []struct {
+			origin      string
+			requestHost string
+		}{
+			{"http://192.168.1.50:8000", "192.168.1.50:8000"},
+			{"https://192.168.1.50", "192.168.1.50"},
+			{"http://dev-box.local:8000", "DEV-BOX.LOCAL:8000"},
+			{"https://DEV-BOX.LOCAL", "dev-box.local"},
+			{"http://[fd00::1]:8000", "[fd00:0:0:0:0:0:0:1]:8000"},
+			{"http://[fd00:0:0:0:0:0:0:1]:8000", "[fd00::1]:8000"},
+			{"https://[FD00::1]", "[fd00:0:0:0:0:0:0:1]"},
+		} {
+			assert.True(t, isSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
+		}
+	})
+
+	t.Run("mismatched or malformed origins", func(t *testing.T) {
+		for _, tc := range []struct {
+			origin      string
+			requestHost string
+		}{
+			{"http://192.168.1.50:8000#", "192.168.1.50:8000"},
+			{"http://192.168.1.50:8000#frag", "192.168.1.50:8000"},
+			{"http://192.168.1.50:8000?", "192.168.1.50:8000"},
+			{"http://192.168.1.50:8000/path", "192.168.1.50:8000"},
+			{"http://[fd00::1]:8000", "[fd00:0:0:0:0:0:0:1]:9000"},
+			{"http://[fd00::1]", "[fd00:0:0:0:0:0:0:1]:8000"},
+			{"http://[fd00::1]:8000", "[fd00:0:0:0:0:0:0:1]"},
+			{"http://192.168.1.50", "192.168.1.50:80"},
+			{"http://192.168.1.50:80", "192.168.1.50"},
+			{"https://dev-box.local", "dev-box.local:443"},
+			{"https://dev-box.local:443", "dev-box.local"},
+			{"http://[fd00::1]:8000", "[fd00::2]:8000"},
+			{"http://0.0.0.0:8000", "0.0.0.0:8000"},
+			{"http://[::]:8000", "[::]:8000"},
+			{"http://192.168.1.50:8000", ""},
+			{"ftp://192.168.1.50:8000", "192.168.1.50:8000"},
+			{"http://dev%2dbox.local:8000", "dev-box.local:8000"},
+		} {
+			assert.False(t, isSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
+		}
+	})
 }
 
 func TestHostGuardBlocksDNSRebindingAcrossAllRoutesAndMethods(t *testing.T) {
@@ -419,6 +605,7 @@ func TestHostGuardBlocksDNSRebindingAcrossAllRoutesAndMethods(t *testing.T) {
 		{http.MethodPut, "/api/databases/active", `{"name":"rebound"}`},
 		{http.MethodPut, "/api/settings", `{"browserPort":8001}`},
 		{http.MethodPost, "/api/evals/import", `{}`},
+		{http.MethodPost, "//api//evals//import", `{}`},
 		{http.MethodPost, "/api/import-target/traces", `{}`},
 		{http.MethodGet, "/mcp", ""},
 		{http.MethodPost, "/mcp", `{}`},
@@ -481,7 +668,7 @@ func TestHostGuardBlocksDNSRebindingAcrossAllRoutesAndMethods(t *testing.T) {
 				assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
 				assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 				assert.Empty(t, w.Header().Get("Access-Control-Allow-Methods"))
-				if rt.path == "/api/evals/import" {
+				if path.Clean(rt.path) == "/api/evals/import" {
 					assert.Contains(t, w.Header().Get("Content-Type"), "application/json")
 					var body map[string]string
 					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
@@ -517,6 +704,7 @@ func TestHostGuardPreflightOptionsBeforeCORS(t *testing.T) {
 
 			assert.Equal(t, http.StatusForbidden, w.Code)
 			assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+			assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
 			assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, w.Header().Get("Access-Control-Allow-Methods"))
 		})
@@ -613,11 +801,67 @@ func TestHostGuardBindModesAndLegitimateAccess(t *testing.T) {
 		assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/", "[fd00::1]:8000", "", nil).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:8000"}).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00:0:0:0:0:0:0:1]:8000"}).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[fd00:0:0:0:0:0:0:1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:8000"}).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[::1]:8000", rpcBody, map[string]string{"Origin": "http://[::1]:5173"}).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:8000#"}).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:9000"}).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", "[fd00::2]:8000", "", nil).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", "fd00::1", "", nil).Code)
+	})
+
+	t.Run("empty host wildcard :8000 bind", func(t *testing.T) {
+		s, err := NewServer(":8000", 0, str, zap.NewNop(), nil, WithSettingsManager(settingsMgr))
+		require.NoError(t, err)
+
+		for _, host := range []string{"localhost:8000", "otel.localhost:8000", "127.0.0.1:8000", "[::1]:8000", "10.244.0.15:8000", "[fd00::1]:8000"} {
+			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/databases", host, "", nil).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", host, rpcBody, map[string]string{"Origin": "http://" + host}).Code, host)
+		}
+		for _, badHost := range []string{":8000", "0.0.0.0:8000", "[::]:8000", "evil.example:8000"} {
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", badHost, "", nil).Code, badHost)
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", badHost, rpcBody, map[string]string{"Origin": "http://" + badHost}).Code, badHost)
+		}
+	})
+
+	t.Run("ipv6 wildcard [::]:8000 bind", func(t *testing.T) {
+		s, err := NewServer("[::]:8000", 0, str, zap.NewNop(), nil, WithSettingsManager(settingsMgr))
+		require.NoError(t, err)
+
+		for _, host := range []string{"localhost:8000", "otel.localhost:8000", "127.0.0.1:8000", "[::1]:8000", "10.244.0.15:8000", "[fd00::1]:8000"} {
+			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/databases", host, "", nil).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", host, rpcBody, map[string]string{"Origin": "http://" + host}).Code, host)
+		}
+		for _, badHost := range []string{"[::]:8000", "[0:0:0:0:0:0:0:0]:8000", "0.0.0.0:8000", "evil.example:8000"} {
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", badHost, "", nil).Code, badHost)
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", badHost, rpcBody, map[string]string{"Origin": "http://" + badHost}).Code, badHost)
+		}
+	})
+
+	t.Run("explicit hostname Dev-Box.Local:8000 bind", func(t *testing.T) {
+		s, err := NewServer("Dev-Box.Local:8000", 0, str, zap.NewNop(), nil, WithSettingsManager(settingsMgr))
+		require.NoError(t, err)
+
+		for _, host := range []string{"dev-box.local:8000", "DEV-BOX.LOCAL:8000", "localhost:8000"} {
+			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/databases", host, "", nil).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", host, rpcBody, map[string]string{"Origin": "http://" + host}).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/mcp", host, mcpInitBody, map[string]string{"Origin": "http://" + host}).Code, host)
+		}
+		for _, badHost := range []string{"dev-box.local.:8000", "sub.dev-box.local:8000", "evil.example:8000"} {
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", badHost, "", nil).Code, badHost)
+		}
+		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "dev-box.local:8000", rpcBody, map[string]string{"Origin": "http://dev-box.local:8000#"}).Code)
+		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "dev-box.local:8000", rpcBody, map[string]string{"Origin": "http://evil.example"}).Code)
+	})
+
+	t.Run("shorthand unspecified bind hosts allow loopback only", func(t *testing.T) {
+		for _, bindAddr := range []string{"0:8000", "0.0:8000", "0x0:8000", "0000.0.0.0:8000"} {
+			s, err := NewServer(bindAddr, 0, str, zap.NewNop(), nil)
+			require.NoError(t, err, bindAddr)
+
+			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/databases", "127.0.0.1:8000", "", nil).Code, bindAddr)
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", bindAddr, "", nil).Code, bindAddr)
+			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", "evil.example:8000", "", nil).Code, bindAddr)
+		}
 	})
 
 	t.Run("configured --allowed-host supports exact, suffix, IP, and TLS reverse-proxy Origin/CORS", func(t *testing.T) {
@@ -718,12 +962,45 @@ func TestHostGuardEndToEndOverTCP(t *testing.T) {
 
 			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 			assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+			assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 			if tc.method == http.MethodHead {
 				assert.Empty(t, body)
 			}
 		})
 	}
+
+	sendRawHTTP := func(t *testing.T, rawReq string) *http.Response {
+		t.Helper()
+		conn, dialErr := net.Dial("tcp", ts.Listener.Addr().String())
+		require.NoError(t, dialErr)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		_, writeErr := io.WriteString(conn, rawReq)
+		require.NoError(t, writeErr)
+
+		resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, readErr)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	t.Run("rejects HTTP/1.1 absolute-form spoofed authority over TCP", func(t *testing.T) {
+		resp := sendRawHTTP(t, "GET http://evil.example:8000/api/databases HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nConnection: close\r\n\r\n")
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+		assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+		assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+	})
+
+	t.Run("rejects HTTP/1.1 duplicate Host headers over TCP", func(t *testing.T) {
+		for _, rawReq := range []string{
+			"GET /api/databases HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nHost: evil.example:8000\r\nConnection: close\r\n\r\n",
+			"GET /api/databases HTTP/1.1\r\nHost: evil.example:8000\r\nHost: 127.0.0.1:8000\r\nConnection: close\r\n\r\n",
+		} {
+			resp := sendRawHTTP(t, rawReq)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		}
+	})
 
 	// Legitimate TCP request to the server's loopback address succeeds.
 	resp, err := client.Get(ts.URL + "/api/databases")

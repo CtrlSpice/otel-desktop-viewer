@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 )
 
@@ -241,9 +240,9 @@ func IsLoopbackOrigin(origin string) bool {
 }
 
 // IsSameOrigin reports whether origin matches requestHost by canonical host
-// and effective port (applying scheme defaults 80/443 when a port is omitted).
+// and port (comparing exact port strings after canonicalizing IPv6 literals).
 func IsSameOrigin(origin, requestHost string) bool {
-	scheme, originHost, originPort, ok := ParseOrigin(origin)
+	_, originHost, originPort, ok := ParseOrigin(origin)
 	if !ok {
 		return false
 	}
@@ -251,7 +250,7 @@ func IsSameOrigin(origin, requestHost string) bool {
 	if !ok {
 		return false
 	}
-	return originHost == reqHost && effectivePort(scheme, originPort) == effectivePort(scheme, reqPort)
+	return originHost == reqHost && originPort == reqPort
 }
 
 // ParseOrigin strictly validates an HTTP or HTTPS Origin header with no user
@@ -290,8 +289,9 @@ func ParseOrigin(origin string) (scheme, host, port string, ok bool) {
 
 // ParseHostPort strictly validates an HTTP Host header or URL host:port value
 // and returns its canonical lowercase host (unbracketed for IPv6) and optional
-// explicit port. Shorthand/non-canonical numeric or hex IPv4 literals (such as
-// 0, 0.0, 0x0, 0000.0.0.0, 127.1, 0x7f000001) are rejected.
+// explicit port. Unspecified addresses (0.0.0.0, ::) and shorthand/non-canonical
+// numeric or hex IPv4 literals (0, 0.0, 0x0, 0000.0.0.0, 127.1, 0x7f000001)
+// are rejected.
 func ParseHostPort(rawHost string) (host, port string, ok bool) {
 	if rawHost == "" {
 		return "", "", false
@@ -305,54 +305,37 @@ func ParseHostPort(rawHost string) (host, port string, ok bool) {
 	if strings.ContainsAny(rawHost, `/\@?#%,;`) {
 		return "", "", false
 	}
-	if strings.HasPrefix(rawHost, "[") {
-		var rawIP string
-		if strings.HasSuffix(rawHost, "]") {
-			rawIP = rawHost[1 : len(rawHost)-1]
-		} else {
-			var err error
-			rawIP, port, err = net.SplitHostPort(rawHost)
-			if err != nil || !IsValidPort(port) {
-				return "", "", false
-			}
-		}
-		addr, err := netip.ParseAddr(rawIP)
-		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
-			return "", "", false
-		}
-		return addr.String(), port, true
-	}
-	if strings.ContainsAny(rawHost, "[]") {
-		return "", "", false
-	}
-	host = rawHost
-	if strings.Contains(rawHost, ":") {
+
+	bracketed := strings.HasPrefix(rawHost, "[")
+	switch {
+	case bracketed && strings.HasSuffix(rawHost, "]"):
+		host = rawHost[1 : len(rawHost)-1]
+	case bracketed || strings.Contains(rawHost, ":"):
 		var err error
 		host, port, err = net.SplitHostPort(rawHost)
 		if err != nil || !IsValidPort(port) {
 			return "", "", false
 		}
+	default:
+		host = rawHost
 	}
-	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+
+	canonical, ok := normalizeHost(host, bracketed)
+	if !ok {
 		return "", "", false
 	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		isLower := c >= 'a' && c <= 'z'
-		isUpper := c >= 'A' && c <= 'Z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isUpper && !isDigit && c != '-' && c != '.' && c != '_' {
-			return "", "", false
-		}
+	return canonical, port, true
+}
+
+// ParseExplicitBindHost extracts a canonical non-wildcard bind host from
+// bindAddr (host:port), returning ("", false) for wildcard binds (0.0.0.0, ::,
+// :port) or malformed/non-canonical bind addresses.
+func ParseExplicitBindHost(bindAddr string) (string, bool) {
+	t := parseBindTarget(bindAddr)
+	if t.host == "" {
+		return "", false
 	}
-	host = strings.ToLower(host)
-	if addr, err := netip.ParseAddr(host); err == nil && addr.Is4() {
-		return addr.String(), port, true
-	}
-	if endsInNumericOrHexLabel(host) {
-		return "", "", false
-	}
-	return host, port, true
+	return t.host, true
 }
 
 // IsValidPort reports whether port is a canonical decimal TCP port in 1..65535
@@ -361,13 +344,55 @@ func IsValidPort(port string) bool {
 	if len(port) == 0 || len(port) > 5 || port[0] < '1' || port[0] > '9' {
 		return false
 	}
-	for i := 1; i < len(port); i++ {
-		if port[i] < '0' || port[i] > '9' {
+	var n int
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
 			return false
 		}
+		n = n*10 + int(c-'0')
 	}
-	p, err := strconv.Atoi(port)
-	return err == nil && p >= 1 && p <= 65535
+	return n <= 65535
+}
+
+// normalizeHost validates and canonicalizes a bare host (without brackets or
+// port). Bracketed hosts must be canonical non-unspecified IPv6 literals;
+// unbracketed hosts must be canonical non-unspecified IPv4 literals or ASCII
+// DNS hostnames that do not end in a numeric/hex IPv4 shorthand label.
+func normalizeHost(host string, bracketed bool) (string, bool) {
+	if host == "" {
+		return "", false
+	}
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || addr.IsUnspecified() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if !addr.Is4() || addr.IsUnspecified() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return "", false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isUpper && !isDigit && c != '-' && c != '.' && c != '_' {
+			return "", false
+		}
+	}
+	lower := strings.ToLower(host)
+	if endsInNumericOrHexLabel(lower) {
+		return "", false
+	}
+	return lower, true
 }
 
 func parseBindTarget(bindAddr string) bindTarget {
@@ -378,12 +403,13 @@ func parseBindTarget(bindAddr string) bindTarget {
 	if err != nil || (bindPort != "0" && !IsValidPort(bindPort)) {
 		return bindTarget{}
 	}
-	bindHost = strings.ToLower(strings.TrimSpace(bindHost))
-	if bindHost == "" {
+	bracketed := strings.HasPrefix(bindAddr, "[")
+	if !bracketed && bindHost == "" {
 		return bindTarget{wildcard: true}
 	}
-	if addr, err := netip.ParseAddr(bindHost); err == nil {
-		if addr.Zone() != "" || addr.Is4In6() {
+	if bracketed {
+		addr, err := netip.ParseAddr(bindHost)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
 			return bindTarget{}
 		}
 		if addr.IsUnspecified() {
@@ -391,14 +417,20 @@ func parseBindTarget(bindAddr string) bindTarget {
 		}
 		return bindTarget{host: addr.String()}
 	}
-	if strings.ContainsAny(bindHost, ":[]/\\@?#%,;") {
-		return bindTarget{}
+	if addr, err := netip.ParseAddr(bindHost); err == nil {
+		if !addr.Is4() {
+			return bindTarget{}
+		}
+		if addr.IsUnspecified() {
+			return bindTarget{wildcard: true}
+		}
+		return bindTarget{host: addr.String()}
 	}
-	host, _, ok := ParseHostPort(bindHost)
+	canonical, ok := normalizeHost(bindHost, false)
 	if !ok {
 		return bindTarget{}
 	}
-	return bindTarget{host: host}
+	return bindTarget{host: canonical}
 }
 
 func parseAllowedHostEntry(entry string) (entryKind, string, error) {
@@ -583,18 +615,4 @@ func isNumericOrHexLabel(label string) bool {
 		return true
 	}
 	return false
-}
-
-func effectivePort(scheme, port string) string {
-	if port != "" {
-		return port
-	}
-	switch scheme {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
 }
