@@ -475,7 +475,12 @@ test "McpEndpointLive enforces HTTP content-type, DELETE /mcp, and bounded sessi
     let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_sessions: 2u64 }))
     let state_ref = std.sync.Shared.share(state)
 
-    let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live, McpEndpointLive(state_ref) } {
+    let res: Option<()> = provide {
+        query.Engine.Fixture(f_ref)
+        std.sys.Random.Live
+        self_telemetry.SelfTelemetry.Disabled
+        McpEndpointLive(state_ref)
+    } {
         try {
             assert receiver_otlp_http.McpEndpoint.enabled()
 
@@ -616,4 +621,344 @@ test "Regression (Finding #1 & #8): late older-epoch response never regresses Ep
     let focused_json = format_trace_detail_json(focused)
     assert focused_json.contains("\"parentSpanId\":\"1111111111111111\"")
     assert !focused_json.contains("\"parentSpanId\":\"2222222222222222\"")
+}
+
+test "McpEndpointLive and dispatch_jsonrpc_traced emit viewer.rpc spans, rpc.encode children, W3C traceparent, and error events" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {}))
+    let state_ref = std.sync.Shared.share(state)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+        let mem = self_telemetry.MemoryHandle.new(.Enabled)
+        let mem_ref = mem.share()
+        defer self_telemetry.MemoryHandle.release(move mem)
+        defer self_telemetry.MemoryHandle.release(move mem_ref)
+
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let .Some(expected_parent) = self_telemetry.parse_traceparent(tp) else {
+            assert false
+            return
+        }
+
+        let res: Option<()> = provide {
+            query.Engine.Fixture(f_ref)
+            self_telemetry.SelfTelemetry.Memory(mem_ref)
+            McpEndpointLive(state_ref)
+        } {
+            try {
+                // 1. Initialize via HTTP with W3C traceparent header.
+                let init_req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\ntraceparent: ${tp}\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+                )?
+                let init_resp = receiver_otlp_http.McpEndpoint.handle(init_req)
+                assert init_resp.status == 200u16
+                let sid = init_resp.header("Mcp-Session-Id").get()?
+
+                // 2. Call unknown method -> Error status + exception event.
+                let bad_req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\nMcp-Session-Id: ${sid}\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no/such\"}"
+                )?
+                let _bad_resp = receiver_otlp_http.McpEndpoint.handle(bad_req)
+
+                // 3. Stdio-style call with params._meta.traceparent.
+                let meta_call = dispatch_jsonrpc_traced(
+                    state_ref
+                    .None
+                    false
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"_meta\":{\"traceparent\":\"${tp}\"}}}"
+                    .None
+                )
+                assert meta_call.response_json.is_some()
+
+                // 4. Malformed JSON -> fallback "desktopexporter.rpc" span + Error status.
+                let parse_err = dispatch_jsonrpc_traced(state_ref, .None, false, "{bad-json", .None)
+                assert parse_err.response_json.is_some()
+            }
+        }
+        assert res.is_some()
+
+        let snap = mem.snapshot()
+        // 4 calls x (1 rpc.encode child + 1 viewer.rpc parent) = 8 spans.
+        assert snap.spans.len() == 8u64
+
+        // Call 1: initialize inherited traceparent, status Unset, encode child linked to RPC span.
+        let s_init_enc = snap.spans[0u64]
+        let s_init = snap.spans[1u64]
+        assert s_init.name == "viewer.rpc initialize"
+        assert s_init.trace_id == expected_parent.trace_id
+        assert s_init.parent_span_id == .Some(expected_parent.parent_span_id)
+        assert s_init.status == signals.SpanStatus.Unset
+        assert s_init_enc.name == self_telemetry.SPAN_RPC_ENCODE
+        assert s_init_enc.parent_span_id == .Some(s_init.span_id)
+
+        // Call 2: unknown method recorded exception event + Error status.
+        let s_bad = snap.spans[3u64]
+        assert s_bad.name == "viewer.rpc no/such"
+        assert s_bad.status.is_error()
+        assert s_bad.events.len() == 1u64
+        assert s_bad.events[0u64].name == "exception"
+
+        // Call 3: params._meta.traceparent linked cleanly.
+        let s_ping = snap.spans[5u64]
+        assert s_ping.name == "viewer.rpc ping"
+        assert s_ping.trace_id == expected_parent.trace_id
+        assert s_ping.parent_span_id == .Some(expected_parent.parent_span_id)
+        assert s_ping.status == signals.SpanStatus.Unset
+
+        // Call 4: malformed JSON falls back to "desktopexporter.rpc" + Error status.
+        let s_parse = snap.spans[7u64]
+        assert s_parse.name == self_telemetry.SPAN_RPC_FALLBACK
+        assert s_parse.status.is_error()
+    }
+
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move f_ref)
+    std.sync.Shared.release_mutex(move f_shared)
+}
+
+test "MCP /mcp bounds hostile method cardinality, truncates 100 KiB method strings, and ignores _meta.traceparent when HTTP traceparent header is malformed" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {}))
+    let state_ref = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move state_ref)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+
+        let mem = self_telemetry.MemoryHandle.with_limits(.Enabled, 32u64, 2u64)
+        let mem_ref = mem.share()
+        defer self_telemetry.MemoryHandle.release(move mem)
+        defer self_telemetry.MemoryHandle.release(move mem_ref)
+
+        let meta_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let .Some(meta_parent) = self_telemetry.parse_traceparent(meta_tp) else {
+            assert false
+            return
+        }
+
+        // Build a 100 KiB hostile method string.
+        let big_buf = std.bytes.Bytes.new()
+        for _ in 0u64..102_400u64 {
+            big_buf.push_byte('m')
+        }
+        let big_method = big_buf.into_str_lossy()
+
+        let res: Option<()> = provide {
+            query.Engine.Fixture(f_ref)
+            self_telemetry.SelfTelemetry.Memory(mem_ref)
+            McpEndpointLive(state_ref)
+        } {
+            try {
+                // 1. Explicit malformed HTTP `traceparent` header must NOT fall back to `params._meta.traceparent`.
+                let init_req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\ntraceparent: not-a-valid-traceparent\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"_meta\":{\"traceparent\":\"${meta_tp}\"}}}"
+                )?
+                let init_resp = receiver_otlp_http.McpEndpoint.handle(init_req)
+                assert init_resp.status == 200u16
+
+                // 2. Pre-session rejection of canonical `tools/call` (missing Mcp-Session-Id) -> histogram uses `<unknown>`.
+                let pre_req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"discover_telemetry\"}}"
+                )?
+                let pre_resp = receiver_otlp_http.McpEndpoint.handle(pre_req)
+                assert pre_resp.status == 400u16
+
+                // 3. 200 distinct unauthenticated unknown methods -> all collapse into `<unknown>`.
+                for i in 0u64..200u64 {
+                    let req = make_test_http_request(
+                        "POST"
+                        "/mcp"
+                        "Content-Type: application/json\r\n"
+                        "{\"jsonrpc\":\"2.0\",\"id\":${10u64 + i},\"method\":\"evil/method-${i}\"}"
+                    )?
+                    let resp = receiver_otlp_http.McpEndpoint.handle(req)
+                    assert resp.status == 400u16
+                }
+
+                // 4. Oversized 100 KiB method string -> span name & error_msg strictly truncated.
+                let huge_req = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"${big_method}\"}"
+                )?
+                let huge_resp = receiver_otlp_http.McpEndpoint.handle(huge_req)
+                assert huge_resp.status == 400u16
+
+                // 5. Ingest (traces/logs/metrics) and Retention must NEVER be starved!
+                let t1 = self_telemetry.SelfTelemetry.begin_ingest(.Traces, 1i64)
+                self_telemetry.SelfTelemetry.end_ingest(t1, .None)
+                let t2 = self_telemetry.SelfTelemetry.begin_ingest(.Logs, 1i64)
+                self_telemetry.SelfTelemetry.end_ingest(t2, .None)
+                let t3 = self_telemetry.SelfTelemetry.begin_ingest(.Metrics, 1i64)
+                self_telemetry.SelfTelemetry.end_ingest(t3, .None)
+                let tr = self_telemetry.SelfTelemetry.begin_retention()
+                self_telemetry.SelfTelemetry.end_retention(tr, 2000i64, 1000i64, .None)
+            }
+        }
+        assert res.is_some()
+
+        let snap = mem.snapshot()
+        assert snap.dropped_metric_points == 0u64
+
+        // Call 1 (`initialize`) must have started a fresh root trace instead of inheriting `meta_parent`.
+        let s_init = snap.spans[1u64]
+        assert s_init.name == "viewer.rpc initialize"
+        assert s_init.trace_id != meta_parent.trace_id
+        assert s_init.parent_span_id is .None
+
+        // Every stored span's name and error message must stay strictly capped.
+        for i in 0u64..snap.spans.len() {
+            let sp = snap.spans[i]
+            assert sp.name.len() <= self_telemetry.SPAN_RPC_PREFIX.len() + self_telemetry.MAX_METHOD_BYTES
+            if sp.status is signals.SpanStatus.Error { message } {
+                assert message.len() <= self_telemetry.MAX_ERROR_MSG_BYTES
+            }
+        }
+
+        // Verify histograms: 3 ingest + 1 retention + 2 initialize + 2 `<unknown>` = 8 series (never starved!).
+        assert snap.histograms.len() == 8u64
+        let saw_ingest: u64 = 0u64
+        let saw_ret: u64 = 0u64
+        let saw_unk_dur: u64 = 0u64
+        let saw_unk_bytes: u64 = 0u64
+        for i in 0u64..snap.histograms.len() {
+            let h = snap.histograms[i]
+            match h.instrument {
+                .IngestDuration => { saw_ingest += 1u64 }
+                .RetentionDuration => { saw_ret += 1u64 }
+                .RpcDuration => {
+                    if h.attr == (self_telemetry.SeriesAttr.Method { name: self_telemetry.UNKNOWN_RPC_METHOD }) {
+                        assert h.count == 202u64
+                        saw_unk_dur += 1u64
+                    }
+                }
+                .RpcResponseBytes => {
+                    if h.attr == (self_telemetry.SeriesAttr.Method { name: self_telemetry.UNKNOWN_RPC_METHOD }) {
+                        assert h.count == 202u64
+                        saw_unk_bytes += 1u64
+                    }
+                }
+            }
+        }
+        assert saw_ingest == 3u64 && saw_ret == 1u64 && saw_unk_dur == 1u64 && saw_unk_bytes == 1u64
+    }
+}
+
+priv layer FailStdoutStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "stdout")
+    }
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "stdout")
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+    }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+test "serve_stdio flushes periodically every 64 requests and flushes on early stdout error via defer" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+        let ep = self_telemetry.ValidatedEndpoint.parse("http://127.0.0.1:4318")?
+
+        // 1. Feed 65 requests -> periodic flush triggers at #64 mid-session, then final defer flush at EOF!
+        let lines = std.bytes.Bytes.new()
+        for i in 0u64..65u64 {
+            lines.push_str("{\"jsonrpc\":\"2.0\",\"id\":${i + 1u64},\"method\":\"ping\"}\n")
+        }
+        let input_65 = lines.into_str_lossy()
+
+        let ok_stub_1 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 200u16, ""))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/metrics" }, 200u16, ""))
+        let h1 = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
+        let h1_ref = h1.share()
+        defer self_telemetry.OtlpHttpHandle.release(move h1)
+        defer self_telemetry.OtlpHttpHandle.release(move h1_ref)
+
+        provide {
+            std.sys.Stdio.Capture
+            query.Engine.Fixture(f_ref)
+            http.Client.Stub(move ok_stub_1)
+            self_telemetry.SelfTelemetry.OtlpHttp(h1_ref)
+        } {
+            std.sys.Stdio.CaptureControl.feed_text(input_65)
+            serve_stdio(ServerConfig {})?
+        }
+        let st1 = h1.stats()
+        assert st1.exported_trace_batches == 2u64
+        assert st1.exported_metric_batches == 2u64
+        assert st1.export_errors == 0u64
+
+        // 2. Stdout write fails with BrokenPipe on the very first response -> `defer SelfTelemetry.flush()`
+        //    must STILL export the recorded RPC span and histograms before propagating IoError!
+        let ok_stub_2 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 200u16, ""))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/metrics" }, 200u16, ""))
+        let h2 = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
+        let h2_ref = h2.share()
+        defer self_telemetry.OtlpHttpHandle.release(move h2)
+        defer self_telemetry.OtlpHttpHandle.release(move h2_ref)
+
+        let io_res: Result<(), std.sys.IoError> = provide {
+            std.sys.Stdio.Capture
+            FailStdoutStdio
+            query.Engine.Fixture(f_ref)
+            http.Client.Stub(move ok_stub_2)
+            self_telemetry.SelfTelemetry.OtlpHttp(h2_ref)
+        } {
+            std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            try { serve_stdio(ServerConfig {})? }
+        }
+        assert io_res is .Err(_)
+        let st2 = h2.stats()
+        assert st2.exported_trace_batches == 1u64
+        assert st2.exported_metric_batches == 1u64
+        assert st2.export_errors == 0u64
+    }
 }

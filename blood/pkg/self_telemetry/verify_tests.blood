@@ -1,0 +1,141 @@
+namespace self_telemetry
+
+// Property tests and fuzz harnesses for pure self_telemetry parsers, recorder, and protobuf encoders.
+
+priv fn draw_nonzero_u64(mut t: std.Tape) -> u64 {
+    let v = std.Draw.draw<u64>(mut t)
+    if v == 0u64 { 1u64 } else { v }
+}
+
+test "property: W3C traceparent format and parse round-trip across arbitrary non-zero IDs" {
+    verify.property(.{ name: "w3c_traceparent_roundtrip", seed: 401u64, trials: 256u64 }) { mut t =>
+        let hi = std.Draw.draw<u64>(mut t)
+        let lo = draw_nonzero_u64(mut t)
+        let sid_bits = draw_nonzero_u64(mut t)
+        let flags = std.Draw.draw<u8>(mut t)
+        let .Ok(tid) = try ids.TraceId.from_parts(hi, lo) else { return false }
+        let .Ok(sid) = try ids.SpanId.from_u64(sid_bits) else { return false }
+        let ctx = TraceContext { trace_id: tid, parent_span_id: sid, trace_flags: flags }
+        let wire = format_traceparent(ctx)
+        parse_traceparent(wire) == .Some(ctx)
+    }
+}
+
+test "property: ValidatedEndpoint normalization is idempotent and preserves port and host" {
+    verify.property(.{ name: "endpoint_parse_idempotent", seed: 402u64, trials: 256u64 }) { mut t =>
+        let use_https = t.pick(2u64) == 1u64
+        let use_scheme = t.pick(2u64) == 1u64
+        let use_slash = use_scheme && t.pick(2u64) == 1u64
+        let port = t.uint_span(1u64, 65_535u64).to_u16()
+        let host = match t.pick(4u64) {
+            0u64 => "127.0.0.1"
+            1u64 => "localhost"
+            2u64 => "[::1]"
+            _ => "collector.internal"
+        }
+        let raw = if use_scheme {
+            let sch = if use_https { "HTTPS" } else { "HTTP" }
+            let trail = if use_slash { "/" } else { "" }
+            " ${sch}://${host}:${port}${trail} "
+        } else {
+            "${host}:${port}"
+        }
+        let .Ok(ep1) = try ValidatedEndpoint.parse(raw) else { return false }
+        let .Ok(ep2) = try ValidatedEndpoint.parse(ep1.base_url()) else { return false }
+        ep1.port() == port && ep2.port() == port && ep1.host() == ep2.host() && ep1.base_url() == ep2.base_url()
+    }
+}
+
+test "property: explicit-bucket histogram count equals sum of bucket counts and tracks min/max" {
+    verify.property(.{ name: "histogram_bucket_conservation", seed: 403u64, trials: 256u64 }) { mut t =>
+        let ts = ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+        let rec = TelemetryRecorder.new(.Enabled, ts)
+        let n = t.uint_span(1u64, 32u64)
+        let inst: HistogramInstrument = match t.pick(4u64) {
+            0u64 => .IngestDuration
+            1u64 => .RpcDuration
+            2u64 => .RpcResponseBytes
+            _ => .RetentionDuration
+        }
+        let expected_min = 1e18
+        let expected_max = -1.0
+        for _ in 0u64..n {
+            let raw_u = t.uint_span(0u64, 5_000_000u64)
+            let v = raw_u.to_f64() / 100.0
+            if v < expected_min { expected_min = v }
+            if v > expected_max { expected_max = v }
+            match inst {
+                .IngestDuration => rec.record_ingest_duration(.Traces, v, ts)
+                .RpcDuration => rec.record_rpc_duration("ping", v, ts)
+                .RpcResponseBytes => rec.record_rpc_response_bytes("ping", v, ts)
+                .RetentionDuration => rec.record_retention_duration(v, ts)
+            }
+        }
+        let snap = rec.snapshot(ts)
+        if snap.histograms.len() != 1u64 { return false }
+        let h = snap.histograms[0u64]
+        if h.count != n { return false }
+        if h.bucket_counts.len() != h.explicit_bounds_len() + 1u64 { return false }
+        let bucket_sum: u64 = 0u64
+        for i in 0u64..h.bucket_counts.len() {
+            bucket_sum += h.bucket_counts[i]
+        }
+        bucket_sum == n && h.min == expected_min && h.max == expected_max
+    }
+}
+
+test "fuzz: parse_traceparent and ValidatedEndpoint.parse never crash on arbitrary UTF-8 or ASCII" (_seed: u64, mut t: std.Tape) {
+    let raw = if t.bool() { t.utf8(96u64) } else { t.ascii(96u64) }
+    let tp_ok = match parse_traceparent(raw) {
+        .Some(ctx) => format_traceparent(ctx).len() == 55u64 && parse_traceparent(format_traceparent(ctx)) == .Some(ctx)
+        .None => true
+    }
+    assert tp_ok
+    let ep_ok = match try ValidatedEndpoint.parse(raw) {
+        .Ok(ep) => match try ValidatedEndpoint.parse(ep.base_url()) {
+            .Ok(ep2) => ep.port() >= 1u16 && !ep.host().is_empty() && ep2.port() == ep.port()
+            .Err(_) => false
+        }
+        .Err(_) => true
+    }
+    assert ep_ok
+    let opt_ok = match try parse_optional_endpoint(raw) {
+        .Ok(.Some(ep)) => ep.port() >= 1u16
+        .Ok(.None) | .Err(_) => true
+    }
+    assert opt_ok
+    let _lb = is_loopback_or_wildcard_host(raw)
+}
+
+test "fuzz: TelemetryRecorder and OTLP protobuf encoders preserve invariants on random batches" (_seed: u64, mut t: std.Tape) {
+    let ts = ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64 + t.uint_span(0u64, 1_000_000u64))
+    let rec = TelemetryRecorder.with_limits(.Enabled, ts, 8u64, 4u64)
+    let n = t.uint_span(0u64, 16u64)
+    for i in 0u64..n {
+        let v = t.uint_span(0u64, 100_000u64).to_f64() / 10.0
+        rec.record_rpc_duration(if (i & 1u64) == 0u64 { "ping" } else { "tools/call" }, v, ts)
+        if (try ids.TraceId.from_parts(1u64, i + 1u64)) is .Ok(tid) {
+            if (try ids.SpanId.from_u64(i + 1u64)) is .Ok(sid) {
+                rec.push_span(RecordedSpan {
+                    trace_id: tid
+                    span_id: sid
+                    parent_span_id: .None
+                    name: SPAN_INGEST
+                    kind: .Internal
+                    start_time_unix_nano: ts
+                    end_time_unix_nano: ts
+                    attributes: [KeyValue.int("items", i.to_i64())]
+                    events: []
+                    status: .Unset
+                })
+            }
+        }
+    }
+    assert rec.span_count() <= 8u64
+    assert rec.series_count() <= 4u64
+    let batch = rec.drain_export_batch(ts)
+    let tb = encode_export_trace_request(batch.spans.view_of())
+    let mb = encode_export_metrics_request(batch.histograms.view_of())
+    assert tb.is_empty() == batch.spans.is_empty()
+    assert mb.is_empty() == batch.histograms.is_empty()
+}

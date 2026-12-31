@@ -1,0 +1,119 @@
+namespace self_telemetry
+
+// Zero-allocation W3C Trace Context Level 1 `traceparent` parser.
+// Validates `version-trace_id-parent_id-trace_flags` strictly in lowercase hex,
+// rejecting version `ff`, all-zero `trace_id`, and all-zero `parent_id`.
+
+/// Parsed W3C `traceparent` context carried on incoming RPC/MCP requests.
+@derive(Copy, Eq, Hash, Show)
+pub struct TraceContext {
+    pub trace_id: ids.TraceId
+    pub parent_span_id: ids.SpanId
+    pub trace_flags: u8
+}
+
+priv fn lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_lower_hex_u8(bs: [u8], at: u64) -> Option<u8> {
+    let .Some(hi) = lower_hex_nibble(bs[at]) else { return .None }
+    let .Some(lo) = lower_hex_nibble(bs[at + 1u64]) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+priv fn parse_lower_hex_u64(bs: [u8], start: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in 0u64..16u64 {
+        let .Some(nib) = lower_hex_nibble(bs[start + i]) else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parses a W3C `traceparent` header with zero heap allocations.
+///
+/// Format: `<2 lower hex version>-<32 lower hex trace_id>-<16 lower hex parent_id>-<2 lower hex flags>`.
+/// Leading/trailing ASCII HTTP OWS (`' '`, `'\t'`) is trimmed; uppercase hex, version `ff`,
+/// trailing bytes on version `00`, all-zero `trace_id`, and all-zero `parent_id` all return `.None`.
+@budget(max_heap_allocs: 0)
+pub fn parse_traceparent(header: view str) -> Option<TraceContext> {
+    let raw: [u8] = header
+    let start: u64 = 0u64
+    let end: u64 = raw.len
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t') {
+        end -= 1u64
+    }
+    let bs: [u8] = raw[start..end]
+    if bs.len < 55u64 {
+        return .None
+    }
+    if bs[2u64] != '-' || bs[35u64] != '-' || bs[52u64] != '-' {
+        return .None
+    }
+
+    let .Some(version) = parse_lower_hex_u8(bs, 0u64) else {
+        return .None
+    }
+    if version == 0xffu8 {
+        return .None
+    }
+    if version == 0x00u8 {
+        if bs.len != 55u64 {
+            return .None
+        }
+    } else if bs.len > 55u64 {
+        // W3C Trace Context Level 1 forward compatibility for versions 01..fe:
+        // extra fields must be separated by '-' and have at least one byte after '-'.
+        if bs.len < 57u64 || bs[55u64] != '-' {
+            return .None
+        }
+    }
+
+    let .Some(tid_hi) = parse_lower_hex_u64(bs, 3u64) else { return .None }
+    let .Some(tid_lo) = parse_lower_hex_u64(bs, 19u64) else { return .None }
+    let .Some(sid_bits) = parse_lower_hex_u64(bs, 36u64) else { return .None }
+    let .Some(flags) = parse_lower_hex_u8(bs, 53u64) else { return .None }
+
+    let trace_id = ids.TraceId.from_parts(tid_hi, tid_lo) catch {
+        ids.InvalidTraceId.AllZero
+        | ids.InvalidTraceId.BadLength { .. }
+        | ids.InvalidTraceId.BadHex
+        | ids.InvalidTraceId.BadBase64
+        | ids.InvalidTraceId.BadUuid => return .None
+    }
+    let parent_span_id = ids.SpanId.from_u64(sid_bits) catch {
+        ids.InvalidSpanId.AllZero
+        | ids.InvalidSpanId.BadLength { .. }
+        | ids.InvalidSpanId.BadHex
+        | ids.InvalidSpanId.BadBase64 => return .None
+    }
+    .Some(TraceContext {
+        trace_id: trace_id
+        parent_span_id: parent_span_id
+        trace_flags: flags
+    })
+}
+
+/// Formats `ctx` as a canonical W3C version-00 `traceparent` header string.
+pub fn format_traceparent(ctx: TraceContext) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("00-")
+    ctx.trace_id.push_hex_into(mut out)
+    out.push_byte('-')
+    ctx.parent_span_id.push_hex_into(mut out)
+    out.push_byte('-')
+    out.push_hex(ctx.trace_flags.to_u64(), 2u64, .Lower)
+    out.into_str_lossy()
+}

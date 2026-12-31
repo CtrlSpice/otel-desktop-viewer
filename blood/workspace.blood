@@ -5,6 +5,7 @@ Workspace {
         "pkg/ids"
         "pkg/hostguard"
         "pkg/signals"
+        "pkg/self_telemetry"
         "pkg/metrics_math"
         "pkg/redaction"
         "pkg/variant"

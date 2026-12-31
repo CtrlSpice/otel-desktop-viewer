@@ -161,8 +161,10 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
 
             provide {
                 coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
+                receiver_otlp_http.InstrumentedTelemetrySink
                 coalescer.HealthProbeCoord(probe_coord)
                 query.Engine.Live(query_coord)
+                self_telemetry.SelfTelemetry.Disabled
                 mcp_server.McpEndpointLive(mcp_ref)
             } {
                 scope {

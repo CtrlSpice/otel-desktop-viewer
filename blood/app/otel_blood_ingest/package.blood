@@ -6,6 +6,7 @@ Package {
         Dep { name: "ids" }
         Dep { name: "hostguard" }
         Dep { name: "signals" }
+        Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "metrics_math" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }

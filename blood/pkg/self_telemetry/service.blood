@@ -1,0 +1,542 @@
+namespace self_telemetry
+
+// Idiomatic Blood `service` / `layer` / `provide` middleware for self-telemetry.
+//
+// How Blood's effect composition works here:
+//   1. Libraries declare `needs { self_telemetry.SelfTelemetry }` and call
+//      `SelfTelemetry.begin_*` / `SelfTelemetry.end_*` unconditionally.
+//   2. `default SelfTelemetry.Disabled` means opt-out is automatic: when an app
+//      does not override `SelfTelemetry`, every call resolves to the zero-alloc
+//      `SelfTelemetry.Disabled` layer with no heap allocations or syscalls.
+//   3. Tests swap in `provide { self_telemetry.SelfTelemetry.Memory(mem) } { ... }`
+//      to inspect exact recorded spans and histograms without any sockets.
+//   4. Production `main` swaps in `provide { self_telemetry.SelfTelemetry.OtlpHttp(h) } { ... }`
+//      at the process root when `--self-telemetry-endpoint` is configured.
+
+/// Stack-allocated span handle returned by `SelfTelemetry.begin_*`.
+///
+/// All fields are `priv` so callers cannot forge active tokens or fake timestamps.
+/// Under `SelfTelemetry.Disabled` (and `begin_ingest` under `SelfExport`), `active`
+/// is `false` and the token carries zero heap memory.
+@derive(Eq, Show)
+pub struct SpanToken {
+    priv active: bool
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv start_wall_ns: u64
+    priv start_mono_ns: u64
+    priv signal: IngestSignal
+    priv items: i64
+}
+
+pub fn SpanToken.inactive() -> SpanToken {
+    SpanToken {
+        active: false
+        trace_id: .None
+        span_id: .None
+        parent_span_id: .None
+        start_wall_ns: 0u64
+        start_mono_ns: 0u64
+        signal: .Traces
+        items: 0i64
+    }
+}
+
+pub fn SpanToken.is_active(tok: SpanToken) -> bool { tok.active }
+
+/// Shareable self-telemetry service wired across Blood's ingest, MCP/RPC, and retention seams.
+///
+/// Defaults to `SelfTelemetry.Disabled` (zero heap allocations, zero syscalls, zero I/O).
+pub shareable service SelfTelemetry default SelfTelemetry.Disabled {
+    /// Active telemetry mode (`Disabled`, `Enabled`, or `SelfExport`).
+    fn mode() -> TelemetryMode
+
+    /// Starts a `desktopexporter.ingest` span. Suppressed (`inactive`) in `Disabled` and `SelfExport`.
+    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken
+
+    /// Ends a `desktopexporter.ingest` span and records `desktopexporter.ingest.duration` (ms).
+    fn end_ingest(token: SpanToken, error_msg: Option<view str>)
+
+    /// Starts a server RPC/MCP span, optionally parented to an incoming W3C `traceparent`.
+    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken
+
+    /// Ends a dispatched server RPC/MCP/CLI span (`viewer.rpc <method>` or `desktopexporter.rpc`)
+    /// and records `desktopexporter.rpc.duration` (ms) plus `desktopexporter.rpc.response_bytes` (By)
+    /// under the canonicalized method name (unknown caller methods map to `"<unknown>"`).
+    fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>)
+
+    /// Ends a pre-session rejected RPC span, keeping the length-capped method on the span
+    /// while unconditionally mapping histogram series attributes to `"<unknown>"`.
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>)
+
+    /// Starts a child `desktopexporter.rpc.encode` span linked to `rpc_token`.
+    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken
+
+    /// Ends a child `desktopexporter.rpc.encode` span.
+    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>)
+
+    /// Starts a `desktopexporter.retention` pass span.
+    fn begin_retention() -> SpanToken
+
+    /// Ends a `desktopexporter.retention` span and records `desktopexporter.retention.duration` (ms).
+    fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>)
+
+    /// Flushes buffered spans and cumulative histograms to the active sink (no-op when disabled).
+    fn flush()
+}
+
+/// Zero-allocation default layer: every hook is an immediate no-op with zero heap traffic.
+pub layer SelfTelemetry.Disabled: SelfTelemetry {
+    fn mode() -> TelemetryMode { .Disabled }
+    fn begin_ingest(_signal: IngestSignal, _items: i64) -> SpanToken { SpanToken.inactive() }
+    fn end_ingest(_token: SpanToken, _error_msg: Option<view str>) {}
+    fn begin_rpc(_parent: Option<TraceContext>) -> SpanToken { SpanToken.inactive() }
+    fn end_rpc(_token: SpanToken, _method: view str, _response_bytes: i64, _error_msg: Option<view str>) {}
+    fn end_rpc_pre_session(_token: SpanToken, _method: view str, _response_bytes: i64, _error_msg: Option<view str>) {}
+    fn begin_rpc_encode(_rpc_token: SpanToken) -> SpanToken { SpanToken.inactive() }
+    fn end_rpc_encode(_token: SpanToken, _error_msg: Option<view str>) {}
+    fn begin_retention() -> SpanToken { SpanToken.inactive() }
+    fn end_retention(_token: SpanToken, _bytes_before: i64, _bytes_after: i64, _error_msg: Option<view str>) {}
+    fn flush() {}
+}
+
+// --- Shared recording core used by both `SelfTelemetry.Memory` and `SelfTelemetry.OtlpHttp` ---
+
+priv fn current_wall_ns() -> u64 needs { std.sys.Clock } {
+    let raw = std.time.wall_ns()
+    if raw <= 0i64 { 0u64 } else { raw.to_u64() }
+}
+
+priv fn load_u64_be(bs: [u8], at: u64) -> u64 {
+    (bs[at].to_u64() << 56u64)
+        | (bs[at + 1u64].to_u64() << 48u64)
+        | (bs[at + 2u64].to_u64() << 40u64)
+        | (bs[at + 3u64].to_u64() << 32u64)
+        | (bs[at + 4u64].to_u64() << 24u64)
+        | (bs[at + 5u64].to_u64() << 16u64)
+        | (bs[at + 6u64].to_u64() << 8u64)
+        | bs[at + 7u64].to_u64()
+}
+
+/// Generates a guaranteed non-zero `TraceId`, mixing in a monotonic fallback sequence so
+/// deterministic test RNGs (`Random.Fixed`) still yield distinct valid IDs.
+priv fn mint_trace_id(seq: u64) -> Option<ids.TraceId> needs { std.sys.Random } {
+    let fallback_lo = if seq == 0u64 { 1u64 } else { seq }
+    let raw_res = try { std.sys.Random.bytes(16u64)? }
+    match raw_res {
+        .Ok(raw) if raw.len() == 16u64 => {
+            let hi = load_u64_be(raw.view_of(), 0u64)
+            let lo = load_u64_be(raw.view_of(), 8u64)
+            if hi != 0u64 || lo != 0u64 {
+                match try { ids.TraceId.from_parts(hi, lo)? } {
+                    .Ok(tid) => return .Some(tid)
+                    .Err(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    match try { ids.TraceId.from_parts(0x7e1e_0001u64, fallback_lo)? } {
+        .Ok(tid) => .Some(tid)
+        .Err(_) => .None
+    }
+}
+
+priv fn mint_span_id(seq: u64) -> Option<ids.SpanId> needs { std.sys.Random } {
+    let fallback = if seq == 0u64 { 1u64 } else { seq }
+    let raw_res = try { std.sys.Random.bytes(8u64)? }
+    match raw_res {
+        .Ok(raw) if raw.len() == 8u64 => {
+            let bits = load_u64_be(raw.view_of(), 0u64)
+            if bits != 0u64 {
+                match try { ids.SpanId.from_u64(bits)? } {
+                    .Ok(sid) => return .Some(sid)
+                    .Err(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    match try { ids.SpanId.from_u64(fallback)? } {
+        .Ok(sid) => .Some(sid)
+        .Err(_) => .None
+    }
+}
+
+priv fn compute_span_timing(token: SpanToken) -> (ids.TimestampNs, ids.TimestampNs, f64) needs { std.sys.Clock } {
+    let end_mono = std.sys.Clock.now()
+    let end_wall = current_wall_ns()
+    let elapsed_ns = if end_mono >= token.start_mono_ns {
+        end_mono - token.start_mono_ns
+    } else {
+        0u64
+    }
+    let start_ts = ids.TimestampNs.from_u64(token.start_wall_ns)
+    // Guarantee `end >= start` even across backward wall-clock adjustments.
+    let clamped_wall = if end_wall >= token.start_wall_ns {
+        end_wall
+    } else if token.start_wall_ns <= std.u64.MAX - elapsed_ns {
+        token.start_wall_ns + elapsed_ns
+    } else {
+        token.start_wall_ns
+    }
+    let interval = signals.SpanInterval.new(start_ts, ids.TimestampNs.from_u64(clamped_wall))
+    let duration_ms = elapsed_ns.to_f64() / 1_000_000.0
+    (interval.start(), interval.end(), duration_ms)
+}
+
+priv struct RecorderState {
+    recorder: TelemetryRecorder
+    next_seq: u64
+}
+
+priv fn next_seq_locked(mut st: RecorderState) -> u64 {
+    st.next_seq = if st.next_seq == std.u64.MAX { 1u64 } else { st.next_seq + 1u64 }
+    st.next_seq
+}
+
+priv fn begin_span_common(
+    state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+    parent_trace_id: Option<ids.TraceId>
+    parent_span_id: Option<ids.SpanId>
+    signal: IngestSignal
+    items: i64
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    let seq = std.sync.Shared.with_mutex(state) { mut st => next_seq_locked(mut st) }
+    let trace_id_opt = match parent_trace_id {
+        .Some(tid) => Option.Some(tid)
+        .None => mint_trace_id(seq)
+    }
+    let span_id_opt = mint_span_id(seq)
+    let (.Some(trace_id), .Some(span_id)) = (trace_id_opt, span_id_opt) else {
+        return SpanToken.inactive()
+    }
+    let start_wall = current_wall_ns()
+    let start_mono = std.sys.Clock.now()
+    SpanToken {
+        active: true
+        trace_id: .Some(trace_id)
+        span_id: .Some(span_id)
+        parent_span_id: parent_span_id
+        start_wall_ns: start_wall
+        start_mono_ns: start_mono
+        signal: signal
+        items: items
+    }
+}
+
+priv fn saturating_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0i64 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+// --- Shared MemoryHandle & Recording Dispatch ---
+
+/// Thread-safe handle backing `SelfTelemetry.Memory` (and embedded inside `OtlpHttpHandle`).
+pub struct MemoryHandle {
+    priv mode: TelemetryMode
+    priv state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+}
+
+pub fn MemoryHandle.new(mode: TelemetryMode) -> MemoryHandle needs { std.sys.Clock } {
+    MemoryHandle.with_limits(mode, DEFAULT_MAX_SPANS, DEFAULT_MAX_HISTOGRAM_SERIES)
+}
+
+pub fn MemoryHandle.with_limits(
+    mode: TelemetryMode
+    max_spans: u64
+    max_rpc_series: u64
+) -> MemoryHandle needs { std.sys.Clock } {
+    let start_ts = ids.TimestampNs.from_u64(current_wall_ns())
+    let rec = TelemetryRecorder.with_limits(mode, start_ts, max_spans, max_rpc_series)
+    MemoryHandle {
+        mode: mode
+        state: std.sync.Shared.new_mutex(RecorderState { recorder: move rec, next_seq: 0u64 })
+    }
+}
+
+pub fn MemoryHandle.mode(h: MemoryHandle) -> TelemetryMode { h.mode }
+
+pub fn MemoryHandle.share(h: MemoryHandle) -> MemoryHandle {
+    MemoryHandle {
+        mode: h.mode
+        state: std.sync.Shared.share(h.state)
+    }
+}
+
+pub fn MemoryHandle.release(move h: MemoryHandle) {
+    let MemoryHandle { mode: _, state } = move h
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn MemoryHandle.snapshot(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
+    let now = ids.TimestampNs.from_u64(current_wall_ns())
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.snapshot(now) }
+}
+
+pub fn MemoryHandle.drain_export_batch(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
+    let now = ids.TimestampNs.from_u64(current_wall_ns())
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.drain_export_batch(now) }
+}
+
+// Package-private helpers shared between `SelfTelemetry.Memory` and `SelfTelemetry.OtlpHttp`
+// so both layers stay 1-line delegators with zero duplicated instrumentation logic.
+
+priv fn rec_has_pending_export(h: MemoryHandle) -> bool {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.has_pending_export() }
+}
+
+priv fn rec_drop_counts(h: MemoryHandle) -> (u64, u64) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        (st.recorder.dropped_spans(), st.recorder.dropped_metric_points())
+    }
+}
+
+priv fn rec_add_dropped_spans(h: MemoryHandle, count: u64) {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.add_dropped_spans(count) }
+}
+
+priv fn rec_mark_series_dirty(h: MemoryHandle, snapshots: [HistogramSnapshot]) {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.mark_series_dirty(snapshots) }
+}
+
+priv fn rec_begin_ingest(
+    h: MemoryHandle
+    signal: IngestSignal
+    items: i64
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.instruments_ingest() {
+        return SpanToken.inactive()
+    }
+    begin_span_common(h.state, .None, .None, signal, items)
+}
+
+priv fn rec_end_ingest(
+    h: MemoryHandle
+    token: SpanToken
+    error_msg: Option<view str>
+) needs { std.sys.Clock } {
+    if !token.active {
+        return
+    }
+    let (.Some(tid), .Some(sid)) = (token.trace_id, token.span_id) else {
+        return
+    }
+    let (start_ts, end_ts, duration_ms) = compute_span_timing(token)
+    let sig_str = token.signal.as_str()
+    let (events, status) = build_span_outcome(end_ts, error_msg)
+    let attrs: Vec<KeyValue> = [
+        KeyValue.string("signal", sig_str.to_owned())
+        KeyValue.int("items", token.items)
+    ]
+    let span = RecordedSpan {
+        trace_id: tid
+        span_id: sid
+        parent_span_id: token.parent_span_id
+        name: SPAN_INGEST
+        kind: .Internal
+        start_time_unix_nano: start_ts
+        end_time_unix_nano: end_ts
+        attributes: move attrs
+        events: move events
+        status: move status
+    }
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.record_ingest_duration(token.signal, duration_ms, end_ts)
+        st.recorder.push_span(move span)
+    }
+}
+
+priv fn rec_begin_rpc(
+    h: MemoryHandle
+    parent: Option<TraceContext>
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() {
+        return SpanToken.inactive()
+    }
+    let (pt, ps): (Option<ids.TraceId>, Option<ids.SpanId>) = match parent {
+        .Some(ctx) => (.Some(ctx.trace_id), .Some(ctx.parent_span_id))
+        .None => (.None, .None)
+    }
+    begin_span_common(h.state, pt, ps, .Traces, 0i64)
+}
+
+@derive(Copy, Eq)
+priv enum RpcMetricPolicy {
+    Canonicalize
+    ForceUnknown
+}
+
+priv fn rec_end_rpc(
+    h: MemoryHandle
+    token: SpanToken
+    method: view str
+    metric_policy: RpcMetricPolicy
+    response_bytes: i64
+    error_msg: Option<view str>
+) needs { std.sys.Clock } {
+    if !token.active {
+        return
+    }
+    let (.Some(tid), .Some(sid)) = (token.trace_id, token.span_id) else {
+        return
+    }
+    let (start_ts, end_ts, duration_ms) = compute_span_timing(token)
+    let (events, status) = build_span_outcome(end_ts, error_msg)
+    let capped_method = truncate_utf8_view(method, MAX_METHOD_BYTES)
+    let use_method_for_metric = match metric_policy {
+        .Canonicalize => is_canonical_rpc_metric_method(capped_method)
+        .ForceUnknown => false
+    }
+    let attrs: Vec<KeyValue> = []
+    if !capped_method.is_empty() {
+        attrs.push(KeyValue.string("method", capped_method.to_owned()))
+    }
+    if response_bytes > 0i64 {
+        attrs.push(KeyValue.int("response_bytes", response_bytes))
+    }
+    let span = RecordedSpan {
+        trace_id: tid
+        span_id: sid
+        parent_span_id: token.parent_span_id
+        name: format_rpc_span_name(capped_method)
+        kind: .Server
+        start_time_unix_nano: start_ts
+        end_time_unix_nano: end_ts
+        attributes: move attrs
+        events: move events
+        status: move status
+    }
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        if use_method_for_metric {
+            st.recorder.record_rpc_duration(capped_method, duration_ms, end_ts)
+            if response_bytes > 0i64 {
+                st.recorder.record_rpc_response_bytes(capped_method, response_bytes.to_f64(), end_ts)
+            }
+        } else {
+            st.recorder.record_rpc_duration(UNKNOWN_RPC_METHOD, duration_ms, end_ts)
+            if response_bytes > 0i64 {
+                st.recorder.record_rpc_response_bytes(UNKNOWN_RPC_METHOD, response_bytes.to_f64(), end_ts)
+            }
+        }
+        st.recorder.push_span(move span)
+    }
+}
+
+priv fn rec_begin_rpc_encode(
+    h: MemoryHandle
+    rpc_token: SpanToken
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() || !rpc_token.active {
+        return SpanToken.inactive()
+    }
+    begin_span_common(h.state, rpc_token.trace_id, rpc_token.span_id, .Traces, 0i64)
+}
+
+priv fn rec_end_rpc_encode(
+    h: MemoryHandle
+    token: SpanToken
+    error_msg: Option<view str>
+) needs { std.sys.Clock } {
+    if !token.active {
+        return
+    }
+    let (.Some(tid), .Some(sid)) = (token.trace_id, token.span_id) else {
+        return
+    }
+    let (start_ts, end_ts, _duration_ms) = compute_span_timing(token)
+    let (events, status) = build_span_outcome(end_ts, error_msg)
+    let span = RecordedSpan {
+        trace_id: tid
+        span_id: sid
+        parent_span_id: token.parent_span_id
+        name: SPAN_RPC_ENCODE
+        kind: .Internal
+        start_time_unix_nano: start_ts
+        end_time_unix_nano: end_ts
+        attributes: []
+        events: move events
+        status: move status
+    }
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.push_span(move span)
+    }
+}
+
+priv fn rec_begin_retention(h: MemoryHandle) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() {
+        return SpanToken.inactive()
+    }
+    begin_span_common(h.state, .None, .None, .Traces, 0i64)
+}
+
+priv fn rec_end_retention(
+    h: MemoryHandle
+    token: SpanToken
+    bytes_before: i64
+    bytes_after: i64
+    error_msg: Option<view str>
+) needs { std.sys.Clock } {
+    if !token.active {
+        return
+    }
+    let (.Some(tid), .Some(sid)) = (token.trace_id, token.span_id) else {
+        return
+    }
+    let (start_ts, end_ts, duration_ms) = compute_span_timing(token)
+    let (events, status) = build_span_outcome(end_ts, error_msg)
+    let reclaimed = saturating_sub_i64(bytes_before, bytes_after)
+    let attrs: Vec<KeyValue> = [
+        KeyValue.int("bytes_before", bytes_before)
+        KeyValue.int("bytes_after", bytes_after)
+        KeyValue.int("bytes_reclaimed", reclaimed)
+    ]
+    let span = RecordedSpan {
+        trace_id: tid
+        span_id: sid
+        parent_span_id: token.parent_span_id
+        name: SPAN_RETENTION
+        kind: .Internal
+        start_time_unix_nano: start_ts
+        end_time_unix_nano: end_ts
+        attributes: move attrs
+        events: move events
+        status: move status
+    }
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.record_retention_duration(duration_ms, end_ts)
+        st.recorder.push_span(move span)
+    }
+}
+
+/// In-memory `SelfTelemetry` layer recording spans and cumulative histograms without network I/O.
+///
+/// Provide it in tests via `provide { self_telemetry.SelfTelemetry.Memory(mem) } { ... }`
+/// and inspect results with `mem.snapshot()`.
+pub layer SelfTelemetry.Memory(
+    handle: MemoryHandle
+): SelfTelemetry needs { std.sys.Clock, std.sys.Random } {
+    fn mode() -> TelemetryMode { handle.mode() }
+    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken { rec_begin_ingest(handle, signal, items) }
+    fn end_ingest(token: SpanToken, error_msg: Option<view str>) { rec_end_ingest(handle, token, error_msg) }
+    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken { rec_begin_rpc(handle, parent) }
+    fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        rec_end_rpc(handle, token, method, .Canonicalize, response_bytes, error_msg)
+    }
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        rec_end_rpc(handle, token, method, .ForceUnknown, response_bytes, error_msg)
+    }
+    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken { rec_begin_rpc_encode(handle, rpc_token) }
+    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) { rec_end_rpc_encode(handle, token, error_msg) }
+    fn begin_retention() -> SpanToken { rec_begin_retention(handle) }
+    fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>) {
+        rec_end_retention(handle, token, bytes_before, bytes_after, error_msg)
+    }
+    fn flush() {}
+}

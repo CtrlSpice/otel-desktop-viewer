@@ -1,0 +1,725 @@
+namespace self_telemetry
+
+// --- Zero-alloc `@budget(max_heap_allocs: 0)` test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_traceparent(hdr: view str) -> Option<TraceContext> {
+    parse_traceparent(hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_endpoint_helpers(host: view str, port_bytes: [u8]) -> (bool, bool, Option<u16>) {
+    (is_loopback_or_wildcard_host(host), is_localhost_name(host), parse_strict_port_bytes(port_bytes))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_string_guards(method: view str, err_msg: view str) -> (u64, u64, bool) {
+    let m = truncate_utf8_view(method, MAX_METHOD_BYTES)
+    let e = truncate_utf8_view(err_msg, MAX_ERROR_MSG_BYTES)
+    (m.len(), e.len(), !is_canonical_rpc_metric_method(m))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_disabled_hooks(method: view str, err_msg: view str) -> bool needs { SelfTelemetry } {
+    let m = SelfTelemetry.mode()
+    let t1 = SelfTelemetry.begin_ingest(.Traces, 10i64)
+    SelfTelemetry.end_ingest(t1, .None)
+    let t2 = SelfTelemetry.begin_ingest(.Metrics, 4i64)
+    SelfTelemetry.end_ingest(t2, .Some(err_msg))
+    let r1 = SelfTelemetry.begin_rpc(.None)
+    let e1 = SelfTelemetry.begin_rpc_encode(r1)
+    SelfTelemetry.end_rpc_encode(e1, .None)
+    SelfTelemetry.end_rpc(r1, method, 256i64, .None)
+    let r2 = SelfTelemetry.begin_rpc(.None)
+    SelfTelemetry.end_rpc_pre_session(r2, method, 64i64, .Some(err_msg))
+    let ret = SelfTelemetry.begin_retention()
+    SelfTelemetry.end_retention(ret, 4096i64, 2048i64, .None)
+    SelfTelemetry.flush()
+    m == .Disabled && !t1.is_active() && !r1.is_active() && !r2.is_active() && !e1.is_active() && !ret.is_active()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_self_export_ingest_suppressed() -> bool needs { SelfTelemetry } {
+    let t = SelfTelemetry.begin_ingest(.Logs, 7i64)
+    SelfTelemetry.end_ingest(t, .None)
+    !t.is_active()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_existing_histogram_sample(mut rec: TelemetryRecorder, ts: ids.TimestampNs) {
+    rec.record_ingest_duration(.Traces, 12.5, ts)
+    rec.record_rpc_duration("ping", 4.0, ts)
+    rec.record_retention_duration(9.0, ts)
+}
+
+// --- Endpoint validation & normalization tests (100% parity with internal/settings/settings_test.go) ---
+
+test "ValidatedEndpoint accepts valid http, https, bare host:port, IPv6, leading-zero ports, and Unicode whitespace" {
+    assert (try parse_optional_endpoint("")) is .Ok(.None)
+    assert (try parse_optional_endpoint("   \t  ")) is .Ok(.None)
+    assert (try ValidatedEndpoint.parse("")) is .Err(.Empty)
+
+    // All 25 Go `unicode.IsSpace` code points must be trimmed around the endpoint.
+    let unicode_spaces: Vec<str> = [
+        "\t", "\n", "\r", "\u{000b}", "\u{000c}", " ",
+        "\u{0085}", "\u{00a0}", "\u{1680}",
+        "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}",
+        "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}",
+        "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+    ]
+    for i in 0u64..unicode_spaces.len() {
+        let ws = unicode_spaces[i]
+        assert (try parse_optional_endpoint("${ws}${ws}")) is .Ok(.None)
+        let wrapped = "${ws}http://localhost:4318/${ws}"
+        let parsed = ValidatedEndpoint.parse(wrapped)?
+        assert parsed.base_url() == "http://localhost:4318"
+        // Interior Unicode whitespace must still be rejected.
+        let interior = "http://local${ws}host:4318"
+        assert (try ValidatedEndpoint.parse(interior)) is .Err(.WhitespaceOrControl)
+    }
+
+    let e1 = ValidatedEndpoint.parse(" HTTP://localhost:4327/ ")?
+    assert e1.scheme() == .Http
+    assert e1.host() == "localhost"
+    assert e1.port() == 4327u16
+    assert e1.base_url() == "http://localhost:4327"
+    assert e1.display() == "http://localhost:4327"
+    assert e1.traces_url() == "http://localhost:4327/v1/traces"
+    assert e1.metrics_url() == "http://localhost:4327/v1/metrics"
+    assert client_fetch_config_for(e1).allow_http
+    assert client_fetch_config_for(e1).allow_private_ips
+
+    let e2 = ValidatedEndpoint.parse("HTTPS://otel.example.com:4317/")?
+    assert e2.scheme() == .Https
+    assert e2.host() == "otel.example.com"
+    assert e2.port() == 4317u16
+    assert e2.base_url() == "https://otel.example.com:4317"
+    assert e2.display() == "https://otel.example.com:4317"
+    assert !client_fetch_config_for(e2).allow_http
+    assert client_fetch_config_for(e2).allow_private_ips
+
+    let e3 = ValidatedEndpoint.parse("https://otel.example.com")?
+    assert e3.port() == 443u16
+    assert !e3.has_explicit_port()
+    assert e3.base_url() == "https://otel.example.com"
+    assert !client_fetch_config_for(e3).allow_http
+
+    let e4 = ValidatedEndpoint.parse("localhost:4327")?
+    assert e4.scheme() == .Http
+    assert e4.host() == "localhost"
+    assert e4.port() == 4327u16
+    assert e4.base_url() == "http://localhost:4327"
+    assert e4.display() == "localhost:4327"
+
+    let e5 = ValidatedEndpoint.parse("[::1]:4327")?
+    assert e5.scheme() == .Http
+    assert e5.is_ipv6()
+    assert e5.host() == "::1"
+    assert e5.port() == 4327u16
+    assert e5.base_url() == "http://[::1]:4327"
+    assert e5.display() == "[::1]:4327"
+
+    let e6 = ValidatedEndpoint.parse("http://[::1]:4318/")?
+    assert e6.base_url() == "http://[::1]:4318"
+    assert e6.port() == 4318u16
+
+    let e7 = ValidatedEndpoint.parse("http://127.0.0.1")?
+    assert e7.port() == 80u16
+    assert e7.base_url() == "http://127.0.0.1"
+
+    // Leading-zero valid ports matching Go's `parseStrictPort`.
+    let e8 = ValidatedEndpoint.parse("http://localhost:000080")?
+    assert e8.port() == 80u16
+    assert e8.base_url() == "http://localhost:80"
+
+    let e9 = ValidatedEndpoint.parse("localhost:0004318")?
+    assert e9.port() == 4318u16
+    assert e9.base_url() == "http://localhost:4318"
+
+    let e10 = ValidatedEndpoint.parse("http://[::1]:000000065535")?
+    assert e10.port() == 65_535u16
+}
+
+test "ValidatedEndpoint rejects every invalid settings_test.go endpoint vector" {
+    let invalid: Vec<str> = [
+        "http://local\nhost:4327",
+        "http://localhost:4327 /bad",
+        "http://[::1",
+        "ftp://localhost:4327",
+        "not-an-endpoint",
+        "http://localhost:4327/v1/traces",
+        "https://otel.example.com:4317/v1/metrics",
+        "http://localhost:4327//",
+        "http://localhost:4327?",
+        "http://localhost:4327#",
+        "http://localhost%20:4327",
+        "http://localhost%0a:4327",
+        "http://localhost:",
+        "localhost:+4317",
+        "http://localhost:+4317",
+        "[localhost]:4317",
+        "[127.0.0.1]:4317",
+        "http://[localhost]:4317",
+        "http://[127.0.0.1]:4317",
+        "bad<host:4317",
+        "http://localhost\\",
+        "http://@localhost:4327",
+        "http://user:pass@localhost:4327",
+        "http://localhost:0",
+        "localhost:0",
+        "localhost:00000",
+        "http://localhost:65536",
+        "localhost:00065536",
+        "localhost:99999",
+        "http://[::1%25eth0]:4317",
+        "[::1%eth0]:4317",
+        "http://",
+        ":4317",
+        "http://[]:4317",
+    ]
+    for i in 0u64..invalid.len() {
+        let res = try ValidatedEndpoint.parse(invalid[i])
+        assert res is .Err(_)
+    }
+}
+
+test "classify_mode accurately distinguishes explicit loopback, RFC 6761 localhost, and wildcard binds" {
+    assert classify_mode(.None, "127.0.0.1", [4318u16]) == .Disabled
+
+    let ep_v4_1 = ValidatedEndpoint.parse("http://127.0.0.1:4318")?
+    let ep_v4_2 = ValidatedEndpoint.parse("http://127.0.0.2:4318")?
+    let ep_v6_1 = ValidatedEndpoint.parse("http://[::1]:4318")?
+    let ep_lan = ValidatedEndpoint.parse("http://192.168.1.50:4318")?
+    let ep_lan_other_port = ValidatedEndpoint.parse("http://192.168.1.50:4317")?
+    let ep_lh = ValidatedEndpoint.parse("localhost:4318")?
+    let ep_lh_dot = ValidatedEndpoint.parse("http://localhost.:4318")?
+    let ep_sub_lh = ValidatedEndpoint.parse("http://app.localhost:4318")?
+    let ep_sub_lh_dot = ValidatedEndpoint.parse("http://a.b.localhost.:4318")?
+    let ep_remote = ValidatedEndpoint.parse("https://collector.example.com:4318")?
+    let ep_remote_other_port = ValidatedEndpoint.parse("https://collector.example.com:4317")?
+    let ep_v6_lan = ValidatedEndpoint.parse("http://[2001:db8::1]:4318")?
+
+    // Explicit `127.0.0.1` bind: receives `127.0.0.1` and `localhost`/`*.localhost`/`localhost.`,
+    // does NOT receive `[::1]`, `127.0.0.2`, LAN IPs, remote hostnames, or other ports.
+    assert classify_mode(.Some(ep_v4_1.clone()), "127.0.0.1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lh.clone()), "127.0.0.1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lh_dot.clone()), "127.0.0.1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh.clone()), "127.0.0.1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh_dot.clone()), "127.0.0.1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v6_1.clone()), "127.0.0.1", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_v4_2.clone()), "127.0.0.1", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_lan.clone()), "127.0.0.1", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_remote.clone()), "127.0.0.1", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_v4_1.clone()), "127.0.0.1", [4328u16]) == .Enabled
+
+    // Explicit `[::1]` / `::1` bind: receives `[::1]` and `localhost`/`*.localhost`, not `127.0.0.1` or `127.0.0.2`.
+    assert classify_mode(.Some(ep_v6_1.clone()), "::1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v6_1.clone()), "[::1]", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lh.clone()), "::1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh.clone()), "::1", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v4_1.clone()), "::1", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_v4_2.clone()), "::1", [4318u16]) == .Enabled
+
+    // Explicit `127.0.0.2` bind: matches only `127.0.0.2`, not `127.0.0.1`, `[::1]`, or `localhost`.
+    assert classify_mode(.Some(ep_v4_2.clone()), "127.0.0.2", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v4_1.clone()), "127.0.0.2", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_lh.clone()), "127.0.0.2", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_v6_1.clone()), "127.0.0.2", [4318u16]) == .Enabled
+
+    // Explicit `localhost` bind: matches `localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, not `127.0.0.2`.
+    assert classify_mode(.Some(ep_v4_1.clone()), "localhost", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v6_1.clone()), "localhost", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh.clone()), "localhost", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v4_2.clone()), "localhost", [4318u16]) == .Enabled
+
+    // Wildcard `0.0.0.0` bind: conservatively receives any same-port IPv4 (including LAN IP),
+    // `localhost`/`*.localhost`, and hostnames, while excluding pure IPv6 literals and other ports.
+    assert classify_mode(.Some(ep_v4_1.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v4_2.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lan.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lh.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_remote.clone()), "0.0.0.0", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v6_1.clone()), "0.0.0.0", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_v6_lan.clone()), "0.0.0.0", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_lan_other_port.clone()), "0.0.0.0", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_remote_other_port.clone()), "0.0.0.0", [4318u16]) == .Enabled
+
+    // Dual-stack wildcard `[::]` and `""` (`:<port>`) binds: conservatively match any same-port target.
+    assert classify_mode(.Some(ep_v6_1.clone()), "::", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_v6_lan.clone()), "[::]", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_lan.clone()), "::", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_sub_lh.clone()), "", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_remote.clone()), "", [4318u16]) == .SelfExport
+    assert classify_mode(.Some(ep_remote_other_port), "::", [4318u16]) == .Enabled
+    assert classify_mode(.Some(ep_lan_other_port), "", [4318u16]) == .Enabled
+
+    // Invalid localhost lookalikes must not be classified as loopback names.
+    assert !is_localhost_name(".localhost")
+    assert !is_localhost_name("foo..localhost")
+    assert !is_localhost_name("-bad.localhost")
+    assert !is_localhost_name("localhost.example.com")
+    assert !is_localhost_name("localhost..")
+
+    let (is_lb, is_lh, p) = zero_alloc_endpoint_helpers("app.localhost.", "000080")
+    assert is_lb && is_lh && p == .Some(80u16)
+}
+
+// --- W3C traceparent zero-alloc parser tests ---
+
+test "parse_traceparent validates W3C format with zero heap allocations" {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(ctx) = zero_alloc_parse_traceparent(valid) else {
+        assert false
+        return
+    }
+    assert ctx.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert ctx.parent_span_id.to_hex() == "00f067aa0ba902b7"
+    assert ctx.trace_flags == 0x01u8
+    assert format_traceparent(ctx) == valid
+
+    // Leading/trailing HTTP OWS trimmed cleanly with zero allocations.
+    assert zero_alloc_parse_traceparent("  \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\t ") is .Some(_)
+
+    // Forward-compatible version 01 with optional trailing extension field.
+    assert zero_alloc_parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .Some(_)
+
+    // Rejected inputs (all verified zero-alloc):
+    let bad: Vec<str> = [
+        "",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", // version 00 forbids trailing fields
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",       // version ff forbidden
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",       // all-zero trace_id
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",       // all-zero span_id
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",       // uppercase hex forbidden
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",       // uppercase hex in span_id
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A",       // uppercase hex in flags
+        "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",       // bad separator
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01",        // short span_id
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",      // trailing dash with empty ext
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x",      // missing dash before ext
+    ]
+    for i in 0u64..bad.len() {
+        assert zero_alloc_parse_traceparent(bad[i]) is .None
+    }
+}
+
+// --- Zero-alloc Disabled and SelfExport service guards ---
+
+test "SelfTelemetry.Disabled allocates zero heap bytes across every instrumentation hook" {
+    provide { SelfTelemetry.Disabled } {
+        assert zero_alloc_disabled_hooks("tools/call", "boom")
+    }
+    provide { std.sys.Host } {
+        provide { SelfTelemetry.Configured(.None, .Disabled) } {
+            assert zero_alloc_disabled_hooks("tools/call", "boom")
+        }
+    }
+}
+
+test "SelfTelemetry.Memory in SelfExport mode suppresses ingest with zero heap allocations" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let mem = MemoryHandle.new(.SelfExport)
+        let mem_ref = mem.share()
+        defer MemoryHandle.release(move mem)
+        defer MemoryHandle.release(move mem_ref)
+
+        provide { SelfTelemetry.Memory(mem_ref) } {
+            assert SelfTelemetry.mode() == .SelfExport
+            assert zero_alloc_self_export_ingest_suppressed()
+
+            // RPC and retention still record in SelfExport mode!
+            let rpc = SelfTelemetry.begin_rpc(.None)
+            assert rpc.is_active()
+            SelfTelemetry.end_rpc(rpc, "ping", 42i64, .None)
+
+            let ret = SelfTelemetry.begin_retention()
+            assert ret.is_active()
+            SelfTelemetry.end_retention(ret, 1000i64, 600i64, .None)
+        }
+
+        let snap = mem.snapshot()
+        assert snap.spans.len() == 2u64
+        assert snap.spans[0u64].name == "viewer.rpc ping"
+        assert snap.spans[1u64].name == SPAN_RETENTION
+        assert snap.histograms.len() == 3u64
+    }
+}
+
+// --- Bounded recorder, canonical spans/histograms, and OTLP protobuf wire checks ---
+
+test "SelfTelemetry.Memory records canonical spans, parent linkage, error events, and cumulative histograms" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.millis(0i64))
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+
+        let mem = MemoryHandle.new(.Enabled)
+        let mem_ref = mem.share()
+        defer MemoryHandle.release(move mem)
+        defer MemoryHandle.release(move mem_ref)
+
+        let .Some(parent_ctx) = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") else {
+            assert false
+            return
+        }
+
+        provide { SelfTelemetry.Memory(mem_ref) } {
+            // 1. Successful ingest span -> Unset status, signal + items attrs, ingest.duration histogram.
+            let ing_ok = SelfTelemetry.begin_ingest(.Traces, 12i64)
+            std.sys.Clock.Test.advance(std.time.millis(15i64))
+            SelfTelemetry.end_ingest(ing_ok, .None)
+
+            // 2. Failed RPC span with W3C parent + child encode span -> exception event + Error status.
+            let rpc = SelfTelemetry.begin_rpc(.Some(parent_ctx))
+            std.sys.Clock.Test.advance(std.time.millis(3i64))
+            let enc = SelfTelemetry.begin_rpc_encode(rpc)
+            std.sys.Clock.Test.advance(std.time.millis(2i64))
+            SelfTelemetry.end_rpc_encode(enc, .None)
+            SelfTelemetry.end_rpc(rpc, "tools/call", 512i64, .Some("query rejected"))
+
+            // 3. RPC decode failure with empty method -> fallback name "desktopexporter.rpc", no response_bytes histogram.
+            let rpc_bad = SelfTelemetry.begin_rpc(.None)
+            std.sys.Clock.Test.advance(std.time.millis(1i64))
+            SelfTelemetry.end_rpc(rpc_bad, "", 0i64, .Some("Parse error"))
+
+            // 4. Retention pass -> bytes_before, bytes_after, bytes_reclaimed.
+            let ret = SelfTelemetry.begin_retention()
+            std.sys.Clock.Test.advance(std.time.millis(20i64))
+            SelfTelemetry.end_retention(ret, 4096i64, 1024i64, .None)
+        }
+
+        let snap = mem.snapshot()
+        assert snap.spans.len() == 5u64
+
+        // Verify span 0: ingest success leaves status Unset.
+        let s0 = snap.spans[0u64]
+        assert s0.name == SPAN_INGEST
+        assert s0.kind == .Internal
+        assert s0.status == signals.SpanStatus.Unset
+        assert s0.events.is_empty()
+        assert s0.attributes.len() == 2u64
+        assert s0.attributes[0u64] == KeyValue.string("signal", "traces")
+        assert s0.attributes[1u64] == KeyValue.int("items", 12i64)
+
+        // Verify span 1 (encode child) and span 2 (parented RPC error).
+        let s_enc = snap.spans[1u64]
+        let s_rpc = snap.spans[2u64]
+        assert s_rpc.name == "viewer.rpc tools/call"
+        assert s_rpc.kind == .Server
+        assert s_rpc.trace_id == parent_ctx.trace_id
+        assert s_rpc.parent_span_id == .Some(parent_ctx.parent_span_id)
+        assert s_rpc.status == signals.SpanStatus.Error { message: "query rejected" }
+        assert s_rpc.events.len() == 1u64
+        assert s_rpc.events[0u64].name == "exception"
+        assert s_rpc.events[0u64].attributes[0u64] == KeyValue.string("exception.message", "query rejected")
+        assert s_enc.name == SPAN_RPC_ENCODE
+        assert s_enc.trace_id == s_rpc.trace_id
+        assert s_enc.parent_span_id == .Some(s_rpc.span_id)
+        assert s_enc.status == signals.SpanStatus.Unset
+
+        // Verify span 3 (decode error fallback).
+        let s_bad = snap.spans[3u64]
+        assert s_bad.name == SPAN_RPC_FALLBACK
+        assert s_bad.attributes.is_empty()
+        assert s_bad.status == signals.SpanStatus.Error { message: "Parse error" }
+
+        // Verify span 4 (retention).
+        let s_ret = snap.spans[4u64]
+        assert s_ret.name == SPAN_RETENTION
+        assert s_ret.status == signals.SpanStatus.Unset
+        assert s_ret.attributes[0u64] == KeyValue.int("bytes_before", 4096i64)
+        assert s_ret.attributes[1u64] == KeyValue.int("bytes_after", 1024i64)
+        assert s_ret.attributes[2u64] == KeyValue.int("bytes_reclaimed", 3072i64)
+
+        // Verify protobuf payloads encode cleanly and decode with proto.Reader without error.
+        let trace_pb = encode_export_trace_request(snap.spans.view_of())
+        let metric_pb = encode_export_metrics_request(snap.histograms.view_of())
+        assert trace_pb.len() > 0u64
+        assert metric_pb.len() > 0u64
+
+        let tr = proto.Reader.new(trace_pb.view_of(), proto.Options.standard())?
+        let rs_count: u64 = 0u64
+        while tr.next(trace_pb.view_of())? is .Some(f) {
+            if f.number() == 1u32 { rs_count += 1u64 }
+        }
+        assert rs_count == 1u64
+
+        let mr = proto.Reader.new(metric_pb.view_of(), proto.Options.standard())?
+        let rm_count: u64 = 0u64
+        while mr.next(metric_pb.view_of())? is .Some(f) {
+            if f.number() == 1u32 { rm_count += 1u64 }
+        }
+        assert rm_count == 1u64
+    }
+}
+
+test "TelemetryRecorder partitions ingest and retention from RPC series, caps strings on UTF-8 boundaries, and updates zero-alloc" {
+    let ts = ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+    let rec = TelemetryRecorder.with_limits(.Enabled, ts, 2u64, 2u64)
+    let tid = ids.TraceId.from_parts(1u64, 2u64)?
+    let sid = ids.SpanId.from_u64(3u64)?
+
+    for _ in 0u64..5u64 {
+        rec.push_span(RecordedSpan {
+            trace_id: tid
+            span_id: sid
+            parent_span_id: .None
+            name: SPAN_INGEST
+            kind: .Internal
+            start_time_unix_nano: ts
+            end_time_unix_nano: ts
+            attributes: []
+            events: []
+            status: .Unset
+        })
+    }
+    assert rec.span_count() == 2u64
+    assert rec.dropped_spans() == 3u64
+
+    // Exhaust RpcDuration capacity (max_rpc_series = 2): 3rd distinct RPC series dropped.
+    rec.record_rpc_duration("ping", 1.0, ts)
+    rec.record_rpc_duration("tools/call", 2.0, ts)
+    rec.record_rpc_duration("tools/list", 3.0, ts)
+    assert rec.dropped_metric_points() == 1u64
+
+    // Dedicated IngestDuration (traces/logs/metrics) and RetentionDuration slots are NEVER starved!
+    rec.record_ingest_duration(.Traces, 10.0, ts)
+    rec.record_ingest_duration(.Logs, 20.0, ts)
+    rec.record_ingest_duration(.Metrics, 30.0, ts)
+    rec.record_retention_duration(5.0, ts)
+    assert rec.dropped_metric_points() == 1u64
+    assert rec.series_count() == 6u64 // 3 ingest + 1 retention + 2 rpc_duration
+
+    // Updating existing series must allocate zero heap bytes!
+    zero_alloc_existing_histogram_sample(mut rec, ts)
+    // Non-finite samples (NaN, +Inf, -Inf) must be ignored without corrupting count or sum.
+    let nan_val = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    rec.record_ingest_duration(.Traces, nan_val, ts)
+    rec.record_ingest_duration(.Traces, pos_inf, ts)
+    rec.record_ingest_duration(.Traces, neg_inf, ts)
+    let snap = rec.snapshot(ts)
+    assert snap.histograms[0u64].attr == SeriesAttr.Signal { sig: .Traces }
+    assert snap.histograms[0u64].count == 2u64
+    assert snap.histograms[0u64].sum == 22.5
+
+    // Verify clean UTF-8 boundary truncation for oversized multi-byte method and error strings.
+    let m_buf = std.bytes.Bytes.new()
+    m_buf.push_byte('a') // offset by 1 so 4-byte emoji straddles byte 128
+    for _ in 0u64..40u64 {
+        m_buf.push_str("🚀")
+    }
+    let big_method = m_buf.into_str_lossy()
+    let e_buf = std.bytes.Bytes.new()
+    e_buf.push_byte('e') // offset by 1 so 4-byte emoji straddles byte 1024
+    for _ in 0u64..300u64 {
+        e_buf.push_str("🚀")
+    }
+    let big_err = e_buf.into_str_lossy()
+
+    let (m_len, e_len, is_unk) = zero_alloc_string_guards(big_method, big_err)
+    assert m_len <= MAX_METHOD_BYTES && m_len == 125u64
+    assert e_len <= MAX_ERROR_MSG_BYTES && e_len == 1_021u64
+    assert is_unk
+
+    let span_name = format_rpc_span_name(big_method)
+    assert span_name.len() == SPAN_RPC_PREFIX.len() + 125u64
+    let (evs, st) = build_span_outcome(ts, .Some(big_err))
+    assert evs.len() == 1u64
+    assert st == signals.SpanStatus.Error { message: truncate_utf8_view(big_err, MAX_ERROR_MSG_BYTES).to_owned() }
+}
+
+test "SelfTelemetry collapses unknown and pre-session RPC methods to <unknown> without starving ingest or retention" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+
+        let mem = MemoryHandle.with_limits(.Enabled, 32u64, 2u64)
+        let mem_ref = mem.share()
+        defer MemoryHandle.release(move mem)
+        defer MemoryHandle.release(move mem_ref)
+
+        // Build a 100 KiB hostile method string.
+        let huge_buf = std.bytes.Bytes.new()
+        for _ in 0u64..102_400u64 {
+            huge_buf.push_byte('x')
+        }
+        let huge_method = huge_buf.into_str_lossy()
+
+        provide { SelfTelemetry.Memory(mem_ref) } {
+            // 200 distinct unknown caller methods + pre-session rejection of canonical "tools/call" + 100 KiB method.
+            for i in 0u64..200u64 {
+                let tok = SelfTelemetry.begin_rpc(.None)
+                SelfTelemetry.end_rpc(tok, "attacker/method-${i}", 64i64, .Some("Method not found"))
+            }
+            let pre_tok = SelfTelemetry.begin_rpc(.None)
+            SelfTelemetry.end_rpc_pre_session(pre_tok, "tools/call", 48i64, .Some("missing Mcp-Session-Id"))
+
+            let huge_tok = SelfTelemetry.begin_rpc(.None)
+            SelfTelemetry.end_rpc(huge_tok, huge_method, 32i64, .Some(huge_method))
+
+            // Ingest (all 3 signals) and Retention must STILL be recorded with zero drops!
+            let t_tr = SelfTelemetry.begin_ingest(.Traces, 2i64)
+            SelfTelemetry.end_ingest(t_tr, .None)
+            let t_lg = SelfTelemetry.begin_ingest(.Logs, 1i64)
+            SelfTelemetry.end_ingest(t_lg, .None)
+            let t_mt = SelfTelemetry.begin_ingest(.Metrics, 1i64)
+            SelfTelemetry.end_ingest(t_mt, .None)
+            let t_rt = SelfTelemetry.begin_retention()
+            SelfTelemetry.end_retention(t_rt, 1024i64, 512i64, .None)
+        }
+
+        let snap = mem.snapshot()
+        assert snap.dropped_metric_points == 0u64
+
+        // Count histograms per instrument: 3 ingest + 1 retention + 1 rpc_duration(<unknown>) + 1 rpc_response_bytes(<unknown>) = 6!
+        assert snap.histograms.len() == 6u64
+        let saw_unk_dur: u64 = 0u64
+        let saw_unk_bytes: u64 = 0u64
+        let saw_ingest: u64 = 0u64
+        let saw_ret: u64 = 0u64
+        for i in 0u64..snap.histograms.len() {
+            let h = snap.histograms[i]
+            match h.instrument {
+                .IngestDuration => { saw_ingest += 1u64 }
+                .RetentionDuration => { saw_ret += 1u64 }
+                .RpcDuration => {
+                    assert h.attr == SeriesAttr.Method { name: UNKNOWN_RPC_METHOD }
+                    assert h.count == 202u64
+                    saw_unk_dur += 1u64
+                }
+                .RpcResponseBytes => {
+                    assert h.attr == SeriesAttr.Method { name: UNKNOWN_RPC_METHOD }
+                    assert h.count == 202u64
+                    saw_unk_bytes += 1u64
+                }
+            }
+        }
+        assert saw_ingest == 3u64 && saw_ret == 1u64 && saw_unk_dur == 1u64 && saw_unk_bytes == 1u64
+    }
+}
+
+test "SelfTelemetry.OtlpHttp posts protobuf batches, accounts for 500/429 drops, and retries failed cumulative metrics" {
+    assert DEFAULT_CONNECT_TIMEOUT_MS == 750u64
+    assert DEFAULT_TOTAL_TIMEOUT_MS == 1_500u64
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+        let ep = ValidatedEndpoint.parse("http://127.0.0.1:4318")?
+
+        // 1. Healthy collector stub receives both /v1/traces and /v1/metrics with application/x-protobuf.
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 200u16, ""))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/metrics" }, 200u16, ""))
+        let h = OtlpHttpHandle.new(OtlpHttpConfig.new(ep, .Enabled))
+        let h_ref = h.share()
+        defer OtlpHttpHandle.release(move h)
+        defer OtlpHttpHandle.release(move h_ref)
+
+        provide {
+            http.Client.Stub(move stub_cfg)
+            SelfTelemetry.OtlpHttp(h_ref)
+        } {
+            let tok = SelfTelemetry.begin_ingest(.Traces, 3i64)
+            std.sys.Clock.Test.advance(std.time.millis(5i64))
+            SelfTelemetry.end_ingest(tok, .None)
+            SelfTelemetry.flush()
+
+            // Second flush with no new activity sends zero additional HTTP requests!
+            SelfTelemetry.flush()
+
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs[0u64].url == "http://127.0.0.1:4318/v1/traces"
+            assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+            assert reqs[1u64].url == "http://127.0.0.1:4318/v1/metrics"
+            assert reqs[1u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        }
+        let stats = h.stats()
+        assert stats.exported_trace_batches == 1u64
+        assert stats.exported_metric_batches == 1u64
+        assert stats.export_errors == 0u64
+        assert stats.dropped_spans == 0u64
+
+        // 2. Network outage isolates callers, counts dropped spans, and leaves metrics dirty for retry.
+        let fail_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.err(http.Method.Post, http.StubMatch.Any, http.RequestError.Connect { detail: "refused" }))
+        let h2 = OtlpHttpHandle.new(OtlpHttpConfig.new(ep, .Enabled))
+        let h2_ref = h2.share()
+        defer OtlpHttpHandle.release(move h2)
+        defer OtlpHttpHandle.release(move h2_ref)
+
+        provide {
+            http.Client.Stub(move fail_cfg)
+            SelfTelemetry.OtlpHttp(h2_ref)
+        } {
+            let ret = SelfTelemetry.begin_retention()
+            SelfTelemetry.end_retention(ret, 500i64, 250i64, .None)
+            SelfTelemetry.flush()
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+        let stats2 = h2.stats()
+        assert stats2.exported_trace_batches == 0u64
+        assert stats2.exported_metric_batches == 0u64
+        assert stats2.export_errors == 2u64
+        assert stats2.dropped_spans == 1u64
+        assert h2.has_pending_export()
+
+        // 3. HTTP 500 on /v1/traces and HTTP 429 on /v1/metrics: counts all dropped batch spans
+        //    and re-marks failed histogram series dirty so the next 200 flush re-exports them
+        //    even without any new observations!
+        let err_status_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 500u16, "internal error"))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/metrics" }, 429u16, "rate limited"))
+        let h3 = OtlpHttpHandle.new(OtlpHttpConfig.new(ep, .Enabled))
+        let h3_ref = h3.share()
+        defer OtlpHttpHandle.release(move h3)
+        defer OtlpHttpHandle.release(move h3_ref)
+
+        provide {
+            http.Client.Stub(move err_status_cfg)
+            SelfTelemetry.OtlpHttp(h3_ref)
+        } {
+            let s1 = SelfTelemetry.begin_ingest(.Traces, 4i64)
+            std.sys.Clock.Test.advance(std.time.millis(4i64))
+            SelfTelemetry.end_ingest(s1, .None)
+            let s2 = SelfTelemetry.begin_retention()
+            std.sys.Clock.Test.advance(std.time.millis(6i64))
+            SelfTelemetry.end_retention(s2, 1000i64, 400i64, .None)
+            SelfTelemetry.flush()
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+        let stats3_fail = h3.stats()
+        assert stats3_fail.exported_trace_batches == 0u64
+        assert stats3_fail.exported_metric_batches == 0u64
+        assert stats3_fail.export_errors == 2u64
+        assert stats3_fail.dropped_spans == 2u64
+        assert h3.has_pending_export()
+
+        // Collector recovers (200 OK): flush without recording any new sample re-exports metrics!
+        let ok_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 200u16, ""))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/metrics" }, 200u16, ""))
+        provide {
+            http.Client.Stub(move ok_cfg)
+            SelfTelemetry.OtlpHttp(h3_ref)
+        } {
+            SelfTelemetry.flush()
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs[0u64].url == "http://127.0.0.1:4318/v1/metrics"
+            // Subsequent flush is a clean no-op.
+            SelfTelemetry.flush()
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+        let stats3_ok = h3.stats()
+        assert stats3_ok.exported_trace_batches == 0u64
+        assert stats3_ok.exported_metric_batches == 1u64
+        assert stats3_ok.export_errors == 2u64
+        assert stats3_ok.dropped_spans == 2u64
+        assert !h3.has_pending_export()
+    }
+}
