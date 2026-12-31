@@ -431,6 +431,14 @@ priv fn assert_ctx_span_ok(src: str, ctx: CompletionContext) -> bool {
     }
 }
 
+priv fn splice_completion(src: str, span: ByteSpan, inserted: str) -> str {
+    let out = std.text.with_capacity(span.start + inserted.len() + (src.len() - span.end))
+    out.push(src[0u64..span.start])
+    out.push(inserted)
+    out.push(src[span.end..src.len()])
+    out
+}
+
 test "completion_context enforces calm 3-state data-only silence on SQL keywords and operators" {
     // Completed clauses, SQL keyword positions, operator positions, IS NULL, BETWEEN, LIMIT, ::TYPE -> .None.
     let quiet_cases: Vec<str> = [
@@ -446,6 +454,10 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
         "duration BETWEEN 1s AND"
         "duration BETWEEN 1s AND "
         "duration BETWEEN 1s AND 2"
+        "duration BETWEEN 1ms AND NOT "
+        "duration BETWEEN 1ms AND NOT na"
+        "duration BETWEEN 1ms AND NOT name = "
+        "duration BETWEEN 1ms AND NOT NOT "
         "duration BETWEEN \"1"
         "duration BETWEEN \"1s\" AND \"2"
         "kind = Server "
@@ -481,6 +493,7 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
         "kind = Server LIMIT "
         "kind = Server LIMIT 2"
         "LIMIT "
+        "span.attributes[\"k\"]"
         "span.attributes[\"k\"]::"
         "span.attributes[\"k\"]::VAR"
         "span.attributes[\"k"
@@ -489,19 +502,32 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
         "(statusCode = Error)"
         "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND "
         "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND 2"
+        "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND NOT na"
     ]
     for s in quiet_cases {
         assert completion_context(s, s.len(), false) == .None
         assert completion_context(s, s.len(), true) == .None
     }
 
-    // Leading keyword before an operator is not treated as an existing field edit.
+    // Leading and mid-word reserved keywords are not treated as field edits.
     assert completion_context("NOT CONTAINS \"x\"", 0u64, false) == .None
     assert completion_context("NOT CONTAINS \"x\"", 0u64, true) == .FieldName {
         replace_span: ByteSpan.empty_at(0u64)
         prefix: ""
         append_space: true
     }
+    assert completion_context("NOT CONTAINS \"x\"", 2u64, false) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 2u64, true) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 3u64, false) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 3u64, true) == .None
+    assert completion_context("LIMIT = 10", 2u64, false) == .None
+    assert completion_context("LIMIT = 10", 5u64, false) == .None
+    assert completion_context("LIMIT = 10", 5u64, true) == .None
+    assert completion_context("EXISTS(name)", 3u64, false) == .None
+    assert completion_context("EXISTS(name)", 6u64, false) == .None
+    assert completion_context("WHERE name = x", 2u64, false) == .None
+    assert completion_context("a = 1 AND NOT name = x", 12u64, false) == .None
+    assert completion_context("LIMIT[\"k\"] = 1", 7u64, false) == .None
 
     // Oversized input past max_input_bytes degrades silently to .None.
     let huge = std.text.repeat("a", QueryBudget.default().max_input_bytes + 8u64)
@@ -518,6 +544,7 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
         "kind = Server AND ("
         "NOT "
         "a = 1 AND NOT "
+        "duration BETWEEN 1ms AND 2s AND NOT "
     ]
     for s in explicit_only_cases {
         assert completion_context(s, s.len(), false) == .None
@@ -534,6 +561,7 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
     // Typing brand new fields (including dotted prefixes) inserts a trailing space.
     let new_cases: Vec<(str, ByteSpan, str)> = [
         ("dur", ByteSpan.new(0u64, 3u64), "dur")
+        ("http.", ByteSpan.new(0u64, 5u64), "http.")
         ("http.r", ByteSpan.new(0u64, 6u64), "http.r")
         ("service.n", ByteSpan.new(0u64, 9u64), "service.n")
         ("result.s", ByteSpan.new(0u64, 8u64), "result.s")
@@ -543,6 +571,7 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
         ("(ki", ByteSpan.new(1u64, 3u64), "ki")
         ("a = 1 AND NOT sta", ByteSpan.new(14u64, 17u64), "sta")
         ("duration BETWEEN 1s AND 2s AND na", ByteSpan.new(31u64, 33u64), "na")
+        ("duration BETWEEN 1ms AND 2s AND NOT na", ByteSpan.new(36u64, 38u64), "na")
     ]
     for (src, expected_span, expected_prefix) in new_cases {
         let ctx = completion_context(src, src.len(), false)
@@ -591,6 +620,87 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
         prefix: "dur"
         append_space: false
     }
+
+    // Trailing-space suppression covers all compound and NULL operators too.
+    let no_space_op_cases: Vec<(str, u64, ByteSpan, str)> = [
+        ("statusCode NOT IN (Ok)", 4u64, ByteSpan.new(0u64, 10u64), "stat")
+        ("body NOT LIKE \"a%\"", 2u64, ByteSpan.new(0u64, 4u64), "bo")
+        ("body NOT REGEXP \"a.*\"", 2u64, ByteSpan.new(0u64, 4u64), "bo")
+        ("name IS NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
+        ("name IS NOT NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
+        ("name IS NOT NULL", 0u64, ByteSpan.new(0u64, 4u64), "")
+    ]
+    for (src, cur, expected_span, expected_prefix) in no_space_op_cases {
+        let ctx = completion_context(src, cur, false)
+        assert ctx == .FieldName {
+            replace_span: expected_span
+            prefix: expected_prefix.clone()
+            append_space: false
+        }
+    }
+
+    // Full attribute-reference replacement span across root, bracket segments, and ::TYPE casts.
+    let attr_eq = "span.attributes[\"http.method\"] = \"GET\""
+    let attr_mid_root = completion_context(attr_eq, 4u64, false)
+    assert attr_mid_root == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span"
+        append_space: false
+    }
+    assert splice_completion(attr_eq, ByteSpan.new(0u64, 30u64), "http.route") == "http.route = \"GET\""
+
+    assert completion_context(attr_eq, 0u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: ""
+        append_space: false
+    }
+    assert completion_context(attr_eq, 16u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes["
+        append_space: false
+    }
+    assert completion_context(attr_eq, 21u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes[\"http"
+        append_space: false
+    }
+    assert completion_context(attr_eq, 30u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes[\"http.method\"]"
+        append_space: false
+    }
+
+    let attr_cast = "a = 1 AND span.attributes[\"http.method\"]::VARCHAR = \"GET\""
+    assert completion_context(attr_cast, 14u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span"
+        append_space: false
+    }
+    assert completion_context(attr_cast, 31u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span.attributes[\"http"
+        append_space: false
+    }
+    assert completion_context(attr_cast, 45u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span.attributes[\"http.method\"]::VAR"
+        append_space: false
+    }
+
+    let attr_nested = "log.body[\"items\"][0]::BIGINT = 42"
+    assert completion_context(attr_nested, 19u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 28u64)
+        prefix: "log.body[\"items\"][0"
+        append_space: false
+    }
+
+    // Editing the root of an attribute reference with no following operator still replaces
+    // the whole reference (leaving no orphaned brackets) and requests a trailing space.
+    assert completion_context("span.attributes[\"http.method\"]", 4u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span"
+        append_space: true
+    }
 }
 
 test "completion_context handles FieldValue across all comparison ops, IN lists, casts, and escapes" {
@@ -614,12 +724,11 @@ test "completion_context handles FieldValue across all comparison ops, IN lists,
         let ctx = completion_context(src, src.len(), false)
         assert ctx.kind() == .FieldValue
         match ctx {
-            .FieldValue { operator, replace_span, prefix, open_quote, auto_closed, .. } => {
+            .FieldValue { operator, replace_span, prefix, quote, .. } => {
                 assert operator == expected_op
                 assert replace_span == ByteSpan.empty_at(src.len())
                 assert prefix == ""
-                assert open_quote.is_none()
-                assert !auto_closed
+                assert quote == .Unquoted
             }
             _ => assert false
         }
@@ -630,12 +739,11 @@ test "completion_context handles FieldValue across all comparison ops, IN lists,
     let typed_ctx = completion_context(typed_src, typed_src.len(), false)
     assert typed_ctx.explicit_type() == .Some("VARCHAR")
     match typed_ctx {
-        .FieldValue { field, operator, replace_span, prefix, open_quote, auto_closed } => {
+        .FieldValue { field, operator, replace_span, prefix, quote } => {
             assert operator == .Eq
             assert replace_span == ByteSpan.new(42u64, 45u64)
             assert prefix == "che"
-            assert open_quote == .Some(.Double)
-            assert !auto_closed
+            assert quote == .Open { style: .Double }
             assert field is .Attribute { root: "span.attributes", type_annotation: .Some("VARCHAR"), .. }
         }
         _ => assert false
@@ -652,11 +760,11 @@ test "completion_context handles FieldValue across all comparison ops, IN lists,
     // Unquoted value with regex metacharacters and mid-word unquoted value span.
     let rx = completion_context("name NOT REGEXP ^check", 22u64, false)
     match rx {
-        .FieldValue { operator, replace_span, prefix, open_quote, .. } => {
+        .FieldValue { operator, replace_span, prefix, quote, .. } => {
             assert operator == .NotRegexp
             assert replace_span == ByteSpan.new(16u64, 22u64)
             assert prefix == "^check"
-            assert open_quote.is_none()
+            assert quote == .Unquoted
         }
         _ => assert false
     }
@@ -665,75 +773,96 @@ test "completion_context handles FieldValue across all comparison ops, IN lists,
     let auto_doc = "name = \"che\""
     let auto_ctx = completion_context(auto_doc, 11u64, false)
     match auto_ctx {
-        .FieldValue { replace_span, prefix, open_quote, auto_closed, .. } => {
-            assert replace_span == ByteSpan.new(8u64, 11u64)
+        .FieldValue { replace_span, prefix, quote, .. } => {
+            assert replace_span == ByteSpan.new(8u64, 12u64)
             assert prefix == "che"
-            assert open_quote == .Some(.Double)
-            assert auto_closed
+            assert quote == .AutoClosed { style: .Double }
         }
         _ => assert false
     }
 
     let single_q = completion_context("name = 'say \"h", 14u64, false)
     match single_q {
-        .FieldValue { replace_span, prefix, open_quote, auto_closed, .. } => {
+        .FieldValue { replace_span, prefix, quote, .. } => {
             assert replace_span == ByteSpan.new(8u64, 14u64)
             assert prefix == "say \"h"
-            assert open_quote == .Some(.Single)
-            assert !auto_closed
+            assert quote == .Open { style: .Single }
         }
         _ => assert false
     }
 
     let esc_dquote = completion_context("name = \"db select \\\"u", 21u64, false)
-    assert esc_dquote is .FieldValue { prefix: "db select \"u", open_quote: .Some(.Double), .. }
+    assert esc_dquote is .FieldValue { prefix: "db select \"u", quote: .Open { style: .Double }, .. }
     let doubled_dquote = completion_context("name = \"db select \"\"u", 21u64, false)
-    assert doubled_dquote is .FieldValue { prefix: "db select \"u", open_quote: .Some(.Double), .. }
+    assert doubled_dquote is .FieldValue { prefix: "db select \"u", quote: .Open { style: .Double }, .. }
     let newline_esc = completion_context("name = \"line1\\nl", 16u64, false)
-    assert newline_esc is .FieldValue { prefix: "line1\nl", open_quote: .Some(.Double), .. }
+    assert newline_esc is .FieldValue { prefix: "line1\nl", quote: .Open { style: .Double }, .. }
 
     // Trailing lone (and odd) backslash inside open quotes is preserved verbatim (matching #822).
     let lone_bs = completion_context("name = \"foo\\", 12u64, false)
     match lone_bs {
-        .FieldValue { replace_span, prefix, open_quote, auto_closed, .. } => {
+        .FieldValue { replace_span, prefix, quote, .. } => {
             assert replace_span == ByteSpan.new(8u64, 12u64)
             assert prefix == "foo\\"
-            assert open_quote == .Some(.Double)
-            assert !auto_closed
+            assert quote == .Open { style: .Double }
         }
         _ => assert false
     }
     let triple_bs = completion_context("name = \"foo\\\\\\", 14u64, false)
-    assert triple_bs is .FieldValue { prefix: "foo\\\\", open_quote: .Some(.Double), .. }
+    assert triple_bs is .FieldValue { prefix: "foo\\\\", quote: .Open { style: .Double }, .. }
     let even_bs = completion_context("name = \"foo\\\\", 13u64, false)
-    assert even_bs is .FieldValue { prefix: "foo\\", open_quote: .Some(.Double), .. }
+    assert even_bs is .FieldValue { prefix: "foo\\", quote: .Open { style: .Double }, .. }
 
-    // Trailing lone backslash before an auto-closed quote keeps both the backslash and auto_closed flag.
+    // Trailing lone backslash before an auto-closed quote keeps both the backslash and consumes the auto-closed quote.
     let auto_bs = completion_context("name = \"foo\\\"", 12u64, false)
-    assert auto_bs is .FieldValue { prefix: "foo\\", open_quote: .Some(.Double), auto_closed: true, .. }
+    assert auto_bs is .FieldValue { replace_span: ByteSpan { start: 8u64, end: 13u64 }, prefix: "foo\\", quote: .AutoClosed { style: .Double }, .. }
 
     // Unicode and SQL doubled single-quote escapes inside open strings.
     assert completion_context("name = \"\\u0041", 14u64, false) is .FieldValue { prefix: "A", .. }
     assert completion_context("name = \"\\u00", 12u64, false) is .FieldValue { prefix: "u00", .. }
-    assert completion_context("name = 'O''B", 12u64, false) is .FieldValue { prefix: "O'B", open_quote: .Some(.Single), .. }
+    assert completion_context("name = 'O''B", 12u64, false) is .FieldValue { prefix: "O'B", quote: .Open { style: .Single }, .. }
+
+    // End-to-end buffer splicing proves zero duplicate quotes across Unquoted, Open, and AutoClosed.
+    let splice_cases: Vec<(str, u64, str, ValueQuote, str)> = [
+        ("name = che", 10u64, "checkout/pay", .Unquoted, "name = \"checkout/pay\"")
+        ("name = api", 10u64, "api-gateway", .Unquoted, "name = api-gateway")
+        ("name = check", 9u64, "api-gateway", .Unquoted, "name = api-gateway")
+        ("name = \"che", 11u64, "checkout/pay", .Open { style: .Double }, "name = \"checkout/pay\"")
+        ("name = 'che", 11u64, "db select \"users\"", .Open { style: .Single }, "name = 'db select \"users\"'")
+        ("name = \"che\"", 11u64, "checkout/pay", .AutoClosed { style: .Double }, "name = \"checkout/pay\"")
+        ("name = \"che\" AND kind = Server", 11u64, "checkout/pay", .AutoClosed { style: .Double }, "name = \"checkout/pay\" AND kind = Server")
+        ("name = 'che'", 11u64, "it's ok", .AutoClosed { style: .Single }, "name = 'it\\'s ok'")
+        ("name = \"foo\\\"", 12u64, "foo\\bar", .AutoClosed { style: .Double }, "name = \"foo\\\\bar\"")
+        ("statusCode IN (\"Ok\", \"Er\")", 24u64, "Error", .AutoClosed { style: .Double }, "statusCode IN (\"Ok\", \"Error\")")
+    ]
+    for (src, cursor, value, expected_quote, expected_result) in splice_cases {
+        match completion_context(src, cursor, false) {
+            .FieldValue { replace_span, quote, .. } => {
+                assert quote == expected_quote
+                let formatted = format_completion_value(value, quote)
+                assert splice_completion(src, replace_span, formatted) == expected_result
+            }
+            _ => assert false
+        }
+    }
 
     // IN and NOT IN lists with quoted commas, quoted parens, and escaped quotes.
     let in_open = completion_context("statusCode IN (", 15u64, false)
-    assert in_open is .FieldValue { operator: .In, replace_span: ByteSpan { start: 15u64, end: 15u64 }, prefix: "", open_quote: .None, .. }
+    assert in_open is .FieldValue { operator: .In, replace_span: ByteSpan { start: 15u64, end: 15u64 }, prefix: "", quote: .Unquoted, .. }
 
     let not_in_item = completion_context("statusCode NOT IN (Ok, E", 24u64, false)
-    assert not_in_item is .FieldValue { operator: .NotIn, replace_span: ByteSpan { start: 23u64, end: 24u64 }, prefix: "E", open_quote: .None, .. }
+    assert not_in_item is .FieldValue { operator: .NotIn, replace_span: ByteSpan { start: 23u64, end: 24u64 }, prefix: "E", quote: .Unquoted, .. }
 
     let quoted_paren_src = "statusCode IN (\"a)b\", target"
     let quoted_paren = completion_context(quoted_paren_src, quoted_paren_src.len(), false)
-    assert quoted_paren is .FieldValue { operator: .In, replace_span: ByteSpan { start: 22u64, end: 28u64 }, prefix: "target", open_quote: .None, .. }
+    assert quoted_paren is .FieldValue { operator: .In, replace_span: ByteSpan { start: 22u64, end: 28u64 }, prefix: "target", quote: .Unquoted, .. }
 
     let quoted_comma_src = "statusCode IN (\"a, b"
     let quoted_comma = completion_context(quoted_comma_src, quoted_comma_src.len(), false)
-    assert quoted_comma is .FieldValue { operator: .In, replace_span: ByteSpan { start: 16u64, end: 20u64 }, prefix: "a, b", open_quote: .Some(.Double), .. }
+    assert quoted_comma is .FieldValue { operator: .In, replace_span: ByteSpan { start: 16u64, end: 20u64 }, prefix: "a, b", quote: .Open { style: .Double }, .. }
 
     let quoted_esc_in = completion_context("statusCode IN (\"a\\\"b\", \"c\\", 26u64, false)
-    assert quoted_esc_in is .FieldValue { operator: .In, replace_span: ByteSpan { start: 24u64, end: 26u64 }, prefix: "c\\", open_quote: .Some(.Double), .. }
+    assert quoted_esc_in is .FieldValue { operator: .In, replace_span: ByteSpan { start: 24u64, end: 26u64 }, prefix: "c\\", quote: .Open { style: .Double }, .. }
 
     // Arbitrary mid-UTF-8 and out-of-range cursors never trap.
     let uni = "body = \"\u{96EA}\""
@@ -775,7 +904,12 @@ test "prefix field filtering, deterministic ranking, and suggest_fields match PR
     assert service_sug[3u64].label == "[\"service\",\"name\"]"
     assert service_sug[0u64].apply == "resource.attributes[\"service.name\"]::VARCHAR "
 
-    // Dotted prefixes filter cleanly without mistaking dots for operators.
+    // Dotted prefixes (including trailing dot) filter cleanly without mistaking dots for operators.
+    let http_dot = suggest_fields(completion_context("http.", 5u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert http_dot.len() == 2u64
+    assert http_dot[0u64].label == "http.route"
+    assert http_dot[1u64].label == "http.request.method"
+
     let http_r = suggest_fields(completion_context("http.r", 6u64, false), view_fields, COMPLETION_DISPLAY_CAP)
     assert http_r.len() == 2u64
     assert http_r[0u64].label == "http.route"
@@ -856,6 +990,32 @@ test "prefix field filtering, deterministic ranking, and suggest_fields match PR
     assert col_sug.len() == 2u64
     assert col_sug[0u64].label == "name"
     assert col_sug[1u64].label == "Name"
+
+    // Multi-typed same-name, same-owner attributes follow TS #822 stored-kind order:
+    // array < bool < bytes < double < empty < int64 < map < string
+    // (::ARRAY < ::BOOLEAN < ::BLOB < ::DOUBLE < ::EMPTY < ::BIGINT < ::MAP < ::VARCHAR).
+    let multi_typed: Vec<FieldCandidate> = [
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::MAP", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::EMPTY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::DOUBLE", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BLOB", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::ARRAY", "span")
+        FieldCandidate.attribute_flat("payload", "resource.attributes[\"payload\"]::BIGINT", "resource")
+    ]
+    let mt_sug = suggest_fields(completion_context("pay", 3u64, false), multi_typed.view_of(), COMPLETION_DISPLAY_CAP)
+    assert mt_sug.len() == 9u64
+    assert mt_sug[0u64].apply == "resource.attributes[\"payload\"]::BIGINT "
+    assert mt_sug[1u64].apply == "span.attributes[\"payload\"]::ARRAY "
+    assert mt_sug[2u64].apply == "span.attributes[\"payload\"]::BOOLEAN "
+    assert mt_sug[3u64].apply == "span.attributes[\"payload\"]::BLOB "
+    assert mt_sug[4u64].apply == "span.attributes[\"payload\"]::DOUBLE "
+    assert mt_sug[5u64].apply == "span.attributes[\"payload\"]::EMPTY "
+    assert mt_sug[6u64].apply == "span.attributes[\"payload\"]::BIGINT "
+    assert mt_sug[7u64].apply == "span.attributes[\"payload\"]::MAP "
+    assert mt_sug[8u64].apply == "span.attributes[\"payload\"]::VARCHAR "
 }
 
 test "value ranking and completion value formatting match PR #822" {
@@ -873,15 +1033,22 @@ test "value ranking and completion value formatting match PR #822" {
     assert kinds[ranked_er[2u64]] == "Producer"
     assert kinds[ranked_er[3u64]] == "Consumer"
 
-    assert format_completion_value("api-gateway", .None) == "api-gateway"
-    assert format_completion_value("Authorise payment", .None) == "\"Authorise payment\""
-    assert format_completion_value("checkout/pay", .None) == "\"checkout/pay\""
-    assert format_completion_value("db select \"users\"", .None) == "\"db select \\\"users\\\"\""
-    assert format_completion_value("and", .None) == "\"and\""
-    assert format_completion_value("checkout/pay", .Some(.Double)) == "checkout/pay\""
-    assert format_completion_value("db select \"users\"", .Some(.Single)) == "db select \"users\"'"
-    assert format_completion_value("line1\nline2", .None) == "\"line1\\nline2\""
-    assert format_completion_value("tab\there\u{0000}\u{2028}\u{2029}", .None) == "\"tab\\there\\u0000\\u2028\\u2029\""
+    assert format_completion_value("api-gateway", .Unquoted) == "api-gateway"
+    assert format_completion_value("Authorise payment", .Unquoted) == "\"Authorise payment\""
+    assert format_completion_value("checkout/pay", .Unquoted) == "\"checkout/pay\""
+    assert format_completion_value("db select \"users\"", .Unquoted) == "\"db select \\\"users\\\"\""
+    assert format_completion_value("and", .Unquoted) == "\"and\""
+    assert format_completion_value("", .Unquoted) == "\"\""
+    assert format_completion_value("", .Open { style: .Double }) == "\""
+    assert format_completion_value("", .AutoClosed { style: .Double }) == "\""
+    assert format_completion_value("\\", .Unquoted) == "\"\\\\\""
+    assert format_completion_value("\r\u{0008}\u{000C}\u{001F}", .Unquoted) == "\"\\r\\b\\f\\u001f\""
+    assert format_completion_value("checkout/pay", .Open { style: .Double }) == "checkout/pay\""
+    assert format_completion_value("checkout/pay", .AutoClosed { style: .Double }) == "checkout/pay\""
+    assert format_completion_value("db select \"users\"", .Open { style: .Single }) == "db select \"users\"'"
+    assert format_completion_value("it's\\ok", .AutoClosed { style: .Single }) == "it\\'s\\\\ok'"
+    assert format_completion_value("line1\nline2", .Unquoted) == "\"line1\\nline2\""
+    assert format_completion_value("tab\there\u{0000}\u{2028}\u{2029}", .Unquoted) == "\"tab\\there\\u0000\\u2028\\u2029\""
 }
 
 // --- Zero-Allocation @budget Wrappers ---
@@ -897,12 +1064,17 @@ priv fn zero_alloc_scan_word_end(src: str, at: u64) -> u64 {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_field_ref_end(src: str, word_end: u64) -> u64 {
+    scan_field_ref_end(src, word_end)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn zero_alloc_open_quote_start(before: str) -> Option<(u64, QuoteStyle)> {
     open_quote_start(before)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_scan_array_region(slice: str) -> ArrayRegionScan {
+priv fn zero_alloc_scan_array_region(slice: str) -> Option<u64> {
     scan_array_region(slice)
 }
 
@@ -931,10 +1103,18 @@ priv fn zero_alloc_unquote_inline(raw_body: str, quote: QuoteStyle) -> str {
     unquote_open_query_string(raw_body, quote)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_format_inline(value: str, quote: ValueQuote) -> str {
+    format_completion_value(value, quote)
+}
+
 test "zero-alloc @budget guards on pure scanning, classification, prefix matching, and inline unquoting" {
     assert zero_alloc_parse_duration_nanos("250ms") == .Some(250_000_000u64)
     assert zero_alloc_parse_duration_nanos("500\u{00B5}s") == .Some(500_000u64)
     assert zero_alloc_parse_duration_nanos("1.5h") == .Some(5_400_000_000_000u64)
+    assert zero_alloc_parse_duration_nanos("").is_none()
+    assert zero_alloc_parse_duration_nanos("\n").is_none()
+    assert zero_alloc_parse_duration_nanos("\u{96EA}ms").is_none()
     // Long invalid unit must also stay zero-alloc (proves unit slice is borrowed, never cloned).
     assert zero_alloc_parse_duration_nanos("100very_long_invalid_duration_unit_suffix").is_none()
 
@@ -942,33 +1122,70 @@ test "zero-alloc @budget guards on pure scanning, classification, prefix matchin
     assert zero_alloc_scan_word_end(word_src, 0u64) == 15u64
     assert zero_alloc_scan_word_end(word_src, 25u64) == 48u64
     assert zero_alloc_scan_word_end(word_src, 49u64) == 56u64
+    assert zero_alloc_scan_word_end("", 0u64) == 0u64
+    assert zero_alloc_scan_word_end("\n", 0u64) == 0u64
+
+    assert zero_alloc_scan_field_ref_end("span.attributes[\"http.method\"]::VARCHAR = \"GET\"", 15u64) == 39u64
+    assert zero_alloc_scan_field_ref_end("span.attributes[\"\u{96EA}\"]::BIGINT = 1", 15u64) == 30u64
+    assert zero_alloc_scan_field_ref_end("", 0u64) == 0u64
+    assert zero_alloc_scan_field_ref_end("\n", 0u64) == 0u64
 
     assert zero_alloc_open_quote_start("body = \"hello\\\"world") == .Some((7u64, .Double))
     assert zero_alloc_open_quote_start("body = \"closed\" AND x = 1").is_none()
+    assert zero_alloc_open_quote_start("").is_none()
+    assert zero_alloc_open_quote_start("\n").is_none()
+    assert zero_alloc_open_quote_start("body = \"\u{96EA}\\\"").is_some()
 
-    let arr_scan = zero_alloc_scan_array_region("(\"a)b\", \"c, d")
-    assert !arr_scan.closed && arr_scan.has_delimiter && arr_scan.last_delimiter == 6u64
-    assert zero_alloc_scan_array_region("(\"a)b\")").closed
+    assert zero_alloc_scan_array_region("(\"a)b\", \"c, d") == .Some(6u64)
+    assert zero_alloc_scan_array_region("(\"a)b\")").is_none()
+    assert zero_alloc_scan_array_region("").is_none()
+    assert zero_alloc_scan_array_region("(\n") == .Some(0u64)
+    assert zero_alloc_scan_array_region("(\"\u{96EA})\", \"\u{96EA}") == .Some(7u64)
 
     assert zero_alloc_has_following_operator("duration BETWEEN 1 AND 2", 8u64)
     assert zero_alloc_has_following_operator("body NOT CONTAINS \"a\"", 4u64)
+    assert zero_alloc_has_following_operator("name\nIS NOT NULL", 4u64)
     assert !zero_alloc_has_following_operator("duration", 8u64)
+    assert !zero_alloc_has_following_operator("", 0u64)
+    assert !zero_alloc_has_following_operator("\n", 0u64)
 
     let f_route = FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
     let f_method = FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
     let f_nested = FieldCandidate.attribute_flat("[\"body\",0,\"severity\"]", "log.body[0][\"severity\"]::VARCHAR", "log").with_nested_path("body.0.severity")
+    let f_uni = FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::BOOLEAN", "span")
+    let f_uni_int = FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::BIGINT", "span")
     assert zero_alloc_matches_field_prefix(f_route, "http.r")
+    assert zero_alloc_matches_field_prefix(f_route, "")
+    assert zero_alloc_matches_field_prefix(f_nested, "")
     assert zero_alloc_matches_field_prefix(f_nested, "body")
+    assert zero_alloc_matches_field_prefix(f_uni, "\u{00E9}")
     assert !zero_alloc_matches_field_prefix(f_nested, "sev")
     assert zero_alloc_compare_fields(f_route, f_method, "http.r") == .Less
+    assert zero_alloc_compare_fields(f_route, f_method, "") == .Greater
+    assert zero_alloc_compare_fields(f_uni, f_uni_int, "") == .Less
+    assert zero_alloc_compare_fields(f_uni, f_uni_int, "\u{00E9}") == .Less
 
     assert !zero_alloc_value_needs_quotes("api-gateway")
     assert zero_alloc_value_needs_quotes("AND")
     assert zero_alloc_value_needs_quotes("checkout/pay")
+    assert zero_alloc_value_needs_quotes("")
+    assert zero_alloc_value_needs_quotes("\n")
+    assert zero_alloc_value_needs_quotes("\u{96EA}")
 
     assert zero_alloc_unquote_inline("foo\\", .Double) == "foo\\"
     assert zero_alloc_unquote_inline("foo\\\\\\", .Double) == "foo\\\\"
     assert zero_alloc_unquote_inline("plain-value", .Double) == "plain-value"
+    assert zero_alloc_unquote_inline("", .Double) == ""
+    assert zero_alloc_unquote_inline("\n", .Double) == "\n"
+    assert zero_alloc_unquote_inline("\u{96EA}\\", .Double) == "\u{96EA}\\"
+
+    assert zero_alloc_format_inline("", .Unquoted) == "\"\""
+    assert zero_alloc_format_inline("and", .Unquoted) == "\"and\""
+    assert zero_alloc_format_inline("checkout/pay", .Unquoted) == "\"checkout/pay\""
+    assert zero_alloc_format_inline("checkout/pay", .Open { style: .Double }) == "checkout/pay\""
+    assert zero_alloc_format_inline("checkout/pay", .AutoClosed { style: .Double }) == "checkout/pay\""
+    assert zero_alloc_format_inline("a\nb", .Unquoted) == "\"a\\nb\""
+    assert zero_alloc_format_inline("\u{96EA}", .Unquoted) == "\"\u{96EA}\""
 }
 
 // --- Property & Fuzz Generators ---
@@ -1265,11 +1482,25 @@ test "property: compare_field_candidates forms a strict weak ordering across pre
         FieldCandidate.attribute_flat("env", "resource.attributes[\"env\"]::VARCHAR", "resource")
         FieldCandidate.attribute_flat("Env", "span.attributes[\"Env\"]::BOOLEAN", "span")
         FieldCandidate.attribute_flat("ENV", "event.attributes[\"ENV\"]::BIGINT", "event")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::ARRAY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BLOB", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::DOUBLE", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::EMPTY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::MAP", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::CUSTOM", "span")
+        FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("\u{00E9}clair", "span.attributes[\"\u{00E9}clair\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("\u{00C4}rger", "resource.attributes[\"\u{00C4}rger\"]::BIGINT", "resource")
+        FieldCandidate.attribute_flat("\u{00E4}rger", "resource.attributes[\"\u{00E4}rger\"]::DOUBLE", "resource")
         FieldCandidate.attribute_flat("[\"service\",\"name\"]", "span.attributes[\"service\"][\"name\"]::VARCHAR", "span").with_nested_path("service.name")
         FieldCandidate.attribute_flat("[\"body\",0,\"severity\"]", "log.body[0][\"severity\"]::VARCHAR", "log").with_nested_path("body.0.severity")
     ]
-    let prefixes: Vec<str> = ["", "na", "name", "service", "body", "en", "http.r"]
-    verify.property(.{ name: "query_ast_field_order", seed: 304u64, trials: 256u64 }) { mut t =>
+    let prefixes: Vec<str> = ["", "na", "name", "service", "body", "en", "pay", "payload", "\u{00E9}", "\u{00C9}", "\u{00E4}", "http.r"]
+    verify.property(.{ name: "query_ast_field_order", seed: 304u64, trials: 512u64 }) { mut t =>
         let a = pool[t.pick(pool.len())]
         let b = pool[t.pick(pool.len())]
         let c = pool[t.pick(pool.len())]
@@ -1285,10 +1516,19 @@ test "property: compare_field_candidates forms a strict weak ordering across pre
         if ab != ba.reverse() {
             return false
         }
-        // Transitivity: a <= b && b <= c => a <= c.
+        // Strict weak ordering transitivity for both `<` and `==` (incomparability).
         let bc = compare_field_candidates(b, c, p)
         let ac = compare_field_candidates(a, c, p)
-        if ab != .Greater && bc != .Greater && ac == .Greater {
+        if ab == .Less && bc == .Less && ac != .Less {
+            return false
+        }
+        if ab == .Equal && bc == .Equal && ac != .Equal {
+            return false
+        }
+        if ab == .Less && bc == .Equal && ac != .Less {
+            return false
+        }
+        if ab == .Equal && bc == .Less && ac != .Less {
             return false
         }
         true

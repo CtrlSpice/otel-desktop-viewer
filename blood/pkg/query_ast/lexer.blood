@@ -171,33 +171,79 @@ priv fn decode_escape(src: str, at: u64, mut out: str) -> u64 {
     next
 }
 
-/// Scans a single- or double-quoted string starting at `start` (where `src.byte(start)` is `"` or `'`).
-///
-/// Returns `(decoded_text, next_byte_offset, terminated)`.
-priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
-    let n = src.len()
-    let quote: u8 = if src.byte(start) == '"' { '"' } else { '\'' }
-    let out = std.text.with_capacity(16u64)
-    let i = start + 1u64
+priv fn quote_byte(style: QuoteStyle) -> u8 {
+    match style {
+        .Double => '"'
+        .Single => '\''
+    }
+}
+
+priv fn push_quote(mut out: str, style: QuoteStyle) {
+    match style {
+        .Double => out.push_byte('"')
+        .Single => out.push_byte('\'')
+    }
+}
+
+@derive(Copy, Eq)
+priv enum QuotedScanMode {
+    LexToken
+    OpenCompletion
+}
+
+priv fn needs_quoted_decode(bytes: [u8], start: u64, end: u64, q: u8) -> bool {
+    for i in start..end {
+        let b = bytes[i]
+        if b == '\\' || b == q {
+            return true
+        }
+    }
+    false
+}
+
+/// Shared quote-body decoder for both lexing (`LexToken`) and open-string completion
+/// (`OpenCompletion`, which preserves a trailing lone backslash verbatim and avoids
+/// stopping early on single quotes).
+priv fn decode_quoted_body(
+    src: str
+    start: u64
+    end: u64
+    quote: QuoteStyle
+    mode: QuotedScanMode
+) -> (str, u64, bool) {
+    let q = quote_byte(quote)
+    let bytes: [u8] = src
+    let span_len = end - start
+    if mode == .OpenCompletion && !needs_quoted_decode(bytes, start, end, q) {
+        return (own_str(src[start..end]), end, false)
+    }
+    let out = if mode == .OpenCompletion { text_buf(span_len) } else { "" }
+    let i = start
     let closed = false
 
-    while i < n {
-        let b = src.byte(i)
-        if b == quote {
-            if i + 1u64 < n && src.byte(i + 1u64) == quote {
-                out.push_byte(quote)
+    while i < end {
+        let b = bytes[i]
+        if b == q {
+            if i + 1u64 < end && bytes[i + 1u64] == q {
+                push_quote(mut out, quote)
                 i += 2u64
-            } else {
+            } else if mode == .LexToken {
                 i += 1u64
                 closed = true
                 break
+            } else {
+                push_quote(mut out, quote)
+                i += 1u64
             }
         } else if b == '\\' {
-            if i + 1u64 >= n {
+            if i + 1u64 >= end {
+                if mode == .OpenCompletion {
+                    out.push_byte('\\')
+                }
                 i += 1u64
                 break
             }
-            i = decode_escape(src, i + 1u64, mut out)
+            i = decode_escape(src[0u64..end], i + 1u64, mut out)
         } else if b < 128u8 {
             out.push_byte(b)
             i += 1u64
@@ -209,6 +255,14 @@ priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
     }
 
     (out, i, closed)
+}
+
+/// Scans a single- or double-quoted string starting at `start` (where `src.byte(start)` is `"` or `'`).
+///
+/// Returns `(decoded_text, next_byte_offset, terminated)`.
+priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
+    let style: QuoteStyle = if src.byte(start) == '"' { .Double } else { .Single }
+    decode_quoted_body(src, start + 1u64, src.len(), style, .LexToken)
 }
 
 /// Checks whether a `Word` token represents a signed base-10 integer fitting in `i64`.

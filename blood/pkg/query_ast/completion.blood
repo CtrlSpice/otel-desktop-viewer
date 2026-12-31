@@ -2,18 +2,18 @@ namespace query_ast
 
 // --- Zero-Alloc Quote, Whitespace, and Delimiter Scanners ---
 
-priv fn push_quote(mut out: str, style: QuoteStyle) {
-    match style {
-        .Double => out.push_byte('"')
-        .Single => out.push_byte('\'')
+priv fn text_buf(hint: u64) -> str {
+    if hint > 23u64 {
+        std.text.with_capacity(hint)
+    } else {
+        ""
     }
 }
 
-priv fn quote_byte(style: QuoteStyle) -> u8 {
-    match style {
-        .Double => '"'
-        .Single => '\''
-    }
+priv fn own_str(s: str) -> str {
+    let out = text_buf(s.len())
+    out.push(s)
+    out
 }
 
 /// Scans from `body_start` up to `limit` for the matching closing quote,
@@ -122,25 +122,7 @@ priv fn is_ascii_unquoted_value_byte(b: u8) -> bool {
 }
 
 priv fn has_disallowed_unquoted_value_char(raw: str) -> bool {
-    let bytes: [u8] = raw
-    let n = bytes.len
-    let i: u64 = 0u64
-    while i < n {
-        let b = bytes[i]
-        if b < 128u8 {
-            if !is_ascii_unquoted_value_byte(b) {
-                return true
-            }
-            i += 1u64
-        } else {
-            let d = std.text.decode_char(raw, i)
-            if std.text.is_whitespace(d.c) {
-                return true
-            }
-            i += d.len
-        }
-    }
-    false
+    scan_unquoted_value_end(raw, 0u64) < raw.len()
 }
 
 /// Scans backward from `cursor` over contiguous unquoted value characters.
@@ -189,19 +171,12 @@ priv fn scan_unquoted_value_end(src: str, at: u64) -> u64 {
     i
 }
 
-@derive(Copy, Eq, Show)
-priv struct ArrayRegionScan {
-    closed: bool
-    last_delimiter: u64
-    has_delimiter: bool
-}
-
 /// Escape-aware scan over an `IN (...)` slice starting at `'('`.
-priv fn scan_array_region(slice: str) -> ArrayRegionScan {
+/// Returns `.Some(last_delimiter)` while inside an unclosed array list, or `.None` if closed or missing `'('`.
+priv fn scan_array_region(slice: str) -> Option<u64> {
     let bytes: [u8] = slice
     let n = bytes.len
-    let last_delim: u64 = 0u64
-    let has_delim = false
+    let last_delim: Option<u64> = .None
     let i: u64 = 0u64
     while i < n {
         let b = bytes[i]
@@ -211,24 +186,79 @@ priv fn scan_array_region(slice: str) -> ArrayRegionScan {
                 .None => break
             }
         } else if b == ')' {
-            return ArrayRegionScan {
-                closed: true
-                last_delimiter: last_delim
-                has_delimiter: has_delim
-            }
+            return .None
         } else if b == '(' || b == ',' {
-            last_delim = i
-            has_delim = true
+            last_delim = .Some(i)
             i += 1u64
         } else {
             i += 1u64
         }
     }
-    ArrayRegionScan {
-        closed: false
-        last_delimiter: last_delim
-        has_delimiter: has_delim
+    last_delim
+}
+
+priv fn is_non_field_keyword(word: str) -> bool {
+    is_reserved_non_field_keyword(word) || eq_kw(word, "EXISTS")
+}
+
+/// Scans forward from the end of a field root word (`word_end`) over any complete
+/// attribute path segments (`["key"]` / `[0]`) and optional `::TYPE` cast.
+/// Returns `word_end` unchanged when no valid bracket path segment follows.
+priv fn scan_field_ref_end(src: str, word_end: u64) -> u64 {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let pos = word_end
+    let saw_segment = false
+    loop {
+        let p = skip_ws(src, pos)
+        if p >= n || bytes[p] != '[' {
+            break
+        }
+        let inner = skip_ws(src, p + 1u64)
+        if inner >= n {
+            break
+        }
+        let seg_end: u64 = if bytes[inner] == '"' || bytes[inner] == '\'' {
+            let .Some(close) = find_closing_quote(bytes, inner + 1u64, n, bytes[inner]) else {
+                break
+            }
+            close + 1u64
+        } else if is_ascii_digit(bytes[inner]) {
+            let d = inner
+            while d < n && is_ascii_digit(bytes[d]) {
+                d += 1u64
+            }
+            if d < n {
+                let nb = bytes[d]
+                if (nb < 128u8 && is_ascii_word_byte(nb))
+                    || (nb >= 128u8 && !std.text.is_whitespace(std.text.decode_char(src, d).c))
+                {
+                    break
+                }
+            }
+            d
+        } else {
+            break
+        }
+        let close_b = skip_ws(src, seg_end)
+        if close_b >= n || bytes[close_b] != ']' {
+            break
+        }
+        pos = close_b + 1u64
+        saw_segment = true
     }
+    if !saw_segment {
+        return word_end
+    }
+    let t_pos = skip_ws(src, pos)
+    if t_pos + 2u64 <= n && bytes[t_pos] == ':' && bytes[t_pos + 1u64] == ':' {
+        let ty_start = skip_ws(src, t_pos + 2u64)
+        let ty_end = scan_word_end(src, ty_start)
+        if ty_end > ty_start && is_valid_type_name(src[ty_start..ty_end]) {
+            pos = ty_end
+        }
+    }
+    pos
 }
 
 /// True when `src` has a comparison or `BETWEEN` operator immediately following `after_field`
@@ -284,49 +314,9 @@ priv fn has_following_operator(src: str, after_field: u64) -> bool {
 
 // --- Open-String Unquoting & Value Formatting ---
 
-priv fn needs_open_unquote_range(src: str, start: u64, end: u64, quote: QuoteStyle) -> bool {
-    let q = quote_byte(quote)
-    let bytes: [u8] = src
-    for i in start..end {
-        let b = bytes[i]
-        if b == '\\' || b == q {
-            return true
-        }
-    }
-    false
-}
-
 priv fn unquote_open_query_range(src: str, start: u64, end: u64, quote: QuoteStyle) -> str {
-    let q = quote_byte(quote)
-    let bytes: [u8] = src
-    let len = end - start
-    let out = if len > 23u64 { std.text.with_capacity(len) } else { "" }
-    if !needs_open_unquote_range(src, start, end, quote) {
-        out.push(src[start..end])
-        return out
-    }
-    let i = start
-    while i < end {
-        let b = bytes[i]
-        if b == q && i + 1u64 < end && bytes[i + 1u64] == q {
-            push_quote(mut out, quote)
-            i += 2u64
-        } else if b == '\\' {
-            if i + 1u64 >= end {
-                out.push_byte('\\')
-                break
-            }
-            i = decode_escape(src[0u64..end], i + 1u64, mut out)
-        } else if b < 128u8 {
-            out.push_byte(b)
-            i += 1u64
-        } else {
-            let d = std.text.decode_char(src, i)
-            std.text.push_scalar(mut out, d.c)
-            i += d.len
-        }
-    }
-    out
+    let (decoded, _, _) = decode_quoted_body(src, start, end, quote, .OpenCompletion)
+    decoded
 }
 
 /// Unquotes an open quoted string body, preserving a trailing lone (or odd) backslash verbatim
@@ -342,19 +332,7 @@ pub fn value_needs_quotes(value: str) -> bool {
     if n == 0u64 {
         return true
     }
-    if eq_kw(value, "AND")
-        || eq_kw(value, "OR")
-        || eq_kw(value, "NOT")
-        || eq_kw(value, "IN")
-        || eq_kw(value, "IS")
-        || eq_kw(value, "NULL")
-        || eq_kw(value, "LIKE")
-        || eq_kw(value, "CONTAINS")
-        || eq_kw(value, "REGEXP")
-        || eq_kw(value, "BETWEEN")
-        || eq_kw(value, "WHERE")
-        || eq_kw(value, "LIMIT")
-    {
+    if is_reserved_non_field_keyword(value) || eq_kw(value, "NULL") {
         return true
     }
     for i in 0u64..n {
@@ -367,66 +345,24 @@ pub fn value_needs_quotes(value: str) -> bool {
     false
 }
 
-priv fn push_escaped_completion_body(mut out: str, value: str, quote: QuoteStyle) {
-    let q = quote_byte(quote)
-    let bytes: [u8] = value
-    let n = bytes.len
-    let i: u64 = 0u64
-    while i < n {
-        let b = bytes[i]
-        if b < 128u8 {
-            if b == '\\' || b == q {
-                out.push_byte('\\')
-                out.push_byte(b)
-            } else if b == '\n' {
-                out.push("\\n")
-            } else if b == '\r' {
-                out.push("\\r")
-            } else if b == '\t' {
-                out.push("\\t")
-            } else if b == 0x08u8 {
-                out.push("\\b")
-            } else if b == 0x0Cu8 {
-                out.push("\\f")
-            } else if b < 0x20u8 {
-                out.push("\\u00")
-                push_hex_lower_nibble(mut out, b >> 4u8)
-                push_hex_lower_nibble(mut out, b & 0x0Fu8)
-            } else {
-                out.push_byte(b)
-            }
-            i += 1u64
-        } else {
-            let d = std.text.decode_char(value, i)
-            if d.c == 0x2028u32 {
-                out.push("\\u2028")
-            } else if d.c == 0x2029u32 {
-                out.push("\\u2029")
-            } else {
-                std.text.push_scalar(mut out, d.c)
-            }
-            i += d.len
-        }
-    }
-}
-
-/// Formats a completion value for insertion: escapes and closes an active quote,
-/// leaves safe unquoted values bare, and double-quotes unsafe unquoted values.
-pub fn format_completion_value(value: str, open_quote: Option<QuoteStyle>) -> str {
-    match open_quote {
-        .Some(style) => {
-            let out = std.text.with_capacity(value.len() + 2u64)
-            push_escaped_completion_body(mut out, value, style)
+/// Formats a completion value for insertion: escapes and closes an active quote (`.Open` or
+/// `.AutoClosed`, where `replace_span` already consumes the auto-closed quote), leaves safe
+/// `.Unquoted` values bare, and double-quotes unsafe `.Unquoted` values.
+pub fn format_completion_value(value: str, quote: ValueQuote) -> str {
+    match quote {
+        .Open { style } | .AutoClosed { style } => {
+            let out = text_buf(value.len() + 1u64)
+            push_escaped_str_body(mut out, value, style, true)
             push_quote(mut out, style)
             out
         }
-        .None => {
+        .Unquoted => {
             if !value_needs_quotes(value) {
-                return value.clone()
+                return own_str(value)
             }
-            let out = std.text.with_capacity(value.len() + 2u64)
+            let out = text_buf(value.len() + 2u64)
             out.push_byte('"')
-            push_escaped_completion_body(mut out, value, .Double)
+            push_escaped_str_body(mut out, value, .Double, true)
             out.push_byte('"')
             out
         }
@@ -586,6 +522,93 @@ priv fn cmp_bool_false_first(a: bool, b: bool) -> std.Ordering {
     }
 }
 
+priv fn cmp_u8(a: u8, b: u8) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Returns the byte offset of a trailing `::TYPE` cast suffix on an attribute `apply_text`,
+/// or `.None` when untyped.
+priv fn trailing_type_sep(apply_text: str) -> Option<u64> {
+    let bytes: [u8] = apply_text
+    let n = bytes.len
+    let ty_start = n
+    while ty_start > 0u64 && is_ascii_alnum(bytes[ty_start - 1u64]) {
+        ty_start -= 1u64
+    }
+    if ty_start < n && ty_start >= 2u64 && bytes[ty_start - 1u64] == ':' && bytes[ty_start - 2u64] == ':' {
+        .Some(ty_start - 2u64)
+    } else {
+        .None
+    }
+}
+
+/// Maps canonical SQL cast spellings to TypeScript `#822` stored-kind order:
+/// `array < bool < bytes < double < empty < int64 < map < string`.
+priv fn stored_kind_rank(sql_type: str) -> Option<u8> {
+    if eq_kw(sql_type, "ARRAY") {
+        .Some(0u8)
+    } else if eq_kw(sql_type, "BOOLEAN") {
+        .Some(1u8)
+    } else if eq_kw(sql_type, "BLOB") {
+        .Some(2u8)
+    } else if eq_kw(sql_type, "DOUBLE") {
+        .Some(3u8)
+    } else if eq_kw(sql_type, "EMPTY") {
+        .Some(4u8)
+    } else if eq_kw(sql_type, "BIGINT") {
+        .Some(5u8)
+    } else if eq_kw(sql_type, "MAP") {
+        .Some(6u8)
+    } else if eq_kw(sql_type, "VARCHAR") {
+        .Some(7u8)
+    } else {
+        .None
+    }
+}
+
+priv fn compare_trailing_type(
+    left_text: str
+    left_sep: Option<u64>
+    right_text: str
+    right_sep: Option<u64>
+) -> std.Ordering {
+    let (l_tag, l_rank, l_start): (u8, u8, u64) = match left_sep {
+        .None => (0u8, 0u8, left_text.len())
+        .Some(sep) => {
+            let start = sep + 2u64
+            match stored_kind_rank(left_text[start..left_text.len()]) {
+                .Some(r) => (1u8, r, start)
+                .None => (2u8, 0u8, start)
+            }
+        }
+    }
+    let (r_tag, r_rank, r_start): (u8, u8, u64) = match right_sep {
+        .None => (0u8, 0u8, right_text.len())
+        .Some(sep) => {
+            let start = sep + 2u64
+            match stored_kind_rank(right_text[start..right_text.len()]) {
+                .Some(r) => (1u8, r, start)
+                .None => (2u8, 0u8, start)
+            }
+        }
+    }
+    let tag_ord = cmp_u8(l_tag, r_tag)
+    if tag_ord != .Equal {
+        return tag_ord
+    }
+    let rank_ord = cmp_u8(l_rank, r_rank)
+    if rank_ord != .Equal {
+        return rank_ord
+    }
+    std.text.cmp(left_text[l_start..left_text.len()], right_text[r_start..right_text.len()])
+}
+
 priv fn compare_attribute_tiebreak(left: FieldCandidate, right: FieldCandidate) -> std.Ordering {
     let by_name = std.text.cmp(left.display_name, right.display_name)
     if by_name != .Equal {
@@ -594,6 +617,24 @@ priv fn compare_attribute_tiebreak(left: FieldCandidate, right: FieldCandidate) 
     let by_owner = std.text.cmp(left.owner, right.owner)
     if by_owner != .Equal {
         return by_owner
+    }
+    let left_sep = trailing_type_sep(left.apply_text)
+    let right_sep = trailing_type_sep(right.apply_text)
+    let left_base_end = match left_sep {
+        .Some(sep) => sep
+        .None => left.apply_text.len()
+    }
+    let right_base_end = match right_sep {
+        .Some(sep) => sep
+        .None => right.apply_text.len()
+    }
+    let by_base = std.text.cmp(left.apply_text[0u64..left_base_end], right.apply_text[0u64..right_base_end])
+    if by_base != .Equal {
+        return by_base
+    }
+    let by_ty = compare_trailing_type(left.apply_text, left_sep, right.apply_text, right_sep)
+    if by_ty != .Equal {
+        return by_ty
     }
     std.text.cmp(left.apply_text, right.apply_text)
 }
@@ -701,12 +742,7 @@ pub fn rank_field_candidates(
     if limit == 0u64 {
         return []
     }
-    let matched: Vec<u64> = []
-    for i in 0u64..candidates.len {
-        if matches_field_prefix(candidates[i], prefix) {
-            matched.push(i)
-        }
-    }
+    let matched = [i for i in 0u64..candidates.len if matches_field_prefix(candidates[i], prefix)]
     if matched.is_empty() {
         return matched
     }
@@ -743,7 +779,7 @@ pub fn suggest_fields(
                 let c = candidates[idx]
                 let label = if c.display_name.is_empty() { "\"\"" } else { c.display_name.clone() }
                 let apply = if append_space {
-                    let s = std.text.with_capacity(c.apply_text.len() + 1u64)
+                    let s = text_buf(c.apply_text.len() + 1u64)
                     s.push(c.apply_text)
                     s.push_byte(' ')
                     s
@@ -766,11 +802,7 @@ pub fn filter_and_rank_values(values: [str], typed: str, limit: u64) -> Vec<u64>
     }
     if typed.is_empty() {
         let cap = if values.len < limit { values.len } else { limit }
-        let out: Vec<u64> = Vec.with_capacity<u64>(cap)
-        for i in 0u64..cap {
-            out.push(i)
-        }
-        return out
+        return [i for i in 0u64..cap]
     }
     let prefix_hits: Vec<u64> = []
     let contains_hits: Vec<u64> = []
@@ -873,14 +905,23 @@ priv fn is_between_and_at(tokens: [Token], idx: u64) -> bool {
         return false
     }
     if field_ref_ending_at(tokens, idx - 2u64) is .Some((_, f_start)) {
-        f_start == 0u64 || is_clause_boundary_at(tokens, f_start - 1u64)
+        f_start == 0u64 || is_completion_clause_boundary(tokens, f_start - 1u64)
     } else {
         false
     }
 }
 
+/// True when `tokens[idx]` ends a valid clause boundary for completion: `(`, `OR`, `WHERE`,
+/// logical `AND` (excluding `BETWEEN lo AND`), or a unary `NOT` chain immediately following one.
 priv fn is_completion_clause_boundary(tokens: [Token], idx: u64) -> bool {
-    !is_between_and_at(tokens, idx) && is_clause_boundary_at(tokens, idx)
+    let cur = idx
+    while tokens[cur].kind == .Word && eq_kw(tokens[cur].text, "NOT") {
+        if cur == 0u64 {
+            return true
+        }
+        cur -= 1u64
+    }
+    is_non_not_clause_boundary(tokens[cur]) && !is_between_and_at(tokens, cur)
 }
 
 /// Parses a target `FieldRef` ending at `end_excl` that starts at a valid clause boundary
@@ -943,14 +984,17 @@ priv fn build_value_slot(
             return .None
         }
         let prefix = unquote_open_query_range(src, content_start, cursor, style)
-        let auto_closed = cursor < src.len() && src.byte(cursor) == q
+        let (quote, replace_end): (ValueQuote, u64) = if cursor < src.len() && src.byte(cursor) == q {
+            (.AutoClosed { style }, cursor + 1u64)
+        } else {
+            (.Open { style }, cursor)
+        }
         return .FieldValue {
             field: move field
             operator
-            replace_span: ByteSpan.new(content_start, cursor)
+            replace_span: ByteSpan.new(content_start, replace_end)
             prefix
-            open_quote: .Some(style)
-            auto_closed
+            quote
         }
     }
     if has_disallowed_unquoted_value_char(raw) {
@@ -961,15 +1005,12 @@ priv fn build_value_slot(
     } else {
         scan_unquoted_value_end(src, cursor)
     }
-    let prefix = if raw.len() > 23u64 { std.text.with_capacity(raw.len()) } else { "" }
-    prefix.push(raw)
     .FieldValue {
         field: move field
         operator
         replace_span: ByteSpan.new(item_from, replace_end)
-        prefix
-        open_quote: .None
-        auto_closed: false
+        prefix: own_str(raw)
+        quote: .Unquoted
     }
 }
 
@@ -984,11 +1025,10 @@ priv fn build_in_list_value(
     if list_slice.is_empty() || list_slice.byte(0u64) != '(' {
         return .None
     }
-    let scan = scan_array_region(list_slice)
-    if scan.closed || !scan.has_delimiter {
+    let .Some(last_delimiter) = scan_array_region(list_slice) else {
         return .None
     }
-    let item_from = skip_ws_bounded(src, lparen_byte + scan.last_delimiter + 1u64, cursor)
+    let item_from = skip_ws_bounded(src, lparen_byte + last_delimiter + 1u64, cursor)
     build_value_slot(src, cursor, item_from, move field, operator)
 }
 
@@ -1054,18 +1094,18 @@ priv fn complete_field_at_boundary(
     cursor: u64
     explicit: bool
 ) -> CompletionContext {
-    // Editing the start of an existing field immediately before an operator (e.g. `|name = x`).
+    // Editing the start of an existing field or attribute reference immediately before an operator
+    // (e.g. `|name = x` or `|span.attributes["http.method"] = "GET"`).
     if cursor < src.len() {
         let word_end = scan_word_end(src, cursor)
-        if word_end > cursor
-            && !is_reserved_non_field_keyword(src[cursor..word_end])
-            && !eq_kw(src[cursor..word_end], "EXISTS")
-            && has_following_operator(src, word_end)
-        {
-            return .FieldName {
-                replace_span: ByteSpan.new(cursor, word_end)
-                prefix: ""
-                append_space: false
+        if word_end > cursor && !is_non_field_keyword(src[cursor..word_end]) {
+            let ref_end = scan_field_ref_end(src, word_end)
+            if has_following_operator(src, ref_end) {
+                return .FieldName {
+                    replace_span: ByteSpan.new(cursor, ref_end)
+                    prefix: ""
+                    append_space: false
+                }
             }
         }
     }
@@ -1078,6 +1118,53 @@ priv fn complete_field_at_boundary(
     } else {
         .None
     }
+}
+
+/// Detects when `cursor` lies inside the bracketed path segments or optional `::TYPE` cast of
+/// a complete clause-boundary attribute reference followed by a comparison/BETWEEN operator,
+/// replacing the entire attribute reference so no orphaned brackets remain.
+priv fn complete_enclosing_attribute_ref(
+    src: str
+    cursor: u64
+    tokens: [Token]
+    count: u64
+) -> CompletionContext {
+    let root_idx = count
+    while root_idx > 0u64 {
+        let prev = tokens[root_idx - 1u64]
+        match prev.kind {
+            .LBracket | .RBracket | .QuotedString | .TypeSep => root_idx -= 1u64
+            .Word => {
+                if !(root_idx >= 2u64 && tokens[root_idx - 2u64].kind == .TypeSep)
+                    && is_non_field_keyword(prev.text)
+                {
+                    break
+                }
+                root_idx -= 1u64
+            }
+            _ => break
+        }
+    }
+    if root_idx >= count || tokens[root_idx].kind != .Word {
+        return .None
+    }
+    if root_idx > 0u64 && !is_completion_clause_boundary(tokens, root_idx - 1u64) {
+        return .None
+    }
+    let field_start = tokens[root_idx].span.start
+    let root_end = scan_word_end(src, field_start)
+    if root_end <= field_start || is_non_field_keyword(src[field_start..root_end]) {
+        return .None
+    }
+    let ref_end = scan_field_ref_end(src, root_end)
+    if ref_end > root_end && cursor <= ref_end && has_following_operator(src, ref_end) {
+        return .FieldName {
+            replace_span: ByteSpan.new(field_start, ref_end)
+            prefix: own_str(src[field_start..cursor])
+            append_space: false
+        }
+    }
+    .None
 }
 
 priv fn has_budget_truncation(lex_diags: [ParseDiag]) -> bool {
@@ -1126,9 +1213,14 @@ pub fn completion_context(src: str, cursor_byte: u64, explicit: bool) -> Complet
     }
     let tokens = tokens_vec.view_of()
 
-    // Open quotes can only complete a comparison or `IN (...)` value; never suggest fields inside quotes.
+    // Open quotes complete comparison or `IN (...)` values; only an open quote inside a
+    // complete attribute reference before an operator can replace that field reference.
     if open_quote_start(before) is .Some((q_start, _)) {
-        return complete_open_quote(src, cursor, tokens, count, q_start)
+        let ctx = complete_open_quote(src, cursor, tokens, count, q_start)
+        if ctx != .None {
+            return ctx
+        }
+        return complete_enclosing_attribute_ref(src, cursor, tokens, count)
     }
 
     // Inside an open `IN (...)` / `NOT IN (...)` list: always stay in value mode (or silent).
@@ -1148,14 +1240,18 @@ pub fn completion_context(src: str, cursor_byte: u64, explicit: bool) -> Complet
     if !ends_ws && last.kind == .Word {
         if count == 1u64 || is_completion_clause_boundary(tokens, count - 2u64) {
             let word_end = scan_word_end(src, cursor)
-            let append_space = !has_following_operator(src, word_end)
+            if is_non_field_keyword(src[last.span.start..word_end]) {
+                return .None
+            }
+            let ref_end = scan_field_ref_end(src, word_end)
+            let append_space = !has_following_operator(src, ref_end)
             return .FieldName {
-                replace_span: ByteSpan.new(last.span.start, word_end)
+                replace_span: ByteSpan.new(last.span.start, ref_end)
                 prefix: last.text.clone()
                 append_space
             }
         }
     }
 
-    .None
+    complete_enclosing_attribute_ref(src, cursor, tokens, count)
 }

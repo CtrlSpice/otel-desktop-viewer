@@ -868,8 +868,7 @@ priv fn Parser.parse_or(mut p: Parser, depth: u64) -> Option<QueryExpr> {
     }
 }
 
-/// Parses an already-tokenized slice `[0..non_eof_len)` with optional trailing virtual `)` tokens
-/// (used by completion to test balanced prefixes without re-lexing).
+/// Parses an already-tokenized slice `[0..non_eof_len)` with optional trailing virtual `)` tokens.
 priv fn parse_tokens(
     src: str
     tokens: [Token]

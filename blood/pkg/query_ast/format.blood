@@ -5,17 +5,17 @@ priv fn push_hex_lower_nibble(mut out: str, n: u8) {
     out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
 }
 
-priv fn push_quoted_str(mut out: str, s: str) {
-    out.push_byte('"')
-    let n = s.len()
+priv fn push_escaped_str_body(mut out: str, s: str, quote: QuoteStyle, escape_line_seps: bool) {
+    let q = quote_byte(quote)
+    let bytes: [u8] = s
+    let n = bytes.len
     let i: u64 = 0u64
     while i < n {
-        let b = s.byte(i)
+        let b = bytes[i]
         if b < 128u8 {
-            if b == '"' {
-                out.push("\\\"")
-            } else if b == '\\' {
-                out.push("\\\\")
+            if b == '\\' || b == q {
+                out.push_byte('\\')
+                out.push_byte(b)
             } else if b == '\n' {
                 out.push("\\n")
             } else if b == '\r' {
@@ -36,10 +36,21 @@ priv fn push_quoted_str(mut out: str, s: str) {
             i += 1u64
         } else {
             let d = std.text.decode_char(s, i)
-            std.text.push_scalar(mut out, d.c)
+            if escape_line_seps && d.c == 0x2028u32 {
+                out.push("\\u2028")
+            } else if escape_line_seps && d.c == 0x2029u32 {
+                out.push("\\u2029")
+            } else {
+                std.text.push_scalar(mut out, d.c)
+            }
             i += d.len
         }
     }
+}
+
+priv fn push_quoted_str(mut out: str, s: str) {
+    out.push_byte('"')
+    push_escaped_str_body(mut out, s, .Double, false)
     out.push_byte('"')
 }
 

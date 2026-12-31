@@ -236,11 +236,24 @@ pub enum QuoteStyle {
     Single
 }
 
+/// Active quote state for a `.FieldValue` completion slot.
+///
+/// Illegal combinations such as unquoted + auto-closed are unrepresentable. When `AutoClosed`,
+/// `CompletionContext.FieldValue.replace_span` already includes the auto-closed quote at `cursor`
+/// so splicing `format_completion_value(value, quote)` leaves zero duplicate quotes and places
+/// the cursor immediately after the closing quote.
+@derive(Copy, Eq, Hash, Show)
+pub enum ValueQuote {
+    Unquoted
+    Open { style: QuoteStyle }
+    AutoClosed { style: QuoteStyle }
+}
+
 /// Calm data-only completion context at a cursor offset.
 ///
 /// Illegal cross-mode combinations are unrepresentable: `FieldName` carries no comparison
-/// target or quote state, `FieldValue` always carries its resolved target field and operator,
-/// and `None` carries no payload.
+/// target or quote state, `FieldValue` always carries its resolved target field, operator,
+/// and `ValueQuote` state, and `None` carries no payload.
 @derive(Eq, Show)
 pub enum CompletionContext {
     FieldName {
@@ -253,8 +266,7 @@ pub enum CompletionContext {
         operator: CompareOp
         replace_span: ByteSpan
         prefix: str
-        open_quote: Option<QuoteStyle>
-        auto_closed: bool
+        quote: ValueQuote
     }
     None
 }

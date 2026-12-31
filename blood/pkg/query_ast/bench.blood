@@ -70,7 +70,7 @@ pub fn bench_query_completion_value(mut b: std.perf.Bencher) -> u64 {
     let inputs: Vec<str> = [
         "statusCode NOT IN (Ok, E"
         "span.attributes[\"http.method\"]::VARCHAR = \"PO"
-        "duration BETWEEN 100ms AND 2"
+        "service.name IN (\"api\", \"ch"
         "body NOT CONTAINS \"time"
     ]
     let acc: u64 = 0u64
