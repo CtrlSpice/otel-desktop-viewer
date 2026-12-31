@@ -13,7 +13,8 @@ import {
   Operator as OperatorTerm,
 } from './query.parser.terms'
 import { resolveField } from '../field-resolution'
-import { unquoteQueryString } from '../query-literals'
+import { unquoteOpenQueryString } from '../query-literals'
+import { baseOperatorSymbol } from '../queryParser'
 
 export type ComparisonValueContext = {
   field: FieldDefinition
@@ -53,33 +54,43 @@ function fieldAcceptsOperator(
   )
 }
 
+type QuoteChar = '"' | "'"
+
+/**
+ * Scan from immediately after an opening quote to its matching closing quote,
+ * respecting backslash and SQL doubled-quote escapes. Returns `-1` if open.
+ */
+function findClosingQuote(
+  text: string,
+  bodyStart: number,
+  quote: QuoteChar
+): number {
+  for (let i = bodyStart; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\\') {
+      i++
+    } else if (ch === quote) {
+      if (text[i + 1] === quote) i++
+      else return i
+    }
+  }
+  return -1
+}
+
 /**
  * Scan string literals with backslash and SQL doubled-quote escapes.
  * Returns the index of the unclosed opening quote, or `-1` if balanced.
  */
 function openQuoteStart(text: string): number {
-  let quote: '"' | "'" | null = null
-  let start = -1
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
-    if (quote !== null) {
-      if (ch === '\\') {
-        i++
-      } else if (ch === quote) {
-        if (text[i + 1] === quote) i++
-        else {
-          quote = null
-          start = -1
-        }
-      }
-      continue
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch
-      start = i
+      const close = findClosingQuote(text, i + 1, ch)
+      if (close < 0) return i
+      i = close
     }
   }
-  return start
+  return -1
 }
 
 /** Whether text ends inside an unterminated quoted string. */
@@ -87,22 +98,8 @@ export function isInOpenString(text: string): boolean {
   return openQuoteStart(text) >= 0
 }
 
-function hasUnescapedQuote(typed: string, quote: '"' | "'"): boolean {
-  for (let i = 0; i < typed.length; i++) {
-    const ch = typed[i]
-    if (ch === '\\') {
-      i++
-      continue
-    }
-    if (ch === quote) {
-      if (typed[i + 1] === quote) {
-        i++
-        continue
-      }
-      return true
-    }
-  }
-  return false
+function hasUnescapedQuote(typed: string, quote: QuoteChar): boolean {
+  return findClosingQuote(typed, 0, quote) >= 0
 }
 
 type ArrayRegionScan = {
@@ -111,21 +108,13 @@ type ArrayRegionScan = {
 }
 
 function scanArrayRegion(region: string): ArrayRegionScan {
-  let quote: '"' | "'" | null = null
   let lastDelimiterIndex = -1
   for (let i = 0; i < region.length; i++) {
     const ch = region[i]
-    if (quote !== null) {
-      if (ch === '\\') {
-        i++
-      } else if (ch === quote) {
-        if (region[i + 1] === quote) i++
-        else quote = null
-      }
-      continue
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch
+      const close = findClosingQuote(region, i + 1, ch)
+      if (close < 0) break
+      i = close
     } else if (ch === ')') {
       return { closed: true, lastDelimiterIndex }
     } else if (ch === '(' || ch === ',') {
@@ -169,10 +158,16 @@ export function findComparisonValueContext(
     .trim()
     .replace(/\s+/g, ' ')
     .toUpperCase()
-  if (opText === 'IS NULL' || opText === 'IS NOT NULL') return null
+  if (
+    opText === 'IS' ||
+    opText === 'IS NOT' ||
+    opText === 'IS NULL' ||
+    opText === 'IS NOT NULL'
+  ) {
+    return null
+  }
 
-  const normalizedOp =
-    opText === '<>' ? '!=' : opText === 'NOT REGEXP' ? 'REGEXP' : opText
+  const normalizedOp = baseOperatorSymbol(opText)
   const explicitType = /::\s*[A-Za-z0-9]+\s*$/.test(fieldText)
   const attributeTargets: FieldDefinition[] = []
 
@@ -235,9 +230,7 @@ export function findComparisonValueContext(
   }
 
   const typed =
-    openQuote !== null
-      ? unquoteQueryString(`${openQuote}${rawTyped}${openQuote}`)
-      : rawTyped
+    openQuote !== null ? unquoteOpenQueryString(rawTyped, openQuote) : rawTyped
 
   const autoClosed =
     openQuote !== null &&

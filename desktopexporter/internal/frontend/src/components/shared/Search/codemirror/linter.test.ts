@@ -9,7 +9,7 @@ import {
 import { diagnosticCount, forceLinting } from '@codemirror/lint'
 import { EditorView } from '@codemirror/view'
 import { getFieldsBySignal } from '@/constants/fields'
-import { createQueryLinter } from './linter'
+import { createQueryLinter, isCompletionPopupOpen } from './linter'
 import { queryLanguageSupport } from './query-language'
 
 async function flushLint(view: EditorView): Promise<void> {
@@ -172,6 +172,131 @@ describe('createQueryLinter completion suppression', () => {
       await waitForStatus(view, 'active')
       await flushLint(view)
       expect(diagnosticCount(view.state)).toBe(0)
+    } finally {
+      view.destroy()
+    }
+  })
+
+  it('clears completionPopupOpen and resumes linting on active-to-pending-to-null', async () => {
+    const fields = getFieldsBySignal('traces')
+    let releaseSecond!: () => void
+    let markSecondStarted!: () => void
+    const secondStarted = new Promise<void>(resolve => {
+      markSecondStarted = resolve
+    })
+    let calls = 0
+    const view = new EditorView({
+      doc: 'name = "',
+      extensions: [
+        queryLanguageSupport(),
+        autocompletion({
+          override: [
+            context => {
+              calls++
+              if (calls === 1) {
+                return {
+                  from: context.pos,
+                  options: [{ label: 'checkout', type: 'text' }],
+                  filter: false,
+                }
+              }
+              markSecondStarted()
+              return new Promise(resolve => {
+                releaseSecond = () => resolve(null)
+              })
+            },
+          ],
+          activateOnTyping: true,
+          activateOnTypingDelay: 0,
+        }),
+        createQueryLinter(() => fields, 'traces'),
+      ],
+    })
+    try {
+      expect(startCompletion(view)).toBe(true)
+      await waitForStatus(view, 'active')
+      expect(isCompletionPopupOpen(view.state)).toBe(true)
+      await flushLint(view)
+      expect(diagnosticCount(view.state)).toBe(0)
+
+      // Typing inside an unclosed string keeps the query invalid while re-querying.
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: 'z' },
+        userEvent: 'input.type',
+      })
+      await secondStarted
+      expect(completionStatus(view.state)).toBe('pending')
+      expect(isCompletionPopupOpen(view.state)).toBe(true)
+      await flushLint(view)
+      expect(diagnosticCount(view.state)).toBe(0)
+
+      releaseSecond()
+      await waitForStatus(view, null)
+      expect(completionStatus(view.state)).toBeNull()
+      expect(isCompletionPopupOpen(view.state)).toBe(false)
+      await flushLint(view)
+      expect(diagnosticCount(view.state)).toBeGreaterThan(0)
+    } finally {
+      view.destroy()
+    }
+  })
+
+  it('clears completionPopupOpen and resumes linting when closing while pending after active', async () => {
+    const fields = getFieldsBySignal('traces')
+    let releaseSecond: (() => void) | undefined
+    let markSecondStarted!: () => void
+    const secondStarted = new Promise<void>(resolve => {
+      markSecondStarted = resolve
+    })
+    let calls = 0
+    const view = new EditorView({
+      doc: 'name = "',
+      extensions: [
+        queryLanguageSupport(),
+        autocompletion({
+          override: [
+            context => {
+              calls++
+              if (calls === 1) {
+                return {
+                  from: context.pos,
+                  options: [{ label: 'checkout', type: 'text' }],
+                  filter: false,
+                }
+              }
+              markSecondStarted()
+              return new Promise(resolve => {
+                releaseSecond = () => resolve(null)
+              })
+            },
+          ],
+          activateOnTyping: true,
+          activateOnTypingDelay: 0,
+        }),
+        createQueryLinter(() => fields, 'traces'),
+      ],
+    })
+    try {
+      expect(startCompletion(view)).toBe(true)
+      await waitForStatus(view, 'active')
+      expect(isCompletionPopupOpen(view.state)).toBe(true)
+      await flushLint(view)
+      expect(diagnosticCount(view.state)).toBe(0)
+
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: 'z' },
+        userEvent: 'input.type',
+      })
+      await secondStarted
+      expect(completionStatus(view.state)).toBe('pending')
+      expect(isCompletionPopupOpen(view.state)).toBe(true)
+
+      expect(closeCompletion(view)).toBe(true)
+      expect(completionStatus(view.state)).toBeNull()
+      expect(isCompletionPopupOpen(view.state)).toBe(false)
+      await flushLint(view)
+      expect(diagnosticCount(view.state)).toBeGreaterThan(0)
+      releaseSecond?.()
     } finally {
       view.destroy()
     }

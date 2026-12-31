@@ -11,6 +11,7 @@ import {
   type SearchSignal,
 } from '@/search/model'
 import {
+  Between,
   FieldName as FieldTerm,
   KeywordOperator,
   Operator as OperatorTerm,
@@ -18,7 +19,11 @@ import {
 import {
   attributeFieldIdentity,
   attributeMetadata,
+  displayPath,
   formatAttributeFieldReference,
+  formatFieldOwnerLabel,
+  formatFieldTypeLabel,
+  isNestedField,
   parseAttributeFieldReference,
   storedKindForField,
   type AttributeField,
@@ -36,7 +41,9 @@ const FIELD_DISPLAY_CAP = 64
 
 function getOperatorNode(comparison: SyntaxNode): SyntaxNode | null {
   return (
-    comparison.getChild(OperatorTerm) ?? comparison.getChild(KeywordOperator)
+    comparison.getChild(OperatorTerm) ??
+    comparison.getChild(KeywordOperator) ??
+    comparison.getChild(Between)
   )
 }
 
@@ -48,7 +55,6 @@ function idPatternCompletions(
   if (!word || word.from === word.to) return null
   const hex = word.text
   if (hex.length !== 16 && hex.length !== 32) return null
-  if (!/^[a-fA-F0-9]+$/.test(hex)) return null
 
   const fields =
     hex.length === 32 ? ['traceId', 'link.traceId'] : ['spanId', 'link.spanId']
@@ -193,22 +199,12 @@ function compareAttributeFields(left: AttributeField, right: AttributeField) {
   )
 }
 
-function isNestedField(field: FieldDefinition): boolean {
-  return (
-    usesFieldToken(field) && (field.path.length > 2 || field.path[0] === 'body')
-  )
-}
-
 function matchesFieldPrefix(field: FieldDefinition, prefix: string): boolean {
   if (prefix === '') return true
   const needle = prefix.toLowerCase()
   if (field.name.toLowerCase().startsWith(needle)) return true
   if (isNestedField(field)) {
-    const displayPath =
-      field.path[0] === 'body' ? field.path : field.path.slice(1)
-    const first = String(displayPath[0] ?? '').toLowerCase()
-    if (first.startsWith(needle)) return true
-    const joined = displayPath.map(String).join('.').toLowerCase()
+    const joined = displayPath(field.path).map(String).join('.').toLowerCase()
     if (joined.startsWith(needle)) return true
   }
   return false
@@ -267,19 +263,7 @@ function compareFields(
 }
 
 function formatNativeFieldMetadata(field: FieldDefinition): string {
-  const ownerLabel =
-    field.owner === ''
-      ? 'Any owner'
-      : field.owner === 'scope'
-        ? 'Scope'
-        : field.owner[0].toUpperCase() + field.owner.slice(1)
-  const typeLabel =
-    field.type === 'int64'
-      ? 'Integer'
-      : field.type === 'float64'
-        ? 'Float'
-        : field.type[0].toUpperCase() + field.type.slice(1)
-  return `${ownerLabel} · ${typeLabel}`
+  return `${formatFieldOwnerLabel(field.owner, 'Scope')} · ${formatFieldTypeLabel(field.type)}`
 }
 
 function fieldCompletions(

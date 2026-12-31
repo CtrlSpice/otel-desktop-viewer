@@ -349,19 +349,22 @@ describe('IN array values', () => {
     expect(await units('unit IN ("ms") ')).toBeNull()
   })
 
-  it('handles quoted parens and commas inside IN arrays', async () => {
+  it('filters IN array items with quoted parens and commas when exceeding the display cap', async () => {
+    const manyUnits = [
+      ...Array.from({ length: 70 }, (_, index) => `unit-${index}`),
+      'ms',
+      'a, b',
+      'a)b',
+      'target-item',
+    ]
     const source = createFieldValueSource(
-      createFieldValueCache(
-        async () => ['ms', 'a, b', 'a)b'],
-        'metrics',
-        new ReadMap()
-      ),
+      createFieldValueCache(async () => manyUnits, 'metrics', new ReadMap()),
       () => getFieldsBySignal('metrics'),
       undefined,
       'metrics'
     )
 
-    const parenDoc = 'unit IN ("a)b", '
+    const parenDoc = 'unit IN ("a)b", target'
     const parenResult = await source(
       new CompletionContext(
         EditorState.create({ doc: parenDoc, extensions: [queryLanguage] }),
@@ -369,11 +372,9 @@ describe('IN array values', () => {
         false
       )
     )
-    expect(parenResult?.from).toBe(parenDoc.length)
+    expect(parenResult?.from).toBe('unit IN ("a)b", '.length)
     expect(parenResult?.options.map(option => option.label)).toEqual([
-      'ms',
-      'a, b',
-      'a)b',
+      'target-item',
     ])
 
     const commaDoc = 'unit IN ("a, b'
@@ -385,7 +386,7 @@ describe('IN array values', () => {
       )
     )
     expect(commaResult?.from).toBe('unit IN ("'.length)
-    expect(commaResult?.options.map(option => option.label)).toContain('a, b')
+    expect(commaResult?.options.map(option => option.label)).toEqual(['a, b'])
   })
 })
 
@@ -520,6 +521,78 @@ describe('quote edge cases and owner-less path filtering', () => {
       const r = await source(new CompletionContext(state, doc.length, false))
       expect(r?.options.map(o => o.label)).toContain(expected)
     }
+  })
+
+  it('preserves a trailing lone backslash inside an open quoted value for filtering and server matching', async () => {
+    const many = [
+      ...Array.from({ length: 70 }, (_, index) => `span-${index}`),
+      'foo\\bar',
+      'foo\\\\baz',
+      'foobar',
+    ]
+    const cachedSource = createFieldValueSource(
+      createFieldValueCache(async () => many, 'traces', new ReadMap()),
+      () => getFieldsBySignal('traces'),
+      undefined,
+      'traces'
+    )
+
+    const loneBackslashDoc = 'name = "foo\\'
+    const loneResult = await cachedSource(
+      new CompletionContext(
+        EditorState.create({
+          doc: loneBackslashDoc,
+          extensions: [queryLanguage],
+        }),
+        loneBackslashDoc.length,
+        false
+      )
+    )
+    expect(loneResult?.options.map(o => o.label)).toEqual([
+      'foo\\bar',
+      'foo\\\\baz',
+    ])
+
+    const tripleBackslashDoc = 'name = "foo\\\\\\'
+    const tripleResult = await cachedSource(
+      new CompletionContext(
+        EditorState.create({
+          doc: tripleBackslashDoc,
+          extensions: [queryLanguage],
+        }),
+        tripleBackslashDoc.length,
+        false
+      )
+    )
+    expect(tripleResult?.options.map(o => o.label)).toEqual(['foo\\\\baz'])
+
+    const attrField = createPathFieldReference(
+      'span',
+      ['attributes', 'file.path'],
+      'string',
+      'traces'
+    )!
+    const serverValues = vi.fn(async () => ['foo\\bar', 'foobar'])
+    const attrSource = createFieldValueSource(
+      createFieldValueCache(async () => [], 'traces', new ReadMap()),
+      () => [attrField],
+      serverValues,
+      'traces'
+    )
+    const attrDoc = 'span.attributes["file.path"]::VARCHAR = "foo\\'
+    const attrResult = await attrSource(
+      new CompletionContext(
+        EditorState.create({ doc: attrDoc, extensions: [queryLanguage] }),
+        attrDoc.length,
+        false
+      )
+    )
+    expect(serverValues).toHaveBeenCalledWith(
+      attrField,
+      'foo\\',
+      expect.any(CompletionContext)
+    )
+    expect(attrResult?.options.map(o => o.label)).toEqual(['foo\\bar'])
   })
 
   it('queries all compatible types for untyped owner-less attributes', async () => {

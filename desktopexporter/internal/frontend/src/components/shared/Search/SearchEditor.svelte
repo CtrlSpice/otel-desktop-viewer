@@ -10,8 +10,8 @@
   import {
     autocompletion,
     closeBrackets,
-    closeCompletion,
-    completionStatus,
+    type CompletionContext,
+    type CompletionSource,
   } from '@codemirror/autocomplete'
   import { forceLinting } from '@codemirror/lint'
   import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
@@ -29,12 +29,15 @@
   import type { FilterDescriptor } from '@/components/shared/Toolbar/filter-types'
   import { queryLanguageSupport } from './codemirror/query-language'
   import { createQueryCompletionSource } from './codemirror/completions'
-  import { createFieldValueCache } from '@/components/shared/Search/codemirror/field-value-cache'
+  import {
+    createFieldValueCache,
+    type FieldValueCache,
+  } from '@/components/shared/Search/codemirror/field-value-cache'
   import { createFieldValueSource } from '@/components/shared/Search/codemirror/field-value-completions'
   import { storedKindForField } from './attribute-field-reference'
-  import { createQueryLinter, isCompletionPopupOpen } from './codemirror/linter'
+  import { createQueryLinter } from './codemirror/linter'
   import { queryTheme } from './codemirror/theme'
-  import { createQueryKeymap } from './codemirror/keymap'
+  import { closeCompletionIfOpen, createQueryKeymap } from './codemirror/keymap'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Cancel01Icon } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
@@ -228,9 +231,7 @@
   }
 
   function onSubmit() {
-    if (editorView && completionStatus(editorView.state) !== null) {
-      closeCompletion(editorView)
-    }
+    closeCompletionIfOpen(editorView)
     const text = editorView?.state.doc.toString() ?? ''
     if (signal && !definitionsLoaded && text.trim()) {
       pendingRestoration = text
@@ -274,9 +275,7 @@
 
   function clearSearch() {
     if (editorView) {
-      if (completionStatus(editorView.state) !== null) {
-        closeCompletion(editorView)
-      }
+      closeCompletionIfOpen(editorView)
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: '' },
       })
@@ -310,6 +309,107 @@
     onSearchError?.(searchError)
   })
 
+  function waitForDefinitions(context: CompletionContext): Promise<boolean> {
+    if (!signal || definitionsLoaded) return Promise.resolve(true)
+    return new Promise(resolve => {
+      if (context.aborted) {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const finish = (ready: boolean) => {
+        if (settled) return
+        settled = true
+        resolve(ready)
+      }
+      context.addEventListener('abort', () => finish(false), {
+        onDocChange: true,
+      })
+      definitionsWanted = true
+      void tick()
+        .then(() => fieldRead.completion)
+        .then(
+          () => finish(!context.aborted),
+          () => finish(false)
+        )
+    })
+  }
+
+  async function fetchAttributeValues(
+    activeSignal: SearchSignal,
+    field: FieldDefinition,
+    term: string,
+    context: CompletionContext
+  ): Promise<string[]> {
+    if (context.aborted) return []
+    const readId = nextAttributeReadId++
+    const read = attributeValues.for(readId)
+    context.addEventListener(
+      'abort',
+      () => {
+        attributeValues.delete(readId)
+      },
+      { onDocChange: true }
+    )
+    try {
+      await read.load(async abort => {
+        const matches = await telemetryAPI.searchAttributeMatches(
+          term,
+          {
+            signal: activeSignal,
+            owner: field.owner,
+            path: field.path,
+            type: storedKindForField(field),
+          },
+          abort
+        )
+        return matches.flatMap(match =>
+          match.sampleValues.flatMap(attributeSampleText)
+        )
+      })
+      return read.data ?? []
+    } finally {
+      attributeValues.delete(readId)
+    }
+  }
+
+  function createCompletionSources(
+    fieldValueCache: FieldValueCache | null
+  ): CompletionSource[] {
+    const querySource = createQueryCompletionSource(
+      () => availableFields,
+      signal
+    )
+    const sources: CompletionSource[] = [
+      context => {
+        if (!signal || definitionsLoaded) return querySource(context)
+        return (async () => {
+          if (!(await waitForDefinitions(context))) return null
+          return querySource(context)
+        })()
+      },
+    ]
+
+    if (fieldValueCache && signal) {
+      const activeSignal = signal
+      const valueSource = createFieldValueSource(
+        fieldValueCache,
+        () => availableFields,
+        (field, term, context) =>
+          fetchAttributeValues(activeSignal, field, term, context),
+        activeSignal
+      )
+      sources.push(async context => {
+        if (!definitionsLoaded && !(await waitForDefinitions(context))) {
+          return null
+        }
+        return valueSource(context)
+      })
+    }
+
+    return sources
+  }
+
   onMount(() => {
     const mountEl = editorContainer
     if (!mountEl) return
@@ -342,64 +442,7 @@
         multilineQueryPaste,
         autocompletion({
           // Fetch values only after the user selects an exact field.
-          override: [
-            context => {
-              if (!signal || definitionsLoaded) {
-                return createQueryCompletionSource(
-                  () => availableFields,
-                  signal
-                )(context)
-              }
-              return (async () => {
-                definitionsWanted = true
-                await tick()
-                await fieldRead.completion
-                if (context.aborted) return null
-                return createQueryCompletionSource(
-                  () => availableFields,
-                  signal
-                )(context)
-              })()
-            },
-            ...(fieldValueCache
-              ? [
-                  // Column values and exact selected attribute paths.
-                  createFieldValueSource(
-                    fieldValueCache,
-                    () => availableFields,
-                    async (field, term, context) => {
-                      const readId = nextAttributeReadId++
-                      const read = attributeValues.for(readId)
-                      context.addEventListener('abort', () =>
-                        attributeValues.delete(readId)
-                      )
-                      try {
-                        await read.load(async abort => {
-                          const matches =
-                            await telemetryAPI.searchAttributeMatches(
-                              term,
-                              {
-                                signal,
-                                owner: field.owner,
-                                path: field.path,
-                                type: storedKindForField(field),
-                              },
-                              abort
-                            )
-                          return matches.flatMap(match =>
-                            match.sampleValues.flatMap(attributeSampleText)
-                          )
-                        })
-                        return read.data ?? []
-                      } finally {
-                        attributeValues.delete(readId)
-                      }
-                    },
-                    signal
-                  ),
-                ]
-              : []),
-          ],
+          override: createCompletionSources(fieldValueCache),
           defaultKeymap: false,
           interactionDelay: 0,
           activateOnTyping: true,
@@ -441,12 +484,6 @@
             searchError = null
             queryText = update.state.doc.toString()
           }
-          if (
-            isCompletionPopupOpen(update.startState) !==
-            isCompletionPopupOpen(update.state)
-          ) {
-            forceLinting(update.view)
-          }
         }),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         placeholderCompartment.of(cmPlaceholder(placeholderText)),
@@ -484,9 +521,7 @@
       const next = route.query.q ?? ''
       if (next === routeQuery || !editorView) return
       routeQuery = next
-      if (completionStatus(editorView.state) !== null) {
-        closeCompletion(editorView)
-      }
+      closeCompletionIfOpen(editorView)
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: next },
       })
@@ -496,6 +531,9 @@
 
   onDestroy(() => {
     editorView?.destroy()
+    attributeValues.dispose()
+    fieldValues.dispose()
+    fieldRead.dispose()
   })
 </script>
 

@@ -415,6 +415,16 @@ describe('silent non-field positions and no SQL keywords', () => {
     expect(nameOption?.apply).toBe('name')
   })
 
+  it('replaces a field name before BETWEEN without appending a double space', () => {
+    const result = complete('duration BETWEEN 1 AND 2', 3)
+    expect(result?.from).toBe(0)
+    expect(result?.to).toBe(8)
+    const durationOption = result?.options.find(
+      option => option.label === 'duration'
+    )
+    expect(durationOption?.apply).toBe('duration')
+  })
+
   it('inserts a trailing space when accepting a brand new field', () => {
     const result = complete('nam')
     const nameOption = result?.options.find(option => option.label === 'name')

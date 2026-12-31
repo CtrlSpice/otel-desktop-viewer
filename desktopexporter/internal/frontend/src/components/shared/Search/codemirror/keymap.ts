@@ -1,6 +1,6 @@
 import { Prec } from '@codemirror/state'
 import { keymap } from '@codemirror/view'
-import type { Command } from '@codemirror/view'
+import type { Command, EditorView } from '@codemirror/view'
 import {
   acceptCompletion,
   closeCompletion,
@@ -9,19 +9,21 @@ import {
   startCompletion,
 } from '@codemirror/autocomplete'
 
+/** Close any active or pending completion popup on the view. */
+export function closeCompletionIfOpen(view: EditorView | null): boolean {
+  if (!view || completionStatus(view.state) === null) return false
+  return closeCompletion(view)
+}
+
 export function createQueryKeymap(onSubmit: () => void) {
   const submitCommand: Command = view => {
-    if (completionStatus(view.state) !== null) {
-      closeCompletion(view)
-    }
+    closeCompletionIfOpen(view)
     onSubmit()
     return true
   }
 
   const escapeCommand: Command = view => {
-    if (completionStatus(view.state) !== null) {
-      return closeCompletion(view)
-    }
+    if (closeCompletionIfOpen(view)) return true
     view.contentDOM.blur()
     return true
   }
