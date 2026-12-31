@@ -22,7 +22,7 @@ pub fn bench_query_parse_simple(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_query_parse_complex(mut b: std.perf.Bencher) -> u64 {
-    let query = "WHERE (span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration BETWEEN 50ms AND 2s) OR (statusCode NOT IN (Ok, Unset) AND EXISTS(span.attributes[\"error.type\"]) AND body NOT CONTAINS \"healthcheck\") LIMIT 100"
+    let query = "(span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration BETWEEN 50ms AND 2s) OR (statusCode NOT IN (Ok, Unset) AND span.attributes[\"error.type\"] IS NOT NULL AND NOT \"healthcheck\") LIMIT 100"
     let acc: u64 = 0u64
     while b.step() {
         let res = parse(query)
@@ -39,7 +39,7 @@ pub fn bench_query_completion_logical(mut b: std.perf.Bencher) -> u64 {
         "(statusCode = Error AND duration > 250ms "
         "span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration > 250ms A"
         "(span.attributes[\"k\"]::VARCHAR = \"v\" OR body CONTAINS \"err\" "
-        "statusCode = Error AND body NOT LIKE \"health%\" "
+        "statusCode = Error AND NOT \"healthcheck\" "
     ]
     let acc: u64 = 0u64
     let iter: u64 = 0u64

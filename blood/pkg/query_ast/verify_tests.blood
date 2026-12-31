@@ -39,17 +39,25 @@ priv fn expect_ok_expr(src: str) -> QueryExpr {
 // --- Lexer unit tests ---
 
 test "lexer handles operators, type separators, quotes, escapes, and invalid chars" {
-    let (toks, diags) = tokenize("a=1 b!=2 c<>3 d>=4 e<=5 f>6 g<7 span.attributes[\"k\"]::VARCHAR", QueryBudget.default())
+    let (toks, diags) = tokenize("a=1 b!=2 d>=4 e<=5 f>6 g<7 span.attributes[\"k\"]::VARCHAR", QueryBudget.default())
     assert diags.is_empty()
     assert toks[1u64].kind == .OpEq
     assert toks[4u64].kind == .OpNeq
-    assert toks[7u64].kind == .OpNeq
-    assert toks[10u64].kind == .OpGte
-    assert toks[13u64].kind == .OpLte
-    assert toks[16u64].kind == .OpGt
-    assert toks[19u64].kind == .OpLt
-    assert toks[25u64].kind == .TypeSep
-    assert toks[27u64].kind == .Eof
+    assert toks[7u64].kind == .OpGte
+    assert toks[10u64].kind == .OpLte
+    assert toks[13u64].kind == .OpGt
+    assert toks[16u64].kind == .OpLt
+    assert toks[22u64].kind == .TypeSep
+    assert toks[24u64].kind == .Eof
+
+    // Dropped `<>` emits a targeted diagnostic instead of OpNeq or `<` + `>`.
+    let (neq_toks, neq_diags) = tokenize("c<>3", QueryBudget.default())
+    assert neq_diags.len() == 1u64
+    assert neq_diags[0u64].kind == .UnexpectedToken
+    assert neq_diags[0u64].span == ByteSpan.new(1u64, 3u64)
+    assert neq_diags[0u64].message == "Use != for inequality"
+    assert neq_toks.len() == 4u64
+    assert neq_toks[1u64].kind == .Invalid && neq_toks[1u64].text == "<>"
 
     // Single colon remains in Word (URLs, ARNs).
     let (url_toks, url_diags) = tokenize("http://example.com/x arn:aws:s3:us-east-1", QueryBudget.default())
@@ -133,13 +141,28 @@ test "parse_duration_nanos handles all units with exact integer math" {
 
 // --- Parser unit tests (mirroring queryParser.test.ts) ---
 
-test "parser empty, free text, WHERE, and LIMIT behavior" {
+test "parser empty, free text, quoted text search, WHERE, and LIMIT behavior" {
     let empty = parse("   \t\n  ")
     assert empty.is_ok()
     assert empty.expr.is_none()
     assert empty.limit.is_none()
 
-    for free in ["Red Bull Racing", "(error)", "(retrying) connection failed", "(500) internal error", "orderly android", "rate limit reached", "error(500)"] {
+    for free in [
+        "Red Bull Racing"
+        "(error)"
+        "(retrying) connection failed"
+        "(500) internal error"
+        "orderly android"
+        "rate limit reached"
+        "error(500)"
+        "where did connection fail"
+        "WHERE"
+        "file already exists"
+        "error looks like timeout"
+        "like"
+        "search timeout"
+        "error \"timeout\" occurred"
+    ] {
         let r = parse(free)
         assert r.is_ok()
         assert r.limit.is_none()
@@ -149,12 +172,77 @@ test "parser empty, free text, WHERE, and LIMIT behavior" {
         }
     }
 
-    let r_where = parse("where http.method = GET")
-    assert r_where.is_ok()
-    assert r_where.expr is .Some(.Compare { .. })
+    // Free-text query starting with `where` + LIMIT stays free text with zero diagnostics.
+    let r_where_free_lim = parse("where did connection fail LIMIT 20")
+    assert r_where_free_lim.is_ok()
+    assert r_where_free_lim.limit == .Some(20u64)
+    match r_where_free_lim.expr {
+        .Some(.TextSearch { text, .. }) => assert text == "where did connection fail"
+        _ => assert false
+    }
 
-    let r_where_empty = parse("WHERE")
-    assert has_diag(r_where_empty, .IncompleteExpression)
+    // Free-text query containing mid-phrase quotes + LIMIT stays free text.
+    let r_mid_quote_lim = parse("error \"timeout\" occurred LIMIT 50")
+    assert r_mid_quote_lim.is_ok()
+    assert r_mid_quote_lim.limit == .Some(50u64)
+    match r_mid_quote_lim.expr {
+        .Some(.TextSearch { text, .. }) => assert text == "error \"timeout\" occurred"
+        _ => assert false
+    }
+
+    // Standalone quoted strings parse directly as TextSearch and round-trip without outer quotes.
+    let q_double = expect_ok_expr("\"checkout service\"")
+    assert q_double is .TextSearch { text: "checkout service", .. }
+    assert format(q_double) == "\"checkout service\""
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_double)), q_double)
+
+    let q_single = expect_ok_expr("'disk full'")
+    assert q_single is .TextSearch { text: "disk full", .. }
+    assert format(q_single) == "\"disk full\""
+
+    let q_empty = expect_ok_expr("\"\"")
+    assert q_empty is .TextSearch { text: "", .. }
+    assert format(q_empty) == "\"\""
+
+    let q_paren = expect_ok_expr("(\"checkout service\")")
+    assert q_paren is .TextSearch { text: "checkout service", .. }
+
+    let q_lim = parse("\"checkout\" LIMIT 50")
+    assert q_lim.is_ok()
+    assert q_lim.limit == .Some(50u64)
+    assert q_lim.expr is .Some(.TextSearch { text: "checkout", .. })
+    assert format_request(q_lim.expr, q_lim.limit) == "\"checkout\" LIMIT 50"
+
+    let q_lim_lit = parse("\"LIMIT 50\" LIMIT 10")
+    assert q_lim_lit.is_ok()
+    assert q_lim_lit.limit == .Some(10u64)
+    assert q_lim_lit.expr is .Some(.TextSearch { text: "LIMIT 50", .. })
+    assert format_request(q_lim_lit.expr, q_lim_lit.limit) == "\"LIMIT 50\" LIMIT 10"
+
+    // Quoted strings compose directly with AND, OR, NOT, and parens.
+    let q_and = expect_ok_expr("\"timeout\" AND statusCode = Error")
+    assert format(q_and) == "\"timeout\" AND statusCode = Error"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_and)), q_and)
+
+    let q_not = expect_ok_expr("statusCode = Error AND NOT \"healthcheck\"")
+    assert format(q_not) == "statusCode = Error AND NOT \"healthcheck\""
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_not)), q_not)
+
+    let q_group = expect_ok_expr("(\"timeout\" OR \"deadline\") AND duration > 100ms")
+    assert format(q_group) == "(\"timeout\" OR \"deadline\") AND duration > 100ms"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_group)), q_group)
+
+    // Adjacent quoted strings or quoted string in field position fail cleanly.
+    assert has_diag(parse("\"checkout\" \"service\""), .UnexpectedToken)
+    assert has_diag(parse("\"timeout\" = 1"), .UnexpectedToken)
+
+    // Fields literally named `where`, `like`, `exists`, or `search` remain valid identifiers.
+    assert expect_ok_expr("where = \"us-east\"") is .Compare { field: .Simple { name: "where", .. }, op: .Eq, .. }
+    assert expect_ok_expr("where NOT CONTAINS \"eu\"") is .Compare { field: .Simple { name: "where", .. }, op: .NotContains, .. }
+    assert expect_ok_expr("where[\"region\"] = \"us-east\"") is .Compare { field: .Attribute { root: "where", .. }, op: .Eq, .. }
+    assert expect_ok_expr("like = 5") is .Compare { field: .Simple { name: "like", .. }, op: .Eq, .. }
+    assert expect_ok_expr("exists = true") is .Compare { field: .Simple { name: "exists", .. }, op: .Eq, .. }
+    assert expect_ok_expr("search = \"foo\"") is .Compare { field: .Simple { name: "search", .. }, op: .Eq, .. }
 
     let r_lim = parse("rate limit reached LIMIT 50")
     assert r_lim.is_ok()
@@ -189,14 +277,13 @@ test "parser empty, free text, WHERE, and LIMIT behavior" {
         _ => assert false
     }
 
-    // LIMIT is consistently rejected as a reserved field name at top level, inside parens, and in EXISTS/attributes.
+    // LIMIT is consistently rejected as a reserved field name at top level, inside parens, and in attributes.
     assert has_diag(parse("limit = 5"), .InvalidLimit)
     assert has_diag(parse("limit[\"k\"] = 1"), .InvalidLimit)
     assert has_diag(parse("(limit = 5)"), .UnexpectedToken)
     assert has_diag(parse("(limit[\"k\"] = 1)"), .UnexpectedToken)
-    assert has_diag(parse("EXISTS(limit)"), .UnexpectedToken)
 
-    for bad_lim in ["http.method = GET LIMIT", "http.method = GET LIMIT 0", "http.method = GET LIMIT -1", "http.method = GET LIMIT 1.5", "http.method = GET LIMIT 18446744073709551616", "LIMIT abc"] {
+    for bad_lim in ["http.method = GET LIMIT", "http.method = GET LIMIT 0", "http.method = GET LIMIT -1", "http.method = GET LIMIT 1.5", "http.method = GET LIMIT 18446744073709551616", "LIMIT abc", "\"checkout\" LIMIT", "\"checkout\" LIMIT abc"] {
         let br = parse(bad_lim)
         assert has_diag(br, .InvalidLimit)
         assert assert_all_spans_ok(bad_lim, br)
@@ -209,7 +296,106 @@ test "parser empty, free text, WHERE, and LIMIT behavior" {
     assert has_diag(trail, .TrailingAfterLimit)
 }
 
-test "parser precedence, NOT, EXISTS, BETWEEN, operators, and keyword-prefixed words" {
+test "parser emits targeted diagnostics for dropped legacy syntax" {
+    // 1. Dropped `<>` inequality operator.
+    for s in ["statusCode <> Ok", "a = 1 AND b <> 2", "(a <> 1)", "<>", "where <> 1"] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use != for inequality"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 2. Dropped `EXISTS(field)`, postfix `field EXISTS`, and `field NOT EXISTS`.
+    for s in [
+        "EXISTS(span.attributes[\"http.method\"])"
+        "EXISTS(http.method)"
+        "EXISTS (http.method)"
+        "exists(body)"
+        "(EXISTS(http.method))"
+        "http.method EXISTS"
+        "span.attributes[\"http.method\"] EXISTS"
+        "a = 1 AND http.method EXISTS"
+        "http.method NOT EXISTS"
+        "where EXISTS"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 3. Dropped `LIKE` and `NOT LIKE`.
+    for s in [
+        "body LIKE \"foo%\""
+        "body like foo"
+        "(body LIKE \"foo%\")"
+        "body NOT LIKE \"foo%\""
+        "body not like foo"
+        "statusCode = Error AND body LIKE \"foo%\""
+        "span.attributes[\"k\"] NOT LIKE \"v%\""
+        "where LIKE \"a%\""
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use CONTAINS for substrings or REGEXP for patterns"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 4a. Dropped leading `WHERE` on structured queries.
+    for s in [
+        "WHERE statusCode = Error"
+        "WHERE statusCode = Error LIMIT 50"
+        "where http.method = GET"
+        "WHERE (a = 1 OR b = 2)"
+        "WHERE NOT statusCode = Ok"
+        "WHERE \"timeout\""
+        "WHERE (\"timeout\")"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+        assert r.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // Combined leading WHERE + another dropped construct emits both targeted diagnostics cleanly.
+    let where_like = parse("WHERE body LIKE \"foo%\"")
+    assert where_like.diagnostics.len() == 2u64
+    assert where_like.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+    assert where_like.diagnostics[1u64].message == "Use CONTAINS for substrings or REGEXP for patterns"
+
+    let where_exists = parse("WHERE http.method EXISTS")
+    assert where_exists.diagnostics.len() == 2u64
+    assert where_exists.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+    assert where_exists.diagnostics[1u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+
+    // 4b. Dropped `search("...")` wrapper.
+    for s in [
+        "search(\"timeout\")"
+        "search (\"timeout\")"
+        "SEARCH(\"timeout\")"
+        "(search(\"timeout\"))"
+        "search(timeout)"
+        "statusCode = Error AND search(\"timeout retry\")"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use a quoted string \"...\" directly instead of search(\"...\")"
+        assert assert_all_spans_ok(s, r)
+    }
+}
+
+test "parser precedence, NOT, BETWEEN, canonical operators, and keyword-prefixed words" {
     // AND binds tighter than OR.
     let e1 = expect_ok_expr("body = a OR body = b AND body = c")
     match e1 {
@@ -236,23 +422,6 @@ test "parser precedence, NOT, EXISTS, BETWEEN, operators, and keyword-prefixed w
     let e3 = expect_ok_expr("NOT NOT (body = a OR body = b)")
     assert format(e3) == "NOT NOT (body = a OR body = b)"
 
-    // Both EXISTS syntaxes produce identical AST ignoring spans; plain English stays TextSearch.
-    let ex1 = expect_ok_expr("span.attributes[\"http.method\"] EXISTS")
-    let ex2 = expect_ok_expr("EXISTS(span.attributes[\"http.method\"])")
-    assert expr_eq_ignoring_spans(ex1, ex2)
-    assert format(ex1) == "EXISTS(span.attributes[\"http.method\"])"
-    let ex3 = expect_ok_expr("http.method EXISTS")
-    let ex4 = expect_ok_expr("EXISTS(http.method)")
-    assert ex3 is .Exists { .. }
-    assert ex4 is .Exists { .. }
-    assert expr_eq_ignoring_spans(ex3, ex4)
-    let ex_and = expect_ok_expr("a = 1 AND http.method EXISTS")
-    assert ex_and is .And { .. }
-    match expect_ok_expr("file already exists") {
-        .TextSearch { text, .. } => assert text == "file already exists"
-        _ => assert false
-    }
-
     // Nested same-op grouping preserves AST structure while flat chains omit redundant parens.
     let nested_or = expect_ok_expr("(a = 1 OR b = 2) OR c = 3")
     assert format(nested_or) == "(a = 1 OR b = 2) OR c = 3"
@@ -272,19 +441,19 @@ test "parser precedence, NOT, EXISTS, BETWEEN, operators, and keyword-prefixed w
     assert has_diag(parse("duration BETWEEN NULL AND 2s"), .InvalidBetween)
     assert has_diag(parse("duration BETWEEN (1s) AND 2s"), .InvalidBetween)
 
-    // Compound operators & case insensitivity.
+    // Canonical compound operators & case insensitivity.
+    let neq = expect_ok_expr("statusCode != Ok")
+    assert format(neq) == "statusCode != Ok"
     let nc = expect_ok_expr("body not contains foo")
     assert format(nc) == "body NOT CONTAINS foo"
-    let nl = expect_ok_expr("body not like \"foo%\"")
-    assert format(nl) == "body NOT LIKE \"foo%\""
     let nr = expect_ok_expr("body NOT REGEXP foo.*")
     assert format(nr) == "body NOT REGEXP foo.*"
     let ni = expect_ok_expr("statusCode not in (a, b)")
     assert format(ni) == "statusCode NOT IN (a, b)"
     let isn = expect_ok_expr("body IS NULL")
     assert format(isn) == "body IS NULL"
-    let isnn = expect_ok_expr("body is not null")
-    assert format(isnn) == "body IS NOT NULL"
+    let isnn = expect_ok_expr("span.attributes[\"http.method\"] is not null")
+    assert format(isnn) == "span.attributes[\"http.method\"] IS NOT NULL"
 
     // Quoted "NULL" is a string literal, not Value.Null.
     match expect_ok_expr("body = \"NULL\"") {
@@ -305,10 +474,6 @@ test "parser precedence, NOT, EXISTS, BETWEEN, operators, and keyword-prefixed w
             _ => assert false
         }
     }
-
-    // Explicit search("...") inside structured query.
-    let sq = expect_ok_expr("statusCode = Error AND search(\"timeout retry\")")
-    assert format(sq) == "statusCode = Error AND search(\"timeout retry\")"
 }
 
 test "parser values, attributes, and structural diagnostics" {
@@ -357,7 +522,7 @@ test "parser values, attributes, and structural diagnostics" {
     assert has_diag(parse("body IS foo"), .InvalidNullOperator)
     assert has_diag(parse("body IS NOT foo"), .InvalidNullOperator)
     assert has_diag(parse("a = 1 AND ()"), .EmptyGroup)
-    assert has_diag(parse("WHERE ()"), .EmptyGroup)
+    assert has_diag(parse("WHERE () AND a = 1"), .EmptyGroup)
     assert has_diag(parse("(body = a"), .ExpectedClosingParen)
     assert has_diag(parse("span.attributes[\"x\" = 1"), .ExpectedClosingBracket)
     assert has_diag(parse("foo::VARCHAR = 1"), .InvalidAttributePath)
@@ -478,6 +643,24 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
         "body CONTAINS"
         "body NOT CONTAINS"
         "body LIKE"
+        "body LIKE "
+        "body NOT LIKE "
+        "name <> "
+        "WHERE "
+        "WHERE na"
+        "WHERE name = "
+        "where did "
+        "EXISTS("
+        "EXISTS(na"
+        "EXISTS(statusCode = "
+        "search("
+        "search(\""
+        "search(\"a"
+        "\"timeout\""
+        "\"timeout\" "
+        "\"timeout\" name = "
+        "a BETWEEN 1 AND b = "
+        "a BETWEEN 1 AND (na"
         "body REGEXP"
         "statusCode IN"
         "statusCode IN "
@@ -523,9 +706,6 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
     assert completion_context("LIMIT = 10", 2u64, false) == .None
     assert completion_context("LIMIT = 10", 5u64, false) == .None
     assert completion_context("LIMIT = 10", 5u64, true) == .None
-    assert completion_context("EXISTS(name)", 3u64, false) == .None
-    assert completion_context("EXISTS(name)", 6u64, false) == .None
-    assert completion_context("WHERE name = x", 2u64, false) == .None
     assert completion_context("a = 1 AND NOT name = x", 12u64, false) == .None
     assert completion_context("LIMIT[\"k\"] = 1", 7u64, false) == .None
 
@@ -538,10 +718,12 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
     let explicit_only_cases: Vec<str> = [
         ""
         "   "
-        "WHERE "
         "kind = Server AND "
         "kind = Server OR "
         "kind = Server AND ("
+        "\"timeout\" AND "
+        "(\"timeout\" OR "
+        "NOT \"timeout\" AND "
         "NOT "
         "a = 1 AND NOT "
         "duration BETWEEN 1ms AND 2s AND NOT "
@@ -555,6 +737,18 @@ test "completion_context enforces calm 3-state data-only silence on SQL keywords
             append_space: true
         }
     }
+
+    // Iterative BETWEEN ... AND boundary loop handles 512-chained inputs in O(1) stack space.
+    let chain_511 = std.text.repeat("a BETWEEN 1 AND ", 511u64)
+    assert completion_context(chain_511, chain_511.len(), false) == .None
+    assert completion_context(chain_511, chain_511.len(), true) == .None
+    let chain_512 = std.text.repeat("a BETWEEN 1 AND ", 512u64)
+    assert completion_context(chain_512, chain_512.len(), false) == .None
+    assert completion_context(chain_512, chain_512.len(), true) == .FieldName {
+        replace_span: ByteSpan.empty_at(chain_512.len())
+        prefix: ""
+        append_space: true
+    }
 }
 
 test "completion_context handles FieldName prefixes, dotted paths, and trailing-space suppression" {
@@ -565,7 +759,8 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
         ("http.r", ByteSpan.new(0u64, 6u64), "http.r")
         ("service.n", ByteSpan.new(0u64, 9u64), "service.n")
         ("result.s", ByteSpan.new(0u64, 8u64), "result.s")
-        ("WHERE na", ByteSpan.new(6u64, 8u64), "na")
+        ("\"timeout\" AND sta", ByteSpan.new(14u64, 17u64), "sta")
+        ("(\"timeout\" OR sta", ByteSpan.new(14u64, 17u64), "sta")
         ("name = x AND sta", ByteSpan.new(13u64, 16u64), "sta")
         ("name = x and sta", ByteSpan.new(13u64, 16u64), "sta")
         ("(ki", ByteSpan.new(1u64, 3u64), "ki")
@@ -621,10 +816,9 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
         append_space: false
     }
 
-    // Trailing-space suppression covers all compound and NULL operators too.
+    // Trailing-space suppression covers all canonical compound and NULL operators too.
     let no_space_op_cases: Vec<(str, u64, ByteSpan, str)> = [
         ("statusCode NOT IN (Ok)", 4u64, ByteSpan.new(0u64, 10u64), "stat")
-        ("body NOT LIKE \"a%\"", 2u64, ByteSpan.new(0u64, 4u64), "bo")
         ("body NOT REGEXP \"a.*\"", 2u64, ByteSpan.new(0u64, 4u64), "bo")
         ("name IS NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
         ("name IS NOT NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
@@ -704,21 +898,20 @@ test "completion_context handles FieldName prefixes, dotted paths, and trailing-
 }
 
 test "completion_context handles FieldValue across all comparison ops, IN lists, casts, and escapes" {
-    // All 12 scalar comparison operators trigger FieldValue.
+    // All 10 canonical scalar comparison operators trigger FieldValue.
     let scalar_ops: Vec<(str, CompareOp)> = [
         ("name = ", .Eq)
         ("name != ", .Neq)
-        ("name <> ", .Neq)
         ("duration < ", .Lt)
         ("duration <= ", .Lte)
         ("duration > ", .Gt)
         ("duration >= ", .Gte)
         ("body CONTAINS ", .Contains)
         ("body NOT CONTAINS ", .NotContains)
-        ("body LIKE ", .Like)
-        ("body NOT LIKE ", .NotLike)
         ("body REGEXP ", .Regexp)
         ("body NOT REGEXP ", .NotRegexp)
+        ("\"timeout\" AND name = ", .Eq)
+        ("(\"timeout\" OR name != ", .Neq)
     ]
     for (src, expected_op) in scalar_ops {
         let ctx = completion_context(src, src.len(), false)
@@ -1108,6 +1301,11 @@ priv fn zero_alloc_format_inline(value: str, quote: ValueQuote) -> str {
     format_completion_value(value, quote)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_clause_boundary_at(tokens: [Token], idx: u64) -> bool {
+    is_clause_boundary_at(tokens, idx)
+}
+
 test "zero-alloc @budget guards on pure scanning, classification, prefix matching, and inline unquoting" {
     assert zero_alloc_parse_duration_nanos("250ms") == .Some(250_000_000u64)
     assert zero_alloc_parse_duration_nanos("500\u{00B5}s") == .Some(500_000u64)
@@ -1145,9 +1343,16 @@ test "zero-alloc @budget guards on pure scanning, classification, prefix matchin
     assert zero_alloc_has_following_operator("duration BETWEEN 1 AND 2", 8u64)
     assert zero_alloc_has_following_operator("body NOT CONTAINS \"a\"", 4u64)
     assert zero_alloc_has_following_operator("name\nIS NOT NULL", 4u64)
+    assert !zero_alloc_has_following_operator("name <> 1", 4u64)
+    assert !zero_alloc_has_following_operator("body LIKE \"a\"", 4u64)
+    assert !zero_alloc_has_following_operator("body NOT LIKE \"a\"", 4u64)
     assert !zero_alloc_has_following_operator("duration", 8u64)
     assert !zero_alloc_has_following_operator("", 0u64)
     assert !zero_alloc_has_following_operator("\n", 0u64)
+
+    let (chain_toks, _) = tokenize(std.text.repeat("a BETWEEN 1 AND ", 512u64), QueryBudget.default())
+    assert zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2047u64)
+    assert !zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2043u64)
 
     let f_route = FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
     let f_method = FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
@@ -1304,7 +1509,7 @@ priv fn draw_scalar_value(mut t: std.Tape) -> Value {
 }
 
 priv fn draw_compare_op(mut t: std.Tape) -> CompareOp {
-    match t.pick(16u64) {
+    match t.pick(14u64) {
         0u64 => .Eq
         1u64 => .Neq
         2u64 => .Gt
@@ -1313,20 +1518,18 @@ priv fn draw_compare_op(mut t: std.Tape) -> CompareOp {
         5u64 => .Lte
         6u64 => .Contains
         7u64 => .NotContains
-        8u64 => .Like
-        9u64 => .NotLike
-        10u64 => .Regexp
-        11u64 => .NotRegexp
-        12u64 => .In
-        13u64 => .NotIn
-        14u64 => .IsNull
+        8u64 => .Regexp
+        9u64 => .NotRegexp
+        10u64 => .In
+        11u64 => .NotIn
+        12u64 => .IsNull
         _ => .IsNotNull
     }
 }
 
 priv fn draw_atom_expr(mut t: std.Tape) -> QueryExpr {
     let sp = ByteSpan.empty_at(0u64)
-    match t.pick(4u64) {
+    match t.pick(3u64) {
         0u64 => {
             let f = draw_field(mut t)
             let op = draw_compare_op(mut t)
@@ -1350,7 +1553,6 @@ priv fn draw_atom_expr(mut t: std.Tape) -> QueryExpr {
             let hi = draw_scalar_value(mut t)
             .Between { field: move f, lower: move lo, upper: move hi, span: sp }
         }
-        2u64 => .Exists { field: draw_field(mut t), span: sp }
         _ => .TextSearch { text: draw_safe_string(mut t), span: sp }
     }
 }
@@ -1403,7 +1605,7 @@ priv fn draw_token_soup(mut t: std.Tape) -> str {
     let count = t.pick(16u64)
     let out = std.text.with_capacity(64u64)
     for _ in 0u64..count {
-        match t.pick(24u64) {
+        match t.pick(26u64) {
             0u64 => out.push(" ")
             1u64 => out.push("AND")
             2u64 => out.push("OR")
@@ -1417,16 +1619,18 @@ priv fn draw_token_soup(mut t: std.Tape) -> str {
             10u64 => out.push("NULL")
             11u64 => out.push("CONTAINS")
             12u64 => out.push("search")
-            13u64 => out.push("(")
-            14u64 => out.push(")")
-            15u64 => out.push("[")
-            16u64 => out.push("]")
-            17u64 => out.push("::")
-            18u64 => out.push("=")
-            19u64 => out.push("!=")
-            20u64 => out.push("\"")
-            21u64 => out.push("'")
-            22u64 => out.push("`\u{00B5}s\u{96EA}")
+            13u64 => out.push("LIKE")
+            14u64 => out.push("<>")
+            15u64 => out.push("(")
+            16u64 => out.push(")")
+            17u64 => out.push("[")
+            18u64 => out.push("]")
+            19u64 => out.push("::")
+            20u64 => out.push("=")
+            21u64 => out.push("!=")
+            22u64 => out.push("\"")
+            23u64 => out.push("'")
+            24u64 => out.push("`\u{00B5}s\u{96EA}")
             _ => out.push("foo,bar;123")
         }
     }
@@ -1436,14 +1640,20 @@ priv fn draw_token_soup(mut t: std.Tape) -> str {
 priv fn check_round_trip(e: QueryExpr) -> bool {
     let s1 = format(e)
     let r = parse(s1)
-    if !r.is_ok() {
+    if !r.is_ok() || r.limit.is_some() {
         return false
     }
     let .Some(reparsed) = r.expr else { return false }
-    if !expr_eq_ignoring_spans(reparsed, e) {
+    if !expr_eq_ignoring_spans(reparsed, e) || format(reparsed) != s1 {
         return false
     }
-    format(reparsed) == s1
+    let s_lim = format_request(.Some(e.clone()), .Some(42u64))
+    let r_lim = parse(s_lim)
+    if !r_lim.is_ok() || r_lim.limit != .Some(42u64) {
+        return false
+    }
+    let .Some(reparsed_lim) = r_lim.expr else { return false }
+    expr_eq_ignoring_spans(reparsed_lim, e) && format_request(.Some(move reparsed_lim), r_lim.limit) == s_lim
 }
 
 priv fn check_soup_safety(src: str, cursor_raw: u64) -> bool {

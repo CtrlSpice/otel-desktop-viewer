@@ -149,8 +149,6 @@ pub enum CompareOp {
     Lte
     Contains
     NotContains
-    Like
-    NotLike
     Regexp
     NotRegexp
     In
@@ -203,7 +201,6 @@ pub enum QueryExpr {
     Not { inner: std.Box<QueryExpr>, span: ByteSpan }
     Compare { field: FieldRef, op: CompareOp, value: Value, span: ByteSpan }
     Between { field: FieldRef, lower: Value, upper: Value, span: ByteSpan }
-    Exists { field: FieldRef, span: ByteSpan }
     TextSearch { text: str, span: ByteSpan }
 }
 
@@ -214,7 +211,6 @@ pub fn QueryExpr.span(e: QueryExpr) -> ByteSpan {
         .Not { span, .. } => span
         .Compare { span, .. } => span
         .Between { span, .. } => span
-        .Exists { span, .. } => span
         .TextSearch { span, .. } => span
     }
 }
@@ -470,9 +466,6 @@ pub fn expr_eq_ignoring_spans(a: QueryExpr, b: QueryExpr) -> bool {
             field_eq_ignoring_spans(fa, fb)
                 && value_eq_ignoring_spans(la, lb)
                 && value_eq_ignoring_spans(ua, ub)
-        }
-        (.Exists { field: fa, .. }, .Exists { field: fb, .. }) => {
-            field_eq_ignoring_spans(fa, fb)
         }
         (.TextSearch { text: ta, .. }, .TextSearch { text: tb, .. }) => ta == tb
         _ => false

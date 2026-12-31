@@ -581,7 +581,13 @@ pub fn tokenize(src: str, budget: QueryBudget) -> (Vec<Token>, Vec<ParseDiag>) {
                 tokens.push(Token { kind: .OpLte, span: ByteSpan.new(start, i), text: "<=" })
             } else if i + 1u64 < n && src.byte(i + 1u64) == '>' {
                 i += 2u64
-                tokens.push(Token { kind: .OpNeq, span: ByteSpan.new(start, i), text: "<>" })
+                let span = ByteSpan.new(start, i)
+                diags.push(ParseDiag {
+                    kind: .UnexpectedToken
+                    span: span
+                    message: "Use != for inequality"
+                })
+                tokens.push(Token { kind: .Invalid, span, text: "<>" })
             } else {
                 i += 1u64
                 tokens.push(Token { kind: .OpLt, span: ByteSpan.new(start, i), text: "<" })

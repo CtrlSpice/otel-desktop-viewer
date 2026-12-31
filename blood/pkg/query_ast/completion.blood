@@ -197,10 +197,6 @@ priv fn scan_array_region(slice: str) -> Option<u64> {
     last_delim
 }
 
-priv fn is_non_field_keyword(word: str) -> bool {
-    is_reserved_non_field_keyword(word) || eq_kw(word, "EXISTS")
-}
-
 /// Scans forward from the end of a field root word (`word_end`) over any complete
 /// attribute path segments (`["key"]` / `[0]`) and optional `::TYPE` cast.
 /// Returns `word_end` unchanged when no valid bracket path segment follows.
@@ -271,6 +267,9 @@ priv fn has_following_operator(src: str, after_field: u64) -> bool {
         return false
     }
     let b = bytes[i]
+    if b == '<' && i + 1u64 < n && bytes[i + 1u64] == '>' {
+        return false
+    }
     if b == '=' || b == '<' || b == '>' {
         return true
     }
@@ -287,7 +286,6 @@ priv fn has_following_operator(src: str, after_field: u64) -> bool {
     let w = src[i..w_end]
     if eq_kw(w, "BETWEEN")
         || eq_kw(w, "CONTAINS")
-        || eq_kw(w, "LIKE")
         || eq_kw(w, "REGEXP")
         || eq_kw(w, "IN")
         || eq_kw(w, "IS")
@@ -305,7 +303,6 @@ priv fn has_following_operator(src: str, after_field: u64) -> bool {
         }
         let w2 = src[j..w2_end]
         return eq_kw(w2, "CONTAINS")
-            || eq_kw(w2, "LIKE")
             || eq_kw(w2, "REGEXP")
             || eq_kw(w2, "IN")
     }
@@ -834,8 +831,8 @@ pub fn filter_and_rank_values(values: [str], typed: str, limit: u64) -> Vec<u64>
 
 // --- Syntax Context Classification (Calm 3-State: FieldName | FieldValue | None) ---
 
-/// Recognizes the 12 scalar comparison operators (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`,
-/// `CONTAINS`, `NOT CONTAINS`, `LIKE`, `NOT LIKE`, `REGEXP`, `NOT REGEXP`) ending at `end_excl`.
+/// Recognizes the 10 scalar comparison operators (`=`, `!=`, `<`, `<=`, `>`, `>=`,
+/// `CONTAINS`, `NOT CONTAINS`, `REGEXP`, `NOT REGEXP`) ending at `end_excl`.
 /// Explicitly excludes `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`, and `BETWEEN`.
 priv fn scalar_compare_op_ending_at(tokens: [Token], end_excl: u64) -> Option<(CompareOp, u64)> {
     if end_excl == 0u64 {
@@ -856,16 +853,12 @@ priv fn scalar_compare_op_ending_at(tokens: [Token], end_excl: u64) -> Option<(C
             {
                 if eq_kw(last.text, "CONTAINS") {
                     return .Some((.NotContains, end_excl - 2u64))
-                } else if eq_kw(last.text, "LIKE") {
-                    return .Some((.NotLike, end_excl - 2u64))
                 } else if eq_kw(last.text, "REGEXP") {
                     return .Some((.NotRegexp, end_excl - 2u64))
                 }
             }
             if eq_kw(last.text, "CONTAINS") {
                 .Some((.Contains, end_excl - 1u64))
-            } else if eq_kw(last.text, "LIKE") {
-                .Some((.Like, end_excl - 1u64))
             } else if eq_kw(last.text, "REGEXP") {
                 .Some((.Regexp, end_excl - 1u64))
             } else {
@@ -895,40 +888,11 @@ priv fn array_compare_op_ending_at(tokens: [Token], end_excl: u64) -> Option<(Co
     }
 }
 
-/// True when `tokens[idx]` is the `AND` separating lower and upper bounds of a `BETWEEN` clause,
-/// not a logical clause boundary.
-priv fn is_between_and_at(tokens: [Token], idx: u64) -> bool {
-    if idx < 3u64 || tokens[idx].kind != .Word || !eq_kw(tokens[idx].text, "AND") {
-        return false
-    }
-    if tokens[idx - 2u64].kind != .Word || !eq_kw(tokens[idx - 2u64].text, "BETWEEN") {
-        return false
-    }
-    if field_ref_ending_at(tokens, idx - 2u64) is .Some((_, f_start)) {
-        f_start == 0u64 || is_completion_clause_boundary(tokens, f_start - 1u64)
-    } else {
-        false
-    }
-}
-
-/// True when `tokens[idx]` ends a valid clause boundary for completion: `(`, `OR`, `WHERE`,
-/// logical `AND` (excluding `BETWEEN lo AND`), or a unary `NOT` chain immediately following one.
-priv fn is_completion_clause_boundary(tokens: [Token], idx: u64) -> bool {
-    let cur = idx
-    while tokens[cur].kind == .Word && eq_kw(tokens[cur].text, "NOT") {
-        if cur == 0u64 {
-            return true
-        }
-        cur -= 1u64
-    }
-    is_non_not_clause_boundary(tokens[cur]) && !is_between_and_at(tokens, cur)
-}
-
 /// Parses a target `FieldRef` ending at `end_excl` that starts at a valid clause boundary
 /// and carries only valid alphanumeric `::TYPE` annotations when present.
 priv fn valid_field_ref_before_op(tokens: [Token], end_excl: u64) -> Option<FieldRef> {
     let .Some((f, f_start)) = field_ref_ending_at(tokens, end_excl) else { return .None }
-    if f_start > 0u64 && !is_completion_clause_boundary(tokens, f_start - 1u64) {
+    if f_start > 0u64 && !is_clause_boundary_at(tokens, f_start - 1u64) {
         return .None
     }
     if f is .Attribute { type_annotation: .Some(ty), .. } {
@@ -1098,7 +1062,7 @@ priv fn complete_field_at_boundary(
     // (e.g. `|name = x` or `|span.attributes["http.method"] = "GET"`).
     if cursor < src.len() {
         let word_end = scan_word_end(src, cursor)
-        if word_end > cursor && !is_non_field_keyword(src[cursor..word_end]) {
+        if word_end > cursor && !is_reserved_non_field_keyword(src[cursor..word_end]) {
             let ref_end = scan_field_ref_end(src, word_end)
             if has_following_operator(src, ref_end) {
                 return .FieldName {
@@ -1136,7 +1100,7 @@ priv fn complete_enclosing_attribute_ref(
             .LBracket | .RBracket | .QuotedString | .TypeSep => root_idx -= 1u64
             .Word => {
                 if !(root_idx >= 2u64 && tokens[root_idx - 2u64].kind == .TypeSep)
-                    && is_non_field_keyword(prev.text)
+                    && is_reserved_non_field_keyword(prev.text)
                 {
                     break
                 }
@@ -1148,12 +1112,12 @@ priv fn complete_enclosing_attribute_ref(
     if root_idx >= count || tokens[root_idx].kind != .Word {
         return .None
     }
-    if root_idx > 0u64 && !is_completion_clause_boundary(tokens, root_idx - 1u64) {
+    if root_idx > 0u64 && !is_clause_boundary_at(tokens, root_idx - 1u64) {
         return .None
     }
     let field_start = tokens[root_idx].span.start
     let root_end = scan_word_end(src, field_start)
-    if root_end <= field_start || is_non_field_keyword(src[field_start..root_end]) {
+    if root_end <= field_start || is_reserved_non_field_keyword(src[field_start..root_end]) {
         return .None
     }
     let ref_end = scan_field_ref_end(src, root_end)
@@ -1234,13 +1198,13 @@ pub fn completion_context(src: str, cursor_byte: u64, explicit: bool) -> Complet
     }
 
     let last = tokens[count - 1u64]
-    if is_completion_clause_boundary(tokens, count - 1u64) && (ends_ws || last.kind == .LParen) {
+    if is_clause_boundary_at(tokens, count - 1u64) && (ends_ws || last.kind == .LParen) {
         return complete_field_at_boundary(src, cursor, explicit)
     }
     if !ends_ws && last.kind == .Word {
-        if count == 1u64 || is_completion_clause_boundary(tokens, count - 2u64) {
+        if count == 1u64 || is_clause_boundary_at(tokens, count - 2u64) {
             let word_end = scan_word_end(src, cursor)
-            if is_non_field_keyword(src[last.span.start..word_end]) {
+            if is_reserved_non_field_keyword(src[last.span.start..word_end]) {
                 return .None
             }
             let ref_end = scan_field_ref_end(src, word_end)

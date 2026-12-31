@@ -85,8 +85,6 @@ priv fn format_compare_op(op: CompareOp) -> str {
         .Lte => "<="
         .Contains => "CONTAINS"
         .NotContains => "NOT CONTAINS"
-        .Like => "LIKE"
-        .NotLike => "NOT LIKE"
         .Regexp => "REGEXP"
         .NotRegexp => "NOT REGEXP"
         .In => "IN"
@@ -175,21 +173,14 @@ priv fn push_expr(mut out: str, expr: QueryExpr) {
             out.push(" AND ")
             push_value(mut out, upper)
         }
-        .Exists { field, .. } => {
-            out.push("EXISTS(")
-            push_field_ref(mut out, field)
-            out.push_byte(')')
-        }
         .TextSearch { text, .. } => {
-            out.push("search(")
             push_quoted_str(mut out, text)
-            out.push_byte(')')
         }
     }
 }
 
 /// Pretty-prints a `QueryExpr` canonically with uppercase keywords, minimal parentheses,
-/// double-quoted escaped strings, and `search("...")` for text search nodes.
+/// and double-quoted escaped strings for string literals and text search nodes.
 pub fn format(expr: QueryExpr) -> str {
     let out = std.text.with_capacity(64u64)
     push_expr(mut out, expr)
