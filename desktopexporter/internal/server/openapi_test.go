@@ -20,7 +20,7 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	s, err := NewServer("localhost:0", 0, str, zap.NewNop(), nil)
 	require.NoError(t, err)
 	request := func(method, path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, path, bytes.NewReader(body))
+		r := httptest.NewRequest(method, "http://localhost:8000"+path, bytes.NewReader(body))
 		for key, value := range headers {
 			r.Header.Set(key, value)
 		}
@@ -139,6 +139,7 @@ func TestOpenAPIBundleAndIndividualOperations(t *testing.T) {
 			id := op["operationId"].(string)
 			t.Run(id, func(t *testing.T) {
 				require.NotEmpty(t, op["responses"], "%s %s", verb, path)
+				require.Contains(t, op["responses"], "403", "%s %s must document 403 Host guard response", verb, path)
 				want := map[string]any{verb: op}
 				if shared, ok := item["parameters"]; ok {
 					want["parameters"] = shared

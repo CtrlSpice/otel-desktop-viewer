@@ -158,6 +158,33 @@ func TestExtensionConfigValidate(t *testing.T) {
 			cfg:     Config{Endpoint: "localhost:8000", SettingSources: map[string]string{"host": "env"}},
 			wantErr: "invalid setting source",
 		},
+		{
+			name: "valid allowed_hosts accepted",
+			cfg: Config{
+				Endpoint:     "localhost:8000",
+				AllowedHosts: []string{"otel.internal, .ts.net", "192.168.1.50", "[2001:db8::1]"},
+			},
+		},
+		{
+			name:    "wildcard allowed_hosts rejected",
+			cfg:     Config{Endpoint: "localhost:8000", AllowedHosts: []string{"*"}},
+			wantErr: "invalid allowed host",
+		},
+		{
+			name:    "scheme in allowed_hosts rejected",
+			cfg:     Config{Endpoint: "localhost:8000", AllowedHosts: []string{"https://otel.internal"}},
+			wantErr: "invalid allowed host",
+		},
+		{
+			name:    "port in allowed_hosts rejected",
+			cfg:     Config{Endpoint: "localhost:8000", AllowedHosts: []string{"otel.internal:8000"}},
+			wantErr: "invalid allowed host",
+		},
+		{
+			name:    "unspecified IP in allowed_hosts rejected",
+			cfg:     Config{Endpoint: "localhost:8000", AllowedHosts: []string{"0.0.0.0"}},
+			wantErr: "invalid allowed host",
+		},
 	}
 
 	for _, tc := range tests {

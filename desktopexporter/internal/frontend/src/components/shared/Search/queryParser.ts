@@ -74,6 +74,12 @@ const COMPAT_ALIASES = new Map<string, string>([
   ['NOT REGEXP', 'REGEXP'],
 ])
 
+/** Map sigil and compatibility aliases to the base operator listed on fields. */
+export function baseOperatorSymbol(symbol: string): string {
+  const canonical = SIGIL_ALIASES.get(symbol) ?? symbol
+  return COMPAT_ALIASES.get(canonical) ?? canonical
+}
+
 const SIGNED_INTEGER_FIELDS = new Set([
   'severitynumber',
   'droppedattributescount',
@@ -547,7 +553,7 @@ function walkComparisonValue(
   }
 
   if (field) {
-    const required = COMPAT_ALIASES.get(symbol) ?? symbol
+    const required = baseOperatorSymbol(symbol)
     const operatorIsValid = field.operators.some(op => op.symbol === required)
     if (!operatorIsValid) {
       fail(

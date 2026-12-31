@@ -195,7 +195,7 @@ func TestOpenRPCIndividualMethodDocuments(t *testing.T) {
 	require.NoError(t, err)
 	read := func(verb, path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		s.server.Handler.ServeHTTP(w, httptest.NewRequest(verb, path, nil))
+		s.server.Handler.ServeHTTP(w, httptest.NewRequest(verb, "http://localhost:8000"+path, nil))
 		return w
 	}
 	type document struct {

@@ -928,13 +928,13 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
     )
     await expect(selected).toBeVisible()
     await expectDropdownSurface(page.locator('.cm-tooltip-autocomplete'), theme)
-    await expect(selected).toHaveCSS('border-radius', '12px')
+    await expect(selected).toHaveCSS('border-radius', '8px')
     await expect(selected).toHaveCSS('background-color', selectedColor)
     const idle = page
       .locator('.cm-tooltip-autocomplete li:not([aria-selected])')
       .first()
     await idle.hover()
-    await expect(idle).toHaveCSS('border-radius', '12px')
+    await expect(idle).toHaveCSS('border-radius', '8px')
     await expect(idle).toHaveCSS('background-color', low)
     await selected.hover()
     await expect(selected).toHaveCSS('background-color', low)
@@ -946,6 +946,45 @@ for (const { theme, low, selected: selectedColor } of HIGHLIGHT_THEMES) {
     expect(selection).toBe(selectedColor)
   })
 }
+
+test('search editor submits on Enter, accepts or moves focus on Tab, and dismisses on Escape without blurring', async ({
+  page,
+}) => {
+  await interceptRpc(page)
+  await page.goto('/traces')
+  const editor = page.locator('.search-bar .cm-content')
+  const popup = page.locator('.cm-tooltip-autocomplete')
+
+  // Enter submits the current text without accepting the highlighted completion.
+  await editor.click()
+  await editor.pressSequentially('na')
+  await expect(popup).toBeVisible()
+  await expect(popup.locator('li[aria-selected="true"]')).toContainText('name')
+  await page.keyboard.press('Enter')
+  await expect(popup).toBeHidden()
+  await expect(editor).toHaveText('na')
+  await expect.poll(() => new URL(page.url()).searchParams.get('q')).toBe('na')
+
+  // Escape closes the completion popup while keeping keyboard focus in the editor.
+  await page.keyboard.press('Control+Space')
+  await expect(popup).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(popup).toBeHidden()
+  await expect(editor).toBeFocused()
+
+  // Tab accepts when the popup is open, then traverses focus once it is closed.
+  await page.keyboard.press('Control+Space')
+  await expect(popup).toBeVisible()
+  await page.keyboard.press('Tab')
+  await expect(popup).toBeHidden()
+  await expect(editor).toBeFocused()
+  await expect
+    .poll(() => editor.evaluate(element => element.textContent))
+    .toBe('name ')
+
+  await page.keyboard.press('Tab')
+  await expect(editor).not.toBeFocused()
+})
 
 test.describe('home page accessibility', () => {
   test.beforeEach(async ({ page }) => {

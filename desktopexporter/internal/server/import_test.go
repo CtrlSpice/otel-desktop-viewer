@@ -25,7 +25,7 @@ func TestImportConfigEndpoint(t *testing.T) {
 	for _, port := range []int{4318, 54318, 0} {
 		s, err := NewServer("127.0.0.1:0", port, nil, zap.NewNop(), nil, WithOTLPGRPCPort(54317))
 		require.NoError(t, err)
-		request := httptest.NewRequest(http.MethodGet, "/api/import-config", nil)
+		request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/api/import-config", nil)
 		response := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(response, request)
 		require.Equal(t, "no-store", response.Header().Get("Cache-Control"))

@@ -219,6 +219,23 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		})
 	}
 
+	for _, badAllowed := range []string{"", "   ", "*", ".", "a,,b", "http://otel.internal", "otel.internal:8000", "0.0.0.0", "::"} {
+		t.Run("rejects invalid --allowed-host "+badAllowed, func(t *testing.T) {
+			_, _, err := execCLI(t, cliOptions{
+				runViewer: func(context.Context, otelcol.CollectorSettings) error {
+					t.Fatalf("--allowed-host %q should have failed before starting the viewer", badAllowed)
+					return nil
+				},
+				openURL: func(string) error {
+					t.Fatalf("--allowed-host %q opened a browser", badAllowed)
+					return nil
+				},
+			}, "--open-browser=false", "--allowed-host", badAllowed)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--allowed-host")
+		})
+	}
+
 	var received otelcol.CollectorSettings
 	opened := make(chan string, 1)
 	_, _, err = execCLI(t, cliOptions{
@@ -231,10 +248,11 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			opened <- url
 			return nil
 		},
-	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--db-max-memory", "1GB", "--self-telemetry-endpoint", "http://localhost:4327", "--redact-key-pattern", "(?i)^customer_id$", "--redact-value-pattern", `\bacme_[0-9]{1,4}$`)
+	}, "--host", "0.0.0.0", "--allowed-host", "otel.internal,.ts.net", "--allowed-host", "192.168.1.50", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--db-max-memory", "1GB", "--self-telemetry-endpoint", "http://localhost:4327", "--redact-key-pattern", "(?i)^customer_id$", "--redact-value-pattern", `\bacme_[0-9]{1,4}$`)
 	require.NoError(t, err)
 	expected := collector.ConfigOptions{
 		Host:                   "0.0.0.0",
+		AllowedHosts:           []string{"otel.internal,.ts.net", "192.168.1.50"},
 		HTTPPort:               14318,
 		GRPCPort:               14317,
 		BrowserPort:            18000,

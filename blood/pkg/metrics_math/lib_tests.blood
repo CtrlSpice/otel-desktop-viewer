@@ -4,6 +4,28 @@ priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
+// --- Zero-allocation budget wrappers for pure scalar helpers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_exp_zero_cutoff(zero_threshold: f64, scale: i32) -> Option<i64> {
+    exp_zero_cutoff(zero_threshold, scale)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scale_diff_clamped(src_scale: i32, target_scale: i32) -> i32 {
+    scale_diff_clamped(src_scale, target_scale)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_max_finite_threshold(acc: Option<f64>, cand: f64) -> Option<f64> {
+    max_finite_threshold(acc, cand)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_max_f64_threshold(a: f64, b: f64) -> f64 {
+    max_f64_threshold(a, b)
+}
+
 priv fn u64_vec_to_c128(xs: [u64]) -> Vec<Count128> {
     let out: Vec<Count128> = Vec.with_capacity<Count128>(xs.len)
     for i in 0u64..xs.len {
@@ -846,6 +868,397 @@ test "overflow and boundary hardening: i32.MAX offset fold, scale>=1024 cutoff, 
     }
 }
 
+test "PR #807 parity: widening zero_threshold pre-folds at native scale before downscaling" {
+    // 1. Widened zero_threshold with 0 new observations (scale=0, zt 0 -> 2.0, pos [5] -> []).
+    let c1_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(7.5), 0u64, 0.0, 0i32, [5u64], 0i32, []
+    )
+    let c1_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(7.5), 5u64, 2.0, 0i32, [], 0i32, []
+    )
+    let (ap1, ac1) = align_exp_pair(c1_p0, c1_p1)?
+    let d1_pair = diff_cumulative_pair(move ap1, move ac1)
+    let d1_ser = diff_cumulative(move align_cumulative_scales([c1_p0.clone(), c1_p1])?)
+    assert d1_ser.len() == 1u64
+    for d in [d1_pair, d1_ser[0u64].clone()] {
+        assert !d.was_reset()
+        assert d.count() == Count128.zero()
+        assert approx_eq(d.sum() ?? -1.0, 0.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.zero_threshold() == 2.0
+        assert d.positive_offset() == 0i64
+        assert d.positive_counts().len == 0u64
+        assert d.negative_offset() == 0i64
+        assert d.negative_counts().len == 0u64
+        assert fold_zero_threshold(d).extents().is_none()
+    }
+
+    // 2. Widened zero_threshold with new positive observations (scale=0, zt 0 -> 2.0, pos [5] off 0 -> [3] off 1).
+    let c2_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 8u64, .Some(16.5), 5u64, 2.0, 1i32, [3u64], 0i32, []
+    )
+    let (ap2, ac2) = align_exp_pair(c1_p0, c2_p1)?
+    let d2_pair = diff_cumulative_pair(move ap2, move ac2)
+    let d2_ser = diff_cumulative(move align_cumulative_scales([c1_p0, c2_p1])?)
+    assert d2_ser.len() == 1u64
+    for d in [d2_pair, d2_ser[0u64].clone()] {
+        assert !d.was_reset()
+        assert d.count() == Count128.from_u64(3u64)
+        assert approx_eq(d.sum() ?? -1.0, 9.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.zero_threshold() == 2.0
+        assert d.positive_offset() == 1i64
+        assert d.positive_counts() == [Count128.from_u64(3u64)]
+        assert d.negative_offset() == 0i64
+        assert d.negative_counts().len == 0u64
+        let .Some(ext) = fold_zero_threshold(d).extents() else { assert false; return }
+        assert approx_eq(ext.min, 2.0, 1e-9)
+        assert approx_eq(ext.max, 4.0, 1e-9)
+    }
+
+    // 3. Downscale + widened threshold folding positive and negative buckets.
+    let c3_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10_000_000_000u64), ids.TimestampNs.zero(),
+        1i32, 8u64, .Some(2.0), 0u64, 0.0, 0i32, [2u64, 3u64], 0i32, [1u64, 2u64]
+    )
+    let c3_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 13u64, .Some(11.0), 8u64, 2.0, 1i32, [4u64], 1i32, [1u64]
+    )
+    let (ap3, ac3) = align_exp_pair(c3_p0, c3_p1)?
+    let d3_pair = diff_cumulative_pair(move ap3, move ac3)
+    let d3_ser = diff_cumulative(move align_cumulative_scales([c3_p0, c3_p1])?)
+    assert d3_ser.len() == 1u64
+    for d in [d3_pair, d3_ser[0u64].clone()] {
+        assert !d.was_reset()
+        assert d.count() == Count128.from_u64(5u64)
+        assert approx_eq(d.sum() ?? -1.0, 9.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.zero_threshold() == 2.0
+        assert d.positive_offset() == 1i64
+        assert d.positive_counts() == [Count128.from_u64(4u64)]
+        assert d.negative_offset() == 1i64
+        assert d.negative_counts() == [Count128.from_u64(1u64)]
+        let .Some(ext) = fold_zero_threshold(d).extents() else { assert false; return }
+        assert approx_eq(ext.min, -4.0, 1e-9)
+        assert approx_eq(ext.max, 4.0, 1e-9)
+    }
+
+    // 4. Exact #807 Case 4: fine-scale sub-bucket fold before downscale avoids false reset.
+    let c4_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10_000_000_000u64), ids.TimestampNs.zero(),
+        1i32, 5u64, .Some(7.5), 0u64, 0.0, 0i32, [2u64, 3u64], 0i32, []
+    )
+    let c4_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(7.5), 2u64, 1.5, 0i32, [3u64], 0i32, []
+    )
+    let (ap4, ac4) = align_exp_pair(c4_p0, c4_p1)?
+    let d4_pair = diff_cumulative_pair(move ap4, move ac4)
+    let d4_ser = diff_cumulative(move align_cumulative_scales([c4_p0, c4_p1])?)
+    assert d4_ser.len() == 1u64
+    for d in [d4_pair, d4_ser[0u64].clone()] {
+        assert !d.was_reset()
+        assert d.count() == Count128.zero()
+        assert approx_eq(d.sum() ?? -1.0, 0.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.zero_threshold() == 1.5
+        assert d.positive_offset() == 0i64
+        assert d.positive_counts() == [Count128.zero()]
+        assert d.negative_offset() == 0i64
+        assert d.negative_counts().len == 0u64
+        assert fold_zero_threshold(d).extents().is_none()
+    }
+
+    // 5. Symmetric positive + negative fine-scale sub-bucket fold with new observations.
+    let c5_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10_000_000_000u64), ids.TimestampNs.zero(),
+        1i32, 10u64, .Some(3.0), 0u64, 0.0, 0i32, [2u64, 3u64], 0i32, [1u64, 4u64]
+    )
+    let c5_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20_000_000_000u64), ids.TimestampNs.zero(),
+        0i32, 14u64, .Some(10.0), 3u64, 1.5, 0i32, [5u64], 0i32, [6u64]
+    )
+    let (ap5, ac5) = align_exp_pair(c5_p0, c5_p1)?
+    let d5_pair = diff_cumulative_pair(move ap5, move ac5)
+    let d5_ser = diff_cumulative(move align_cumulative_scales([c5_p0, c5_p1])?)
+    assert d5_ser.len() == 1u64
+    for d in [d5_pair, d5_ser[0u64].clone()] {
+        assert !d.was_reset()
+        assert d.count() == Count128.from_u64(4u64)
+        assert approx_eq(d.sum() ?? -1.0, 7.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.zero_threshold() == 1.5
+        assert d.positive_offset() == 0i64
+        assert d.positive_counts() == [Count128.from_u64(2u64)]
+        assert d.negative_offset() == 0i64
+        assert d.negative_counts() == [Count128.from_u64(2u64)]
+        let folded = fold_zero_threshold(d)
+        assert folded.total_bucket_mass() == Count128.from_u64(4u64)
+        let .Some(ext) = folded.extents() else { assert false; return }
+        assert approx_eq(ext.min, -2.0, 1e-9)
+        assert approx_eq(ext.max, 2.0, 1e-9)
+    }
+
+    // 6. Non-finite zero_threshold (+Inf / NaN) ignored when a finite threshold (2.0) is present.
+    let nf_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(7.5), 0u64, std.f64.INFINITY, 0i32, [5u64], 0i32, []
+    )
+    let nf_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 8u64, .Some(16.5), 5u64, 2.0, 1i32, [3u64], 0i32, []
+    )
+    let nf_p2 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(30u64), ids.TimestampNs.zero(),
+        0i32, 10u64, .Some(22.5), 5u64, std.f64.NAN, 1i32, [5u64], 0i32, []
+    )
+    let nf_diffs = diff_cumulative(move align_cumulative_scales([nf_p0, nf_p1, nf_p2])?)
+    assert nf_diffs.len() == 2u64
+    assert !nf_diffs[0u64].was_reset()
+    assert nf_diffs[0u64].zero_threshold() == 2.0
+    assert nf_diffs[0u64].count() == Count128.from_u64(3u64)
+    assert nf_diffs[0u64].zero_count() == Count128.zero()
+    assert nf_diffs[0u64].positive_offset() == 1i64
+    assert nf_diffs[0u64].positive_counts() == [Count128.from_u64(3u64)]
+    assert !nf_diffs[1u64].was_reset()
+    assert nf_diffs[1u64].zero_threshold() == 2.0
+    assert nf_diffs[1u64].count() == Count128.from_u64(2u64)
+    assert nf_diffs[1u64].positive_counts() == [Count128.from_u64(2u64)]
+
+    // When all points have non-finite zero_threshold, no folding occurs.
+    let all_nf_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(5.0), 0u64, std.f64.INFINITY, 0i32, [5u64], 0i32, []
+    )
+    let all_nf_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 7u64, .Some(9.0), 0u64, std.f64.NAN, 0i32, [7u64], 0i32, []
+    )
+    let all_nf_diffs = diff_cumulative(move align_cumulative_scales([all_nf_p0, all_nf_p1])?)
+    assert all_nf_diffs.len() == 1u64
+    assert !all_nf_diffs[0u64].was_reset()
+    assert all_nf_diffs[0u64].count() == Count128.from_u64(2u64)
+    assert all_nf_diffs[0u64].zero_count() == Count128.zero()
+    assert all_nf_diffs[0u64].positive_counts() == [Count128.from_u64(2u64)]
+    assert std.f64.is_nan(all_nf_diffs[0u64].zero_threshold())
+
+    // Delta sum_time_bucket also prefers finite zero_threshold over +Inf / NaN.
+    let d_inf = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 5u64, .Some(7.5), 0u64, std.f64.INFINITY, 0i32, [5u64], 0i32, []
+    ))?
+    let d_fin = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 3u64, .Some(9.0), 0u64, 2.0, 1i32, [3u64], 0i32, []
+    ))?
+    let d_nan = DeltaExpBuckets.from_raw_delta(RawExpBuckets.new(
+        .Delta, ids.TimestampNs.from_u64(30u64), ids.TimestampNs.zero(),
+        0i32, 2u64, .Some(6.0), 0u64, std.f64.NAN, 1i32, [2u64], 0i32, []
+    ))?
+    let d_folded = fold_zero_threshold(sum_time_bucket([d_inf, d_fin, d_nan])?)
+    assert d_folded.zero_threshold() == 2.0
+    assert d_folded.zero_count() == Count128.from_u64(5u64)
+    assert d_folded.positive_offset() == 1i64
+    assert d_folded.positive_counts() == [Count128.from_u64(5u64)]
+    assert d_folded.total_bucket_mass() == Count128.from_u64(10u64)
+}
+
+test "PR #807 parity: atomic cumulative resets across explicit and exponential triggers" {
+    // 1. Explicit bucket drop with higher total count ([8, 0] -> [2, 8], count 8 -> 10, sum 12 -> 40).
+    let ex_drop = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(10u64), start_time: ids.TimestampNs.zero(),
+            count: 8u64, sum: .Some(12.0), explicit_bounds: [10.0], bucket_counts: [8u64, 0u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(20u64), start_time: ids.TimestampNs.zero(),
+            count: 10u64, sum: .Some(40.0), explicit_bounds: [10.0], bucket_counts: [2u64, 8u64]
+        }
+    ])?
+    assert ex_drop.len() == 1u64
+    assert ex_drop[0u64].was_reset()
+    assert ex_drop[0u64].count() == Count128.from_u64(10u64)
+    assert approx_eq(ex_drop[0u64].sum() ?? -1.0, 40.0, 1e-12)
+    assert ex_drop[0u64].bucket_counts() == [Count128.from_u64(2u64), Count128.from_u64(8u64)]
+
+    // Multi-bound explicit bucket drop verifies extents() resets atomically to curr.
+    let ex_ext = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(10u64), start_time: ids.TimestampNs.zero(),
+            count: 8u64, sum: .Some(40.0), explicit_bounds: [10.0, 20.0], bucket_counts: [8u64, 0u64, 0u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(20u64), start_time: ids.TimestampNs.zero(),
+            count: 10u64, sum: .Some(190.0), explicit_bounds: [10.0, 20.0], bucket_counts: [0u64, 2u64, 8u64]
+        }
+    ])?
+    assert ex_ext.len() == 1u64
+    assert ex_ext[0u64].was_reset()
+    assert ex_ext[0u64].count() == Count128.from_u64(10u64)
+    assert approx_eq(ex_ext[0u64].sum() ?? -1.0, 190.0, 1e-12)
+    assert ex_ext[0u64].bucket_counts() == [Count128.zero(), Count128.from_u64(2u64), Count128.from_u64(8u64)]
+    let .Some(ex_e) = ex_ext[0u64].extents() else { assert false; return }
+    assert approx_eq(ex_e.min, 10.0, 1e-9)
+    assert approx_eq(ex_e.max, 20.0, 1e-9)
+
+    // 2. Exponential positive bucket drop with higher total count.
+    let ep_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 8u64, .Some(12.0), 0u64, 0.0, 0i32, [8u64, 0u64], 0i32, []
+    )
+    let ep_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 10u64, .Some(40.0), 0u64, 0.0, 0i32, [2u64, 8u64], 0i32, []
+    )
+    let (app, acp) = align_exp_pair(ep_p0, ep_p1)?
+    let ep_pair = diff_cumulative_pair(move app, move acp)
+    let ep_ser = diff_cumulative(move align_cumulative_scales([ep_p0, ep_p1])?)
+    assert ep_ser.len() == 1u64
+    for d in [ep_pair, ep_ser[0u64].clone()] {
+        assert d.was_reset()
+        assert d.count() == Count128.from_u64(10u64)
+        assert approx_eq(d.sum() ?? -1.0, 40.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.positive_counts() == [Count128.from_u64(2u64), Count128.from_u64(8u64)]
+        let folded = fold_zero_threshold(d)
+        assert folded.total_bucket_mass() == Count128.from_u64(10u64)
+        let .Some(ext) = folded.extents() else { assert false; return }
+        assert approx_eq(ext.min, 1.0, 1e-9)
+        assert approx_eq(ext.max, 4.0, 1e-9)
+    }
+
+    // 3. Exponential negative bucket drop with higher total count.
+    let en_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 8u64, .Some(-12.0), 0u64, 0.0, 0i32, [], 0i32, [8u64, 0u64]
+    )
+    let en_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 10u64, .Some(-40.0), 0u64, 0.0, 0i32, [], 0i32, [2u64, 8u64]
+    )
+    let (apn, acn) = align_exp_pair(en_p0, en_p1)?
+    let en_pair = diff_cumulative_pair(move apn, move acn)
+    let en_ser = diff_cumulative(move align_cumulative_scales([en_p0, en_p1])?)
+    assert en_ser.len() == 1u64
+    for d in [en_pair, en_ser[0u64].clone()] {
+        assert d.was_reset()
+        assert d.count() == Count128.from_u64(10u64)
+        assert approx_eq(d.sum() ?? 1.0, -40.0, 1e-12)
+        assert d.zero_count() == Count128.zero()
+        assert d.negative_counts() == [Count128.from_u64(2u64), Count128.from_u64(8u64)]
+        let folded = fold_zero_threshold(d)
+        assert folded.total_bucket_mass() == Count128.from_u64(10u64)
+        let .Some(ext) = folded.extents() else { assert false; return }
+        assert approx_eq(ext.min, -4.0, 1e-9)
+        assert approx_eq(ext.max, -1.0, 1e-9)
+    }
+
+    // 4. Exponential zero_count drop with higher total count.
+    let ez_p0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 8u64, .Some(6.0), 4u64, 0.0, 0i32, [4u64], 0i32, []
+    )
+    let ez_p1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(20u64), ids.TimestampNs.zero(),
+        0i32, 10u64, .Some(18.0), 1u64, 0.0, 0i32, [9u64], 0i32, []
+    )
+    let (apz, acz) = align_exp_pair(ez_p0, ez_p1)?
+    let ez_pair = diff_cumulative_pair(move apz, move acz)
+    let ez_ser = diff_cumulative(move align_cumulative_scales([ez_p0, ez_p1])?)
+    assert ez_ser.len() == 1u64
+    for d in [ez_pair, ez_ser[0u64].clone()] {
+        assert d.was_reset()
+        assert d.count() == Count128.from_u64(10u64)
+        assert approx_eq(d.sum() ?? -1.0, 18.0, 1e-12)
+        assert d.zero_count() == Count128.from_u64(1u64)
+        assert d.positive_counts() == [Count128.from_u64(9u64)]
+        let folded = fold_zero_threshold(d)
+        assert folded.total_bucket_mass() == Count128.from_u64(10u64)
+        let .Some(ext) = folded.extents() else { assert false; return }
+        assert approx_eq(ext.min, 0.0, 1e-9)
+        assert approx_eq(ext.max, 2.0, 1e-9)
+    }
+
+    // 5. start_time advance resets explicit and exponential histograms atomically.
+    let st_ex = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(10u64), start_time: ids.TimestampNs.from_u64(1u64),
+            count: 5u64, sum: .Some(10.0), explicit_bounds: [10.0], bucket_counts: [2u64, 3u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(40u64), start_time: ids.TimestampNs.from_u64(30u64),
+            count: 9u64, sum: .Some(22.0), explicit_bounds: [10.0], bucket_counts: [4u64, 5u64]
+        }
+    ])?
+    assert st_ex.len() == 1u64
+    assert st_ex[0u64].was_reset()
+    assert st_ex[0u64].count() == Count128.from_u64(9u64)
+    assert approx_eq(st_ex[0u64].sum() ?? -1.0, 22.0, 1e-12)
+    assert st_ex[0u64].bucket_counts() == [Count128.from_u64(4u64), Count128.from_u64(5u64)]
+
+    let st_exp0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.from_u64(1u64),
+        0i32, 6u64, .Some(10.0), 1u64, 0.0, 0i32, [2u64, 3u64], 0i32, []
+    )
+    let st_exp1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(40u64), ids.TimestampNs.from_u64(30u64),
+        0i32, 11u64, .Some(25.0), 2u64, 0.0, 0i32, [4u64, 5u64], 0i32, []
+    )
+    let (ap_st, ac_st) = align_exp_pair(st_exp0, st_exp1)?
+    let st_pair = diff_cumulative_pair(move ap_st, move ac_st)
+    let st_ser = diff_cumulative(move align_cumulative_scales([st_exp0, st_exp1])?)
+    assert st_ser.len() == 1u64
+    for d in [st_pair, st_ser[0u64].clone()] {
+        assert d.was_reset()
+        assert d.count() == Count128.from_u64(11u64)
+        assert approx_eq(d.sum() ?? -1.0, 25.0, 1e-12)
+        assert d.zero_count() == Count128.from_u64(2u64)
+        assert d.positive_counts() == [Count128.from_u64(4u64), Count128.from_u64(5u64)]
+        let folded = fold_zero_threshold(d)
+        assert folded.total_bucket_mass() == Count128.from_u64(11u64)
+        let .Some(ext) = folded.extents() else { assert false; return }
+        assert approx_eq(ext.min, 0.0, 1e-9)
+        assert approx_eq(ext.max, 4.0, 1e-9)
+    }
+
+    // 6. prev.start_time == 0 -> curr.start_time > 0 does NOT trigger a reset.
+    let z_ex = AlignedHistogram.diff_cumulative([
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(10u64), start_time: ids.TimestampNs.zero(),
+            count: 5u64, sum: .Some(10.0), explicit_bounds: [10.0], bucket_counts: [2u64, 3u64]
+        }
+        RawHistogramPoint {
+            timestamp: ids.TimestampNs.from_u64(40u64), start_time: ids.TimestampNs.from_u64(30u64),
+            count: 9u64, sum: .Some(22.0), explicit_bounds: [10.0], bucket_counts: [4u64, 5u64]
+        }
+    ])?
+    assert z_ex.len() == 1u64
+    assert !z_ex[0u64].was_reset()
+    assert z_ex[0u64].count() == Count128.from_u64(4u64)
+    assert approx_eq(z_ex[0u64].sum() ?? -1.0, 12.0, 1e-12)
+    assert z_ex[0u64].bucket_counts() == [Count128.from_u64(2u64), Count128.from_u64(2u64)]
+
+    let z_exp0 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(10u64), ids.TimestampNs.zero(),
+        0i32, 6u64, .Some(10.0), 1u64, 0.0, 0i32, [2u64, 3u64], 0i32, []
+    )
+    let z_exp1 = RawExpBuckets.new(
+        .Cumulative, ids.TimestampNs.from_u64(40u64), ids.TimestampNs.from_u64(30u64),
+        0i32, 11u64, .Some(25.0), 2u64, 0.0, 0i32, [4u64, 5u64], 0i32, []
+    )
+    let (ap_z, ac_z) = align_exp_pair(z_exp0, z_exp1)?
+    let z_pair = diff_cumulative_pair(move ap_z, move ac_z)
+    assert !z_pair.was_reset()
+    assert z_pair.count() == Count128.from_u64(5u64)
+    assert approx_eq(z_pair.sum() ?? -1.0, 15.0, 1e-12)
+    assert z_pair.zero_count() == Count128.from_u64(1u64)
+    assert z_pair.positive_counts() == [Count128.from_u64(2u64), Count128.from_u64(2u64)]
+}
+
 test "cumulative ExponentialHistogram widening zero_threshold avoids false reset and conserves mass" {
     // 1. Widening zero_threshold (0.0 -> 2.0) with ZERO new observations folds (1, 2] into zero_count:
     //    must produce count=0, zero_count=0, all buckets 0, and was_reset=false.
@@ -971,4 +1384,61 @@ test "cumulative ExponentialHistogram widening zero_threshold avoids false reset
     assert m_merged.zero_count() == Count128.from_u64(3u64)
     assert m_merged.positive_offset() == 2i64
     assert m_merged.positive_counts() == [Count128.from_u64(4u64)]
+}
+
+test "exp_zero_cutoff subnormal underflow, pad_left_to_offset span error, and zero-alloc scalar budgets" {
+    // 1. Subnormal underflow to -0.0 for 0 < zero_threshold < 1 must return Some(-2), never -1
+    //    (bucket -1 covers up to 1.0, which exceeds zero_threshold < 1.0).
+    assert zero_alloc_exp_zero_cutoff(0.5, -1075i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.5, -1074i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.9999999999999999, -1075i32) == .Some(-2i64)
+    assert zero_alloc_exp_zero_cutoff(0.5, std.i32.MIN) == .Some(-2i64)
+    // For zero_threshold > 1.0, positive underflow to +0.0 lies in (0, 1) -> floor(0) - 1 = -1.
+    assert zero_alloc_exp_zero_cutoff(2.0, -1075i32) == .Some(-1i64)
+    assert zero_alloc_exp_zero_cutoff(1.0, 1024i32) == .Some(-1i64)
+    assert zero_alloc_exp_zero_cutoff(0.0, 0i32) == .None
+    assert zero_alloc_exp_zero_cutoff(std.f64.NAN, 0i32) == .None
+    assert zero_alloc_exp_zero_cutoff(std.f64.INFINITY, 0i32) == .None
+
+    // 2. Zero-alloc scalar helpers obey clamping and finite > ±Inf > NaN ordering.
+    assert zero_alloc_scale_diff_clamped(5i32, 2i32) == 3i32
+    assert zero_alloc_scale_diff_clamped(2i32, 5i32) == 0i32
+    assert zero_alloc_scale_diff_clamped(std.i32.MAX, std.i32.MIN) == 62i32
+
+    assert zero_alloc_max_finite_threshold(.None, std.f64.INFINITY) == .None
+    assert zero_alloc_max_finite_threshold(.None, std.f64.NAN) == .None
+    assert zero_alloc_max_finite_threshold(.None, 1.5) == .Some(1.5)
+    assert zero_alloc_max_finite_threshold(.Some(1.5), 2.5) == .Some(2.5)
+    assert zero_alloc_max_finite_threshold(.Some(2.5), std.f64.INFINITY) == .Some(2.5)
+
+    assert zero_alloc_max_f64_threshold(1.0, 2.5) == 2.5
+    assert zero_alloc_max_f64_threshold(1.0, std.f64.INFINITY) == 1.0
+    assert zero_alloc_max_f64_threshold(std.f64.NAN, 1.0) == 1.0
+    assert zero_alloc_max_f64_threshold(std.f64.NEG_INFINITY, std.f64.INFINITY) == std.f64.INFINITY
+    assert zero_alloc_max_f64_threshold(std.f64.NAN, std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+    assert zero_alloc_max_f64_threshold(std.f64.NEG_INFINITY, std.f64.NAN) == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(zero_alloc_max_f64_threshold(std.f64.NAN, std.f64.NAN))
+
+    // 3. pad_left_to_offset reports full total span (pad + counts.len) when exceeding MAX_EXP_BUCKET_SPAN.
+    let counts_10 = u64_vec_to_c128([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64])
+    let err_span = try pad_left_to_offset(counts_10.view_of(), 65_530i64, 0i64)
+    assert err_span is .Err(ExpHistogramError.BucketSpanTooLarge { span: 65_540u64, max_span: 65_536u64 })
+
+    let err_huge = try pad_left_to_offset(counts_10.view_of(), std.i64.MAX, std.i64.MIN)
+    assert err_huge is .Err(ExpHistogramError.BucketSpanTooLarge { span: std.u64.MAX, max_span: 65_536u64 })
+
+    // 4. fold_and_downscale_u64_buckets matches two-pass fold_below_cutoff + downscale_exp_buckets.
+    let sample_u64: [u64] = [3u64, 5u64, 7u64, 11u64, 13u64, 17u64]
+    let sample_c128 = u64_vec_to_c128(sample_u64)
+    let cuts: [Option<i64>; 5] = [.None, .Some(-5i64), .Some(-2i64), .Some(0i64), .Some(10i64)]
+    for lev in [0i32, 1i32, 2i32, 62i32] {
+        for cut in cuts {
+            let (fo, rem, f_exp) = fold_below_cutoff(sample_c128.view_of(), -3i64, cut)
+            let (do_exp, dv_exp) = downscale_exp_buckets(rem.view_of(), fo, lev)
+            let (do_got, dv_got, f_got) = fold_and_downscale_u64_buckets(sample_u64, -3i64, cut, lev)
+            assert do_got == do_exp
+            assert dv_got == dv_exp
+            assert f_got == f_exp
+        }
+    }
 }

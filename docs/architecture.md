@@ -170,10 +170,14 @@ connection shows its child spans.
 The frontend and CLI query the store through the HTTP server.
 
 [`server.go`](../desktopexporter/internal/server/server.go) handles construction,
-lifecycle, route registration, and `originGuard` security checks (enforcing
-loopback or explicit bind-host `Host` headers on `/mcp` to prevent DNS
-rebinding, and blocking cross-origin requests on `/mcp` and non-GET/HEAD
-routes).
+lifecycle, route registration, and security middleware backed by
+[`internal/hostguard`](../internal/hostguard/) (`hostGuard` enforces loopback,
+`*.localhost`, explicit non-wildcard bind-host, wildcard-bind direct IP literal,
+or configured `--allowed-host` `Host` headers on every route and method before
+CORS handling to prevent DNS rebinding, and `originGuard` and CORS allow
+loopback HTTP origins, same-origin requests, and configured `--allowed-host`
+reverse-proxy origins while blocking cross-origin requests on `/mcp` and
+non-GET/HEAD routes).
 [`rpc_http.go`](../desktopexporter/internal/server/rpc_http.go) handles JSON-RPC
 over HTTP, [`frontend.go`](../desktopexporter/internal/server/frontend.go) serves
 frontend files and the client-side route fallback, and

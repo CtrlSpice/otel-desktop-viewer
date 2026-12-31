@@ -1,30 +1,47 @@
 import {
   getOperatorsForFieldType,
   fieldIdentity,
+  usesFieldToken,
   type AttributeScope,
   type FieldDefinition,
   type FieldType,
   type SearchSignal,
+  type ValueOwner,
   type ValuePath,
 } from '@/search/model'
 import { unquoteQueryString } from './query-literals'
 
 export type AttributeField = FieldDefinition
 
+export function displayPath(path: ValuePath): ValuePath {
+  return path[0] === 'body' ? path : path.slice(1)
+}
+
+export function isNestedField(field: FieldDefinition): boolean {
+  return (
+    usesFieldToken(field) && (field.path.length > 2 || field.path[0] === 'body')
+  )
+}
+
+export function formatFieldOwnerLabel(
+  owner: ValueOwner,
+  scopeLabel: string
+): string {
+  if (owner === '') return 'Any owner'
+  if (owner === 'scope') return scopeLabel
+  return owner[0].toUpperCase() + owner.slice(1)
+}
+
+export function formatFieldTypeLabel(type: FieldType): string {
+  if (type === 'int64') return 'Integer'
+  if (type === 'float64') return 'Float'
+  return type[0].toUpperCase() + type.slice(1)
+}
+
 export function attributeMetadata(field: AttributeField): string {
-  const scope =
-    field.owner === ''
-      ? 'Any owner'
-      : field.owner === 'scope'
-        ? 'Instrumentation scope'
-        : field.owner[0].toUpperCase() + field.owner.slice(1)
-  const type =
-    field.type === 'int64'
-      ? 'Integer'
-      : field.type === 'float64'
-        ? 'Float'
-        : field.type[0].toUpperCase() + field.type.slice(1)
-  return `${scope} · ${type}${field.path.length > 2 || field.path[0] === 'body' ? ' · Nested' : ''}`
+  const scope = formatFieldOwnerLabel(field.owner, 'Instrumentation scope')
+  const type = formatFieldTypeLabel(field.type)
+  return `${scope} · ${type}${isNestedField(field) ? ' · Nested' : ''}`
 }
 
 const SCOPES_BY_SIGNAL: Record<SearchSignal, ReadonlySet<AttributeScope>> = {
@@ -132,12 +149,12 @@ export function createPathFieldReference(
   if (path[0] === 'body' && attributeScope !== 'log') return null
   if (path[0] === 'metadata' && attributeScope !== 'metadata') return null
   if (attributeScope === 'metadata' && path[0] !== 'metadata') return null
-  const displayPath = path[0] === 'body' ? path : path.slice(1)
+  const pathSegments = displayPath(path)
   return {
     name:
-      displayPath.length === 1
-        ? String(displayPath[0])
-        : JSON.stringify(displayPath),
+      pathSegments.length === 1
+        ? String(pathSegments[0])
+        : JSON.stringify(pathSegments),
     type,
     owner:
       scope === ''

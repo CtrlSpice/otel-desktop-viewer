@@ -79,7 +79,7 @@ func TestDatabaseEndpoints(t *testing.T) {
 		{"create", http.MethodPost, "/api/databases", `{"name":"incident.duckdb"}`, http.StatusCreated, "incident.duckdb"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1:8000"+tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			s.server.Handler.ServeHTTP(w, req)
@@ -101,7 +101,7 @@ func TestDatabaseEndpointErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	doReq := func(srv *Server, method, path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req := httptest.NewRequest(method, "http://127.0.0.1:8000"+path, bytes.NewBufferString(body))
 		w := httptest.NewRecorder()
 		srv.server.Handler.ServeHTTP(w, req)
 		return w
@@ -158,7 +158,7 @@ func TestDatabaseEndpointErrors(t *testing.T) {
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	canceledGet := httptest.NewRequest(http.MethodGet, "/api/databases", nil).WithContext(canceledCtx)
+	canceledGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/api/databases", nil).WithContext(canceledCtx)
 	w = httptest.NewRecorder()
 	s.server.Handler.ServeHTTP(w, canceledGet)
 	require.Equal(t, http.StatusRequestTimeout, w.Code)

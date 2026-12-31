@@ -747,7 +747,7 @@ func TestRPCHandlerEnvelopeStrictnessAndErrorID(t *testing.T) {
 	require.NoError(t, err)
 
 	postRPC := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8000/rpc", strings.NewReader(body))
 		w := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(w, req)
 		return w
@@ -859,7 +859,7 @@ func TestRPCPreservesExactLargeIntegerIDsAndRejectsMalformedRegexWith400Or32007(
 	require.NoError(t, err)
 
 	postRPC := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8000/rpc", strings.NewReader(body))
 		w := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(w, req)
 		return w
@@ -900,7 +900,7 @@ func TestRPCPreservesExactLargeIntegerIDsAndRejectsMalformedRegexWith400Or32007(
 	assert.Equal(t, "9007199254740993", strings.TrimSpace(string(errEnv.ID)))
 	assert.Equal(t, rpc.ErrCodeInvalidQuery, errEnv.Error.Code)
 
-	arrowReq := httptest.NewRequest(http.MethodPost, "/api/data/searchLogPage", strings.NewReader(`{"startTime":null,"endTime":null,"query":`+malformedQuery+`}`))
+	arrowReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8000/api/data/searchLogPage", strings.NewReader(`{"startTime":null,"endTime":null,"query":`+malformedQuery+`}`))
 	arrowW := httptest.NewRecorder()
 	s.server.Handler.ServeHTTP(arrowW, arrowReq)
 	require.Equal(t, http.StatusBadRequest, arrowW.Code)

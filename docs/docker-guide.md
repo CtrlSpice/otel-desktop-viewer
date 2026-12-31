@@ -49,6 +49,12 @@ on later runs, stopping the previous container before its replacement starts.
 Arguments after the published image name replace its defaults. Include
 `--host 0.0.0.0` when supplying flags so published ports remain reachable.
 
+With `--host 0.0.0.0`, loopback names (`localhost`, `*.localhost`) and direct
+container, pod, or host IP addresses work out of the box. When serving behind a
+custom hostname, reverse proxy, or Tailscale domain, pass `--allowed-host` (for
+example, `--host 0.0.0.0 --allowed-host otel.internal` or
+`--host 0.0.0.0 --allowed-host .ts.net`).
+
 If your existing volume contains `/data/telemetry.duckdb`, keep `--host 0.0.0.0 --db /data/telemetry.duckdb` after the image name to reopen it.
 For Compose, keep `command: ["--host", "0.0.0.0", "--db", "/data/telemetry.duckdb"]` under the viewer service.
 
@@ -90,7 +96,7 @@ Use a [release tag](https://github.com/CtrlSpice/otel-desktop-viewer/releases)
 instead of `latest` in the run command or Compose file:
 
 ```sh
-docker run -p 8000:8000 -p 4317:4317 -p 4318:4318 ghcr.io/ctrlspice/otel-desktop-viewer:v0.11.0
+docker run -p 8000:8000 -p 4317:4317 -p 4318:4318 ghcr.io/ctrlspice/otel-desktop-viewer:v0.11.1
 ```
 
 Explicit architecture tags are available as `latest-amd64` and `latest-arm64`.

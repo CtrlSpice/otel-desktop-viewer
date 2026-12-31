@@ -859,9 +859,12 @@ func TestMCPOriginAndHostGuard(t *testing.T) {
 		for _, method := range methods {
 			assert.Equal(t, http.StatusForbidden, send(s, method, "evil.example:8000", nil).Code, method)
 			assert.Equal(t, http.StatusForbidden, send(s, method, "0.0.0.0:8000", nil).Code, method)
+			assert.Equal(t, http.StatusForbidden, send(s, method, "[::]:8000", nil).Code, method)
 		}
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "127.0.0.1:8000", nil).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "localhost:8000", nil).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "otel.localhost:8000", nil).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "10.244.0.15:8000", nil).Code)
 	})
 
 	t.Run("explicit non-loopback bind allows configured host only", func(t *testing.T) {
