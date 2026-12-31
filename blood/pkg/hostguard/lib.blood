@@ -1,0 +1,1232 @@
+namespace hostguard
+
+pub const MAX_HOSTNAME_LEN: u64 = 253u64
+pub const MAX_DNS_LABEL_LEN: u64 = 63u64
+
+priv const ALLOWED_HOST_EXPECTATION: str = "expected hostname, .domain suffix, or IP address without scheme or port"
+
+/// Valid HTTP/HTTPS scheme parsed from a browser `Origin` header.
+@derive(Copy, Eq, Hash, Show)
+pub enum OriginScheme {
+    Http
+    Https
+}
+
+pub fn OriginScheme.as_str(s: OriginScheme) -> str {
+    match s {
+        .Http => "http"
+        .Https => "https"
+    }
+}
+
+/// Copyable classification of a `HostMatcher`'s parsed bind target.
+@derive(Copy, Eq, Hash, Show)
+pub enum BindClassification {
+    Uninitialized
+    LoopbackFallback
+    WildcardAnyIp
+    ExplicitIpv4 { addr: Ipv4 }
+    ExplicitIpv6 { addr: Ipv6 }
+    ExplicitHostname
+}
+
+/// Canonicalized host value extracted from a `Host` or `Origin` header.
+@derive(Eq, Show)
+pub enum HostKind {
+    Ipv4 { addr: Ipv4 }
+    Ipv6 { addr: Ipv6 }
+    Hostname { host: str }
+}
+
+pub fn HostKind.to_canonical_str(h: HostKind) -> str {
+    match h {
+        .Ipv4 { addr } => addr.to_canonical_str()
+        .Ipv6 { addr } => addr.to_canonical_str()
+        .Hostname { host } => host.clone()
+    }
+}
+
+/// Validated `Host` header value with canonical host and optional explicit TCP port.
+@derive(Eq, Show)
+pub struct ParsedHostPort {
+    pub host: HostKind
+    pub port: Option<u16>
+}
+
+pub fn ParsedHostPort.canonical_host(p: ParsedHostPort) -> str {
+    p.host.to_canonical_str()
+}
+
+pub fn ParsedHostPort.port_str(p: ParsedHostPort) -> str {
+    match p.port {
+        .None => ""
+        .Some(n) => "$n"
+    }
+}
+
+/// Validated `Origin` header value with lowercase scheme, canonical host, and optional port.
+@derive(Eq, Show)
+pub struct ParsedOrigin {
+    pub scheme: OriginScheme
+    pub host: HostKind
+    pub port: Option<u16>
+}
+
+pub fn ParsedOrigin.canonical_host(p: ParsedOrigin) -> str {
+    p.host.to_canonical_str()
+}
+
+pub fn ParsedOrigin.port_str(p: ParsedOrigin) -> str {
+    match p.port {
+        .None => ""
+        .Some(n) => "$n"
+    }
+}
+
+/// Validation failure returned by `parse_allowed_hosts`.
+@derive(Eq, Show)
+pub enum AllowedHostError {
+    ForbiddenControlOrNonAscii { raw: str }
+    EmptyEntry { raw: str }
+    WhitespaceOrControl { entry: str }
+    SchemeNotAllowed { entry: str }
+    WildcardNotAllowed { entry: str }
+    ForbiddenCharacters { entry: str }
+    PortNotAllowed { entry: str }
+    MalformedBracketedIpv6 { entry: str }
+    InvalidIpv6 { entry: str }
+    UnspecifiedAddress { entry: str }
+    EmptySuffix { entry: str }
+    MalformedSuffix { entry: str }
+    InvalidSuffix { entry: str }
+    MalformedDots { entry: str }
+    InvalidHost { entry: str }
+}
+
+pub fn AllowedHostError.message(err: AllowedHostError) -> str {
+    match err {
+        .ForbiddenControlOrNonAscii { raw } => "invalid allowed host '${raw}': contains invalid control or non-ASCII characters (${ALLOWED_HOST_EXPECTATION})"
+        .EmptyEntry { raw } => "invalid allowed host '${raw}': entry cannot be empty (${ALLOWED_HOST_EXPECTATION})"
+        .WhitespaceOrControl { entry } => "invalid allowed host '${entry}': whitespace and control characters are not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .SchemeNotAllowed { entry } => "invalid allowed host '${entry}': schemes are not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .WildcardNotAllowed { entry } => "invalid allowed host '${entry}': wildcards are not allowed, use a leading-dot suffix like .example.com (${ALLOWED_HOST_EXPECTATION})"
+        .ForbiddenCharacters { entry } => "invalid allowed host '${entry}': paths, queries, fragments, and user info are not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .PortNotAllowed { entry } => "invalid allowed host '${entry}': ports are not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .MalformedBracketedIpv6 { entry } => "invalid allowed host '${entry}': malformed bracketed IPv6 address (${ALLOWED_HOST_EXPECTATION})"
+        .InvalidIpv6 { entry } => "invalid allowed host '${entry}': invalid IPv6 address (${ALLOWED_HOST_EXPECTATION})"
+        .UnspecifiedAddress { entry } => "invalid allowed host '${entry}': unspecified wildcard address is not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .EmptySuffix { entry } => "invalid allowed host '${entry}': domain suffix cannot be empty (${ALLOWED_HOST_EXPECTATION})"
+        .MalformedSuffix { entry } => "invalid allowed host '${entry}': malformed domain suffix (${ALLOWED_HOST_EXPECTATION})"
+        .InvalidSuffix { entry } => "invalid allowed host '${entry}': invalid domain suffix (${ALLOWED_HOST_EXPECTATION})"
+        .MalformedDots { entry } => "invalid allowed host '${entry}': trailing or consecutive dots are not allowed (${ALLOWED_HOST_EXPECTATION})"
+        .InvalidHost { entry } => "invalid allowed host '${entry}': invalid hostname or IP address (${ALLOWED_HOST_EXPECTATION})"
+    }
+}
+
+/// Validated, immutable set of additional hostnames, leading-dot domain suffixes,
+/// and non-unspecified IP literals allowed in incoming `Host` and `Origin` headers.
+/// Private fields prevent external callers from forging unvalidated entries.
+pub struct AllowedHosts {
+    priv exact_hosts: Set<str>
+    priv exact_ipv4: Set<Ipv4>
+    priv exact_ipv6: Set<Ipv6>
+    priv suffixes: Set<str>
+    priv patterns: Vec<str>
+}
+
+priv enum BindTarget {
+    LoopbackFallback
+    WildcardAnyIp
+    ExplicitIpv4 { addr: Ipv4 }
+    ExplicitIpv6 { addr: Ipv6 }
+    ExplicitHostname { host: str }
+}
+
+priv enum MatcherState {
+    Uninitialized
+    Active { bind: BindTarget }
+}
+
+/// Immutable `Host`, `Origin`, and CORS policy pre-parsed from the server bind
+/// address and configured `AllowedHosts`.
+///
+/// The default / uninitialized state fails closed on every check; private fields
+/// prevent external packages from forging active matchers or mutating state.
+pub struct HostMatcher {
+    priv state: MatcherState
+    priv allowed: AllowedHosts
+}
+
+impl std.Default for AllowedHosts {
+    fn default() -> AllowedHosts {
+        AllowedHosts.empty()
+    }
+}
+
+impl std.Default for HostMatcher {
+    fn default() -> HostMatcher {
+        HostMatcher.uninitialized()
+    }
+}
+
+// --- Zero-allocation byte-slice helpers ---
+
+@derive(Copy)
+priv enum ParsedHostView {
+    Ipv4 { addr: Ipv4 }
+    Ipv6 { addr: Ipv6 }
+    Hostname { raw: [u8] }
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn is_ascii_alnum_ci(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_visible_ascii_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_forbidden_control_or_non_ascii_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if (c < 0x20u8 && c != '\t') || c >= 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_byte(b: [u8], needle: u8) -> bool {
+    for i in 0u64..b.len {
+        if b[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches `b` against `"cross-site"` using Go `strings.EqualFold` Unicode
+/// case-folding (`'s'` / `'S'` / `U+017F` `ſ` = `0xc5 0xbf` at `'s'` positions),
+/// with zero heap allocations.
+priv fn eq_fold_cross_site_bytes(b: [u8]) -> bool {
+    let target: [u8] = "cross-site"
+    if b.len < target.len || b.len > target.len + 3u64 {
+        return false
+    }
+    let bi: u64 = 0u64
+    for ti in 0u64..target.len {
+        if bi >= b.len {
+            return false
+        }
+        let tc = target[ti]
+        if tc == 's' && bi + 1u64 < b.len && b[bi] == 0xc5u8 && b[bi + 1u64] == 0xbfu8 {
+            bi += 2u64
+            continue
+        }
+        if ascii_lower_byte(b[bi]) != tc {
+            return false
+        }
+        bi += 1u64
+    }
+    bi == b.len
+}
+
+priv fn has_suffix_ascii_case(b: [u8], suffix: [u8]) -> bool {
+    if b.len < suffix.len {
+        return false
+    }
+    let off = b.len - suffix.len
+    eq_ascii_case_bytes(b[off..b.len], suffix)
+}
+
+priv fn contains_scheme_sep(b: [u8]) -> bool {
+    if b.len < 3u64 {
+        return false
+    }
+    for i in 0u64..(b.len - 2u64) {
+        if b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_close_bracket_colon(b: [u8]) -> bool {
+    if b.len < 2u64 {
+        return false
+    }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == ']' && b[i + 1u64] == ':' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_double_dot(b: [u8]) -> bool {
+    if b.len < 2u64 {
+        return false
+    }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == '.' && b[i + 1u64] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_forbidden_uri_byte(c: u8) -> bool {
+    c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '%' || c == ';'
+}
+
+priv fn contains_any_host_port_forbidden(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == ',' || is_forbidden_uri_byte(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_any_entry_forbidden(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        if is_forbidden_uri_byte(b[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_space_tab_bytes(b: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == ' ' || b[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == ' ' || b[end - 1u64] == '\t') {
+        end -= 1u64
+    }
+    b[start..end]
+}
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == 0x0bu8 || c == 0x0cu8 || c == '\r'
+}
+
+priv fn is_utf8_2byte_space(c0: u8, c1: u8) -> bool {
+    c0 == 0xc2u8 && (c1 == 0x85u8 || c1 == 0xa0u8)
+}
+
+priv fn is_utf8_3byte_space(c0: u8, c1: u8, c2: u8) -> bool {
+    if c0 == 0xe1u8 && c1 == 0x9au8 && c2 == 0x80u8 {
+        return true
+    }
+    if c0 == 0xe2u8 && c1 == 0x80u8 {
+        return (c2 >= 0x80u8 && c2 <= 0x8au8) || c2 == 0xa8u8 || c2 == 0xa9u8 || c2 == 0xafu8
+    }
+    if c0 == 0xe2u8 && c1 == 0x81u8 && c2 == 0x9fu8 {
+        return true
+    }
+    c0 == 0xe3u8 && c1 == 0x80u8 && c2 == 0x80u8
+}
+
+priv fn leading_unicode_space_len(b: [u8]) -> u64 {
+    if b.len == 0u64 {
+        return 0u64
+    }
+    if is_ascii_space(b[0]) {
+        return 1u64
+    }
+    if b.len >= 2u64 && is_utf8_2byte_space(b[0], b[1]) {
+        return 2u64
+    }
+    if b.len >= 3u64 && is_utf8_3byte_space(b[0], b[1], b[2]) {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn trailing_unicode_space_len(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 {
+        return 0u64
+    }
+    if is_ascii_space(b[n - 1u64]) {
+        return 1u64
+    }
+    if n >= 2u64 && is_utf8_2byte_space(b[n - 2u64], b[n - 1u64]) {
+        return 2u64
+    }
+    if n >= 3u64 && is_utf8_3byte_space(b[n - 3u64], b[n - 2u64], b[n - 1u64]) {
+        return 3u64
+    }
+    0u64
+}
+
+/// Zero-allocation UTF-8 whitespace trimmer matching Go `strings.TrimSpace`.
+priv fn trim_unicode_space_bytes(b: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    loop {
+        let step = leading_unicode_space_len(b[start..end])
+        if step == 0u64 {
+            break
+        }
+        start += step
+    }
+    loop {
+        let step = trailing_unicode_space_len(b[start..end])
+        if step == 0u64 {
+            break
+        }
+        end -= step
+    }
+    b[start..end]
+}
+
+// --- WHATWG numeric/hex IPv4 shorthand guard & RFC 1123 validation ---
+
+/// Mirrors the WHATWG IPv4 "ends in a number" rule so shorthand or non-canonical
+/// numeric/hex IPv4 literals (`0`, `0.0`, `0x0`, `0000.0.0.0`, `127.1`,
+/// `0177.0.0.1`, `0x7f000001`, `0x`) are never accepted as hostnames.
+priv fn is_numeric_or_hex_label(label: [u8]) -> bool {
+    if label.len == 0u64 {
+        return false
+    }
+    let all_digits = for i in 0u64..label.len {
+        let c = label[i]
+        if c < '0' || c > '9' {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        return true
+    }
+    if label.len >= 2u64 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+        for i in 2u64..label.len {
+            let c = label[i]
+            let is_digit = c >= '0' && c <= '9'
+            let is_hex_lower = c >= 'a' && c <= 'f'
+            let is_hex_upper = c >= 'A' && c <= 'F'
+            if !is_digit && !is_hex_lower && !is_hex_upper {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ends_in_numeric_or_hex_label(host: [u8]) -> bool {
+    let last_start: u64 = 0u64
+    for i in 0u64..host.len {
+        if host[i] == '.' {
+            last_start = i + 1u64
+        }
+    }
+    is_numeric_or_hex_label(host[last_start..host.len])
+}
+
+priv fn is_valid_dns_label_ci(label: [u8]) -> bool {
+    if label.len == 0u64 || label.len > MAX_DNS_LABEL_LEN {
+        return false
+    }
+    if !is_ascii_alnum_ci(label[0]) || !is_ascii_alnum_ci(label[label.len - 1u64]) {
+        return false
+    }
+    for i in 1u64..(label.len - 1u64) {
+        let c = label[i]
+        if !is_ascii_alnum_ci(c) && c != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_hostname_bytes_ci(host: [u8]) -> bool {
+    if host.len == 0u64 || host.len > MAX_HOSTNAME_LEN {
+        return false
+    }
+    if host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) {
+        return false
+    }
+    if ends_in_numeric_or_hex_label(host) {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= host.len {
+        if i == host.len || host[i] == '.' {
+            if !is_valid_dns_label_ci(host[start..i]) {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+// --- Port, SplitHostPort, Host, and Origin parsers (zero-allocation core) ---
+
+priv fn parse_valid_port_bytes(port: [u8]) -> Option<u16> {
+    if port.len == 0u64 || port.len > 5u64 || port[0] < '1' || port[0] > '9' {
+        return .None
+    }
+    let n: u32 = 0u32
+    for i in 0u64..port.len {
+        let c = port[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10u32 + (c - '0').to_u32()
+    }
+    if n > 65_535u32 {
+        return .None
+    }
+    .Some(n.to_u16())
+}
+
+/// Reports whether `port` is a canonical decimal TCP port in `1..65535` with no
+/// leading zero, sign, or whitespace.
+pub fn is_valid_port(port: str) -> bool {
+    let b: [u8] = port
+    parse_valid_port_bytes(b) is .Some(_)
+}
+
+/// Splits `hostport` into `(host, port)` matching Go `net.SplitHostPort` rules
+/// with zero heap allocations.
+priv fn split_host_port_bytes(b: [u8]) -> Option<([u8], [u8])> {
+    if b.len == 0u64 {
+        return .None
+    }
+    // Locate the last ':'.
+    let last_colon: Option<u64> = .None
+    let idx = b.len
+    while idx > 0u64 {
+        idx -= 1u64
+        if b[idx] == ':' {
+            last_colon = .Some(idx)
+            break
+        }
+    }
+    let .Some(colon_pos) = last_colon else {
+        return .None
+    }
+
+    if b[0] == '[' {
+        // Find the first ']'.
+        let close_pos: Option<u64> = .None
+        for j in 1u64..b.len {
+            if b[j] == ']' {
+                close_pos = .Some(j)
+                break
+            }
+        }
+        let .Some(end_pos) = close_pos else {
+            return .None
+        }
+        if end_pos + 1u64 != colon_pos {
+            return .None
+        }
+        let host = b[1u64..end_pos]
+        let port = b[(colon_pos + 1u64)..b.len]
+        if contains_byte(host, '[') || contains_byte(host, ']') || contains_byte(port, '[') || contains_byte(port, ']') {
+            return .None
+        }
+        return .Some((host, port))
+    }
+
+    let host = b[0u64..colon_pos]
+    let port = b[(colon_pos + 1u64)..b.len]
+    if contains_byte(host, ':') || contains_byte(host, '[') || contains_byte(host, ']') {
+        return .None
+    }
+    if contains_byte(port, '[') || contains_byte(port, ']') {
+        return .None
+    }
+    .Some((host, port))
+}
+
+priv fn is_valid_host_header_hostname(host: [u8]) -> bool {
+    if host.len == 0u64 || host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) {
+        return false
+    }
+    for i in 0u64..host.len {
+        let c = host[i]
+        if !is_ascii_alnum_ci(c) && c != '-' && c != '.' && c != '_' {
+            return false
+        }
+    }
+    !ends_in_numeric_or_hex_label(host)
+}
+
+/// Validates a bare host (without brackets or port) matching Go `normalizeHost`.
+/// Bracketed hosts must be canonical non-unspecified IPv6 literals; unbracketed
+/// hosts must be canonical non-unspecified IPv4 literals or ASCII hostnames
+/// (`[a-zA-Z0-9-._]`) not ending in a numeric/hex IPv4 shorthand label.
+priv fn normalize_host_view(host: [u8], bracketed: bool) -> Option<ParsedHostView> {
+    if host.len == 0u64 {
+        return .None
+    }
+    if bracketed {
+        let .Some(ip) = Ipv6.parse_canonical_bytes(host) else {
+            return .None
+        }
+        if ip.is_unspecified() {
+            return .None
+        }
+        return .Some(.Ipv6 { addr: ip })
+    }
+    if Ipv4.parse_bytes(host) is .Some(ip) {
+        if ip.is_unspecified() {
+            return .None
+        }
+        return .Some(.Ipv4 { addr: ip })
+    }
+    if !is_valid_host_header_hostname(host) {
+        return .None
+    }
+    .Some(.Hostname { raw: host })
+}
+
+priv fn parse_host_port_view(raw_host: [u8]) -> Option<(ParsedHostView, Option<u16>)> {
+    if raw_host.len == 0u64 || !is_visible_ascii_bytes(raw_host) {
+        return .None
+    }
+    if contains_any_host_port_forbidden(raw_host) {
+        return .None
+    }
+
+    let bracketed = raw_host[0] == '['
+    if bracketed && raw_host[raw_host.len - 1u64] == ']' {
+        let inner = raw_host[1u64..(raw_host.len - 1u64)]
+        let .Some(host) = normalize_host_view(inner, true) else {
+            return .None
+        }
+        return .Some((host, .None))
+    }
+    if bracketed || contains_byte(raw_host, ':') {
+        let .Some((host_slice, port_slice)) = split_host_port_bytes(raw_host) else {
+            return .None
+        }
+        let .Some(port) = parse_valid_port_bytes(port_slice) else {
+            return .None
+        }
+        let .Some(host) = normalize_host_view(host_slice, bracketed) else {
+            return .None
+        }
+        return .Some((host, .Some(port)))
+    }
+    let .Some(host) = normalize_host_view(raw_host, false) else {
+        return .None
+    }
+    .Some((host, .None))
+}
+
+priv fn parse_origin_view(origin: [u8]) -> Option<(OriginScheme, ParsedHostView, Option<u16>)> {
+    if origin.len == 0u64 || !is_visible_ascii_bytes(origin) {
+        return .None
+    }
+    if contains_byte(origin, '#') || contains_byte(origin, '?') {
+        return .None
+    }
+    let (scheme, host_start): (OriginScheme, u64) = if origin.len >= 7u64
+        && std.bytes.eq_ignore_ascii_case(origin, 0u64, 7u64, "http://")
+    {
+        (.Http, 7u64)
+    } else if origin.len >= 8u64
+        && std.bytes.eq_ignore_ascii_case(origin, 0u64, 8u64, "https://")
+    {
+        (.Https, 8u64)
+    } else {
+        return .None
+    }
+
+    let raw_host = origin[host_start..origin.len]
+    let .Some((host, port)) = parse_host_port_view(raw_host) else {
+        return .None
+    }
+    .Some((scheme, host, port))
+}
+
+priv fn is_loopback_parsed(host: ParsedHostView) -> bool {
+    match host {
+        .Ipv4 { addr } => addr.is_loopback_exact()
+        .Ipv6 { addr } => addr.is_loopback()
+        .Hostname { raw } => {
+            if eq_ascii_case_bytes(raw, "localhost") {
+                return true
+            }
+            has_suffix_ascii_case(raw, ".localhost") && is_valid_hostname_bytes_ci(raw)
+        }
+    }
+}
+
+priv fn parsed_host_eq(a: ParsedHostView, b: ParsedHostView) -> bool {
+    match (a, b) {
+        (.Ipv4 { addr: x }, .Ipv4 { addr: y }) => x == y
+        (.Ipv6 { addr: x }, .Ipv6 { addr: y }) => x == y
+        (.Hostname { raw: x }, .Hostname { raw: y }) => eq_ascii_case_bytes(x, y)
+        _ => false
+    }
+}
+
+priv fn lowercase_ascii_owned(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.grow(b.len)
+    for i in 0u64..b.len {
+        out.push_byte(ascii_lower_byte(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn parsed_host_view_to_owned(h: ParsedHostView) -> HostKind {
+    match h {
+        .Ipv4 { addr } => .Ipv4 { addr }
+        .Ipv6 { addr } => .Ipv6 { addr }
+        .Hostname { raw } => .Hostname { host: lowercase_ascii_owned(raw) }
+    }
+}
+
+// --- Standalone public parsers and predicates ---
+
+/// Strictly validates an HTTP `Host` header or URL `host:port` value and returns
+/// its canonical host and optional explicit port.
+pub fn parse_host_port(raw_host: str) -> Option<ParsedHostPort> {
+    let b: [u8] = raw_host
+    let .Some((host, port)) = parse_host_port_view(b) else {
+        return .None
+    }
+    .Some(ParsedHostPort {
+        host: parsed_host_view_to_owned(host)
+        port
+    })
+}
+
+/// Strictly validates an HTTP or HTTPS `Origin` header with no user info, path,
+/// query, fragment, or whitespace.
+pub fn parse_origin(origin: str) -> Option<ParsedOrigin> {
+    let b: [u8] = origin
+    let .Some((scheme, host, port)) = parse_origin_view(b) else {
+        return .None
+    }
+    .Some(ParsedOrigin {
+        scheme
+        host: parsed_host_view_to_owned(host)
+        port
+    })
+}
+
+/// Reports whether a bare host (without brackets or port) is a loopback address
+/// or RFC 6761 loopback domain (`localhost`, valid `*.localhost`, `127.0.0.1`,
+/// or `::1`), with zero heap allocations.
+pub fn is_loopback_host(bare_host: str) -> bool {
+    let b: [u8] = bare_host
+    if eq_ascii_case_bytes(b, "localhost") || bytes_eq(b, "127.0.0.1") || bytes_eq(b, "::1") {
+        return true
+    }
+    has_suffix_ascii_case(b, ".localhost") && is_valid_hostname_bytes_ci(b)
+}
+
+/// Reports whether `origin` is a clean HTTP loopback origin (`http://localhost`,
+/// `http://*.localhost`, `http://127.0.0.1`, or `http://[::1]` with an optional
+/// valid port), with zero heap allocations.
+pub fn is_loopback_origin(origin: str) -> bool {
+    let b: [u8] = origin
+    let .Some((scheme, host, _port)) = parse_origin_view(b) else {
+        return false
+    }
+    scheme == .Http && is_loopback_parsed(host)
+}
+
+/// Reports whether `origin` matches `request_host` by canonical host and exact
+/// explicit port, with zero heap allocations.
+pub fn is_same_origin(origin: str, request_host: str) -> bool {
+    let ob: [u8] = origin
+    let .Some((_scheme, origin_host, origin_port)) = parse_origin_view(ob) else {
+        return false
+    }
+    let rb: [u8] = request_host
+    let .Some((req_host, req_port)) = parse_host_port_view(rb) else {
+        return false
+    }
+    origin_port == req_port && parsed_host_eq(origin_host, req_host)
+}
+
+// --- AllowedHosts ---
+
+pub fn AllowedHosts.empty() -> AllowedHosts {
+    AllowedHosts {
+        exact_hosts: Set.new<str>()
+        exact_ipv4: Set.new<Ipv4>()
+        exact_ipv6: Set.new<Ipv6>()
+        suffixes: Set.new<str>()
+        patterns: []
+    }
+}
+
+pub fn AllowedHosts.is_empty(a: AllowedHosts) -> bool {
+    a.exact_hosts.is_empty()
+        && a.exact_ipv4.is_empty()
+        && a.exact_ipv6.is_empty()
+        && a.suffixes.is_empty()
+}
+
+/// Returns a fresh defensive copy of the canonical configured patterns.
+pub fn AllowedHosts.patterns(a: AllowedHosts) -> Vec<str> {
+    [p.clone() for p in a.patterns]
+}
+
+/// Returns a deep copy of this `AllowedHosts` set for reuse across matchers.
+pub fn AllowedHosts.duplicate(a: AllowedHosts) -> AllowedHosts {
+    let exact_hosts = Set.with_capacity<str>(a.exact_hosts.len())
+    for h in a.exact_hosts.items_view() {
+        let _ = exact_hosts.insert(h.clone())
+    }
+    let exact_ipv4 = Set.with_capacity<Ipv4>(a.exact_ipv4.len())
+    for ip in a.exact_ipv4.items_view() {
+        let _ = exact_ipv4.insert(ip)
+    }
+    let exact_ipv6 = Set.with_capacity<Ipv6>(a.exact_ipv6.len())
+    for ip in a.exact_ipv6.items_view() {
+        let _ = exact_ipv6.insert(ip)
+    }
+    let suffixes = Set.with_capacity<str>(a.suffixes.len())
+    for s in a.suffixes.items_view() {
+        let _ = suffixes.insert(s.clone())
+    }
+    let patterns = [p.clone() for p in a.patterns]
+    AllowedHosts {
+        exact_hosts
+        exact_ipv4
+        exact_ipv6
+        suffixes
+        patterns
+    }
+}
+
+priv fn matches_hostname_in_allowed(a: AllowedHosts, raw: [u8]) -> bool {
+    if raw.len == 0u64 || raw.len > MAX_HOSTNAME_LEN {
+        return false
+    }
+    let buf: [u8; 253] = [0u8; 253]
+    for i in 0u64..raw.len {
+        buf[i] = ascii_lower_byte(raw[i])
+    }
+    let lower = buf[0u64..raw.len]
+    if a.exact_hosts.contains_bytes(lower) {
+        return true
+    }
+    if a.suffixes.is_empty() || !is_valid_hostname_bytes_ci(lower) {
+        return false
+    }
+    if a.suffixes.contains_bytes(lower) {
+        return true
+    }
+    for i in 0u64..lower.len {
+        if lower[i] == '.' && i + 1u64 < lower.len {
+            if a.suffixes.contains_bytes(lower[(i + 1u64)..lower.len]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn matches_parsed_in_allowed(a: AllowedHosts, host: ParsedHostView) -> bool {
+    if a.is_empty() {
+        return false
+    }
+    match host {
+        .Ipv4 { addr } => !addr.is_unspecified() && a.exact_ipv4.contains(addr)
+        .Ipv6 { addr } => !addr.is_unspecified() && a.exact_ipv6.contains(addr)
+        .Hostname { raw } => matches_hostname_in_allowed(a, raw)
+    }
+}
+
+/// Reports whether a bare host (without brackets or port) matches any configured
+/// exact entry or leading-dot domain suffix, with zero heap allocations.
+pub fn AllowedHosts.matches_host(a: AllowedHosts, bare_host: str) -> bool {
+    let b: [u8] = bare_host
+    if b.len == 0u64 || a.is_empty() || !is_visible_ascii_bytes(b) {
+        return false
+    }
+    if contains_byte(b, ':') {
+        let .Some(ip) = Ipv6.parse_canonical_bytes(b) else {
+            return false
+        }
+        if ip.is_unspecified() {
+            return false
+        }
+        return a.exact_ipv6.contains(ip)
+    }
+    if Ipv4.parse_bytes(b) is .Some(ip) {
+        if ip.is_unspecified() {
+            return false
+        }
+        return a.exact_ipv4.contains(ip)
+    }
+    matches_hostname_in_allowed(a, b)
+}
+
+priv enum ParsedEntry {
+    ExactHost { host: str }
+    ExactIpv4 { addr: Ipv4 }
+    ExactIpv6 { addr: Ipv6 }
+    Suffix { domain: str }
+}
+
+priv fn owned_entry_str(entry_bytes: [u8]) -> str fails { AllowedHostError } {
+    std.bytes.to_str(entry_bytes) catch {
+        _ => fail .WhitespaceOrControl { entry: "" }
+    }
+}
+
+priv fn parse_allowed_host_entry(entry_bytes: [u8]) -> ParsedEntry fails { AllowedHostError } {
+    if !is_visible_ascii_bytes(entry_bytes) {
+        fail .WhitespaceOrControl { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_scheme_sep(entry_bytes) {
+        fail .SchemeNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_byte(entry_bytes, '*') {
+        fail .WildcardNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_any_entry_forbidden(entry_bytes) {
+        fail .ForbiddenCharacters { entry: owned_entry_str(entry_bytes)? }
+    }
+
+    if contains_byte(entry_bytes, '[') || contains_byte(entry_bytes, ']') {
+        if contains_close_bracket_colon(entry_bytes) {
+            fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
+        }
+        if entry_bytes[0] != '[' || entry_bytes[entry_bytes.len - 1u64] != ']' {
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        let raw_ip = entry_bytes[1u64..(entry_bytes.len - 1u64)]
+        if contains_byte(raw_ip, '[') || contains_byte(raw_ip, ']') {
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        let .Some(ip) = Ipv6.parse_canonical_bytes(raw_ip) else {
+            fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        if ip.is_unspecified() {
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .ExactIpv6 { addr: ip }
+    }
+
+    if contains_byte(entry_bytes, ':') {
+        if Ipv6.parse_bytes_raw(entry_bytes) is .Some(ip) {
+            if ip.is_4_in_6() {
+                fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
+            }
+            if ip.is_unspecified() {
+                fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+            }
+            return .ExactIpv6 { addr: ip }
+        }
+        fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+
+    if entry_bytes[0] == '.' {
+        let domain_bytes = entry_bytes[1u64..entry_bytes.len]
+        if domain_bytes.len == 0u64 {
+            fail .EmptySuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        if domain_bytes[0] == '.'
+            || domain_bytes[domain_bytes.len - 1u64] == '.'
+            || contains_double_dot(domain_bytes)
+        {
+            fail .MalformedSuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        if !is_valid_hostname_bytes_ci(domain_bytes) {
+            fail .InvalidSuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .Suffix { domain: lowercase_ascii_owned(domain_bytes) }
+    }
+
+    if entry_bytes[entry_bytes.len - 1u64] == '.' || contains_double_dot(entry_bytes) {
+        fail .MalformedDots { entry: owned_entry_str(entry_bytes)? }
+    }
+
+    if Ipv4.parse_bytes(entry_bytes) is .Some(ip) {
+        if ip.is_unspecified() {
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .ExactIpv4 { addr: ip }
+    }
+
+    if !is_valid_hostname_bytes_ci(entry_bytes) {
+        fail .InvalidHost { entry: owned_entry_str(entry_bytes)? }
+    }
+    .ExactHost { host: lowercase_ascii_owned(entry_bytes) }
+}
+
+/// Splits, validates, normalizes, and deduplicates repeatable and comma-separated
+/// `--allowed-host` entries.
+pub fn parse_allowed_hosts(raw: [str]) -> AllowedHosts fails { AllowedHostError } {
+    if raw.len == 0u64 {
+        return AllowedHosts.empty()
+    }
+
+    let exact_hosts = Set.new<str>()
+    let exact_ipv4 = Set.new<Ipv4>()
+    let exact_ipv6 = Set.new<Ipv6>()
+    let suffixes = Set.new<str>()
+    let patterns: Vec<str> = []
+
+    for idx in 0u64..raw.len {
+        let item = raw[idx]
+        let item_bytes: [u8] = item
+        if has_forbidden_control_or_non_ascii_bytes(item_bytes) {
+            fail .ForbiddenControlOrNonAscii { raw: item.clone() }
+        }
+
+        let part_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= item_bytes.len {
+            if i == item_bytes.len || item_bytes[i] == ',' {
+                let entry = trim_space_tab_bytes(item_bytes[part_start..i])
+                if entry.len == 0u64 {
+                    fail .EmptyEntry { raw: item.clone() }
+                }
+                match parse_allowed_host_entry(entry)? {
+                    .ExactHost { host } => {
+                        if !exact_hosts.contains(host) {
+                            patterns.push(host.clone())
+                            let _ = exact_hosts.insert(move host)
+                        }
+                    }
+                    .ExactIpv4 { addr } => {
+                        if !exact_ipv4.contains(addr) {
+                            patterns.push(addr.to_canonical_str())
+                            let _ = exact_ipv4.insert(addr)
+                        }
+                    }
+                    .ExactIpv6 { addr } => {
+                        if !exact_ipv6.contains(addr) {
+                            patterns.push(addr.to_canonical_str())
+                            let _ = exact_ipv6.insert(addr)
+                        }
+                    }
+                    .Suffix { domain } => {
+                        if !suffixes.contains(domain) {
+                            patterns.push(".${domain}")
+                            let _ = suffixes.insert(move domain)
+                        }
+                    }
+                }
+                part_start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    AllowedHosts {
+        exact_hosts
+        exact_ipv4
+        exact_ipv6
+        suffixes
+        patterns
+    }
+}
+
+pub fn AllowedHosts.parse(raw: [str]) -> AllowedHosts fails { AllowedHostError } {
+    parse_allowed_hosts(raw)?
+}
+
+// --- Bind target parsing & HostMatcher ---
+
+priv fn parse_bind_target(bind_addr: str) -> BindTarget {
+    let b: [u8] = bind_addr
+    if b.len == 0u64 {
+        return .LoopbackFallback
+    }
+    let .Some((bind_host, bind_port)) = split_host_port_bytes(b) else {
+        return .LoopbackFallback
+    }
+    if !bytes_eq(bind_port, "0") && parse_valid_port_bytes(bind_port) is .None {
+        return .LoopbackFallback
+    }
+    let bracketed = b[0] == '['
+    if !bracketed && bind_host.len == 0u64 {
+        return .WildcardAnyIp
+    }
+    if bracketed {
+        let .Some(ip) = Ipv6.parse_canonical_bytes(bind_host) else {
+            return .LoopbackFallback
+        }
+        if ip.is_unspecified() {
+            return .WildcardAnyIp
+        }
+        return .ExplicitIpv6 { addr: ip }
+    }
+    if Ipv4.parse_bytes(bind_host) is .Some(ip) {
+        if ip.is_unspecified() {
+            return .WildcardAnyIp
+        }
+        return .ExplicitIpv4 { addr: ip }
+    }
+    if is_valid_host_header_hostname(bind_host) {
+        return .ExplicitHostname { host: lowercase_ascii_owned(bind_host) }
+    }
+    .LoopbackFallback
+}
+
+/// Extracts a canonical non-wildcard bind host from `bind_addr` (`host:port`),
+/// returning `.None` for wildcard binds (`0.0.0.0`, `::`, `:port`) or malformed
+/// bind addresses.
+pub fn parse_explicit_bind_host(bind_addr: str) -> Option<str> {
+    match parse_bind_target(bind_addr) {
+        .LoopbackFallback => .None
+        .WildcardAnyIp => .None
+        .ExplicitIpv4 { addr } => .Some(addr.to_canonical_str())
+        .ExplicitIpv6 { addr } => .Some(addr.to_canonical_str())
+        .ExplicitHostname { host } => .Some(move host)
+    }
+}
+
+/// Returns an uninitialized `HostMatcher` that fails closed on every check.
+pub fn HostMatcher.uninitialized() -> HostMatcher {
+    HostMatcher {
+        state: .Uninitialized
+        allowed: AllowedHosts.empty()
+    }
+}
+
+/// Pre-parses the immutable bind target and allowed-host policy once for the
+/// lifetime of an HTTP server.
+pub fn HostMatcher.new(bind_addr: str, move allowed: AllowedHosts) -> HostMatcher {
+    HostMatcher {
+        state: .Active { bind: parse_bind_target(bind_addr) }
+        allowed: move allowed
+    }
+}
+
+pub fn HostMatcher.is_initialized(m: HostMatcher) -> bool {
+    m.state is .Active { .. }
+}
+
+pub fn HostMatcher.bind_classification(m: HostMatcher) -> BindClassification {
+    match m.state {
+        .Uninitialized => .Uninitialized
+        .Active { bind } => match bind {
+            .LoopbackFallback => .LoopbackFallback
+            .WildcardAnyIp => .WildcardAnyIp
+            .ExplicitIpv4 { addr } => .ExplicitIpv4 { addr }
+            .ExplicitIpv6 { addr } => .ExplicitIpv6 { addr }
+            .ExplicitHostname { .. } => .ExplicitHostname
+        }
+    }
+}
+
+/// Reports whether `raw_host` is permitted for this server's bind policy and
+/// configured `AllowedHosts`, with zero heap allocations.
+pub fn HostMatcher.matches_host(m: HostMatcher, raw_host: str) -> bool {
+    let .Active { bind } = m.state else {
+        return false
+    }
+    let rb: [u8] = raw_host
+    let .Some((host, _port)) = parse_host_port_view(rb) else {
+        return false
+    }
+    if is_loopback_parsed(host) {
+        return true
+    }
+    let bind_matched = match bind {
+        .LoopbackFallback => false
+        .WildcardAnyIp => host is .Ipv4 { .. } || host is .Ipv6 { .. }
+        .ExplicitIpv4 { addr } => host is .Ipv4 { addr: h } && h == addr
+        .ExplicitIpv6 { addr } => host is .Ipv6 { addr: h } && h == addr
+        .ExplicitHostname { host: bind_host } => {
+            let bh: [u8] = bind_host
+            host is .Hostname { raw } && eq_ascii_case_bytes(raw, bh)
+        }
+    }
+    if bind_matched {
+        return true
+    }
+    matches_parsed_in_allowed(m.allowed, host)
+}
+
+/// Reports whether `origin` is permitted to receive CORS response headers
+/// (HTTP loopback origins including RFC 6761 `*.localhost`, plus HTTP or HTTPS
+/// origins matching an explicitly configured `AllowedHosts` entry — never
+/// arbitrary wildcard-bind IPs), with zero heap allocations.
+pub fn HostMatcher.allow_cors_origin(m: HostMatcher, origin: str) -> bool {
+    if m.state is .Uninitialized {
+        return false
+    }
+    let ob: [u8] = origin
+    let .Some((scheme, host, _port)) = parse_origin_view(ob) else {
+        return false
+    }
+    if scheme == .Http && is_loopback_parsed(host) {
+        return true
+    }
+    matches_parsed_in_allowed(m.allowed, host)
+}
+
+/// Evaluates cross-origin request policy matching Go `HostMatcher.AllowOrigin`,
+/// with zero heap allocations:
+/// - If `origin` is non-empty, permits `allow_cors_origin(origin)` or `is_same_origin(origin, request_host)`.
+/// - Otherwise rejects trimmed case-folded `sec_fetch_site == "cross-site"` (including `U+017F` `ſ`).
+pub fn HostMatcher.allow_origin(
+    m: HostMatcher
+    origin: str
+    sec_fetch_site: str
+    request_host: str
+) -> bool {
+    if m.state is .Uninitialized {
+        return false
+    }
+    let ob: [u8] = origin
+    if ob.len > 0u64 {
+        if m.allow_cors_origin(origin) {
+            return true
+        }
+        return is_same_origin(origin, request_host)
+    }
+    let sfs: [u8] = sec_fetch_site
+    let trimmed = trim_unicode_space_bytes(sfs)
+    !eq_fold_cross_site_bytes(trimmed)
+}

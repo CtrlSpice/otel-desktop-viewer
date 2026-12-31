@@ -1,0 +1,526 @@
+namespace shell_state
+
+/// Top-level viewer routes in deterministic navigation order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Route {
+    Home
+    Traces
+    Metrics
+    Logs
+    Evals
+}
+
+pub fn Route.index(r: Route) -> u64 {
+    match r {
+        .Home => 0u64
+        .Traces => 1u64
+        .Metrics => 2u64
+        .Logs => 3u64
+        .Evals => 4u64
+    }
+}
+
+pub fn Route.all() -> [Route; 5] {
+    [.Home, .Traces, .Metrics, .Logs, .Evals]
+}
+
+pub fn Route.label(r: Route) -> str {
+    match r {
+        .Home => "Home"
+        .Traces => "Traces"
+        .Metrics => "Metrics"
+        .Logs => "Logs"
+        .Evals => "Evals"
+    }
+}
+
+pub fn Route.signal_kind(r: Route) -> Option<ingest.SignalKind> {
+    match r {
+        .Traces => .Some(.Traces)
+        .Logs => .Some(.Logs)
+        .Metrics => .Some(.Metrics)
+        .Home | .Evals => .None
+    }
+}
+
+/// Supported lookback duration presets matching the viewer controls.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DurationPreset {
+    M5
+    M15
+    M30
+    H1
+    H6
+    H24
+    D7
+}
+
+pub fn DurationPreset.duration_ns(p: DurationPreset) -> i64 {
+    match p {
+        .M5 => 300_000_000_000i64
+        .M15 => 900_000_000_000i64
+        .M30 => 1_800_000_000_000i64
+        .H1 => 3_600_000_000_000i64
+        .H6 => 21_600_000_000_000i64
+        .H24 => 86_400_000_000_000i64
+        .D7 => 604_800_000_000_000i64
+    }
+}
+
+pub fn DurationPreset.short_label(p: DurationPreset) -> str {
+    match p {
+        .M5 => "5m"
+        .M15 => "15m"
+        .M30 => "30m"
+        .H1 => "1h"
+        .H6 => "6h"
+        .H24 => "24h"
+        .D7 => "7d"
+    }
+}
+
+pub fn DurationPreset.label(p: DurationPreset) -> str {
+    match p {
+        .M5 => "5 min"
+        .M15 => "15 min"
+        .M30 => "30 min"
+        .H1 => "1 hr"
+        .H6 => "6 hr"
+        .H24 => "24 hr"
+        .D7 => "7 days"
+    }
+}
+
+/// Raised when attempting to construct a `FrozenRange` with `start_ns > end_ns`.
+@derive(Copy, Eq, Show)
+pub struct InvalidTimeRange {
+    pub start_ns: i64
+    pub end_ns: i64
+}
+
+/// Opaque ordered nanosecond interval guaranteeing `start_ns <= end_ns`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FrozenRange {
+    priv start_ns: i64
+    priv end_ns: i64
+}
+
+pub fn FrozenRange.new(start_ns: i64, end_ns: i64) -> FrozenRange fails { InvalidTimeRange } {
+    if start_ns > end_ns {
+        fail InvalidTimeRange { start_ns, end_ns }
+    }
+    FrozenRange { start_ns, end_ns }
+}
+
+pub fn FrozenRange.start_ns(r: FrozenRange) -> i64 {
+    r.start_ns
+}
+
+pub fn FrozenRange.end_ns(r: FrozenRange) -> i64 {
+    r.end_ns
+}
+
+/// Exact non-negative range width without signed overflow across negative-to-positive bounds.
+pub fn FrozenRange.span_ns(r: FrozenRange) -> u64 {
+    if r.start_ns >= 0i64 || r.end_ns < 0i64 {
+        (r.end_ns - r.start_ns).to_u64()
+    } else {
+        // start_ns < 0 <= end_ns: shift start_ns by +1 before negating so i64.MIN never overflows.
+        let neg_part: u64 = (-(r.start_ns + 1i64)).to_u64() + 1u64
+        neg_part + r.end_ns.to_u64()
+    }
+}
+
+priv fn clamped_back_range(anchor_ns: i64, dur_ns: i64) -> FrozenRange {
+    let end_ns = if anchor_ns < 0i64 { 0i64 } else { anchor_ns }
+    let start_ns = if dur_ns <= 0i64 {
+        end_ns
+    } else if end_ns > dur_ns {
+        end_ns - dur_ns
+    } else {
+        0i64
+    }
+    FrozenRange { start_ns, end_ns }
+}
+
+/// Active viewer time window.
+///
+/// Only `All` and `Relative` carry a `live` flag, making live `Latest` and live `Frozen`
+/// states unrepresentable at compile time.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeWindow {
+    All { live: bool }
+    Relative { preset: DurationPreset, live: bool }
+    Latest { preset: DurationPreset }
+    Frozen { range: FrozenRange }
+}
+
+pub fn TimeWindow.all(live: bool) -> TimeWindow {
+    .All { live }
+}
+
+pub fn TimeWindow.relative(preset: DurationPreset, live: bool) -> TimeWindow {
+    .Relative { preset, live }
+}
+
+pub fn TimeWindow.latest(preset: DurationPreset) -> TimeWindow {
+    .Latest { preset }
+}
+
+pub fn TimeWindow.frozen(start_ns: i64, end_ns: i64) -> TimeWindow fails { InvalidTimeRange } {
+    .Frozen { range: FrozenRange.new(start_ns, end_ns)? }
+}
+
+pub fn TimeWindow.is_live(w: TimeWindow) -> bool {
+    match w {
+        .All { live } | .Relative { live, .. } => live
+        .Latest { .. } | .Frozen { .. } => false
+    }
+}
+
+/// Pure transition for toggling live tailing on `w`, promoting `Latest` and `Frozen`
+/// back to a live `Relative` window (preserving `Latest`'s preset or falling back to `last_preset`).
+pub fn TimeWindow.with_live(
+    w: TimeWindow
+    enabled: bool
+    last_preset: DurationPreset
+) -> TimeWindow {
+    if enabled {
+        match w {
+            .All { .. } => .All { live: true }
+            .Relative { preset, .. } | .Latest { preset } => .Relative { preset, live: true }
+            .Frozen { .. } => .Relative { preset: last_preset, live: true }
+        }
+    } else {
+        match w {
+            .All { .. } => .All { live: false }
+            .Relative { preset, .. } => .Relative { preset, live: false }
+            .Latest { preset } => .Latest { preset }
+            .Frozen { range } => .Frozen { range }
+        }
+    }
+}
+
+/// Resolves `w` to concrete clamped nanosecond bounds anchored at `now_ns` or `latest_data_ns`.
+pub fn TimeWindow.resolve_bounds_ns(
+    w: TimeWindow
+    now_ns: i64
+    latest_data_ns: Option<i64>
+) -> Option<FrozenRange> {
+    match w {
+        .All { .. } => .None
+        .Relative { preset, .. } => .Some(clamped_back_range(now_ns, preset.duration_ns()))
+        .Latest { preset } => {
+            let anchor = latest_data_ns.unwrap_or(now_ns)
+            .Some(clamped_back_range(anchor, preset.duration_ns()))
+        }
+        .Frozen { range } => .Some(range)
+    }
+}
+
+/// Per-route query editor state distinguishing draft input from the last valid applied query.
+@derive(Eq, Show)
+pub struct QuerySlot {
+    pub draft: str
+    pub draft_parsed: query_ast.ParseResult
+    pub applied: str
+    pub applied_parsed: query_ast.ParseResult
+}
+
+pub fn QuerySlot.empty() -> QuerySlot {
+    QuerySlot {
+        draft: ""
+        draft_parsed: query_ast.ParseResult { expr: .None, limit: .None, diagnostics: [] }
+        applied: ""
+        applied_parsed: query_ast.ParseResult { expr: .None, limit: .None, diagnostics: [] }
+    }
+}
+
+pub fn QuerySlot.has_errors(q: QuerySlot) -> bool {
+    !q.draft_parsed.is_ok()
+}
+
+pub fn QuerySlot.is_dirty(q: QuerySlot) -> bool {
+    q.draft != q.applied
+}
+
+priv struct RouteQueries {
+    home: QuerySlot
+    traces: QuerySlot
+    metrics: QuerySlot
+    logs: QuerySlot
+    evals: QuerySlot
+}
+
+priv fn RouteQueries.empty() -> RouteQueries {
+    RouteQueries {
+        home: QuerySlot.empty()
+        traces: QuerySlot.empty()
+        metrics: QuerySlot.empty()
+        logs: QuerySlot.empty()
+        evals: QuerySlot.empty()
+    }
+}
+
+priv fn RouteQueries.get_view(q: RouteQueries, route: Route) -> view QuerySlot {
+    match route {
+        .Home => q.home
+        .Traces => q.traces
+        .Metrics => q.metrics
+        .Logs => q.logs
+        .Evals => q.evals
+    }
+}
+
+priv enum QueryOp {
+    SetDraft { text: str, parsed: query_ast.ParseResult }
+    CommitDraft
+    Clear
+}
+
+priv fn QuerySlot.apply(mut slot: QuerySlot, move op: QueryOp) {
+    match move op {
+        .SetDraft { text, parsed } => {
+            slot.draft = move text
+            slot.draft_parsed = move parsed
+        }
+        .CommitDraft => {
+            slot.applied = slot.draft.clone()
+            slot.applied_parsed = slot.draft_parsed.clone()
+        }
+        .Clear => slot = QuerySlot.empty()
+    }
+}
+
+priv fn RouteQueries.apply(mut q: RouteQueries, route: Route, move op: QueryOp) {
+    match route {
+        .Home => q.home.apply(move op)
+        .Traces => q.traces.apply(move op)
+        .Metrics => q.metrics.apply(move op)
+        .Logs => q.logs.apply(move op)
+        .Evals => q.evals.apply(move op)
+    }
+}
+
+priv fn RouteQueries.set_draft(
+    mut q: RouteQueries
+    route: Route
+    move text: str
+    move parsed: query_ast.ParseResult
+) {
+    q.apply(route, .SetDraft { text: move text, parsed: move parsed })
+}
+
+priv fn RouteQueries.commit_draft(mut q: RouteQueries, route: Route) {
+    q.apply(route, .CommitDraft)
+}
+
+priv fn RouteQueries.clear(mut q: RouteQueries, route: Route) {
+    q.apply(route, .Clear)
+}
+
+/// Pure shell navigation, query, time-window, and epoch-fenced refresh coordinator.
+pub struct ShellState {
+    priv route: Route
+    priv window: TimeWindow
+    priv last_preset: DurationPreset
+    priv queries: RouteQueries
+    priv reads: read_state.RefreshGroup<Route>
+    priv query_budget: query_ast.QueryBudget
+    priv live_tick_seq: u64
+}
+
+/// Messages driving `ShellState` transitions through pure `step`.
+@derive(Eq, Show)
+pub enum ShellMsg {
+    Navigate { route: Route }
+    EditQuery { text: str }
+    SubmitQuery
+    ClearQuery
+    SetTimeWindow { window: TimeWindow }
+    SetLive { enabled: bool }
+    LiveTick
+    RefreshActive
+    FetchFinished { route: Route, req_id: read_state.ReqId, epoch: ingest.SessionEpoch }
+    SessionEpochChanged { next_epoch: ingest.SessionEpoch }
+}
+
+/// Effect commands emitted by `step` for the host runtime to execute.
+@derive(Eq, Show)
+pub enum ShellCmd {
+    FetchRoute {
+        route: Route
+        req_id: read_state.ReqId
+        epoch: ingest.SessionEpoch
+        window: TimeWindow
+        query_raw: str
+    }
+    CancelRoute { route: Route, req_id: read_state.ReqId }
+    ClearSelections { route: Route }
+    ClearAllSelections
+}
+
+priv fn begin_route_fetch(mut state: ShellState, route: Route, mut cmds: Vec<ShellCmd>) {
+    let (req_id, superseded) = state.reads.begin(route)
+    if superseded is .Some(old_req) {
+        cmds.push(.CancelRoute { route, req_id: old_req })
+    }
+    let query_raw = state.queries.get_view(route).applied.clone()
+    cmds.push(.FetchRoute {
+        route
+        req_id
+        epoch: state.reads.epoch()
+        window: state.window
+        query_raw
+    })
+}
+
+pub fn ShellState.new(epoch: ingest.SessionEpoch) -> ShellState {
+    ShellState.with_budget(epoch, query_ast.QueryBudget.default())
+}
+
+pub fn ShellState.with_budget(epoch: ingest.SessionEpoch, budget: query_ast.QueryBudget) -> ShellState {
+    ShellState {
+        route: .Home
+        window: .Relative { preset: .H1, live: true }
+        last_preset: .H1
+        queries: RouteQueries.empty()
+        reads: read_state.RefreshGroup.new<Route>(epoch)
+        query_budget: budget
+        live_tick_seq: 0u64
+    }
+}
+
+pub fn ShellState.init(epoch: ingest.SessionEpoch, mut cmds: Vec<ShellCmd>) -> ShellState {
+    let state = ShellState.new(epoch)
+    begin_route_fetch(mut state, state.route, mut cmds)
+    state
+}
+
+pub fn ShellState.route(s: ShellState) -> Route {
+    s.route
+}
+
+pub fn ShellState.window(s: ShellState) -> TimeWindow {
+    s.window
+}
+
+pub fn ShellState.is_live(s: ShellState) -> bool {
+    s.window.is_live()
+}
+
+pub fn ShellState.last_preset(s: ShellState) -> DurationPreset {
+    s.last_preset
+}
+
+pub fn ShellState.epoch(s: ShellState) -> ingest.SessionEpoch {
+    s.reads.epoch()
+}
+
+pub fn ShellState.live_tick_seq(s: ShellState) -> u64 {
+    s.live_tick_seq
+}
+
+pub fn ShellState.query(s: ShellState, route: Route) -> view QuerySlot {
+    s.queries.get_view(route)
+}
+
+pub fn ShellState.active_query(s: ShellState) -> view QuerySlot {
+    s.queries.get_view(s.route)
+}
+
+pub fn ShellState.active_req(s: ShellState, route: Route) -> Option<read_state.ReqId> {
+    s.reads.active_req(route)
+}
+
+pub fn ShellState.in_flight_count(s: ShellState) -> u64 {
+    s.reads.in_flight_count()
+}
+
+pub fn ShellState.is_current_reply(
+    s: ShellState
+    route: Route
+    req_id: read_state.ReqId
+    epoch: ingest.SessionEpoch
+) -> bool {
+    s.reads.is_current(route, req_id, epoch)
+}
+
+/// Pure MVU transition function advancing `state` and appending host commands into `cmds`.
+pub fn step(mut state: ShellState, move msg: ShellMsg, mut cmds: Vec<ShellCmd>) {
+    match move msg {
+        .Navigate { route } => {
+            if route == state.route {
+                return
+            }
+            let old_route = state.route
+            if state.reads.cancel(old_route) is .Some(old_req) {
+                cmds.push(.CancelRoute { route: old_route, req_id: old_req })
+            }
+            cmds.push(.ClearSelections { route: old_route })
+            state.route = route
+            begin_route_fetch(mut state, route, mut cmds)
+        }
+        .EditQuery { text } => {
+            let parsed = query_ast.parse_with_budget(text, state.query_budget)
+            state.queries.set_draft(state.route, move text, move parsed)
+        }
+        .SubmitQuery => {
+            if !state.queries.get_view(state.route).draft_parsed.is_ok() {
+                return
+            }
+            state.queries.commit_draft(state.route)
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+        .ClearQuery => {
+            state.queries.clear(state.route)
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+        .SetTimeWindow { window } => {
+            match window {
+                .Relative { preset, .. } | .Latest { preset } => state.last_preset = preset
+                .All { .. } | .Frozen { .. } => {}
+            }
+            if window == state.window {
+                return
+            }
+            state.window = window
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+        .SetLive { enabled } => {
+            let next = state.window.with_live(enabled, state.last_preset)
+            if enabled && next != state.window {
+                state.window = next
+                begin_route_fetch(mut state, state.route, mut cmds)
+            } else {
+                state.window = next
+            }
+        }
+        .LiveTick => {
+            if !state.window.is_live() || state.reads.active_req(state.route).is_some() {
+                return
+            }
+            state.live_tick_seq += 1u64
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+        .RefreshActive => {
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+        .FetchFinished { route, req_id, epoch } => {
+            let _ = state.reads.complete(route, req_id, epoch)
+        }
+        .SessionEpochChanged { next_epoch } => {
+            // `ingest.SessionEpoch` is strictly monotonic without `u64::MAX` wraparound during a viewer lifetime,
+            // so `next_epoch.id() <= state.reads.epoch().id()` is rejected as stale or regressive.
+            if next_epoch.id() <= state.reads.epoch().id() {
+                return
+            }
+            let cancelled = state.reads.on_epoch_change(next_epoch)
+            for (r, old_req) in cancelled {
+                cmds.push(.CancelRoute { route: r, req_id: old_req })
+            }
+            cmds.push(.ClearAllSelections)
+            begin_route_fetch(mut state, state.route, mut cmds)
+        }
+    }
+}

@@ -1,0 +1,147 @@
+namespace otel_blood_ingest
+
+priv const HOSTGUARD_EVAL_MAX_INPUT_BYTES: u64 = 16_777_216u64
+
+priv fn node_str(obj: std.json.DocNode, key: str) -> str {
+    let .Some(field) = obj.get(key) else {
+        return ""
+    }
+    field.as_str() ?? ""
+}
+
+priv fn node_str_list(obj: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = obj.get(key) else {
+        return out
+    }
+    if !arr.is_array() {
+        return out
+    }
+    let len = arr.len()
+    for i in 0u64..len {
+        if arr.at(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn write_hostguard_case_result(mut w: std.json.Writer, item: std.json.DocNode) {
+    let bind_addr = node_str(item, "bindAddr")
+    let allowed_raw = node_str_list(item, "allowedRaw")
+    let raw_host = node_str(item, "rawHost")
+    let bare_host = node_str(item, "bareHost")
+    let origin = node_str(item, "origin")
+    let sec_fetch_site = node_str(item, "secFetchSite")
+    let port = node_str(item, "port")
+
+    let (parse_allowed_ok, allowed) = match try hostguard.parse_allowed_hosts(allowed_raw.view_of()) {
+        .Ok(ah) => (true, move ah)
+        .Err(_) => (false, hostguard.AllowedHosts.empty())
+    }
+    let allowed_is_empty = allowed.is_empty()
+    let allowed_patterns = allowed.patterns()
+    let allowed_matches_host = allowed.matches_host(bare_host)
+
+    let (parse_hp_ok, parsed_host, parsed_port) = match hostguard.parse_host_port(raw_host) {
+        .Some(hp) => (true, hp.canonical_host(), hp.port_str())
+        .None => (false, "", "")
+    }
+
+    let (parse_origin_ok, origin_scheme, origin_host, origin_port) = match hostguard.parse_origin(origin) {
+        .Some(o) => (true, o.scheme.as_str(), o.canonical_host(), o.port_str())
+        .None => (false, "", "", "")
+    }
+
+    let (explicit_bind_ok, explicit_bind_host) = match hostguard.parse_explicit_bind_host(bind_addr) {
+        .Some(h) => (true, h)
+        .None => (false, "")
+    }
+
+    let valid_port = hostguard.is_valid_port(port)
+    let loopback_host = hostguard.is_loopback_host(bare_host)
+    let loopback_origin = hostguard.is_loopback_origin(origin)
+    let same_origin = hostguard.is_same_origin(origin, raw_host)
+
+    let matcher = hostguard.HostMatcher.new(bind_addr, move allowed)
+    let allow_host = matcher.matches_host(raw_host)
+    let allow_cors_origin = matcher.allow_cors_origin(origin)
+    let allow_origin = matcher.allow_origin(origin, sec_fetch_site, raw_host)
+
+    let zero = hostguard.HostMatcher.uninitialized()
+    let zero_allow_host = zero.matches_host(raw_host)
+    let zero_allow_cors_origin = zero.allow_cors_origin(origin)
+    let zero_allow_origin = zero.allow_origin(origin, sec_fetch_site, raw_host)
+
+    w.object { mut w =>
+        w.field_bool("parseAllowedOk", parse_allowed_ok)
+        w.field_bool("allowedIsEmpty", allowed_is_empty)
+        w.field_array("allowedPatterns") { mut w =>
+            for p in allowed_patterns {
+                w.str(p)
+            }
+        }
+        w.field_bool("allowedMatchesHost", allowed_matches_host)
+        w.field_bool("parseHostPortOk", parse_hp_ok)
+        w.field_str("parsedHost", parsed_host)
+        w.field_str("parsedPort", parsed_port)
+        w.field_bool("parseOriginOk", parse_origin_ok)
+        w.field_str("originScheme", origin_scheme)
+        w.field_str("originHost", origin_host)
+        w.field_str("originPort", origin_port)
+        w.field_bool("explicitBindOk", explicit_bind_ok)
+        w.field_str("explicitBindHost", explicit_bind_host)
+        w.field_bool("isValidPort", valid_port)
+        w.field_bool("isLoopbackHost", loopback_host)
+        w.field_bool("isLoopbackOrigin", loopback_origin)
+        w.field_bool("isSameOrigin", same_origin)
+        w.field_bool("allowHost", allow_host)
+        w.field_bool("allowCorsOrigin", allow_cors_origin)
+        w.field_bool("allowOrigin", allow_origin)
+        w.field_bool("zeroAllowHost", zero_allow_host)
+        w.field_bool("zeroAllowCorsOrigin", zero_allow_cors_origin)
+        w.field_bool("zeroAllowOrigin", zero_allow_origin)
+    }
+}
+
+/// Pure batch differential-oracle evaluator for `pkg/hostguard`: reads a JSON array
+/// of host/origin test cases from stdin and emits a JSON array of results to stdout.
+priv fn run_hostguard_eval_subcommand() -> u8 needs { std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(HOSTGUARD_EVAL_MAX_INPUT_BYTES) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to read stdin: ${e}")
+            return 1u8
+        }
+    }
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: invalid JSON input: ${e}")
+            return 1u8
+        }
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        std.sys.Stdio.eprintln("error: expected top-level JSON array")
+        return 1u8
+    }
+
+    let w = std.json.Writer.new()
+    w.array { mut w =>
+        let len = root.len()
+        for i in 0u64..len {
+            if root.at(i) is .Some(item) {
+                write_hostguard_case_result(mut w, item)
+            }
+        }
+    }
+    let out = w.finish()
+    std.sys.Stdio.write_out("${out}\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+            return 1u8
+        }
+    }
+    0u8
+}

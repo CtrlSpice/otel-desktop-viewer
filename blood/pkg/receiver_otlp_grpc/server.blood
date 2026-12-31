@@ -1,0 +1,1983 @@
+namespace receiver_otlp_grpc
+
+/// Runtime configuration for the non-blocking HTTP/2 OTLP/gRPC receiver.
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub max_compressed_bytes: u64 = DEFAULT_MAX_COMPRESSED_BYTES
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+    pub max_conn_buffered_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+    pub max_total_buffered_rx_bytes: u64 = 134_217_728
+    pub max_queued_work_bytes: u64 = 134_217_728
+    pub max_concurrent_streams: u32 = 128
+    pub worker_count: u64 = 16
+    pub max_conns: u64 = 1_024
+    pub idle_ms: u64 = 30_000
+    pub read_progress_ms: u64 = 5_000
+    pub read_body_ms: u64 = 30_000
+    pub write_ms: u64 = 15_000
+    pub drain_ms: u64 = 500
+    pub profile: bool = false
+    pub budget: redaction.IngestBudget = redaction.IngestBudget.default()
+}
+
+priv const LISTENER_TOKEN: u64 = 0
+priv const REACTOR_TICK_NS: u64 = 25_000_000
+priv const ACCEPT_BUDGET: u64 = 128
+priv const READ_CHUNK_BYTES: u64 = 65_536
+priv const READ_MAX_CHUNKS_PER_TURN: u64 = 16
+priv const MAX_EVENTS_PER_TURN: u64 = 256
+priv const IDLE_SCRATCH_CAP: u64 = 65_536
+priv const COMPACT_THRESHOLD: u64 = 65_536
+priv const MAX_TX_BUFFERED_BYTES: u64 = 16_777_216
+priv const MIN_WORKERS: u64 = 1
+priv const MAX_WORKERS: u64 = 32
+priv const H2_FRAME_HEADER_LEN: u64 = 9
+priv const H2_MAX_HEADER_LIST_BYTES: u64 = 16_384
+priv const H2_MAX_HEADER_FIELDS: u64 = 64
+priv const H2_MAX_CONTINUATIONS: u32 = 16
+priv const H2_MAX_IDLE_FRAMES: u64 = 512
+priv const H2_MAX_RESETS: u64 = 128
+priv const H2_MAX_STREAMS_CEILING: u32 = 1_024
+
+priv fn clamp_worker_count(requested: u64) -> u64 {
+    if requested < MIN_WORKERS {
+        MIN_WORKERS
+    } else if requested > MAX_WORKERS {
+        MAX_WORKERS
+    } else {
+        requested
+    }
+}
+
+priv fn effective_worker_count(requested: u64) -> u64 needs { std.tasks.Tasks } {
+    let clamped = clamp_worker_count(requested)
+    let pool_max = http.WorkerPool.max_workers()
+    if pool_max < MIN_WORKERS {
+        MIN_WORKERS
+    } else if clamped > pool_max {
+        pool_max
+    } else {
+        clamped
+    }
+}
+
+priv fn effective_max_streams(requested: u32) -> u32 {
+    if requested == 0 {
+        1
+    } else if requested > H2_MAX_STREAMS_CEILING {
+        H2_MAX_STREAMS_CEILING
+    } else {
+        requested
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn effective_conn_buf_cap(config: ServerConfig) -> u64 {
+    // Leave 9 bytes of HTTP/2 frame-header headroom above a max-size gRPC message so a
+    // trailing empty `DATA(END_STREAM)` frame can still be read on a single-stream connection.
+    let min_single = saturating_add_u64(
+        saturating_add_u64(config.max_compressed_bytes, GRPC_FRAME_HEADER_LEN),
+        H2_FRAME_HEADER_LEN,
+    )
+    if config.max_conn_buffered_bytes < min_single {
+        min_single
+    } else {
+        config.max_conn_buffered_bytes
+    }
+}
+
+priv fn effective_total_rx_cap(config: ServerConfig, conn_buf_cap: u64) -> u64 {
+    if config.max_total_buffered_rx_bytes < conn_buf_cap {
+        conn_buf_cap
+    } else {
+        config.max_total_buffered_rx_bytes
+    }
+}
+
+priv fn effective_queued_work_cap(config: ServerConfig) -> u64 {
+    let min_single = saturating_add_u64(config.max_compressed_bytes, GRPC_FRAME_HEADER_LEN)
+    if config.max_queued_work_bytes < min_single {
+        min_single
+    } else {
+        config.max_queued_work_bytes
+    }
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
+}
+
+priv fn slot_token(slot: u64, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: (gen.to_u64() << 32) | (slot & 0xffff_ffff) }
+}
+
+priv fn slot_of_token(raw: u64) -> u64 {
+    raw & 0xffff_ffff
+}
+
+priv fn gen_of_token(raw: u64) -> u32 {
+    ((raw >> 32) & 0x7fff_ffff).to_u32()
+}
+
+priv fn next_gen(cur: u32) -> u32 {
+    if cur >= 0x7fff_fffe || cur == 0 { 1 } else { cur + 1 }
+}
+
+priv fn signal_name(kind: ingest.SignalKind) -> str {
+    match kind {
+        .Traces => "traces"
+        .Logs => "logs"
+        .Metrics => "metrics"
+    }
+}
+
+priv fn build_h2_config(config: ServerConfig) -> http.H2Config {
+    let max_streams = effective_max_streams(config.max_concurrent_streams)
+    http.H2Config {
+        max_streams: max_streams
+        max_body: saturating_add_u64(config.max_compressed_bytes, GRPC_FRAME_HEADER_LEN)
+        max_send_body: http.H2_STREAM_WINDOW.to_u64()
+        max_buffered: effective_conn_buf_cap(config)
+        max_send_buffered: http.H2_CONNECTION_WINDOW.to_u64()
+        max_header_list: H2_MAX_HEADER_LIST_BYTES
+        max_header_fields: H2_MAX_HEADER_FIELDS
+        max_continuations: H2_MAX_CONTINUATIONS
+        max_idle_frames: H2_MAX_IDLE_FRAMES
+        max_resets: H2_MAX_RESETS
+        mode: http.H2Mode.Streaming
+        initial_stream_window: http.H2_STREAM_WINDOW
+        connection_window: http.H2_CONNECTION_WINDOW
+    }
+}
+
+// ============================================================================
+// Global Queued+In-Flight Byte Budget Helpers
+// ============================================================================
+
+priv fn try_reserve_work_bytes(
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    amount: u64,
+    cap: u64,
+) -> bool {
+    if amount == 0 {
+        return true
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, bool>(queued_bytes, |a: std.sync.Atomic<u64>| -> bool {
+        let cur = a.load(std.sync.Ordering.Acquire)
+        loop {
+            if amount > cap || cur > cap - amount {
+                return false
+            }
+            let (seen, won) = a.compare_exchange(
+                cur,
+                cur + amount,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if won {
+                return true
+            }
+            cur = seen
+        }
+    })
+}
+
+priv fn release_work_bytes(
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    amount: u64,
+) {
+    if amount == 0 {
+        return
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(queued_bytes, |a: std.sync.Atomic<u64>| {
+        let _ = a.fetch_sub(amount, std.sync.Ordering.AcqRel)
+    })
+}
+
+// ============================================================================
+// Worker Pool Request / Response Types
+// ============================================================================
+
+priv struct GrpcWorkItem {
+    priv conn_slot: u64
+    priv conn_gen: u32
+    priv stream_id: u32
+    priv signal: ingest.SignalKind
+    priv encoding: GrpcEncoding
+    priv compressed: bool
+    /// Moved directly from `PendingStream.buf` to avoid transient 2x buffer copies.
+    priv raw_frame: Vec<u8>
+    priv payload_offset: u64
+    priv payload_len: u64
+    priv reserved_bytes: u64
+    priv deadline_ns: Option<u64>
+}
+
+priv enum GrpcOutcome {
+    Ok { proto_response: Vec<u8> }
+    Err { err: GrpcError }
+}
+
+priv struct GrpcCompletion {
+    priv conn_slot: u64
+    priv conn_gen: u32
+    priv stream_id: u32
+    priv outcome: GrpcOutcome
+}
+
+priv linear enum DecodedPayload {
+    Traces(redaction.UnredactedTraces)
+    Logs(redaction.UnredactedLogs)
+    Metrics(redaction.UnredactedMetrics)
+}
+
+priv fn decode_error_to_grpc(
+    kind: ingest.SignalKind,
+    err: receiver_otlp_http.DecodeError,
+) -> GrpcError needs { ingest.TelemetrySink } {
+    match err.kind {
+        receiver_otlp_http.DecodeErrorKind.BudgetExceeded => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+            GrpcError.resource_exhausted(err.message)
+        }
+        receiver_otlp_http.DecodeErrorKind.InvalidUtf8 => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.InvalidUtf8 { signal: kind })
+            GrpcError.invalid_argument(err.message)
+        }
+        receiver_otlp_http.DecodeErrorKind.Malformed => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+            GrpcError.invalid_argument(err.message)
+        }
+    }
+}
+
+priv fn decode_otlp_proto(
+    kind: ingest.SignalKind,
+    payload: [u8],
+    budget: redaction.IngestBudget,
+) -> (DecodedPayload, u64, u64) needs { ingest.TelemetrySink } fails { GrpcError } {
+    let t_dec = std.perf.now_ns()
+    let (decoded, rejected): (DecodedPayload, u64) = match kind {
+        .Traces => {
+            let decoded_traces = receiver_otlp_http.decode_traces_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedTraces.into_parts(move decoded_traces)
+            (.Traces(move batch), rej)
+        }
+        .Logs => {
+            let decoded_logs = receiver_otlp_http.decode_logs_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedLogs.into_parts(move decoded_logs)
+            (.Logs(move batch), rej)
+        }
+        .Metrics => {
+            let decoded_metrics = receiver_otlp_http.decode_metrics_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded_metrics)
+            (.Metrics(move batch), rej)
+        }
+    }
+    let decode_ns = std.perf.now_ns() - t_dec
+    (move decoded, rejected, decode_ns)
+}
+
+priv fn decompress_and_decode_grpc(
+    kind: ingest.SignalKind,
+    raw_payload: [u8],
+    compressed: bool,
+    encoding: GrpcEncoding,
+    max_decompressed_bytes: u64,
+    budget: redaction.IngestBudget,
+) -> (DecodedPayload, u64, u64, u64) needs { ingest.TelemetrySink } fails { GrpcError } {
+    if !compressed {
+        if raw_payload.len > max_decompressed_bytes {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+            fail GrpcError.resource_exhausted("gRPC message exceeds configured decompressed limit")
+        }
+        let (decoded, rejected, decode_ns) = decode_otlp_proto(kind, raw_payload, budget)?
+        return (move decoded, rejected, 0, decode_ns)
+    }
+    match encoding {
+        .Identity => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+            fail GrpcError.internal("compressed gRPC frame received with identity encoding")
+        }
+        .Gzip => {
+            let t_decomp = std.perf.now_ns()
+            let decompressed = decompress_gzip_bounded(raw_payload, max_decompressed_bytes) catch {
+                e => {
+                    if e.status == GrpcStatus.ResourceExhausted {
+                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+                    } else {
+                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+                    }
+                    fail e
+                }
+            }
+            let decompress_ns = std.perf.now_ns() - t_decomp
+            let (decoded, rejected, decode_ns) = decode_otlp_proto(kind, decompressed.view_of(), budget)?
+            // `decompressed` drops here before `submit_decoded` waits in `TelemetrySink`.
+            (move decoded, rejected, decompress_ns, decode_ns)
+        }
+    }
+}
+
+priv fn submit_decoded(
+    move decoded: DecodedPayload,
+) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { GrpcError } {
+    match move decoded {
+        .Traces(batch) => ingest.TelemetrySink.submit_traces(move batch) catch {
+            e => fail map_sink_error(e)
+        }
+        .Logs(batch) => ingest.TelemetrySink.submit_logs(move batch) catch {
+            e => fail map_sink_error(e)
+        }
+        .Metrics(batch) => ingest.TelemetrySink.submit_metrics(move batch) catch {
+            e => fail map_sink_error(e)
+        }
+    }
+}
+
+priv fn emit_profile_line(
+    kind: ingest.SignalKind,
+    compressed: bool,
+    body_bytes: u64,
+    decompress_ns: u64,
+    decode_ns: u64,
+    report: ingest.SubmitReport,
+    total_rejected: u64,
+    total_ns: u64,
+) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"signal\":\"")
+    out.push_str(signal_name(kind))
+    out.push_str("\",\"encoding\":\"")
+    if compressed {
+        out.push_str("grpc-gzip")
+    } else {
+        out.push_str("grpc-protobuf")
+    }
+    out.push_str("\",\"body_bytes\":")
+    out.push_u64(body_bytes)
+    out.push_str(",\"decompress_ns\":")
+    out.push_u64(decompress_ns)
+    out.push_str(",\"decode_ns\":")
+    out.push_u64(decode_ns)
+    out.push_str(",\"redact_ns\":")
+    out.push_u64(report.redact_ns)
+    out.push_str(",\"variant_encode_ns\":")
+    out.push_u64(report.variant_encode_ns)
+    out.push_str(",\"signal_write_ns\":")
+    out.push_u64(report.signal_write_ns)
+    out.push_str(",\"search_plan_ns\":")
+    out.push_u64(report.search_plan_ns)
+    out.push_str(",\"search_write_ns\":")
+    out.push_u64(report.search_write_ns)
+    out.push_str(",\"commit_ns\":")
+    out.push_u64(report.commit_ns)
+    out.push_str(",\"total_ns\":")
+    out.push_u64(total_ns)
+    out.push_str(",\"accepted\":")
+    out.push_u64(report.accepted)
+    out.push_str(",\"rejected\":")
+    out.push_u64(total_rejected)
+    out.push_str(",\"coalesced_requests\":")
+    out.push_u64(report.coalesced_requests)
+    out.push_str(",\"commit_seq\":")
+    out.push_u64(report.commit_seq)
+    out.push_byte('}')
+    std.sys.Stdio.eprintln(out.into_str_lossy())
+}
+
+priv fn execute_work_item(
+    item: GrpcWorkItem,
+    config: ServerConfig,
+) -> GrpcOutcome needs { ingest.TelemetrySink, std.sys.Clock, std.sys.Stdio } {
+    if item.deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl {
+            return GrpcOutcome.Err { err: GrpcError.deadline_exceeded("grpc-timeout expired") }
+        }
+    }
+    let t_start = std.perf.now_ns()
+    let payload_slice: [u8] = item.raw_frame.view_of()[item.payload_offset..(item.payload_offset + item.payload_len)]
+    let body_bytes = payload_slice.len
+    let (decoded, decode_rejected, decompress_ns, decode_ns) = decompress_and_decode_grpc(
+        item.signal,
+        payload_slice,
+        item.compressed,
+        item.encoding,
+        config.max_decompressed_bytes,
+        config.budget,
+    ) catch {
+        err => return GrpcOutcome.Err { err: move err }
+    }
+    let report = submit_decoded(move decoded) catch {
+        err => return GrpcOutcome.Err { err: move err }
+    }
+    // Count partial-success decode rejections only once the sink accepts the batch, so
+    // retryable overload errors never double-count dropped records.
+    if decode_rejected > 0 {
+        ingest.TelemetrySink.record_rejections(
+            ingest.RejectionSample.MalformedWire { signal: item.signal },
+            decode_rejected,
+        )
+    }
+    let total_rejected = decode_rejected + report.rejected
+    if config.profile {
+        let total_ns = std.perf.now_ns() - t_start
+        emit_profile_line(
+            item.signal,
+            item.compressed,
+            body_bytes,
+            decompress_ns,
+            decode_ns,
+            report,
+            total_rejected,
+            total_ns,
+        )
+    }
+    let msg = partial_success_message(decode_rejected, report.rejected)
+    let resp_bytes = receiver_otlp_http.encode_partial_success_proto(total_rejected, msg)
+    GrpcOutcome.Ok { proto_response: move resp_bytes }
+}
+
+priv fn run_worker_loop(
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    done_ch: std.sync.Channel<GrpcCompletion>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    waker: std.sys.Waker,
+    config: ServerConfig,
+) needs { ingest.TelemetrySink, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let item = work_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let conn_slot = item.conn_slot
+        let conn_gen = item.conn_gen
+        let stream_id = item.stream_id
+        let reserved = item.reserved_bytes
+        let outcome = execute_work_item(item, config)
+        release_work_bytes(queued_bytes, reserved)
+        let sent = done_ch.send(GrpcCompletion {
+            conn_slot: conn_slot
+            conn_gen: conn_gen
+            stream_id: stream_id
+            outcome: move outcome
+        })
+        if sent is .Err(_) {
+            break
+        }
+        waker.wake()
+    }
+}
+
+// ============================================================================
+// Reactor Connection & Stream State
+// ============================================================================
+
+/// Explicit connection lifecycle replacing parallel boolean flags.
+@derive(Copy, Eq, Show)
+priv enum ConnState {
+    /// Bidirectional connection accepting reads, new streams, and writes.
+    Open
+    /// Peer sent TCP FIN; no further reads, but in-flight workers still deliver responses.
+    HalfClosed
+    /// Terminal protocol error or truncated EOF; drain queued TX (e.g. GOAWAY) then close.
+    Closing
+    /// Transport failure or TX cap exceeded; close immediately.
+    Dead
+}
+
+priv struct PendingStream {
+    priv stream_id: u32
+    priv signal: ingest.SignalKind
+    priv encoding: GrpcEncoding
+    priv deadline_ns: Option<u64>
+    priv started_ns: u64
+    priv last_progress_ns: u64
+    priv buf: Vec<u8>
+    priv declared_len: Option<u64> = .None
+}
+
+/// Protocol and stream state stored separately from `ConnEntry.rx` so zero-copy `DataSlice`
+/// borrows into `rx` never conflict with mutable updates to `h2`, `tx`, or `pending`.
+priv struct ConnProto {
+    priv h2: http.H2Conn
+    priv tx: std.bytes.Bytes
+    priv tx_sent: u64 = 0
+    priv pending: Vec<PendingStream> = []
+    priv in_flight: Vec<u32> = []
+    priv pending_rx_bytes: u64 = 0
+    priv raw_rx_bytes: u64 = 0
+    priv opened_ns: u64 = 0
+    priv last_meaningful_ns: u64 = 0
+    priv partial_frame_since_ns: Option<u64> = .None
+    priv tx_pending_since_ns: Option<u64> = .None
+    priv server_resets: u64 = 0
+    priv state: ConnState = .Open
+}
+
+priv struct ConnEntry {
+    priv fd: i32
+    priv interest: std.sys.Interest
+    priv rx: std.bytes.Bytes
+    priv rx_at: u64 = 0
+    priv proto: ConnProto
+}
+
+priv struct Reactor {
+    priv poll: std.sys.Poller
+    priv slots: Vec<Option<ConnEntry>> = []
+    priv gens: Vec<u32> = []
+    priv free_slots: Vec<u64> = []
+    priv open_conns: u64 = 0
+    priv global_rx_bytes: u64 = 0
+    priv rx_backpressured: bool = false
+    priv last_sweep_ns: u64 = 0
+    priv max_conns: u64
+    priv conn_buf_cap: u64
+    priv total_rx_cap: u64
+    priv queued_bytes_cap: u64
+    priv h2_cfg: http.H2Config
+    priv sip_key: std.crypto.SipKey
+    priv config: ServerConfig
+}
+
+priv fn ConnProto.has_tx(p: ConnProto) -> bool {
+    p.tx_sent < p.tx.len()
+}
+
+priv fn ConnProto.total_rx_bytes(p: ConnProto) -> u64 {
+    p.pending_rx_bytes + p.raw_rx_bytes
+}
+
+priv fn ConnProto.is_idle(p: ConnProto) -> bool {
+    p.pending.is_empty() && p.in_flight.is_empty() && !p.has_tx()
+}
+
+priv fn ConnEntry.has_unparsed_rx(c: ConnEntry) -> bool {
+    c.rx_at < c.rx.len() && c.proto.state is .Open
+}
+
+priv fn find_pending_stream(pending: Vec<PendingStream>, stream_id: u32) -> Option<u64> {
+    for i in 0..pending.len() {
+        if pending[i].stream_id == stream_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn refund_pending_rx_bytes(mut p: ConnProto, mut global_rx_bytes: u64, n: u64) {
+    if p.pending_rx_bytes >= n {
+        p.pending_rx_bytes -= n
+    } else {
+        p.pending_rx_bytes = 0
+    }
+    if global_rx_bytes >= n {
+        global_rx_bytes -= n
+    } else {
+        global_rx_bytes = 0
+    }
+}
+
+/// Keeps `p.raw_rx_bytes` and `global_rx_bytes` synchronized with unparsed bytes in `c.rx`.
+priv fn sync_unparsed_rx(mut p: ConnProto, mut global_rx_bytes: u64, cur_unparsed: u64) {
+    if cur_unparsed > p.raw_rx_bytes {
+        let delta = cur_unparsed - p.raw_rx_bytes
+        p.raw_rx_bytes = cur_unparsed
+        global_rx_bytes += delta
+    } else if cur_unparsed < p.raw_rx_bytes {
+        let delta = p.raw_rx_bytes - cur_unparsed
+        p.raw_rx_bytes = cur_unparsed
+        if global_rx_bytes >= delta {
+            global_rx_bytes -= delta
+        } else {
+            global_rx_bytes = 0
+        }
+    }
+}
+
+priv fn remove_pending_stream(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    stream_id: u32,
+) -> Option<PendingStream> {
+    let .Some(idx) = find_pending_stream(p.pending, stream_id) else {
+        return .None
+    }
+    let last = p.pending.len() - 1
+    let taken: PendingStream = if idx == last {
+        p.pending.pop() catch { std.NotFound { .. } => return .None }
+    } else {
+        p.pending.swap_remove(idx) catch { std.NotFound { .. } => return .None }
+    }
+    refund_pending_rx_bytes(mut p, mut global_rx_bytes, taken.buf.len())
+    .Some(move taken)
+}
+
+priv fn clear_all_pending(mut p: ConnProto, mut global_rx_bytes: u64) {
+    let held = p.pending_rx_bytes
+    p.pending.clear()
+    refund_pending_rx_bytes(mut p, mut global_rx_bytes, held)
+}
+
+priv fn clear_conn_rx_buffers(mut c: ConnEntry, mut global_rx_bytes: u64) {
+    clear_all_pending(mut c.proto, mut global_rx_bytes)
+    c.rx.zeroize()
+    c.rx_at = 0
+    sync_unparsed_rx(mut c.proto, mut global_rx_bytes, 0)
+}
+
+priv fn remove_in_flight(mut p: ConnProto, stream_id: u32) -> bool {
+    for i in 0..p.in_flight.len() {
+        if p.in_flight[i] == stream_id {
+            let _ = p.in_flight.swap_remove(i) catch { std.NotFound { .. } => return false }
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// HTTP/2 gRPC Response Encoding Helpers
+// ============================================================================
+
+priv fn mark_closing(mut p: ConnProto) {
+    if !(p.state is .Dead) {
+        p.state = ConnState.Closing
+    }
+}
+
+priv fn reset_stream_bounded(mut p: ConnProto, stream_id: u32, code: http.H2Code) {
+    p.h2.reset(stream_id, code, mut p.tx)
+    p.server_resets += 1
+    if p.server_resets > H2_MAX_RESETS {
+        p.h2.drain(mut p.tx)
+        mark_closing(mut p)
+    }
+}
+
+priv fn error_trailers_fields(err: GrpcError) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-accept-encoding", "identity,gzip"),
+        http.H2Field.new("grpc-status", err.status.code_str()),
+    ]
+    let encoded_msg = percent_encode_grpc_message(err.message)
+    if !encoded_msg.is_empty() {
+        fields.push(http.H2Field.new("grpc-message", encoded_msg))
+    }
+    fields
+}
+
+priv fn send_http_status_rejection(
+    mut p: ConnProto,
+    stream_id: u32,
+    status: u16,
+    allow: Option<str>,
+    peer_end_stream: bool,
+) {
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "${status}")]
+    if allow is .Some(allow_val) {
+        fields.push(http.H2Field.new("allow", allow_val))
+    }
+    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
+    match res {
+        .Ok(_) => {
+            if !peer_end_stream {
+                reset_stream_bounded(mut p, stream_id, http.H2Code.NoError)
+            }
+        }
+        .Err(h2e) => {
+            if h2e.stream == 0 {
+                mark_closing(mut p)
+            }
+        }
+    }
+}
+
+priv fn send_grpc_error_trailers(
+    mut p: ConnProto,
+    stream_id: u32,
+    err: GrpcError,
+    peer_end_stream: bool,
+) {
+    let fields = error_trailers_fields(err)
+    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
+    match res {
+        .Ok(_) => {
+            if !peer_end_stream {
+                reset_stream_bounded(mut p, stream_id, http.H2Code.NoError)
+            }
+        }
+        .Err(h2e) => {
+            if h2e.stream == 0 {
+                mark_closing(mut p)
+            }
+        }
+    }
+}
+
+priv fn send_grpc_ok_response(
+    mut p: ConnProto,
+    stream_id: u32,
+    proto_response: [u8],
+) {
+    let fast = try { p.h2.send_grpc_ok(stream_id, proto_response, mut p.tx)? }
+    match fast {
+        .Ok(true) => {
+            if p.server_resets > 0 { p.server_resets -= 1 }
+            return
+        }
+        .Ok(false) => {}
+        .Err(h2e) => {
+            if h2e.stream == 0 {
+                mark_closing(mut p)
+            }
+            return
+        }
+    }
+    let framed = encode_grpc_frame(proto_response) catch {
+        err => {
+            send_grpc_error_trailers(mut p, stream_id, err, true)
+            return
+        }
+    }
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-accept-encoding", "identity,gzip"),
+    ]
+    let hres = try { p.h2.send_headers(stream_id, move headers, false, mut p.tx)? }
+    if hres is .Err(h2e) {
+        if h2e.stream == 0 { mark_closing(mut p) }
+        return
+    }
+    // Response HEADERS have been emitted; any subsequent stream error must RST_STREAM so the
+    // peer is not left waiting indefinitely on a half-open stream.
+    let dres = try { p.h2.send_data(stream_id, framed.view_of(), false, mut p.tx)? }
+    if dres is .Err(h2e) {
+        if h2e.stream == 0 {
+            mark_closing(mut p)
+        } else {
+            reset_stream_bounded(mut p, stream_id, http.H2Code.Internal)
+        }
+        return
+    }
+    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+    let tres = try { p.h2.send_trailers(stream_id, move trailers, mut p.tx)? }
+    if tres is .Err(h2e) {
+        if h2e.stream == 0 {
+            mark_closing(mut p)
+        } else {
+            reset_stream_bounded(mut p, stream_id, http.H2Code.Internal)
+        }
+    } else if p.server_resets > 0 {
+        p.server_resets -= 1
+    }
+}
+
+// ============================================================================
+// Socket Non-Blocking I/O & Poller Sync
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn fd_recv_nonblocking(raw_fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move f) }
+    let res = try { std.sys.Net.recv_upto(f, mut dst, max_bytes)? }
+    match res {
+        .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
+                IoStep.Blocked
+            } else {
+                IoStep.Failed
+            }
+        }
+    }
+}
+
+priv fn fd_send_nonblocking(raw_fd: i32, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move f) }
+    let res = try { std.sys.Net.send_from(f, src, from)? }
+    match res {
+        .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
+                IoStep.Blocked
+            } else {
+                IoStep.Failed
+            }
+        }
+    }
+}
+
+priv fn flush_conn_tx(mut c: ConnEntry, now_ns: u64) needs { std.sys.Net } {
+    while c.proto.tx_sent < c.proto.tx.len() {
+        match fd_send_nonblocking(c.fd, c.proto.tx, c.proto.tx_sent) {
+            .Moved { n } => {
+                c.proto.tx_sent += n
+            }
+            .Blocked => break
+            .Ended | .Failed => {
+                c.proto.state = ConnState.Dead
+                return
+            }
+        }
+    }
+    if c.proto.tx_sent == c.proto.tx.len() {
+        c.proto.tx_sent = 0
+        c.proto.tx_pending_since_ns = .None
+        if c.proto.tx.cap() > IDLE_SCRATCH_CAP {
+            c.proto.tx.zeroize()
+            c.proto.tx = std.bytes.Bytes.new()
+        } else {
+            c.proto.tx.clear()
+        }
+    } else {
+        // Anchor the stalled-TX timer once when backpressure begins; never reset it on
+        // trickle writes so a slow-read peer cannot hold TX buffers indefinitely.
+        if c.proto.tx_pending_since_ns is .None {
+            c.proto.tx_pending_since_ns = .Some(now_ns)
+        }
+        let rem = c.proto.tx.len() - c.proto.tx_sent
+        if c.proto.tx_sent >= COMPACT_THRESHOLD && c.proto.tx_sent >= rem {
+            let fresh = std.bytes.Bytes.with_capacity(rem)
+            fresh.push_bytes(c.proto.tx.view_range(c.proto.tx_sent, c.proto.tx.len()))
+            let old = std.mem.replace(mut c.proto.tx, move fresh)
+            old.zeroize()
+            c.proto.tx_sent = 0
+        }
+        if c.proto.tx.len() - c.proto.tx_sent > MAX_TX_BUFFERED_BYTES {
+            c.proto.state = ConnState.Dead
+        }
+    }
+}
+
+priv fn desired_interest(c: ConnEntry, r: Reactor) -> std.sys.Interest {
+    let rx_allowed = c.proto.total_rx_bytes() < r.conn_buf_cap && r.global_rx_bytes < r.total_rx_cap
+    let want_read = c.proto.state is .Open && rx_allowed
+    let want_write = !(c.proto.state is .Dead) && c.proto.has_tx()
+    if want_read && want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
+        std.sys.Interest.of(.Writable)
+    } else if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.empty()
+    }
+}
+
+priv fn poll_deregister_quiet(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.deregister(mut poll, fd)?
+        true
+    }
+    ok is .Ok(true)
+}
+
+priv fn poll_deregister_fd_quiet(mut poll: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.deregister_fd(mut poll, fd)?
+        true
+    }
+    ok is .Ok(true)
+}
+
+priv fn poll_close_quiet(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.close(mut poll)?
+        true
+    }
+    ok is .Ok(true)
+}
+
+priv fn sync_conn_interest(
+    mut r: Reactor,
+    mut c: ConnEntry,
+    slot: u64,
+    gen: u32,
+) needs { std.sys.Poll } {
+    let want = desired_interest(c, r)
+    if c.proto.state is .Open
+        && c.proto.total_rx_bytes() < r.conn_buf_cap
+        && r.global_rx_bytes >= r.total_rx_cap {
+        r.rx_backpressured = true
+    }
+    if want == c.interest {
+        return
+    }
+    if want == std.sys.Interest.empty() {
+        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+        c.interest = want
+        return
+    }
+    let tok = slot_token(slot, gen)
+    let res = if c.interest == std.sys.Interest.empty() {
+        try { std.sys.Poll.register(mut r.poll, c.fd, tok, want)? }
+    } else {
+        try { std.sys.Poll.modify(mut r.poll, c.fd, tok, want)? }
+    }
+    if res is .Ok(_) {
+        c.interest = want
+    } else {
+        c.proto.state = ConnState.Dead
+    }
+}
+
+// ============================================================================
+// HTTP/2 Stream Dispatch Logic
+// ============================================================================
+
+priv fn handle_grpc_headers_event(
+    mut p: ConnProto,
+    head: http.H2GrpcHead,
+    now_ns: u64,
+) {
+    let stream_id = head.stream
+    // H2 transport protocol/calm resets were already sent by `H2Conn.receive_grpc`.
+    if head.status_err_kind == http.H2_GRPC_ERR_H2_PROTOCOL
+        || head.status_err_kind == http.H2_GRPC_ERR_H2_ENHANCE_CALM {
+        return
+    }
+    p.last_meaningful_ns = now_ns
+    p.partial_frame_since_ns = .None
+    if head_rejection_from_h2_err(head.status_err_kind) is .Some(rej) {
+        match rej {
+            .HttpStatus { status, allow } => {
+                send_http_status_rejection(mut p, stream_id, status, allow, head.end_stream)
+            }
+            .Grpc { err } => {
+                send_grpc_error_trailers(mut p, stream_id, err, head.end_stream)
+            }
+        }
+        return
+    }
+    let path: str = if !head.path.is_empty() {
+        head.path.clone()
+    } else {
+        p.h2.grpc_path_cached(head.path_slot, head.path_gen) ?? ""
+    }
+    let .Some(signal) = route_otlp_method(path) else {
+        send_grpc_error_trailers(
+            mut p,
+            stream_id,
+            GrpcError.unimplemented("unknown OTLP gRPC method"),
+            head.end_stream,
+        )
+        return
+    }
+    let encoding: GrpcEncoding = match head.grpc_encoding_kind {
+        0 => GrpcEncoding.Identity
+        1 => GrpcEncoding.Gzip
+        _ => {
+            send_grpc_error_trailers(
+                mut p,
+                stream_id,
+                GrpcError.unimplemented("unsupported grpc-encoding"),
+                head.end_stream,
+            )
+            return
+        }
+    }
+    let deadline_ns: Option<u64> = if head.has_timeout {
+        if head.timeout_ns == 0 {
+            send_grpc_error_trailers(
+                mut p,
+                stream_id,
+                GrpcError.deadline_exceeded("grpc-timeout expired"),
+                head.end_stream,
+            )
+            return
+        }
+        .Some(saturating_add_u64(now_ns, head.timeout_ns))
+    } else {
+        .None
+    }
+    if head.end_stream {
+        send_grpc_error_trailers(
+            mut p,
+            stream_id,
+            GrpcError.invalid_argument("truncated gRPC message frame"),
+            true,
+        )
+        return
+    }
+    p.pending.push(PendingStream {
+        stream_id: stream_id
+        signal: signal
+        encoding: encoding
+        deadline_ns: deadline_ns
+        started_ns: now_ns
+        last_progress_ns: now_ns
+        buf: []
+    })
+}
+
+priv fn dispatch_completed_stream(
+    mut p: ConnProto,
+    slot: u64,
+    gen: u32,
+    move ps: PendingStream,
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes_cap: u64,
+    config: ServerConfig,
+) needs { ingest.TelemetrySink } {
+    let PendingStream { stream_id, signal, encoding, deadline_ns, buf, .. } = move ps
+    let view = parse_grpc_frame_header(buf.view_of(), config.max_compressed_bytes) catch {
+        err => {
+            if err.status == GrpcStatus.ResourceExhausted {
+                ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+            } else {
+                ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: signal })
+            }
+            send_grpc_error_trailers(mut p, stream_id, err, true)
+            return
+        }
+    }
+    let reserved = buf.len()
+    if !try_reserve_work_bytes(queued_bytes, reserved, queued_bytes_cap) {
+        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+        send_grpc_error_trailers(
+            mut p,
+            stream_id,
+            GrpcError.resource_exhausted("gRPC receiver byte budget exceeded"),
+            true,
+        )
+        return
+    }
+    let item = GrpcWorkItem {
+        conn_slot: slot
+        conn_gen: gen
+        stream_id: stream_id
+        signal: signal
+        encoding: encoding
+        compressed: view.compressed
+        raw_frame: move buf
+        payload_offset: view.payload_offset
+        payload_len: view.payload_len
+        reserved_bytes: reserved
+        deadline_ns: deadline_ns
+    }
+    match work_ch.try_send(move item) {
+        .Ok(_) => {
+            p.in_flight.push(stream_id)
+        }
+        .Err(.Full { .. }) => {
+            release_work_bytes(queued_bytes, reserved)
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+            send_grpc_error_trailers(
+                mut p,
+                stream_id,
+                GrpcError.resource_exhausted("gRPC receiver overloaded"),
+                true,
+            )
+        }
+        .Err(.Closed { .. }) => {
+            release_work_bytes(queued_bytes, reserved)
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+            send_grpc_error_trailers(
+                mut p,
+                stream_id,
+                GrpcError.unavailable("gRPC receiver shutting down"),
+                true,
+            )
+        }
+    }
+}
+
+priv fn handle_grpc_data_chunk(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    slot: u64,
+    gen: u32,
+    stream_id: u32,
+    chunk: [u8],
+    end_stream: bool,
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    queued_bytes_cap: u64,
+    config: ServerConfig,
+    conn_buf_cap: u64,
+    total_rx_cap: u64,
+    now_ns: u64,
+) needs { ingest.TelemetrySink } {
+    let .Some(idx) = find_pending_stream(p.pending, stream_id) else {
+        return
+    }
+    let max_wire = saturating_add_u64(config.max_compressed_bytes, GRPC_FRAME_HEADER_LEN)
+    let cur_len = p.pending[idx].buf.len()
+    let chunk_len = chunk.len
+    if chunk_len > max_wire - cur_len {
+        let signal = p.pending[idx].signal
+        let _ = remove_pending_stream(mut p, mut global_rx_bytes, stream_id)
+        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+        send_grpc_error_trailers(
+            mut p,
+            stream_id,
+            GrpcError.resource_exhausted("gRPC message exceeds configured size limit"),
+            end_stream,
+        )
+        return
+    }
+    let total_conn_rx = p.total_rx_bytes()
+    if total_conn_rx > conn_buf_cap
+        || chunk_len > conn_buf_cap - total_conn_rx
+        || global_rx_bytes > total_rx_cap
+        || chunk_len > total_rx_cap - global_rx_bytes {
+        let signal = p.pending[idx].signal
+        let _ = remove_pending_stream(mut p, mut global_rx_bytes, stream_id)
+        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+        send_grpc_error_trailers(
+            mut p,
+            stream_id,
+            GrpcError.resource_exhausted("receive buffer limit exceeded"),
+            end_stream,
+        )
+        return
+    }
+    if chunk_len > 0 {
+        p.pending[idx].buf.push_bytes(chunk)
+        p.pending[idx].last_progress_ns = now_ns
+        p.pending_rx_bytes += chunk_len
+        global_rx_bytes += chunk_len
+        p.last_meaningful_ns = now_ns
+        p.partial_frame_since_ns = .None
+    }
+    // Validate frame flag, declared length, and trailing bytes before releasing stream
+    // receive capacity so rejected streams never emit a premature WINDOW_UPDATE.
+    if p.pending[idx].declared_len is .None && p.pending[idx].buf.len() >= GRPC_FRAME_HEADER_LEN {
+        let peeked = peek_grpc_frame_len(p.pending[idx].buf.view_of(), config.max_compressed_bytes) catch {
+            err => {
+                let signal = p.pending[idx].signal
+                let _ = remove_pending_stream(mut p, mut global_rx_bytes, stream_id)
+                if err.status == GrpcStatus.ResourceExhausted {
+                    ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: signal })
+                } else {
+                    ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: signal })
+                }
+                send_grpc_error_trailers(mut p, stream_id, err, end_stream)
+                return
+            }
+        }
+        if peeked is .Some(declared) {
+            p.pending[idx].declared_len = .Some(declared)
+        }
+    }
+    if p.pending[idx].declared_len is .Some(declared) {
+        if p.pending[idx].buf.len() > GRPC_FRAME_HEADER_LEN + declared {
+            let signal = p.pending[idx].signal
+            let _ = remove_pending_stream(mut p, mut global_rx_bytes, stream_id)
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: signal })
+            send_grpc_error_trailers(
+                mut p,
+                stream_id,
+                GrpcError.invalid_argument("trailing bytes after gRPC message frame"),
+                end_stream,
+            )
+            return
+        }
+    }
+    if chunk_len > 0 && !end_stream {
+        let rel = try { p.h2.release_stream_capacity_lazy(stream_id, chunk_len, mut p.tx)? }
+        if rel is .Err(h2e) {
+            if h2e.stream == 0 {
+                mark_closing(mut p)
+            }
+        }
+    }
+    if end_stream {
+        p.last_meaningful_ns = now_ns
+        if remove_pending_stream(mut p, mut global_rx_bytes, stream_id) is .Some(ps) {
+            dispatch_completed_stream(mut p, slot, gen, move ps, work_ch, queued_bytes, queued_bytes_cap, config)
+        }
+    }
+}
+
+/// Processes up to `max_events` HTTP/2 frames from `c.rx`. Returns `true` when `max_events`
+/// was reached with unparsed frames still buffered in `c.rx`.
+priv fn process_conn_rx(
+    mut c: ConnEntry,
+    mut r: Reactor,
+    slot: u64,
+    gen: u32,
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_events: u64,
+    now_ns: u64,
+) -> bool needs { ingest.TelemetrySink } {
+    let steps: u64 = 0
+    let start_at = c.rx_at
+    let frames_before = c.proto.h2.frames_received()
+    while c.rx_at < c.rx.len() && c.proto.state is .Open && steps < max_events {
+        let before_at = c.rx_at
+        let ev_res = try {
+            c.proto.h2.receive_grpc(c.rx.view_of(), mut c.rx_at, mut c.proto.tx)?
+        }
+        // Debit consumed raw wire bytes before `handle_grpc_data_chunk` checks rx caps so
+        // moving payload bytes from `c.rx` to `c.proto.pending` never double-counts them.
+        sync_unparsed_rx(mut c.proto, mut r.global_rx_bytes, c.rx.len() - c.rx_at)
+        match move ev_res {
+            .Ok(ev) => {
+                steps += 1
+                match move ev {
+                    http.H2GrpcEvent.None => {
+                        if c.rx_at == before_at {
+                            break
+                        }
+                    }
+                    http.H2GrpcEvent.GrpcHeaders { head } => {
+                        handle_grpc_headers_event(mut c.proto, head, now_ns)
+                    }
+                    http.H2GrpcEvent.DataSlice { stream, start, stop, end_stream } => {
+                        handle_grpc_data_chunk(
+                            mut c.proto,
+                            mut r.global_rx_bytes,
+                            slot,
+                            gen,
+                            stream,
+                            c.rx.view_range(start, stop),
+                            end_stream,
+                            work_ch,
+                            queued_bytes,
+                            r.queued_bytes_cap,
+                            r.config,
+                            r.conn_buf_cap,
+                            r.total_rx_cap,
+                            now_ns,
+                        )
+                    }
+                    http.H2GrpcEvent.DataBytes { stream, bytes, end_stream } => {
+                        handle_grpc_data_chunk(
+                            mut c.proto,
+                            mut r.global_rx_bytes,
+                            slot,
+                            gen,
+                            stream,
+                            bytes.view_of(),
+                            end_stream,
+                            work_ch,
+                            queued_bytes,
+                            r.queued_bytes_cap,
+                            r.config,
+                            r.conn_buf_cap,
+                            r.total_rx_cap,
+                            now_ns,
+                        )
+                    }
+                    http.H2GrpcEvent.Trailers { stream, .. } => {
+                        c.proto.last_meaningful_ns = now_ns
+                        if remove_pending_stream(mut c.proto, mut r.global_rx_bytes, stream) is .Some(ps) {
+                            dispatch_completed_stream(
+                                mut c.proto,
+                                slot,
+                                gen,
+                                move ps,
+                                work_ch,
+                                queued_bytes,
+                                r.queued_bytes_cap,
+                                r.config,
+                            )
+                        }
+                    }
+                    http.H2GrpcEvent.Reset { stream, .. } => {
+                        let _ = remove_pending_stream(mut c.proto, mut r.global_rx_bytes, stream)
+                        let _ = remove_in_flight(mut c.proto, stream)
+                    }
+                }
+            }
+            .Err(h2e) => {
+                if h2e.stream == 0 {
+                    mark_closing(mut c.proto)
+                    break
+                } else {
+                    let _ = remove_pending_stream(mut c.proto, mut r.global_rx_bytes, h2e.stream)
+                    let _ = remove_in_flight(mut c.proto, h2e.stream)
+                }
+            }
+        }
+    }
+
+    if !(c.proto.state is .Open) {
+        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+        return false
+    }
+
+    if c.rx_at == c.rx.len() {
+        c.rx_at = 0
+        if c.rx.cap() > IDLE_SCRATCH_CAP {
+            c.rx.zeroize()
+            c.rx = std.bytes.Bytes.new()
+        } else {
+            c.rx.clear()
+        }
+    } else {
+        let rem = c.rx.len() - c.rx_at
+        if c.rx_at >= COMPACT_THRESHOLD && c.rx_at >= rem {
+            let fresh = std.bytes.Bytes.with_capacity(rem)
+            fresh.push_bytes(c.rx.view_range(c.rx_at, c.rx.len()))
+            let old = std.mem.replace(mut c.rx, move fresh)
+            old.zeroize()
+            c.rx_at = 0
+        }
+    }
+    sync_unparsed_rx(mut c.proto, mut r.global_rx_bytes, c.rx.len() - c.rx_at)
+
+    // If bytes were received without completing any HTTP/2 frame, start the partial-frame timer
+    // so trickled preface/HEADERS/CONTINUATION bytes cannot pin a slot past `read_progress_ms`.
+    if c.proto.h2.frames_received() > frames_before {
+        c.proto.partial_frame_since_ns = .None
+    } else if c.rx_at != start_at && c.proto.partial_frame_since_ns is .None {
+        c.proto.partial_frame_since_ns = .Some(now_ns)
+    }
+
+    steps >= max_events && c.has_unparsed_rx()
+}
+
+// ============================================================================
+// Reactor Slot & Lifecycle Helpers
+// ============================================================================
+
+priv fn alloc_slot(mut r: Reactor) -> u64 {
+    if !r.free_slots.is_empty() {
+        r.free_slots.pop() catch { std.NotFound { .. } => r.slots.len() }
+    } else {
+        let s = r.slots.len()
+        r.slots.push(.None)
+        r.gens.push(1)
+        s
+    }
+}
+
+priv fn take_slot(mut r: Reactor, slot: u64) -> Option<ConnEntry> {
+    std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .None)
+}
+
+priv fn close_entry(
+    mut r: Reactor,
+    slot: u64,
+    move c: ConnEntry,
+) needs { std.sys.Net, std.sys.Poll } {
+    clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+    if c.interest != std.sys.Interest.empty() {
+        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+    }
+    c.proto.tx.zeroize()
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    r.gens[slot] = next_gen(r.gens[slot])
+    r.free_slots.push(slot)
+    if r.open_conns > 0 {
+        r.open_conns -= 1
+    }
+}
+
+priv fn close_slot(mut r: Reactor, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = take_slot(mut r, slot) else {
+        return
+    }
+    close_entry(mut r, slot, move c)
+}
+
+priv fn should_close_conn(c: ConnEntry, draining: bool) -> bool {
+    match c.proto.state {
+        .Dead => true
+        .Closing => !c.proto.has_tx()
+        .HalfClosed => c.proto.in_flight.is_empty() && !c.proto.has_tx()
+        .Open => (draining || c.proto.h2.draining())
+            && c.proto.h2.active() == 0
+            && c.proto.in_flight.is_empty()
+            && !c.proto.has_tx()
+    }
+}
+
+/// Unified epilogue for every slot mutation: sync poller interest if still alive, then
+/// either close the slot or store the connection back.
+priv fn finish_slot(
+    mut r: Reactor,
+    slot: u64,
+    move c: ConnEntry,
+    draining: bool,
+    force_close: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if c.proto.state is .Closing {
+        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+    }
+    if !force_close && !should_close_conn(c, draining) {
+        sync_conn_interest(mut r, mut c, slot, r.gens[slot])
+    }
+    if force_close || should_close_conn(c, draining) {
+        close_entry(mut r, slot, move c)
+    } else {
+        r.slots[slot] = .Some(move c)
+    }
+}
+
+priv fn resume_backpressured_conns(
+    mut r: Reactor,
+    draining: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !r.rx_backpressured || r.global_rx_bytes >= r.total_rx_cap {
+        return
+    }
+    r.rx_backpressured = false
+    for slot in 0..r.slots.len() {
+        let .Some(c) = take_slot(mut r, slot) else {
+            continue
+        }
+        finish_slot(mut r, slot, move c, draining, false)
+    }
+}
+
+priv fn prepare_accepted_conn(
+    mut r: Reactor,
+    move fd: std.os.Fd,
+    slot: u64,
+    gen: u32,
+    now_ns: u64,
+) -> ConnEntry needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let raw_fd = std.os.into_raw(move fd)
+    let tx = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open_with_key(http.H2Role.Server, r.h2_cfg, r.sip_key, mut tx)
+    let entry = ConnEntry {
+        fd: raw_fd
+        interest: std.sys.Interest.empty()
+        rx: std.bytes.Bytes.new()
+        proto: ConnProto {
+            h2: move h2
+            tx: move tx
+            opened_ns: now_ns
+            last_meaningful_ns: now_ns
+        }
+    }
+    errdefer {
+        entry.rx.zeroize()
+        entry.proto.tx.zeroize()
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+    }
+    flush_conn_tx(mut entry, now_ns)
+    if entry.proto.state is .Dead {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "initial_settings_flush")
+    }
+    let init_interest = desired_interest(entry, r)
+    if init_interest != std.sys.Interest.empty() {
+        std.sys.Poll.register(mut r.poll, raw_fd, slot_token(slot, gen), init_interest)?
+    } else if entry.proto.state is .Open
+        && entry.proto.total_rx_bytes() < r.conn_buf_cap
+        && r.global_rx_bytes >= r.total_rx_cap {
+        r.rx_backpressured = true
+    }
+    entry.interest = init_interest
+    entry
+}
+
+priv fn accept_connections(
+    listener: std.os.Fd,
+    mut r: Reactor,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..ACCEPT_BUDGET {
+        let accepted = try { std.sys.Net.accept_nonblocking(listener)? }
+        match move accepted {
+            .Ok(fd) => {
+                if r.open_conns >= r.max_conns {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let slot = alloc_slot(mut r)
+                let gen = r.gens[slot]
+                let prep = try { prepare_accepted_conn(mut r, move fd, slot, gen, now_ns)? }
+                match move prep {
+                    .Ok(entry) => {
+                        r.slots[slot] = .Some(move entry)
+                        r.open_conns += 1
+                    }
+                    .Err(_) => {
+                        r.gens[slot] = next_gen(r.gens[slot])
+                        r.free_slots.push(slot)
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    break
+                }
+                if e.is_interrupted() {
+                    continue
+                }
+                match e.kind {
+                    std.sys.IoKind.Other { code } => {
+                        if code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.EPROTO || code == std.os.EINVAL {
+                            continue
+                        }
+                        break
+                    }
+                    _ => break
+                }
+            }
+        }
+    }
+}
+
+priv fn drain_completions(
+    done_ch: std.sync.Channel<GrpcCompletion>,
+    mut r: Reactor,
+    draining: bool,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let comp = match done_ch.try_recv() {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let slot = comp.conn_slot
+        if slot >= r.slots.len() || r.gens[slot] != comp.conn_gen {
+            continue
+        }
+        let .Some(c) = take_slot(mut r, slot) else {
+            continue
+        }
+        if remove_in_flight(mut c.proto, comp.stream_id) && c.proto.state is .Open | .HalfClosed {
+            c.proto.last_meaningful_ns = now_ns
+            match move comp.outcome {
+                .Ok { proto_response } => {
+                    send_grpc_ok_response(mut c.proto, comp.stream_id, proto_response.view_of())
+                }
+                .Err { err } => {
+                    send_grpc_error_trailers(mut c.proto, comp.stream_id, err, true)
+                }
+            }
+            if c.proto.state is .HalfClosed && c.proto.in_flight.is_empty() {
+                c.proto.h2.finish() catch {
+                    http.H2Error { .. } => mark_closing(mut c.proto)
+                }
+            }
+            flush_conn_tx(mut c, now_ns)
+        }
+        finish_slot(mut r, slot, move c, draining, false)
+    }
+}
+
+priv fn drain_unparsed_rx_all(
+    mut r: Reactor,
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    draining: bool,
+    now_ns: u64,
+) -> bool needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
+    let any_remaining = false
+    for slot in 0..r.slots.len() {
+        let needs_parse = match r.slots[slot] {
+            .None => false
+            .Some(c) => c.has_unparsed_rx()
+        }
+        if !needs_parse {
+            continue
+        }
+        let .Some(c) = take_slot(mut r, slot) else {
+            continue
+        }
+        let gen = r.gens[slot]
+        let hit_limit = process_conn_rx(
+            mut c,
+            mut r,
+            slot,
+            gen,
+            work_ch,
+            queued_bytes,
+            MAX_EVENTS_PER_TURN,
+            now_ns,
+        )
+        if !(c.proto.state is .Dead) && c.proto.has_tx() {
+            flush_conn_tx(mut c, now_ns)
+        }
+        let keep_pumping = hit_limit && c.has_unparsed_rx() && !should_close_conn(c, draining)
+        finish_slot(mut r, slot, move c, draining, false)
+        if keep_pumping {
+            any_remaining = true
+        }
+    }
+    any_remaining
+}
+
+priv fn expire_pending_streams(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    read_ns: u64,
+    read_body_ns: u64,
+    now_ns: u64,
+) -> bool {
+    let expired_ids: Vec<u32> = []
+    for ps in p.pending {
+        let timed_out_read = now_ns >= saturating_add_u64(ps.last_progress_ns, read_ns)
+        let timed_out_body = now_ns >= saturating_add_u64(ps.started_ns, read_body_ns)
+        let timed_out_rpc = if ps.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
+        if timed_out_read || timed_out_body || timed_out_rpc {
+            expired_ids.push(ps.stream_id)
+        }
+    }
+    if expired_ids.is_empty() {
+        return false
+    }
+    for sid in expired_ids {
+        if remove_pending_stream(mut p, mut global_rx_bytes, sid) is .Some(_) {
+            send_grpc_error_trailers(
+                mut p,
+                sid,
+                GrpcError.deadline_exceeded("request stream read deadline exceeded"),
+                false,
+            )
+        }
+    }
+    true
+}
+
+priv fn sweep_deadlines(
+    mut r: Reactor,
+    draining: bool,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let idle_ns = ms_to_ns(r.config.idle_ms)
+    let read_ns = ms_to_ns(r.config.read_progress_ms)
+    let read_body_ns = ms_to_ns(r.config.read_body_ms)
+    let write_ns = ms_to_ns(r.config.write_ms)
+    for slot in 0..r.slots.len() {
+        let .Some(c) = take_slot(mut r, slot) else {
+            continue
+        }
+        if expire_pending_streams(mut c.proto, mut r.global_rx_bytes, read_ns, read_body_ns, now_ns)
+            && !(c.proto.state is .Dead)
+            && c.proto.has_tx() {
+            flush_conn_tx(mut c, now_ns)
+        }
+        let preface_timeout = c.proto.state is .Open
+            && c.proto.h2.frames_received() == 0
+            && now_ns >= saturating_add_u64(c.proto.opened_ns, read_ns)
+        let partial_timeout = if c.proto.partial_frame_since_ns is .Some(since) {
+            now_ns >= saturating_add_u64(since, read_ns)
+        } else {
+            false
+        }
+        let write_timeout = if c.proto.tx_pending_since_ns is .Some(since) {
+            now_ns >= saturating_add_u64(since, write_ns)
+        } else {
+            false
+        }
+        let idle_timeout = c.proto.is_idle() && now_ns >= saturating_add_u64(c.proto.last_meaningful_ns, idle_ns)
+        let timed_out = preface_timeout || partial_timeout || write_timeout || idle_timeout
+        finish_slot(mut r, slot, move c, draining, timed_out)
+    }
+}
+
+priv fn begin_drain_all(
+    mut r: Reactor,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..r.slots.len() {
+        let .Some(c) = take_slot(mut r, slot) else {
+            continue
+        }
+        c.proto.h2.drain(mut c.proto.tx)
+        flush_conn_tx(mut c, now_ns)
+        finish_slot(mut r, slot, move c, true, false)
+    }
+}
+
+priv fn handle_conn_event(
+    ev: std.sys.PollEvent,
+    mut r: Reactor,
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    draining: bool,
+    now_ns: u64,
+) needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
+    let slot = slot_of_token(ev.token.raw)
+    let gen = gen_of_token(ev.token.raw)
+    if slot >= r.slots.len() || r.gens[slot] != gen {
+        return
+    }
+    let .Some(c) = take_slot(mut r, slot) else {
+        return
+    }
+    if ev.error {
+        c.proto.state = ConnState.Dead
+    }
+    if !(c.proto.state is .Dead) && ev.writable && c.proto.has_tx() {
+        flush_conn_tx(mut c, now_ns)
+    }
+    let hit_limit = false
+    if c.has_unparsed_rx() {
+        hit_limit = process_conn_rx(
+            mut c,
+            mut r,
+            slot,
+            gen,
+            work_ch,
+            queued_bytes,
+            MAX_EVENTS_PER_TURN,
+            now_ns,
+        )
+    }
+    if c.proto.state is .Open && !hit_limit && (ev.readable || ev.hangup) {
+        for _ in 0..READ_MAX_CHUNKS_PER_TURN {
+            let conn_used = c.proto.total_rx_bytes()
+            let conn_rem = if r.conn_buf_cap > conn_used { r.conn_buf_cap - conn_used } else { 0 }
+            let global_rem = if r.total_rx_cap > r.global_rx_bytes { r.total_rx_cap - r.global_rx_bytes } else { 0 }
+            let max_read = std.num.min<u64>(READ_CHUNK_BYTES, std.num.min<u64>(conn_rem, global_rem))
+            if max_read == 0 {
+                break
+            }
+            match fd_recv_nonblocking(c.fd, mut c.rx, max_read) {
+                .Moved { .. } => {
+                    sync_unparsed_rx(mut c.proto, mut r.global_rx_bytes, c.rx.len() - c.rx_at)
+                    let saturated = process_conn_rx(
+                        mut c,
+                        mut r,
+                        slot,
+                        gen,
+                        work_ch,
+                        queued_bytes,
+                        MAX_EVENTS_PER_TURN,
+                        now_ns,
+                    )
+                    if !(c.proto.state is .Open) || saturated {
+                        break
+                    }
+                }
+                .Blocked => break
+                .Ended => {
+                    while c.has_unparsed_rx() {
+                        let before = c.rx_at
+                        let frames_before = c.proto.h2.frames_received()
+                        let _ = process_conn_rx(
+                            mut c,
+                            mut r,
+                            slot,
+                            gen,
+                            work_ch,
+                            queued_bytes,
+                            MAX_EVENTS_PER_TURN,
+                            now_ns,
+                        )
+                        if !(c.proto.state is .Open) {
+                            break
+                        }
+                        if c.rx_at == before && c.proto.h2.frames_received() == frames_before {
+                            break
+                        }
+                    }
+                    if c.proto.state is .Open {
+                        let had_truncated_rx = c.rx_at < c.rx.len()
+                        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+                        if had_truncated_rx || c.proto.h2.active() > c.proto.in_flight.len() {
+                            // Truncated partial frame or incomplete peer streams without dispatched workers.
+                            c.proto.h2.drain(mut c.proto.tx)
+                            c.proto.state = ConnState.Closing
+                        } else {
+                            // Valid half-close (`shutdown(SHUT_WR)`): defer `h2.finish()` until in-flight
+                            // workers deliver their responses.
+                            c.proto.state = ConnState.HalfClosed
+                            if c.proto.in_flight.is_empty() {
+                                c.proto.h2.finish() catch {
+                                    http.H2Error { .. } => mark_closing(mut c.proto)
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+                .Failed => {
+                    c.proto.state = ConnState.Dead
+                    break
+                }
+            }
+        }
+    }
+    if !(c.proto.state is .Dead) && c.proto.has_tx() {
+        flush_conn_tx(mut c, now_ns)
+    }
+    finish_slot(mut r, slot, move c, draining, false)
+}
+
+/// Runs a non-blocking HTTP/2 OTLP/gRPC receiver on `listener` until `stop` is cancelled,
+/// driving `http.H2Conn` over `std.sys.Poller` and dispatching decoded linear
+/// `redaction.Unredacted*` batches straight through `ingest.TelemetrySink` via a bounded
+/// worker pool. Does not close `listener`.
+pub fn serve(
+    listener: std.os.Fd,
+    stop: std.tasks.CancelToken,
+    config: ServerConfig,
+) needs {
+    ingest.TelemetrySink
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} fails {
+    std.sys.IoError
+} {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let sip_key = std.crypto.SipKey.random() catch {
+        std.os.Errno { code } => fail std.sys.io(std.sys.IoKind.Other { code: code }, "sip_key")
+    }
+    let h2_cfg = build_h2_config(config)
+    let conn_buf_cap = effective_conn_buf_cap(config)
+    let total_rx_cap = effective_total_rx_cap(config, conn_buf_cap)
+    let queued_bytes_cap = effective_queued_work_cap(config)
+    let max_conns: u64 = if config.max_conns == 0 { 1 } else { config.max_conns }
+
+    let poll = std.sys.Poll.open()?
+    let r = Reactor {
+        poll: move poll
+        last_sweep_ns: std.sys.Clock.now()
+        max_conns: max_conns
+        conn_buf_cap: conn_buf_cap
+        total_rx_cap: total_rx_cap
+        queued_bytes_cap: queued_bytes_cap
+        h2_cfg: h2_cfg
+        sip_key: sip_key
+        config: config.clone()
+    }
+    defer { let _closed = poll_close_quiet(mut r.poll) }
+
+    let waker = r.poll.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+
+    std.sys.Poll.register_fd(
+        mut r.poll,
+        listener.borrow(),
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )?
+
+    let workers = effective_worker_count(config.worker_count)
+    let max_in_flight: u64 = if workers * 4 < 64 { 64 } else { workers * 4 }
+    let work_ch = std.sync.Channel.new<GrpcWorkItem>(max_in_flight)
+    let done_ch = std.sync.Channel.new<GrpcCompletion>(max_in_flight + workers + 16)
+    let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move queued_bytes)
+
+    let has_pending_rx = false
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let loop_err: Option<std.sys.IoError> = .None
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let worker_waker = waker.share()
+                defer std.sys.Waker.release(move worker_waker)
+                let worker_qb = std.sync.Shared.share(queued_bytes)
+                defer std.sync.Shared.release_atomic(move worker_qb)
+                run_worker_loop(work_ch, done_ch, worker_qb, worker_waker, config)
+            }
+            tasks.push_linear(move t)
+        }
+
+        let draining = false
+        let drain_deadline_ns: u64 = 0
+        let listener_registered = true
+
+        loop {
+            let now_ns = std.sys.Clock.now()
+            if !draining && stop.is_cancelled() {
+                draining = true
+                drain_deadline_ns = saturating_add_u64(now_ns, ms_to_ns(config.drain_ms))
+                if listener_registered {
+                    let _dereg = poll_deregister_fd_quiet(mut r.poll, listener.borrow())
+                    listener_registered = false
+                }
+                begin_drain_all(mut r, now_ns)
+            }
+            if draining && (r.open_conns == 0 || now_ns >= drain_deadline_ns) {
+                break
+            }
+
+            let wait_ns: u64 = if has_pending_rx {
+                0
+            } else if draining {
+                let rem = drain_deadline_ns - now_ns
+                if rem < REACTOR_TICK_NS { rem } else { REACTOR_TICK_NS }
+            } else {
+                REACTOR_TICK_NS
+            }
+
+            ready.clear()
+            let waited = try { std.sys.Poll.wait(mut r.poll, mut ready, .Some(wait_ns))? }
+            if waited is .Err(e) {
+                if !e.is_interrupted() {
+                    loop_err = .Some(e)
+                    break
+                }
+            }
+
+            let turn_ns = std.sys.Clock.now()
+            drain_completions(done_ch, mut r, draining, turn_ns)
+
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    if !draining {
+                        accept_connections(listener, mut r, turn_ns)
+                    }
+                    continue
+                }
+                if ev.token.raw == std.sys.WAKE_TOKEN.raw {
+                    continue
+                }
+                handle_conn_event(ev, mut r, work_ch, queued_bytes, draining, turn_ns)
+            }
+
+            has_pending_rx = drain_unparsed_rx_all(mut r, work_ch, queued_bytes, draining, turn_ns)
+            drain_completions(done_ch, mut r, draining, turn_ns)
+            if turn_ns >= saturating_add_u64(r.last_sweep_ns, REACTOR_TICK_NS) {
+                r.last_sweep_ns = turn_ns
+                sweep_deadlines(mut r, draining, turn_ns)
+            }
+            resume_backpressured_conns(mut r, draining)
+        }
+
+        if listener_registered {
+            let _dereg = poll_deregister_fd_quiet(mut r.poll, listener.borrow())
+        }
+        for slot in 0..r.slots.len() {
+            if r.slots[slot] is .Some { .. } {
+                close_slot(mut r, slot)
+            }
+        }
+
+        // Close both channels so workers exit cleanly and never block on late completion sends.
+        work_ch.close()
+        done_ch.close()
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move done_ch)
+
+    if loop_err is .Some(e) {
+        fail e
+    }
+}

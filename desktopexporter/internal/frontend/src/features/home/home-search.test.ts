@@ -68,7 +68,7 @@ describe('cross-signal Home queries', () => {
       expect(child.type).toBe('condition')
       if (child.type === 'condition') expect(child.query.value).toBe(value)
     }
-    const global = predicate(`search(${JSON.stringify(value)})`)
+    const global = predicate(JSON.stringify(value))
     expect(global?.type === 'text' && global.query.value).toBe(value)
     expect(withoutIDs(predicate(queryText(global)))).toEqual(withoutIDs(global))
   })
@@ -95,10 +95,10 @@ describe('cross-signal Home queries', () => {
   })
 
   it.each([
-    'search("  exact spacing  ")',
+    '"  exact spacing  "',
     'body NOT REGEXP "healthcheck"',
-    'search("checkout") AND resource.attributes["service.name"]::VARCHAR = "api"',
-    'search("a\\"b\\\\c") OR severityNumber >= 17',
+    '"checkout" AND resource.attributes["service.name"]::VARCHAR = "api"',
+    '"a\\"b\\\\c" OR severityNumber >= 17',
     'span.attributes["exact"]::BIGINT IN (9007199254740993, -9223372036854775808)',
     'resource.attributes["service.namespace"]::VARCHAR IS NULL',
     'duration > 1.5s',
@@ -122,6 +122,6 @@ describe('cross-signal Home queries', () => {
     expect(url.searchParams.get('start')).toBe('1')
     expect(url.searchParams.get('end')).toBe('2')
     expect(() => predicate(url.searchParams.get('q')!)).not.toThrow()
-    expect(url.searchParams.get('q')).toContain("search('checkout')")
+    expect(url.searchParams.get('q')).toContain("'checkout'")
   })
 })

@@ -22,6 +22,9 @@ copy_pkg() {
 }
 
 copy_pkg "pkg/ids"
+if [ -d "$ROOT/pkg/hostguard" ]; then
+  copy_pkg "pkg/hostguard"
+fi
 if [ -d "$ROOT/pkg/signals" ]; then
   copy_pkg "pkg/signals"
 fi
@@ -76,6 +79,18 @@ fi
 if [ -d "$ROOT/pkg/receiver_otlp_http" ]; then
   copy_pkg "pkg/receiver_otlp_http"
 fi
+if [ -d "$ROOT/pkg/receiver_otlp_grpc" ]; then
+  copy_pkg "pkg/receiver_otlp_grpc"
+fi
+if [ -d "$ROOT/pkg/read_state" ]; then
+  copy_pkg "pkg/read_state"
+fi
+if [ -d "$ROOT/pkg/query_ast" ]; then
+  copy_pkg "pkg/query_ast"
+fi
+if [ -d "$ROOT/pkg/shell_state" ]; then
+  copy_pkg "pkg/shell_state"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
@@ -101,16 +116,16 @@ FAIL=0
 write_probe() {
   local deps="$1"
   local body="$2"
+  local manifest_extra="${3:-}"
   rm -rf "$WS/probe"
   mkdir -p "$WS/probe"
-  cat > "$WS/probe/package.blood" <<EOF
-Package {
-    name: "probe"
-    deps: [
-$deps
-    ]
-}
-EOF
+  {
+    printf 'Package {\n    name: "probe"\n'
+    if [ -n "$manifest_extra" ]; then
+      printf '%s\n' "$manifest_extra"
+    fi
+    printf '    deps: [\n%s\n    ]\n}\n' "$deps"
+  } > "$WS/probe/package.blood"
   printf "%s\n" "$body" > "$WS/probe/lib.blood"
 }
 
@@ -118,7 +133,8 @@ run_positive() {
   local label="$1"
   local deps="$2"
   local body="$3"
-  write_probe "$deps" "$body"
+  local manifest_extra="${4:-}"
+  write_probe "$deps" "$body" "$manifest_extra"
   if out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1); then
     echo "PASS [positive control] $label"
     PASS=$((PASS + 1))
@@ -134,7 +150,8 @@ run_negative() {
   local expect_re="$2"
   local deps="$3"
   local body="$4"
-  write_probe "$deps" "$body"
+  local manifest_extra="${5:-}"
+  write_probe "$deps" "$body" "$manifest_extra"
   set +e
   out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1)
   rc=$?
@@ -337,10 +354,28 @@ if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
   source "$ROOT/scripts/compile_fail_slice_b4.sh"
 fi
 
+# Hostguard compile-fail proofs for sealed AllowedHosts, HostMatcher, Ipv4, and Ipv6 boundaries.
+if [ -f "$ROOT/scripts/compile_fail_hostguard.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_hostguard.sh"
+fi
+
 # Self-telemetry compile-fail proofs for ValidatedEndpoint, SpanToken, TelemetryRecorder, and SelfTelemetry wiring.
 if [ -f "$ROOT/scripts/compile_fail_self_telemetry.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_self_telemetry.sh"
+fi
+
+# Slice gRPC compile-fail and caps:[] purity proofs for pkg/receiver_otlp_grpc.
+if [ -f "$ROOT/scripts/compile_fail_slice_grpc.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_grpc.sh"
+fi
+
+# Slice C1 compile-fail proofs for read_state, query_ast, and shell_state boundaries and caps: [].
+if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_c1.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

@@ -212,7 +212,7 @@ it.each(['pending', 'failed'] as const)(
       options: {
         startTime: '1000000000',
         endTime: '2000000000',
-        queries: homeQueries(parseQuery("search('A')", [])),
+        queries: homeQueries(parseQuery("'A'", [])),
       },
     })
     await view.findByRole('link', { name: /A trace 0/ })
@@ -228,7 +228,7 @@ it.each(['pending', 'failed'] as const)(
         options: {
           startTime: '3000000000',
           endTime: '4000000000',
-          queries: homeQueries(parseQuery("search('B')", [])),
+          queries: homeQueries(parseQuery("'B'", [])),
         },
         revision: 1,
       },

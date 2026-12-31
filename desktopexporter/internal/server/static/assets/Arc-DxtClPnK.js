@@ -1,0 +1,1 @@
+import{Aa as e,Ba as t,Gi as n,Ki as r,dt as i,lt as a,ma as o,pa as s,ua as c,vn as l,za as u}from"./index-BGvNEMIa.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){t(p,!0);let m=l(),h=n(p,d);var g=o(),_=e(g),v=e=>{i(e,r(()=>h))},y=e=>{a(e,r(()=>h))};c(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),s(f,g),u()}export{f as default};

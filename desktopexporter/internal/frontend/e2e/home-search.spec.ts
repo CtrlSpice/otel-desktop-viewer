@@ -259,7 +259,7 @@ test('Home selection, map, telemetry and workspace links share the submitted que
     .getByRole('navigation', { name: 'Primary' })
     .getByRole('link', { name: /^Logs(?: \[|$)/ })
   const target = new URL((await link.getAttribute('href'))!, page.url())
-  expect(target.searchParams.get('q')).toBe("search('declined')")
+  expect(target.searchParams.get('q')).toBe("'declined'")
   expect(target.searchParams.get('start')).toBe(
     String(BigInt(String(reading.startTime)) / 1_000_000n)
   )
