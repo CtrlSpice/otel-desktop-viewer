@@ -1,13 +1,36 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor } from '@testing-library/svelte'
+import {
+  completionStatus,
+  currentCompletions,
+  startCompletion,
+} from '@codemirror/autocomplete'
 import { EditorView } from '@codemirror/view'
 import SearchEditor from './SearchEditor.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { telemetryAPI } from '@/services/telemetry-service'
 import type { FieldDefinition } from '@/search/model'
+import { createPathFieldReference } from './attribute-field-reference'
+import type { AttributeMatch } from '@/services/arrow/arrow-search'
 
 afterEach(() => vi.restoreAllMocks())
+
+function makeAttributeMatch(
+  owner: string,
+  name: string,
+  sampleValues: string[]
+): AttributeMatch {
+  return {
+    name,
+    attributeScope: owner,
+    owner,
+    path: ['attributes', name],
+    type: 'string',
+    matchCount: sampleValues.length,
+    sampleValues: sampleValues.map(value => ({ kind: 'string', value })),
+  }
+}
 
 it('does not discover fields on mount and loads them on search focus', async () => {
   const fields = vi
@@ -81,4 +104,182 @@ it('submits an untouched restored query after its definitions arrive', async () 
   resolve([])
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
   expect(JSON.stringify(submit.mock.calls[0])).toContain('9007199254740993')
+})
+
+it('waits for attribute definitions on first trigger so owner-less attribute values complete immediately', async () => {
+  const serviceNameField = createPathFieldReference(
+    'resource',
+    ['attributes', 'service.name'],
+    'string',
+    'traces'
+  )!
+  let resolveDefinitions!: (fields: FieldDefinition[]) => void
+  vi.spyOn(telemetryAPI, 'getTraceAttributeDefinitions').mockImplementation(
+    () =>
+      new Promise(done => {
+        resolveDefinitions = done
+      })
+  )
+  const matches = vi
+    .spyOn(telemetryAPI, 'searchAttributeMatches')
+    .mockResolvedValue([
+      makeAttributeMatch('resource', 'service.name', ['checkout', 'payments']),
+    ])
+
+  setTestUrl('/traces')
+  const result = renderWithContexts(SearchEditor, {
+    signal: 'traces',
+    onSearchRequest: vi.fn(),
+  })
+  const editor = EditorView.findFromDOM(
+    result.container.querySelector('.cm-editor')!
+  )!
+  const doc = 'service.name = '
+  editor.dispatch({
+    changes: { from: 0, to: 0, insert: doc },
+    selection: { anchor: doc.length },
+  })
+
+  expect(startCompletion(editor)).toBe(true)
+  await waitFor(() => expect(resolveDefinitions).toBeDefined())
+  expect(matches).not.toHaveBeenCalled()
+
+  resolveDefinitions([serviceNameField])
+  await waitFor(() => expect(completionStatus(editor.state)).toBe('active'))
+  expect(matches).toHaveBeenCalledTimes(1)
+  expect(currentCompletions(editor.state).map(option => option.label)).toEqual([
+    'checkout',
+    'payments',
+  ])
+})
+
+it('aborts an in-flight searchAttributeMatches RPC when the user keeps typing', async () => {
+  const serviceNameField = createPathFieldReference(
+    'resource',
+    ['attributes', 'service.name'],
+    'string',
+    'traces'
+  )!
+  vi.spyOn(telemetryAPI, 'getTraceAttributeDefinitions').mockResolvedValue([
+    serviceNameField,
+  ])
+  const signals: Array<AbortSignal | undefined> = []
+  const matches = vi
+    .spyOn(telemetryAPI, 'searchAttributeMatches')
+    .mockImplementation((term, _options, abort) => {
+      signals.push(abort)
+      if (term === '') {
+        return new Promise(() => {})
+      }
+      return Promise.resolve([
+        makeAttributeMatch('resource', 'service.name', ['checkout']),
+      ])
+    })
+
+  setTestUrl('/traces')
+  const result = renderWithContexts(SearchEditor, {
+    signal: 'traces',
+    onSearchRequest: vi.fn(),
+  })
+  const editor = EditorView.findFromDOM(
+    result.container.querySelector('.cm-editor')!
+  )!
+  const doc = 'service.name = '
+  editor.dispatch({
+    changes: { from: 0, to: 0, insert: doc },
+    selection: { anchor: doc.length },
+  })
+
+  expect(startCompletion(editor)).toBe(true)
+  await waitFor(() => expect(matches).toHaveBeenCalledTimes(1))
+  expect(signals[0]?.aborted).toBe(false)
+
+  editor.dispatch({
+    changes: { from: doc.length, insert: 'c' },
+    selection: { anchor: doc.length + 1 },
+    userEvent: 'input.type',
+  })
+
+  await waitFor(() => expect(signals[0]?.aborted).toBe(true))
+  await waitFor(() => expect(completionStatus(editor.state)).toBe('active'))
+  expect(currentCompletions(editor.state).map(option => option.label)).toEqual([
+    'checkout',
+  ])
+})
+
+it('cancels in-flight field value, attribute value, and definition reads on unmount', async () => {
+  const serviceNameField = createPathFieldReference(
+    'resource',
+    ['attributes', 'service.name'],
+    'string',
+    'traces'
+  )!
+  let fieldValuesSignal: AbortSignal | undefined
+  let attributeValuesSignal: AbortSignal | undefined
+
+  vi.spyOn(telemetryAPI, 'getTraceAttributeDefinitions').mockResolvedValue([
+    serviceNameField,
+  ])
+  vi.spyOn(telemetryAPI, 'getFieldValueCompletions').mockImplementation(
+    (_signal, _field, _term, _limit, abort) => {
+      fieldValuesSignal = abort
+      return new Promise(() => {})
+    }
+  )
+  vi.spyOn(telemetryAPI, 'searchAttributeMatches').mockImplementation(
+    (_term, _options, abort) => {
+      attributeValuesSignal = abort
+      return new Promise(() => {})
+    }
+  )
+
+  setTestUrl('/traces')
+  const firstRender = renderWithContexts(SearchEditor, {
+    signal: 'traces',
+    onSearchRequest: vi.fn(),
+  })
+  const firstEditor = EditorView.findFromDOM(
+    firstRender.container.querySelector('.cm-editor')!
+  )!
+  const nameDoc = 'name = '
+  firstEditor.dispatch({
+    changes: { from: 0, to: 0, insert: nameDoc },
+    selection: { anchor: nameDoc.length },
+  })
+  expect(startCompletion(firstEditor)).toBe(true)
+  await waitFor(() => expect(fieldValuesSignal).toBeDefined())
+  expect(fieldValuesSignal?.aborted).toBe(false)
+
+  const attrDoc = 'service.name = '
+  firstEditor.dispatch({
+    changes: { from: 0, to: firstEditor.state.doc.length, insert: attrDoc },
+    selection: { anchor: attrDoc.length },
+  })
+  expect(startCompletion(firstEditor)).toBe(true)
+  await waitFor(() => expect(attributeValuesSignal).toBeDefined())
+  expect(attributeValuesSignal?.aborted).toBe(false)
+
+  firstRender.unmount()
+  expect(fieldValuesSignal?.aborted).toBe(true)
+  expect(attributeValuesSignal?.aborted).toBe(true)
+
+  let definitionsSignal: AbortSignal | undefined
+  vi.spyOn(telemetryAPI, 'getTraceAttributeDefinitions').mockImplementation(
+    abort => {
+      definitionsSignal = abort
+      return new Promise(() => {})
+    }
+  )
+  const secondRender = renderWithContexts(SearchEditor, {
+    signal: 'traces',
+    onSearchRequest: vi.fn(),
+  })
+  await fireEvent.focus(
+    secondRender.getByRole('textbox', { name: 'Search traces' })
+  )
+  await waitFor(() => expect(definitionsSignal).toBeDefined())
+  expect(definitionsSignal?.aborted).toBe(false)
+
+  secondRender.unmount()
+  expect(definitionsSignal?.aborted).toBe(true)
 })

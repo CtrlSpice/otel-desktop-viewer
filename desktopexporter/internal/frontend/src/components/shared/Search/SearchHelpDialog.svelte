@@ -190,6 +190,7 @@
   </div>
   <footer class="help-dialog__footer">
     <span><kbd>Enter</kbd> Run query</span>
+    <span><kbd>Tab</kbd> Accept suggestion</span>
     <span><kbd>Ctrl + Space</kbd> Suggestions</span>
     <span><kbd>Esc</kbd> Close</span>
   </footer>
