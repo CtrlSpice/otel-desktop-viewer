@@ -53,7 +53,7 @@ Running viewers also expose the same MCP tools over Streamable HTTP at `http://<
 | Option | Default | Behaviour |
 | --- | --- | --- |
 | `--host <address>` | `localhost` | Hostname or IP address for the viewer HTTP server and both OTLP receivers. |
-| `--allowed-host <host>` | Omitted | Additional hostname, `.domain` suffix (matching the bare domain and subdomains), or IP address allowed in HTTP `Host` and `Origin` headers (repeatable, comma-separated, without scheme or port, CLI-only). |
+| `--allowed-host <host>` | Omitted | Additional hostname, `.domain` suffix (matching the bare domain and subdomains), or IP address allowed in HTTP `Host` and `Origin` headers (repeatable, comma-separated, without scheme or port, CLI-only). Scope leading-dot suffixes to your own domain or tailnet, not broad public TLDs such as `.com`. |
 | `--browser-port <port>` | `8000` | Web UI, viewer API, and Streamable HTTP MCP (`/mcp`) port. |
 | `--http <port>` | `4318` | OTLP HTTP receiver port. |
 | `--grpc <port>` | `4317` | OTLP gRPC receiver port. |

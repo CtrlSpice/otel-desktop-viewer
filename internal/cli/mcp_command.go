@@ -60,7 +60,7 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 	cmd.Flags().StringVar(&endpoint, "endpoint", "", "Viewer HTTP endpoint (disables autostart when set)")
 	cmd.Flags().StringVar(&dbPath, "db", "", "DuckDB file path for autostarted or matched viewer (omit for managed sessions)")
 	cmd.Flags().StringVar(&host, "host", "", "Address used when autostarting a local viewer")
-	cmd.Flags().StringArrayVar(&allowedHosts, "allowed-host", nil, "Additional hostname, .domain suffix, or IP allowed when autostarting a local viewer (repeatable)")
+	cmd.Flags().StringArrayVar(&allowedHosts, "allowed-host", nil, "Additional hostname, .domain suffix, or IP allowed when autostarting a local viewer (repeatable, comma-separated)")
 	cmd.Flags().IntVar(&browserPort, "browser-port", 0, "Viewer HTTP port when autostarting a local viewer")
 	cmd.Flags().IntVar(&httpPort, "http", 0, "OTLP HTTP port when autostarting a local viewer")
 	cmd.Flags().IntVar(&grpcPort, "grpc", 0, "OTLP gRPC port when autostarting a local viewer")

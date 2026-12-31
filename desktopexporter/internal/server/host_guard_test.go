@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ import (
 func TestParseHostHeaderAndValidPort(t *testing.T) {
 	t.Run("valid ports", func(t *testing.T) {
 		for _, port := range []string{"1", "80", "443", "8000", "65535"} {
-			assert.True(t, isValidPort(port), "port=%q", port)
+			assert.True(t, hostguard.IsValidPort(port), "port=%q", port)
 		}
 	})
 
@@ -42,7 +43,7 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			" 80",
 			"80\t",
 		} {
-			assert.False(t, isValidPort(port), "port=%q", port)
+			assert.False(t, hostguard.IsValidPort(port), "port=%q", port)
 		}
 	})
 
@@ -67,7 +68,7 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			{"192.168.1.50:8000", "192.168.1.50", "8000"},
 			{"dev-box.local:8000", "dev-box.local", "8000"},
 		} {
-			gotHost, gotPort, ok := parseHostPort(tc.raw)
+			gotHost, gotPort, ok := hostguard.ParseHostPort(tc.raw)
 			assert.True(t, ok, "raw=%q", tc.raw)
 			assert.Equal(t, tc.wantHost, gotHost, "raw=%q", tc.raw)
 			assert.Equal(t, tc.wantPort, gotPort, "raw=%q", tc.raw)
@@ -157,7 +158,7 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			"0x7f.0.0.1:8000",
 			"l\xc3\xb6calhost:8000",
 		} {
-			gotHost, gotPort, ok := parseHostPort(raw)
+			gotHost, gotPort, ok := hostguard.ParseHostPort(raw)
 			assert.False(t, ok, "expected rejection for raw=%q (got %q:%q)", raw, gotHost, gotPort)
 		}
 	})
@@ -179,7 +180,7 @@ func TestParseBindHost(t *testing.T) {
 			{"[FD00:0:0:0:0:0:0:1]:8000", "fd00::1"},
 			{"Dev-Box.Local:8000", "dev-box.local"},
 		} {
-			got, ok := parseBindHost(tc.bindAddr)
+			got, ok := hostguard.ParseExplicitBindHost(tc.bindAddr)
 			assert.True(t, ok, "bindAddr=%q", tc.bindAddr)
 			assert.Equal(t, tc.want, got, "bindAddr=%q", tc.bindAddr)
 		}
@@ -206,7 +207,7 @@ func TestParseBindHost(t *testing.T) {
 			"[192.168.1.50]:8000",
 			"192.168.1.50",
 		} {
-			got, ok := parseBindHost(bindAddr)
+			got, ok := hostguard.ParseExplicitBindHost(bindAddr)
 			assert.False(t, ok, "expected rejection for bindAddr=%q (got %q)", bindAddr, got)
 		}
 	})
@@ -469,11 +470,12 @@ func TestIsAllowedHost(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			matcher := hostguard.NewHostMatcher(tc.bindAddr, hostguard.AllowedHosts{})
 			for _, host := range tc.allowed {
-				assert.True(t, isAllowedHost(host, tc.bindAddr), "bind=%q host=%q", tc.bindAddr, host)
+				assert.True(t, matcher.AllowHost(host), "bind=%q host=%q", tc.bindAddr, host)
 			}
 			for _, host := range tc.denied {
-				assert.False(t, isAllowedHost(host, tc.bindAddr), "bind=%q host=%q", tc.bindAddr, host)
+				assert.False(t, matcher.AllowHost(host), "bind=%q host=%q", tc.bindAddr, host)
 			}
 		})
 	}
@@ -491,7 +493,7 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"http://[::1]:3001",
 		"http://[0:0:0:0:0:0:0:1]:3001",
 	} {
-		assert.True(t, isLoopbackOrigin(allowed), allowed)
+		assert.True(t, hostguard.IsLoopbackOrigin(allowed), allowed)
 	}
 
 	for _, blocked := range []string{
@@ -524,7 +526,7 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"http://0.0.0.0:5173",
 		"http://[::]:5173",
 	} {
-		assert.False(t, isLoopbackOrigin(blocked), blocked)
+		assert.False(t, hostguard.IsLoopbackOrigin(blocked), blocked)
 	}
 }
 
@@ -542,7 +544,7 @@ func TestIsSameOrigin(t *testing.T) {
 			{"http://[fd00:0:0:0:0:0:0:1]:8000", "[fd00::1]:8000"},
 			{"https://[FD00::1]", "[fd00:0:0:0:0:0:0:1]"},
 		} {
-			assert.True(t, isSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
+			assert.True(t, hostguard.IsSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
 		}
 	})
 
@@ -569,7 +571,7 @@ func TestIsSameOrigin(t *testing.T) {
 			{"ftp://192.168.1.50:8000", "192.168.1.50:8000"},
 			{"http://dev%2dbox.local:8000", "dev-box.local:8000"},
 		} {
-			assert.False(t, isSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
+			assert.False(t, hostguard.IsSameOrigin(tc.origin, tc.requestHost), "origin=%q host=%q", tc.origin, tc.requestHost)
 		}
 	})
 }
@@ -766,6 +768,38 @@ func TestHostGuardBindModesAndLegitimateAccess(t *testing.T) {
 
 		// Cross-origin request from a LAN IP to localhost is still blocked unless explicitly configured in --allowed-host.
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "127.0.0.1:8000", rpcBody, map[string]string{"Origin": "http://192.168.1.50:8000"}).Code)
+
+		// Cross-origin requests targeting an allowed unicast IP are blocked and receive no CORS headers.
+		evilRPC := send(s, http.MethodPost, "/rpc", "192.168.1.50:8000", rpcBody, map[string]string{"Origin": "https://evil.example"})
+		assert.Equal(t, http.StatusForbidden, evilRPC.Code)
+		assert.Empty(t, evilRPC.Header().Get("Access-Control-Allow-Origin"))
+
+		evilMCPPost := send(s, http.MethodPost, "/mcp", "192.168.1.50:8000", mcpInitBody, map[string]string{"Origin": "https://evil.example"})
+		assert.Equal(t, http.StatusForbidden, evilMCPPost.Code)
+		assert.Empty(t, evilMCPPost.Header().Get("Access-Control-Allow-Origin"))
+
+		evilMCPGet := send(s, http.MethodGet, "/mcp", "192.168.1.50:8000", "", map[string]string{"Origin": "https://evil.example"})
+		assert.Equal(t, http.StatusForbidden, evilMCPGet.Code)
+		assert.Empty(t, evilMCPGet.Header().Get("Access-Control-Allow-Origin"))
+
+		evilOptions := send(s, http.MethodOptions, "/rpc", "192.168.1.50:8000", "", map[string]string{
+			"Origin":                         "https://evil.example",
+			"Access-Control-Request-Method":  http.MethodPost,
+			"Access-Control-Request-Headers": "Content-Type",
+		})
+		assert.Empty(t, evilOptions.Header().Get("Access-Control-Allow-Origin"))
+
+		// Same-origin requests to a wildcard-allowed unicast IP succeed without CORS allow headers.
+		sameOriginOptions := send(s, http.MethodOptions, "/rpc", "192.168.1.50:8000", "", map[string]string{
+			"Origin":                         "http://192.168.1.50:8000",
+			"Access-Control-Request-Method":  http.MethodPost,
+			"Access-Control-Request-Headers": "Content-Type",
+		})
+		assert.Empty(t, sameOriginOptions.Header().Get("Access-Control-Allow-Origin"))
+
+		sameOriginRPC := send(s, http.MethodPost, "/rpc", "192.168.1.50:8000", rpcBody, map[string]string{"Origin": "http://192.168.1.50:8000"})
+		assert.Equal(t, http.StatusOK, sameOriginRPC.Code)
+		assert.Empty(t, sameOriginRPC.Header().Get("Access-Control-Allow-Origin"))
 
 		for _, badHost := range []string{"0.0.0.0:8000", "[::]:8000", "evil.example:8000", "otel.internal:8000"} {
 			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", badHost, "", nil).Code, badHost)

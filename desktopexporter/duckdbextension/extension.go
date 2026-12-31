@@ -103,6 +103,11 @@ func (e *DuckDBExtension) Redactor() *redaction.Redactor {
 }
 
 func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
+	allowedHosts, err := hostguard.ParseAllowedHosts(e.cfg.AllowedHosts)
+	if err != nil {
+		return err
+	}
+
 	var (
 		dbPath         string
 		managedDir     string
@@ -196,12 +201,6 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 	} else {
 		storageID, err = settings.StorageID("", dbPath)
 	}
-	if err != nil {
-		_ = str.Close()
-		return err
-	}
-
-	allowedHosts, err := hostguard.ParseAllowedHosts(e.cfg.AllowedHosts)
 	if err != nil {
 		_ = str.Close()
 		return err

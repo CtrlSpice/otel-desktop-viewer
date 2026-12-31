@@ -79,9 +79,23 @@ func TestParseAllowedHostsValid(t *testing.T) {
 		assert.False(t, ah.MatchesHost("bad-.example.com"))
 		assert.False(t, ah.MatchesHost("bad_sub.example.com"))
 		assert.False(t, ah.MatchesHost("example.com."))
+		assert.False(t, ah.MatchesHost(".example.com"))
 		assert.False(t, ah.MatchesHost("a..example.com"))
 		assert.False(t, ah.MatchesHost("example.com:8000"))
 		assert.False(t, ah.MatchesHost("[fd00::1]"))
+	})
+
+	t.Run("single-label domain suffixes match bare label and subdomains only", func(t *testing.T) {
+		ah, err := ParseAllowedHosts([]string{".local", ".internal"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{".local", ".internal"}, ah.Patterns())
+
+		for _, matched := range []string{"local", "dev-box.local", "a.b.local", "internal", "otel.internal", "a.b.internal"} {
+			assert.True(t, ah.MatchesHost(matched), "host=%q", matched)
+		}
+		for _, rejected := range []string{".local", ".internal", "evillocal", "evilinternal", "local.", "-bad.local"} {
+			assert.False(t, ah.MatchesHost(rejected), "host=%q", rejected)
+		}
 	})
 
 	t.Run("RFC 1123 length boundaries accepted", func(t *testing.T) {
@@ -149,6 +163,8 @@ func TestParseAllowedHostsRejectsInvalid(t *testing.T) {
 		{name: "octal unspecified", raw: []string{"0000.0.0.0"}},
 		{name: "shorthand loopback", raw: []string{"127.1"}},
 		{name: "hex loopback", raw: []string{"0x7f000001"}},
+		{name: "uppercase hex loopback", raw: []string{"0X7f000001"}},
+		{name: "bare hex prefix", raw: []string{"0x"}},
 		{name: "octal loopback", raw: []string{"0177.0.0.1"}},
 		{name: "out-of-range ipv4", raw: []string{"999.999.999.999"}},
 		{name: "suffix ipv4", raw: []string{".192.168.1.50"}},
@@ -196,7 +212,9 @@ func TestShorthandIPv4RejectedAcrossBindHostAndOrigin(t *testing.T) {
 		"0000.0.0.0",
 		"127.1",
 		"0177.0.0.1",
+		"0x",
 		"0x7f000001",
+		"0X7f000001",
 		"0X7F000001",
 		"0x7f.0.0.1",
 		"127.0.0.0x1",
@@ -219,6 +237,35 @@ func TestShorthandIPv4RejectedAcrossBindHostAndOrigin(t *testing.T) {
 			assert.True(t, m.AllowHost("localhost:8000"))
 		})
 	}
+
+	t.Run("valid hex-letter hostnames are accepted", func(t *testing.T) {
+		validHosts := []string{
+			"dead.beef.local",
+			"cafe",
+			"deadbeef",
+			"a1b2c3d4e5f6",
+			"0xweb",
+		}
+		ah, err := ParseAllowedHosts(validHosts)
+		require.NoError(t, err)
+		m := NewHostMatcher("127.0.0.1:8000", ah)
+
+		for _, h := range validHosts {
+			gotHost, gotPort, ok := ParseHostPort(h + ":8000")
+			assert.True(t, ok, "ParseHostPort(%q)", h)
+			assert.Equal(t, h, gotHost, "ParseHostPort(%q)", h)
+			assert.Equal(t, "8000", gotPort, "ParseHostPort(%q)", h)
+
+			scheme, originHost, originPort, ok := ParseOrigin("https://" + h + ":8443")
+			assert.True(t, ok, "ParseOrigin(%q)", h)
+			assert.Equal(t, "https", scheme, "ParseOrigin(%q)", h)
+			assert.Equal(t, h, originHost, "ParseOrigin(%q)", h)
+			assert.Equal(t, "8443", originPort, "ParseOrigin(%q)", h)
+
+			assert.True(t, ah.MatchesHost(h), "MatchesHost(%q)", h)
+			assert.True(t, m.AllowHost(h+":8000"), "AllowHost(%q)", h)
+		}
+	})
 
 	t.Run("malformed bracketed host:port in bindAddr fails closed", func(t *testing.T) {
 		m := NewHostMatcher("[dev-box.local:9999]:8000", AllowedHosts{})
@@ -288,16 +335,22 @@ func TestLoopbackSubdomainsRFC6761(t *testing.T) {
 		assert.False(t, m.AllowCORSOrigin("https://"+allowed), "https cors=%s", allowed)
 	}
 
+	longLocalhost := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 52) + ".localhost"
+	require.Len(t, longLocalhost, 254)
+
 	for _, denied := range []string{
 		".localhost:8000",
+		"..localhost:8000",
 		"a..localhost:8000",
 		"-a.localhost:8000",
 		"a-.localhost:8000",
 		"a_b.localhost:8000",
 		"otel.localhost.:8000",
 		"evillocalhost:8000",
+		"evil-localhost:8000",
 		"localhost.evil.example:8000",
 		strings.Repeat("a", 64) + ".localhost:8000",
+		longLocalhost + ":8000",
 	} {
 		assert.False(t, m.AllowHost(denied), "host=%q", denied)
 		assert.False(t, IsLoopbackOrigin("http://"+denied), "origin=http://%s", denied)

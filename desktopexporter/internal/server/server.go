@@ -353,30 +353,6 @@ func (s *HTTPServer) originGuard(next http.Handler) http.Handler {
 	})
 }
 
-func isAllowedHost(rawHost, bindAddr string) bool {
-	return hostguard.NewHostMatcher(bindAddr, hostguard.AllowedHosts{}).AllowHost(rawHost)
-}
-
-func parseBindHost(bindAddr string) (string, bool) {
-	return hostguard.ParseExplicitBindHost(bindAddr)
-}
-
-func parseHostPort(rawHost string) (string, string, bool) {
-	return hostguard.ParseHostPort(rawHost)
-}
-
-func isValidPort(port string) bool {
-	return hostguard.IsValidPort(port)
-}
-
-func isLoopbackOrigin(origin string) bool {
-	return hostguard.IsLoopbackOrigin(origin)
-}
-
-func isSameOrigin(origin, requestHost string) bool {
-	return hostguard.IsSameOrigin(origin, requestHost)
-}
-
 func (s *HTTPServer) serveArrow(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.host.rpcHandler.ServeArrow(w, r)

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -607,9 +608,15 @@ func TestMCPAutostartHardening(t *testing.T) {
 		rawArgs, rerr := os.ReadFile(argsFile)
 		require.NoError(t, rerr)
 		gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
-		assert.Contains(t, gotArgs, "--allowed-host")
-		assert.Contains(t, gotArgs, "otel.internal")
-		assert.Contains(t, gotArgs, ".ts.net")
+		wantAllowedArgs := []string{"--allowed-host", "otel.internal", "--allowed-host", ".ts.net"}
+		found := false
+		for i := 0; i+len(wantAllowedArgs) <= len(gotArgs); i++ {
+			if slices.Equal(gotArgs[i:i+len(wantAllowedArgs)], wantAllowedArgs) {
+				found = true
+				break
+			}
+		}
+		assert.True(t, found, "expected contiguous %v in %v", wantAllowedArgs, gotArgs)
 	})
 
 	t.Run("rejects invalid AllowedHosts before spawning child", func(t *testing.T) {

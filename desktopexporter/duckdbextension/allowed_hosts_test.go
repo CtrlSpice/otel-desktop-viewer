@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,4 +72,26 @@ func TestDuckDBExtensionWiresAllowedHostsToHTTPServer(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 		assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 	})
+}
+
+func TestDuckDBExtensionStartRejectsInvalidAllowedHostsBeforeStoreInit(t *testing.T) {
+	ctx := context.Background()
+	managedDir := t.TempDir()
+
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
+	cfg.Endpoint = "127.0.0.1:0"
+	cfg.ManagedDir = managedDir
+	cfg.AllowedHosts = []string{"http://bad.example"}
+
+	ext, err := newDuckDBExtension(cfg, extensiontest.NewNopSettings(Type).TelemetrySettings, "")
+	require.NoError(t, err)
+
+	err = ext.Start(ctx, componenttest.NewNopHost())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schemes are not allowed")
+
+	entries, readErr := os.ReadDir(managedDir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries, "invalid AllowedHosts must fail before creating a store or mutating managed selection")
 }

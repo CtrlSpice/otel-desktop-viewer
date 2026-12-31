@@ -97,18 +97,12 @@ func (a AllowedHosts) Patterns() []string {
 // MatchesHost reports whether a bare host (without brackets or port) matches
 // any configured exact entry or leading-dot domain suffix.
 func (a AllowedHosts) MatchesHost(host string) bool {
-	if host == "" || a.IsEmpty() {
+	if host == "" || a.IsEmpty() || !isVisibleASCII(host) {
 		return false
-	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if c <= 0x20 || c >= 0x7f {
-			return false
-		}
 	}
 	if strings.Contains(host, ":") {
 		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || addr.IsUnspecified() {
+		if err != nil || !isCanonicalIPv6(addr) || addr.IsUnspecified() {
 			return false
 		}
 		_, ok := a.exact[addr.String()]
@@ -257,14 +251,8 @@ func IsSameOrigin(origin, requestHost string) bool {
 // info, path, query, fragment (including trailing '#' or '?'), or whitespace,
 // returning its lowercase scheme, canonical host, and explicit port.
 func ParseOrigin(origin string) (scheme, host, port string, ok bool) {
-	if origin == "" || strings.ContainsAny(origin, "#?") {
+	if origin == "" || strings.ContainsAny(origin, "#?") || !isVisibleASCII(origin) {
 		return "", "", "", false
-	}
-	for i := 0; i < len(origin); i++ {
-		c := origin[i]
-		if c <= 0x20 || c >= 0x7f {
-			return "", "", "", false
-		}
 	}
 	u, err := url.Parse(origin)
 	if err != nil {
@@ -293,14 +281,8 @@ func ParseOrigin(origin string) (scheme, host, port string, ok bool) {
 // numeric or hex IPv4 literals (0, 0.0, 0x0, 0000.0.0.0, 127.1, 0x7f000001)
 // are rejected.
 func ParseHostPort(rawHost string) (host, port string, ok bool) {
-	if rawHost == "" {
+	if rawHost == "" || !isVisibleASCII(rawHost) {
 		return "", "", false
-	}
-	for i := 0; i < len(rawHost); i++ {
-		c := rawHost[i]
-		if c <= 0x20 || c >= 0x7f {
-			return "", "", false
-		}
 	}
 	if strings.ContainsAny(rawHost, `/\@?#%,;`) {
 		return "", "", false
@@ -365,7 +347,7 @@ func normalizeHost(host string, bracketed bool) (string, bool) {
 	}
 	if bracketed {
 		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || addr.IsUnspecified() {
+		if err != nil || !isCanonicalIPv6(addr) || addr.IsUnspecified() {
 			return "", false
 		}
 		return addr.String(), true
@@ -409,7 +391,7 @@ func parseBindTarget(bindAddr string) bindTarget {
 	}
 	if bracketed {
 		addr, err := netip.ParseAddr(bindHost)
-		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		if err != nil || !isCanonicalIPv6(addr) {
 			return bindTarget{}
 		}
 		if addr.IsUnspecified() {
@@ -434,11 +416,8 @@ func parseBindTarget(bindAddr string) bindTarget {
 }
 
 func parseAllowedHostEntry(entry string) (entryKind, string, error) {
-	for i := 0; i < len(entry); i++ {
-		c := entry[i]
-		if c <= 0x20 || c >= 0x7f {
-			return 0, "", fmt.Errorf("invalid allowed host %q: whitespace and control characters are not allowed (%s)", entry, allowedHostExpectation)
-		}
+	if !isVisibleASCII(entry) {
+		return 0, "", fmt.Errorf("invalid allowed host %q: whitespace and control characters are not allowed (%s)", entry, allowedHostExpectation)
 	}
 	if strings.Contains(entry, "://") {
 		return 0, "", fmt.Errorf("invalid allowed host %q: schemes are not allowed (%s)", entry, allowedHostExpectation)
@@ -462,7 +441,7 @@ func parseAllowedHostEntry(entry string) (entryKind, string, error) {
 			return 0, "", fmt.Errorf("invalid allowed host %q: malformed bracketed IPv6 address (%s)", entry, allowedHostExpectation)
 		}
 		addr, err := netip.ParseAddr(rawIP)
-		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		if err != nil || !isCanonicalIPv6(addr) {
 			return 0, "", fmt.Errorf("invalid allowed host %q: invalid IPv6 address (%s)", entry, allowedHostExpectation)
 		}
 		if addr.IsUnspecified() {
@@ -474,7 +453,7 @@ func parseAllowedHostEntry(entry string) (entryKind, string, error) {
 	if strings.Contains(entry, ":") {
 		addr, err := netip.ParseAddr(entry)
 		if err == nil {
-			if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			if !isCanonicalIPv6(addr) {
 				return 0, "", fmt.Errorf("invalid allowed host %q: invalid IPv6 address (%s)", entry, allowedHostExpectation)
 			}
 			if addr.IsUnspecified() {
@@ -517,6 +496,19 @@ func parseAllowedHostEntry(entry string) (entryKind, string, error) {
 	return entryExact, lower, nil
 }
 
+func isVisibleASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalIPv6(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.Zone() == ""
+}
+
 func hasForbiddenControlOrNonASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -529,7 +521,7 @@ func hasForbiddenControlOrNonASCII(s string) bool {
 
 func isDirectNonUnspecifiedIP(host string) bool {
 	addr, err := netip.ParseAddr(host)
-	return err == nil && !addr.IsUnspecified() && !addr.Is4In6() && addr.Zone() == ""
+	return err == nil && !addr.IsUnspecified() && (addr.Is4() || isCanonicalIPv6(addr))
 }
 
 func isValidHostname(host string) bool {

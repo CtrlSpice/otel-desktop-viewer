@@ -170,7 +170,7 @@ func newRootCommandWithDefaults(
 	root.PersistentFlags().BoolP("help", "h", false, "Help for this command")
 	root.Flags().SortFlags = false
 	root.Flags().StringVar(&options.Host, "host", options.Host, "Address used by viewer/OTLP receivers")
-	root.Flags().StringArrayVar(&options.AllowedHosts, "allowed-host", nil, "Additional hostname, .domain suffix, or IP allowed in Host/Origin headers (repeatable)")
+	root.Flags().StringArrayVar(&options.AllowedHosts, "allowed-host", nil, "Additional hostname, .domain suffix, or IP allowed in Host/Origin headers (repeatable, comma-separated)")
 	root.Flags().IntVar(&options.HTTPPort, "http", options.HTTPPort, "OTLP HTTP port")
 	root.Flags().IntVar(&options.GRPCPort, "grpc", options.GRPCPort, "OTLP gRPC port")
 	root.Flags().IntVar(&options.BrowserPort, "browser-port", options.BrowserPort, "Viewer HTTP port")
@@ -474,7 +474,7 @@ AGENT GUIDE
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
-      --allowed-host stringArray            Additional hostname, .domain suffix, or IP allowed in Host/Origin headers (repeatable)
+      --allowed-host stringArray            Additional hostname, .domain suffix, or IP allowed in Host/Origin headers (repeatable, comma-separated)
       --http int                            OTLP HTTP port (default 4318)
       --grpc int                            OTLP gRPC port (default 4317)
       --browser-port int                    Viewer HTTP port (default 8000)
