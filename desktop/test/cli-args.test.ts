@@ -79,6 +79,11 @@ test('buildCollectorArgs forwards --open-browser in bare, =, and space-separated
 test('buildCollectorArgs forwards explicit viewer flags in both = and space-separated forms', () => {
   const args = buildCollectorArgs([
     '--host=127.0.0.1',
+    '--allowed-host',
+    'otel.internal',
+    '--allowed-host=.ts.net,192.168.1.50',
+    '--allowed-host',
+    '[2001:db8::1]',
     '--browser-port',
     '8123',
     '--http=14318',
@@ -97,6 +102,11 @@ test('buildCollectorArgs forwards explicit viewer flags in both = and space-sepa
   ])
   assert.deepEqual(args, [
     '--host=127.0.0.1',
+    '--allowed-host',
+    'otel.internal',
+    '--allowed-host=.ts.net,192.168.1.50',
+    '--allowed-host',
+    '[2001:db8::1]',
     '--browser-port',
     '8123',
     '--http=14318',
@@ -194,6 +204,12 @@ test('buildCollectorArgs rejects invalid --open-browser values, out-of-range por
   assert.throws(() => buildCollectorArgs(['--http', '70000']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--grpc', 'abc']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--db']), /Missing value/)
+  assert.throws(() => buildCollectorArgs(['--allowed-host']), /Missing value/)
+  assert.throws(() => buildCollectorArgs(['--allowed-host=']), /Missing value/)
+  assert.throws(
+    () => buildCollectorArgs(['--allowed-host', '--browser-port']),
+    /Missing value/
+  )
   assert.throws(
     () => buildCollectorArgs(['--redact-key-pattern', '--browser-port']),
     /Missing value/

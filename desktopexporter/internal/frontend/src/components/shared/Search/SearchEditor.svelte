@@ -11,6 +11,7 @@
     autocompletion,
     closeBrackets,
     type CompletionContext,
+    type CompletionSource,
   } from '@codemirror/autocomplete'
   import { forceLinting } from '@codemirror/lint'
   import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
@@ -28,12 +29,15 @@
   import type { FilterDescriptor } from '@/components/shared/Toolbar/filter-types'
   import { queryLanguageSupport } from './codemirror/query-language'
   import { createQueryCompletionSource } from './codemirror/completions'
-  import { createFieldValueCache } from '@/components/shared/Search/codemirror/field-value-cache'
+  import {
+    createFieldValueCache,
+    type FieldValueCache,
+  } from '@/components/shared/Search/codemirror/field-value-cache'
   import { createFieldValueSource } from '@/components/shared/Search/codemirror/field-value-completions'
   import { storedKindForField } from './attribute-field-reference'
   import { createQueryLinter } from './codemirror/linter'
   import { queryTheme } from './codemirror/theme'
-  import { createQueryKeymap } from './codemirror/keymap'
+  import { closeCompletionIfOpen, createQueryKeymap } from './codemirror/keymap'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Cancel01Icon } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
@@ -125,7 +129,8 @@
       : []),
   ])
   const fieldValues = createReadMap<string, string[]>()
-  const attributeValues = createReadMap<CompletionContext, string[]>()
+  const attributeValues = createReadMap<number, string[]>()
+  let nextAttributeReadId = 0
   let definitionsWanted = $state(false)
   let pendingRestoration: string | undefined
 
@@ -226,6 +231,7 @@
   }
 
   function onSubmit() {
+    closeCompletionIfOpen(editorView)
     const text = editorView?.state.doc.toString() ?? ''
     if (signal && !definitionsLoaded && text.trim()) {
       pendingRestoration = text
@@ -269,9 +275,11 @@
 
   function clearSearch() {
     if (editorView) {
+      closeCompletionIfOpen(editorView)
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: '' },
       })
+      forceLinting(editorView)
     }
     searchError = null
     onSubmit()
@@ -300,6 +308,107 @@
   $effect(() => {
     onSearchError?.(searchError)
   })
+
+  function waitForDefinitions(context: CompletionContext): Promise<boolean> {
+    if (!signal || definitionsLoaded) return Promise.resolve(true)
+    return new Promise(resolve => {
+      if (context.aborted) {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const finish = (ready: boolean) => {
+        if (settled) return
+        settled = true
+        resolve(ready)
+      }
+      context.addEventListener('abort', () => finish(false), {
+        onDocChange: true,
+      })
+      definitionsWanted = true
+      void tick()
+        .then(() => fieldRead.completion)
+        .then(
+          () => finish(!context.aborted),
+          () => finish(false)
+        )
+    })
+  }
+
+  async function fetchAttributeValues(
+    activeSignal: SearchSignal,
+    field: FieldDefinition,
+    term: string,
+    context: CompletionContext
+  ): Promise<string[]> {
+    if (context.aborted) return []
+    const readId = nextAttributeReadId++
+    const read = attributeValues.for(readId)
+    context.addEventListener(
+      'abort',
+      () => {
+        attributeValues.delete(readId)
+      },
+      { onDocChange: true }
+    )
+    try {
+      await read.load(async abort => {
+        const matches = await telemetryAPI.searchAttributeMatches(
+          term,
+          {
+            signal: activeSignal,
+            owner: field.owner,
+            path: field.path,
+            type: storedKindForField(field),
+          },
+          abort
+        )
+        return matches.flatMap(match =>
+          match.sampleValues.flatMap(attributeSampleText)
+        )
+      })
+      return read.data ?? []
+    } finally {
+      attributeValues.delete(readId)
+    }
+  }
+
+  function createCompletionSources(
+    fieldValueCache: FieldValueCache | null
+  ): CompletionSource[] {
+    const querySource = createQueryCompletionSource(
+      () => availableFields,
+      signal
+    )
+    const sources: CompletionSource[] = [
+      context => {
+        if (!signal || definitionsLoaded) return querySource(context)
+        return (async () => {
+          if (!(await waitForDefinitions(context))) return null
+          return querySource(context)
+        })()
+      },
+    ]
+
+    if (fieldValueCache && signal) {
+      const activeSignal = signal
+      const valueSource = createFieldValueSource(
+        fieldValueCache,
+        () => availableFields,
+        (field, term, context) =>
+          fetchAttributeValues(activeSignal, field, term, context),
+        activeSignal
+      )
+      sources.push(async context => {
+        if (!definitionsLoaded && !(await waitForDefinitions(context))) {
+          return null
+        }
+        return valueSource(context)
+      })
+    }
+
+    return sources
+  }
 
   onMount(() => {
     const mountEl = editorContainer
@@ -333,64 +442,46 @@
         multilineQueryPaste,
         autocompletion({
           // Fetch values only after the user selects an exact field.
-          override: [
-            async context => {
-              let fields = availableFields
-              if (signal && !definitionsLoaded) {
-                definitionsWanted = true
-                await tick()
-                await fieldRead.completion
-                fields = availableFields
-              }
-              if (context.aborted) return null
-              return createQueryCompletionSource(() => fields, signal)(context)
-            },
-            ...(fieldValueCache
-              ? [
-                  // Column values and exact selected attribute paths.
-                  createFieldValueSource(
-                    fieldValueCache,
-                    () => availableFields,
-                    async (field, term, context) => {
-                      const read = attributeValues.for(context)
-                      context.addEventListener('abort', () =>
-                        attributeValues.delete(context)
-                      )
-                      await read.load(async abort => {
-                        const matches =
-                          await telemetryAPI.searchAttributeMatches(
-                            term,
-                            {
-                              signal,
-                              owner: field.owner,
-                              path: field.path,
-                              type: storedKindForField(field),
-                            },
-                            abort
-                          )
-                        return matches.flatMap(match =>
-                          match.sampleValues.flatMap(attributeSampleText)
-                        )
-                      })
-                      attributeValues.delete(context)
-                      return read.data ?? []
-                    }
-                  ),
-                ]
-              : []),
-          ],
+          override: createCompletionSources(fieldValueCache),
+          defaultKeymap: false,
+          interactionDelay: 0,
           activateOnTyping: true,
           icons: false,
         }),
         createQueryLinter(() => availableFields, signal),
         createQueryKeymap(onSubmit),
         ...queryTheme,
-        tooltips({ position: 'fixed' }),
+        tooltips({
+          position: 'fixed',
+          tooltipSpace: view => {
+            const doc = view.dom.ownerDocument.documentElement
+            const pad = 12
+            const verticalPad = pad + 14
+            if (
+              doc.clientWidth <= pad * 2 ||
+              doc.clientHeight <= verticalPad * 2
+            ) {
+              return {
+                top: 0,
+                left: 0,
+                right: doc.clientWidth,
+                bottom: doc.clientHeight,
+              }
+            }
+            return {
+              top: verticalPad,
+              left: pad,
+              right: doc.clientWidth - pad,
+              bottom: doc.clientHeight - verticalPad,
+            }
+          },
+        }),
         closeBrackets(),
         history(),
         EditorView.updateListener.of(update => {
           if (update.docChanged) {
             pendingRestoration = undefined
+            searchError = null
             queryText = update.state.doc.toString()
           }
         }),
@@ -430,6 +521,7 @@
       const next = route.query.q ?? ''
       if (next === routeQuery || !editorView) return
       routeQuery = next
+      closeCompletionIfOpen(editorView)
       editorView.dispatch({
         changes: { from: 0, to: editorView.state.doc.length, insert: next },
       })
@@ -439,6 +531,9 @@
 
   onDestroy(() => {
     editorView?.destroy()
+    attributeValues.dispose()
+    fieldValues.dispose()
+    fieldRead.dispose()
   })
 </script>
 

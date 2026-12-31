@@ -31,10 +31,12 @@ func OpenAPIDocument() map[string]any {
 			"get": map[string]any{"operationId": doc.id, "summary": doc.summary, "tags": []string{"Discovery"}, "responses": map[string]any{
 				"200": apiResponse(doc.summary, doc.media, schema),
 				"304": map[string]any{"description": "ETag matches If-None-Match."},
+				"403": apiResponse("Disallowed Host header.", "text/plain", text),
 			}},
 			"head": map[string]any{"operationId": doc.id + "Headers", "summary": doc.summary + " headers", "tags": []string{"Discovery"}, "responses": map[string]any{
 				"200": map[string]any{"description": "Content-Type, Content-Length and ETag."},
 				"304": map[string]any{"description": "ETag matches If-None-Match."},
+				"403": map[string]any{"description": "Disallowed Host header."},
 			}},
 		}
 	}
@@ -62,7 +64,7 @@ func OpenAPIDocument() map[string]any {
 		}}},
 		"responses": map[string]any{
 			"200": apiResponse("JSON-RPC result or method error. Preserve numeric precision when parsing.", "application/json", object),
-			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+			"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 			"500": apiResponse("Response encoding failed.", "text/plain", text),
 		},
 	}}
@@ -87,6 +89,7 @@ func OpenAPIDocument() map[string]any {
 				"type": "object", "required": []string{"otlpHttpPort"},
 				"properties": map[string]any{"otlpHttpPort": integer, "otlpGrpcPort": integer},
 			}),
+			"403": apiResponse("Disallowed Host header.", "text/plain", text),
 			"503": apiResponse("OTLP HTTP import is not configured.", "text/plain", text),
 		},
 	}}
@@ -96,6 +99,7 @@ func OpenAPIDocument() map[string]any {
 			"description": "In external --db mode, managed is false and databases is empty.",
 			"responses": map[string]any{
 				"200": apiResponse("Managed session status and file list; Cache-Control: no-store.", "application/json", databaseList),
+				"403": apiResponse("Disallowed Host header.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),
 				"500": apiResponse("Listing managed databases failed.", "text/plain", text),
 			},
@@ -107,7 +111,7 @@ func OpenAPIDocument() map[string]any {
 			"responses": map[string]any{
 				"201": apiResponse("Updated session list after creating and activating the database; Cache-Control: no-store.", "application/json", databaseList),
 				"400": apiResponse("Invalid session name or JSON request.", "text/plain", text),
-				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+				"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),
 				"409": apiResponse("Database already exists, or session switching is unsupported.", "text/plain", text),
 				"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
@@ -122,7 +126,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": apiResponse("Updated session list after switching active database; Cache-Control: no-store.", "application/json", databaseList),
 			"400": apiResponse("Invalid session name or JSON request.", "text/plain", text),
-			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+			"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 			"404": apiResponse("Database not found.", "text/plain", text),
 			"408": apiResponse("Request canceled.", "text/plain", text),
 			"409": apiResponse("Database switching is only available in managed session mode.", "text/plain", text),
@@ -206,6 +210,7 @@ func OpenAPIDocument() map[string]any {
 			"description": "Reports effective startup and redaction settings, saved overrides in settings.json, defaults, per-field sources, and whether saved startup changes require a viewer restart.",
 			"responses": map[string]any{
 				"200": apiResponse("Current settings snapshot, with Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"403": apiResponse("Disallowed Host header.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),
 				"500": apiResponse("Reading settings failed.", "text/plain", text),
 				"503": apiResponse("Settings management is unavailable.", "text/plain", text),
@@ -218,7 +223,7 @@ func OpenAPIDocument() map[string]any {
 			"responses": map[string]any{
 				"200": apiResponse("Updated settings snapshot, with Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
 				"400": apiResponse("Invalid settings value or JSON payload.", "text/plain", text),
-				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+				"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),
 				"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
 				"500": apiResponse("Saving settings failed.", "text/plain", text),
@@ -229,7 +234,10 @@ func OpenAPIDocument() map[string]any {
 	paths["/api/changes"] = map[string]any{"get": map[string]any{
 		"operationId": "committedChanges", "summary": "Watch for database changes that require a refresh", "tags": []string{"Viewer UI"},
 		"description": "Each connection starts with the current process-local revision (decimal). Rerun queries after reconnecting. One event can cover several writes; it cannot identify an import or confirm completion.",
-		"responses":   map[string]any{"200": apiResponse("SSE snapshots and keepalive comments until disconnect or server shutdown.", "text/event-stream", text)},
+		"responses": map[string]any{
+			"200": apiResponse("SSE snapshots and keepalive comments until disconnect or server shutdown.", "text/event-stream", text),
+			"403": apiResponse("Disallowed Host header.", "text/plain", text),
+		},
 	}}
 	paths["/api/import-target/{signal}"] = map[string]any{"post": map[string]any{
 		"operationId": "findImportTarget", "summary": "Find a stored record to open after import", "tags": []string{"Viewer UI"},
@@ -239,7 +247,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": apiResponse("Stored record ID, or null if no match exists.", "application/json", map[string]any{"type": []string{"object", "null"}, "required": []string{"id"}, "properties": map[string]any{"id": text, "spanId": text}}),
 			"400": apiResponse("Invalid target or unsupported signal.", "text/plain", text),
-			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+			"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 			"413": apiResponse("Target exceeds 20 MiB.", "text/plain", text),
 			"500": apiResponse("Lookup failed.", "text/plain", text),
 		},
@@ -296,7 +304,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": apiResponse("Imported evaluation counts and optional partial row rejection notes, with Cache-Control: no-store.", "application/json", evalImportResultSchema),
 			"400": apiResponse("Malformed or unsupported evaluation container.", "application/json", evalImportErrSchema),
-			"403": apiResponse("Cross-origin request blocked.", "application/json", evalImportErrSchema),
+			"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "application/json", evalImportErrSchema),
 			"408": apiResponse("Request canceled.", "application/json", evalImportErrSchema),
 			"413": apiResponse("Upload exceeds 512 MiB.", "application/json", evalImportErrSchema),
 			"500": apiResponse("Evaluation import failed.", "application/json", evalImportErrSchema),
@@ -315,7 +323,7 @@ func OpenAPIDocument() map[string]any {
 		"responses": map[string]any{
 			"200": arrowSuccess,
 			"400": apiResponse("Invalid JSON, parameters, query or cancelled request.", "application/json", apiErrorSchema()),
-			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+			"403": apiResponse("Cross-origin or disallowed Host header request blocked.", "text/plain", text),
 			"404": apiResponse("Unsupported method, missing entity or expired exact-value reference.", "application/json", apiErrorSchema()),
 			"413": apiResponse("Parameter body exceeds 1 MiB.", "text/plain", text),
 			"500": apiResponse("Internal error before streaming begins.", "application/json", apiErrorSchema()),
@@ -325,6 +333,7 @@ func OpenAPIDocument() map[string]any {
 		"200": apiResponse("OTLP JSON attachment; Cache-Control: no-store. Preserve the bytes to retain exact numeric values.", "application/json", object),
 		"206": apiResponse("Requested byte range of the OTLP JSON document; not necessarily a standalone JSON value.", "application/json", map[string]any{"type": "string", "format": "binary"}),
 		"400": apiResponse("Invalid identifier, selection, duplicate parameter or unsupported format.", "text/plain", text),
+		"403": apiResponse("Disallowed Host header.", "text/plain", text),
 		"404": apiResponse("Signal or selected record not found.", "text/plain", text),
 		"416": apiResponse("Requested byte range cannot be satisfied.", "text/plain", text),
 		"422": apiResponse("Unsupported stored metric type.", "text/plain", text),

@@ -3,20 +3,36 @@ import { EditorState } from '@codemirror/state'
 import { CompletionContext } from '@codemirror/autocomplete'
 import { createQueryCompletionSource } from './completions'
 import { queryLanguage } from './query-language'
+import { findComparisonValueContext } from './value-context'
 import { getFieldsBySignal } from '@/constants/fields'
 import { OPERATORS, type FieldDefinition } from '@/search/model'
+import { createPathFieldReference } from '../attribute-field-reference'
 
-const fields = getFieldsBySignal('traces')
-const source = createQueryCompletionSource(() => fields)
+const traceFields = getFieldsBySignal('traces')
+const logFields = getFieldsBySignal('logs')
+const metricFields = getFieldsBySignal('metrics')
 
-function complete(doc: string, pos = doc.length, explicit = false) {
+function completeWith(
+  fields: FieldDefinition[],
+  doc: string,
+  pos = doc.length,
+  explicit = false,
+  signal?: 'traces' | 'logs' | 'metrics'
+) {
   const state = EditorState.create({ doc, extensions: [queryLanguage] })
-  return source(new CompletionContext(state, pos, explicit))
+  return createQueryCompletionSource(
+    () => fields,
+    signal
+  )(new CompletionContext(state, pos, explicit))
 }
 
-function labels(doc: string, pos?: number): string[] | null {
-  const r = complete(doc, pos)
-  return r ? r.options.map(o => o.label) : null
+function complete(doc: string, pos = doc.length, explicit = false) {
+  return completeWith(traceFields, doc, pos, explicit, 'traces')
+}
+
+function labels(doc: string, pos?: number, explicit = false): string[] | null {
+  const result = complete(doc, pos, explicit)
+  return result ? result.options.map(option => option.label) : null
 }
 
 const caseDistinctFields: FieldDefinition[] = [
@@ -43,21 +59,9 @@ const caseDistinctFields: FieldDefinition[] = [
   },
 ]
 
-function caseDistinctLabels(doc: string): string[] | null {
-  const state = EditorState.create({ doc, extensions: [queryLanguage] })
-  const result = createQueryCompletionSource(() => caseDistinctFields)(
-    new CompletionContext(state, doc.length, false)
-  )
-  return result ? result.options.map(option => option.label) : null
-}
-
 describe('case-distinct attribute completions', () => {
   it('displays and inserts every exact received key', () => {
-    const state = EditorState.create({ doc: 'en', extensions: [queryLanguage] })
-    const result = createQueryCompletionSource(() => caseDistinctFields)(
-      new CompletionContext(state, 2, false)
-    )
-
+    const result = completeWith(caseDistinctFields, 'en')
     expect(result?.options.map(option => [option.label, option.apply])).toEqual(
       [
         ['ENV', 'event.attributes["ENV"]::BIGINT '],
@@ -67,20 +71,7 @@ describe('case-distinct attribute completions', () => {
     )
   })
 
-  it('offers operators for the exact selected attribute only', () => {
-    expect(caseDistinctLabels('env ')).toContain('CONTAINS')
-    expect(caseDistinctLabels('env ')).not.toContain('>')
-    expect(caseDistinctLabels('Env ')).toEqual(['=', 'IS NULL'])
-    expect(caseDistinctLabels('ENV ')).toEqual(['>'])
-  })
-
-  it('does not resolve a non-exact attribute casing', () => {
-    expect(caseDistinctLabels('eNv ')).not.toContain('=')
-    expect(caseDistinctLabels('eNv ')).not.toContain('CONTAINS')
-    expect(caseDistinctLabels('eNv ')).not.toContain('>')
-  })
-
-  it('keeps built-ins first while making a colliding attribute explicit', () => {
+  it('keeps native fields before colliding attributes on equal length', () => {
     const native: FieldDefinition = {
       name: 'name',
       type: 'string',
@@ -96,15 +87,12 @@ describe('case-distinct attribute completions', () => {
       path: ['attributes', 'Name'],
       operators: [OPERATORS.EQUALS],
     }
-    const state = EditorState.create({ doc: 'na', extensions: [queryLanguage] })
-    const result = createQueryCompletionSource(() => [attribute, native])(
-      new CompletionContext(state, state.doc.length, false)
-    )
-
-    expect(result?.options.map(option => option.label)).toContain('name')
-    expect(result?.options.find(option => option.label === 'Name')?.apply).toBe(
-      'span.attributes["Name"]::VARCHAR '
-    )
+    const result = completeWith([attribute, native], 'na')
+    expect(result?.options.map(option => option.label)).toEqual([
+      'name',
+      'Name',
+    ])
+    expect(result?.options[1].apply).toBe('span.attributes["Name"]::VARCHAR ')
   })
 })
 
@@ -133,21 +121,14 @@ describe('attribute identity completions', () => {
     },
   ]
 
-  function variantCompletions(available: FieldDefinition[], doc = 'att') {
-    const state = EditorState.create({ doc, extensions: [queryLanguage] })
-    return createQueryCompletionSource(
-      () => available,
+  it('deduplicates and sorts tuples by owner, exact key, and stored kind', () => {
+    const result = completeWith(
+      [variants[0], variants[2], variants[1], variants[1]],
+      'att',
+      3,
+      false,
       'traces'
-    )(new CompletionContext(state, doc.length, false))
-  }
-
-  it('deduplicates and sorts tuples by scope, exact key, and stored kind', () => {
-    const result = variantCompletions([
-      variants[0],
-      variants[2],
-      variants[1],
-      variants[1],
-    ])
+    )
     expect(result?.options.map(option => option.apply)).toEqual([
       'resource.attributes["attempts"]::BIGINT ',
       'span.attributes["attempts"]::BIGINT ',
@@ -155,228 +136,430 @@ describe('attribute identity completions', () => {
     ])
   })
 
-  it('offers operators for the inserted identity', () => {
-    const text = "span.attributes['attempts']::VARCHAR "
-    const result = variantCompletions(variants, text)
-    expect(result?.options.map(option => option.label)).toContain('CONTAINS')
-    expect(result?.options.map(option => option.label)).not.toContain('>')
+  it('re-selects all variants for a selected attribute token without trailing space', () => {
+    const doc = 'span.attributes["attempts"]::BIGINT'
+    const state = EditorState.create({
+      doc,
+      selection: { anchor: 0, head: doc.length },
+      extensions: [queryLanguage],
+    })
+    const result = createQueryCompletionSource(
+      () => variants,
+      'traces'
+    )(new CompletionContext(state, doc.length, true))
+    expect(result?.options.map(option => option.apply)).toEqual([
+      'resource.attributes["attempts"]::BIGINT',
+      'span.attributes["attempts"]::BIGINT',
+      'span.attributes["attempts"]::VARCHAR',
+    ])
   })
 })
 
-describe('field positions', () => {
-  it('offers fields and operators after WHERE', () => {
-    expect(labels('WHERE na')).toContain('name')
-    expect(labels('WHERE name ')).toContain('LIKE')
+describe('prefix filtering and ranking', () => {
+  const serviceName = createPathFieldReference(
+    'resource',
+    ['attributes', 'service.name'],
+    'string',
+    'traces'
+  )!
+  const serviceVersion = createPathFieldReference(
+    'resource',
+    ['attributes', 'service.version'],
+    'string',
+    'traces'
+  )!
+  const httpRoute = createPathFieldReference(
+    'span',
+    ['attributes', 'http.route'],
+    'string',
+    'traces'
+  )!
+  const httpMethod = createPathFieldReference(
+    'span',
+    ['attributes', 'http.request.method'],
+    'string',
+    'traces'
+  )!
+  const nestedField = createPathFieldReference(
+    'log',
+    ['attributes', 'nested', 0, '0', ''],
+    'int64',
+    'logs'
+  )!
+  const bodySeverity = createPathFieldReference(
+    'log',
+    ['body', 0, 'severity'],
+    'string',
+    'logs'
+  )!
+  const paymentTimeout = createPathFieldReference(
+    'span',
+    ['attributes', 'payment.timeout_ms'],
+    'int64',
+    'traces'
+  )!
+  const richTraceFields = [
+    ...traceFields,
+    serviceName,
+    serviceVersion,
+    httpRoute,
+    httpMethod,
+    paymentTimeout,
+  ]
+
+  it('ranks exact matches first, flat before nested, and shorter names first', () => {
+    const nestedName = createPathFieldReference(
+      'span',
+      ['attributes', 'service', 'name'],
+      'string',
+      'traces'
+    )!
+    const serviceList = completeWith(
+      [...richTraceFields, nestedName],
+      'service',
+      7,
+      false,
+      'traces'
+    )
+    expect(serviceList?.options.map(option => option.label)).toEqual([
+      'service.name',
+      'serviceIdentity',
+      'service.version',
+      '["service","name"]',
+    ])
+
+    const httpList = completeWith(richTraceFields, 'http', 4, false, 'traces')
+    expect(httpList?.options.map(option => option.label)).toEqual([
+      'http.route',
+      'http.request.method',
+    ])
+
+    const exact = completeWith(richTraceFields, 'name', 4, false, 'traces')
+    expect(exact?.options[0].label).toBe('name')
   })
 
-  it('completes the required range separator', () => {
-    expect(labels('duration BETWEEN 1s ')).toEqual(['AND'])
-    expect(labels('duration BETWEEN 1s A')).toEqual(['AND'])
-  })
-  it('offers fields at the start of a word', () => {
-    expect(labels('dur')).toContain('duration')
+  it('keeps completing dotted prefixes', () => {
+    expect(
+      completeWith(richTraceFields, 'http.r', 6, false, 'traces')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['http.route', 'http.request.method'])
+    expect(
+      completeWith(
+        richTraceFields,
+        'service.n',
+        9,
+        false,
+        'traces'
+      )?.options.map(option => option.label)
+    ).toEqual(['service.name'])
+    const resultStatus: FieldDefinition = {
+      name: 'result.score',
+      type: 'float64',
+      owner: 'result',
+      path: ['result.score'],
+      operators: [OPERATORS.EQUALS],
+    }
+    expect(
+      completeWith([resultStatus], 'result.s')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['result.score'])
   })
 
-  it('offers fields after AND, either case', () => {
-    // Static fields only here: service.name is a discovered attribute the
-    // live editor merges in, invisible to this unit's field list.
-    expect(labels('name = x AND sta')).toContain('statusCode')
-    expect(labels('name = x and sta')).toContain('statusCode')
+  it('matches nested fields by their first display segment and rejects mid-word matches', () => {
+    const logWithNested = [...logFields, nestedField, bodySeverity]
+    expect(
+      completeWith(logWithNested, 'nested', 6, false, 'logs')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['["nested",0,"0",""]'])
+    expect(
+      completeWith(logWithNested, 'body', 4, false, 'logs')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['body', '["body",0,"severity"]'])
+
+    expect(
+      completeWith(logWithNested, 'sev', 3, false, 'logs')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['severityText', 'severityNumber'])
+    expect(completeWith(richTraceFields, 'timeout')).toBeNull()
+    expect(completeWith(richTraceFields, 'notafield')).toBeNull()
   })
 
-  it('offers fields inside an open group', () => {
-    expect(labels('(ki')).toContain('kind')
-  })
-})
-
-describe('operator positions', () => {
-  it('offers operators once a field name is complete and followed by a space', () => {
-    expect(labels('name ')).toEqual(
-      expect.arrayContaining(['=', '!=', 'CONTAINS'])
+  it('puts native fields before flat and nested attributes on explicit Ctrl+Space', () => {
+    const result = completeWith(
+      [nestedField, serviceName, ...logFields],
+      '',
+      0,
+      true,
+      'logs'
+    )
+    const optionLabels = result?.options.map(option => option.label) ?? []
+    expect(optionLabels.indexOf('body')).toBeGreaterThanOrEqual(0)
+    expect(optionLabels.indexOf('service.name')).toBeGreaterThan(
+      optionLabels.indexOf('timestamp')
+    )
+    expect(optionLabels.indexOf('["nested",0,"0",""]')).toBeGreaterThan(
+      optionLabels.indexOf('service.name')
     )
   })
 
-  it("offers the field's own operators, not every operator", () => {
-    const ops = labels('duration ')
-    expect(ops).toEqual(expect.arrayContaining(['>', '<', '>=']))
-    expect(ops).not.toContain('CONTAINS')
+  it('puts primary native fields before secondary native fields and attributes on Ctrl+Space', () => {
+    const result = completeWith(
+      [serviceName, ...traceFields],
+      '',
+      0,
+      true,
+      'traces'
+    )
+    const optionLabels = result?.options.map(option => option.label) ?? []
+    const lastPrimaryIndex = Math.max(
+      optionLabels.indexOf('kind'),
+      optionLabels.indexOf('name'),
+      optionLabels.indexOf('duration'),
+      optionLabels.indexOf('statusCode')
+    )
+    const firstSecondaryIndex = Math.min(
+      optionLabels.indexOf('droppedAttributesCount'),
+      optionLabels.indexOf('event.name'),
+      optionLabels.indexOf('serviceIdentity')
+    )
+    expect(lastPrimaryIndex).toBeGreaterThanOrEqual(0)
+    expect(firstSecondaryIndex).toBeGreaterThan(lastPrimaryIndex)
+    expect(optionLabels.indexOf('service.name')).toBeGreaterThan(
+      firstSecondaryIndex
+    )
   })
 
-  it('offers operators after a field name inside a group', () => {
-    expect(labels('(name ')).toEqual(expect.arrayContaining(['=']))
-  })
-
-  it('keeps offering fields while the name may still be extended', () => {
-    // Cursor still touching the word: the user may be typing something
-    // longer, so field names remain the useful suggestion.
-    expect(labels('name')).toContain('traceId')
-  })
-
-  it('does not mistake a non-field word for a field name', () => {
-    // Both of these end in a space after a word, which is the shape the
-    // operator branch keys on -- neither is a field.
-    expect(labels('notafield ')).toContain('traceId')
-    expect(labels('name = x AND ')).toContain('statusCode')
-  })
-
-  it('accepting a field inserts the space that ends it', () => {
-    // Which is also what makes the operator list fire next, so picking a
-    // field leads to picking an operator without a guessed keystroke.
-    const r = complete('nam')
-    const name = r!.options.find(o => o.label === 'name')
-    expect(name?.apply).toBe('name ')
-  })
-
-  it('stays quiet inside an unterminated quoted string', () => {
-    // An open string swallows the Comparison guard: the error-recovered node
-    // ends before the trailing space, so a field-shaped word inside the value
-    // looks like a field awaiting an operator. A string is unterminated the
-    // whole time it is being typed, so this is the common case.
-    // The source falls through to its usual fallback here; the contract is
-    // that operators are not offered, not that nothing is.
-    expect(labels('x = "name ')).not.toContain('=')
-    expect(labels('statusMessage = "error: name ')).not.toContain('CONTAINS')
-  })
-
-  it('is escape-aware about quotes when deciding a string is open', () => {
-    // The \" belongs to the value; counting it as a delimiter would make the
-    // string look closed and re-open the hole above.
-    expect(labels('x = "a\\" name ')).not.toContain('=')
-  })
-
-  it('replaces the whole word when accepting a field mid-name', () => {
-    const r = complete('name = x', 2)
-    expect(r).not.toBeNull()
-    expect(r!.from).toBe(0)
-    expect(r!.to).toBe(4)
-  })
-
-  it("offers a field's own operators while typing one after its name", () => {
-    const r = complete('name C')
-    expect(r).not.toBeNull()
-    expect(r!.options.map(o => o.label)).toContain('CONTAINS')
-    // Anchored at the typed prefix, so accepting replaces "C" rather than
-    // appending after it.
-    expect(r!.from).toBe('name '.length)
-  })
-
-  it('offers symbol operators from a symbol prefix', () => {
-    const r = complete('duration >')
-    expect(r).not.toBeNull()
-    expect(r!.options.map(o => o.label)).toContain('>=')
-    expect(r!.from).toBe('duration '.length)
-  })
-
-  it('marks further typing as continuation, so the list filters not closes', () => {
-    const r = complete('name C')
-    const validFor = r!.validFor
-    expect(validFor).toBeInstanceOf(RegExp)
-    if (!(validFor instanceof RegExp)) {
-      throw new Error('Expected validFor to be a regular expression')
-    }
-    expect(validFor.test('CONT')).toBe(true)
-    expect(validFor.test('!=')).toBe(true)
-  })
-
-  it('offers SQL null and negated regexp operators', () => {
-    const r = complete('name C')
-    const syms = r!.options.map(o => o.label)
-    expect(syms).toContain('IS NULL')
-    expect(syms).toContain('IS NOT NULL')
-    expect(syms).toContain('NOT REGEXP')
+  it('formats native field metadata without redundant prose, info, or section headers', () => {
+    const result = completeWith(
+      [
+        ...traceFields,
+        {
+          name: 'result.score',
+          type: 'float64',
+          owner: 'result',
+          path: ['result.score'],
+          description: 'ignored',
+          operators: [OPERATORS.EQUALS],
+        },
+      ],
+      '',
+      0,
+      true,
+      'traces'
+    )
+    const nameOpt = result?.options.find(option => option.label === 'name')
+    const durationOpt = result?.options.find(
+      option => option.label === 'duration'
+    )
+    const scopeOpt = result?.options.find(
+      option => option.label === 'scope.name'
+    )
+    const scoreOpt = result?.options.find(
+      option => option.label === 'result.score'
+    )
+    expect(nameOpt?.detail).toBe('Span · String')
+    expect(durationOpt?.detail).toBe('Span · Integer')
+    expect(scopeOpt?.detail).toBe('Scope · String')
+    expect(scoreOpt?.detail).toBe('Result · Float')
+    expect(result?.options.every(option => option.info === undefined)).toBe(
+      true
+    )
+    expect(result?.options.every(option => option.section === undefined)).toBe(
+      true
+    )
   })
 })
 
-describe('after a complete expression', () => {
-  it('offers boolean continuations and a result limit', () => {
-    expect(labels('kind = Server ')).toEqual(['AND', 'OR', 'LIMIT'])
+describe('silent non-field positions and no SQL keywords', () => {
+  it('returns null for SQL keyword and operator positions', () => {
+    expect(complete('name ')).toBeNull()
+    expect(complete('name C')).toBeNull()
+    expect(complete('duration >')).toBeNull()
+    expect(complete('duration BETWEEN 1s ')).toBeNull()
+    expect(complete('kind = Server ')).toBeNull()
+    expect(complete('name = "checkout" ')).toBeNull()
+    expect(complete('service.name = "checkout" foo')).toBeNull()
   })
 
-  it('filters to AND while typing it', () => {
-    const r = complete('kind = Server A')
-    expect(r!.options.map(o => o.label)).toEqual(['AND', 'OR', 'LIMIT'])
-    expect(r!.from).toBe('kind = Server '.length)
+  it('stays silent when empty or after separators unless explicit', () => {
+    expect(complete('')).toBeNull()
+    expect(complete('kind = Server AND ')).toBeNull()
+    expect(complete('kind = Server AND (')).toBeNull()
+    expect(complete('notafield ')).toBeNull()
+    expect(complete('x = "name ')).toBeNull()
+    expect(complete('x = "a\\" name ')).toBeNull()
+
+    expect(labels('', 0, true)).toContain('name')
+    expect(labels('kind = Server AND ', undefined, true)).toContain('kind')
+    expect(labels('kind = Server AND (', undefined, true)).toContain('kind')
   })
 
-  it('works inside an unclosed group', () => {
-    expect(labels('(kind = Server ')).toEqual(['AND', 'OR'])
+  it('offers fields while typing after WHERE, AND, and open groups', () => {
+    expect(labels('WHERE na')).toContain('name')
+    expect(labels('dur')).toContain('duration')
+    expect(labels('name = x AND sta')).toContain('statusCode')
+    expect(labels('name = x and sta')).toContain('statusCode')
+    expect(labels('(ki')).toContain('kind')
   })
 
-  it('but an empty open group is not a complete expression', () => {
-    expect(labels('(ki')).not.toEqual(['AND', 'OR', 'LIMIT'])
+  it('replaces the full field token mid-name without doubling spaces', () => {
+    const result = complete('name = x', 2)
+    expect(result?.from).toBe(0)
+    expect(result?.to).toBe(4)
+    const nameOption = result?.options.find(option => option.label === 'name')
+    expect(nameOption?.apply).toBe('name')
   })
 
-  it('ignores parentheses inside an explicit quoted attribute key', () => {
-    expect(labels('span.attributes["open(key"]::VARCHAR = "value" ')).toEqual([
-      'AND',
-      'OR',
-      'LIMIT',
+  it('replaces a field name before BETWEEN without appending a double space', () => {
+    const result = complete('duration BETWEEN 1 AND 2', 3)
+    expect(result?.from).toBe(0)
+    expect(result?.to).toBe(8)
+    const durationOption = result?.options.find(
+      option => option.label === 'duration'
+    )
+    expect(durationOption?.apply).toBe('duration')
+  })
+
+  it('inserts a trailing space when accepting a brand new field', () => {
+    const result = complete('nam')
+    const nameOption = result?.options.find(option => option.label === 'name')
+    expect(nameOption?.apply).toBe('name ')
+  })
+})
+
+describe('enum value completions', () => {
+  it('offers live enum options for trace, log, and metric enum fields', () => {
+    expect(labels('statusCode = ')).toEqual(['Unset', 'Ok', 'Error'])
+    expect(labels('kind = ')).toEqual([
+      'Unspecified',
+      'Internal',
+      'Server',
+      'Client',
+      'Producer',
+      'Consumer',
     ])
-    expect(labels('(span.attributes["close)key"]::VARCHAR = "value" ')).toEqual(
-      ['AND', 'OR']
+    expect(
+      completeWith(
+        logFields,
+        'severityText = ',
+        15,
+        false,
+        'logs'
+      )?.options.map(option => option.label)
+    ).toEqual(['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'])
+    expect(
+      completeWith(metricFields, 'type = ', 7, false, 'metrics')?.options.map(
+        option => option.label
+      )
+    ).toEqual(['Gauge', 'Sum', 'Histogram', 'ExponentialHistogram', 'Empty'])
+  })
+
+  it('ranks startsWith enum matches before substring matches', () => {
+    expect(labels('kind = er')).toEqual([
+      'Internal',
+      'Server',
+      'Producer',
+      'Consumer',
+    ])
+    expect(labels('statusCode = o')).toEqual(['Ok', 'Error'])
+  })
+
+  it('completes enum values with spaces inside an unclosed quoted string', () => {
+    const customFields: FieldDefinition[] = [
+      {
+        name: 'status',
+        type: 'string',
+        owner: 'result',
+        path: ['status'],
+        operators: [OPERATORS.EQUALS],
+        enumValues: ['Not Started', 'In Progress', 'Done'],
+      },
+    ]
+    const result = completeWith(customFields, 'status = "In P')
+    expect(result?.from).toBe('status = "'.length)
+    expect(result?.options.map(option => option.label)).toEqual(['In Progress'])
+  })
+
+  it('handles IN arrays and quotes cleanly', () => {
+    expect(complete('statusCode IN ')).toBeNull()
+    const opened = complete('statusCode IN (')
+    expect(opened?.from).toBe('statusCode IN ('.length)
+    expect(opened?.options.map(option => option.label)).toEqual([
+      'Unset',
+      'Ok',
+      'Error',
+    ])
+
+    const quoted = complete('statusCode IN ("O')
+    expect(quoted?.from).toBe('statusCode IN ("'.length)
+    expect(quoted?.options.find(option => option.label === 'Ok')?.apply).toBe(
+      'Ok"'
+    )
+
+    expect(complete('statusCode IN ("Ok"')).toBeNull()
+    expect(
+      complete('statusCode IN ("Ok", E')?.options.map(option => option.label)
+    ).toEqual(['Error', 'Unset'])
+  })
+
+  it('scans IN arrays with quoted parens and commas accurately', () => {
+    const afterQuotedParen = complete('statusCode IN ("a)b", ')
+    expect(afterQuotedParen?.from).toBe('statusCode IN ("a)b", '.length)
+    expect(afterQuotedParen?.options.map(option => option.label)).toEqual([
+      'Unset',
+      'Ok',
+      'Error',
+    ])
+
+    const commaDoc = 'statusCode IN ("a, b'
+    const commaState = EditorState.create({
+      doc: commaDoc,
+      extensions: [queryLanguage],
+    })
+    const commaCtx = findComparisonValueContext(
+      new CompletionContext(commaState, commaDoc.length, false),
+      traceFields,
+      'traces'
+    )
+    expect(commaCtx).not.toBeNull()
+    expect(commaCtx?.from).toBe('statusCode IN ("'.length)
+    expect(commaCtx?.typed).toBe('a, b')
+    expect(commaCtx?.openQuote).toBe('"')
+  })
+
+  it('omits detail and info on enum options', () => {
+    const result = complete('statusCode = ')
+    expect(result?.options.every(option => option.detail === undefined)).toBe(
+      true
+    )
+    expect(result?.options.every(option => option.info === undefined)).toBe(
+      true
     )
   })
 })
 
 describe('id shapes', () => {
-  it('builds unfiltered field = hex conditions for 16-char hex', () => {
-    const r = complete('69b92b2b89e59215')
-    expect(r).not.toBeNull()
-    expect(r!.options.map(o => o.label)).toEqual([
-      'spanId = 69b92b2b89e59215',
-      'link.spanId = 69b92b2b89e59215',
-    ])
-  })
-
-  it('offers trace fields for 32-char hex', () => {
-    const r = complete('474ba3f3d156b778e927b2811aede70a')
-    expect(r!.options.map(o => o.label)).toEqual([
+  it('builds unfiltered field = hex conditions for 16-char and 32-char hex', () => {
+    expect(
+      complete('69b92b2b89e59215')?.options.map(option => option.label)
+    ).toEqual(['spanId = 69b92b2b89e59215', 'link.spanId = 69b92b2b89e59215'])
+    expect(
+      complete('474ba3f3d156b778e927b2811aede70a')?.options.map(
+        option => option.label
+      )
+    ).toEqual([
       'traceId = 474ba3f3d156b778e927b2811aede70a',
       'link.traceId = 474ba3f3d156b778e927b2811aede70a',
     ])
   })
-})
 
-describe('review findings', () => {
-  it('array item completions anchor at the item, not the bracket', () => {
-    const first = complete('statusCode IN (O')
-    expect(first).not.toBeNull()
-    expect(first!.from).toBe('statusCode IN ('.length)
-    const later = complete('statusCode IN (Ok, E')
-    expect(later).not.toBeNull()
-    expect(later!.from).toBe('statusCode IN (Ok, '.length)
-  })
-
-  it('offers fields immediately after AND, before any typing', () => {
-    const r = complete('kind = Server AND ')
-    expect(r).not.toBeNull()
-    expect(r!.options.map(o => o.label)).toContain('kind')
-  })
-})
-
-describe('array quote and group edges', () => {
-  it('offers nothing right after a closed quoted item', () => {
-    // `["Ok"|` -- the only valid next characters are `,` or `]`; anything
-    // accepted here would glue onto the closed string.
-    expect(complete('statusCode IN ("Ok"')).toBeNull()
-  })
-
-  it('closes a manually typed opening quote on accept', () => {
-    const r = complete('statusCode IN ("O')
-    expect(r).not.toBeNull()
-    const ok = r!.options.find(o => o.label === 'Ok')
-    expect(ok?.apply).toBe('Ok"')
-  })
-
-  it('still anchors per item after a closed item and comma', () => {
-    const r = complete('statusCode IN ("Ok", E')
-    expect(r).not.toBeNull()
-    expect(r!.from).toBe('statusCode IN ("Ok", '.length)
-  })
-
-  it('offers fields after AND followed by an open paren', () => {
-    const r = complete('kind = Server AND (')
-    expect(r).not.toBeNull()
-    expect(r!.options.map(o => o.label)).toContain('kind')
+  it('stays quiet for hex inside an open string', () => {
+    expect(complete('traceId = "474ba3f3d156b778e927b2811aede70a')).toBeNull()
+    expect(complete('msg = "69b92b2b89e59215')).toBeNull()
   })
 })

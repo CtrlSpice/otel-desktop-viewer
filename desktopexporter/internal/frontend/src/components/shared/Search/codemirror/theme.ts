@@ -50,6 +50,12 @@ export const queryEditorTheme = EditorView.theme({
     textDecoration: `underline wavy ${qc.error}`,
     textUnderlineOffset: '3px',
   },
+  '.cm-lintPoint-error::after': {
+    borderBottomColor: qc.error,
+  },
+  '.cm-tooltip-lint': {
+    padding: '0.25rem 0.5rem',
+  },
 })
 
 export const queryTheme = [

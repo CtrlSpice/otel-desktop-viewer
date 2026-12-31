@@ -140,7 +140,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	// Legacy unapproved REST run endpoints must not exist.
 	for _, path := range []string{"/api/evals/runs", "/api/evals/runs/" + run1} {
 		w := httptest.NewRecorder()
-		s.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		s.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://localhost:8000"+path, nil))
 		require.Equal(t, http.StatusNotFound, w.Code, path)
 	}
 

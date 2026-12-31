@@ -12,6 +12,7 @@ import (
 // ConfigOptions contains the viewer and receiver settings parsed by the CLI.
 type ConfigOptions struct {
 	Host           string
+	AllowedHosts   []string
 	HTTPPort       int
 	GRPCPort       int
 	BrowserPort    int
@@ -89,6 +90,9 @@ func URIs(o ConfigOptions) []string {
 		`yaml:service::pipelines::logs::receivers: [otlp]`,
 		`yaml:service::pipelines::logs::processors: [batch]`,
 		`yaml:service::pipelines::logs::exporters: [desktop]`,
+	}
+	if len(o.AllowedHosts) > 0 {
+		URIs = append(URIs, `yaml:extensions::duckdb::allowed_hosts: `+quoteConfmapYAMLList(o.AllowedHosts))
 	}
 	if o.SettingsFile != "" {
 		URIs = append(URIs, `yaml:extensions::duckdb::settings_file: `+quoteConfmapYAMLString(o.SettingsFile))

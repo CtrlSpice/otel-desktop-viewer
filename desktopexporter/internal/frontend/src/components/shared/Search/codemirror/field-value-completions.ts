@@ -1,28 +1,26 @@
-import {
-  startCompletion,
-  type CompletionContext,
-  type CompletionResult,
-  type Completion,
+import type {
+  Completion,
+  CompletionContext,
+  CompletionResult,
 } from '@codemirror/autocomplete'
-import { syntaxTree } from '@codemirror/language'
-import type { SyntaxNode } from '@lezer/common'
-import { FieldName as FieldTerm } from './query.parser.terms'
-import { usesFieldToken, type FieldDefinition } from '@/search/model'
+import {
+  usesFieldToken,
+  type FieldDefinition,
+  type SearchSignal,
+} from '@/search/model'
 import type { FieldValueCache } from './field-value-cache'
-import { resolveField } from '../field-resolution'
+import {
+  dedupeValues,
+  filterAndRankValues,
+  findComparisonValueContext,
+  formatCompletionValue,
+} from './value-context'
 
-/** Completes allowlisted column values and items inside `IN (...)`. */
+/** Completes allowlisted column values, attribute values, and `IN (...)` items. */
 
 /** Options handed to CodeMirror per open. It renders the list eagerly, so
- *  this caps DOM size while leaving local filtering plenty to match into. */
+ *  this caps DOM size while keeping the full cached list searchable. */
 const DISPLAY_CAP = 64
-
-function findAncestor(node: SyntaxNode, name: string): SyntaxNode | null {
-  for (let cur: SyntaxNode | null = node; cur; cur = cur.parent) {
-    if (cur.name === name) return cur
-  }
-  return null
-}
 
 export function createFieldValueSource(
   cache: FieldValueCache,
@@ -31,138 +29,89 @@ export function createFieldValueSource(
     field: FieldDefinition,
     term: string,
     context: CompletionContext
-  ) => Promise<string[]>
+  ) => Promise<string[]>,
+  signal?: SearchSignal
 ) {
   return async function fieldValueSource(
     context: CompletionContext
   ): Promise<CompletionResult | null> {
-    const tree = syntaxTree(context.state)
-    const node = tree.resolveInner(context.pos, -1)
-    const comparison = findAncestor(node, 'Comparison')
-    if (!comparison) return null
+    const valueCtx = findComparisonValueContext(context, getFields(), signal)
+    if (!valueCtx) return null
 
-    const field = comparison.getChild(FieldTerm)
-    if (!field) return null
-    const fieldText = context.state.sliceDoc(field.from, field.to)
-    const resolved = resolveField(fieldText, getFields())
+    const def = valueCtx.field
     if (
-      !resolved ||
-      (resolved.discoverableValues !== true &&
-        !(usesFieldToken(resolved) && attributeValues))
+      def.discoverableValues !== true &&
+      !(usesFieldToken(def) && attributeValues)
     ) {
       return null
     }
-    const def = resolved
 
-    const op =
-      comparison.getChild('Operator') ?? comparison.getChild('KeywordOperator')
-    if (!op || context.pos <= op.to) return null
-
-    // Do not offer values for an operator the field rejects.
-    const opText = context.state.sliceDoc(op.from, op.to).toUpperCase()
-    const accepted = def.operators.some(o => o.symbol.toUpperCase() === opText)
-    if (!accepted) return null
-
-    // Array operators offer the opening bracket before their values.
-    const isArrayOp = opText === 'IN' || opText === 'NOT IN'
-
-    // The value region: everything after the operator. When the user has
-    // opened a quote, the anchor sits AFTER it -- CodeMirror filters options
-    // against the text from the anchor to the cursor, and a label never
-    // starts with a quote, so anchoring on the quote filters everything out.
-    const afterOp = context.state.sliceDoc(op.to, context.pos)
-    const lead = afterOp.match(/^\s*/)?.[0].length ?? 0
-    const valueFrom = op.to + lead
-    const region = context.state.sliceDoc(valueFrom, context.pos)
-
-    // An IN array holds several values, so the item being typed -- not the
-    // whole region -- is what completes. Anchor after the last bracket or
-    // comma; everything before it is settled.
-    const inArray = region.startsWith('(')
-    if (isArrayOp && !inArray) {
-      // Nothing typed yet, or something that is not an array: offer the
-      // opening bracket, which reopens completion on the values inside.
-      if (region.trim() !== '') return null
-      return {
-        from: valueFrom,
-        options: [
-          {
-            label: '(',
-            type: 'text',
-            detail: `list of ${def.name} values`,
-            // Reopen completion for the first array item.
-            apply: (view, _completion, applyFrom, applyTo) => {
-              view.dispatch({
-                changes: { from: applyFrom, to: applyTo, insert: '(' },
-                selection: { anchor: applyFrom + 1 },
-              })
-              startCompletion(view)
-            },
-          },
-        ],
-        validFor: /^$/,
-      }
-    }
-    if (inArray && region.includes(')')) return null
-    let itemFrom = valueFrom
-    if (inArray) {
-      const lastSep = Math.max(region.lastIndexOf('('), region.lastIndexOf(','))
-      const afterSep = region.slice(lastSep + 1)
-      itemFrom =
-        valueFrom + lastSep + 1 + (afterSep.match(/^\s*/)?.[0].length ?? 0)
-    }
-
-    let from = itemFrom
-    let typed = context.state.sliceDoc(itemFrom, context.pos)
-    let openQuote: '"' | "'" | null = null
-    if (typed.startsWith('"') || typed.startsWith("'")) {
-      // SAFETY: The preceding startsWith checks prove typed[0] is one of these quote literals.
-      openQuote = typed[0] as '"' | "'"
-      from = itemFrom + 1
-      typed = typed.slice(1)
-    }
-    // A quote left in the typed text means this item is already closed and
-    // the cursor sits past it, where only a comma or a bracket is valid.
-    if (/["']/.test(typed)) return null
-
-    // closeBrackets() pairs the opening quote the moment it is typed, so the
-    // closing quote may already sit just past the cursor. Appending another
-    // would double it.
-    const autoClosed =
-      openQuote !== null &&
-      context.state.sliceDoc(context.pos, context.pos + 1) === openQuote
-
+    let isServerFiltered = false
     let names: string[]
     try {
-      names =
-        usesFieldToken(def) && attributeValues
-          ? await attributeValues(def, typed, context)
-          : await cache.values(def.name)
+      if (usesFieldToken(def) && attributeValues) {
+        isServerFiltered = true
+        const targets = valueCtx.attributeTargets
+        if (targets.length === 0) return null
+        const lists = await Promise.all(
+          targets.map(target =>
+            attributeValues(target, valueCtx.typed, context)
+          )
+        )
+        names = lists.flat()
+      } else {
+        names = await cache.values(def.name)
+      }
     } catch {
       // The cache evicts failures so a later trigger can retry.
       return null
     }
-    if (context.aborted || names.length === 0) return null
+    if (context.aborted) return null
 
-    const options: Completion[] = names.map(name => {
-      // Quoted uniformly: a name with spaces is a parse error unquoted, and
-      // never varying the inserted shape beats varying it by content. The
-      // user's own opening quote is kept; ours is added only when absent.
-      const q = openQuote ?? '"'
-      const escaped = name.replace(new RegExp(`([${q}\\\\])`, 'g'), '\\$1')
-      const apply = openQuote
-        ? escaped + (autoClosed ? '' : q)
-        : q + escaped + q
-      return { label: name, type: 'text', detail: def.description, apply }
-    })
+    const uniqueNames = dedupeValues(names)
+    if (uniqueNames.length === 0) return null
+
+    const isTruncated = uniqueNames.length > DISPLAY_CAP
+    const shouldRequery = isServerFiltered || isTruncated
+    const candidates = shouldRequery
+      ? filterAndRankValues(uniqueNames, valueCtx.typed)
+      : uniqueNames
+    if (candidates.length === 0) return null
+
+    const limit = Math.min(candidates.length, DISPLAY_CAP)
+    const options: Completion[] = []
+    for (let i = 0; i < limit; i++) {
+      const name = candidates[i]
+      options.push({
+        label: name,
+        type: 'text',
+        apply: formatCompletionValue(
+          name,
+          valueCtx.openQuote,
+          valueCtx.autoClosed
+        ),
+      })
+    }
+
+    if (shouldRequery) {
+      return {
+        from: valueCtx.from,
+        options,
+        filter: false,
+      }
+    }
 
     return {
-      from,
-      options: options.slice(0, DISPLAY_CAP),
-      // Filter the fetched list locally while the value is being typed
-      // rather than re-querying: the fetch is the expensive part. Inside a
-      // quote, spaces are part of the value; outside, one ends the token.
-      validFor: openQuote ? /^[^"']*$/ : /^[^"'\s]*$/,
+      from: valueCtx.from,
+      options,
+      // Filter locally while typing; escape-aware inside quotes (including SQL
+      // doubled quotes) and stop on spaces or array punctuation outside quotes.
+      validFor:
+        valueCtx.openQuote === '"'
+          ? /^(?:\\.|""|[^"\\])*$/
+          : valueCtx.openQuote === "'"
+            ? /^(?:\\.|''|[^'\\])*$/
+            : /^[^"'\s,()]*$/,
     }
   }
 }

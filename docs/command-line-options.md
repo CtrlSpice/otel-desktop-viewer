@@ -41,6 +41,7 @@ For CLI agent workflows and SQL examples, see the [Agent guide](../skills/otel-d
 | `--endpoint <url>` | Omitted | Connect directly to an existing viewer HTTP endpoint and disable autostart. |
 | `--db <path>` | Omitted | DuckDB file path for matching or autostarting a viewer (omit for managed sessions). |
 | `--host <address>` | Saved or `localhost` | Bind address used when autostarting a local viewer. |
+| `--allowed-host <host>` | Omitted | Additional hostname, `.domain` suffix, or IP address allowed in `Host` and `Origin` headers when autostarting a local viewer (repeatable, comma-separated). |
 | `--browser-port <port>` | Saved or `8000` | Viewer HTTP port when autostarting a local viewer. |
 | `--http <port>` | Saved or `4318` | OTLP HTTP receiver port when autostarting a local viewer. |
 | `--grpc <port>` | Saved or `4317` | OTLP gRPC receiver port when autostarting a local viewer. |
@@ -52,10 +53,21 @@ Running viewers also expose the same MCP tools over Streamable HTTP at `http://<
 | Option | Default | Behaviour |
 | --- | --- | --- |
 | `--host <address>` | `localhost` | Hostname or IP address for the viewer HTTP server and both OTLP receivers. |
+| `--allowed-host <host>` | Omitted | Additional hostname, `.domain` suffix (matching the bare domain and subdomains), or IP address allowed in HTTP `Host` and `Origin` headers (repeatable, comma-separated, without scheme or port, CLI-only). Scope leading-dot suffixes to your own domain or tailnet, not broad public TLDs such as `.com`. |
 | `--browser-port <port>` | `8000` | Web UI, viewer API, and Streamable HTTP MCP (`/mcp`) port. |
 | `--http <port>` | `4318` | OTLP HTTP receiver port. |
 | `--grpc <port>` | `4317` | OTLP gRPC receiver port. |
 | `--open-browser=<bool>` | `true` | Open the web UI or desktop window after startup. `--open-browser=false` (or disabling **Open window on startup** in `Settings > Startup`) keeps the collector running in the background or desktop tray without opening a window immediately. |
+
+Loopback hosts (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) and explicit
+non-wildcard `--host` addresses are always allowed. Wildcard binds (`0.0.0.0`,
+`::`) also allow direct IP addresses for container, pod, and LAN access while
+continuing to reject unconfigured domain names. Pass `--allowed-host` when
+serving behind a custom hostname, reverse proxy, or Tailscale domain:
+
+```sh
+otel-desktop-viewer --host 0.0.0.0 --allowed-host otel.internal --allowed-host .ts.net
+```
 
 In the desktop app, closing the window keeps the bundled collector running in the menu bar or system tray (where supported), with menu actions to reopen the window, open the viewer in a browser, open Settings, restart the viewer, or quit.
 

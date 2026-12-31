@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ func TestMCPCommandHelp(t *testing.T) {
 	cmd.SetErr(&out)
 	cmd.SetArgs([]string{"--help"})
 	require.NoError(t, cmd.Execute())
+	assert.Contains(t, out.String(), "--allowed-host")
 	assert.Contains(t, out.String(), "--endpoint")
 	assert.Contains(t, out.String(), "--db")
 	assert.Contains(t, out.String(), "--browser-port")
@@ -45,6 +47,18 @@ func TestMCPCommandRejectsEmptyEndpoint(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "URL cannot be empty")
+}
+
+func TestMCPCommandRejectsInvalidAllowedHost(t *testing.T) {
+	for _, bad := range []string{"", "*", "http://otel.internal", "otel.internal:8000", "a,,b"} {
+		t.Run(bad, func(t *testing.T) {
+			cmd := newMCPCommand(http.DefaultClient, "0.10.0")
+			cmd.SetArgs([]string{"--allowed-host", bad})
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--allowed-host")
+		})
+	}
 }
 
 func TestRunMCPStdioViaHTTPProxy(t *testing.T) {
@@ -551,6 +565,69 @@ func TestMCPAutostartHardening(t *testing.T) {
 		require.NoError(t, rerr)
 		lines := strings.Split(strings.TrimSpace(string(rawAttempts)), "\n")
 		assert.Len(t, lines, 2, "expected one retry after immediate child exit")
+	})
+
+	t.Run("forwards repeatable --allowed-host flags to autostarted viewer", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script helper test is Unix-only")
+		}
+		appData := t.TempDir()
+		require.NoError(t, os.Chmod(appData, 0o700))
+		t.Setenv(settings.AppDataDirEnv, appData)
+
+		host := "127.0.0.1"
+		used := map[int]bool{}
+		browserPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		used[browserPort] = true
+		httpPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		used[httpPort] = true
+		grpcPort, err := pickFreeTCPPort(host, used)
+		require.NoError(t, err)
+		require.NoError(t, settings.SaveFile(settings.FilePath(appData), settings.FileValues{
+			Host:        &host,
+			BrowserPort: &browserPort,
+			HTTPPort:    &httpPort,
+			GRPCPort:    &grpcPort,
+		}))
+
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		scriptPath := filepath.Join(t.TempDir(), "record-args.sh")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + strconv.Quote(argsFile) + "\nexit 1\n"
+		require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o700))
+
+		_, err = ensureMCPViewer(context.Background(), mcpAutostartOptions{
+			AllowedHosts:   []string{"otel.internal", ".ts.net"},
+			SettingsPath:   settings.FilePath(appData),
+			ExecutablePath: scriptPath,
+			StartupTimeout: 2 * time.Second,
+		})
+		require.Error(t, err)
+
+		rawArgs, rerr := os.ReadFile(argsFile)
+		require.NoError(t, rerr)
+		gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+		wantAllowedArgs := []string{"--allowed-host", "otel.internal", "--allowed-host", ".ts.net"}
+		found := false
+		for i := 0; i+len(wantAllowedArgs) <= len(gotArgs); i++ {
+			if slices.Equal(gotArgs[i:i+len(wantAllowedArgs)], wantAllowedArgs) {
+				found = true
+				break
+			}
+		}
+		assert.True(t, found, "expected contiguous %v in %v", wantAllowedArgs, gotArgs)
+	})
+
+	t.Run("rejects invalid AllowedHosts before spawning child", func(t *testing.T) {
+		_, err := ensureMCPViewer(context.Background(), mcpAutostartOptions{
+			AllowedHosts:   []string{"http://bad.example"},
+			SettingsPath:   filepath.Join(t.TempDir(), settings.SettingsDirName, "settings.json"),
+			ExecutablePath: "/nonexistent/should-not-spawn",
+			StartupTimeout: time.Second,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--allowed-host")
 	})
 }
 

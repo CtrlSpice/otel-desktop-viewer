@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/rs/cors"
 	"go.uber.org/zap"
@@ -35,6 +34,7 @@ type Host struct {
 	settings     SettingsManager
 	redactor     func() *redaction.Redactor
 	version      string
+	allowedHosts hostguard.AllowedHosts
 	otlpHTTPPort int
 	otlpGRPCPort int
 	rpcHandler   *rpc.Handler
@@ -44,10 +44,11 @@ type Host struct {
 
 // HTTPServer owns HTTP transport lifecycle, routing, and security middleware.
 type HTTPServer struct {
-	host       *Host
-	server     http.Server
-	mcpHandler http.Handler
-	frontend   http.Handler
+	host        *Host
+	server      http.Server
+	hostMatcher hostguard.HostMatcher
+	mcpHandler  http.Handler
+	frontend    http.Handler
 
 	serveDone   chan struct{}
 	listenAddr  string
@@ -91,6 +92,19 @@ func WithRedactorProvider(fn func() *redaction.Redactor) Option {
 // WithVersion sets the viewer build version reported by transport endpoints such as /mcp.
 func WithVersion(version string) Option {
 	return func(h *Host) { h.version = strings.TrimSpace(version) }
+}
+
+// AllowedHosts holds a validated set of additional Host and Origin patterns.
+type AllowedHosts = hostguard.AllowedHosts
+
+// ParseAllowedHosts validates and compiles raw --allowed-host patterns.
+func ParseAllowedHosts(raw []string) (AllowedHosts, error) {
+	return hostguard.ParseAllowedHosts(raw)
+}
+
+// WithAllowedHosts attaches additional validated Host and Origin patterns to the host.
+func WithAllowedHosts(hosts AllowedHosts) Option {
+	return func(h *Host) { h.allowedHosts = hosts }
 }
 
 func (h *Host) activeRedactor() (*redaction.Redactor, error) {
@@ -277,36 +291,55 @@ func (s *HTTPServer) initHandler() error {
 	mux.HandleFunc("/", s.serveFrontend)
 	s.registerEvals(mux)
 
-	// CORS restricted to loopback origins (e.g. the local Vite dev server).
+	// Pre-parse the immutable Host/Origin policy once at server startup.
+	s.hostMatcher = hostguard.NewHostMatcher(s.server.Addr, s.host.allowedHosts)
+
+	// Enforce Host-header DNS-rebinding protection before CORS and routing so
+	// even OPTIONS preflights with spoofed Host headers are rejected without
+	// emitting CORS headers. CORS allows HTTP loopback origins (including
+	// *.localhost) plus explicitly configured --allowed-host origins.
 	c := cors.New(cors.Options{
-		AllowOriginFunc: isLoopbackOrigin,
+		AllowOriginFunc: s.hostMatcher.AllowCORSOrigin,
 		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"*"},
 		ExposedHeaders:  []string{"X-Arrow-Rows"},
 	})
-	s.server.Handler = c.Handler(s.originGuard(mux))
+	s.server.Handler = s.hostGuard(c.Handler(s.originGuard(mux)))
 	return nil
 }
 
-// originGuard enforces default-deny Host/Origin checks on /mcp and Origin
-// checks on all non-GET/HEAD requests reaching the router (after rs/cors
-// handles loopback preflight OPTIONS requests).
+// hostGuard enforces default-deny Host validation on every route and HTTP
+// method (including GET, HEAD, and OPTIONS preflights) to block DNS-rebinding
+// attacks before CORS headers or route handlers run.
+func (s *HTTPServer) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.hostMatcher.AllowHost(r.Host) {
+			w.Header().Set("Cache-Control", "no-store")
+			if path.Clean(r.URL.Path) == "/api/evals/import" {
+				writeEvalImportError(w, http.StatusForbidden, "Disallowed Host header")
+				return
+			}
+			http.Error(w, "Forbidden: disallowed Host header (use --allowed-host to allow custom hostnames)", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// originGuard enforces default-deny Origin checks on /mcp and on all
+// non-GET/HEAD requests reaching the router (after hostGuard validates Host
+// and rs/cors handles preflight OPTIONS requests).
 func (s *HTTPServer) originGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := path.Clean(r.URL.Path)
 		if cleanPath == "/mcp" {
-			if !isAllowedMCPHost(r.Host, s.server.Addr) {
-				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, "Forbidden: disallowed Host header for MCP request", http.StatusForbidden)
-				return
-			}
-			if !isAllowedOrigin(r) {
+			if !s.hostMatcher.AllowOrigin(r) {
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "Forbidden: cross-origin MCP request", http.StatusForbidden)
 				return
 			}
 		} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if !isAllowedOrigin(r) {
+			if !s.hostMatcher.AllowOrigin(r) {
 				w.Header().Set("Cache-Control", "no-store")
 				if cleanPath == "/api/evals/import" {
 					writeEvalImportError(w, http.StatusForbidden, "Cross-origin request blocked")
@@ -320,71 +353,7 @@ func (s *HTTPServer) originGuard(next http.Handler) http.Handler {
 	})
 }
 
-// isLoopbackOrigin reports whether origin is an HTTP loopback origin
-// (http://localhost, http://127.0.0.1, or http://[::1], with an optional port).
-func isLoopbackOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	if !strings.EqualFold(u.Scheme, "http") {
-		return false
-	}
-	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return false
-	}
-	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
-			return false
-		}
-	}
-	switch strings.ToLower(u.Hostname()) {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *HTTPServer) serveArrow(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.host.rpcHandler.ServeArrow(w, r)
-}
-
-// isAllowedOrigin blocks cross-origin browser requests from non-loopback
-// origins (including simple text/plain POSTs that bypass CORS preflight).
-// Non-browser clients that omit Origin and Sec-Fetch-Site are allowed, as are
-// same-origin browser requests.
-func isAllowedOrigin(r *http.Request) bool {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		if isLoopbackOrigin(origin) {
-			return true
-		}
-		return isSameOrigin(origin, r.Host)
-	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-		return false
-	}
-	return true
-}
-
-func isSameOrigin(origin, requestHost string) bool {
-	if requestHost == "" {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
-		return false
-	}
-	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return false
-	}
-	return strings.EqualFold(u.Host, requestHost)
 }

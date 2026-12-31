@@ -199,6 +199,16 @@ func TestCollectorURIsResolve(t *testing.T) {
 		ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
 		assert.Equal(t, o.SelfTelemetryEndpoint, ext.SelfTelemetryEndpoint)
 	})
+
+	t.Run("resolves allowed_hosts onto duckdb extension", func(t *testing.T) {
+		o := testOptions()
+		o.AllowedHosts = []string{"otel.internal, .ts.net", "192.168.1.50", "[2001:db8::1]"}
+		cfg, err := resolveConfig(t, o)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+		ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
+		assert.Equal(t, o.AllowedHosts, ext.AllowedHosts)
+	})
 }
 
 // The exporter and service telemetry settings must enable or disable together.
