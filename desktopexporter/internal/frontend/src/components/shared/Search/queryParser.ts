@@ -166,6 +166,7 @@ interface WalkContext {
   input: string
   availableFields: FieldDefinition[]
   signal?: SearchSignal
+  prefixNotStates: ReadonlyMap<string, PrefixNotState>
   // parse mode throws on the first problem; validate mode collects them all
   errors: ValidationError[] | null
 }
@@ -221,11 +222,86 @@ const ACTIVE_COMPARISON_OPERATOR_NODES = new Set([
 
 type LegacyCallKind = 'search' | 'exists'
 
+type PrefixNotState = 'diagnostic' | 'error' | 'plain'
+
 type RemovedDiagnostic = {
   from: number
   to: number
   message: string
   kind: 'inequality' | 'syntax'
+}
+
+type OrderedDiagnostic = RemovedDiagnostic & {
+  order: number
+}
+
+type SpanInfo = {
+  from: number
+  to: number
+  hasError: boolean
+}
+
+type OperatorChildInfo = SpanInfo & {
+  name: string
+}
+
+type PrefixNotTargetInfo = SpanInfo & {
+  name: string
+  structured: boolean
+  unwrappedIsQuotedGlobalText: boolean
+  hasQuotedString: boolean
+  legacyKind: LegacyCallKind | null
+  isStructuredComparison: boolean
+}
+
+type NodeFrame = {
+  order: number
+  name: string
+  from: number
+  to: number
+  hasError: boolean
+  structured: boolean
+  unwrappedIsQuotedGlobalText: boolean
+  hasQuotedString: boolean
+  hasRealLogicalKeyword: boolean
+  childCount: number
+  fieldChild: SpanInfo | null
+  opChild: OperatorChildInfo | null
+  isStructuredComparison: boolean
+  legacyKind: LegacyCallKind | null
+  notChild: SpanInfo | null
+  targetChild: PrefixNotTargetInfo | null
+}
+
+function nodeSpanKey(from: number, to: number): string {
+  return `${from}:${to}`
+}
+
+function createNodeFrame(
+  order: number,
+  name: string,
+  from: number,
+  to: number,
+  isError: boolean
+): NodeFrame {
+  return {
+    order,
+    name,
+    from,
+    to,
+    hasError: isError,
+    structured: false,
+    unwrappedIsQuotedGlobalText: false,
+    hasQuotedString: false,
+    hasRealLogicalKeyword: false,
+    childCount: 0,
+    fieldChild: null,
+    opChild: null,
+    isStructuredComparison: false,
+    legacyKind: null,
+    notChild: null,
+    targetChild: null,
+  }
 }
 
 function unwrapGroups(node: SyntaxNode | null): SyntaxNode | null {
@@ -235,11 +311,21 @@ function unwrapGroups(node: SyntaxNode | null): SyntaxNode | null {
 }
 
 function hasSyntaxError(node: SyntaxNode): boolean {
-  if (node.type.isError) return true
-  for (let child = node.firstChild; child; child = child.nextSibling) {
-    if (hasSyntaxError(child)) return true
+  const cursor = node.cursor()
+  let depth = 0
+  while (true) {
+    if (cursor.type.isError) return true
+    if (cursor.firstChild()) {
+      depth++
+      continue
+    }
+    while (depth > 0) {
+      if (cursor.nextSibling()) break
+      cursor.parent()
+      depth--
+    }
+    if (depth === 0) return false
   }
-  return false
 }
 
 function findComparisonOperator(comparison: SyntaxNode): SyntaxNode | null {
@@ -254,50 +340,20 @@ function findComparisonOperator(comparison: SyntaxNode): SyntaxNode | null {
   return null
 }
 
-function isActiveComparisonOperator(op: SyntaxNode): boolean {
-  if (!ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) return false
-  // Error-recovered keyword operators (e.g. "file does not exists") only signal
-  // structured syntax when the field name itself parsed cleanly.
-  if (op.name === 'KeywordOperator' && hasSyntaxError(op)) {
-    const comparison = op.parent
-    const field =
-      comparison?.name === 'Comparison'
-        ? comparison.getChild('FieldName')
-        : null
-    if (!field || hasSyntaxError(field)) return false
-  }
-  return true
-}
-
-function isCleanRemovedKeywordComparison(
+function isCleanRemovedKeywordSpan(
   input: string,
-  comparison: SyntaxNode,
-  op: SyntaxNode
+  comparisonFrom: number,
+  field: SpanInfo | null,
+  op: SpanInfo
 ): boolean {
-  const field = comparison.getChild('FieldName')
-  if (
-    !field ||
-    field.from !== comparison.from ||
-    field.to === field.from ||
-    hasSyntaxError(field) ||
-    hasSyntaxError(op) ||
-    input.slice(field.to, op.from).trim() !== ''
-  ) {
-    return false
-  }
-  return true
-}
-
-function isStructuredComparison(
-  input: string,
-  comparison: SyntaxNode
-): boolean {
-  const op = findComparisonOperator(comparison)
-  if (!op) return false
-  if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) {
-    return isActiveComparisonOperator(op)
-  }
-  return isCleanRemovedKeywordComparison(input, comparison, op)
+  return (
+    field !== null &&
+    field.from === comparisonFrom &&
+    field.to > field.from &&
+    !field.hasError &&
+    !op.hasError &&
+    input.slice(field.to, op.from).trim() === ''
+  )
 }
 
 function legacyCallKind(
@@ -322,101 +378,39 @@ function legacyCallKind(
   return null
 }
 
-function groupHasStructuredContent(input: string, group: SyntaxNode): boolean {
-  const inner = unwrapGroups(group)
-  if (!inner) return false
-  if (inner.name === 'GlobalText') {
-    return inner.getChild('QuotedString') !== null && !hasSyntaxError(group)
-  }
-  return expressionHasStructuredContent(input, inner)
-}
-
-function expressionHasStructuredContent(
-  input: string,
-  node: SyntaxNode
-): boolean {
-  switch (node.name) {
-    case 'Group':
-      return groupHasStructuredContent(input, node)
-    case 'GlobalText':
-      return node.getChild('QuotedString') !== null && !hasSyntaxError(node)
-    case 'AndExpression':
-    case 'OrExpression': {
-      if (hasRealLogicalKeyword(node)) return true
-      for (let child = node.firstChild; child; child = child.nextSibling) {
-        if (expressionHasStructuredContent(input, child)) return true
-      }
-      return false
-    }
-    case 'Comparison': {
-      if (isStructuredComparison(input, node)) return true
-      const field = node.getChild('FieldName')
-      return field !== null && field.getChild('AttributeReference') !== null
-    }
-    case 'LegacyCall':
-      return legacyCallKind(input, node) !== null
-    case 'RemovedPrefixNot':
-      return prefixNotDiagnosticMessage(input, node) !== null
-    default: {
-      for (let child = node.firstChild; child; child = child.nextSibling) {
-        if (
-          child.name === 'AttributeReference' ||
-          child.name === 'RemovedOperator' ||
-          isActiveComparisonOperator(child) ||
-          expressionHasStructuredContent(input, child)
-        ) {
-          return true
-        }
-      }
-      return false
-    }
-  }
-}
-
-function prefixNotDiagnosticMessage(
-  input: string,
-  node: SyntaxNode
-): string | null {
-  if (node.name !== 'RemovedPrefixNot') return null
-  const notNode = node.getChild('Not')
+function classifyPrefixNot(input: string, frame: NodeFrame): string | null {
+  const notChild = frame.notChild
+  const target = frame.targetChild
   if (
-    !notNode ||
-    notNode.from !== node.from ||
-    notNode.to === notNode.from ||
-    hasSyntaxError(notNode)
+    !notChild ||
+    notChild.from !== frame.from ||
+    notChild.to === notChild.from ||
+    notChild.hasError ||
+    !target ||
+    input.slice(notChild.to, target.from).trim() !== ''
   ) {
     return null
   }
-  const target = notNode.nextSibling
-  if (!target || input.slice(notNode.to, target.from).trim() !== '') {
-    return null
-  }
   if (target.name === 'GlobalText') {
-    return target.getChild('QuotedString') ? MSG_NEGATE_WITH_OPERATORS : null
+    return target.hasQuotedString ? MSG_NEGATE_WITH_OPERATORS : null
   }
   if (target.name === 'Group') {
-    return input[target.from] === '(' &&
-      groupHasStructuredContent(input, target)
+    const groupStructured =
+      target.structured ||
+      (target.unwrappedIsQuotedGlobalText && !target.hasError)
+    return input[target.from] === '(' && groupStructured
       ? MSG_NEGATE_WITH_OPERATORS
       : null
   }
   if (target.name === 'LegacyCall') {
-    const kind = legacyCallKind(input, target)
-    if (kind === 'exists') return MSG_USE_IS_NULL
-    if (kind === 'search') return MSG_NEGATE_WITH_OPERATORS
+    if (target.legacyKind === 'exists') return MSG_USE_IS_NULL
+    if (target.legacyKind === 'search') return MSG_NEGATE_WITH_OPERATORS
     return null
   }
   if (target.name === 'Comparison') {
-    return isStructuredComparison(input, target)
-      ? MSG_NEGATE_WITH_OPERATORS
-      : null
+    return target.isStructuredComparison ? MSG_NEGATE_WITH_OPERATORS : null
   }
   return null
-}
-
-function hasRealLogicalKeyword(node: SyntaxNode): boolean {
-  const kw = node.getChild(node.name === 'AndExpression' ? 'And' : 'Or')
-  return kw !== null && kw.to > kw.from && !hasSyntaxError(kw)
 }
 
 function isLeadingWhereUsedAsField(
@@ -449,13 +443,13 @@ function isLeadingWhereUsedAsField(
     firstChild.firstChild.from === whereFrom &&
     firstChild.firstChild.to === whereTo
   if (!isBareWhere && !isWhereAttribute) return false
+  if (isWhereAttribute) return true
   const op = findComparisonOperator(comparison)
   return (
     op !== null &&
     !hasSyntaxError(op) &&
     input.slice(field.to, op.from).trim() === '' &&
-    (op.name !== 'RemovedKeywordOperator' ||
-      isCleanRemovedKeywordComparison(input, comparison, op))
+    (op.name !== 'RemovedKeywordOperator' || field.from === comparison.from)
   )
 }
 
@@ -480,6 +474,7 @@ type AnalyzedInput = {
   structured: boolean
   firstError: { from: number; to: number } | null
   removedDiagnostics: RemovedDiagnostic[]
+  prefixNotStates: Map<string, PrefixNotState>
   leadingWhere: { from: number; to: number } | null
 }
 
@@ -497,115 +492,239 @@ function analyzeTree(
   let limitStart = Number.POSITIVE_INFINITY
   let structured = false
   let firstError: { from: number; to: number } | null = null
-  const removedDiagnostics: RemovedDiagnostic[] = []
+  const orderedDiagnostics: OrderedDiagnostic[] = []
+  const prefixNotStates = new Map<string, PrefixNotState>()
+  const stack: (NodeFrame | null)[] = []
+  let enterOrder = 0
 
+  // Single linear bottom-up pass: every SyntaxNode is classified once so
+  // nested Group/RemovedPrefixNot trees stay O(n) and share one definition
+  // of structured content.
   tree.iterate({
     enter(n) {
       if (n.name === 'LimitClause') {
         const keyword = n.node.getChild('Limit')
-        if (!keyword || keyword.to === keyword.from) return
-        const value = n.node.getChild('LimitValue')
-        const predicateStructured =
-          structured || (predicateIsGlobalText && firstError === null)
-        // "rate limit reached" is ordinary text. A numeric limit, a standalone
-        // LIMIT clause or a clause after a structured predicate is a modifier.
-        if (
-          !predicateStructured &&
-          keyword.from > 0 &&
-          value &&
-          !/^[+-]?\d/.test(input.slice(value.from, value.to))
-        ) {
-          return
+        if (keyword && keyword.to > keyword.from) {
+          const value = n.node.getChild('LimitValue')
+          const predicateStructured =
+            structured || (predicateIsGlobalText && firstError === null)
+          // "rate limit reached" is ordinary text. A numeric limit, a standalone
+          // LIMIT clause or a clause after a structured predicate is a modifier.
+          const isPlainTextLimit =
+            !predicateStructured &&
+            keyword.from > 0 &&
+            value !== null &&
+            !/^[+-]?\d/.test(input.slice(value.from, value.to))
+          if (!isPlainTextLimit) {
+            limitClauses.push(n.node)
+            if (limitClauses.length === 1) {
+              limitStart = n.from
+            }
+            return false
+          }
         }
-        limitClauses.push(n.node)
-        if (limitClauses.length === 1) {
-          limitStart = n.from
-        }
-        return false
       }
 
-      if (n.from >= limitStart) return
+      if (n.from >= limitStart) {
+        stack.push(null)
+        return
+      }
 
       if (n.type.isError && !firstError) {
         firstError = { from: n.from, to: n.to }
       }
 
-      if (n.name === 'RemovedOperator') {
-        structured = true
-        removedDiagnostics.push({
-          from: n.from,
-          to: n.to,
-          message: MSG_USE_NOT_EQUALS,
-          kind: 'inequality',
-        })
-        return
-      }
+      stack.push(
+        createNodeFrame(enterOrder++, n.name, n.from, n.to, n.type.isError)
+      )
+    },
+    leave(n) {
+      const frame = stack.pop()
+      if (!frame) return
+      const parent = stack[stack.length - 1] ?? null
 
-      if (
-        isActiveComparisonOperator(n.node) ||
-        n.name === 'AttributeReference'
-      ) {
-        structured = true
-        return
-      }
-
-      if (n.name === 'AndExpression' || n.name === 'OrExpression') {
-        if (hasRealLogicalKeyword(n.node)) {
-          structured = true
-        }
-        return
-      }
-
-      if (n.name === 'Comparison') {
-        const op = findComparisonOperator(n.node)
-        if (!op) return
-        if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) {
-          if (isActiveComparisonOperator(op)) {
-            structured = true
+      switch (frame.name) {
+        case 'RemovedOperator':
+          frame.structured = true
+          orderedDiagnostics.push({
+            order: frame.order,
+            from: frame.from,
+            to: frame.to,
+            message: MSG_USE_NOT_EQUALS,
+            kind: 'inequality',
+          })
+          break
+        case 'Operator':
+        case 'Between':
+        case 'AttributeReference':
+          frame.structured = true
+          break
+        case 'KeywordOperator':
+          if (parent?.name !== 'Comparison' && !frame.hasError) {
+            frame.structured = true
           }
-          return
+          break
+        case 'AndExpression':
+        case 'OrExpression':
+          if (frame.hasRealLogicalKeyword) {
+            frame.structured = true
+          }
+          break
+        case 'GlobalText':
+          frame.unwrappedIsQuotedGlobalText =
+            frame.hasQuotedString && !frame.hasError
+          break
+        case 'Comparison': {
+          const op = frame.opChild
+          if (op) {
+            if (
+              op.name === 'Operator' ||
+              op.name === 'Between' ||
+              op.name === 'RemovedOperator'
+            ) {
+              frame.isStructuredComparison = true
+              frame.structured = true
+            } else if (op.name === 'KeywordOperator') {
+              // Error-recovered keyword operators (e.g. "file does not exists")
+              // only signal structured syntax when the field name parsed cleanly.
+              if (
+                !op.hasError ||
+                (frame.fieldChild !== null && !frame.fieldChild.hasError)
+              ) {
+                frame.isStructuredComparison = true
+                frame.structured = true
+              }
+            } else if (
+              op.name === 'RemovedKeywordOperator' &&
+              isCleanRemovedKeywordSpan(input, frame.from, frame.fieldChild, op)
+            ) {
+              frame.isStructuredComparison = true
+              frame.structured = true
+              if (parent?.name !== 'RemovedPrefixNot') {
+                orderedDiagnostics.push({
+                  order: frame.order,
+                  from: op.from,
+                  to: op.to,
+                  message: MSG_USE_CONTAINS_OR_REGEXP,
+                  kind: 'syntax',
+                })
+              }
+            }
+          }
+          break
         }
-        if (isCleanRemovedKeywordComparison(input, n.node, op)) {
-          structured = true
-          if (n.node.parent?.name !== 'RemovedPrefixNot') {
-            removedDiagnostics.push({
-              from: op.from,
-              to: op.to,
-              message: MSG_USE_CONTAINS_OR_REGEXP,
+        case 'LegacyCall': {
+          const kind = legacyCallKind(input, n.node)
+          frame.legacyKind = kind
+          if (kind) {
+            frame.structured = true
+            if (parent?.name !== 'RemovedPrefixNot') {
+              orderedDiagnostics.push({
+                order: frame.order,
+                from: frame.from,
+                to: frame.to,
+                message:
+                  kind === 'search' ? MSG_USE_QUOTED_STRING : MSG_USE_IS_NULL,
+                kind: 'syntax',
+              })
+            }
+          }
+          break
+        }
+        case 'RemovedPrefixNot': {
+          const message = classifyPrefixNot(input, frame)
+          if (message) {
+            frame.structured = true
+            orderedDiagnostics.push({
+              order: frame.order,
+              from: frame.from,
+              to: frame.to,
+              message,
               kind: 'syntax',
             })
+            prefixNotStates.set(nodeSpanKey(frame.from, frame.to), 'diagnostic')
+          } else {
+            prefixNotStates.set(
+              nodeSpanKey(frame.from, frame.to),
+              frame.hasError ? 'error' : 'plain'
+            )
           }
+          break
         }
-        return
       }
 
-      if (n.name === 'RemovedPrefixNot') {
-        const message = prefixNotDiagnosticMessage(input, n.node)
-        if (message) {
-          structured = true
-          removedDiagnostics.push({
-            from: n.from,
-            to: n.to,
-            message,
-            kind: 'syntax',
-          })
-        }
-        return
+      if (frame.structured) {
+        structured = true
       }
 
-      if (n.name === 'LegacyCall') {
-        if (n.node.parent?.name === 'RemovedPrefixNot') return
-        const kind = legacyCallKind(input, n.node)
-        if (kind) {
-          structured = true
-          removedDiagnostics.push({
-            from: n.from,
-            to: n.to,
-            message:
-              kind === 'search' ? MSG_USE_QUOTED_STRING : MSG_USE_IS_NULL,
-            kind: 'syntax',
-          })
-        }
+      if (!parent) return
+      if (frame.hasError) parent.hasError = true
+      if (frame.structured) parent.structured = true
+
+      switch (parent.name) {
+        case 'GlobalText':
+          if (frame.name === 'QuotedString') parent.hasQuotedString = true
+          break
+        case 'Group':
+          parent.unwrappedIsQuotedGlobalText =
+            parent.childCount === 0 && frame.unwrappedIsQuotedGlobalText
+          parent.childCount++
+          break
+        case 'AndExpression':
+          if (
+            frame.name === 'And' &&
+            frame.to > frame.from &&
+            !frame.hasError
+          ) {
+            parent.hasRealLogicalKeyword = true
+          }
+          break
+        case 'OrExpression':
+          if (frame.name === 'Or' && frame.to > frame.from && !frame.hasError) {
+            parent.hasRealLogicalKeyword = true
+          }
+          break
+        case 'Comparison':
+          if (frame.name === 'FieldName' && parent.fieldChild === null) {
+            parent.fieldChild = {
+              from: frame.from,
+              to: frame.to,
+              hasError: frame.hasError,
+            }
+          } else if (
+            parent.opChild === null &&
+            (ACTIVE_COMPARISON_OPERATOR_NODES.has(frame.name) ||
+              frame.name === 'RemovedKeywordOperator')
+          ) {
+            parent.opChild = {
+              name: frame.name,
+              from: frame.from,
+              to: frame.to,
+              hasError: frame.hasError,
+            }
+          }
+          break
+        case 'RemovedPrefixNot':
+          if (frame.name === 'Not' && parent.notChild === null) {
+            parent.notChild = {
+              from: frame.from,
+              to: frame.to,
+              hasError: frame.hasError,
+            }
+          } else if (parent.notChild !== null && parent.targetChild === null) {
+            parent.targetChild = {
+              name: frame.name,
+              from: frame.from,
+              to: frame.to,
+              hasError: frame.hasError,
+              structured: frame.structured,
+              unwrappedIsQuotedGlobalText: frame.unwrappedIsQuotedGlobalText,
+              hasQuotedString: frame.hasQuotedString,
+              legacyKind: frame.legacyKind,
+              isStructuredComparison: frame.isStructuredComparison,
+            }
+          }
+          break
       }
     },
   })
@@ -613,6 +732,13 @@ function analyzeTree(
   if (!structured && predicateIsGlobalText && firstError === null) {
     structured = true
   }
+
+  if (orderedDiagnostics.length > 1) {
+    orderedDiagnostics.sort((a, b) => a.order - b.order)
+  }
+  const removedDiagnostics: RemovedDiagnostic[] = orderedDiagnostics.map(
+    ({ from, to, message, kind }) => ({ from, to, message, kind })
+  )
 
   const limitClause = limitClauses[0] ?? null
   const predicateEnd = limitClause?.from ?? input.length
@@ -628,6 +754,7 @@ function analyzeTree(
     structured,
     firstError,
     removedDiagnostics,
+    prefixNotStates,
     leadingWhere,
   }
 }
@@ -651,8 +778,15 @@ function analyzeInput(input: string): AnalyzedInput {
         from: whereFrom,
         to: whereTo,
       })
-      if (rest.predicateText && rest.structured) {
-        return rest
+      if (rest.predicateText) {
+        if (rest.structured) {
+          return rest
+        }
+        return {
+          ...rest,
+          predicateText: input.slice(0, rest.predicateEnd).trim(),
+          leadingWhere: null,
+        }
       }
     }
   }
@@ -724,8 +858,8 @@ function walkExpression(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
       return null
     }
     case 'RemovedPrefixNot': {
-      if (prefixNotDiagnosticMessage(ctx.input, node) !== null) return null
-      if (!hasSyntaxError(node)) {
+      const state = ctx.prefixNotStates.get(nodeSpanKey(node.from, node.to))
+      if (state === 'plain') {
         fail(
           ctx,
           node.from,
@@ -1145,6 +1279,7 @@ export function parseSearchRequest(
     structured,
     firstError,
     removedDiagnostics,
+    prefixNotStates,
     leadingWhere,
   } = analyzeInput(input)
   if (leadingWhere) {
@@ -1154,7 +1289,13 @@ export function parseSearchRequest(
     throw new Error('Only one LIMIT modifier is allowed')
   }
 
-  const ctx: WalkContext = { input, availableFields, signal, errors: null }
+  const ctx: WalkContext = {
+    input,
+    availableFields,
+    signal,
+    prefixNotStates,
+    errors: null,
+  }
   let predicate: QueryNode | null = null
 
   if (predicateText) {
@@ -1221,6 +1362,7 @@ export function validateQuery(
     structured,
     firstError,
     removedDiagnostics,
+    prefixNotStates,
     leadingWhere,
   } = analyzeInput(input)
 
@@ -1268,7 +1410,13 @@ export function validateQuery(
     }
   }
 
-  const ctx: WalkContext = { input, availableFields, signal, errors }
+  const ctx: WalkContext = {
+    input,
+    availableFields,
+    signal,
+    prefixNotStates,
+    errors,
+  }
   if (structured && predicateText) {
     const predicateNode = findPredicateNode(request)
     if (predicateNode) walkExpression(ctx, predicateNode)

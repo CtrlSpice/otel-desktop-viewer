@@ -1410,12 +1410,46 @@ describe('streamlined one-form-per-concept grammar', () => {
     expect(validateQuery('not (yet) LIMIT 10', contractFields)).toEqual([])
   })
 
+  it('analyzes deeply nested prefix NOT groups in linear time', () => {
+    const depth = 500
+    const deepFreeText = `${'NOT ('.repeat(depth)}yet${')'.repeat(depth)}`
+    const deepStructured = `${'NOT ('.repeat(depth)}"a"${')'.repeat(depth)}`
+    const expectedMessage =
+      'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL'
+
+    const freeTextStart = performance.now()
+    expect(
+      expectText(parseQuery(deepFreeText, contractFields)).query.value
+    ).toBe(deepFreeText)
+    expect(validateQuery(deepFreeText, contractFields)).toEqual([])
+    expect(performance.now() - freeTextStart).toBeLessThan(50)
+
+    const structuredStart = performance.now()
+    expect(() => parseQuery(deepStructured, contractFields)).toThrow(
+      expectedMessage
+    )
+    const errors = validateQuery(deepStructured, contractFields)
+    expect(errors.length).toBe(depth)
+    expect(errors[0]).toEqual({
+      from: 0,
+      to: deepStructured.length,
+      message: expectedMessage,
+    })
+    expect(performance.now() - structuredStart).toBeLessThan(50)
+  })
+
   it('allows unstructured free text starting with where and rejects leading WHERE on structured queries', () => {
     for (const input of [
       'where did connection fail',
       'where',
       'where (error) happened',
       'where "timeout" occurred',
+      'WHERE NOT (yet)',
+      'where not (found)',
+      'where not ready',
+      'where not found',
+      'where file exists',
+      'where NOT (yet) limit reached',
     ]) {
       expect(expectText(parseQuery(input, contractFields)).query.value).toBe(
         input
@@ -1435,12 +1469,29 @@ describe('streamlined one-form-per-concept grammar', () => {
       validateQuery('where did connection fail LIMIT 10', contractFields)
     ).toEqual([])
 
+    const notWithLimit = parseSearchRequest(
+      'where NOT (yet) LIMIT 10',
+      contractFields
+    )
+    expect(expectText(notWithLimit?.predicate).query.value).toBe(
+      'where NOT (yet)'
+    )
+    expect(notWithLimit?.limit).toBe(10)
+    expect(validateQuery('where NOT (yet) LIMIT 10', contractFields)).toEqual(
+      []
+    )
+
     const whereField: FieldDefinition = {
       name: 'where',
       type: 'string',
       owner: 'span',
       path: ['attributes', 'where'],
-      operators: [OPERATORS.EQUALS, OPERATORS.CONTAINS, OPERATORS.NOT_CONTAINS],
+      operators: [
+        OPERATORS.EQUALS,
+        OPERATORS.NOT_EQUALS,
+        OPERATORS.CONTAINS,
+        OPERATORS.NOT_CONTAINS,
+      ],
     }
     const whereAttrField: FieldDefinition = {
       name: 'where ["k"]',
@@ -1449,15 +1500,42 @@ describe('streamlined one-form-per-concept grammar', () => {
       path: ['attributes', 'where ["k"]'],
       operators: [OPERATORS.EQUALS],
     }
+    const whereRegionField: FieldDefinition = {
+      name: 'where ["region"]',
+      type: 'string',
+      owner: 'span',
+      path: ['attributes', 'where ["region"]'],
+      operators: [OPERATORS.EQUALS],
+    }
     expect(
       expectCondition(parseQuery('where = prod', [whereField])).query.value
     ).toBe('prod')
+    expect(
+      expectCondition(parseQuery('where = "us-east"', [whereField])).query.value
+    ).toBe('us-east')
+    expect(
+      expectCondition(parseQuery('where != "us-east"', [whereField])).query
+    ).toMatchObject({
+      operator: { symbol: '!=' },
+      value: 'us-east',
+    })
+    expect(
+      expectCondition(parseQuery('where CONTAINS "east"', [whereField])).query
+    ).toMatchObject({
+      operator: { symbol: 'CONTAINS' },
+      value: 'east',
+    })
     const whereNotContains = expectCondition(
-      parseQuery('where NOT CONTAINS "x"', [whereField])
+      parseQuery('where NOT CONTAINS "east"', [whereField])
     )
     expect(whereNotContains.query.operator.symbol).toBe('NOT CONTAINS')
-    expect(whereNotContains.query.value).toBe('x')
-    expect(validateQuery('where NOT CONTAINS "x"', [whereField])).toEqual([])
+    expect(whereNotContains.query.value).toBe('east')
+    expect(validateQuery('where NOT CONTAINS "east"', [whereField])).toEqual([])
+    expect(
+      expectCondition(parseQuery('where IS NOT NULL', [whereField])).query
+        .operator.symbol
+    ).toBe('IS NOT NULL')
+    expect(validateQuery('where IS NOT NULL', [whereField])).toEqual([])
     expect(
       expectText(parseQuery('where EXISTS', [whereField])).query.value
     ).toBe('where EXISTS')
@@ -1477,8 +1555,19 @@ describe('streamlined one-form-per-concept grammar', () => {
         .value
     ).toBe('prod')
     expect(validateQuery('where ["k"] = prod', [whereAttrField])).toEqual([])
+    expect(
+      expectCondition(
+        parseQuery('where ["region"] = "us-east"', [whereRegionField])
+      ).query.value
+    ).toBe('us-east')
+    expect(
+      validateQuery('where ["region"] = "us-east"', [whereRegionField])
+    ).toEqual([])
     expect(() => parseQuery('where ["k"] = prod', contractFields)).toThrow(
       'Unknown field: where ["k"]'
+    )
+    expect(() => parseQuery('where ["region"]', [whereRegionField])).toThrow(
+      /Incomplete expression/
     )
     expect(
       expectCondition(parseQuery('body = where', contractFields)).query.value
@@ -1488,6 +1577,7 @@ describe('streamlined one-form-per-concept grammar', () => {
       'WHERE statusCode = Error',
       'where body contains "disk" and statusCode = Error',
       'WHERE "checkout"',
+      'WHERE "healthcheck"',
       'WHERE "checkout" AND statusCode = Error',
       'WHERE (body = a OR body = b)',
       '  WHERE statusCode = Error',
@@ -1504,6 +1594,20 @@ describe('streamlined one-form-per-concept grammar', () => {
         },
       ])
     }
+
+    expect(() =>
+      parseSearchRequest('WHERE body NOT 5', contractFields)
+    ).toThrow('Omit leading WHERE in search queries')
+    expect(validateQuery('WHERE body NOT 5', contractFields)).toEqual([
+      {
+        from: 0,
+        to: 5,
+        message: 'Omit leading WHERE in search queries',
+      },
+      expect.objectContaining({
+        message: expect.stringMatching(/Unexpected "5"/),
+      }),
+    ])
 
     for (const input of [
       'WHERE AND statusCode = Error',
