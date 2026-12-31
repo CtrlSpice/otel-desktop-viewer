@@ -1,0 +1,5 @@
+Package {
+    name: "hostguard"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -3,6 +3,7 @@ Workspace {
     members: [
         "pkg/duckdb_sys"
         "pkg/ids"
+        "pkg/hostguard"
         "pkg/signals"
         "pkg/metrics_math"
         "pkg/redaction"

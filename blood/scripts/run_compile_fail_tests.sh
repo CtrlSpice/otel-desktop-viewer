@@ -22,6 +22,9 @@ copy_pkg() {
 }
 
 copy_pkg "pkg/ids"
+if [ -d "$ROOT/pkg/hostguard" ]; then
+  copy_pkg "pkg/hostguard"
+fi
 if [ -d "$ROOT/pkg/signals" ]; then
   copy_pkg "pkg/signals"
 fi
@@ -332,6 +335,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b4.sh"
+fi
+
+# Hostguard compile-fail proofs for sealed AllowedHosts, HostMatcher, Ipv4, and Ipv6 boundaries.
+if [ -f "$ROOT/scripts/compile_fail_hostguard.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_hostguard.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

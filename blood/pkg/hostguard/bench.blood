@@ -1,0 +1,181 @@
+namespace hostguard
+
+priv fn build_bench_matcher() -> HostMatcher {
+    let raw: [str] = [
+        "otel.example.com"
+        ".ts.net"
+        ".svc.cluster.local"
+        "192.168.1.50"
+        "[2001:db8::1]"
+    ]
+    match try parse_allowed_hosts(raw) {
+        .Ok(ah) => HostMatcher.new("127.0.0.1:8000", move ah)
+        .Err(_) => HostMatcher.uninitialized()
+    }
+}
+
+pub fn bench_matches_host_loopback(mut b: std.perf.Bencher) -> u64 {
+    let m = build_bench_matcher()
+    let inputs: Vec<str> = [
+        "localhost:8000"
+        "127.0.0.1:8000"
+        "[::1]:8000"
+        "otel.localhost:8000"
+        "dev.otel.localhost:5173"
+        "LOCALHOST:8000"
+        "127.0.0.1"
+        "[0:0:0:0:0:0:0:1]:8000"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7u64))
+        if m.matches_host(s) {
+            acc = acc.wrapping_add(1u64)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_matches_host_allowed_suffix(mut b: std.perf.Bencher) -> u64 {
+    let m = build_bench_matcher()
+    let inputs: Vec<str> = [
+        "viewer.tail123.ts.net:443"
+        "otel.observability.svc.cluster.local:8000"
+        "OTEL.EXAMPLE.COM:8443"
+        "ts.net"
+        "192.168.1.50:8000"
+        "[2001:DB8:0:0::1]:8000"
+        "evil.example.com:8000"
+        "evilts.net:8000"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7u64))
+        if m.matches_host(s) {
+            acc = acc.wrapping_add(1u64)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_matches_host_wildcard_ip(mut b: std.perf.Bencher) -> u64 {
+    let m = HostMatcher.new("0.0.0.0:8000", AllowedHosts.empty())
+    let inputs: Vec<str> = [
+        "10.244.0.15:8000"
+        "192.168.1.50:8000"
+        "[fd00::1]:8000"
+        "[2001:db8:0:0::1]:8000"
+        "0.0.0.0:8000"
+        "[::]:8000"
+        "evil.example:8000"
+        "[::ffff:192.168.1.50]:8000"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7u64))
+        if m.matches_host(s) {
+            acc = acc.wrapping_add(1u64)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_allow_cors_origin(mut b: std.perf.Bencher) -> u64 {
+    let m = build_bench_matcher()
+    let inputs: Vec<str> = [
+        "http://localhost:5173"
+        "http://otel.localhost:5173"
+        "https://otel.example.com"
+        "https://viewer.tail123.ts.net"
+        "https://[2001:DB8:0:0::1]:8443"
+        "https://evil.example"
+        "http://192.168.1.51:8000"
+        "https://localhost:5173"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7u64))
+        if m.allow_cors_origin(s) {
+            acc = acc.wrapping_add(1u64)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_allow_origin_same_origin_ipv6(mut b: std.perf.Bencher) -> u64 {
+    let m = build_bench_matcher()
+    let origins: Vec<str> = [
+        "http://[fd00:0:0:0:0:0:0:1]:8000"
+        "https://otel.example.com"
+        "http://localhost:5173"
+        ""
+        ""
+        "https://evil.example"
+        "http://[2001:db8::1]:8000"
+        "http://192.168.1.50:8000"
+    ]
+    let sfs: Vec<str> = [
+        ""
+        ""
+        ""
+        "same-origin"
+        "  cross-site "
+        ""
+        ""
+        ""
+    ]
+    let hosts: Vec<str> = [
+        "[FD00::1]:8000"
+        "127.0.0.1:8000"
+        "127.0.0.1:8000"
+        "127.0.0.1:8000"
+        "127.0.0.1:8000"
+        "127.0.0.1:8000"
+        "[2001:db8:0:0:0:0:0:1]:8000"
+        "192.168.1.50:8000"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let idx = std.u64.black_box(iter & 7u64)
+        let o: view str = origins.items.get(idx)
+        let f: view str = sfs.items.get(idx)
+        let h: view str = hosts.items.get(idx)
+        if m.allow_origin(o, f, h) {
+            acc = acc.wrapping_add(1u64)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_ipv6_parse_canonical(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "::1"
+        "2001:DB8:0:0::1"
+        "FD00:0:0:0:0:0:0:1"
+        "fe80::1"
+        "2001:db8:0:1:0:0:1:1"
+        "64:ff9b::192.0.2.1"
+        "::ffff:127.0.0.1"
+        "1:2:3:4:5:6:7:8"
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs.items.get(std.u64.black_box(iter & 7u64))
+        if Ipv6.parse_canonical(s) is .Some(ip) {
+            acc = acc.wrapping_add(ip.lo())
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
