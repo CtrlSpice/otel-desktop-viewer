@@ -178,8 +178,7 @@ export function readListFilters(
           if (child.name !== 'And') walk(child)
       } else terms.push({ text: raw, node, facet: null })
     }
-    let predicate = request?.firstChild
-    if (predicate?.name === 'Where') predicate = predicate.nextSibling
+    const predicate = request?.firstChild
     if (predicate)
       predicateText = text.slice(predicate.from, limit?.from).trim()
     if (predicate && predicate.name !== 'LimitClause' && editable)

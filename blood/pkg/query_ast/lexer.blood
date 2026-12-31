@@ -1,0 +1,650 @@
+namespace query_ast
+
+priv const I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const REPLACEMENT_CHAR: u32 = 0xFFFDu32
+priv const MAX_FLOAT_LITERAL_BYTES: u64 = 256u64
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8 || b == 0x0Bu8
+}
+
+/// ASCII word characters matching `query.grammar`: `[a-zA-Z0-9_./:\-+@#%&*?{}|\\]`.
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b)
+        || is_ascii_digit(b)
+        || b == '_'
+        || b == '.'
+        || b == '/'
+        || b == ':'
+        || b == '-'
+        || b == '+'
+        || b == '@'
+        || b == '#'
+        || b == '%'
+        || b == '&'
+        || b == '*'
+        || b == '?'
+        || b == '{'
+        || b == '}'
+        || b == '|'
+        || b == '\\'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn eq_kw(word: str, kw: str) -> bool {
+    std.text.eq_ignore_ascii_case(word, kw)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_type_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_ascii_alnum(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_hex(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if hex_digit_value(s.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u16_hex_at(s: str, at: u64) -> Option<u32> {
+    if at + 4u64 > s.len() {
+        return .None
+    }
+    let .Some(h0) = hex_digit_value(s.byte(at)) else { return .None }
+    let .Some(h1) = hex_digit_value(s.byte(at + 1u64)) else { return .None }
+    let .Some(h2) = hex_digit_value(s.byte(at + 2u64)) else { return .None }
+    let .Some(h3) = hex_digit_value(s.byte(at + 3u64)) else { return .None }
+    .Some((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3)
+}
+
+priv fn push_unicode_scalar(mut out: str, cp: u32) {
+    if cp < 128u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 1_114_112u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+        std.text.push_scalar(mut out, cp)
+    } else {
+        std.text.push_scalar(mut out, REPLACEMENT_CHAR)
+    }
+}
+
+priv fn decode_escape(src: str, at: u64, mut out: str) -> u64 {
+    let n = src.len()
+    let nb = src.byte(at)
+    if nb >= 128u8 {
+        let d = std.text.decode_char(src, at)
+        std.text.push_scalar(mut out, d.c)
+        return at + d.len
+    }
+    if nb == 'n' {
+        out.push_byte('\n')
+        return at + 1u64
+    } else if nb == 't' {
+        out.push_byte('\t')
+        return at + 1u64
+    } else if nb == 'r' {
+        out.push_byte('\r')
+        return at + 1u64
+    } else if nb == 'b' {
+        out.push_byte(0x08u8)
+        return at + 1u64
+    } else if nb == 'f' {
+        out.push_byte(0x0Cu8)
+        return at + 1u64
+    } else if nb != 'u' {
+        out.push_byte(nb)
+        return at + 1u64
+    }
+
+    let .Some(u1) = parse_u16_hex_at(src, at + 1u64) else {
+        out.push_byte('u')
+        return at + 1u64
+    }
+    let next = at + 5u64
+    if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+        // Check for a following low surrogate `\uDC00..\uDFFF`.
+        if next + 6u64 <= n && src.byte(next) == '\\' && src.byte(next + 1u64) == 'u' {
+            if parse_u16_hex_at(src, next + 2u64) is .Some(u2) && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                push_unicode_scalar(mut out, cp)
+                return next + 6u64
+            }
+        }
+        push_unicode_scalar(mut out, REPLACEMENT_CHAR)
+        return next
+    }
+    if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+        push_unicode_scalar(mut out, REPLACEMENT_CHAR)
+    } else {
+        push_unicode_scalar(mut out, u1)
+    }
+    next
+}
+
+priv fn quote_byte(style: QuoteStyle) -> u8 {
+    match style {
+        .Double => '"'
+        .Single => '\''
+    }
+}
+
+priv fn push_quote(mut out: str, style: QuoteStyle) {
+    match style {
+        .Double => out.push_byte('"')
+        .Single => out.push_byte('\'')
+    }
+}
+
+@derive(Copy, Eq)
+priv enum QuotedScanMode {
+    LexToken
+    OpenCompletion
+}
+
+priv fn needs_quoted_decode(bytes: [u8], start: u64, end: u64, q: u8) -> bool {
+    for i in start..end {
+        let b = bytes[i]
+        if b == '\\' || b == q {
+            return true
+        }
+    }
+    false
+}
+
+/// Shared quote-body decoder for both lexing (`LexToken`) and open-string completion
+/// (`OpenCompletion`, which preserves a trailing lone backslash verbatim and avoids
+/// stopping early on single quotes).
+priv fn decode_quoted_body(
+    src: str
+    start: u64
+    end: u64
+    quote: QuoteStyle
+    mode: QuotedScanMode
+) -> (str, u64, bool) {
+    let q = quote_byte(quote)
+    let bytes: [u8] = src
+    let span_len = end - start
+    if mode == .OpenCompletion && !needs_quoted_decode(bytes, start, end, q) {
+        return (own_str(src[start..end]), end, false)
+    }
+    let out = if mode == .OpenCompletion { text_buf(span_len) } else { "" }
+    let i = start
+    let closed = false
+
+    while i < end {
+        let b = bytes[i]
+        if b == q {
+            if i + 1u64 < end && bytes[i + 1u64] == q {
+                push_quote(mut out, quote)
+                i += 2u64
+            } else if mode == .LexToken {
+                i += 1u64
+                closed = true
+                break
+            } else {
+                push_quote(mut out, quote)
+                i += 1u64
+            }
+        } else if b == '\\' {
+            if i + 1u64 >= end {
+                if mode == .OpenCompletion {
+                    out.push_byte('\\')
+                }
+                i += 1u64
+                break
+            }
+            i = decode_escape(src[0u64..end], i + 1u64, mut out)
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(src, i)
+            std.text.push_scalar(mut out, d.c)
+            i += d.len
+        }
+    }
+
+    (out, i, closed)
+}
+
+/// Scans a single- or double-quoted string starting at `start` (where `src.byte(start)` is `"` or `'`).
+///
+/// Returns `(decoded_text, next_byte_offset, terminated)`.
+priv fn scan_quoted_string(src: str, start: u64) -> (str, u64, bool) {
+    let style: QuoteStyle = if src.byte(start) == '"' { .Double } else { .Single }
+    decode_quoted_body(src, start + 1u64, src.len(), style, .LexToken)
+}
+
+/// Checks whether a `Word` token represents a signed base-10 integer fitting in `i64`.
+priv fn parse_int_literal(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    let first = s.byte(0u64)
+    if first == '+' || first == '-' {
+        if n == 1u64 {
+            return .None
+        }
+        start = 1u64
+    }
+    for i in start..n {
+        if !is_ascii_digit(s.byte(i)) {
+            return .None
+        }
+    }
+    let res: Option<i64> = try std.num.parse_i64(s)
+    res
+}
+
+/// Checks whether a `Word` token is a finite decimal or scientific float literal (not a plain integer).
+priv fn is_finite_float_literal(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > MAX_FLOAT_LITERAL_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    if s.byte(0u64) == '+' || s.byte(0u64) == '-' {
+        i = 1u64
+        if i >= n {
+            return false
+        }
+    }
+    let whole_digits: u64 = 0u64
+    while i < n && is_ascii_digit(s.byte(i)) {
+        whole_digits += 1u64
+        i += 1u64
+    }
+    let has_dot = false
+    let frac_digits: u64 = 0u64
+    if i < n && s.byte(i) == '.' {
+        has_dot = true
+        i += 1u64
+        while i < n && is_ascii_digit(s.byte(i)) {
+            frac_digits += 1u64
+            i += 1u64
+        }
+    }
+    if whole_digits == 0u64 && frac_digits == 0u64 {
+        return false
+    }
+    let has_exp = false
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        has_exp = true
+        i += 1u64
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while i < n && is_ascii_digit(s.byte(i)) {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 {
+            return false
+        }
+    }
+    if i != n || (!has_dot && !has_exp) {
+        return false
+    }
+    let .Ok(v) = try std.num.parse_f64(s) else { return false }
+    std.f64.is_finite(v)
+}
+
+/// Scans forward from `at` to the end of a word token in `src`, keeping UTF-8 boundaries valid.
+priv fn scan_word_end(src: str, at: u64) -> u64 {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let i = at
+    while i < n {
+        let wb = bytes[i]
+        if wb < 128u8 {
+            if !is_ascii_word_byte(wb) {
+                break
+            }
+            if wb == ':' && i + 1u64 < n && bytes[i + 1u64] == ':' {
+                break
+            }
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(src, i)
+            if std.text.is_whitespace(d.c) {
+                break
+            }
+            i += d.len
+        }
+    }
+    i
+}
+
+@derive(Copy)
+priv struct DurationUnitFactor {
+    coeff: u64
+    p10: u64
+}
+
+/// Returns `DurationUnitFactor { coeff, p10 }` where `multiplier_ns = coeff * 10^p10`.
+priv fn duration_unit_factor(unit: str) -> Option<DurationUnitFactor> {
+    if eq_kw(unit, "ns") {
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 0u64 })
+    } else if eq_kw(unit, "us") {
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 3u64 })
+    } else if unit == "\u{00B5}s" || unit == "\u{00B5}S" || unit == "\u{03BC}s" || unit == "\u{03BC}S" {
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 3u64 })
+    } else if eq_kw(unit, "ms") {
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 6u64 })
+    } else if eq_kw(unit, "s") {
+        .Some(DurationUnitFactor { coeff: 1u64, p10: 9u64 })
+    } else if eq_kw(unit, "m") || eq_kw(unit, "min") {
+        .Some(DurationUnitFactor { coeff: 6u64, p10: 10u64 })
+    } else if eq_kw(unit, "h") {
+        .Some(DurationUnitFactor { coeff: 36u64, p10: 11u64 })
+    } else {
+        .None
+    }
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let out: u64 = 1u64
+    for _ in 0u64..exp {
+        out = out * 10u64
+    }
+    out
+}
+
+/// Parses an exact duration literal with an explicit unit (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, `min`, `h`)
+/// into nanoseconds using exact integer arithmetic (rounding half-up, fitting in `i64::MAX`).
+pub fn parse_duration_nanos(raw: str) -> Option<u64> {
+    let bytes: [u8] = raw
+    let n = bytes.len
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let whole_start = i
+    while i < n && is_ascii_digit(bytes[i]) {
+        i += 1u64
+    }
+    let whole_end = i
+    if whole_end == whole_start {
+        return .None
+    }
+    let frac_start = i
+    let frac_end = i
+    if i < n && bytes[i] == '.' {
+        i += 1u64
+        frac_start = i
+        while i < n && is_ascii_digit(bytes[i]) {
+            i += 1u64
+        }
+        frac_end = i
+        if frac_end == frac_start {
+            return .None
+        }
+    }
+    let unit_start = i
+    if unit_start >= n {
+        return .None
+    }
+    let unit = raw[unit_start..n]
+    let .Some(DurationUnitFactor { coeff, p10 }) = duration_unit_factor(unit) else { return .None }
+    let multiplier = coeff * pow10_u64(p10)
+
+    // Accumulate whole part with overflow guard against I64_MAX_U64.
+    let max_whole = I64_MAX_U64 / multiplier
+    let whole_val: u64 = 0u64
+    for k in whole_start..whole_end {
+        let d = (bytes[k] - '0').to_u64()
+        if whole_val > (max_whole - d) / 10u64 {
+            return .None
+        }
+        whole_val = whole_val * 10u64 + d
+    }
+    let base_ns = whole_val * multiplier
+
+    // Compute exact fractional contribution: floor(frac * coeff * 10^p10 / 10^frac_len), rounded half-up.
+    let frac_len = frac_end - frac_start
+    let head_len = if frac_len < p10 { frac_len } else { p10 }
+    let head: u64 = 0u64
+    for k in 0u64..p10 {
+        let d = if k < head_len { (bytes[frac_start + k] - '0').to_u64() } else { 0u64 }
+        head = head * 10u64 + d
+    }
+    let head_ns = head * coeff
+
+    let carry: u64 = 0u64
+    let round_up = false
+    if frac_len > p10 {
+        let tail_start = frac_start + p10
+        let tail_len = frac_end - tail_start
+        let top_digit: u64 = 0u64
+        // Multiply tail digits (at positions >= p10) by `coeff` right-to-left in base 10:
+        // `carry` is the integer overflow into nanoseconds, and `top_digit` is the tenths digit for half-up rounding.
+        let step: u64 = tail_len
+        while step > 0u64 {
+            step -= 1u64
+            let d = (bytes[tail_start + step] - '0').to_u64()
+            let prod = d * coeff + carry
+            let res_digit = prod % 10u64
+            carry = prod / 10u64
+            if step == 0u64 {
+                top_digit = res_digit
+            }
+        }
+        if top_digit >= 5u64 {
+            round_up = true
+        }
+    }
+
+    let round_inc: u64 = if round_up { 1u64 } else { 0u64 }
+    let rem_cap = I64_MAX_U64 - base_ns
+    if head_ns > rem_cap || carry > rem_cap - head_ns || round_inc > rem_cap - head_ns - carry {
+        return .None
+    }
+    .Some(base_ns + head_ns + carry + round_inc)
+}
+
+/// Tokenizes `src` deterministically while enforcing `budget.max_input_bytes` and `budget.max_tokens`.
+///
+/// Every returned token and diagnostic span satisfies `start <= end <= src.len()` on valid UTF-8
+/// boundaries, and the final token is always `TokenKind.Eof`.
+pub fn tokenize(src: str, budget: QueryBudget) -> (Vec<Token>, Vec<ParseDiag>) {
+    let tokens: Vec<Token> = []
+    let diags: Vec<ParseDiag> = []
+    let n = src.len()
+
+    if n > budget.max_input_bytes {
+        let cut = src.floor_char_boundary(budget.max_input_bytes)
+        diags.push(ParseDiag {
+            kind: .InputTooLarge
+            span: ByteSpan.new(0u64, cut)
+            message: "Query exceeds maximum input length of ${budget.max_input_bytes} bytes"
+        })
+        tokens.push(Token { kind: .Eof, span: ByteSpan.empty_at(0u64), text: "" })
+        return (tokens, diags)
+    }
+
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+
+    while i < n {
+        let b = src.byte(i)
+        if b < 128u8 {
+            if is_ascii_whitespace(b) {
+                i += 1u64
+                continue
+            }
+        } else {
+            let d = std.text.decode_char(src, i)
+            if std.text.is_whitespace(d.c) {
+                i += d.len
+                continue
+            }
+        }
+
+        if count >= budget.max_tokens {
+            diags.push(ParseDiag {
+                kind: .TooManyTokens
+                span: ByteSpan.new(i, n)
+                message: "Query exceeds maximum token limit of ${budget.max_tokens}"
+            })
+            break
+        }
+
+        let start = i
+        if b == '"' || b == '\'' {
+            let (decoded, next_i, closed) = scan_quoted_string(src, i)
+            let span = ByteSpan.new(start, next_i)
+            if !closed {
+                diags.push(ParseDiag {
+                    kind: .UnterminatedString
+                    span: span
+                    message: "Unterminated quoted string"
+                })
+            }
+            tokens.push(Token { kind: .QuotedString, span, text: decoded })
+            i = next_i
+            count += 1u64
+        } else if b == '=' {
+            i += 1u64
+            tokens.push(Token { kind: .OpEq, span: ByteSpan.new(start, i), text: "=" })
+            count += 1u64
+        } else if b == '!' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '=' {
+                i += 2u64
+                tokens.push(Token { kind: .OpNeq, span: ByteSpan.new(start, i), text: "!=" })
+            } else {
+                i += 1u64
+                let span = ByteSpan.new(start, i)
+                diags.push(ParseDiag {
+                    kind: .UnexpectedChar
+                    span: span
+                    message: "Unexpected character \"!\""
+                })
+                tokens.push(Token { kind: .Invalid, span, text: "!" })
+            }
+            count += 1u64
+        } else if b == '<' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '=' {
+                i += 2u64
+                tokens.push(Token { kind: .OpLte, span: ByteSpan.new(start, i), text: "<=" })
+            } else if i + 1u64 < n && src.byte(i + 1u64) == '>' {
+                i += 2u64
+                let span = ByteSpan.new(start, i)
+                diags.push(ParseDiag {
+                    kind: .UnexpectedToken
+                    span: span
+                    message: "Use != for inequality"
+                })
+                tokens.push(Token { kind: .Invalid, span, text: "<>" })
+            } else {
+                i += 1u64
+                tokens.push(Token { kind: .OpLt, span: ByteSpan.new(start, i), text: "<" })
+            }
+            count += 1u64
+        } else if b == '>' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '=' {
+                i += 2u64
+                tokens.push(Token { kind: .OpGte, span: ByteSpan.new(start, i), text: ">=" })
+            } else {
+                i += 1u64
+                tokens.push(Token { kind: .OpGt, span: ByteSpan.new(start, i), text: ">" })
+            }
+            count += 1u64
+        } else if b == ':' && i + 1u64 < n && src.byte(i + 1u64) == ':' {
+            i += 2u64
+            tokens.push(Token { kind: .TypeSep, span: ByteSpan.new(start, i), text: "::" })
+            count += 1u64
+        } else if b == '(' {
+            i += 1u64
+            tokens.push(Token { kind: .LParen, span: ByteSpan.new(start, i), text: "(" })
+            count += 1u64
+        } else if b == ')' {
+            i += 1u64
+            tokens.push(Token { kind: .RParen, span: ByteSpan.new(start, i), text: ")" })
+            count += 1u64
+        } else if b == '[' {
+            i += 1u64
+            tokens.push(Token { kind: .LBracket, span: ByteSpan.new(start, i), text: "[" })
+            count += 1u64
+        } else if b == ']' {
+            i += 1u64
+            tokens.push(Token { kind: .RBracket, span: ByteSpan.new(start, i), text: "]" })
+            count += 1u64
+        } else if b == ',' {
+            i += 1u64
+            tokens.push(Token { kind: .Comma, span: ByteSpan.new(start, i), text: "," })
+            count += 1u64
+        } else if b < 128u8 && !is_ascii_word_byte(b) {
+            i += 1u64
+            let bad = src[start..i].clone()
+            let span = ByteSpan.new(start, i)
+            diags.push(ParseDiag {
+                kind: .UnexpectedChar
+                span: span
+                message: "Unexpected character \"${bad}\""
+            })
+            tokens.push(Token { kind: .Invalid, span, text: bad })
+            count += 1u64
+        } else {
+            i = scan_word_end(src, i)
+            let span = ByteSpan.new(start, i)
+            tokens.push(Token { kind: .Word, span, text: src[start..i].clone() })
+            count += 1u64
+        }
+    }
+
+    tokens.push(Token { kind: .Eof, span: ByteSpan.empty_at(n), text: "" })
+    (tokens, diags)
+}

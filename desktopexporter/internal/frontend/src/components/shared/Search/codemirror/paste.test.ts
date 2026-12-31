@@ -64,10 +64,24 @@ describe('multiline query paste', () => {
     ).toMatchObject({ query: { value: 'say "hello"\nnext' } })
   })
 
-  it('preserves quoted text-search arguments and attribute keys', () => {
+  it('preserves quoted text-search terms and attribute keys', () => {
+    const combined = normalizeQueryPaste(
+      '"first\nsecond"\n and body is not null'
+    )
+    expect(combined).toBe('"first\\nsecond" and body is not null')
     expect(
-      normalizeQueryPaste('search("first\nsecond")\n and body != null')
-    ).toBe('search("first\\nsecond") and body != null')
+      parseSearchRequest(combined, getFieldsBySignal('logs'), 'logs')?.predicate
+    ).toMatchObject({
+      type: 'group',
+      group: {
+        operator: 'AND',
+        children: [
+          { type: 'text', query: { value: 'first\nsecond' } },
+          { type: 'condition', query: { operator: { symbol: 'IS NOT NULL' } } },
+        ],
+      },
+    })
+    expect(normalizeQueryPaste('"first\nsecond"')).toBe('"first\\nsecond"')
     const query = normalizeQueryPaste(
       'log.attributes["first\nsecond"]::VARCHAR = "value"'
     )

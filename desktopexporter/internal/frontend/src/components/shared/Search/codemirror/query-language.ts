@@ -7,7 +7,7 @@ const queryHighlighting = styleTags({
   Operator: t.compareOperator,
   'KeywordOperator/...': t.operatorKeyword,
   'And Or': t.logicOperator,
-  'Where Limit': t.keyword,
+  Limit: t.keyword,
   Between: t.operatorKeyword,
   'AttributeReference/Word': t.propertyName,
   'TypeAnnotation/Word': t.typeName,

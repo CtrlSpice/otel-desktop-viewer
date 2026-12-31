@@ -510,6 +510,12 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	if resolved.ConditionSQL != "" {
 		return resolved.ConditionSQL, nil
 	}
+	switch strings.ToUpper(query.FieldOperator) {
+	case "<>":
+		return "", fmt.Errorf("use != for inequality: %w", ErrInvalidQuery)
+	case "LIKE", "NOT LIKE":
+		return "", fmt.Errorf("use CONTAINS for substrings or REGEXP for patterns: %w", ErrInvalidQuery)
+	}
 	if resolved.Correlation != "" {
 		correlation := resolved.Correlation
 		resolved.Correlation = ""
@@ -563,7 +569,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = operator + " " + parameter
 	// DuckDB's regexp_full_match requires a full-string match (~ is partial).
-	// On NULL it yields NULL, so negated matches exclude NULL just like NOT LIKE.
+	// On NULL it yields NULL, so negated matches exclude NULL just like NOT CONTAINS.
 	case "REGEXP", "NOT REGEXP":
 		if _, err := regexp.Compile(value); err != nil {
 			return "", fmt.Errorf("invalid regular expression %q: %w: %w", value, err, ErrInvalidQuery)
@@ -578,9 +584,6 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 			prefix = "not "
 		}
 		return applyPredicateTemplate(resolved.PredicateTemplate, prefix+"regexp_full_match("+target+", "+parameter+")"), nil
-	case "LIKE", "NOT LIKE":
-		*params = append(*params, NamedParam{paramName, bindValue})
-		operatorString = strings.ToLower(operator) + " " + parameter
 	case "CONTAINS":
 		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value) + "%"})
 		operatorString = "like " + parameter + ` escape '\'`

@@ -1,0 +1,1872 @@
+namespace query_ast
+
+priv fn assert_valid_span(src: str, sp: ByteSpan) -> bool {
+    sp.start <= sp.end
+        && sp.end <= src.len()
+        && src.is_char_boundary(sp.start)
+        && src.is_char_boundary(sp.end)
+}
+
+priv fn assert_all_spans_ok(src: str, res: ParseResult) -> bool {
+    for d in res.diagnostics {
+        if !assert_valid_span(src, d.span) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_diag(res: ParseResult, kind: DiagKind) -> bool {
+    for d in res.diagnostics {
+        if d.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expect_ok_expr(src: str) -> QueryExpr {
+    let res = parse(src)
+    assert res.is_ok()
+    assert res.limit.is_none()
+    let .Some(e) = res.expr else {
+        assert false
+        return .TextSearch { text: "", span: ByteSpan.empty_at(0u64) }
+    }
+    e
+}
+
+// --- Lexer unit tests ---
+
+test "lexer handles operators, type separators, quotes, escapes, and invalid chars" {
+    let (toks, diags) = tokenize("a=1 b!=2 d>=4 e<=5 f>6 g<7 span.attributes[\"k\"]::VARCHAR", QueryBudget.default())
+    assert diags.is_empty()
+    assert toks[1u64].kind == .OpEq
+    assert toks[4u64].kind == .OpNeq
+    assert toks[7u64].kind == .OpGte
+    assert toks[10u64].kind == .OpLte
+    assert toks[13u64].kind == .OpGt
+    assert toks[16u64].kind == .OpLt
+    assert toks[22u64].kind == .TypeSep
+    assert toks[24u64].kind == .Eof
+
+    // Dropped `<>` emits a targeted diagnostic instead of OpNeq or `<` + `>`.
+    let (neq_toks, neq_diags) = tokenize("c<>3", QueryBudget.default())
+    assert neq_diags.len() == 1u64
+    assert neq_diags[0u64].kind == .UnexpectedToken
+    assert neq_diags[0u64].span == ByteSpan.new(1u64, 3u64)
+    assert neq_diags[0u64].message == "Use != for inequality"
+    assert neq_toks.len() == 4u64
+    assert neq_toks[1u64].kind == .Invalid && neq_toks[1u64].text == "<>"
+
+    // Single colon remains in Word (URLs, ARNs).
+    let (url_toks, url_diags) = tokenize("http://example.com/x arn:aws:s3:us-east-1", QueryBudget.default())
+    assert url_diags.is_empty()
+    assert url_toks[0u64].kind == .Word
+    assert url_toks[0u64].text == "http://example.com/x"
+    assert url_toks[1u64].text == "arn:aws:s3:us-east-1"
+
+    // Escapes, doubled quotes, surrogate pair, lone surrogate.
+    let q_src = "\"a\\nb\\tc\\rd\\be\\f\\\\\\\"\\'\\u0041\\uD83D\\uDE00\\uD800\" 'it''s \\'ok\\''"
+    let (qt, qd) = tokenize(q_src, QueryBudget.default())
+    assert qd.is_empty()
+    assert qt[0u64].kind == .QuotedString
+    assert qt[0u64].text == "a\nb\tc\rd\u{0008}e\u{000C}\\\"'A\u{1F600}\u{FFFD}"
+    assert qt[1u64].kind == .QuotedString
+    assert qt[1u64].text == "it's 'ok'"
+
+    // Backticks and stray punctuation produce Invalid tokens + diagnostics.
+    let (bad_toks, bad_diags) = tokenize("` ; $ ^ ~ !", QueryBudget.default())
+    assert bad_diags.len() == 6u64
+    for i in 0u64..6u64 {
+        assert bad_toks[i].kind == .Invalid
+    }
+    for d in bad_diags {
+        assert d.kind == .UnexpectedChar
+    }
+
+    // Unicode words and microsecond units lex as Word.
+    let (ut, ud) = tokenize("500\u{00B5}s 500\u{03BC}s \u{96EA}", QueryBudget.default())
+    assert ud.is_empty()
+    assert ut[0u64].kind == .Word && ut[0u64].text == "500\u{00B5}s"
+    assert ut[1u64].kind == .Word && ut[1u64].text == "500\u{03BC}s"
+    assert ut[2u64].kind == .Word && ut[2u64].text == "\u{96EA}"
+}
+
+test "lexer rejects unterminated strings and enforces input/token budgets" {
+    let (_, ud) = tokenize("body = \"unterminated", QueryBudget.default())
+    assert ud.len() == 1u64
+    assert ud[0u64].kind == .UnterminatedString
+
+    let (_, sz_d) = tokenize("abcdef", QueryBudget { max_input_bytes: 3u64, max_tokens: 10u64, max_depth: 10u64 })
+    assert sz_d.len() == 1u64
+    assert sz_d[0u64].kind == .InputTooLarge
+
+    // UTF-8 boundary clamp on InputTooLarge span.
+    let utf8_src = "\u{96EA}\u{96EA}"
+    let (_, sz_u) = tokenize(utf8_src, QueryBudget { max_input_bytes: 4u64, max_tokens: 10u64, max_depth: 10u64 })
+    assert sz_u.len() == 1u64
+    assert sz_u[0u64].kind == .InputTooLarge
+    assert assert_valid_span(utf8_src, sz_u[0u64].span)
+    assert sz_u[0u64].span.end == 3u64
+
+    let (_, tok_d) = tokenize("a = 1 AND b = 2", QueryBudget { max_input_bytes: 100u64, max_tokens: 4u64, max_depth: 10u64 })
+    assert tok_d.len() == 1u64
+    assert tok_d[0u64].kind == .TooManyTokens
+}
+
+// --- Duration unit tests ---
+
+test "parse_duration_nanos handles all units with exact integer math" {
+    assert parse_duration_nanos("42ns") == .Some(42u64)
+    assert parse_duration_nanos("5us") == .Some(5_000u64)
+    assert parse_duration_nanos("500\u{00B5}s") == .Some(500_000u64)
+    assert parse_duration_nanos("500\u{03BC}s") == .Some(500_000u64)
+    assert parse_duration_nanos("250ms") == .Some(250_000_000u64)
+    assert parse_duration_nanos("1s") == .Some(1_000_000_000u64)
+    assert parse_duration_nanos("2m") == .Some(120_000_000_000u64)
+    assert parse_duration_nanos("2min") == .Some(120_000_000_000u64)
+    assert parse_duration_nanos("1.5h") == .Some(5_400_000_000_000u64)
+    assert parse_duration_nanos("0.5ns") == .Some(1u64)
+    assert parse_duration_nanos("0.499999999999999999ns") == .Some(0u64)
+    assert parse_duration_nanos("9007199254740993ns") == .Some(9_007_199_254_740_993u64)
+    assert parse_duration_nanos("0.000000000009h") == .Some(32u64)
+    assert parse_duration_nanos("0s") == .Some(0u64)
+    assert parse_duration_nanos("9223372036854775807ns") == .Some(9_223_372_036_854_775_807u64)
+    assert parse_duration_nanos("9223372036854775808ns") == .None
+    assert parse_duration_nanos("-1ms") == .None
+    assert parse_duration_nanos("100") == .None
+    assert parse_duration_nanos("10d") == .None
+}
+
+// --- Parser unit tests (mirroring queryParser.test.ts) ---
+
+test "parser empty, free text, quoted text search, WHERE, and LIMIT behavior" {
+    let empty = parse("   \t\n  ")
+    assert empty.is_ok()
+    assert empty.expr.is_none()
+    assert empty.limit.is_none()
+
+    for free in [
+        "Red Bull Racing"
+        "(error)"
+        "(retrying) connection failed"
+        "(500) internal error"
+        "orderly android"
+        "rate limit reached"
+        "error(500)"
+        "where did connection fail"
+        "WHERE"
+        "file already exists"
+        "error looks like timeout"
+        "like"
+        "search timeout"
+        "log search(timeout)"
+        "a b exists(x)"
+        "log exists(x)"
+        "error \"timeout\" occurred"
+    ] {
+        let r = parse(free)
+        assert r.is_ok()
+        assert r.limit.is_none()
+        match r.expr {
+            .Some(.TextSearch { text, .. }) => assert text == free
+            _ => assert false
+        }
+    }
+
+    // Free-text query starting with `where` + LIMIT stays free text with zero diagnostics.
+    let r_where_free_lim = parse("where did connection fail LIMIT 20")
+    assert r_where_free_lim.is_ok()
+    assert r_where_free_lim.limit == .Some(20u64)
+    match r_where_free_lim.expr {
+        .Some(.TextSearch { text, .. }) => assert text == "where did connection fail"
+        _ => assert false
+    }
+
+    // Free-text query containing mid-phrase quotes + LIMIT stays free text.
+    let r_mid_quote_lim = parse("error \"timeout\" occurred LIMIT 50")
+    assert r_mid_quote_lim.is_ok()
+    assert r_mid_quote_lim.limit == .Some(50u64)
+    match r_mid_quote_lim.expr {
+        .Some(.TextSearch { text, .. }) => assert text == "error \"timeout\" occurred"
+        _ => assert false
+    }
+
+    // Standalone quoted strings parse directly as TextSearch and round-trip without outer quotes.
+    let q_double = expect_ok_expr("\"checkout service\"")
+    assert q_double is .TextSearch { text: "checkout service", .. }
+    assert format(q_double) == "\"checkout service\""
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_double)), q_double)
+
+    let q_single = expect_ok_expr("'disk full'")
+    assert q_single is .TextSearch { text: "disk full", .. }
+    assert format(q_single) == "\"disk full\""
+
+    let q_empty = expect_ok_expr("\"\"")
+    assert q_empty is .TextSearch { text: "", .. }
+    assert format(q_empty) == "\"\""
+
+    let q_paren = expect_ok_expr("(\"checkout service\")")
+    assert q_paren is .TextSearch { text: "checkout service", .. }
+
+    let q_lim = parse("\"checkout\" LIMIT 50")
+    assert q_lim.is_ok()
+    assert q_lim.limit == .Some(50u64)
+    assert q_lim.expr is .Some(.TextSearch { text: "checkout", .. })
+    assert format_request(q_lim.expr, q_lim.limit) == "\"checkout\" LIMIT 50"
+
+    let q_lim_lit = parse("\"LIMIT 50\" LIMIT 10")
+    assert q_lim_lit.is_ok()
+    assert q_lim_lit.limit == .Some(10u64)
+    assert q_lim_lit.expr is .Some(.TextSearch { text: "LIMIT 50", .. })
+    assert format_request(q_lim_lit.expr, q_lim_lit.limit) == "\"LIMIT 50\" LIMIT 10"
+
+    // Quoted strings compose directly with AND, OR, NOT, and parens.
+    let q_and = expect_ok_expr("\"timeout\" AND statusCode = Error")
+    assert format(q_and) == "\"timeout\" AND statusCode = Error"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_and)), q_and)
+
+    let q_not = expect_ok_expr("statusCode = Error AND NOT \"healthcheck\"")
+    assert format(q_not) == "statusCode = Error AND NOT \"healthcheck\""
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_not)), q_not)
+
+    let q_group = expect_ok_expr("(\"timeout\" OR \"deadline\") AND duration > 100ms")
+    assert format(q_group) == "(\"timeout\" OR \"deadline\") AND duration > 100ms"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(q_group)), q_group)
+
+    // Adjacent quoted strings or quoted string in field position fail cleanly.
+    assert has_diag(parse("\"checkout\" \"service\""), .UnexpectedToken)
+    assert has_diag(parse("\"timeout\" = 1"), .UnexpectedToken)
+
+    // Fields literally named `where`, `like`, `exists`, or `search` remain valid identifiers.
+    assert expect_ok_expr("where = \"us-east\"") is .Compare { field: .Simple { name: "where", .. }, op: .Eq, .. }
+    assert expect_ok_expr("where NOT CONTAINS \"eu\"") is .Compare { field: .Simple { name: "where", .. }, op: .NotContains, .. }
+    assert expect_ok_expr("where[\"region\"] = \"us-east\"") is .Compare { field: .Attribute { root: "where", .. }, op: .Eq, .. }
+    assert expect_ok_expr("like = 5") is .Compare { field: .Simple { name: "like", .. }, op: .Eq, .. }
+    assert expect_ok_expr("exists = true") is .Compare { field: .Simple { name: "exists", .. }, op: .Eq, .. }
+    assert expect_ok_expr("search = \"foo\"") is .Compare { field: .Simple { name: "search", .. }, op: .Eq, .. }
+
+    let r_lim = parse("rate limit reached LIMIT 50")
+    assert r_lim.is_ok()
+    assert r_lim.limit == .Some(50u64)
+    match r_lim.expr {
+        .Some(.TextSearch { text, .. }) => assert text == "rate limit reached"
+        _ => assert false
+    }
+
+    let r_lim_only = parse("LIMIT 10")
+    assert r_lim_only.is_ok()
+    assert r_lim_only.expr.is_none()
+    assert r_lim_only.limit == .Some(10u64)
+
+    let r_lim_lc = parse("checkout limit 7")
+    assert r_lim_lc.is_ok()
+    assert r_lim_lc.limit == .Some(7u64)
+
+    let r_pipe = parse("http.method = GET|POST LIMIT 5")
+    assert r_pipe.is_ok()
+    assert r_pipe.limit == .Some(5u64)
+    match r_pipe.expr {
+        .Some(.Compare { value: .Word { text, .. }, .. }) => assert text == "GET|POST"
+        _ => assert false
+    }
+
+    let r_lim_val = parse("body = LIMIT")
+    assert r_lim_val.is_ok()
+    assert r_lim_val.limit.is_none()
+    match r_lim_val.expr {
+        .Some(.Compare { value: .Word { text, .. }, .. }) => assert text == "LIMIT"
+        _ => assert false
+    }
+
+    // LIMIT is consistently rejected as a reserved field name at top level, inside parens, and in attributes.
+    assert has_diag(parse("limit = 5"), .InvalidLimit)
+    assert has_diag(parse("limit[\"k\"] = 1"), .InvalidLimit)
+    assert has_diag(parse("(limit = 5)"), .UnexpectedToken)
+    assert has_diag(parse("(limit[\"k\"] = 1)"), .UnexpectedToken)
+
+    for bad_lim in ["http.method = GET LIMIT", "http.method = GET LIMIT 0", "http.method = GET LIMIT -1", "http.method = GET LIMIT 1.5", "http.method = GET LIMIT 18446744073709551616", "LIMIT abc", "\"checkout\" LIMIT", "\"checkout\" LIMIT abc"] {
+        let br = parse(bad_lim)
+        assert has_diag(br, .InvalidLimit)
+        assert assert_all_spans_ok(bad_lim, br)
+    }
+
+    let dup = parse("http.method = GET LIMIT 10 LIMIT 5")
+    assert has_diag(dup, .DuplicateLimit)
+
+    let trail = parse("http.method = GET LIMIT 10 extra")
+    assert has_diag(trail, .TrailingAfterLimit)
+}
+
+test "parser emits targeted diagnostics for dropped legacy syntax" {
+    // 1. Dropped `<>` inequality operator (quoted `<>` stays a valid text search).
+    let quoted_neq = parse("\"a<>b\"")
+    assert quoted_neq.is_ok()
+    assert quoted_neq.diagnostics.is_empty()
+    assert quoted_neq.expr is .Some(.TextSearch { text: "a<>b", .. })
+    assert assert_all_spans_ok("\"a<>b\"", quoted_neq)
+
+    for s in [
+        "statusCode <> Ok"
+        "a = 1 AND b <> 2"
+        "(a <> 1)"
+        "<>"
+        "where <> 1"
+        "c<>3"
+        "field = a<>b"
+        "a = 1 <> 2"
+        "statusCode = Error <>"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use != for inequality"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 2. Dropped `EXISTS(field)`, `NOT EXISTS(field)`, postfix `field EXISTS`, and `field NOT EXISTS`.
+    for s in [
+        "EXISTS(span.attributes[\"http.method\"])"
+        "EXISTS(http.method)"
+        "EXISTS (http.method)"
+        "exists(body)"
+        "(EXISTS(http.method))"
+        "NOT EXISTS(field)"
+        "http.method EXISTS"
+        "span.attributes[\"http.method\"] EXISTS"
+        "a = 1 AND http.method EXISTS"
+        "http.method NOT EXISTS"
+        "where EXISTS"
+        "where NOT EXISTS"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 3. Dropped `LIKE` and `NOT LIKE`.
+    for s in [
+        "body LIKE \"foo%\""
+        "body like foo"
+        "(body LIKE \"foo%\")"
+        "body NOT LIKE \"foo%\""
+        "body not like foo"
+        "statusCode = Error AND body LIKE \"foo%\""
+        "span.attributes[\"k\"] NOT LIKE \"v%\""
+        "where LIKE \"a%\""
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use CONTAINS for substrings or REGEXP for patterns"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // 4a. Dropped leading `WHERE` on structured queries.
+    for s in [
+        "WHERE statusCode = Error"
+        "WHERE statusCode = Error LIMIT 50"
+        "where http.method = GET"
+        "WHERE (a = 1 OR b = 2)"
+        "WHERE NOT statusCode = Ok"
+        "WHERE \"timeout\""
+        "WHERE (\"timeout\")"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+        assert r.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    // Combined leading WHERE + another dropped construct emits both targeted diagnostics cleanly.
+    let where_like = parse("WHERE body LIKE \"foo%\"")
+    assert where_like.diagnostics.len() == 2u64
+    assert where_like.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+    assert where_like.diagnostics[1u64].message == "Use CONTAINS for substrings or REGEXP for patterns"
+
+    for s in [
+        "WHERE http.method EXISTS"
+        "WHERE EXISTS(http.method)"
+        "WHERE NOT EXISTS(http.method)"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 2u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+        assert r.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+        assert r.diagnostics[1u64].kind == .UnexpectedToken
+        assert r.diagnostics[1u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    let where_search = parse("WHERE search(\"x\")")
+    assert !where_search.is_ok()
+    assert where_search.diagnostics.len() == 2u64
+    assert where_search.diagnostics[0u64].kind == .UnexpectedToken
+    assert where_search.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+    assert where_search.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+    assert where_search.diagnostics[1u64].kind == .UnexpectedToken
+    assert where_search.diagnostics[1u64].message == "Use a quoted string \"...\" directly instead of search(\"...\")"
+    assert assert_all_spans_ok("WHERE search(\"x\")", where_search)
+
+    // 4b. Dropped `search("...")` wrapper.
+    for s in [
+        "search(\"timeout\")"
+        "search (\"timeout\")"
+        "SEARCH(\"timeout\")"
+        "(search(\"timeout\"))"
+        "search(timeout)"
+        "statusCode = Error AND search(\"timeout retry\")"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 1u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].message == "Use a quoted string \"...\" directly instead of search(\"...\")"
+        assert assert_all_spans_ok(s, r)
+    }
+}
+
+test "parser precedence, NOT, BETWEEN, canonical operators, and keyword-prefixed words" {
+    // AND binds tighter than OR.
+    let e1 = expect_ok_expr("body = a OR body = b AND body = c")
+    match e1 {
+        .Or { terms, .. } => {
+            assert terms.len() == 2u64
+            assert terms[0u64] is .Compare { .. }
+            assert terms[1u64] is .And { .. }
+        }
+        _ => assert false
+    }
+
+    // NOT binds tighter than AND.
+    let e2 = expect_ok_expr("NOT body = a AND body = b")
+    match e2 {
+        .And { terms, .. } => {
+            assert terms.len() == 2u64
+            assert terms[0u64] is .Not { .. }
+            assert terms[1u64] is .Compare { .. }
+        }
+        _ => assert false
+    }
+
+    // Double negation & grouping.
+    let e3 = expect_ok_expr("NOT NOT (body = a OR body = b)")
+    assert format(e3) == "NOT NOT (body = a OR body = b)"
+
+    // Nested same-op grouping preserves AST structure while flat chains omit redundant parens.
+    let nested_or = expect_ok_expr("(a = 1 OR b = 2) OR c = 3")
+    assert format(nested_or) == "(a = 1 OR b = 2) OR c = 3"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(nested_or)), nested_or)
+    let nested_and = expect_ok_expr("(a = 1 AND b = 2) AND c = 3")
+    assert format(nested_and) == "(a = 1 AND b = 2) AND c = 3"
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(nested_and)), nested_and)
+    let flat_or = expect_ok_expr("a = 1 OR b = 2 OR c = 3")
+    assert format(flat_or) == "a = 1 OR b = 2 OR c = 3"
+    let flat_and = expect_ok_expr("a = 1 AND b = 2 AND c = 3")
+    assert format(flat_and) == "a = 1 AND b = 2 AND c = 3"
+
+    // BETWEEN.
+    let bt = expect_ok_expr("duration BETWEEN 100ms AND 2s")
+    assert format(bt) == "duration BETWEEN 100ms AND 2s"
+    assert has_diag(parse("duration BETWEEN 1s"), .InvalidBetween)
+    assert has_diag(parse("duration BETWEEN NULL AND 2s"), .InvalidBetween)
+    assert has_diag(parse("duration BETWEEN (1s) AND 2s"), .InvalidBetween)
+
+    // Canonical compound operators & case insensitivity.
+    let neq = expect_ok_expr("statusCode != Ok")
+    assert format(neq) == "statusCode != Ok"
+    let nc = expect_ok_expr("body not contains foo")
+    assert format(nc) == "body NOT CONTAINS foo"
+    let nr = expect_ok_expr("body NOT REGEXP foo.*")
+    assert format(nr) == "body NOT REGEXP foo.*"
+    let ni = expect_ok_expr("statusCode not in (a, b)")
+    assert format(ni) == "statusCode NOT IN (a, b)"
+    let isn = expect_ok_expr("body IS NULL")
+    assert format(isn) == "body IS NULL"
+    let isnn = expect_ok_expr("span.attributes[\"http.method\"] is not null")
+    assert format(isnn) == "span.attributes[\"http.method\"] IS NOT NULL"
+
+    // Quoted "NULL" is a string literal, not Value.Null.
+    match expect_ok_expr("body = \"NULL\"") {
+        .Compare { op: .Eq, value: .Quoted { value, .. }, .. } => assert value == "NULL"
+        _ => assert false
+    }
+
+    // Quoted whitespace preserved byte-exact.
+    match expect_ok_expr("http.method =  \"  GET  \"  ") {
+        .Compare { value: .Quoted { value, .. }, .. } => assert value == "  GET  "
+        _ => assert false
+    }
+
+    // Keyword-prefixed words stay intact.
+    for kw in ["orders", "android", "information", "nothing", "ANDES"] {
+        match expect_ok_expr("body = ${kw}") {
+            .Compare { value: .Word { text, .. }, .. } => assert text == kw
+            _ => assert false
+        }
+    }
+}
+
+test "parser values, attributes, and structural diagnostics" {
+    // Int, Float (including as_f64), Bool, Duration.
+    match expect_ok_expr("severityNumber = -9223372036854775808") {
+        .Compare { value: .Int { value, .. }, .. } => assert value == -9_223_372_036_854_775_807i64 - 1i64
+        _ => assert false
+    }
+    match expect_ok_expr("grade.score = 1e-2") {
+        .Compare { value, .. } => {
+            assert value is .Float { .. }
+            assert value.as_f64() == .Some(0.01)
+        }
+        _ => assert false
+    }
+    match expect_ok_expr("grade.passed = TRUE") {
+        .Compare { value: .Bool { value, raw, .. }, .. } => {
+            assert value == true && raw == "TRUE"
+        }
+        _ => assert false
+    }
+    match expect_ok_expr("duration = 500\u{00B5}s") {
+        .Compare { value: .Duration { nanos, .. }, .. } => assert nanos == 500_000u64
+        _ => assert false
+    }
+
+    // Attributes with nested indices, type annotation, and special escaped keys.
+    let attr = expect_ok_expr("log.body[\"items\"][0]::BIGINT = 42")
+    assert format(attr) == "log.body[\"items\"][0]::BIGINT = 42"
+    let sp_key = expect_ok_expr("span.attributes[\"quote\\\"key\\\\\u{0001}\u{96EA}\"]::VARCHAR = \"v\"")
+    assert expr_eq_ignoring_spans(expect_ok_expr(format(sp_key)), sp_key)
+
+    // Structural errors.
+    assert !parse("http.method = `GET`").is_ok()
+    assert has_diag(parse("service.name = Red Bull Racing"), .UnexpectedToken)
+    assert has_diag(parse("body = 1 AND foo"), .MissingOperator)
+    assert has_diag(parse("body NOT 5"), .UnexpectedToken)
+    assert has_diag(parse("statusCode IN ()"), .InvalidList)
+    assert has_diag(parse("statusCode IN one"), .InvalidList)
+    assert has_diag(parse("statusCode IN \"one\""), .InvalidList)
+    assert has_diag(parse("statusCode IN (a, )"), .ExpectedValue)
+    assert has_diag(parse("statusCode IN (NULL)"), .NullInList)
+    assert has_diag(parse("statusCode IN ((a), b)"), .NestedList)
+    assert has_diag(parse("statusCode = (a, b)"), .InvalidList)
+    assert has_diag(parse("body = NULL"), .InvalidNullOperator)
+    assert has_diag(parse("body IS foo"), .InvalidNullOperator)
+    assert has_diag(parse("body IS NOT foo"), .InvalidNullOperator)
+    assert has_diag(parse("a = 1 AND ()"), .EmptyGroup)
+    assert has_diag(parse("WHERE () AND a = 1"), .EmptyGroup)
+    assert has_diag(parse("(body = a"), .ExpectedClosingParen)
+    assert has_diag(parse("span.attributes[\"x\" = 1"), .ExpectedClosingBracket)
+    assert has_diag(parse("foo::VARCHAR = 1"), .InvalidAttributePath)
+    assert has_diag(parse("span.attributes[bad] = 1"), .InvalidAttributePath)
+    assert has_diag(parse("span.attributes[\"x\"]:: = 1"), .InvalidAttributePath)
+    assert has_diag(parse("statusCode IN (\"a,b\", \"c\""), .ExpectedClosingParen)
+}
+
+priv fn repeat_parens(depth: u64, inner: str) -> str {
+    let out = std.text.with_capacity(depth * 2u64 + inner.len())
+    for _ in 0u64..depth { out.push_byte('(') }
+    out.push(inner)
+    for _ in 0u64..depth { out.push_byte(')') }
+    out
+}
+
+priv fn repeat_nots(depth: u64, inner: str) -> str {
+    let out = std.text.with_capacity(depth * 4u64 + inner.len())
+    for _ in 0u64..depth { out.push("NOT ") }
+    out.push(inner)
+    out
+}
+
+test "parser enforces exact max_depth on parens, NOT chains, and lists" {
+    // Linear precedence levels do not consume depth: max_depth = 1 parses flat, 1-paren, 1-NOT, and flat IN lists.
+    let d1 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 1u64 }
+    assert parse_with_budget("a = 1", d1).is_ok()
+    assert parse_with_budget("a = 1 AND b = 2 OR c = 3", d1).is_ok()
+    assert parse_with_budget("(a = 1)", d1).is_ok()
+    assert parse_with_budget("NOT a = 1", d1).is_ok()
+    assert parse_with_budget("a IN (1, 2, 3)", d1).is_ok()
+    assert has_diag(parse_with_budget("((a = 1))", d1), .MaxDepthExceeded)
+    assert has_diag(parse_with_budget("NOT NOT a = 1", d1), .MaxDepthExceeded)
+    assert has_diag(parse_with_budget("(a IN (1, 2))", d1), .MaxDepthExceeded)
+
+    let d2 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 2u64 }
+    assert parse_with_budget("(a IN (1, 2))", d2).is_ok()
+
+    // Exact boundary at small custom budget (8 succeeds, 9 fails).
+    let d8 = QueryBudget { max_input_bytes: 16_384u64, max_tokens: 2_048u64, max_depth: 8u64 }
+    assert parse_with_budget(repeat_parens(8u64, "a = 1"), d8).is_ok()
+    assert has_diag(parse_with_budget(repeat_parens(9u64, "a = 1"), d8), .MaxDepthExceeded)
+
+    // Default max_depth = 64 supports exactly 64 nested parens and 64 chained NOTs, rejecting 65.
+    assert parse(repeat_parens(64u64, "a = 1")).is_ok()
+    let rp65 = repeat_parens(65u64, "a = 1")
+    let res_p65 = parse(rp65)
+    assert has_diag(res_p65, .MaxDepthExceeded)
+    assert assert_all_spans_ok(rp65, res_p65)
+
+    assert parse(repeat_nots(64u64, "a = 1")).is_ok()
+    let rn65 = repeat_nots(65u64, "a = 1")
+    let res_n65 = parse(rn65)
+    assert has_diag(res_n65, .MaxDepthExceeded)
+    assert assert_all_spans_ok(rn65, res_n65)
+}
+
+test "format_request canonicalizes optional predicate and limit" {
+    let e = expect_ok_expr("statusCode = Ok")
+    assert format_request(.Some(move e), .Some(25u64)) == "statusCode = Ok LIMIT 25"
+    assert format_request(.None, .Some(10u64)) == "LIMIT 10"
+    assert format_request(.None, .None) == ""
+}
+
+// --- Calm data-only completion tests (matching PR #822) ---
+
+priv fn assert_ctx_span_ok(src: str, ctx: CompletionContext) -> bool {
+    match ctx.replace_span() {
+        .Some(sp) => assert_valid_span(src, sp)
+        .None => true
+    }
+}
+
+priv fn splice_completion(src: str, span: ByteSpan, inserted: str) -> str {
+    let out = std.text.with_capacity(span.start + inserted.len() + (src.len() - span.end))
+    out.push(src[0u64..span.start])
+    out.push(inserted)
+    out.push(src[span.end..src.len()])
+    out
+}
+
+test "completion_context enforces calm 3-state data-only silence on SQL keywords and operators" {
+    // Completed clauses, SQL keyword positions, operator positions, IS NULL, BETWEEN, LIMIT, ::TYPE -> .None.
+    let quiet_cases: Vec<str> = [
+        "name "
+        "name C"
+        "duration >"
+        "duration >="
+        "duration BETWEEN"
+        "duration BETWEEN "
+        "duration BETWEEN 1s"
+        "duration BETWEEN 1s "
+        "duration BETWEEN 1s A"
+        "duration BETWEEN 1s AND"
+        "duration BETWEEN 1s AND "
+        "duration BETWEEN 1s AND 2"
+        "duration BETWEEN 1ms AND NOT "
+        "duration BETWEEN 1ms AND NOT na"
+        "duration BETWEEN 1ms AND NOT name = "
+        "duration BETWEEN 1ms AND NOT NOT "
+        "duration BETWEEN \"1"
+        "duration BETWEEN \"1s\" AND \"2"
+        "kind = Server "
+        "kind = Server A"
+        "(kind = Server "
+        "(kind = Server)"
+        "name = \"checkout\" "
+        "name = \"checkout\""
+        "name = foo "
+        "service.name = \"checkout\" foo"
+        "notafield "
+        "name IS "
+        "name IS NOT "
+        "name IS NULL "
+        "name IS NOT NULL "
+        "body NOT "
+        "body NOT C"
+        "body CONTAINS"
+        "body NOT CONTAINS"
+        "body LIKE"
+        "body LIKE "
+        "body NOT LIKE "
+        "name <> "
+        "WHERE "
+        "WHERE na"
+        "WHERE name = "
+        "where did "
+        "EXISTS("
+        "EXISTS(na"
+        "EXISTS(statusCode = "
+        "search("
+        "search(\""
+        "search(\"a"
+        "\"timeout\""
+        "\"timeout\" "
+        "\"timeout\" name = "
+        "a BETWEEN 1 AND b = "
+        "a BETWEEN 1 AND (na"
+        "body REGEXP"
+        "statusCode IN"
+        "statusCode IN "
+        "statusCode NOT IN"
+        "statusCode NOT IN "
+        "statusCode IN (\"Ok\""
+        "statusCode IN (\"Ok\") "
+        "statusCode IN (Ok "
+        "statusCode IN (\"a\" \"b"
+        "status = ERROR NOT"
+        "status = ERROR NOT "
+        "status = ERROR NOT f"
+        "kind = Server LIMIT "
+        "kind = Server LIMIT 2"
+        "LIMIT "
+        "span.attributes[\"k\"]"
+        "span.attributes[\"k\"]::"
+        "span.attributes[\"k\"]::VAR"
+        "span.attributes[\"k"
+        "\"name "
+        "attributes[\"foo\"]::bad_type = "
+        "(statusCode = Error)"
+        "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND "
+        "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND 2"
+        "span.attributes[\"d\"]::BIGINT BETWEEN 1 AND NOT na"
+    ]
+    for s in quiet_cases {
+        assert completion_context(s, s.len(), false) == .None
+        assert completion_context(s, s.len(), true) == .None
+    }
+
+    // Leading and mid-word reserved keywords are not treated as field edits.
+    assert completion_context("NOT CONTAINS \"x\"", 0u64, false) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 0u64, true) == .FieldName {
+        replace_span: ByteSpan.empty_at(0u64)
+        prefix: ""
+        append_space: true
+    }
+    assert completion_context("NOT CONTAINS \"x\"", 2u64, false) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 2u64, true) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 3u64, false) == .None
+    assert completion_context("NOT CONTAINS \"x\"", 3u64, true) == .None
+    assert completion_context("LIMIT = 10", 2u64, false) == .None
+    assert completion_context("LIMIT = 10", 5u64, false) == .None
+    assert completion_context("LIMIT = 10", 5u64, true) == .None
+    assert completion_context("a = 1 AND NOT name = x", 12u64, false) == .None
+    assert completion_context("LIMIT[\"k\"] = 1", 7u64, false) == .None
+
+    // Oversized input past max_input_bytes degrades silently to .None.
+    let huge = std.text.repeat("a", QueryBudget.default().max_input_bytes + 8u64)
+    assert completion_context(huge, huge.len(), false) == .None
+    assert completion_context(huge, huge.len(), true) == .None
+
+    // Empty and separator positions stay quiet during passive typing, and open FieldName on explicit trigger.
+    let explicit_only_cases: Vec<str> = [
+        ""
+        "   "
+        "kind = Server AND "
+        "kind = Server OR "
+        "kind = Server AND ("
+        "\"timeout\" AND "
+        "(\"timeout\" OR "
+        "NOT \"timeout\" AND "
+        "NOT "
+        "a = 1 AND NOT "
+        "duration BETWEEN 1ms AND 2s AND NOT "
+    ]
+    for s in explicit_only_cases {
+        assert completion_context(s, s.len(), false) == .None
+        let ex = completion_context(s, s.len(), true)
+        assert ex == .FieldName {
+            replace_span: ByteSpan.empty_at(s.len())
+            prefix: ""
+            append_space: true
+        }
+    }
+
+    // Iterative BETWEEN ... AND boundary loop handles 512-chained inputs in O(1) stack space.
+    let chain_511 = std.text.repeat("a BETWEEN 1 AND ", 511u64)
+    assert completion_context(chain_511, chain_511.len(), false) == .None
+    assert completion_context(chain_511, chain_511.len(), true) == .None
+    let chain_512 = std.text.repeat("a BETWEEN 1 AND ", 512u64)
+    assert completion_context(chain_512, chain_512.len(), false) == .None
+    assert completion_context(chain_512, chain_512.len(), true) == .FieldName {
+        replace_span: ByteSpan.empty_at(chain_512.len())
+        prefix: ""
+        append_space: true
+    }
+}
+
+test "completion_context handles FieldName prefixes, dotted paths, and trailing-space suppression" {
+    // Typing brand new fields (including dotted prefixes) inserts a trailing space.
+    let new_cases: Vec<(str, ByteSpan, str)> = [
+        ("dur", ByteSpan.new(0u64, 3u64), "dur")
+        ("http.", ByteSpan.new(0u64, 5u64), "http.")
+        ("http.r", ByteSpan.new(0u64, 6u64), "http.r")
+        ("service.n", ByteSpan.new(0u64, 9u64), "service.n")
+        ("result.s", ByteSpan.new(0u64, 8u64), "result.s")
+        ("\"timeout\" AND sta", ByteSpan.new(14u64, 17u64), "sta")
+        ("(\"timeout\" OR sta", ByteSpan.new(14u64, 17u64), "sta")
+        ("name = x AND sta", ByteSpan.new(13u64, 16u64), "sta")
+        ("name = x and sta", ByteSpan.new(13u64, 16u64), "sta")
+        ("(ki", ByteSpan.new(1u64, 3u64), "ki")
+        ("a = 1 AND NOT sta", ByteSpan.new(14u64, 17u64), "sta")
+        ("duration BETWEEN 1s AND 2s AND na", ByteSpan.new(31u64, 33u64), "na")
+        ("duration BETWEEN 1ms AND 2s AND NOT na", ByteSpan.new(36u64, 38u64), "na")
+    ]
+    for (src, expected_span, expected_prefix) in new_cases {
+        let ctx = completion_context(src, src.len(), false)
+        assert ctx == .FieldName {
+            replace_span: expected_span
+            prefix: expected_prefix.clone()
+            append_space: true
+        }
+    }
+
+    // Editing an existing field name before any operator (including BETWEEN and NOT CONTAINS)
+    // replaces the full token and suppresses trailing space insertion.
+    let mid_eq = completion_context("name = x", 2u64, false)
+    assert mid_eq == .FieldName {
+        replace_span: ByteSpan.new(0u64, 4u64)
+        prefix: "na"
+        append_space: false
+    }
+    let start_eq = completion_context("name = x", 0u64, true)
+    assert start_eq == .FieldName {
+        replace_span: ByteSpan.new(0u64, 4u64)
+        prefix: ""
+        append_space: false
+    }
+    let mid_between = completion_context("duration BETWEEN 1 AND 2", 3u64, false)
+    assert mid_between == .FieldName {
+        replace_span: ByteSpan.new(0u64, 8u64)
+        prefix: "dur"
+        append_space: false
+    }
+    let mid_not_contains = completion_context("body NOT CONTAINS \"err\"", 2u64, false)
+    assert mid_not_contains == .FieldName {
+        replace_span: ByteSpan.new(0u64, 4u64)
+        prefix: "bo"
+        append_space: false
+    }
+    let mid_dotted = completion_context("http.request.method = \"GET\"", 6u64, false)
+    assert mid_dotted == .FieldName {
+        replace_span: ByteSpan.new(0u64, 19u64)
+        prefix: "http.r"
+        append_space: false
+    }
+    let mid_after_and = completion_context("a = 1 AND duration BETWEEN 1 AND 2", 13u64, false)
+    assert mid_after_and == .FieldName {
+        replace_span: ByteSpan.new(10u64, 18u64)
+        prefix: "dur"
+        append_space: false
+    }
+
+    // Trailing-space suppression covers all canonical compound and NULL operators too.
+    let no_space_op_cases: Vec<(str, u64, ByteSpan, str)> = [
+        ("statusCode NOT IN (Ok)", 4u64, ByteSpan.new(0u64, 10u64), "stat")
+        ("body NOT REGEXP \"a.*\"", 2u64, ByteSpan.new(0u64, 4u64), "bo")
+        ("name IS NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
+        ("name IS NOT NULL", 2u64, ByteSpan.new(0u64, 4u64), "na")
+        ("name IS NOT NULL", 0u64, ByteSpan.new(0u64, 4u64), "")
+    ]
+    for (src, cur, expected_span, expected_prefix) in no_space_op_cases {
+        let ctx = completion_context(src, cur, false)
+        assert ctx == .FieldName {
+            replace_span: expected_span
+            prefix: expected_prefix.clone()
+            append_space: false
+        }
+    }
+
+    // Full attribute-reference replacement span across root, bracket segments, and ::TYPE casts.
+    let attr_eq = "span.attributes[\"http.method\"] = \"GET\""
+    let attr_mid_root = completion_context(attr_eq, 4u64, false)
+    assert attr_mid_root == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span"
+        append_space: false
+    }
+    assert splice_completion(attr_eq, ByteSpan.new(0u64, 30u64), "http.route") == "http.route = \"GET\""
+
+    assert completion_context(attr_eq, 0u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: ""
+        append_space: false
+    }
+    assert completion_context(attr_eq, 16u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes["
+        append_space: false
+    }
+    assert completion_context(attr_eq, 21u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes[\"http"
+        append_space: false
+    }
+    assert completion_context(attr_eq, 30u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span.attributes[\"http.method\"]"
+        append_space: false
+    }
+
+    let attr_cast = "a = 1 AND span.attributes[\"http.method\"]::VARCHAR = \"GET\""
+    assert completion_context(attr_cast, 14u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span"
+        append_space: false
+    }
+    assert completion_context(attr_cast, 31u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span.attributes[\"http"
+        append_space: false
+    }
+    assert completion_context(attr_cast, 45u64, false) == .FieldName {
+        replace_span: ByteSpan.new(10u64, 49u64)
+        prefix: "span.attributes[\"http.method\"]::VAR"
+        append_space: false
+    }
+
+    let attr_nested = "log.body[\"items\"][0]::BIGINT = 42"
+    assert completion_context(attr_nested, 19u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 28u64)
+        prefix: "log.body[\"items\"][0"
+        append_space: false
+    }
+
+    // Editing the root of an attribute reference with no following operator still replaces
+    // the whole reference (leaving no orphaned brackets) and requests a trailing space.
+    assert completion_context("span.attributes[\"http.method\"]", 4u64, false) == .FieldName {
+        replace_span: ByteSpan.new(0u64, 30u64)
+        prefix: "span"
+        append_space: true
+    }
+}
+
+test "completion_context handles FieldValue across all comparison ops, IN lists, casts, and escapes" {
+    // All 10 canonical scalar comparison operators trigger FieldValue.
+    let scalar_ops: Vec<(str, CompareOp)> = [
+        ("name = ", .Eq)
+        ("name != ", .Neq)
+        ("duration < ", .Lt)
+        ("duration <= ", .Lte)
+        ("duration > ", .Gt)
+        ("duration >= ", .Gte)
+        ("body CONTAINS ", .Contains)
+        ("body NOT CONTAINS ", .NotContains)
+        ("body REGEXP ", .Regexp)
+        ("body NOT REGEXP ", .NotRegexp)
+        ("\"timeout\" AND name = ", .Eq)
+        ("(\"timeout\" OR name != ", .Neq)
+    ]
+    for (src, expected_op) in scalar_ops {
+        let ctx = completion_context(src, src.len(), false)
+        assert ctx.kind() == .FieldValue
+        match ctx {
+            .FieldValue { operator, replace_span, prefix, quote, .. } => {
+                assert operator == expected_op
+                assert replace_span == ByteSpan.empty_at(src.len())
+                assert prefix == ""
+                assert quote == .Unquoted
+            }
+            _ => assert false
+        }
+    }
+
+    // Explicit ::TYPE cast on attribute targets is preserved on FieldValue.
+    let typed_src = "span.attributes[\"http.route\"]::VARCHAR = \"che"
+    let typed_ctx = completion_context(typed_src, typed_src.len(), false)
+    assert typed_ctx.explicit_type() == .Some("VARCHAR")
+    match typed_ctx {
+        .FieldValue { field, operator, replace_span, prefix, quote } => {
+            assert operator == .Eq
+            assert replace_span == ByteSpan.new(42u64, 45u64)
+            assert prefix == "che"
+            assert quote == .Open { style: .Double }
+            assert field is .Attribute { root: "span.attributes", type_annotation: .Some("VARCHAR"), .. }
+        }
+        _ => assert false
+    }
+
+    let untyped_attr = completion_context("attributes[\"foo\"] = ", 20u64, false)
+    assert untyped_attr.kind() == .FieldValue
+    assert untyped_attr.explicit_type().is_none()
+
+    let typed_ownerless = completion_context("attributes[\"foo\"]::BIGINT = ", 28u64, false)
+    assert typed_ownerless.kind() == .FieldValue
+    assert typed_ownerless.explicit_type() == .Some("BIGINT")
+
+    // Unquoted value with regex metacharacters and mid-word unquoted value span.
+    let rx = completion_context("name NOT REGEXP ^check", 22u64, false)
+    match rx {
+        .FieldValue { operator, replace_span, prefix, quote, .. } => {
+            assert operator == .NotRegexp
+            assert replace_span == ByteSpan.new(16u64, 22u64)
+            assert prefix == "^check"
+            assert quote == .Unquoted
+        }
+        _ => assert false
+    }
+
+    // Open quotes, auto-closed quotes, opposite quotes, escapes, and trailing lone/odd backslash.
+    let auto_doc = "name = \"che\""
+    let auto_ctx = completion_context(auto_doc, 11u64, false)
+    match auto_ctx {
+        .FieldValue { replace_span, prefix, quote, .. } => {
+            assert replace_span == ByteSpan.new(8u64, 12u64)
+            assert prefix == "che"
+            assert quote == .AutoClosed { style: .Double }
+        }
+        _ => assert false
+    }
+
+    let single_q = completion_context("name = 'say \"h", 14u64, false)
+    match single_q {
+        .FieldValue { replace_span, prefix, quote, .. } => {
+            assert replace_span == ByteSpan.new(8u64, 14u64)
+            assert prefix == "say \"h"
+            assert quote == .Open { style: .Single }
+        }
+        _ => assert false
+    }
+
+    let esc_dquote = completion_context("name = \"db select \\\"u", 21u64, false)
+    assert esc_dquote is .FieldValue { prefix: "db select \"u", quote: .Open { style: .Double }, .. }
+    let doubled_dquote = completion_context("name = \"db select \"\"u", 21u64, false)
+    assert doubled_dquote is .FieldValue { prefix: "db select \"u", quote: .Open { style: .Double }, .. }
+    let newline_esc = completion_context("name = \"line1\\nl", 16u64, false)
+    assert newline_esc is .FieldValue { prefix: "line1\nl", quote: .Open { style: .Double }, .. }
+
+    // Trailing lone (and odd) backslash inside open quotes is preserved verbatim (matching #822).
+    let lone_bs = completion_context("name = \"foo\\", 12u64, false)
+    match lone_bs {
+        .FieldValue { replace_span, prefix, quote, .. } => {
+            assert replace_span == ByteSpan.new(8u64, 12u64)
+            assert prefix == "foo\\"
+            assert quote == .Open { style: .Double }
+        }
+        _ => assert false
+    }
+    let triple_bs = completion_context("name = \"foo\\\\\\", 14u64, false)
+    assert triple_bs is .FieldValue { prefix: "foo\\\\", quote: .Open { style: .Double }, .. }
+    let even_bs = completion_context("name = \"foo\\\\", 13u64, false)
+    assert even_bs is .FieldValue { prefix: "foo\\", quote: .Open { style: .Double }, .. }
+
+    // Trailing lone backslash before an auto-closed quote keeps both the backslash and consumes the auto-closed quote.
+    let auto_bs = completion_context("name = \"foo\\\"", 12u64, false)
+    assert auto_bs is .FieldValue { replace_span: ByteSpan { start: 8u64, end: 13u64 }, prefix: "foo\\", quote: .AutoClosed { style: .Double }, .. }
+
+    // Unicode and SQL doubled single-quote escapes inside open strings.
+    assert completion_context("name = \"\\u0041", 14u64, false) is .FieldValue { prefix: "A", .. }
+    assert completion_context("name = \"\\u00", 12u64, false) is .FieldValue { prefix: "u00", .. }
+    assert completion_context("name = 'O''B", 12u64, false) is .FieldValue { prefix: "O'B", quote: .Open { style: .Single }, .. }
+
+    // End-to-end buffer splicing proves zero duplicate quotes across Unquoted, Open, and AutoClosed.
+    let splice_cases: Vec<(str, u64, str, ValueQuote, str)> = [
+        ("name = che", 10u64, "checkout/pay", .Unquoted, "name = \"checkout/pay\"")
+        ("name = api", 10u64, "api-gateway", .Unquoted, "name = api-gateway")
+        ("name = check", 9u64, "api-gateway", .Unquoted, "name = api-gateway")
+        ("name = \"che", 11u64, "checkout/pay", .Open { style: .Double }, "name = \"checkout/pay\"")
+        ("name = 'che", 11u64, "db select \"users\"", .Open { style: .Single }, "name = 'db select \"users\"'")
+        ("name = \"che\"", 11u64, "checkout/pay", .AutoClosed { style: .Double }, "name = \"checkout/pay\"")
+        ("name = \"che\" AND kind = Server", 11u64, "checkout/pay", .AutoClosed { style: .Double }, "name = \"checkout/pay\" AND kind = Server")
+        ("name = 'che'", 11u64, "it's ok", .AutoClosed { style: .Single }, "name = 'it\\'s ok'")
+        ("name = \"foo\\\"", 12u64, "foo\\bar", .AutoClosed { style: .Double }, "name = \"foo\\\\bar\"")
+        ("statusCode IN (\"Ok\", \"Er\")", 24u64, "Error", .AutoClosed { style: .Double }, "statusCode IN (\"Ok\", \"Error\")")
+    ]
+    for (src, cursor, value, expected_quote, expected_result) in splice_cases {
+        match completion_context(src, cursor, false) {
+            .FieldValue { replace_span, quote, .. } => {
+                assert quote == expected_quote
+                let formatted = format_completion_value(value, quote)
+                assert splice_completion(src, replace_span, formatted) == expected_result
+            }
+            _ => assert false
+        }
+    }
+
+    // IN and NOT IN lists with quoted commas, quoted parens, and escaped quotes.
+    let in_open = completion_context("statusCode IN (", 15u64, false)
+    assert in_open is .FieldValue { operator: .In, replace_span: ByteSpan { start: 15u64, end: 15u64 }, prefix: "", quote: .Unquoted, .. }
+
+    let not_in_item = completion_context("statusCode NOT IN (Ok, E", 24u64, false)
+    assert not_in_item is .FieldValue { operator: .NotIn, replace_span: ByteSpan { start: 23u64, end: 24u64 }, prefix: "E", quote: .Unquoted, .. }
+
+    let quoted_paren_src = "statusCode IN (\"a)b\", target"
+    let quoted_paren = completion_context(quoted_paren_src, quoted_paren_src.len(), false)
+    assert quoted_paren is .FieldValue { operator: .In, replace_span: ByteSpan { start: 22u64, end: 28u64 }, prefix: "target", quote: .Unquoted, .. }
+
+    let quoted_comma_src = "statusCode IN (\"a, b"
+    let quoted_comma = completion_context(quoted_comma_src, quoted_comma_src.len(), false)
+    assert quoted_comma is .FieldValue { operator: .In, replace_span: ByteSpan { start: 16u64, end: 20u64 }, prefix: "a, b", quote: .Open { style: .Double }, .. }
+
+    let quoted_esc_in = completion_context("statusCode IN (\"a\\\"b\", \"c\\", 26u64, false)
+    assert quoted_esc_in is .FieldValue { operator: .In, replace_span: ByteSpan { start: 24u64, end: 26u64 }, prefix: "c\\", quote: .Open { style: .Double }, .. }
+
+    // Arbitrary mid-UTF-8 and out-of-range cursors never trap.
+    let uni = "body = \"\u{96EA}\""
+    assert assert_ctx_span_ok(uni, completion_context(uni, 9u64, false))
+    assert assert_ctx_span_ok(uni, completion_context(uni, 9999u64, false))
+    assert assert_ctx_span_ok(uni, completion_context(uni, 9u64, true))
+}
+
+test "prefix field filtering, deterministic ranking, and suggest_fields match PR #822" {
+    let rich_fields: Vec<FieldCandidate> = [
+        FieldCandidate.native_primary("name", "span")
+        FieldCandidate.native_primary("kind", "span")
+        FieldCandidate.native_primary("duration", "span")
+        FieldCandidate.native_primary("statusCode", "span")
+        FieldCandidate.native_secondary("droppedAttributesCount", "span")
+        FieldCandidate.native_secondary("event.name", "event")
+        FieldCandidate.native_secondary("serviceIdentity", "resource")
+        FieldCandidate.attribute_flat("service.name", "resource.attributes[\"service.name\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("service.version", "resource.attributes[\"service.version\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payment.timeout_ms", "span.attributes[\"payment.timeout_ms\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("[\"service\",\"name\"]", "span.attributes[\"service\"][\"name\"]::VARCHAR", "span").with_nested_path("service.name")
+        FieldCandidate.attribute_flat("[\"nested\",0,\"0\",\"\"]", "log.attributes[\"nested\"][0][\"0\"][\"\"]::BIGINT", "log").with_nested_path("nested.0.0.")
+        FieldCandidate.native_primary("body", "log")
+        FieldCandidate.attribute_flat("[\"body\",0,\"severity\"]", "log.body[0][\"severity\"]::VARCHAR", "log").with_nested_path("body.0.severity")
+        FieldCandidate.native_primary("severityText", "log")
+        FieldCandidate.native_primary("severityNumber", "log")
+        FieldCandidate.native_primary("result.score", "result")
+    ]
+    let view_fields = rich_fields.view_of()
+
+    // Exact match -> flat before nested -> shorter first -> native before attribute -> lexicographic.
+    let service_sug = suggest_fields(completion_context("service", 7u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert service_sug.len() == 4u64
+    assert service_sug[0u64].label == "service.name"
+    assert service_sug[1u64].label == "serviceIdentity"
+    assert service_sug[2u64].label == "service.version"
+    assert service_sug[3u64].label == "[\"service\",\"name\"]"
+    assert service_sug[0u64].apply == "resource.attributes[\"service.name\"]::VARCHAR "
+
+    // Dotted prefixes (including trailing dot) filter cleanly without mistaking dots for operators.
+    let http_dot = suggest_fields(completion_context("http.", 5u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert http_dot.len() == 2u64
+    assert http_dot[0u64].label == "http.route"
+    assert http_dot[1u64].label == "http.request.method"
+
+    let http_r = suggest_fields(completion_context("http.r", 6u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert http_r.len() == 2u64
+    assert http_r[0u64].label == "http.route"
+    assert http_r[1u64].label == "http.request.method"
+
+    let service_n = suggest_fields(completion_context("service.n", 9u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert service_n.len() == 2u64
+    assert service_n[0u64].label == "service.name"
+    assert service_n[1u64].label == "[\"service\",\"name\"]"
+
+    let result_s = suggest_fields(completion_context("result.s", 8u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert result_s.len() == 1u64 && result_s[0u64].label == "result.score"
+
+    // Exact match beats longer names, and nested paths match only by prefix (no mid-word fuzzy noise).
+    let body_sug = suggest_fields(completion_context("body", 4u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert body_sug.len() == 2u64
+    assert body_sug[0u64].label == "body"
+    assert body_sug[1u64].label == "[\"body\",0,\"severity\"]"
+
+    let nested_sug = suggest_fields(completion_context("nested", 6u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert nested_sug.len() == 1u64 && nested_sug[0u64].label == "[\"nested\",0,\"0\",\"\"]"
+
+    let sev_sug = suggest_fields(completion_context("sev", 3u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert sev_sug.len() == 2u64
+    assert sev_sug[0u64].label == "severityText"
+    assert sev_sug[1u64].label == "severityNumber"
+
+    // Mid-word and non-matching free-text words return empty silently.
+    assert suggest_fields(completion_context("timeout", 7u64, false), view_fields, COMPLETION_DISPLAY_CAP).is_empty()
+    assert suggest_fields(completion_context("notafield", 9u64, false), view_fields, COMPLETION_DISPLAY_CAP).is_empty()
+    assert suggest_fields(completion_context("name = \"checkout\" ", 18u64, false), view_fields, COMPLETION_DISPLAY_CAP).is_empty()
+
+    // Explicit empty prefix (Ctrl+Space): primary native -> secondary native -> flat attr -> nested attr.
+    let explicit_sug = suggest_fields(completion_context("", 0u64, true), view_fields, COMPLETION_DISPLAY_CAP)
+    let idx_name: u64 = 999u64
+    let idx_status: u64 = 999u64
+    let idx_secondary: u64 = 999u64
+    let idx_flat_attr: u64 = 999u64
+    let idx_nested_attr: u64 = 999u64
+    for i in 0u64..explicit_sug.len() {
+        let lbl = explicit_sug[i].label
+        if lbl == "name" { idx_name = i }
+        if lbl == "statusCode" { idx_status = i }
+        if lbl == "event.name" { idx_secondary = i }
+        if lbl == "service.name" { idx_flat_attr = i }
+        if lbl == "[\"nested\",0,\"0\",\"\"]" { idx_nested_attr = i }
+    }
+    assert idx_name < idx_secondary
+    assert idx_status < idx_secondary
+    assert idx_secondary < idx_flat_attr
+    assert idx_flat_attr < idx_nested_attr
+
+    // Editing before BETWEEN suppresses trailing space in FieldSuggestion.apply.
+    let edit_bt = suggest_fields(completion_context("duration BETWEEN 1 AND 2", 3u64, false), view_fields, COMPLETION_DISPLAY_CAP)
+    assert edit_bt.len() == 1u64
+    assert edit_bt[0u64].label == "duration"
+    assert edit_bt[0u64].apply == "duration"
+    assert edit_bt[0u64].replace_span == ByteSpan.new(0u64, 8u64)
+
+    // Case-distinct tie-breaking (ENV < Env < env), native-before-colliding-attribute, and deduplication.
+    let case_fields: Vec<FieldCandidate> = [
+        FieldCandidate.attribute_flat("env", "resource.attributes[\"env\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("Env", "span.attributes[\"Env\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("ENV", "event.attributes[\"ENV\"]::BIGINT", "event")
+        FieldCandidate.attribute_flat("ENV", "event.attributes[\"ENV\"]::BIGINT", "event")
+    ]
+    let case_sug = suggest_fields(completion_context("en", 2u64, false), case_fields.view_of(), COMPLETION_DISPLAY_CAP)
+    assert case_sug.len() == 3u64
+    assert case_sug[0u64].label == "ENV"
+    assert case_sug[1u64].label == "Env"
+    assert case_sug[2u64].label == "env"
+
+    let collide: Vec<FieldCandidate> = [
+        FieldCandidate.attribute_flat("Name", "span.attributes[\"Name\"]::VARCHAR", "span")
+        FieldCandidate.native_primary("name", "span")
+    ]
+    let col_sug = suggest_fields(completion_context("na", 2u64, false), collide.view_of(), COMPLETION_DISPLAY_CAP)
+    assert col_sug.len() == 2u64
+    assert col_sug[0u64].label == "name"
+    assert col_sug[1u64].label == "Name"
+
+    // Multi-typed same-name, same-owner attributes follow TS #822 stored-kind order:
+    // array < bool < bytes < double < empty < int64 < map < string
+    // (::ARRAY < ::BOOLEAN < ::BLOB < ::DOUBLE < ::EMPTY < ::BIGINT < ::MAP < ::VARCHAR).
+    let multi_typed: Vec<FieldCandidate> = [
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::MAP", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::EMPTY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::DOUBLE", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BLOB", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::ARRAY", "span")
+        FieldCandidate.attribute_flat("payload", "resource.attributes[\"payload\"]::BIGINT", "resource")
+    ]
+    let mt_sug = suggest_fields(completion_context("pay", 3u64, false), multi_typed.view_of(), COMPLETION_DISPLAY_CAP)
+    assert mt_sug.len() == 9u64
+    assert mt_sug[0u64].apply == "resource.attributes[\"payload\"]::BIGINT "
+    assert mt_sug[1u64].apply == "span.attributes[\"payload\"]::ARRAY "
+    assert mt_sug[2u64].apply == "span.attributes[\"payload\"]::BOOLEAN "
+    assert mt_sug[3u64].apply == "span.attributes[\"payload\"]::BLOB "
+    assert mt_sug[4u64].apply == "span.attributes[\"payload\"]::DOUBLE "
+    assert mt_sug[5u64].apply == "span.attributes[\"payload\"]::EMPTY "
+    assert mt_sug[6u64].apply == "span.attributes[\"payload\"]::BIGINT "
+    assert mt_sug[7u64].apply == "span.attributes[\"payload\"]::MAP "
+    assert mt_sug[8u64].apply == "span.attributes[\"payload\"]::VARCHAR "
+}
+
+test "value ranking and completion value formatting match PR #822" {
+    let statuses: Vec<str> = ["Unset", "Ok", "Error"]
+    let ranked_o = filter_and_rank_values(statuses.view_of(), "o", COMPLETION_DISPLAY_CAP)
+    assert ranked_o.len() == 2u64
+    assert statuses[ranked_o[0u64]] == "Ok"
+    assert statuses[ranked_o[1u64]] == "Error"
+
+    let kinds: Vec<str> = ["Unspecified", "Internal", "Server", "Client", "Producer", "Consumer"]
+    let ranked_er = filter_and_rank_values(kinds.view_of(), "er", COMPLETION_DISPLAY_CAP)
+    assert ranked_er.len() == 4u64
+    assert kinds[ranked_er[0u64]] == "Internal"
+    assert kinds[ranked_er[1u64]] == "Server"
+    assert kinds[ranked_er[2u64]] == "Producer"
+    assert kinds[ranked_er[3u64]] == "Consumer"
+
+    assert format_completion_value("api-gateway", .Unquoted) == "api-gateway"
+    assert format_completion_value("Authorise payment", .Unquoted) == "\"Authorise payment\""
+    assert format_completion_value("checkout/pay", .Unquoted) == "\"checkout/pay\""
+    assert format_completion_value("db select \"users\"", .Unquoted) == "\"db select \\\"users\\\"\""
+    assert format_completion_value("and", .Unquoted) == "\"and\""
+    assert format_completion_value("", .Unquoted) == "\"\""
+    assert format_completion_value("", .Open { style: .Double }) == "\""
+    assert format_completion_value("", .AutoClosed { style: .Double }) == "\""
+    assert format_completion_value("\\", .Unquoted) == "\"\\\\\""
+    assert format_completion_value("\r\u{0008}\u{000C}\u{001F}", .Unquoted) == "\"\\r\\b\\f\\u001f\""
+    assert format_completion_value("checkout/pay", .Open { style: .Double }) == "checkout/pay\""
+    assert format_completion_value("checkout/pay", .AutoClosed { style: .Double }) == "checkout/pay\""
+    assert format_completion_value("db select \"users\"", .Open { style: .Single }) == "db select \"users\"'"
+    assert format_completion_value("it's\\ok", .AutoClosed { style: .Single }) == "it\\'s\\\\ok'"
+    assert format_completion_value("line1\nline2", .Unquoted) == "\"line1\\nline2\""
+    assert format_completion_value("tab\there\u{0000}\u{2028}\u{2029}", .Unquoted) == "\"tab\\there\\u0000\\u2028\\u2029\""
+}
+
+// --- Zero-Allocation @budget Wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_duration_nanos(raw: str) -> Option<u64> {
+    parse_duration_nanos(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_word_end(src: str, at: u64) -> u64 {
+    scan_word_end(src, at)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_field_ref_end(src: str, word_end: u64) -> u64 {
+    scan_field_ref_end(src, word_end)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_open_quote_start(before: str) -> Option<(u64, QuoteStyle)> {
+    open_quote_start(before)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_array_region(slice: str) -> Option<u64> {
+    scan_array_region(slice)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_has_following_operator(src: str, after_field: u64) -> bool {
+    has_following_operator(src, after_field)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_matches_field_prefix(c: FieldCandidate, prefix: str) -> bool {
+    matches_field_prefix(c, prefix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compare_fields(a: FieldCandidate, b: FieldCandidate, prefix: str) -> std.Ordering {
+    compare_field_candidates(a, b, prefix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_value_needs_quotes(v: str) -> bool {
+    value_needs_quotes(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unquote_inline(raw_body: str, quote: QuoteStyle) -> str {
+    unquote_open_query_string(raw_body, quote)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_format_inline(value: str, quote: ValueQuote) -> str {
+    format_completion_value(value, quote)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_clause_boundary_at(tokens: [Token], idx: u64) -> bool {
+    is_clause_boundary_at(tokens, idx)
+}
+
+test "zero-alloc @budget guards on pure scanning, classification, prefix matching, and inline unquoting" {
+    assert zero_alloc_parse_duration_nanos("250ms") == .Some(250_000_000u64)
+    assert zero_alloc_parse_duration_nanos("500\u{00B5}s") == .Some(500_000u64)
+    assert zero_alloc_parse_duration_nanos("1.5h") == .Some(5_400_000_000_000u64)
+    assert zero_alloc_parse_duration_nanos("").is_none()
+    assert zero_alloc_parse_duration_nanos("\n").is_none()
+    assert zero_alloc_parse_duration_nanos("\u{96EA}ms").is_none()
+    // Long invalid unit must also stay zero-alloc (proves unit slice is borrowed, never cloned).
+    assert zero_alloc_parse_duration_nanos("100very_long_invalid_duration_unit_suffix").is_none()
+
+    let word_src = "span.attributes::VARCHAR http://example.com/path \u{96EA}tail "
+    assert zero_alloc_scan_word_end(word_src, 0u64) == 15u64
+    assert zero_alloc_scan_word_end(word_src, 25u64) == 48u64
+    assert zero_alloc_scan_word_end(word_src, 49u64) == 56u64
+    assert zero_alloc_scan_word_end("", 0u64) == 0u64
+    assert zero_alloc_scan_word_end("\n", 0u64) == 0u64
+
+    assert zero_alloc_scan_field_ref_end("span.attributes[\"http.method\"]::VARCHAR = \"GET\"", 15u64) == 39u64
+    assert zero_alloc_scan_field_ref_end("span.attributes[\"\u{96EA}\"]::BIGINT = 1", 15u64) == 30u64
+    assert zero_alloc_scan_field_ref_end("", 0u64) == 0u64
+    assert zero_alloc_scan_field_ref_end("\n", 0u64) == 0u64
+
+    assert zero_alloc_open_quote_start("body = \"hello\\\"world") == .Some((7u64, .Double))
+    assert zero_alloc_open_quote_start("body = \"closed\" AND x = 1").is_none()
+    assert zero_alloc_open_quote_start("").is_none()
+    assert zero_alloc_open_quote_start("\n").is_none()
+    assert zero_alloc_open_quote_start("body = \"\u{96EA}\\\"").is_some()
+
+    assert zero_alloc_scan_array_region("(\"a)b\", \"c, d") == .Some(6u64)
+    assert zero_alloc_scan_array_region("(\"a)b\")").is_none()
+    assert zero_alloc_scan_array_region("").is_none()
+    assert zero_alloc_scan_array_region("(\n") == .Some(0u64)
+    assert zero_alloc_scan_array_region("(\"\u{96EA})\", \"\u{96EA}") == .Some(7u64)
+
+    assert zero_alloc_has_following_operator("duration BETWEEN 1 AND 2", 8u64)
+    assert zero_alloc_has_following_operator("body NOT CONTAINS \"a\"", 4u64)
+    assert zero_alloc_has_following_operator("name\nIS NOT NULL", 4u64)
+    assert !zero_alloc_has_following_operator("name <> 1", 4u64)
+    assert !zero_alloc_has_following_operator("body LIKE \"a\"", 4u64)
+    assert !zero_alloc_has_following_operator("body NOT LIKE \"a\"", 4u64)
+    assert !zero_alloc_has_following_operator("duration", 8u64)
+    assert !zero_alloc_has_following_operator("", 0u64)
+    assert !zero_alloc_has_following_operator("\n", 0u64)
+
+    let (chain_toks, _) = tokenize(std.text.repeat("a BETWEEN 1 AND ", 512u64), QueryBudget.default())
+    assert zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2047u64)
+    assert !zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2043u64)
+
+    let (attr_chain_toks, attr_chain_diags) = tokenize(
+        std.text.repeat("span.attributes[\"k\"][0]::VARCHAR BETWEEN 1 AND ", 170u64)
+        QueryBudget.default()
+    )
+    assert attr_chain_diags.is_empty()
+    assert !zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 11u64)
+    assert zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 2039u64)
+    assert !zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 2027u64)
+
+    let f_route = FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
+    let f_method = FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
+    let f_nested = FieldCandidate.attribute_flat("[\"body\",0,\"severity\"]", "log.body[0][\"severity\"]::VARCHAR", "log").with_nested_path("body.0.severity")
+    let f_uni = FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::BOOLEAN", "span")
+    let f_uni_int = FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::BIGINT", "span")
+    assert zero_alloc_matches_field_prefix(f_route, "http.r")
+    assert zero_alloc_matches_field_prefix(f_route, "")
+    assert zero_alloc_matches_field_prefix(f_nested, "")
+    assert zero_alloc_matches_field_prefix(f_nested, "body")
+    assert zero_alloc_matches_field_prefix(f_uni, "\u{00E9}")
+    assert !zero_alloc_matches_field_prefix(f_nested, "sev")
+    assert zero_alloc_compare_fields(f_route, f_method, "http.r") == .Less
+    assert zero_alloc_compare_fields(f_route, f_method, "") == .Greater
+    assert zero_alloc_compare_fields(f_uni, f_uni_int, "") == .Less
+    assert zero_alloc_compare_fields(f_uni, f_uni_int, "\u{00E9}") == .Less
+
+    assert !zero_alloc_value_needs_quotes("api-gateway")
+    assert zero_alloc_value_needs_quotes("AND")
+    assert zero_alloc_value_needs_quotes("checkout/pay")
+    assert zero_alloc_value_needs_quotes("")
+    assert zero_alloc_value_needs_quotes("\n")
+    assert zero_alloc_value_needs_quotes("\u{96EA}")
+
+    assert zero_alloc_unquote_inline("foo\\", .Double) == "foo\\"
+    assert zero_alloc_unquote_inline("foo\\\\\\", .Double) == "foo\\\\"
+    assert zero_alloc_unquote_inline("plain-value", .Double) == "plain-value"
+    assert zero_alloc_unquote_inline("", .Double) == ""
+    assert zero_alloc_unquote_inline("\n", .Double) == "\n"
+    assert zero_alloc_unquote_inline("\u{96EA}\\", .Double) == "\u{96EA}\\"
+
+    assert zero_alloc_format_inline("", .Unquoted) == "\"\""
+    assert zero_alloc_format_inline("and", .Unquoted) == "\"and\""
+    assert zero_alloc_format_inline("checkout/pay", .Unquoted) == "\"checkout/pay\""
+    assert zero_alloc_format_inline("checkout/pay", .Open { style: .Double }) == "checkout/pay\""
+    assert zero_alloc_format_inline("checkout/pay", .AutoClosed { style: .Double }) == "checkout/pay\""
+    assert zero_alloc_format_inline("a\nb", .Unquoted) == "\"a\\nb\""
+    assert zero_alloc_format_inline("\u{96EA}", .Unquoted) == "\"\u{96EA}\""
+}
+
+// --- Property & Fuzz Generators ---
+
+priv fn draw_safe_word(mut t: std.Tape) -> str {
+    match t.pick(8u64) {
+        0u64 => "orders"
+        1u64 => "android"
+        2u64 => "GET|POST"
+        3u64 => "http://example.com/a"
+        4u64 => "alpha_1"
+        5u64 => "ANDES"
+        6u64 => "service-a"
+        _ => "v_\u{96EA}"
+    }
+}
+
+priv fn draw_safe_string(mut t: std.Tape) -> str {
+    let n = t.pick(5u64)
+    let out = std.text.with_capacity(16u64)
+    for _ in 0u64..n {
+        match t.pick(12u64) {
+            0u64 => out.push("a")
+            1u64 => out.push("\"")
+            2u64 => out.push("'")
+            3u64 => out.push("\\")
+            4u64 => out.push("\n")
+            5u64 => out.push("\t")
+            6u64 => out.push("\r")
+            7u64 => out.push("\u{0001}")
+            8u64 => out.push("(")
+            9u64 => out.push(")")
+            10u64 => out.push("\u{96EA}")
+            _ => out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn draw_field(mut t: std.Tape) -> FieldRef {
+    let sp = ByteSpan.empty_at(0u64)
+    if t.pick(2u64) == 0u64 {
+        let name = match t.pick(5u64) {
+            0u64 => "http.method"
+            1u64 => "service.name"
+            2u64 => "duration"
+            3u64 => "statusCode"
+            _ => "body"
+        }
+        FieldRef.Simple { name, span: sp }
+    } else {
+        let root = match t.pick(3u64) {
+            0u64 => "span.attributes"
+            1u64 => "log.body"
+            _ => "resource.attributes"
+        }
+        let seg_count = 1u64 + t.pick(3u64)
+        let segs: Vec<PathSegment> = []
+        for _ in 0u64..seg_count {
+            if t.pick(3u64) == 0u64 {
+                segs.push(.Index(t.uint_span(0u64, 16u64)))
+            } else {
+                segs.push(.Key(draw_safe_string(mut t)))
+            }
+        }
+        let ty: Option<str> = match t.pick(4u64) {
+            0u64 => .Some("VARCHAR")
+            1u64 => .Some("BIGINT")
+            2u64 => .Some("DOUBLE")
+            _ => .None
+        }
+        FieldRef.Attribute { root, segments: move segs, type_annotation: move ty, span: sp }
+    }
+}
+
+priv fn draw_scalar_value(mut t: std.Tape) -> Value {
+    let sp = ByteSpan.empty_at(0u64)
+    match t.pick(6u64) {
+        0u64 => .Quoted { value: draw_safe_string(mut t), span: sp }
+        1u64 => {
+            let b = t.bool()
+            .Bool { value: b, raw: if b { "true" } else { "false" }, span: sp }
+        }
+        2u64 => {
+            let v: i64 = match t.pick(4u64) {
+                0u64 => -9_223_372_036_854_775_807i64 - 1i64
+                1u64 => 9_223_372_036_854_775_807i64
+                2u64 => 0i64
+                _ => t.uint_span(0u64, 10_000u64).to_i64() - 5_000i64
+            }
+            let raw = std.text.with_capacity(24u64)
+            std.text.push_i64(mut raw, v)
+            .Int { value: v, raw, span: sp }
+        }
+        3u64 => {
+            let raw = match t.pick(4u64) {
+                0u64 => "0.5"
+                1u64 => "-12.25"
+                2u64 => "1e-2"
+                _ => "3.14159"
+            }
+            .Float { raw, span: sp }
+        }
+        4u64 => {
+            let (raw, nanos) = match t.pick(5u64) {
+                0u64 => ("42ns", 42u64)
+                1u64 => ("500\u{00B5}s", 500_000u64)
+                2u64 => ("500\u{03BC}s", 500_000u64)
+                3u64 => ("250ms", 250_000_000u64)
+                _ => ("1.5h", 5_400_000_000_000u64)
+            }
+            .Duration { nanos, raw, span: sp }
+        }
+        _ => .Word { text: draw_safe_word(mut t), span: sp }
+    }
+}
+
+priv fn draw_compare_op(mut t: std.Tape) -> CompareOp {
+    match t.pick(14u64) {
+        0u64 => .Eq
+        1u64 => .Neq
+        2u64 => .Gt
+        3u64 => .Lt
+        4u64 => .Gte
+        5u64 => .Lte
+        6u64 => .Contains
+        7u64 => .NotContains
+        8u64 => .Regexp
+        9u64 => .NotRegexp
+        10u64 => .In
+        11u64 => .NotIn
+        12u64 => .IsNull
+        _ => .IsNotNull
+    }
+}
+
+priv fn draw_atom_expr(mut t: std.Tape) -> QueryExpr {
+    let sp = ByteSpan.empty_at(0u64)
+    match t.pick(3u64) {
+        0u64 => {
+            let f = draw_field(mut t)
+            let op = draw_compare_op(mut t)
+            let val: Value = if op == .IsNull || op == .IsNotNull {
+                .Null { span: sp }
+            } else if op == .In || op == .NotIn {
+                let len = 1u64 + t.pick(4u64)
+                let items: Vec<Value> = []
+                for _ in 0u64..len {
+                    items.push(draw_scalar_value(mut t))
+                }
+                .List { items: move items, span: sp }
+            } else {
+                draw_scalar_value(mut t)
+            }
+            .Compare { field: move f, op, value: move val, span: sp }
+        }
+        1u64 => {
+            let f = draw_field(mut t)
+            let lo = draw_scalar_value(mut t)
+            let hi = draw_scalar_value(mut t)
+            .Between { field: move f, lower: move lo, upper: move hi, span: sp }
+        }
+        _ => .TextSearch { text: draw_safe_string(mut t), span: sp }
+    }
+}
+
+priv fn draw_not_or_atom(mut t: std.Tape, depth: u64) -> QueryExpr {
+    let sp = ByteSpan.empty_at(0u64)
+    if depth == 0u64 || t.pick(3u64) != 0u64 {
+        draw_atom_expr(mut t)
+    } else {
+        let inner = draw_expr(mut t, depth - 1u64)
+        .Not { inner: std.Box.new(move inner), span: sp }
+    }
+}
+
+priv fn draw_and_or_child(mut t: std.Tape, depth: u64) -> QueryExpr {
+    let sp = ByteSpan.empty_at(0u64)
+    if depth == 0u64 || t.pick(3u64) != 0u64 {
+        draw_not_or_atom(mut t, depth)
+    } else {
+        let n = 2u64 + t.pick(2u64)
+        let terms: Vec<QueryExpr> = []
+        for _ in 0u64..n {
+            terms.push(draw_not_or_atom(mut t, depth - 1u64))
+        }
+        .And { terms: move terms, span: sp }
+    }
+}
+
+priv fn draw_expr(mut t: std.Tape, depth: u64) -> QueryExpr {
+    let sp = ByteSpan.empty_at(0u64)
+    if depth == 0u64 {
+        return draw_atom_expr(mut t)
+    }
+    match t.pick(4u64) {
+        0u64 => {
+            let n = 2u64 + t.pick(2u64)
+            let terms: Vec<QueryExpr> = []
+            for _ in 0u64..n {
+                terms.push(draw_and_or_child(mut t, depth - 1u64))
+            }
+            .Or { terms: move terms, span: sp }
+        }
+        1u64 => draw_and_or_child(mut t, depth)
+        2u64 => draw_not_or_atom(mut t, depth)
+        _ => draw_atom_expr(mut t)
+    }
+}
+
+priv fn draw_token_soup(mut t: std.Tape) -> str {
+    let count = t.pick(16u64)
+    let out = std.text.with_capacity(64u64)
+    for _ in 0u64..count {
+        match t.pick(26u64) {
+            0u64 => out.push(" ")
+            1u64 => out.push("AND")
+            2u64 => out.push("OR")
+            3u64 => out.push("NOT")
+            4u64 => out.push("WHERE")
+            5u64 => out.push("LIMIT")
+            6u64 => out.push("BETWEEN")
+            7u64 => out.push("EXISTS")
+            8u64 => out.push("IN")
+            9u64 => out.push("IS")
+            10u64 => out.push("NULL")
+            11u64 => out.push("CONTAINS")
+            12u64 => out.push("search")
+            13u64 => out.push("LIKE")
+            14u64 => out.push("<>")
+            15u64 => out.push("(")
+            16u64 => out.push(")")
+            17u64 => out.push("[")
+            18u64 => out.push("]")
+            19u64 => out.push("::")
+            20u64 => out.push("=")
+            21u64 => out.push("!=")
+            22u64 => out.push("\"")
+            23u64 => out.push("'")
+            24u64 => out.push("`\u{00B5}s\u{96EA}")
+            _ => out.push("foo,bar;123")
+        }
+    }
+    out
+}
+
+priv fn check_round_trip(e: QueryExpr) -> bool {
+    let s1 = format(e)
+    let r = parse(s1)
+    if !r.is_ok() || r.limit.is_some() {
+        return false
+    }
+    let .Some(reparsed) = r.expr else { return false }
+    if !expr_eq_ignoring_spans(reparsed, e) || format(reparsed) != s1 {
+        return false
+    }
+    let s_lim = format_request(.Some(e.clone()), .Some(42u64))
+    let r_lim = parse(s_lim)
+    if !r_lim.is_ok() || r_lim.limit != .Some(42u64) {
+        return false
+    }
+    let .Some(reparsed_lim) = r_lim.expr else { return false }
+    expr_eq_ignoring_spans(reparsed_lim, e) && format_request(.Some(move reparsed_lim), r_lim.limit) == s_lim
+}
+
+priv fn check_soup_safety(src: str, cursor_raw: u64) -> bool {
+    let budget = QueryBudget { max_input_bytes: 256u64, max_tokens: 64u64, max_depth: 12u64 }
+    let (toks, ldiags) = tokenize(src, budget)
+    for tok in toks {
+        if !assert_valid_span(src, tok.span) {
+            return false
+        }
+    }
+    for d in ldiags {
+        if !assert_valid_span(src, d.span) {
+            return false
+        }
+    }
+    let res = parse_with_budget(src, budget)
+    if !assert_all_spans_ok(src, res) {
+        return false
+    }
+    let ctx_implicit = completion_context(src, cursor_raw, false)
+    let ctx_explicit = completion_context(src, cursor_raw, true)
+    assert_ctx_span_ok(src, ctx_implicit) && assert_ctx_span_ok(src, ctx_explicit)
+}
+
+// --- Property proofs ---
+
+test "property: compare_field_candidates forms a strict weak ordering across prefixes" {
+    let pool: Vec<FieldCandidate> = [
+        FieldCandidate.native_primary("name", "span")
+        FieldCandidate.native_primary("body", "log")
+        FieldCandidate.native_secondary("serviceIdentity", "resource")
+        FieldCandidate.native_secondary("scope.name", "scope")
+        FieldCandidate.attribute_flat("Name", "span.attributes[\"Name\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("service.name", "resource.attributes[\"service.name\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("service.version", "resource.attributes[\"service.version\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("env", "resource.attributes[\"env\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("Env", "span.attributes[\"Env\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("ENV", "event.attributes[\"ENV\"]::BIGINT", "event")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::ARRAY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BLOB", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::DOUBLE", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::EMPTY", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::MAP", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]", "span")
+        FieldCandidate.attribute_flat("payload", "span.attributes[\"payload\"]::CUSTOM", "span")
+        FieldCandidate.attribute_flat("\u{00C9}clair", "span.attributes[\"\u{00C9}clair\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("\u{00E9}clair", "span.attributes[\"\u{00E9}clair\"]::BOOLEAN", "span")
+        FieldCandidate.attribute_flat("\u{00C4}rger", "resource.attributes[\"\u{00C4}rger\"]::BIGINT", "resource")
+        FieldCandidate.attribute_flat("\u{00E4}rger", "resource.attributes[\"\u{00E4}rger\"]::DOUBLE", "resource")
+        FieldCandidate.attribute_flat("[\"service\",\"name\"]", "span.attributes[\"service\"][\"name\"]::VARCHAR", "span").with_nested_path("service.name")
+        FieldCandidate.attribute_flat("[\"body\",0,\"severity\"]", "log.body[0][\"severity\"]::VARCHAR", "log").with_nested_path("body.0.severity")
+    ]
+    let prefixes: Vec<str> = ["", "na", "name", "service", "body", "en", "pay", "payload", "\u{00E9}", "\u{00C9}", "\u{00E4}", "http.r"]
+    verify.property(.{ name: "query_ast_field_order", seed: 304u64, trials: 512u64 }) { mut t =>
+        let a = pool[t.pick(pool.len())]
+        let b = pool[t.pick(pool.len())]
+        let c = pool[t.pick(pool.len())]
+        let p = prefixes[t.pick(prefixes.len())]
+
+        // Irreflexivity: cmp(a, a) == Equal.
+        if compare_field_candidates(a, a, p) != .Equal {
+            return false
+        }
+        // Antisymmetry: cmp(a, b) == cmp(b, a).reverse().
+        let ab = compare_field_candidates(a, b, p)
+        let ba = compare_field_candidates(b, a, p)
+        if ab != ba.reverse() {
+            return false
+        }
+        // Strict weak ordering transitivity for both `<` and `==` (incomparability).
+        let bc = compare_field_candidates(b, c, p)
+        let ac = compare_field_candidates(a, c, p)
+        if ab == .Less && bc == .Less && ac != .Less {
+            return false
+        }
+        if ab == .Equal && bc == .Equal && ac != .Equal {
+            return false
+        }
+        if ab == .Less && bc == .Equal && ac != .Less {
+            return false
+        }
+        if ab == .Equal && bc == .Less && ac != .Less {
+            return false
+        }
+        true
+    }
+}
+
+test "property: format and parse round-trip arbitrary valid QueryExpr ASTs" {
+    verify.property(.{ name: "query_ast_round_trip", seed: 301u64, trials: 256u64 }) { mut t =>
+        let e = draw_expr(mut t, 3u64)
+        check_round_trip(e)
+    }
+}
+
+test "property: tokenize, parse_with_budget, and completion_context are total with valid UTF-8 spans" {
+    verify.property(.{ name: "query_ast_span_safety", seed: 302u64, trials: 256u64 }) { mut t =>
+        let src = draw_token_soup(mut t)
+        let cursor = t.uint_span(0u64, src.len() + 8u64)
+        check_soup_safety(src, cursor)
+    }
+}
+
+test "property: budget limits deterministically emit budget diagnostics" {
+    verify.property(.{ name: "query_ast_budgets", seed: 303u64, trials: 64u64 }) { mut t =>
+        let extra = 1u64 + t.pick(8u64)
+        let max_bytes = 4u64 + t.pick(8u64)
+        let big = std.text.repeat("a", max_bytes + extra)
+        let r_bytes = parse_with_budget(big, QueryBudget { max_input_bytes: max_bytes, max_tokens: 100u64, max_depth: 16u64 })
+        if !has_diag(r_bytes, .InputTooLarge) || !assert_all_spans_ok(big, r_bytes) {
+            return false
+        }
+
+        let max_toks = 1u64 + t.pick(8u64)
+        let many = std.text.repeat("a ", max_toks + extra)
+        let r_toks = parse_with_budget(many, QueryBudget { max_input_bytes: 1024u64, max_tokens: max_toks, max_depth: 16u64 })
+        if !has_diag(r_toks, .TooManyTokens) || !assert_all_spans_ok(many, r_toks) {
+            return false
+        }
+
+        let max_depth = 2u64 + t.pick(6u64)
+        let deep = std.text.with_capacity(max_depth * 2u64 + 16u64)
+        for _ in 0u64..(max_depth + extra) { deep.push_byte('(') }
+        deep.push("a = 1")
+        for _ in 0u64..(max_depth + extra) { deep.push_byte(')') }
+        let r_depth = parse_with_budget(deep, QueryBudget { max_input_bytes: 1024u64, max_tokens: 1024u64, max_depth })
+        has_diag(r_depth, .MaxDepthExceeded) && assert_all_spans_ok(deep, r_depth)
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: arbitrary token soup and cursor offsets" (_seed: u64, mut t: std.Tape) {
+    let src = draw_token_soup(mut t)
+    let cursor = t.uint_span(0u64, src.len() + 16u64)
+    assert check_soup_safety(src, cursor)
+}
+
+test "fuzz: generated AST format-parse round-trip" (_seed: u64, mut t: std.Tape) {
+    let e = draw_expr(mut t, 3u64)
+    assert check_round_trip(e)
+}
+
+test "fuzz: deep nesting and budget stress" (_seed: u64, mut t: std.Tape) {
+    let depth = 1u64 + t.pick(64u64)
+    let use_not = t.bool()
+    let s = std.text.with_capacity(depth * 5u64 + 8u64)
+    if use_not {
+        for _ in 0u64..depth { s.push("NOT ") }
+        s.push("a = 1")
+    } else {
+        for _ in 0u64..depth { s.push_byte('(') }
+        s.push("a = 1")
+        for _ in 0u64..depth { s.push_byte(')') }
+    }
+    let max_depth = 1u64 + t.pick(20u64)
+    let res = parse_with_budget(s, QueryBudget { max_input_bytes: 2048u64, max_tokens: 512u64, max_depth })
+    assert assert_all_spans_ok(s, res)
+    let cur = t.uint_span(0u64, s.len() + 4u64)
+    assert assert_ctx_span_ok(s, completion_context(s, cur, false))
+    assert assert_ctx_span_ok(s, completion_context(s, cur, true))
+}

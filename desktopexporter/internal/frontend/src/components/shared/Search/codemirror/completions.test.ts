@@ -399,11 +399,12 @@ describe('silent non-field positions and no SQL keywords', () => {
     expect(labels('kind = Server AND (', undefined, true)).toContain('kind')
   })
 
-  it('offers fields while typing after WHERE, AND, and open groups', () => {
-    expect(labels('WHERE na')).toContain('name')
+  it('offers fields while typing after AND, OR, quoted terms, and open groups, not WHERE', () => {
+    expect(complete('WHERE na')).toBeNull()
     expect(labels('dur')).toContain('duration')
     expect(labels('name = x AND sta')).toContain('statusCode')
     expect(labels('name = x and sta')).toContain('statusCode')
+    expect(labels('"checkout" AND sta')).toContain('statusCode')
     expect(labels('(ki')).toContain('kind')
   })
 

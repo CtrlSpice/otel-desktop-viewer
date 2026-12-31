@@ -1,0 +1,1085 @@
+namespace query_ast
+
+priv struct Parser {
+    tokens: [Token]
+    end_idx: u64
+    virtual_rparens: u64
+    pos: u64
+    max_depth: u64
+    depth_exceeded: bool
+    diags: Vec<ParseDiag>
+}
+
+priv fn Parser.cur_kind(p: Parser) -> TokenKind {
+    if p.pos < p.end_idx {
+        p.tokens[p.pos].kind
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        .RParen
+    } else {
+        .Eof
+    }
+}
+
+priv fn Parser.cur_span(p: Parser) -> ByteSpan {
+    if p.pos < p.end_idx {
+        p.tokens[p.pos].span
+    } else if p.end_idx > 0u64 && p.end_idx <= p.tokens.len {
+        ByteSpan.empty_at(p.tokens[p.end_idx - 1u64].span.end)
+    } else {
+        ByteSpan.empty_at(0u64)
+    }
+}
+
+priv fn Parser.cur_text(p: Parser) -> view str {
+    if p.pos < p.end_idx {
+        p.tokens[p.pos].text
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        ")"
+    } else {
+        ""
+    }
+}
+
+priv fn Parser.peek_kind(p: Parser, offset: u64) -> TokenKind {
+    let idx = p.pos + offset
+    if idx < p.end_idx {
+        p.tokens[idx].kind
+    } else if idx < p.end_idx + p.virtual_rparens {
+        .RParen
+    } else {
+        .Eof
+    }
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    p.cur_kind() == .Word && eq_kw(p.cur_text(), kw)
+}
+
+priv fn Parser.bump(mut p: Parser) {
+    if p.pos < p.end_idx + p.virtual_rparens {
+        p.pos += 1u64
+    }
+}
+
+priv fn Parser.bump_span(mut p: Parser) -> ByteSpan {
+    let sp = p.cur_span()
+    p.bump()
+    sp
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    if p.pos < p.end_idx {
+        let idx = p.pos
+        p.pos += 1u64
+        p.tokens[idx].clone()
+    } else if p.pos < p.end_idx + p.virtual_rparens {
+        let sp = p.cur_span()
+        p.pos += 1u64
+        Token { kind: .RParen, span: sp, text: ")" }
+    } else {
+        let sp = p.cur_span()
+        Token { kind: .Eof, span: sp, text: "" }
+    }
+}
+
+priv fn Parser.emit(mut p: Parser, kind: DiagKind, span: ByteSpan, message: str) {
+    p.diags.push(ParseDiag { kind, span, message: message.clone() })
+}
+
+priv fn Parser.emit_max_depth(mut p: Parser) {
+    p.depth_exceeded = true
+    p.emit(.MaxDepthExceeded, p.cur_span(), "Query exceeds maximum nesting depth of ${p.max_depth}")
+}
+
+priv fn is_reserved_non_field_keyword(word: str) -> bool {
+    eq_kw(word, "AND")
+        || eq_kw(word, "OR")
+        || eq_kw(word, "NOT")
+        || eq_kw(word, "CONTAINS")
+        || eq_kw(word, "REGEXP")
+        || eq_kw(word, "IN")
+        || eq_kw(word, "IS")
+        || eq_kw(word, "BETWEEN")
+        || eq_kw(word, "LIMIT")
+}
+
+/// Returns the starting token index of a valid `FieldRef` ending at `end_excl` without
+/// allocating a `FieldRef` or `Vec<PathSegment>`.
+priv fn field_ref_start_ending_at(tokens: [Token], end_excl: u64) -> Option<u64> {
+    if end_excl == 0u64 {
+        return .None
+    }
+    let i = end_excl
+    let has_type = false
+    if i >= 2u64 && tokens[i - 1u64].kind == .Word && tokens[i - 2u64].kind == .TypeSep {
+        has_type = true
+        i -= 2u64
+    }
+    if i > 0u64 && tokens[i - 1u64].kind == .RBracket {
+        let saw_seg = false
+        while i >= 3u64 && tokens[i - 1u64].kind == .RBracket && tokens[i - 3u64].kind == .LBracket {
+            let st = tokens[i - 2u64]
+            if st.kind == .QuotedString {
+                saw_seg = true
+            } else if st.kind == .Word && is_all_digits(st.text) {
+                let parsed: Option<u64> = try std.num.parse_u64(st.text)
+                if parsed.is_none() {
+                    return .None
+                }
+                saw_seg = true
+            } else {
+                return .None
+            }
+            i -= 3u64
+        }
+        if !saw_seg || i == 0u64 || tokens[i - 1u64].kind != .Word {
+            return .None
+        }
+        let start_idx = i - 1u64
+        if is_reserved_non_field_keyword(tokens[start_idx].text) {
+            return .None
+        }
+        .Some(start_idx)
+    } else if !has_type && tokens[i - 1u64].kind == .Word {
+        if is_reserved_non_field_keyword(tokens[i - 1u64].text) {
+            return .None
+        }
+        .Some(i - 1u64)
+    } else {
+        .None
+    }
+}
+
+/// True when `tokens[idx]` ends a valid clause boundary: logical `AND` (excluding
+/// `BETWEEN lo AND`), `OR`, or a prefix chain of `(` / unary `NOT` starting at query start
+/// or immediately after another valid clause boundary.
+///
+/// Iterative equivalent of the mutual recursion with `BETWEEN ... AND`: each enclosing
+/// `<field> BETWEEN <lo> AND` inverts polarity, guaranteeing O(1) stack depth and zero
+/// heap allocations even on arbitrarily long chained `BETWEEN ... AND` inputs.
+priv fn is_clause_boundary_at(tokens: [Token], idx: u64) -> bool {
+    let cur = idx
+    let invert = false
+    loop {
+        let tok = tokens[cur]
+        let is_prefix = tok.kind == .LParen || (tok.kind == .Word && eq_kw(tok.text, "NOT"))
+        if is_prefix {
+            if cur == 0u64 {
+                return !invert
+            }
+            cur -= 1u64
+            continue
+        }
+        if tok.kind != .Word {
+            return invert
+        }
+        if eq_kw(tok.text, "OR") {
+            return !invert
+        }
+        if !eq_kw(tok.text, "AND") {
+            return invert
+        }
+        if cur >= 3u64
+            && tokens[cur - 2u64].kind == .Word
+            && eq_kw(tokens[cur - 2u64].text, "BETWEEN")
+        {
+            if field_ref_start_ending_at(tokens, cur - 2u64) is .Some(f_start) {
+                if f_start == 0u64 {
+                    return invert
+                }
+                invert = !invert
+                cur = f_start - 1u64
+                continue
+            }
+        }
+        return !invert
+    }
+}
+
+/// Parses a `FieldRef` ending at token index `end_excl` (walking backward across optional `::TYPE`
+/// and `[...]` segments), or returns `.None` if no valid field ref ends there.
+priv fn field_ref_ending_at(tokens: [Token], end_excl: u64) -> Option<(FieldRef, u64)> {
+    let .Some(start_idx) = field_ref_start_ending_at(tokens, end_excl) else { return .None }
+    if start_idx + 1u64 == end_excl {
+        let tok = tokens[start_idx]
+        return .Some((FieldRef.Simple { name: tok.text.clone(), span: tok.span }, start_idx))
+    }
+    let root_tok = tokens[start_idx]
+    let has_type = end_excl >= 2u64
+        && tokens[end_excl - 1u64].kind == .Word
+        && tokens[end_excl - 2u64].kind == .TypeSep
+    let segs_end = if has_type { end_excl - 2u64 } else { end_excl }
+    let segs: Vec<PathSegment> = []
+    let j = start_idx + 1u64
+    while j + 2u64 < segs_end {
+        let st = tokens[j + 1u64]
+        if st.kind == .QuotedString {
+            segs.push(.Key(st.text.clone()))
+        } else {
+            let parsed: Option<u64> = try std.num.parse_u64(st.text)
+            let .Some(idx) = parsed else { return .None }
+            segs.push(.Index(idx))
+        }
+        j += 3u64
+    }
+    let ty: Option<str> = if has_type { .Some(tokens[end_excl - 1u64].text.clone()) } else { .None }
+    let span = ByteSpan.join(root_tok.span, tokens[end_excl - 1u64].span)
+    .Some((FieldRef.Attribute { root: root_tok.text.clone(), segments: move segs, type_annotation: move ty, span }, start_idx))
+}
+
+priv fn is_structured_keyword(word: str) -> bool {
+    eq_kw(word, "AND")
+        || eq_kw(word, "OR")
+        || eq_kw(word, "NOT")
+        || eq_kw(word, "CONTAINS")
+        || eq_kw(word, "REGEXP")
+        || eq_kw(word, "IN")
+        || eq_kw(word, "IS")
+        || eq_kw(word, "BETWEEN")
+}
+
+priv fn is_op_token_before_limit(tokens: [Token], idx: u64) -> bool {
+    if idx == 0u64 {
+        return false
+    }
+    let prev = tokens[idx - 1u64]
+    match prev.kind {
+        .OpEq | .OpNeq | .OpGt | .OpLt | .OpGte | .OpLte => true
+        .Word => {
+            eq_kw(prev.text, "CONTAINS")
+                || eq_kw(prev.text, "REGEXP")
+                || eq_kw(prev.text, "BETWEEN")
+                || (eq_kw(prev.text, "AND") && idx >= 3u64 && tokens[idx - 3u64].kind == .Word && eq_kw(tokens[idx - 3u64].text, "BETWEEN"))
+        }
+        _ => false
+    }
+}
+
+priv fn starts_with_signed_digit(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0 = s.byte(0u64)
+    if is_ascii_digit(b0) {
+        return true
+    }
+    if (b0 == '+' || b0 == '-') && n > 1u64 && is_ascii_digit(s.byte(1u64)) {
+        return true
+    }
+    false
+}
+
+/// True when `tokens[op_idx]` is a postfix operator that can follow a field named `where`
+/// (either directly or after `NOT`), excluding function-style `EXISTS(...)`.
+priv fn is_where_postfix_op_at(tokens: [Token], end_idx: u64, op_idx: u64) -> bool {
+    let word = tokens[op_idx].text
+    if eq_kw(word, "CONTAINS")
+        || eq_kw(word, "REGEXP")
+        || eq_kw(word, "IN")
+        || eq_kw(word, "LIKE")
+    {
+        return true
+    }
+    eq_kw(word, "EXISTS") && !(op_idx + 1u64 < end_idx && tokens[op_idx + 1u64].kind == .LParen)
+}
+
+/// True when `tokens[0..end_idx)` starts with a SQL-style leading `WHERE` before another
+/// condition, rather than a field literally named `where` (e.g. `where = "us-east"`).
+priv fn is_leading_where_clause(tokens: [Token], end_idx: u64) -> bool {
+    if end_idx < 2u64 || tokens[0u64].kind != .Word || !eq_kw(tokens[0u64].text, "WHERE") {
+        return false
+    }
+    let next = tokens[1u64]
+    match next.kind {
+        .LBracket | .TypeSep | .OpEq | .OpNeq | .OpGt | .OpLt | .OpGte | .OpLte | .Invalid => false
+        .Word => {
+            if is_where_postfix_op_at(tokens, end_idx, 1u64)
+                || eq_kw(next.text, "IS")
+                || eq_kw(next.text, "BETWEEN")
+            {
+                return false
+            }
+            if eq_kw(next.text, "NOT")
+                && end_idx >= 3u64
+                && tokens[2u64].kind == .Word
+                && is_where_postfix_op_at(tokens, end_idx, 2u64)
+            {
+                return false
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn is_at_clause_start(tokens: [Token], idx: u64) -> bool {
+    idx == 0u64 || is_clause_boundary_at(tokens, idx - 1u64)
+}
+
+priv fn has_clause_start_field_before(tokens: [Token], op_idx: u64) -> bool {
+    match field_ref_start_ending_at(tokens, op_idx) {
+        .Some(f_start) => is_at_clause_start(tokens, f_start)
+        .None => false
+    }
+}
+
+priv fn has_structured_tokens(tokens: [Token], end_idx: u64, has_lex_diags: bool) -> bool {
+    if has_lex_diags {
+        return true
+    }
+    if end_idx == 0u64 {
+        return false
+    }
+    // Check the body after a leading `WHERE` without letting `WHERE` alone trigger structured mode.
+    let slice: [Token] = if is_leading_where_clause(tokens, end_idx) {
+        tokens[1u64..end_idx]
+    } else {
+        tokens[0u64..end_idx]
+    }
+    let len = slice.len
+    for i in 0u64..len {
+        let tok = slice[i]
+        match tok.kind {
+            .OpEq | .OpNeq | .OpGt | .OpLt | .OpGte | .OpLte | .TypeSep | .LBracket | .RBracket | .Invalid => {
+                return true
+            }
+            .QuotedString => {
+                if is_at_clause_start(slice, i) {
+                    return true
+                }
+            }
+            .Word => {
+                if is_structured_keyword(tok.text) {
+                    return true
+                }
+                let next_is_lparen = i + 1u64 < len && slice[i + 1u64].kind == .LParen
+                if (eq_kw(tok.text, "EXISTS") || eq_kw(tok.text, "search")) && next_is_lparen {
+                    if is_at_clause_start(slice, i) {
+                        return true
+                    }
+                } else if (eq_kw(tok.text, "EXISTS") || eq_kw(tok.text, "LIKE"))
+                    && has_clause_start_field_before(slice, i)
+                {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Finds top-level `LIMIT` keyword indices (outside parens/brackets and not acting as a value).
+priv fn find_limit_indices(tokens: [Token], non_eof_len: u64, has_lex_diags: bool) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let overall_structured = has_structured_tokens(tokens, non_eof_len, has_lex_diags)
+    let paren_depth: u64 = 0u64
+    let bracket_depth: u64 = 0u64
+
+    for i in 0u64..non_eof_len {
+        let tok = tokens[i]
+        match tok.kind {
+            .LParen => paren_depth += 1u64
+            .RParen => if paren_depth > 0u64 { paren_depth -= 1u64 }
+            .LBracket => bracket_depth += 1u64
+            .RBracket => if bracket_depth > 0u64 { bracket_depth -= 1u64 }
+            .Word if paren_depth == 0u64 && bracket_depth == 0u64 && eq_kw(tok.text, "LIMIT") => {
+                if is_op_token_before_limit(tokens, i) {
+                    continue
+                }
+                // Match ODV: "rate limit reached" stays free text unless numeric, standalone, or after structure.
+                let next_is_numeric = i + 1u64 < non_eof_len
+                    && tokens[i + 1u64].kind == .Word
+                    && starts_with_signed_digit(tokens[i + 1u64].text)
+                if !overall_structured && i > 0u64 && !next_is_numeric {
+                    continue
+                }
+                indices.push(i)
+            }
+            _ => ()
+        }
+    }
+    indices
+}
+
+priv fn parse_limit_clause(
+    tokens: [Token]
+    non_eof_len: u64
+    limit_idx: u64
+    mut diags: Vec<ParseDiag>
+) -> Option<u64> {
+    let kw = tokens[limit_idx]
+    if limit_idx + 1u64 >= non_eof_len {
+        diags.push(ParseDiag {
+            kind: .InvalidLimit
+            span: kw.span
+            message: "Result limits use the form LIMIT 100"
+        })
+        return .None
+    }
+    let val_tok = tokens[limit_idx + 1u64]
+    let parsed_limit: Option<u64> = if val_tok.kind == .Word && is_all_digits(val_tok.text) {
+        let parsed: Option<u64> = try std.num.parse_u64(val_tok.text)
+        match parsed {
+            .Some(v) if v >= 1u64 => .Some(v)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    if parsed_limit.is_none() {
+        diags.push(ParseDiag {
+            kind: .InvalidLimit
+            span: val_tok.span
+            message: "LIMIT must be a positive whole number"
+        })
+    }
+    if limit_idx + 2u64 < non_eof_len {
+        let trailing_span = ByteSpan.join(tokens[limit_idx + 2u64].span, tokens[non_eof_len - 1u64].span)
+        diags.push(ParseDiag {
+            kind: .TrailingAfterLimit
+            span: trailing_span
+            message: "LIMIT must be the final search modifier"
+        })
+    }
+    parsed_limit
+}
+
+priv fn Parser.parse_field_ref(mut p: Parser) -> Option<FieldRef> {
+    if p.cur_kind() != .Word {
+        let sp = p.cur_span()
+        p.emit(.UnexpectedToken, sp, "Expected field name")
+        return .None
+    }
+    let word = p.cur_text()
+    if is_reserved_non_field_keyword(word) {
+        let tok = p.advance()
+        p.emit(.UnexpectedToken, tok.span, "Unexpected keyword \"${tok.text}\" where a field name was expected")
+        return .None
+    }
+    let root_tok = p.advance()
+    if p.cur_kind() == .TypeSep {
+        let sep = p.advance()
+        p.emit(
+            .InvalidAttributePath
+            ByteSpan.join(root_tok.span, sep.span)
+            "Attribute type annotations require at least one bracket path segment"
+        )
+        return .None
+    }
+    if p.cur_kind() != .LBracket {
+        return .Some(FieldRef.Simple { name: root_tok.text, span: root_tok.span })
+    }
+
+    let segments: Vec<PathSegment> = []
+    let end_span = root_tok.span
+    let ok = true
+
+    while p.cur_kind() == .LBracket {
+        end_span = ByteSpan.join(end_span, p.bump_span())
+        let seg_opt: Option<PathSegment> = match p.cur_kind() {
+            .QuotedString => {
+                let q = p.advance()
+                end_span = ByteSpan.join(end_span, q.span)
+                .Some(.Key(q.text))
+            }
+            .Word => {
+                let w = p.advance()
+                end_span = ByteSpan.join(end_span, w.span)
+                if is_all_digits(w.text) {
+                    let parsed: Option<u64> = try std.num.parse_u64(w.text)
+                    match parsed {
+                        .Some(idx) => .Some(.Index(idx))
+                        .None => {
+                            p.emit(.InvalidAttributePath, w.span, "Attribute array index overflows u64")
+                            ok = false
+                            .None
+                        }
+                    }
+                } else {
+                    p.emit(.InvalidAttributePath, w.span, "Attribute path segment must be a quoted key or non-negative integer index")
+                    ok = false
+                    .None
+                }
+            }
+            _ => {
+                p.emit(.InvalidAttributePath, p.cur_span(), "Expected quoted key or integer index inside attribute path")
+                ok = false
+                .None
+            }
+        }
+        if seg_opt is .Some(seg) {
+            segments.push(move seg)
+        }
+        if p.cur_kind() == .RBracket {
+            end_span = ByteSpan.join(end_span, p.bump_span())
+        } else {
+            p.emit(.ExpectedClosingBracket, p.cur_span(), "Expected closing \"]\" in attribute path")
+            ok = false
+            break
+        }
+    }
+
+    let type_annotation: Option<str> = if p.cur_kind() == .TypeSep {
+        end_span = ByteSpan.join(end_span, p.bump_span())
+        if p.cur_kind() == .Word {
+            let ty = p.advance()
+            end_span = ByteSpan.join(end_span, ty.span)
+            if is_valid_type_name(ty.text) {
+                .Some(ty.text)
+            } else {
+                p.emit(.InvalidAttributePath, ty.span, "Invalid type annotation \"${ty.text}\"")
+                ok = false
+                .None
+            }
+        } else {
+            p.emit(.InvalidAttributePath, p.cur_span(), "Expected type name after \"::\"")
+            ok = false
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if !ok || segments.is_empty() {
+        return .None
+    }
+    .Some(FieldRef.Attribute {
+        root: root_tok.text
+        segments: move segments
+        type_annotation: move type_annotation
+        span: end_span
+    })
+}
+
+priv fn Parser.parse_word_value(move tok: Token) -> Value {
+    if eq_kw(tok.text, "NULL") {
+        .Null { span: tok.span }
+    } else if eq_kw(tok.text, "true") {
+        .Bool { value: true, raw: tok.text, span: tok.span }
+    } else if eq_kw(tok.text, "false") {
+        .Bool { value: false, raw: tok.text, span: tok.span }
+    } else if parse_int_literal(tok.text) is .Some(iv) {
+        .Int { value: iv, raw: tok.text, span: tok.span }
+    } else if is_finite_float_literal(tok.text) {
+        .Float { raw: tok.text, span: tok.span }
+    } else if parse_duration_nanos(tok.text) is .Some(ns) {
+        .Duration { nanos: ns, raw: tok.text, span: tok.span }
+    } else {
+        .Word { text: tok.text, span: tok.span }
+    }
+}
+
+priv fn Parser.parse_list(mut p: Parser, depth: u64) -> Option<Value> {
+    if depth > p.max_depth {
+        p.emit_max_depth()
+        return .None
+    }
+    let open_span = p.bump_span()
+    let items: Vec<Value> = []
+
+    if p.cur_kind() == .RParen {
+        let close_span = p.bump_span()
+        return .Some(.List { items: move items, span: ByteSpan.join(open_span, close_span) })
+    }
+
+    let end_span = open_span
+    loop {
+        if p.cur_kind() == .LParen {
+            let nested_start = p.cur_span()
+            let inner_depth: u64 = 0u64
+            let last_span = nested_start
+            while p.cur_kind() != .Eof {
+                let kind = p.cur_kind()
+                last_span = p.bump_span()
+                if kind == .LParen {
+                    inner_depth += 1u64
+                } else if kind == .RParen {
+                    if inner_depth > 0u64 {
+                        inner_depth -= 1u64
+                    }
+                    if inner_depth == 0u64 {
+                        break
+                    }
+                }
+            }
+            p.emit(.NestedList, ByteSpan.join(nested_start, last_span), "Lists cannot be nested")
+            end_span = ByteSpan.join(end_span, last_span)
+        } else if p.cur_kind() == .Eof {
+            p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" for list")
+            return .None
+        } else {
+            let .Some(item) = p.parse_value(depth) else {
+                return .None
+            }
+            if item is .Null {
+                p.emit(.NullInList, item.span(), "NULL is not allowed inside a list")
+            }
+            end_span = ByteSpan.join(end_span, item.span())
+            items.push(move item)
+        }
+
+        if p.cur_kind() == .Comma {
+            let comma_span = p.bump_span()
+            end_span = ByteSpan.join(end_span, comma_span)
+            if p.cur_kind() == .RParen {
+                p.emit(.ExpectedValue, comma_span, "Expected list item after \",\"")
+                end_span = ByteSpan.join(end_span, p.bump_span())
+                break
+            }
+        } else if p.cur_kind() == .RParen {
+            end_span = ByteSpan.join(end_span, p.bump_span())
+            break
+        } else if p.cur_kind() == .Eof {
+            p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\" for list")
+            break
+        } else {
+            let bad = p.cur_span()
+            p.emit(.UnexpectedToken, bad, "Expected \",\" or \")\" inside list")
+            break
+        }
+    }
+
+    .Some(.List { items: move items, span: end_span })
+}
+
+priv fn Parser.parse_value(mut p: Parser, depth: u64) -> Option<Value> {
+    if depth > p.max_depth {
+        p.emit_max_depth()
+        return .None
+    }
+    match p.cur_kind() {
+        .QuotedString => {
+            let tok = p.advance()
+            .Some(.Quoted { value: tok.text, span: tok.span })
+        }
+        .LParen => p.parse_list(depth + 1u64)
+        .Word => {
+            let w = p.cur_text()
+            if eq_kw(w, "AND") || eq_kw(w, "OR") {
+                let msg = "Expected value before \"${w}\""
+                let sp = p.cur_span()
+                p.emit(.ExpectedValue, sp, msg)
+                return .None
+            }
+            let tok = p.advance()
+            .Some(Parser.parse_word_value(move tok))
+        }
+        .Invalid => {
+            p.bump()
+            .None
+        }
+        _ => {
+            p.emit(.ExpectedValue, p.cur_span(), "Expected value")
+            .None
+        }
+    }
+}
+
+priv fn Parser.parse_compare_op(mut p: Parser) -> Option<CompareOp> {
+    match p.cur_kind() {
+        .OpEq => { p.bump(); .Some(.Eq) }
+        .OpNeq => { p.bump(); .Some(.Neq) }
+        .OpGt => { p.bump(); .Some(.Gt) }
+        .OpLt => { p.bump(); .Some(.Lt) }
+        .OpGte => { p.bump(); .Some(.Gte) }
+        .OpLte => { p.bump(); .Some(.Lte) }
+        .Word => {
+            let w = p.cur_text()
+            if eq_kw(w, "CONTAINS") {
+                p.bump()
+                .Some(.Contains)
+            } else if eq_kw(w, "LIKE") {
+                let like_span = p.bump_span()
+                p.emit(.UnexpectedToken, like_span, "Use CONTAINS for substrings or REGEXP for patterns")
+                .None
+            } else if eq_kw(w, "EXISTS") {
+                let ex_span = p.bump_span()
+                p.emit(.UnexpectedToken, ex_span, "Use IS NOT NULL or IS NULL to check whether a field is present")
+                .None
+            } else if eq_kw(w, "REGEXP") {
+                p.bump()
+                .Some(.Regexp)
+            } else if eq_kw(w, "IN") {
+                p.bump()
+                .Some(.In)
+            } else if eq_kw(w, "NOT") {
+                let not_span = p.bump_span()
+                if p.is_kw("CONTAINS") {
+                    p.bump()
+                    .Some(.NotContains)
+                } else if p.is_kw("IN") {
+                    p.bump()
+                    .Some(.NotIn)
+                } else if p.is_kw("REGEXP") {
+                    p.bump()
+                    .Some(.NotRegexp)
+                } else if p.is_kw("LIKE") {
+                    let like_span = p.bump_span()
+                    p.emit(
+                        .UnexpectedToken
+                        ByteSpan.join(not_span, like_span)
+                        "Use CONTAINS for substrings or REGEXP for patterns"
+                    )
+                    .None
+                } else if p.is_kw("EXISTS") {
+                    let ex_span = p.bump_span()
+                    p.emit(
+                        .UnexpectedToken
+                        ByteSpan.join(not_span, ex_span)
+                        "Use IS NOT NULL or IS NULL to check whether a field is present"
+                    )
+                    .None
+                } else {
+                    p.emit(
+                        .UnexpectedToken
+                        ByteSpan.join(not_span, p.cur_span())
+                        "Expected CONTAINS, IN, or REGEXP after NOT"
+                    )
+                    .None
+                }
+            } else if eq_kw(w, "IS") {
+                let is_span = p.bump_span()
+                if p.is_kw("NOT") {
+                    let not_span = p.bump_span()
+                    if p.is_kw("NULL") {
+                        p.bump()
+                        .Some(.IsNotNull)
+                    } else {
+                        p.emit(
+                            .InvalidNullOperator
+                            ByteSpan.join(is_span, not_span)
+                            "IS NOT requires NULL"
+                        )
+                        .None
+                    }
+                } else if p.is_kw("NULL") {
+                    p.bump()
+                    .Some(.IsNull)
+                } else {
+                    p.emit(.InvalidNullOperator, is_span, "IS requires NULL or NOT NULL")
+                    .None
+                }
+            } else {
+                p.emit(
+                    .MissingOperator
+                    p.cur_span()
+                    "Conditions take the form field operator value"
+                )
+                .None
+            }
+        }
+        .Invalid => {
+            p.bump()
+            .None
+        }
+        .Eof => {
+            p.emit(.MissingOperator, p.cur_span(), "Incomplete expression: expected operator")
+            .None
+        }
+        _ => {
+            p.emit(.MissingOperator, p.cur_span(), "Conditions take the form field operator value")
+            .None
+        }
+    }
+}
+
+priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> Option<QueryExpr> {
+    if depth > p.max_depth {
+        p.emit_max_depth()
+        return .None
+    }
+    match p.cur_kind() {
+        .LParen => {
+            if depth >= p.max_depth {
+                p.emit_max_depth()
+                return .None
+            }
+            p.bump()
+            if p.cur_kind() == .RParen {
+                let close_span = p.bump_span()
+                p.emit(.EmptyGroup, close_span, "Empty parenthesized group")
+                return .None
+            }
+            let inner_opt = p.parse_or(depth + 1u64)
+            if p.cur_kind() == .RParen {
+                p.bump()
+            } else if !p.depth_exceeded && inner_opt.is_some() {
+                p.emit(.ExpectedClosingParen, p.cur_span(), "Expected closing \")\"")
+            }
+            inner_opt
+        }
+        .QuotedString => {
+            let tok = p.advance()
+            .Some(.TextSearch { text: tok.text, span: tok.span })
+        }
+        .Word if p.is_kw("search") && p.peek_kind(1u64) == .LParen => {
+            let kw_span = p.bump_span()
+            p.emit(
+                .UnexpectedToken
+                kw_span
+                "Use a quoted string \"...\" directly instead of search(\"...\")"
+            )
+            .None
+        }
+        .Word if p.is_kw("EXISTS") && p.peek_kind(1u64) == .LParen => {
+            let kw_span = p.bump_span()
+            p.emit(
+                .UnexpectedToken
+                kw_span
+                "Use IS NOT NULL or IS NULL to check whether a field is present"
+            )
+            .None
+        }
+        .Word => {
+            let .Some(field) = p.parse_field_ref() else { return .None }
+            let field_span = field.span()
+
+            if p.is_kw("BETWEEN") {
+                let bt_span = p.bump_span()
+                let .Some(lower) = p.parse_value(depth) else {
+                    p.emit(.InvalidBetween, bt_span, "BETWEEN requires lower AND upper bounds")
+                    return .None
+                }
+                if lower is .Null || lower is .List {
+                    p.emit(.InvalidBetween, lower.span(), "BETWEEN bounds cannot be NULL or lists")
+                }
+                if !p.is_kw("AND") {
+                    p.emit(.InvalidBetween, p.cur_span(), "BETWEEN requires AND between lower and upper bounds")
+                    return .None
+                }
+                p.bump()
+                let .Some(upper) = p.parse_value(depth) else {
+                    p.emit(.InvalidBetween, bt_span, "BETWEEN requires lower AND upper bounds")
+                    return .None
+                }
+                if upper is .Null || upper is .List {
+                    p.emit(.InvalidBetween, upper.span(), "BETWEEN bounds cannot be NULL or lists")
+                }
+                let span = ByteSpan.join(field_span, upper.span())
+                return .Some(.Between { field: move field, lower: move lower, upper: move upper, span })
+            }
+
+            let .Some(op) = p.parse_compare_op() else { return .None }
+            if op == .IsNull || op == .IsNotNull {
+                let end_sp = p.tokens[p.pos - 1u64].span
+                return .Some(.Compare {
+                    field: move field
+                    op
+                    value: .Null { span: end_sp }
+                    span: ByteSpan.join(field_span, end_sp)
+                })
+            }
+
+            let .Some(val) = p.parse_value(depth) else { return .None }
+            let val_span = val.span()
+            if op == .In || op == .NotIn {
+                match val {
+                    .List { items, .. } => {
+                        if items.is_empty() {
+                            p.emit(.InvalidList, val_span, "IN and NOT IN require a nonempty list")
+                        }
+                    }
+                    _ => p.emit(.InvalidList, val_span, "IN and NOT IN require a list")
+                }
+            } else {
+                if val is .List {
+                    p.emit(.InvalidList, val_span, "Lists require IN or NOT IN")
+                }
+                if val is .Null {
+                    p.emit(.InvalidNullOperator, val_span, "Use IS NULL or IS NOT NULL instead of comparing to NULL")
+                }
+            }
+            .Some(.Compare {
+                field: move field
+                op
+                value: move val
+                span: ByteSpan.join(field_span, val_span)
+            })
+        }
+        .Eof => {
+            p.emit(.IncompleteExpression, p.cur_span(), "Incomplete expression")
+            .None
+        }
+        .Invalid => {
+            p.bump()
+            .None
+        }
+        _ => {
+            let tok = p.advance()
+            p.emit(.UnexpectedToken, tok.span, "Unexpected \"${tok.text}\"")
+            .None
+        }
+    }
+}
+
+priv fn Parser.parse_not(mut p: Parser, depth: u64) -> Option<QueryExpr> {
+    if depth > p.max_depth {
+        p.emit_max_depth()
+        return .None
+    }
+    if p.is_kw("NOT") {
+        if depth >= p.max_depth {
+            p.emit_max_depth()
+            return .None
+        }
+        let not_span = p.bump_span()
+        let .Some(inner) = p.parse_not(depth + 1u64) else { return .None }
+        let span = ByteSpan.join(not_span, inner.span())
+        .Some(.Not { inner: std.Box.new(move inner), span })
+    } else {
+        p.parse_primary(depth)
+    }
+}
+
+priv fn Parser.parse_and(mut p: Parser, depth: u64) -> Option<QueryExpr> {
+    let .Some(first) = p.parse_not(depth) else { return .None }
+    if !p.is_kw("AND") {
+        return .Some(move first)
+    }
+    let terms: Vec<QueryExpr> = [move first]
+    while p.is_kw("AND") {
+        p.bump()
+        let .Some(next) = p.parse_not(depth) else { return .None }
+        terms.push(move next)
+    }
+    let span = ByteSpan.join(terms[0u64].span(), terms[terms.len() - 1u64].span())
+    .Some(.And { terms: move terms, span })
+}
+
+priv fn Parser.parse_or(mut p: Parser, depth: u64) -> Option<QueryExpr> {
+    if depth > p.max_depth {
+        p.emit_max_depth()
+        return .None
+    }
+    let .Some(first) = p.parse_and(depth) else { return .None }
+    if !p.is_kw("OR") {
+        return .Some(move first)
+    }
+    let terms: Vec<QueryExpr> = [move first]
+    while p.is_kw("OR") {
+        p.bump()
+        let .Some(next) = p.parse_and(depth) else { return .None }
+        terms.push(move next)
+    }
+    let span = ByteSpan.join(terms[0u64].span(), terms[terms.len() - 1u64].span())
+    .Some(.Or { terms: move terms, span })
+}
+
+/// Parses an already-tokenized slice `[0..non_eof_len)` with optional trailing virtual `)` tokens.
+priv fn parse_tokens(
+    src: str
+    tokens: [Token]
+    non_eof_len: u64
+    move diags: Vec<ParseDiag>
+    budget: QueryBudget
+    virtual_rparens: u64
+) -> ParseResult {
+    if non_eof_len == 0u64 {
+        return ParseResult { expr: .None, limit: .None, diagnostics: move diags }
+    }
+
+    let has_lex_diags = !diags.is_empty()
+    let limit_indices = find_limit_indices(tokens, non_eof_len, has_lex_diags)
+    let pred_end = if !limit_indices.is_empty() { limit_indices[0u64] } else { non_eof_len }
+
+    let limit: Option<u64> = if limit_indices.len() > 1u64 {
+        let dup_idx = limit_indices[1u64]
+        let dup_end = if dup_idx + 1u64 < non_eof_len {
+            tokens[dup_idx + 1u64].span.end
+        } else {
+            tokens[dup_idx].span.end
+        }
+        diags.push(ParseDiag {
+            kind: .DuplicateLimit
+            span: ByteSpan.new(tokens[dup_idx].span.start, dup_end)
+            message: "Only one LIMIT modifier is allowed"
+        })
+        parse_limit_clause(tokens, dup_idx, limit_indices[0u64], mut diags)
+    } else if limit_indices.len() == 1u64 {
+        parse_limit_clause(tokens, non_eof_len, limit_indices[0u64], mut diags)
+    } else {
+        .None
+    }
+
+    if pred_end == 0u64 {
+        return ParseResult { expr: .None, limit, diagnostics: move diags }
+    }
+
+    let structured = has_structured_tokens(tokens, pred_end, has_lex_diags)
+    if !structured {
+        let s = tokens[0u64].span.start
+        let e = tokens[pred_end - 1u64].span.end
+        let text = src[s..e].clone()
+        return ParseResult {
+            expr: .Some(.TextSearch { text, span: ByteSpan.new(s, e) })
+            limit
+            diagnostics: move diags
+        }
+    }
+
+    let p = Parser {
+        tokens
+        end_idx: pred_end
+        virtual_rparens
+        pos: 0u64
+        max_depth: budget.max_depth
+        depth_exceeded: false
+        diags: move diags
+    }
+
+    if is_leading_where_clause(tokens, pred_end) {
+        let where_span = p.bump_span()
+        p.emit(.UnexpectedToken, where_span, "Omit leading WHERE in search queries")
+    }
+
+    let expr_opt = p.parse_or(0u64)
+    if expr_opt.is_some() && p.pos < p.end_idx + p.virtual_rparens && p.cur_kind() != .Invalid {
+        let has_depth_or_lex = p.depth_exceeded
+        if !has_depth_or_lex {
+            for d in p.diags {
+                if d.kind == .MaxDepthExceeded || d.kind == .TooManyTokens || d.kind == .UnterminatedString {
+                    has_depth_or_lex = true
+                }
+            }
+        }
+        if !has_depth_or_lex {
+            let sp = p.cur_span()
+            let txt = p.cur_text()
+            let msg = if p.cur_kind() == .Word {
+                "Unexpected \"${txt}\". Values containing spaces must be quoted"
+            } else {
+                "Unexpected \"${txt}\""
+            }
+            p.emit(.UnexpectedToken, sp, msg)
+        }
+    }
+
+    ParseResult { expr: move expr_opt, limit, diagnostics: move p.diags }
+}
+
+/// Parses a search query string using `QueryBudget.default()`.
+pub fn parse(src: str) -> ParseResult {
+    parse_with_budget(src, QueryBudget.default())
+}
+
+/// Parses a search query string while enforcing all resource bounds in `budget`.
+pub fn parse_with_budget(src: str, budget: QueryBudget) -> ParseResult {
+    let (tokens, diags) = tokenize(src, budget)
+
+    // Return immediately if input size limit rejected the query before scanning.
+    for d in diags {
+        if d.kind == .InputTooLarge {
+            return ParseResult { expr: .None, limit: .None, diagnostics: move diags }
+        }
+    }
+
+    let non_eof_len = if !tokens.is_empty() && tokens[tokens.len() - 1u64].kind == .Eof {
+        tokens.len() - 1u64
+    } else {
+        tokens.len()
+    }
+
+    parse_tokens(src, tokens.view_of(), non_eof_len, move diags, budget, 0u64)
+}
