@@ -2,11 +2,10 @@
 
 @top Query { SearchRequest }
 
-SearchRequest { Where? expression LimitClause? | LimitClause }
+SearchRequest { expression LimitClause? | LimitClause }
 
 LimitClause { Limit LimitValue }
 
-Where       { @specialize<Word, "WHERE"> | @specialize<Word, "where"> }
 Limit        { @specialize<Word, "LIMIT"> | @specialize<Word, "limit"> }
 LimitValue   { Word }
 
@@ -15,15 +14,26 @@ expression { condition | AndExpression | OrExpression }
 AndExpression { expression !and And expression }
 OrExpression { expression !or Or expression }
 
-condition { Group | Comparison | GlobalText | FreeText }
+condition { Group | Comparison | GlobalText | LegacyCall | RemovedPrefixNot | FreeText }
 
-GlobalText { Word "(" QuotedString ")" }
+GlobalText { QuotedString }
+
+LegacyCall { Word "(" commaSep<callArg> ")" }
+callArg { FieldName | QuotedString }
+
+RemovedPrefixNot { Not (Group | GlobalText | LegacyCall | Comparison) }
 
 FreeText { Word | Null }
 
 Group { "(" expression ")" }
 
-Comparison { FieldName (operator value | Between value And value) }
+Comparison {
+  FieldName (
+    operator value |
+    Between value And value |
+    RemovedPostfixOperator
+  )
+}
 
 FieldName { AttributeReference | Word }
 
@@ -31,12 +41,20 @@ AttributeReference { Word PathSegment+ TypeAnnotation? }
 PathSegment { "[" (QuotedString | Word) "]" }
 TypeAnnotation { TypeSeparator Word }
 
-operator { Operator | KeywordOperator }
+operator { Operator | KeywordOperator | RemovedOperator | RemovedKeywordOperator }
 
 KeywordOperator {
-  Contains | Regexp | Like | In | Is | IsNot { Is Not } |
+  Contains | Regexp | In | Is | IsNot { Is Not } |
   NotContains { Not Contains } | NotIn { Not In } |
-  NotLike { Not Like } | NotRegexp { Not Regexp }
+  NotRegexp { Not Regexp }
+}
+
+RemovedKeywordOperator {
+  Like | NotLike { Not Like }
+}
+
+RemovedPostfixOperator {
+  Exists | NotExists { Not Exists }
 }
 
 And { @specialize<Word, "AND"> | @specialize<Word, "and"> }
@@ -44,7 +62,8 @@ Or  { @specialize<Word, "OR">  | @specialize<Word, "or"> }
 
 Contains { @specialize<Word, "CONTAINS"> | @specialize<Word, "contains"> }
 Regexp   { @specialize<Word, "REGEXP">   | @specialize<Word, "regexp"> }
-Like     { @specialize<Word, "LIKE">     | @specialize<Word, "like"> }
+Like     { @extend<Word, "LIKE">         | @extend<Word, "like"> }
+Exists   { @extend<Word, "EXISTS">       | @extend<Word, "exists"> }
 Is       { @specialize<Word, "IS">       | @specialize<Word, "is"> }
 Between  { @specialize<Word, "BETWEEN">  | @specialize<Word, "between"> }
 In       { @specialize<Word, "IN">       | @specialize<Word, "in"> }
@@ -64,7 +83,8 @@ commaSep<content> { "" | content ("," content)* }
   Word { $[a-zA-Z0-9_./:\-+@#%&*?{}|\\]+ }
 
   TypeSeparator { "::" }
-  Operator { "=" | "!=" | "<>" | ">" | "<" | ">=" | "<=" }
+  RemovedOperator { "<>" }
+  Operator { "=" | "!=" | ">" | "<" | ">=" | "<=" }
 
   QuotedString {
     '"' (![\\\"] | "\\" _ | '""')* '"' |
@@ -73,7 +93,7 @@ commaSep<content> { "" | content ("," content)* }
 
   space { @whitespace+ }
 
-  @precedence { QuotedString, Operator, TypeSeparator, Word }
+  @precedence { QuotedString, RemovedOperator, Operator, TypeSeparator, Word }
 }
 
 @skip { space }

@@ -269,9 +269,7 @@ export function filterAndRankValues(
 export function valueNeedsQuotes(value: string): boolean {
   if (value.length === 0) return true
   if (
-    /^(?:and|or|not|in|is|null|like|contains|regexp|between|where|limit)$/i.test(
-      value
-    )
+    /^(?:and|or|not|in|is|null|contains|regexp|between|limit)$/i.test(value)
   ) {
     return true
   }

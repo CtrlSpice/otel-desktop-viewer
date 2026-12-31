@@ -78,7 +78,7 @@ test('a selected nested suggestion retains keys, indices, owner and type through
   await expect.poll(() => requests).toContainEqual(expected)
   requests.length = 0
   const range =
-    'WHERE log.attributes["nested"][0]["0"][""]::BIGINT BETWEEN 9007199254740993 AND 9007199254740995 LIMIT 7'
+    'log.attributes["nested"][0]["0"][""]::BIGINT BETWEEN 9007199254740993 AND 9007199254740995 LIMIT 7'
   await editor.fill(range)
   await page.keyboard.press('Escape')
   await editor.press('Enter')

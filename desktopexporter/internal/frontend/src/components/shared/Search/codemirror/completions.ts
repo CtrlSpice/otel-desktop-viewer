@@ -152,7 +152,7 @@ export function createQueryCompletionSource(
       if (
         before === '' ||
         before.endsWith('(') ||
-        /(?:^|[\s(])(?:AND|OR|WHERE)$/i.test(before)
+        /(?:^|[\s(])(?:AND|OR)$/i.test(before)
       ) {
         return fieldCompletions(
           context,
@@ -170,7 +170,7 @@ export function createQueryCompletionSource(
       const before = context.state
         .sliceDoc(0, context.pos)
         .replace(/[(\s]+$/, '')
-      if (before === '' || /(?:^|[\s(])(?:AND|OR|WHERE)$/i.test(before)) {
+      if (before === '' || /(?:^|[\s(])(?:AND|OR)$/i.test(before)) {
         return fieldCompletions(
           context,
           getFields(),

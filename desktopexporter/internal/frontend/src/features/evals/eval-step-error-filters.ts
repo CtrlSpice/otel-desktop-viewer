@@ -803,8 +803,7 @@ export function readEvalDrawerStepErrorFilters(
       }
     }
 
-    let predicate = request?.firstChild
-    if (predicate?.name === 'Where') predicate = predicate.nextSibling
+    const predicate = request?.firstChild
     if (predicate) {
       predicateText = text.slice(predicate.from, limit?.from).trim()
     }
