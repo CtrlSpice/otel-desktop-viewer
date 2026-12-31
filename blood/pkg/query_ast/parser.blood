@@ -270,6 +270,20 @@ priv fn starts_with_signed_digit(s: str) -> bool {
     false
 }
 
+/// True when `tokens[op_idx]` is a postfix operator that can follow a field named `where`
+/// (either directly or after `NOT`), excluding function-style `EXISTS(...)`.
+priv fn is_where_postfix_op_at(tokens: [Token], end_idx: u64, op_idx: u64) -> bool {
+    let word = tokens[op_idx].text
+    if eq_kw(word, "CONTAINS")
+        || eq_kw(word, "REGEXP")
+        || eq_kw(word, "IN")
+        || eq_kw(word, "LIKE")
+    {
+        return true
+    }
+    eq_kw(word, "EXISTS") && !(op_idx + 1u64 < end_idx && tokens[op_idx + 1u64].kind == .LParen)
+}
+
 /// True when `tokens[0..end_idx)` starts with a SQL-style leading `WHERE` before another
 /// condition, rather than a field literally named `where` (e.g. `where = "us-east"`).
 priv fn is_leading_where_clause(tokens: [Token], end_idx: u64) -> bool {
@@ -280,30 +294,33 @@ priv fn is_leading_where_clause(tokens: [Token], end_idx: u64) -> bool {
     match next.kind {
         .LBracket | .TypeSep | .OpEq | .OpNeq | .OpGt | .OpLt | .OpGte | .OpLte | .Invalid => false
         .Word => {
-            if eq_kw(next.text, "CONTAINS")
-                || eq_kw(next.text, "REGEXP")
-                || eq_kw(next.text, "IN")
+            if is_where_postfix_op_at(tokens, end_idx, 1u64)
                 || eq_kw(next.text, "IS")
                 || eq_kw(next.text, "BETWEEN")
-                || eq_kw(next.text, "LIKE")
-                || eq_kw(next.text, "EXISTS")
             {
                 return false
             }
-            if eq_kw(next.text, "NOT") && end_idx >= 3u64 && tokens[2u64].kind == .Word {
-                let third = tokens[2u64].text
-                if eq_kw(third, "CONTAINS")
-                    || eq_kw(third, "IN")
-                    || eq_kw(third, "REGEXP")
-                    || eq_kw(third, "LIKE")
-                    || eq_kw(third, "EXISTS")
-                {
-                    return false
-                }
+            if eq_kw(next.text, "NOT")
+                && end_idx >= 3u64
+                && tokens[2u64].kind == .Word
+                && is_where_postfix_op_at(tokens, end_idx, 2u64)
+            {
+                return false
             }
             true
         }
         _ => true
+    }
+}
+
+priv fn is_at_clause_start(tokens: [Token], idx: u64) -> bool {
+    idx == 0u64 || is_clause_boundary_at(tokens, idx - 1u64)
+}
+
+priv fn has_clause_start_field_before(tokens: [Token], op_idx: u64) -> bool {
+    match field_ref_start_ending_at(tokens, op_idx) {
+        .Some(f_start) => is_at_clause_start(tokens, f_start)
+        .None => false
     }
 }
 
@@ -328,7 +345,7 @@ priv fn has_structured_tokens(tokens: [Token], end_idx: u64, has_lex_diags: bool
                 return true
             }
             .QuotedString => {
-                if i == 0u64 || is_clause_boundary_at(slice, i - 1u64) {
+                if is_at_clause_start(slice, i) {
                     return true
                 }
             }
@@ -336,24 +353,14 @@ priv fn has_structured_tokens(tokens: [Token], end_idx: u64, has_lex_diags: bool
                 if is_structured_keyword(tok.text) {
                     return true
                 }
-                if eq_kw(tok.text, "EXISTS") {
-                    if i + 1u64 < len && slice[i + 1u64].kind == .LParen {
+                let next_is_lparen = i + 1u64 < len && slice[i + 1u64].kind == .LParen
+                if (eq_kw(tok.text, "EXISTS") || eq_kw(tok.text, "search")) && next_is_lparen {
+                    if is_at_clause_start(slice, i) {
                         return true
                     }
-                    if field_ref_start_ending_at(slice, i) is .Some(f_start) {
-                        if f_start == 0u64 || is_clause_boundary_at(slice, f_start - 1u64) {
-                            return true
-                        }
-                    }
-                }
-                if eq_kw(tok.text, "LIKE") {
-                    if field_ref_start_ending_at(slice, i) is .Some(f_start) {
-                        if f_start == 0u64 || is_clause_boundary_at(slice, f_start - 1u64) {
-                            return true
-                        }
-                    }
-                }
-                if eq_kw(tok.text, "search") && i + 1u64 < len && slice[i + 1u64].kind == .LParen {
+                } else if (eq_kw(tok.text, "EXISTS") || eq_kw(tok.text, "LIKE"))
+                    && has_clause_start_field_before(slice, i)
+                {
                     return true
                 }
             }
@@ -1028,7 +1035,7 @@ priv fn parse_tokens(
     }
 
     let expr_opt = p.parse_or(0u64)
-    if expr_opt.is_some() && p.pos < p.end_idx + p.virtual_rparens {
+    if expr_opt.is_some() && p.pos < p.end_idx + p.virtual_rparens && p.cur_kind() != .Invalid {
         let has_depth_or_lex = p.depth_exceeded
         if !has_depth_or_lex {
             for d in p.diags {

@@ -161,6 +161,9 @@ test "parser empty, free text, quoted text search, WHERE, and LIMIT behavior" {
         "error looks like timeout"
         "like"
         "search timeout"
+        "log search(timeout)"
+        "a b exists(x)"
+        "log exists(x)"
         "error \"timeout\" occurred"
     ] {
         let r = parse(free)
@@ -297,8 +300,24 @@ test "parser empty, free text, quoted text search, WHERE, and LIMIT behavior" {
 }
 
 test "parser emits targeted diagnostics for dropped legacy syntax" {
-    // 1. Dropped `<>` inequality operator.
-    for s in ["statusCode <> Ok", "a = 1 AND b <> 2", "(a <> 1)", "<>", "where <> 1"] {
+    // 1. Dropped `<>` inequality operator (quoted `<>` stays a valid text search).
+    let quoted_neq = parse("\"a<>b\"")
+    assert quoted_neq.is_ok()
+    assert quoted_neq.diagnostics.is_empty()
+    assert quoted_neq.expr is .Some(.TextSearch { text: "a<>b", .. })
+    assert assert_all_spans_ok("\"a<>b\"", quoted_neq)
+
+    for s in [
+        "statusCode <> Ok"
+        "a = 1 AND b <> 2"
+        "(a <> 1)"
+        "<>"
+        "where <> 1"
+        "c<>3"
+        "field = a<>b"
+        "a = 1 <> 2"
+        "statusCode = Error <>"
+    ] {
         let r = parse(s)
         assert !r.is_ok()
         assert r.diagnostics.len() == 1u64
@@ -307,18 +326,20 @@ test "parser emits targeted diagnostics for dropped legacy syntax" {
         assert assert_all_spans_ok(s, r)
     }
 
-    // 2. Dropped `EXISTS(field)`, postfix `field EXISTS`, and `field NOT EXISTS`.
+    // 2. Dropped `EXISTS(field)`, `NOT EXISTS(field)`, postfix `field EXISTS`, and `field NOT EXISTS`.
     for s in [
         "EXISTS(span.attributes[\"http.method\"])"
         "EXISTS(http.method)"
         "EXISTS (http.method)"
         "exists(body)"
         "(EXISTS(http.method))"
+        "NOT EXISTS(field)"
         "http.method EXISTS"
         "span.attributes[\"http.method\"] EXISTS"
         "a = 1 AND http.method EXISTS"
         "http.method NOT EXISTS"
         "where EXISTS"
+        "where NOT EXISTS"
     ] {
         let r = parse(s)
         assert !r.is_ok()
@@ -372,10 +393,31 @@ test "parser emits targeted diagnostics for dropped legacy syntax" {
     assert where_like.diagnostics[0u64].message == "Omit leading WHERE in search queries"
     assert where_like.diagnostics[1u64].message == "Use CONTAINS for substrings or REGEXP for patterns"
 
-    let where_exists = parse("WHERE http.method EXISTS")
-    assert where_exists.diagnostics.len() == 2u64
-    assert where_exists.diagnostics[0u64].message == "Omit leading WHERE in search queries"
-    assert where_exists.diagnostics[1u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+    for s in [
+        "WHERE http.method EXISTS"
+        "WHERE EXISTS(http.method)"
+        "WHERE NOT EXISTS(http.method)"
+    ] {
+        let r = parse(s)
+        assert !r.is_ok()
+        assert r.diagnostics.len() == 2u64
+        assert r.diagnostics[0u64].kind == .UnexpectedToken
+        assert r.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+        assert r.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+        assert r.diagnostics[1u64].kind == .UnexpectedToken
+        assert r.diagnostics[1u64].message == "Use IS NOT NULL or IS NULL to check whether a field is present"
+        assert assert_all_spans_ok(s, r)
+    }
+
+    let where_search = parse("WHERE search(\"x\")")
+    assert !where_search.is_ok()
+    assert where_search.diagnostics.len() == 2u64
+    assert where_search.diagnostics[0u64].kind == .UnexpectedToken
+    assert where_search.diagnostics[0u64].span == ByteSpan.new(0u64, 5u64)
+    assert where_search.diagnostics[0u64].message == "Omit leading WHERE in search queries"
+    assert where_search.diagnostics[1u64].kind == .UnexpectedToken
+    assert where_search.diagnostics[1u64].message == "Use a quoted string \"...\" directly instead of search(\"...\")"
+    assert assert_all_spans_ok("WHERE search(\"x\")", where_search)
 
     // 4b. Dropped `search("...")` wrapper.
     for s in [
@@ -1353,6 +1395,15 @@ test "zero-alloc @budget guards on pure scanning, classification, prefix matchin
     let (chain_toks, _) = tokenize(std.text.repeat("a BETWEEN 1 AND ", 512u64), QueryBudget.default())
     assert zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2047u64)
     assert !zero_alloc_is_clause_boundary_at(chain_toks.view_of(), 2043u64)
+
+    let (attr_chain_toks, attr_chain_diags) = tokenize(
+        std.text.repeat("span.attributes[\"k\"][0]::VARCHAR BETWEEN 1 AND ", 170u64)
+        QueryBudget.default()
+    )
+    assert attr_chain_diags.is_empty()
+    assert !zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 11u64)
+    assert zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 2039u64)
+    assert !zero_alloc_is_clause_boundary_at(attr_chain_toks.view_of(), 2027u64)
 
     let f_route = FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
     let f_method = FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
