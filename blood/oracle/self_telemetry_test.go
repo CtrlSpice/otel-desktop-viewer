@@ -440,8 +440,11 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			t.Fatalf("MCP parse error call failed: status=%d err=%v", st, err)
 		}
 
-		// Graceful shutdown flushes pending server spans and histograms.
+		// Graceful shutdown flushes pending server spans and histograms cleanly (exit 0).
 		cleanup()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 0 {
+			t.Fatalf("expected clean exit code 0 on SIGTERM shutdown, got %v", cmd.ProcessState)
+		}
 
 		// 6. Run a real retention pass with --self-telemetry-endpoint.
 		retCmd := exec.CommandContext(ctx, bloodBin,
@@ -560,7 +563,11 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 		}
 
 		if errRPCSpan == nil {
-			t.Fatalf("missing viewer.rpc no/such error span")
+			var names []string
+			for _, sp := range spans {
+				names = append(names, sp.Name)
+			}
+			t.Fatalf("missing viewer.rpc no/such error span (received %d spans: %v)", len(spans), names)
 		}
 		if errRPCSpan.StatusCode != ptrace.StatusCodeError || !strings.Contains(errRPCSpan.ExceptionMsg, "Method not found") {
 			t.Errorf("expected Error status + exception event on no/such span, got status=%v exc=%q",

@@ -483,7 +483,7 @@ priv fn supervise_unified_receiver(
     }
 }
 
-priv fn run_serve(args: [str]) -> u8 needs {
+priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
     std.sys.Dns
@@ -590,15 +590,6 @@ priv fn run_serve(args: [str]) -> u8 needs {
         }
     }
 
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
-        e => {
-            std.sys.Net.close_quiet(move listener)
-            session.Coordinator.close(move coord)
-            std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
-            return 1u8
-        }
-    }
-
     let st_mode = self_telemetry.classify_mode(opts.self_telemetry_endpoint, host_str, [bound_port])
     if st_mode.is_active() {
         std.sys.Stdio.eprintln(
@@ -632,7 +623,6 @@ priv fn run_serve(args: [str]) -> u8 needs {
         }
     }
 
-    let _sig_closed = try { std.sys.Signals.close(move signals)? }
     std.sys.Net.close_quiet(move listener)
     session.Coordinator.close(move coord)
 
@@ -657,65 +647,72 @@ priv fn is_read_or_session_subcommand(s: str) -> bool {
         || s == "retention"
 }
 
-priv fn run_cli() -> u8 needs {
+priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
     std.sys.Dns
-    std.sys.Env
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
     std.sys.Clock
-    std.sys.Signals
     std.sys.Stdio
     std.sys.Random
     std.sys.TlsRoots
-    std.tasks.Tasks
 } {
-    let args = std.os.args()
-    if args.is_empty() {
-        return run_serve(args.view_of())
-    }
     let first = args[0u64]
-    if first == "serve" {
-        let rest: Vec<str> = []
-        for i in 1u64..args.len() { rest.push(args[i].clone()) }
-        return run_serve(rest.view_of())
-    }
+    let rest: Vec<str> = []
+    for i in 1u64..args.len { rest.push(args[i].clone()) }
     if first == "mcp" {
-        let rest: Vec<str> = []
-        for i in 1u64..args.len() { rest.push(args[i].clone()) }
         return run_mcp_stdio_subcommand(rest.view_of())
     }
-    if is_read_or_session_subcommand(first) {
-        let rest: Vec<str> = []
-        for i in 1u64..args.len() { rest.push(args[i].clone()) }
-        let (code, out, err) = run_subcommand_capture(first, rest.view_of())
-        if !out.is_empty() {
-            std.sys.Stdio.write_out("${out}\n") catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
-                    return 1u8
-                }
+    let (code, out, err) = run_subcommand_capture(first, rest.view_of())
+    if !out.is_empty() {
+        std.sys.Stdio.write_out("${out}\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+                return 1u8
             }
         }
-        if !err.is_empty() {
-            std.sys.Stdio.eprintln(err)
-        }
-        return code
     }
-    // Preserve default flag-first behavior for `blood/oracle/` compatibility!
-    run_serve(args.view_of())
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln(err)
+    }
+    code
 }
 
 /// Entrypoint for the Collector-free OTLP/HTTP + MCP server & CLI binary.
 pub fn main() -> u8 {
     provide {
         std.sys.Host
-        std.tasks.Tasks = std.tasks.PoolTasks
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {
-        run_cli()
+        let args = std.os.args()
+        let is_serve = args.is_empty()
+            || args[0u64] == "serve"
+            || (args[0u64] != "mcp" && !is_read_or_session_subcommand(args[0u64]))
+        if is_serve {
+            // Open the signal watcher on the sole main thread BEFORE PoolTasks or DuckDB
+            // spawns worker threads so Linux signalfd inherits SIGINT/SIGTERM masked everywhere.
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
+                    return 1u8
+                }
+            }
+            let serve_args: Vec<str> = if !args.is_empty() && args[0u64] == "serve" {
+                let rest: Vec<str> = []
+                for i in 1u64..args.len() { rest.push(args[i].clone()) }
+                move rest
+            } else {
+                move args
+            }
+            let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                run_serve(serve_args.view_of(), signals)
+            }
+            let _sig_closed = try { std.sys.Signals.close(move signals)? }
+            return code
+        }
+        run_cli_subcommand(args.view_of())
     }
 }
