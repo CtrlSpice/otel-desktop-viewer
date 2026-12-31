@@ -1,0 +1,175 @@
+namespace self_telemetry
+
+// Canonical OpenTelemetry resource, scope, span, and metric names shared with
+// Go's `desktopexporter/internal/telemetry/telemetry.go` so Blood self-telemetry
+// renders identically in otel-desktop-viewer and external OTLP collectors.
+
+pub const SCOPE_NAME: str = "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter"
+pub const SERVICE_NAME: str = "otel-desktop-viewer"
+pub const SDK_LANGUAGE: str = "blood"
+
+pub const SPAN_INGEST: str = "desktopexporter.ingest"
+pub const SPAN_RPC_FALLBACK: str = "desktopexporter.rpc"
+pub const SPAN_RPC_PREFIX: str = "viewer.rpc "
+pub const SPAN_RPC_ENCODE: str = "desktopexporter.rpc.encode"
+pub const SPAN_RETENTION: str = "desktopexporter.retention"
+
+pub const METRIC_INGEST_DURATION: str = "desktopexporter.ingest.duration"
+pub const METRIC_RPC_DURATION: str = "desktopexporter.rpc.duration"
+pub const METRIC_RPC_RESPONSE_BYTES: str = "desktopexporter.rpc.response_bytes"
+pub const METRIC_RETENTION_DURATION: str = "desktopexporter.retention.duration"
+
+pub const DESC_INGEST_DURATION: str = "Time spent writing one OTLP batch to the store."
+pub const DESC_RPC_DURATION: str = "Time spent serving one JSON-RPC method call."
+pub const DESC_RPC_RESPONSE_BYTES: str = "Encoded size of one JSON-RPC response body."
+pub const DESC_RETENTION_DURATION: str = "Time spent in one retention enforcement pass."
+
+pub const UNIT_MS: str = "ms"
+pub const UNIT_BYTES: str = "By"
+
+pub const DEFAULT_MAX_SPANS: u64 = 1_024u64
+pub const DEFAULT_MAX_HISTOGRAM_SERIES: u64 = 256u64
+
+/// Closed three-mode state for self-telemetry (no parallel enabled/self booleans).
+///
+/// - `Disabled`: default when `--self-telemetry-endpoint` is empty; zero allocations
+///   and zero network traffic.
+/// - `Enabled`: full instrumentation for ingest, RPC/MCP, and retention.
+/// - `SelfExport`: selected when the export endpoint targets this process's own
+///   OTLP listener; suppresses `desktopexporter.ingest` spans and histograms so
+///   exporting self-telemetry back into our own DuckDB converges in one hop.
+@derive(Copy, Eq, Hash, Show)
+pub enum TelemetryMode {
+    Disabled
+    Enabled
+    SelfExport
+}
+
+pub fn TelemetryMode.is_active(mode: TelemetryMode) -> bool {
+    match mode {
+        .Disabled => false
+        .Enabled | .SelfExport => true
+    }
+}
+
+pub fn TelemetryMode.instruments_ingest(mode: TelemetryMode) -> bool {
+    match mode {
+        .Enabled => true
+        .Disabled | .SelfExport => false
+    }
+}
+
+pub fn TelemetryMode.label(mode: TelemetryMode) -> view str {
+    match mode {
+        .Disabled => "disabled"
+        .Enabled => "enabled"
+        .SelfExport => "self"
+    }
+}
+
+/// Signal discriminator recorded on `desktopexporter.ingest` spans and histograms.
+@derive(Copy, Eq, Hash, Show)
+pub enum IngestSignal {
+    Traces
+    Metrics
+    Logs
+}
+
+pub fn IngestSignal.as_str(signal: IngestSignal) -> view str {
+    match signal {
+        .Traces => "traces"
+        .Metrics => "metrics"
+        .Logs => "logs"
+    }
+}
+
+/// OpenTelemetry `Span.SpanKind` values emitted by self-telemetry.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpanKind {
+    Internal
+    Server
+}
+
+pub fn SpanKind.otlp_value(kind: SpanKind) -> i32 {
+    match kind {
+        .Internal => 1i32
+        .Server => 2i32
+    }
+}
+
+/// Closed attribute value sum type covering every self-telemetry attribute.
+@derive(Eq, Show)
+pub enum AttrValue {
+    String { value: str }
+    Int { value: i64 }
+}
+
+@derive(Eq, Show)
+pub struct KeyValue {
+    pub key: str
+    pub value: AttrValue
+}
+
+pub fn KeyValue.string(key: str, value: str) -> KeyValue {
+    KeyValue { key: key.clone(), value: .String { value: value.clone() } }
+}
+
+pub fn KeyValue.int(key: str, value: i64) -> KeyValue {
+    KeyValue { key: key.clone(), value: .Int { value } }
+}
+
+@derive(Eq, Show)
+pub struct SpanEvent {
+    pub time_unix_nano: ids.TimestampNs
+    pub name: str
+    pub attributes: Vec<KeyValue>
+}
+
+/// Completed self-telemetry span ready for inspection or OTLP protobuf encoding.
+@derive(Eq, Show)
+pub struct RecordedSpan {
+    pub trace_id: ids.TraceId
+    pub span_id: ids.SpanId
+    pub parent_span_id: Option<ids.SpanId>
+    pub name: str
+    pub kind: SpanKind
+    pub start_time_unix_nano: ids.TimestampNs
+    pub end_time_unix_nano: ids.TimestampNs
+    pub attributes: Vec<KeyValue>
+    pub events: Vec<SpanEvent>
+    pub status: signals.SpanStatus
+}
+
+/// Canonical histogram instruments emitted by self-telemetry.
+@derive(Copy, Eq, Hash, Show)
+pub enum HistogramInstrument {
+    IngestDuration
+    RpcDuration
+    RpcResponseBytes
+    RetentionDuration
+}
+
+pub fn HistogramInstrument.name(inst: HistogramInstrument) -> str {
+    match inst {
+        .IngestDuration => METRIC_INGEST_DURATION
+        .RpcDuration => METRIC_RPC_DURATION
+        .RpcResponseBytes => METRIC_RPC_RESPONSE_BYTES
+        .RetentionDuration => METRIC_RETENTION_DURATION
+    }
+}
+
+pub fn HistogramInstrument.description(inst: HistogramInstrument) -> str {
+    match inst {
+        .IngestDuration => DESC_INGEST_DURATION
+        .RpcDuration => DESC_RPC_DURATION
+        .RpcResponseBytes => DESC_RPC_RESPONSE_BYTES
+        .RetentionDuration => DESC_RETENTION_DURATION
+    }
+}
+
+pub fn HistogramInstrument.unit(inst: HistogramInstrument) -> str {
+    match inst {
+        .IngestDuration | .RpcDuration | .RetentionDuration => UNIT_MS
+        .RpcResponseBytes => UNIT_BYTES
+    }
+}

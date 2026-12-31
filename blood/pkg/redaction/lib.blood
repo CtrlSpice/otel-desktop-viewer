@@ -965,6 +965,18 @@ pub fn TraceBatchBuilder.build(move b: TraceBatchBuilder) -> UnredactedTraces {
     UnredactedTraces { resource_spans: move b.resource_spans }
 }
 
+/// Returns the number of spans in this batch without exposing any unredacted content.
+pub fn UnredactedTraces.item_count(batch: UnredactedTraces) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_spans.len() {
+        let ss_len = batch.resource_spans[ri].scope_spans.len()
+        for si in 0u64..ss_len {
+            total += batch.resource_spans[ri].scope_spans[si].spans.len()
+        }
+    }
+    total
+}
+
 // --- Log builders ---
 
 pub struct RawLogRecordBuilder {
@@ -1143,6 +1155,18 @@ pub fn LogBatchBuilder.try_push_resource_logs(
 
 pub fn LogBatchBuilder.build(move b: LogBatchBuilder) -> UnredactedLogs {
     UnredactedLogs { resource_logs: move b.resource_logs }
+}
+
+/// Returns the number of log records in this batch without exposing any unredacted content.
+pub fn UnredactedLogs.item_count(batch: UnredactedLogs) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_logs.len() {
+        let sl_len = batch.resource_logs[ri].scope_logs.len()
+        for si in 0u64..sl_len {
+            total += batch.resource_logs[ri].scope_logs[si].log_records.len()
+        }
+    }
+    total
 }
 
 // --- Metric builders ---
@@ -1737,6 +1761,27 @@ pub fn MetricBatchBuilder.try_push_resource_metrics(
 
 pub fn MetricBatchBuilder.build(move b: MetricBatchBuilder) -> UnredactedMetrics {
     UnredactedMetrics { resource_metrics: move b.resource_metrics }
+}
+
+/// Returns the number of metric data points in this batch without exposing any unredacted content.
+pub fn UnredactedMetrics.item_count(batch: UnredactedMetrics) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_metrics.len() {
+        let sm_len = batch.resource_metrics[ri].scope_metrics.len()
+        for si in 0u64..sm_len {
+            let m_len = batch.resource_metrics[ri].scope_metrics[si].metrics.len()
+            for mi in 0u64..m_len {
+                match batch.resource_metrics[ri].scope_metrics[si].metrics[mi].data {
+                    .Gauge { data_points } => total += data_points.len()
+                    .Sum { data_points, .. } => total += data_points.len()
+                    .Histogram { data_points, .. } => total += data_points.len()
+                    .ExponentialHistogram { data_points, .. } => total += data_points.len()
+                    .Summary { data_points } => total += data_points.len()
+                }
+            }
+        }
+    }
+    total
 }
 
 // --- Unforgeable sealed redacted types (priv fields only, zero public constructors) ---

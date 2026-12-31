@@ -25,6 +25,9 @@ copy_pkg "pkg/ids"
 if [ -d "$ROOT/pkg/signals" ]; then
   copy_pkg "pkg/signals"
 fi
+if [ -d "$ROOT/pkg/self_telemetry" ]; then
+  copy_pkg "pkg/self_telemetry"
+fi
 if [ -d "$ROOT/pkg/metrics_math" ]; then
   copy_pkg "pkg/metrics_math"
 fi
@@ -332,6 +335,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b4.sh"
+fi
+
+# Self-telemetry compile-fail proofs for ValidatedEndpoint, SpanToken, TelemetryRecorder, and SelfTelemetry wiring.
+if [ -f "$ROOT/scripts/compile_fail_self_telemetry.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_self_telemetry.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

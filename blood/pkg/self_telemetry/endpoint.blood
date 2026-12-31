@@ -1,0 +1,472 @@
+namespace self_telemetry
+
+// Pure `--self-telemetry-endpoint` validator, normalizer, and self-loop classifier.
+// Matches `internal/settings/settings.go` (`validateEndpoint` & `NormalizeEndpoint`)
+// so CLI validation in Blood and Go accept and reject the exact same endpoints.
+
+/// Transport scheme accepted for OTLP/HTTP self-telemetry export.
+@derive(Copy, Eq, Hash, Show)
+pub enum EndpointScheme {
+    Http
+    Https
+}
+
+pub fn EndpointScheme.as_str(s: EndpointScheme) -> view str {
+    match s {
+        .Http => "http"
+        .Https => "https"
+    }
+}
+
+pub fn EndpointScheme.default_port(s: EndpointScheme) -> u16 {
+    match s {
+        .Http => 80u16
+        .Https => 443u16
+    }
+}
+
+/// Typed validation error returned when `--self-telemetry-endpoint` is malformed.
+@derive(Copy, Eq, Hash, Show)
+pub enum EndpointError {
+    Empty
+    WhitespaceOrControl
+    FragmentOrPercent
+    UnsupportedScheme
+    CredentialsOrQuery
+    HasPath
+    MissingPort
+    InvalidPort
+    InvalidBracketedHost
+    InvalidHost
+}
+
+/// Sealed, normalized OTLP/HTTP self-telemetry endpoint.
+///
+/// All fields are `priv` so callers cannot construct an unvalidated endpoint
+/// containing paths, credentials, whitespace, percent-encoding, or out-of-range ports.
+@derive(Eq, Hash, Show)
+pub struct ValidatedEndpoint {
+    priv scheme: EndpointScheme
+    priv host: str
+    priv port: u16
+    priv has_explicit_port: bool
+    priv is_ipv6: bool
+    priv base_url: str
+    priv display: str
+}
+
+pub fn ValidatedEndpoint.scheme(ep: ValidatedEndpoint) -> EndpointScheme { ep.scheme }
+pub fn ValidatedEndpoint.host(ep: ValidatedEndpoint) -> view str { ep.host }
+pub fn ValidatedEndpoint.port(ep: ValidatedEndpoint) -> u16 { ep.port }
+pub fn ValidatedEndpoint.has_explicit_port(ep: ValidatedEndpoint) -> bool { ep.has_explicit_port }
+pub fn ValidatedEndpoint.is_ipv6(ep: ValidatedEndpoint) -> bool { ep.is_ipv6 }
+pub fn ValidatedEndpoint.base_url(ep: ValidatedEndpoint) -> view str { ep.base_url }
+pub fn ValidatedEndpoint.display(ep: ValidatedEndpoint) -> view str { ep.display }
+
+pub fn ValidatedEndpoint.traces_url(ep: ValidatedEndpoint) -> str {
+    "${ep.base_url}/v1/traces"
+}
+
+pub fn ValidatedEndpoint.metrics_url(ep: ValidatedEndpoint) -> str {
+    "${ep.base_url}/v1/metrics"
+}
+
+/// Zero-alloc strict ASCII decimal port parser accepting `1..=65535` with digits only.
+pub fn parse_strict_port_bytes(bs: [u8]) -> Option<u16> {
+    if bs.len == 0u64 || bs.len > 5u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len {
+        let c = bs[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    if acc < 1u64 || acc > 65_535u64 {
+        return .None
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn is_unicode_ws_or_ctrl(cp: u32) -> bool {
+    if cp <= 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32) {
+        return true
+    }
+    cp == 0x00a0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202fu32
+        || cp == 0x205fu32
+        || cp == 0x3000u32
+}
+
+priv fn trim_ascii_ws(s: view str) -> view str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && is_ascii_ws(bs[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+priv fn find_scheme_sep(bs: [u8]) -> Option<u64> {
+    if bs.len < 3u64 {
+        return .None
+    }
+    for i in 0u64..(bs.len - 2u64) {
+        if bs[i] == ':' && bs[i + 1u64] == '/' && bs[i + 2u64] == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_invalid_host_byte(b: u8) -> bool {
+    b <= 0x20u8
+        || b == 0x7fu8
+        || b == '?'
+        || b == '%'
+        || b == '/'
+        || b == ':'
+        || b == '['
+        || b == ']'
+        || b == '@'
+        || b == '#'
+        || b == '\\'
+        || b == '<'
+        || b == '>'
+        || b == '"'
+        || b == '{'
+        || b == '}'
+        || b == '|'
+        || b == '^'
+        || b == '`'
+}
+
+priv fn validate_unbracketed_host_bytes(bs: [u8]) fails { EndpointError } {
+    if bs.len == 0u64 {
+        fail .InvalidHost
+    }
+    for i in 0u64..bs.len {
+        if is_invalid_host_byte(bs[i]) {
+            fail .InvalidHost
+        }
+    }
+}
+
+priv fn parse_authority_parts(
+    authority: [u8]
+    require_port: bool
+    default_port: u16
+) -> ([u8], u16, bool, bool) fails { EndpointError } {
+    if authority.len == 0u64 {
+        fail .InvalidHost
+    }
+    // Reject credentials, query, fragment, backslash, and path characters up front.
+    for i in 0u64..authority.len {
+        let b = authority[i]
+        if b == '@' || b == '?' {
+            fail .CredentialsOrQuery
+        }
+        if b == '/' {
+            fail .HasPath
+        }
+        if b == '\\' {
+            fail .InvalidHost
+        }
+    }
+
+    if authority[0u64] == '[' {
+        let close: Option<u64> = .None
+        for i in 1u64..authority.len {
+            if authority[i] == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(close_idx) = close else {
+            fail .InvalidBracketedHost
+        }
+        let inner: [u8] = authority[1u64..close_idx]
+        if inner.len == 0u64 {
+            fail .InvalidBracketedHost
+        }
+        // Only bare IPv6 literals are allowed inside brackets (rejects `[localhost]` and `[127.0.0.1]`).
+        let _ip6 = std.sys.Ipv6Addr.parse_bytes(inner) catch {
+            std.Malformed { .. } => fail .InvalidBracketedHost
+        }
+        let rest_start = close_idx + 1u64
+        if rest_start == authority.len {
+            if require_port {
+                fail .MissingPort
+            }
+            return (inner, default_port, false, true)
+        }
+        if authority[rest_start] != ':' {
+            fail .InvalidBracketedHost
+        }
+        let port_bytes = authority[(rest_start + 1u64)..authority.len]
+        let .Some(port) = parse_strict_port_bytes(port_bytes) else {
+            fail .InvalidPort
+        }
+        return (inner, port, true, true)
+    }
+
+    // Unbracketed host[:port] must not contain stray brackets or multiple colons.
+    let colon: Option<u64> = .None
+    for i in 0u64..authority.len {
+        let b = authority[i]
+        if b == '[' || b == ']' {
+            fail .InvalidHost
+        }
+        if b == ':' {
+            if colon.is_some() {
+                fail .InvalidHost
+            }
+            colon = .Some(i)
+        }
+    }
+
+    match colon {
+        .Some(colon_idx) => {
+            let host_bytes = authority[0u64..colon_idx]
+            let port_bytes = authority[(colon_idx + 1u64)..authority.len]
+            validate_unbracketed_host_bytes(host_bytes)?
+            let .Some(port) = parse_strict_port_bytes(port_bytes) else {
+                fail .InvalidPort
+            }
+            (host_bytes, port, true, false)
+        }
+        .None => {
+            if require_port {
+                fail .MissingPort
+            }
+            validate_unbracketed_host_bytes(authority)?
+            (authority, default_port, false, false)
+        }
+    }
+}
+
+priv fn format_authority(host: view str, port: u16, has_explicit_port: bool, is_ipv6: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if is_ipv6 {
+        out.push_byte('[')
+        out.push_str(host)
+        out.push_byte(']')
+    } else {
+        out.push_str(host)
+    }
+    if has_explicit_port {
+        out.push_byte(':')
+        out.push_u64(port.to_u64())
+    }
+    out.into_str_lossy()
+}
+
+/// Validates and normalizes a non-empty `--self-telemetry-endpoint` value.
+///
+/// Accepts `http://host[:port][/]`, `https://host[:port][/]`, or bare `host:port`
+/// (including bracketed IPv6 `[::1]:4318`), matching `internal/settings/settings.go`.
+pub fn ValidatedEndpoint.parse(raw: view str) -> ValidatedEndpoint fails { EndpointError } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        fail .Empty
+    }
+    for cp in std.text.chars(trimmed) {
+        if is_unicode_ws_or_ctrl(cp) {
+            fail .WhitespaceOrControl
+        }
+    }
+    let bs: [u8] = trimmed
+    for i in 0u64..bs.len {
+        if bs[i] == '#' || bs[i] == '%' {
+            fail .FragmentOrPercent
+        }
+    }
+
+    match find_scheme_sep(bs) {
+        .Some(sep_idx) => {
+            let scheme_bytes = bs[0u64..sep_idx]
+            let scheme: EndpointScheme = if std.bytes.eq_ignore_ascii_case(scheme_bytes, 0u64, scheme_bytes.len, "http") {
+                .Http
+            } else if std.bytes.eq_ignore_ascii_case(scheme_bytes, 0u64, scheme_bytes.len, "https") {
+                .Https
+            } else {
+                fail .UnsupportedScheme
+            }
+
+            let rest = bs[(sep_idx + 3u64)..bs.len]
+            if rest.len == 0u64 {
+                fail .InvalidHost
+            }
+
+            // Strip a single trailing root slash (`http://localhost:4318/`),
+            // while rejecting `//` or any non-root path (`/v1/traces`).
+            let slash_count: u64 = 0u64
+            let has_query: bool = false
+            for i in 0u64..rest.len {
+                if rest[i] == '/' {
+                    slash_count += 1u64
+                } else if rest[i] == '?' {
+                    has_query = true
+                }
+            }
+            if has_query {
+                fail .CredentialsOrQuery
+            }
+            let authority = if slash_count == 1u64 && rest[rest.len - 1u64] == '/' {
+                rest[0u64..(rest.len - 1u64)]
+            } else if slash_count > 0u64 {
+                fail .HasPath
+            } else {
+                rest
+            }
+
+            let (host_bytes, port, has_explicit_port, is_ipv6) = parse_authority_parts(
+                authority
+                false
+                scheme.default_port()
+            )?
+            let host = std.bytes.to_str(host_bytes) catch {
+                std.Malformed { .. } => fail .InvalidHost
+            }
+            let auth = format_authority(host, port, has_explicit_port, is_ipv6)
+            let base = "${scheme.as_str()}://${auth}"
+            ValidatedEndpoint {
+                scheme: scheme
+                host: move host
+                port: port
+                has_explicit_port: has_explicit_port
+                is_ipv6: is_ipv6
+                base_url: base.clone()
+                display: move base
+            }
+        }
+        .None => {
+            let (host_bytes, port, has_explicit_port, is_ipv6) = parse_authority_parts(
+                bs
+                true
+                EndpointScheme.Http.default_port()
+            )?
+            let host = std.bytes.to_str(host_bytes) catch {
+                std.Malformed { .. } => fail .InvalidHost
+            }
+            let auth = format_authority(host, port, has_explicit_port, is_ipv6)
+            let base = "http://${auth}"
+            ValidatedEndpoint {
+                scheme: .Http
+                host: move host
+                port: port
+                has_explicit_port: has_explicit_port
+                is_ipv6: is_ipv6
+                base_url: move base
+                display: move auth
+            }
+        }
+    }
+}
+
+/// Parses an optional `--self-telemetry-endpoint` value: empty/whitespace returns `.None`.
+pub fn parse_optional_endpoint(raw: view str) -> Option<ValidatedEndpoint> fails { EndpointError } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(ValidatedEndpoint.parse(trimmed)?)
+}
+
+/// Zero-alloc check for whether `host` refers to the local host (loopback or wildcard bind).
+pub fn is_loopback_or_wildcard_host(host: view str) -> bool {
+    let bs: [u8] = host
+    if bs.len == 0u64 {
+        return false
+    }
+    if std.bytes.eq_ignore_ascii_case(bs, 0u64, bs.len, "localhost") {
+        return true
+    }
+    match try { std.sys.Ipv4Addr.parse_bytes(bs)? } {
+        .Ok(ip4) => {
+            let octs = ip4.octets()
+            return octs[0u64] == 127u8
+                || (octs[0u64] == 0u8 && octs[1u64] == 0u8 && octs[2u64] == 0u8 && octs[3u64] == 0u8)
+        }
+        .Err(_) => {}
+    }
+    match try { std.sys.Ipv6Addr.parse_bytes(bs)? } {
+        .Ok(ip6) => {
+            let octs = ip6.octets()
+            if ip6 == std.sys.Ipv6Addr.LOCALHOST || ip6 == std.sys.Ipv6Addr.UNSPECIFIED {
+                return true
+            }
+            // IPv4-mapped IPv6 `::ffff:127.x.y.z` or `::ffff:0.0.0.0`
+            let is_v4_mapped = octs[0u64] == 0u8 && octs[1u64] == 0u8 && octs[2u64] == 0u8
+                && octs[3u64] == 0u8 && octs[4u64] == 0u8 && octs[5u64] == 0u8
+                && octs[6u64] == 0u8 && octs[7u64] == 0u8 && octs[8u64] == 0u8
+                && octs[9u64] == 0u8 && octs[10u64] == 0xffu8 && octs[11u64] == 0xffu8
+            if is_v4_mapped {
+                return octs[12u64] == 127u8
+                    || (octs[12u64] == 0u8 && octs[13u64] == 0u8 && octs[14u64] == 0u8 && octs[15u64] == 0u8)
+            }
+            return false
+        }
+        .Err(_) => {}
+    }
+    false
+}
+
+priv fn hosts_refer_to_same_target(ep_host: view str, bind_host: view str) -> bool {
+    let eb: [u8] = ep_host
+    let bb: [u8] = bind_host
+    if eb.len == bb.len && std.bytes.eq_ignore_ascii_case(eb, 0u64, eb.len, bind_host) {
+        return true
+    }
+    if is_loopback_or_wildcard_host(ep_host) {
+        if bb.len == 0u64 || is_loopback_or_wildcard_host(bind_host) {
+            return true
+        }
+    }
+    match (try { std.sys.Ipv4Addr.parse_bytes(eb)? }, try { std.sys.Ipv4Addr.parse_bytes(bb)? }) {
+        (.Ok(a), .Ok(b)) => return a == b
+        _ => {}
+    }
+    match (try { std.sys.Ipv6Addr.parse_bytes(eb)? }, try { std.sys.Ipv6Addr.parse_bytes(bb)? }) {
+        (.Ok(a), .Ok(b)) => return a == b
+        _ => {}
+    }
+    false
+}
+
+/// Pure classifier selecting `Disabled`, `Enabled`, or `SelfExport`.
+///
+/// When the export endpoint targets any active local listener port on loopback or the
+/// process's own bind host, returns `SelfExport` so `desktopexporter.ingest` spans and
+/// histograms are suppressed and self-export never enters a measurement feedback loop.
+pub fn classify_mode(
+    endpoint: Option<ValidatedEndpoint>
+    own_bind_host: view str
+    own_ports: [u16]
+) -> TelemetryMode {
+    let .Some(ep) = endpoint else {
+        return .Disabled
+    }
+    let target_port = ep.port()
+    for i in 0u64..own_ports.len {
+        let p = own_ports[i]
+        if p != 0u16 && p == target_port && hosts_refer_to_same_target(ep.host(), own_bind_host) {
+            return .SelfExport
+        }
+    }
+    .Enabled
+}

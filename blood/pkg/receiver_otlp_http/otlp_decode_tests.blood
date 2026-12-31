@@ -1061,3 +1061,104 @@ test "IngestBudget blocks protobuf 2-byte empty span bomb, packed bucket bombs, 
         .Ok(_) => assert false
     }
 }
+
+test "self_telemetry OTLP protobuf batches round-trip through receiver_otlp_http decoders" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.millis(0i64))
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+
+        let mem = self_telemetry.MemoryHandle.new(.Enabled)
+        let mem_ref = mem.share()
+        defer self_telemetry.MemoryHandle.release(move mem)
+        defer self_telemetry.MemoryHandle.release(move mem_ref)
+
+        let .Some(parent_ctx) = self_telemetry.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") else {
+            assert false
+            return
+        }
+
+        provide { self_telemetry.SelfTelemetry.Memory(mem_ref) } {
+            let t1 = self_telemetry.SelfTelemetry.begin_ingest(.Traces, 5i64)
+            std.sys.Clock.Test.advance(std.time.millis(12i64))
+            self_telemetry.SelfTelemetry.end_ingest(t1, .None)
+
+            let r1 = self_telemetry.SelfTelemetry.begin_rpc(.Some(parent_ctx))
+            let enc = self_telemetry.SelfTelemetry.begin_rpc_encode(r1)
+            std.sys.Clock.Test.advance(std.time.millis(1i64))
+            self_telemetry.SelfTelemetry.end_rpc_encode(enc, .None)
+            self_telemetry.SelfTelemetry.end_rpc(r1, "tools/call", 2048i64, .Some("bad sql"))
+
+            let ret = self_telemetry.SelfTelemetry.begin_retention()
+            std.sys.Clock.Test.advance(std.time.millis(8i64))
+            self_telemetry.SelfTelemetry.end_retention(ret, 4096i64, 1024i64, .None)
+        }
+
+        let snap = mem.snapshot()
+        let trace_pb = self_telemetry.encode_export_trace_request(snap.spans.view_of())
+        let metric_pb = self_telemetry.encode_export_metrics_request(snap.histograms.view_of())
+
+        let policy = redaction.Policy.default()?
+
+        // Round-trip traces through receiver_otlp_http's OTLP protobuf decoder + redactor.
+        let DecodedTraces { batch: raw_traces, rejected: tr_rej } = decode_traces_proto(trace_pb.view_of())?
+        assert tr_rej == 0u64
+        assert raw_traces.item_count() == 4u64
+        let red_traces = policy.redact_traces(move raw_traces)
+        assert red_traces.resource_spans_len() == 1u64
+        let .Some(rs) = red_traces.resource_spans_at(0u64) else {
+            assert false
+            return
+        }
+        assert rs.scope_spans_len() == 1u64
+        let .Some(ss) = rs.scope_spans_at(0u64) else {
+            assert false
+            return
+        }
+        assert ss.scope().name() == self_telemetry.SCOPE_NAME
+        assert ss.spans_len() == 4u64
+
+        let .Some(sp_ing) = ss.span_at(0u64) else { assert false; return }
+        assert sp_ing.name() == self_telemetry.SPAN_INGEST
+        assert sp_ing.status_code() == 0i32
+        assert sp_ing.events_len() == 0u64
+
+        let .Some(sp_enc) = ss.span_at(1u64) else { assert false; return }
+        let .Some(sp_rpc) = ss.span_at(2u64) else { assert false; return }
+        assert sp_rpc.name() == "viewer.rpc tools/call"
+        assert sp_rpc.kind() == 2i32
+        assert sp_rpc.trace_id() == .Some(parent_ctx.trace_id)
+        assert sp_rpc.parent_span_id() == .Some(parent_ctx.parent_span_id)
+        assert sp_rpc.status_code() == 2i32
+        assert sp_rpc.status_message() == "bad sql"
+        assert sp_rpc.events_len() == 1u64
+        assert sp_enc.name() == self_telemetry.SPAN_RPC_ENCODE
+        assert sp_enc.parent_span_id() == sp_rpc.span_id()
+
+        let .Some(sp_ret) = ss.span_at(3u64) else { assert false; return }
+        assert sp_ret.name() == self_telemetry.SPAN_RETENTION
+        assert sp_ret.status_code() == 0i32
+
+        // Round-trip metrics through receiver_otlp_http's OTLP protobuf decoder + redactor.
+        let DecodedMetrics { batch: raw_metrics, rejected: mr_rej } = decode_metrics_proto(metric_pb.view_of())?
+        assert mr_rej == 0u64
+        assert raw_metrics.item_count() == 4u64
+        let red_metrics = policy.redact_metrics(move raw_metrics)
+        assert red_metrics.resource_metrics_len() == 1u64
+        let .Some(rm) = red_metrics.resource_metrics_at(0u64) else { assert false; return }
+        let .Some(sm) = rm.scope_metrics_at(0u64) else { assert false; return }
+        assert sm.scope().name() == self_telemetry.SCOPE_NAME
+        assert sm.metrics_len() == 4u64
+        let .Some(m0) = sm.metric_at(0u64) else { assert false; return }
+        let .Some(m1) = sm.metric_at(1u64) else { assert false; return }
+        let .Some(m2) = sm.metric_at(2u64) else { assert false; return }
+        let .Some(m3) = sm.metric_at(3u64) else { assert false; return }
+        assert m0.name() == self_telemetry.METRIC_INGEST_DURATION && m0.unit() == "ms"
+        assert m1.name() == self_telemetry.METRIC_RPC_DURATION && m1.unit() == "ms"
+        assert m2.name() == self_telemetry.METRIC_RPC_RESPONSE_BYTES && m2.unit() == "By"
+        assert m3.name() == self_telemetry.METRIC_RETENTION_DURATION && m3.unit() == "ms"
+        let .Some(h0) = m0.histogram_point_at(0u64) else { assert false; return }
+        assert h0.count() == 1u64
+        assert h0.bucket_counts().len == 16u64
+    }
+}

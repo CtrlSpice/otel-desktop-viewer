@@ -861,47 +861,93 @@ priv fn parse_canonical_jsonrpc_id(root: std.json.DocNode) -> Result<(bool, str)
     .Err("Invalid Request: JSON-RPC id must be a string, number, or null")
 }
 
-/// Dispatches one JSON-RPC 2.0 MCP message (shared by HTTP `/mcp` and stdio).
-///
-/// When `allocate_http_session` is `true` (Streamable HTTP `/mcp`):
-/// - `initialize` allocates a fresh random `Mcp-Session-Id` strictly in `McpState.sessions`
-///   (never touching `stdio_session` and ignoring caller-supplied spoofed IDs).
-/// - Every other method requires a valid active `Mcp-Session-Id` header, returning HTTP `400`
-///   when absent or HTTP `404` when unknown, deleted, or FIFO-evicted.
-pub fn dispatch_jsonrpc(
-    shared: std.sync.Shared<std.sync.Mutex<McpState>>
-    session_id_opt: Option<str>
-    allocate_http_session: bool
-    raw_body: str
-) -> DispatchOutcome needs { query.Engine, std.sys.Random } {
-    let is_http = allocate_http_session
-    let doc = std.json.Doc.parse(raw_body) catch {
-        std.json.Bad { .. } => {
-            return DispatchOutcome {
-                response_json: .Some(jsonrpc_error("null", -32700i64, "Parse error: invalid JSON"))
-                session_id: session_id_opt.clone()
-                is_notification: false
+priv fn extract_meta_traceparent(root: std.json.DocNode) -> Option<self_telemetry.TraceContext> {
+    let .Some(params) = root.get("params") else { return .None }
+    let .Some(meta) = params.get("_meta") else { return .None }
+    let .Some(tp_node) = meta.get("traceparent") else { return .None }
+    let .Some(tp_str) = tp_node.as_str() else { return .None }
+    self_telemetry.parse_traceparent(tp_str)
+}
+
+priv fn extract_tool_error_message(result_raw: str) -> Option<str> {
+    if !result_raw.contains(",\"isError\":true") {
+        return .None
+    }
+    let doc = std.json.Doc.parse(result_raw) catch {
+        std.json.Bad { .. } => return .Some("MCP tool call failed")
+    }
+    let root = doc.root()
+    if root.get("content") is .Some(content) {
+        if content.is_array() {
+            let it = content.elems()
+            if it.next(content) is .Some(first) {
+                if first.get("text") is .Some(txt_node) {
+                    if txt_node.as_str() is .Some(msg) {
+                        return .Some(msg)
+                    }
+                }
             }
         }
     }
-    let root = doc.root()
+    .Some("MCP tool call failed")
+}
+
+priv fn encode_jsonrpc_ok_traced(
+    rpc_tok: self_telemetry.SpanToken
+    id_raw: str
+    result_raw: str
+) -> str needs { self_telemetry.SelfTelemetry } {
+    let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+    let encoded = jsonrpc_ok(id_raw, result_raw)
+    self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+    encoded
+}
+
+priv fn encode_jsonrpc_error_traced(
+    rpc_tok: self_telemetry.SpanToken
+    id_raw: str
+    code: i64
+    msg: str
+) -> str needs { self_telemetry.SelfTelemetry } {
+    let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+    let encoded = jsonrpc_error(id_raw, code, msg)
+    self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+    encoded
+}
+
+priv fn dispatch_jsonrpc_inner(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    root: std.json.DocNode
+    rpc_tok: self_telemetry.SpanToken
+) -> (DispatchOutcome, str, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
     if !root.is_object() {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_error("null", -32600i64, "Invalid Request: expected JSON object"))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        let err_msg = "Invalid Request: expected JSON object"
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, "null", -32600i64, err_msg))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            "",
+            .Some(err_msg),
+        )
     }
 
     let (has_id, id_raw) = match parse_canonical_jsonrpc_id(root) {
         .Ok(pair) => move pair
         .Err(msg) => {
-            return DispatchOutcome {
-                http_status: 400u16
-                response_json: .Some(jsonrpc_error("null", -32600i64, msg))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            }
+            return (
+                DispatchOutcome {
+                    http_status: 400u16
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, "null", -32600i64, msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                "",
+                .Some(msg),
+            )
         }
     }
 
@@ -910,26 +956,41 @@ pub fn dispatch_jsonrpc(
         .None => false
     }
     if !jrpc_ok {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_error(id_raw, -32600i64, "Invalid Request: jsonrpc must be \"2.0\""))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        let err_msg = "Invalid Request: jsonrpc must be \"2.0\""
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            "",
+            .Some(err_msg),
+        )
     }
 
     let .Some(method_node) = root.get("method") else {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_error(id_raw, -32600i64, "Invalid Request: missing method"))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        let err_msg = "Invalid Request: missing method"
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            "",
+            .Some(err_msg),
+        )
     }
     let .Some(method) = method_node.as_str() else {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_error(id_raw, -32600i64, "Invalid Request: method must be a string"))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        let err_msg = "Invalid Request: method must be a string"
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            "",
+            .Some(err_msg),
+        )
     }
 
     if method == "initialize" {
@@ -954,42 +1015,61 @@ pub fn dispatch_jsonrpc(
             }
             Option.None
         }
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_ok(id_raw, format_initialize_result()))
-            session_id: effective_sid
-            is_notification: false
-        }
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_initialize_result()))
+                session_id: effective_sid
+                is_notification: false
+            },
+            method,
+            .None,
+        )
     }
 
     // Strict Streamable HTTP session verification: reject missing (400) or unknown/evicted/deleted (404)
     // Mcp-Session-Id headers and never fall back to `stdio_session`.
     if is_http {
         let .Some(sid) = session_id_opt else {
-            return DispatchOutcome {
-                http_status: 400u16
-                response_json: .Some(jsonrpc_error(id_raw, -32600i64, "Invalid Request: missing Mcp-Session-Id header"))
-                session_id: .None
-                is_notification: false
-            }
+            let err_msg = "Invalid Request: missing Mcp-Session-Id header"
+            return (
+                DispatchOutcome {
+                    http_status: 400u16
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
+                    session_id: .None
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
         if sid.is_empty() {
-            return DispatchOutcome {
-                http_status: 400u16
-                response_json: .Some(jsonrpc_error(id_raw, -32600i64, "Invalid Request: empty Mcp-Session-Id header"))
-                session_id: .None
-                is_notification: false
-            }
+            let err_msg = "Invalid Request: empty Mcp-Session-Id header"
+            return (
+                DispatchOutcome {
+                    http_status: 400u16
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
+                    session_id: .None
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
         let exists = std.sync.Shared.with_mutex(shared) { mut st =>
             find_session_index(st.sessions.view_of(), sid).is_some()
         }
         if !exists {
-            return DispatchOutcome {
-                http_status: 404u16
-                response_json: .Some(jsonrpc_error(id_raw, -32001i64, "MCP session not found or expired; call initialize to start a new session"))
-                session_id: .None
-                is_notification: false
-            }
+            let err_msg = "MCP session not found or expired; call initialize to start a new session"
+            return (
+                DispatchOutcome {
+                    http_status: 404u16
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32001i64, err_msg))
+                    session_id: .None
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
     }
 
@@ -1005,74 +1085,191 @@ pub fn dispatch_jsonrpc(
                 }
             }
         }
-        return DispatchOutcome {
-            http_status: 202u16
-            response_json: .None
-            session_id: session_id_opt.clone()
-            is_notification: true
-        }
+        return (
+            DispatchOutcome {
+                http_status: 202u16
+                response_json: .None
+                session_id: session_id_opt.clone()
+                is_notification: true
+            },
+            method,
+            .None,
+        )
     }
 
     if !has_id && method.starts_with("notifications/") {
-        return DispatchOutcome {
-            http_status: 202u16
-            response_json: .None
-            session_id: session_id_opt.clone()
-            is_notification: true
-        }
+        return (
+            DispatchOutcome {
+                http_status: 202u16
+                response_json: .None
+                session_id: session_id_opt.clone()
+                is_notification: true
+            },
+            method,
+            .None,
+        )
     }
 
     if method == "ping" {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_ok(id_raw, "{}"))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, "{}"))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            method,
+            .None,
+        )
     }
 
     if method == "tools/list" {
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_ok(id_raw, format_tools_list_result()))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        }
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_tools_list_result()))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            method,
+            .None,
+        )
     }
 
     if method == "tools/call" {
         let .Some(params) = root.get("params") else {
-            return DispatchOutcome {
-                response_json: .Some(jsonrpc_error(id_raw, -32602i64, "Invalid params: missing params object"))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            }
+            let err_msg = "Invalid params: missing params object"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
         let .Some(name_node) = params.get("name") else {
-            return DispatchOutcome {
-                response_json: .Some(jsonrpc_error(id_raw, -32602i64, "Invalid params: missing tool name"))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            }
+            let err_msg = "Invalid params: missing tool name"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
         let .Some(tool_name) = name_node.as_str() else {
-            return DispatchOutcome {
-                response_json: .Some(jsonrpc_error(id_raw, -32602i64, "Invalid params: tool name must be a string"))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            }
+            let err_msg = "Invalid params: tool name must be a string"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Some(err_msg),
+            )
         }
         let args_opt = params.get("arguments")
         let result_raw = execute_tool_call(shared, session_id_opt, is_http, tool_name, args_opt)
-        return DispatchOutcome {
-            response_json: .Some(jsonrpc_ok(id_raw, result_raw))
+        let tool_err: Option<str> = if rpc_tok.is_active() {
+            extract_tool_error_message(result_raw)
+        } else {
+            .None
+        }
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, result_raw))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            method,
+            tool_err,
+        )
+    }
+
+    let err_msg = "Method not found: ${method}"
+    (
+        DispatchOutcome {
+            response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32601i64, err_msg))
             session_id: session_id_opt.clone()
             is_notification: false
+        },
+        method,
+        .Some(err_msg),
+    )
+}
+
+/// Dispatches one JSON-RPC 2.0 MCP message with full `SelfTelemetry` instrumentation:
+/// emits `viewer.rpc <method>` (or `desktopexporter.rpc` on decode failure), child
+/// `desktopexporter.rpc.encode` span, `desktopexporter.rpc.duration` (ms), and
+/// `desktopexporter.rpc.response_bytes` (By), propagating optional W3C `traceparent`
+/// from either the HTTP header or `params._meta.traceparent`.
+pub fn dispatch_jsonrpc_traced(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    allocate_http_session: bool
+    raw_body: str
+    traceparent_opt: Option<str>
+) -> DispatchOutcome needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
+    let header_parent: Option<self_telemetry.TraceContext> = match traceparent_opt {
+        .Some(tp) => self_telemetry.parse_traceparent(tp)
+        .None => .None
+    }
+
+    let doc_res = try { std.json.Doc.parse(raw_body)? }
+    let doc = match doc_res {
+        .Ok(d) => move d
+        .Err(std.json.Bad { .. }) => {
+            let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(header_parent)
+            let err_msg = "Parse error: invalid JSON"
+            let resp_body = encode_jsonrpc_error_traced(rpc_tok, "null", -32700i64, err_msg)
+            let resp_bytes = resp_body.len().to_i64()
+            self_telemetry.SelfTelemetry.end_rpc(rpc_tok, "", resp_bytes, .Some(err_msg))
+            return DispatchOutcome {
+                response_json: .Some(move resp_body)
+                session_id: session_id_opt.clone()
+                is_notification: false
+            }
         }
     }
 
-    DispatchOutcome {
-        response_json: .Some(jsonrpc_error(id_raw, -32601i64, "Method not found: ${method}"))
-        session_id: session_id_opt.clone()
-        is_notification: false
+    let root = doc.root()
+    let parent_ctx: Option<self_telemetry.TraceContext> = match header_parent {
+        .Some(ctx) => .Some(ctx)
+        .None => extract_meta_traceparent(root)
+    }
+
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(parent_ctx)
+    let (outcome, method, err_opt) = dispatch_jsonrpc_inner(
+        shared
+        session_id_opt
+        allocate_http_session
+        root
+        rpc_tok
+    )
+    let resp_bytes: i64 = match outcome.response_json {
+        .Some(resp) => resp.len().to_i64()
+        .None => 0i64
+    }
+    match err_opt {
+        .Some(msg) => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(msg))
+        .None => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+    }
+    outcome
+}
+
+/// Dispatches one JSON-RPC 2.0 MCP message (shared by HTTP `/mcp` and stdio) without
+/// external telemetry wiring (uses `SelfTelemetry.Disabled`).
+pub fn dispatch_jsonrpc(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    allocate_http_session: bool
+    raw_body: str
+) -> DispatchOutcome needs { query.Engine, std.sys.Random } {
+    provide { self_telemetry.SelfTelemetry.Disabled } {
+        dispatch_jsonrpc_traced(shared, session_id_opt, allocate_http_session, raw_body, .None)
     }
 }
 
@@ -1123,7 +1320,7 @@ priv fn header_is_json(ct_opt: Option<str>) -> bool {
 /// Live `receiver_otlp_http.McpEndpoint` layer serving Streamable HTTP JSON-RPC 2.0 on `/mcp`.
 pub layer McpEndpointLive(
     state: std.sync.Shared<std.sync.Mutex<McpState>>
-): receiver_otlp_http.McpEndpoint needs { query.Engine, std.sys.Random } {
+): receiver_otlp_http.McpEndpoint needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
     fn enabled() -> bool {
         true
     }
@@ -1152,14 +1349,22 @@ pub layer McpEndpointLive(
             return http.Response.error_json(415u16, "unsupported_media_type", "Content-Type must be application/json")
         }
 
+        let traceparent_opt = req.header("traceparent")
         let body_str = std.bytes.to_str(req.body_bytes()) catch {
             std.Malformed { .. } => {
-                let err = jsonrpc_error("null", -32700i64, "Parse error: request body is not valid UTF-8")
+                let parent_ctx: Option<self_telemetry.TraceContext> = match traceparent_opt {
+                    .Some(tp) => self_telemetry.parse_traceparent(tp)
+                    .None => .None
+                }
+                let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(parent_ctx)
+                let err_msg = "Parse error: request body is not valid UTF-8"
+                let err = encode_jsonrpc_error_traced(rpc_tok, "null", -32700i64, err_msg)
+                self_telemetry.SelfTelemetry.end_rpc(rpc_tok, "", err.len().to_i64(), .Some(err_msg))
                 return http.Response.text(400u16, move err).with_content_type("application/json")
             }
         }
 
-        let outcome = dispatch_jsonrpc(state, sid_opt, true, body_str)
+        let outcome = dispatch_jsonrpc_traced(state, sid_opt, true, body_str, traceparent_opt)
         if outcome.is_notification {
             let resp = http.Response.empty(202u16)
             if outcome.session_id is .Some(sid) && !sid.is_empty() {
@@ -1184,7 +1389,7 @@ pub layer McpEndpointLive(
 /// Serves newline-delimited JSON-RPC 2.0 MCP messages over stdin/stdout until EOF.
 pub fn serve_stdio(
     config: ServerConfig
-) needs { query.Engine, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+) needs { query.Engine, std.sys.Stdio, std.sys.Random, self_telemetry.SelfTelemetry } fails { std.sys.IoError } {
     let state = std.sync.Shared.new_mutex(McpState.new(config))
     defer std.sync.Shared.release_mutex(move state)
 
@@ -1225,7 +1430,7 @@ pub fn serve_stdio(
                 if trimmed.is_empty() {
                     continue
                 }
-                let outcome = dispatch_jsonrpc(state, .None, false, trimmed)
+                let outcome = dispatch_jsonrpc_traced(state, .None, false, trimmed, .None)
                 if outcome.response_json is .Some(resp) {
                     writer.write_str(resp)?
                     writer.write_byte('\n')?
@@ -1234,4 +1439,5 @@ pub fn serve_stdio(
             }
         }
     }
+    self_telemetry.SelfTelemetry.flush()
 }

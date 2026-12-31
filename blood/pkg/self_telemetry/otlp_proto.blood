@@ -1,0 +1,192 @@
+namespace self_telemetry
+
+// Pure OTLP v1 Protobuf wire encoder for `ExportTraceServiceRequest` and
+// `ExportMetricsServiceRequest` using the locked `proto` package.
+//
+// Field numbers match `opentelemetry-proto` v1 (`trace.proto`, `metrics.proto`,
+// `common.proto`, `resource.proto`) and round-trip against both Go's `pdata`
+// (`ptraceotlp` / `pmetricotlp`) and Blood's `pkg/receiver_otlp_http` decoder.
+
+priv const AGGREGATION_TEMPORALITY_CUMULATIVE: i32 = 2i32
+
+priv fn write_any_value(mut w: proto.Writer, field: proto.FieldNumber, val: AttrValue) {
+    let pos = w.begin_message(field)
+    match val {
+        // Use `present_*` because AnyValue fields live in a proto3 `oneof`,
+        // so empty strings (`method=""`) and zero ints (`items=0`) must still be written.
+        .String { value } => w.present_string(1u32, value)
+        .Int { value } => w.present_int64(3u32, value)
+    }
+    w.end_message(field, pos)
+}
+
+priv fn write_key_value(mut w: proto.Writer, field: proto.FieldNumber, kv: KeyValue) {
+    let pos = w.begin_message(field)
+    w.string(1u32, kv.key)
+    write_any_value(mut w, 2u32, kv.value)
+    w.end_message(field, pos)
+}
+
+priv fn write_key_value_str(mut w: proto.Writer, field: proto.FieldNumber, key: str, value: str) {
+    let pos = w.begin_message(field)
+    w.string(1u32, key)
+    let vpos = w.begin_message(2u32)
+    w.present_string(1u32, value)
+    w.end_message(2u32, vpos)
+    w.end_message(field, pos)
+}
+
+priv fn write_default_resource(mut w: proto.Writer, field: proto.FieldNumber) {
+    let pos = w.begin_message(field)
+    write_key_value_str(mut w, 1u32, "service.name", SERVICE_NAME)
+    write_key_value_str(mut w, 1u32, "telemetry.sdk.language", SDK_LANGUAGE)
+    w.end_message(field, pos)
+}
+
+priv fn write_default_scope(mut w: proto.Writer, field: proto.FieldNumber) {
+    let pos = w.begin_message(field)
+    w.string(1u32, SCOPE_NAME)
+    w.end_message(field, pos)
+}
+
+priv fn write_span_event(mut w: proto.Writer, ev: SpanEvent) {
+    let pos = w.begin_message(11u32)
+    w.fixed64(1u32, ev.time_unix_nano.as_u64())
+    w.string(2u32, ev.name)
+    for i in 0u64..ev.attributes.len() {
+        write_key_value(mut w, 3u32, ev.attributes[i])
+    }
+    w.end_message(11u32, pos)
+}
+
+priv fn write_span_status(mut w: proto.Writer, status: signals.SpanStatus) {
+    match status {
+        // Leave field 15 unset for `Unset` (`0`) so receivers observe `StatusCodeUnset`.
+        .Unset => {}
+        .Ok => {
+            let pos = w.begin_message(15u32)
+            w.enum_i32(3u32, 1i32)
+            w.end_message(15u32, pos)
+        }
+        .Error { message } => {
+            let pos = w.begin_message(15u32)
+            if !message.is_empty() {
+                w.string(2u32, message)
+            }
+            w.enum_i32(3u32, 2i32)
+            w.end_message(15u32, pos)
+        }
+    }
+}
+
+priv fn write_span(mut w: proto.Writer, span: RecordedSpan) {
+    let pos = w.begin_message(2u32)
+    let tid_bytes: [u8; 16] = span.trace_id.to_bytes()
+    let sid_bytes: [u8; 8] = span.span_id.to_bytes()
+    w.bytes(1u32, tid_bytes)
+    w.bytes(2u32, sid_bytes)
+    if span.parent_span_id is .Some(pid) {
+        let pid_bytes: [u8; 8] = pid.to_bytes()
+        w.bytes(4u32, pid_bytes)
+    }
+    w.string(5u32, span.name)
+    w.enum_i32(6u32, span.kind.otlp_value())
+    w.fixed64(7u32, span.start_time_unix_nano.as_u64())
+    w.fixed64(8u32, span.end_time_unix_nano.as_u64())
+    for i in 0u64..span.attributes.len() {
+        write_key_value(mut w, 9u32, span.attributes[i])
+    }
+    for i in 0u64..span.events.len() {
+        write_span_event(mut w, span.events[i])
+    }
+    write_span_status(mut w, span.status)
+    w.end_message(2u32, pos)
+}
+
+/// Encodes `spans` as an OTLP v1 `ExportTraceServiceRequest` protobuf payload.
+/// Returns an empty `Vec<u8>` when `spans` is empty.
+pub fn encode_export_trace_request(spans: [RecordedSpan]) -> Vec<u8> {
+    if spans.len == 0u64 {
+        return []
+    }
+    let w = proto.Writer.with_capacity(spans.len * 192u64 + 128u64)
+    let rs_pos = w.begin_message(1u32)
+    write_default_resource(mut w, 1u32)
+    let ss_pos = w.begin_message(2u32)
+    write_default_scope(mut w, 1u32)
+    for i in 0u64..spans.len {
+        write_span(mut w, spans[i])
+    }
+    w.end_message(2u32, ss_pos)
+    w.end_message(1u32, rs_pos)
+    w.finish()
+}
+
+priv fn write_histogram_data_point(mut w: proto.Writer, pt: HistogramSnapshot) {
+    let pos = w.begin_message(1u32)
+    w.fixed64(2u32, pt.start_time_unix_nano.as_u64())
+    w.fixed64(3u32, pt.time_unix_nano.as_u64())
+    w.present_fixed64(4u32, pt.count)
+    w.present_double(5u32, pt.sum)
+    w.packed_fixed64(6u32, pt.bucket_counts.view_of())
+    w.packed_double(7u32, pt.explicit_bounds.view_of())
+    for i in 0u64..pt.attributes.len() {
+        write_key_value(mut w, 9u32, pt.attributes[i])
+    }
+    if pt.count > 0u64 {
+        w.present_double(11u32, pt.min)
+        w.present_double(12u32, pt.max)
+    }
+    w.end_message(1u32, pos)
+}
+
+priv fn write_histogram_metric_group(
+    mut w: proto.Writer
+    inst: HistogramInstrument
+    histograms: [HistogramSnapshot]
+) {
+    let any = for i in 0u64..histograms.len {
+        if histograms[i].instrument == inst {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any {
+        return
+    }
+    let m_pos = w.begin_message(2u32)
+    w.string(1u32, inst.name())
+    w.string(2u32, inst.description())
+    w.string(3u32, inst.unit())
+    let h_pos = w.begin_message(9u32)
+    for i in 0u64..histograms.len {
+        if histograms[i].instrument == inst {
+            write_histogram_data_point(mut w, histograms[i])
+        }
+    }
+    w.enum_i32(2u32, AGGREGATION_TEMPORALITY_CUMULATIVE)
+    w.end_message(9u32, h_pos)
+    w.end_message(2u32, m_pos)
+}
+
+/// Encodes `histograms` as an OTLP v1 `ExportMetricsServiceRequest` protobuf payload,
+/// grouping series cleanly under their canonical `Metric` descriptor.
+/// Returns an empty `Vec<u8>` when `histograms` is empty.
+pub fn encode_export_metrics_request(histograms: [HistogramSnapshot]) -> Vec<u8> {
+    if histograms.len == 0u64 {
+        return []
+    }
+    let w = proto.Writer.with_capacity(histograms.len * 320u64 + 128u64)
+    let rm_pos = w.begin_message(1u32)
+    write_default_resource(mut w, 1u32)
+    let sm_pos = w.begin_message(2u32)
+    write_default_scope(mut w, 1u32)
+    write_histogram_metric_group(mut w, .IngestDuration, histograms)
+    write_histogram_metric_group(mut w, .RpcDuration, histograms)
+    write_histogram_metric_group(mut w, .RpcResponseBytes, histograms)
+    write_histogram_metric_group(mut w, .RetentionDuration, histograms)
+    w.end_message(2u32, sm_pos)
+    w.end_message(1u32, rm_pos)
+    w.finish()
+}

@@ -1,0 +1,365 @@
+namespace self_telemetry
+
+// Pure bounded span queue and explicit-bucket cumulative histogram aggregator.
+// Keeps memory strictly O(1)-bounded (`max_spans` and `max_series`) even when
+// an external collector is unreachable or a caller sends high-cardinality methods.
+
+/// Canonical OTel millisecond duration explicit bucket boundaries (15 bounds -> 16 buckets).
+pub const DURATION_MS_BOUNDS: [f64; 15] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0
+]
+
+/// Canonical byte-size explicit bucket boundaries (10 bounds -> 11 buckets).
+pub const RESPONSE_BYTES_BOUNDS: [f64; 10] = [
+    0.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0
+]
+
+pub fn bounds_for_instrument(inst: HistogramInstrument) -> Vec<f64> {
+    match inst {
+        .IngestDuration | .RpcDuration | .RetentionDuration => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(15u64)
+            for i in 0u64..15u64 {
+                out.push(DURATION_MS_BOUNDS[i])
+            }
+            out
+        }
+        .RpcResponseBytes => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(10u64)
+            for i in 0u64..10u64 {
+                out.push(RESPONSE_BYTES_BOUNDS[i])
+            }
+            out
+        }
+    }
+}
+
+priv fn bucket_count_for_instrument(inst: HistogramInstrument) -> u64 {
+    match inst {
+        .IngestDuration | .RpcDuration | .RetentionDuration => 16u64
+        .RpcResponseBytes => 11u64
+    }
+}
+
+/// Finds the upper-inclusive explicit-bucket index for `value` (`value <= bounds[i]`).
+pub fn find_bucket_index(inst: HistogramInstrument, value: f64) -> u64 {
+    match inst {
+        .IngestDuration | .RpcDuration | .RetentionDuration => {
+            for i in 0u64..15u64 {
+                if value <= DURATION_MS_BOUNDS[i] {
+                    return i
+                }
+            }
+            15u64
+        }
+        .RpcResponseBytes => {
+            for i in 0u64..10u64 {
+                if value <= RESPONSE_BYTES_BOUNDS[i] {
+                    return i
+                }
+            }
+            10u64
+        }
+    }
+}
+
+/// Read-only point-in-time snapshot of one cumulative explicit-bucket histogram series.
+@derive(Eq, Show)
+pub struct HistogramSnapshot {
+    pub instrument: HistogramInstrument
+    pub attributes: Vec<KeyValue>
+    pub start_time_unix_nano: ids.TimestampNs
+    pub time_unix_nano: ids.TimestampNs
+    pub count: u64
+    pub sum: f64
+    pub min: f64
+    pub max: f64
+    pub explicit_bounds: Vec<f64>
+    pub bucket_counts: Vec<u64>
+}
+
+/// Exportable batch drained from `TelemetryRecorder`.
+@derive(Eq, Show)
+pub struct ExportBatch {
+    pub spans: Vec<RecordedSpan>
+    pub histograms: Vec<HistogramSnapshot>
+    pub dropped_spans: u64
+    pub dropped_metric_points: u64
+}
+
+pub fn ExportBatch.is_empty(b: ExportBatch) -> bool {
+    b.spans.is_empty() && b.histograms.is_empty()
+}
+
+priv struct HistogramSeries {
+    instrument: HistogramInstrument
+    attr_key: str
+    attr_val: str
+    has_attr: bool
+    start_time_unix_nano: ids.TimestampNs
+    last_time_unix_nano: ids.TimestampNs
+    count: u64
+    sum: f64
+    min: f64
+    max: f64
+    bucket_counts: Vec<u64>
+    dirty: bool
+}
+
+priv fn new_histogram_series(
+    inst: HistogramInstrument
+    has_attr: bool
+    attr_key: view str
+    attr_val: view str
+    start_ns: ids.TimestampNs
+) -> HistogramSeries {
+    let n = bucket_count_for_instrument(inst)
+    let buckets: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n {
+        buckets.push(0u64)
+    }
+    HistogramSeries {
+        instrument: inst
+        attr_key: if has_attr { attr_key.to_owned() } else { "" }
+        attr_val: if has_attr { attr_val.to_owned() } else { "" }
+        has_attr: has_attr
+        start_time_unix_nano: start_ns
+        last_time_unix_nano: start_ns
+        count: 0u64
+        sum: 0.0
+        min: 0.0
+        max: 0.0
+        bucket_counts: move buckets
+        dirty: false
+    }
+}
+
+priv fn series_to_snapshot(s: HistogramSeries, export_ns: ids.TimestampNs) -> HistogramSnapshot {
+    let attrs: Vec<KeyValue> = []
+    if s.has_attr {
+        attrs.push(KeyValue.string(s.attr_key, s.attr_val))
+    }
+    let ts = if export_ns.as_u64() >= s.last_time_unix_nano.as_u64() {
+        export_ns
+    } else {
+        s.last_time_unix_nano
+    }
+    HistogramSnapshot {
+        instrument: s.instrument
+        attributes: move attrs
+        start_time_unix_nano: s.start_time_unix_nano
+        time_unix_nano: ts
+        count: s.count
+        sum: s.sum
+        min: s.min
+        max: s.max
+        explicit_bounds: bounds_for_instrument(s.instrument)
+        bucket_counts: s.bucket_counts.clone()
+    }
+}
+
+priv fn saturating_inc(v: u64) -> u64 {
+    if v == std.u64.MAX { v } else { v + 1u64 }
+}
+
+/// Pure, strictly bounded in-memory recorder of completed spans and cumulative histograms.
+///
+/// All fields are `priv` so internal bounds (`max_spans`, `max_series`) and monotonic
+/// cumulative histogram invariants cannot be bypassed or forged by callers.
+pub struct TelemetryRecorder {
+    priv mode: TelemetryMode
+    priv max_spans: u64
+    priv max_series: u64
+    priv start_time_unix_nano: ids.TimestampNs
+    priv spans: Vec<RecordedSpan>
+    priv series: Vec<HistogramSeries>
+    priv dropped_spans: u64
+    priv dropped_metric_points: u64
+}
+
+pub fn TelemetryRecorder.new(mode: TelemetryMode, start_time_unix_nano: ids.TimestampNs) -> TelemetryRecorder {
+    TelemetryRecorder.with_limits(mode, start_time_unix_nano, DEFAULT_MAX_SPANS, DEFAULT_MAX_HISTOGRAM_SERIES)
+}
+
+pub fn TelemetryRecorder.with_limits(
+    mode: TelemetryMode
+    start_time_unix_nano: ids.TimestampNs
+    max_spans: u64
+    max_series: u64
+) -> TelemetryRecorder {
+    let eff_spans = if max_spans == 0u64 { 1u64 } else { max_spans }
+    let eff_series = if max_series == 0u64 { 1u64 } else { max_series }
+    TelemetryRecorder {
+        mode: mode
+        max_spans: eff_spans
+        max_series: eff_series
+        start_time_unix_nano: start_time_unix_nano
+        spans: []
+        series: []
+        dropped_spans: 0u64
+        dropped_metric_points: 0u64
+    }
+}
+
+pub fn TelemetryRecorder.mode(r: TelemetryRecorder) -> TelemetryMode { r.mode }
+pub fn TelemetryRecorder.span_count(r: TelemetryRecorder) -> u64 { r.spans.len() }
+pub fn TelemetryRecorder.series_count(r: TelemetryRecorder) -> u64 { r.series.len() }
+pub fn TelemetryRecorder.dropped_spans(r: TelemetryRecorder) -> u64 { r.dropped_spans }
+pub fn TelemetryRecorder.dropped_metric_points(r: TelemetryRecorder) -> u64 { r.dropped_metric_points }
+
+pub fn TelemetryRecorder.has_pending_export(r: TelemetryRecorder) -> bool {
+    if !r.spans.is_empty() {
+        return true
+    }
+    for i in 0u64..r.series.len() {
+        if r.series[i].dirty && r.series[i].count > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends one completed span, dropping the newest span and counting it if `max_spans` is full.
+pub fn TelemetryRecorder.push_span(mut r: TelemetryRecorder, move span: RecordedSpan) {
+    if !r.mode.is_active() {
+        return
+    }
+    if r.spans.len() >= r.max_spans {
+        r.dropped_spans = saturating_inc(r.dropped_spans)
+        return
+    }
+    r.spans.push(move span)
+}
+
+/// Records one non-NaN observation into the cumulative explicit-bucket histogram series.
+pub fn TelemetryRecorder.record_histogram(
+    mut r: TelemetryRecorder
+    inst: HistogramInstrument
+    has_attr: bool
+    attr_key: view str
+    attr_val: view str
+    value: f64
+    observed_ns: ids.TimestampNs
+) {
+    if !r.mode.is_active() {
+        return
+    }
+    // Ignore non-finite values (NaN and +/-Inf satisfy `(v - v) != 0.0`) and clamp negatives to 0.0.
+    if (value - value) != 0.0 {
+        return
+    }
+    let v = if value < 0.0 { 0.0 } else { value }
+
+    let found: Option<u64> = .None
+    for i in 0u64..r.series.len() {
+        let cur = r.series[i]
+        if cur.instrument == inst
+            && cur.has_attr == has_attr
+            && (!has_attr || (cur.attr_key == attr_key && cur.attr_val == attr_val))
+        {
+            found = .Some(i)
+            break
+        }
+    }
+
+    let idx: u64 = match found {
+        .Some(i) => i
+        .None => {
+            if r.series.len() >= r.max_series {
+                r.dropped_metric_points = saturating_inc(r.dropped_metric_points)
+                return
+            }
+            let s = new_histogram_series(inst, has_attr, attr_key, attr_val, r.start_time_unix_nano)
+            r.series.push(move s)
+            r.series.len() - 1u64
+        }
+    }
+
+    let bucket = find_bucket_index(inst, v)
+    if r.series[idx].count == 0u64 {
+        r.series[idx].min = v
+        r.series[idx].max = v
+    } else {
+        if v < r.series[idx].min { r.series[idx].min = v }
+        if v > r.series[idx].max { r.series[idx].max = v }
+    }
+    r.series[idx].count = saturating_inc(r.series[idx].count)
+    r.series[idx].sum = r.series[idx].sum + v
+    r.series[idx].bucket_counts[bucket] = saturating_inc(r.series[idx].bucket_counts[bucket])
+    if observed_ns.as_u64() >= r.series[idx].last_time_unix_nano.as_u64() {
+        r.series[idx].last_time_unix_nano = observed_ns
+    }
+    r.series[idx].dirty = true
+}
+
+/// Non-destructive snapshot of all currently buffered spans and non-empty histograms.
+pub fn TelemetryRecorder.snapshot(r: TelemetryRecorder, now_ns: ids.TimestampNs) -> ExportBatch {
+    let spans = r.spans.clone()
+    let histograms: Vec<HistogramSnapshot> = []
+    for i in 0u64..r.series.len() {
+        let s = r.series[i]
+        if s.count > 0u64 {
+            histograms.push(series_to_snapshot(s, now_ns))
+        }
+    }
+    ExportBatch {
+        spans: move spans
+        histograms: move histograms
+        dropped_spans: r.dropped_spans
+        dropped_metric_points: r.dropped_metric_points
+    }
+}
+
+/// Drains buffered spans (so each span exports once) and snapshots any histogram series
+/// updated since the previous drain (preserving cumulative counts/sums across flushes).
+pub fn TelemetryRecorder.drain_export_batch(
+    mut r: TelemetryRecorder
+    now_ns: ids.TimestampNs
+) -> ExportBatch {
+    let spans = std.mem.replace<Vec<RecordedSpan>>(mut r.spans, [])
+    let histograms: Vec<HistogramSnapshot> = []
+    for i in 0u64..r.series.len() {
+        if r.series[i].dirty && r.series[i].count > 0u64 {
+            histograms.push(series_to_snapshot(r.series[i], now_ns))
+            r.series[i].dirty = false
+        }
+    }
+    ExportBatch {
+        spans: move spans
+        histograms: move histograms
+        dropped_spans: r.dropped_spans
+        dropped_metric_points: r.dropped_metric_points
+    }
+}
+
+/// Builds canonical error event + status matching `desktopexporter/internal/telemetry/telemetry.go`.
+///
+/// A `.None` error leaves span status `Unset` (`0`), never `Ok`.
+/// A `.Some(msg)` error attaches an `"exception"` span event with `exception.message`
+/// and sets status `Error` (`2`) with `msg`.
+pub fn build_span_outcome(
+    end_ns: ids.TimestampNs
+    error_msg: Option<view str>
+) -> (Vec<SpanEvent>, signals.SpanStatus) {
+    match error_msg {
+        .None => ([], signals.SpanStatus.Unset)
+        .Some(msg) => {
+            let owned = msg.to_owned()
+            let ev_attrs: Vec<KeyValue> = [KeyValue.string("exception.message", owned)]
+            let events: Vec<SpanEvent> = [SpanEvent {
+                time_unix_nano: end_ns
+                name: "exception"
+                attributes: move ev_attrs
+            }]
+            (move events, signals.SpanStatus.Error { message: move owned })
+        }
+    }
+}
+
+/// Canonical RPC span name: `"viewer.rpc <method>"` when non-empty, else `"desktopexporter.rpc"`.
+pub fn format_rpc_span_name(method: view str) -> str {
+    if method.is_empty() {
+        SPAN_RPC_FALLBACK
+    } else {
+        "${SPAN_RPC_PREFIX}${method}"
+    }
+}

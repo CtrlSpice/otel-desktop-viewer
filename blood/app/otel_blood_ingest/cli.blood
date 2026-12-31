@@ -83,23 +83,55 @@ priv fn parse_cli_severity_min(raw: str) -> signals.Severity fails { CliError } 
     fail cli_err("invalid --severity-min '${raw}' (expected TRACE, DEBUG, INFO, WARN, ERROR, or FATAL)")
 }
 
-/// Executes a read/session CLI subcommand (`status`, `query`, `traces`, `logs`, `metrics`,
-/// `evals`, `clear`, `db`) and returns `(exit_code, stdout_text, stderr_text)`.
+priv struct CliReadArgs {
+    service_opt: Option<str>
+    name_opt: Option<str>
+    status_opt: Option<str>
+    trace_id_opt: Option<str>
+    span_id_opt: Option<str>
+    log_id_opt: Option<str>
+    metric_id_opt: Option<str>
+    series_id_opt: Option<str>
+    run_id_opt: Option<str>
+    case_id_opt: Option<str>
+    step_id_opt: Option<str>
+    severity_min_opt: Option<str>
+    body_opt: Option<str>
+    mode_opt: Option<str>
+    kind_opt: Option<str>
+    sql_opt: Option<str>
+    format_opt: str
+    limit_opt: Option<u64>
+    count_only: bool
+    detail_flag: bool
+    positionals: Vec<str>
+}
+
+/// Executes a read/session/retention CLI subcommand (`status`, `query`, `traces`, `logs`,
+/// `metrics`, `evals`, `clear`, `db`, `retention`) and returns `(exit_code, stdout_text, stderr_text)`.
 ///
 /// Every read command strictly goes through `query.Engine.Live` and formats hex/JSON
-/// solely at the outer display edge via `mcp_server.format_*`.
+/// solely at the outer display edge via `mcp_server.format_*`. When `--self-telemetry-endpoint`
+/// is supplied, read and retention flows emit canonical self-telemetry and flush before exit.
 pub fn run_subcommand_capture(
     subcmd: str
     args: [str]
 ) -> (u8, str, str) needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    std.sys.Clock
+    std.sys.Dns
     std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
     std.sys.Random
+    std.sys.TlsRoots
 } {
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
+    let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
+    let max_bytes_opt: Option<u64> = .None
     let service_opt: Option<str> = .None
     let name_opt: Option<str> = .None
     let status_opt: Option<str> = .None
@@ -133,6 +165,14 @@ pub fn run_subcommand_capture(
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
             } else if a == "--ddl-dir" {
                 ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--self-telemetry-endpoint" {
+                let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
+                st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
+                    e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
+                }
+            } else if a == "--max-bytes" || a == "--db-max-size" {
+                let raw_mb = next_flag_value(args, mut i, a)?
+                max_bytes_opt = .Some(parse_u64_strict(raw_mb, a)?)
             } else if a == "--service" {
                 service_opt = .Some(next_flag_value(args, mut i, "--service")?)
             } else if a == "--name" {
@@ -207,7 +247,34 @@ pub fn run_subcommand_capture(
         e => return (1u8, "", "error: ${e.message}")
     }
 
-    // Handle write/catalog subcommands (`clear`, `db`) via Coordinator & session.Catalog.
+    // Handle write/catalog/retention subcommands (`retention`, `clear`, `db`).
+    if subcmd == "retention" {
+        let max_bytes = max_bytes_opt ?? 0u64
+        let out_ret: (u8, str, str) = match st_endpoint_opt {
+            .None => provide { self_telemetry.SelfTelemetry.Disabled } {
+                run_cli_retention_body(coord, max_bytes)
+            }
+            .Some(ep) => {
+                let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
+                let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
+                let otlp_ref = otlp_handle.share()
+                defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
+                defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
+                provide {
+                    http.DnsLookup
+                    http.ClientFetch(fetch_cfg)
+                    self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
+                } {
+                    let r = run_cli_retention_body(coord, max_bytes)
+                    self_telemetry.SelfTelemetry.flush()
+                    r
+                }
+            }
+        }
+        session.Coordinator.close(move coord)
+        return out_ret
+    }
+
     if subcmd == "clear" {
         let sig = signal_opt ?? "all"
         let clr_res: Result<(store.ClearReport, session.CommitGen), session.Error> = if sig == "all" {
@@ -253,9 +320,102 @@ pub fn run_subcommand_capture(
     // Read subcommands strictly execute via `query.Engine.Live`!
     let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
     let eng_ref = std.sync.Shared.share(shared)
+    let read_args = CliReadArgs {
+        service_opt: move service_opt
+        name_opt: move name_opt
+        status_opt: move status_opt
+        trace_id_opt: move trace_id_opt
+        span_id_opt: move span_id_opt
+        log_id_opt: move log_id_opt
+        metric_id_opt: move metric_id_opt
+        series_id_opt: move series_id_opt
+        run_id_opt: move run_id_opt
+        case_id_opt: move case_id_opt
+        step_id_opt: move step_id_opt
+        severity_min_opt: move severity_min_opt
+        body_opt: move body_opt
+        mode_opt: move mode_opt
+        kind_opt: move kind_opt
+        sql_opt: move sql_opt
+        format_opt: move format_opt
+        limit_opt: limit_opt
+        count_only: count_only
+        detail_flag: detail_flag
+        positionals: move positionals
+    }
 
-    let out_tuple: (u8, str, str) = provide { query.Engine.Live(eng_ref) } {
-        if subcmd == "status" {
+    let out_tuple: (u8, str, str) = match st_endpoint_opt {
+        .None => provide { query.Engine.Live(eng_ref), self_telemetry.SelfTelemetry.Disabled } {
+            run_cli_read_traced(subcmd, move read_args)
+        }
+        .Some(ep) => {
+            let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
+            let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
+            let otlp_ref = otlp_handle.share()
+            defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
+            defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
+            provide {
+                query.Engine.Live(eng_ref)
+                http.DnsLookup
+                http.ClientFetch(fetch_cfg)
+                self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
+            } {
+                let r = run_cli_read_traced(subcmd, move read_args)
+                self_telemetry.SelfTelemetry.flush()
+                r
+            }
+        }
+    }
+
+    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+    session.Coordinator.close(move coord)
+    out_tuple
+}
+
+priv fn run_cli_retention_body(
+    coord: session.Coordinator
+    max_bytes: u64
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, self_telemetry.SelfTelemetry } {
+    match run_instrumented_retention(coord, max_bytes) {
+        .Ok(rep) => {
+            let reclaimed = rep.size_before_bytes.to_i64() - rep.size_after_bytes.to_i64()
+            let json = "{\"roundsRun\":${rep.rounds_run},\"didMutate\":${rep.did_mutate},\"sizeBeforeBytes\":${rep.size_before_bytes},\"sizeAfterBytes\":${rep.size_after_bytes},\"bytesReclaimed\":${reclaimed}}"
+            (0u8, move json, "")
+        }
+        .Err(e) => (1u8, "", "error: retention failed: ${e}")
+    }
+}
+
+priv fn run_cli_read_traced(
+    subcmd: str
+    move a: CliReadArgs
+) -> (u8, str, str) needs { query.Engine, self_telemetry.SelfTelemetry } {
+    let CliReadArgs {
+        service_opt,
+        name_opt,
+        status_opt,
+        trace_id_opt,
+        span_id_opt,
+        log_id_opt,
+        metric_id_opt,
+        series_id_opt,
+        run_id_opt,
+        case_id_opt,
+        step_id_opt,
+        severity_min_opt,
+        body_opt,
+        mode_opt,
+        kind_opt,
+        sql_opt,
+        format_opt,
+        limit_opt,
+        count_only,
+        detail_flag,
+        positionals,
+    } = move a
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let out_tuple: (u8, str, str) = if subcmd == "status" {
             let req = query.DiscoverRequest {
                 kind: .Overview
                 service_name: service_opt
@@ -504,11 +664,13 @@ pub fn run_subcommand_capture(
         } else {
             (1u8, "", "error: unknown subcommand '${subcmd}'")
         }
+    let method = "cli.${subcmd}"
+    let resp_bytes = out_tuple.1.len().to_i64()
+    if out_tuple.0 == 0u8 {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+    } else {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(out_tuple.2))
     }
-
-    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
-    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
-    session.Coordinator.close(move coord)
     out_tuple
 }
 
@@ -543,13 +705,19 @@ priv fn run_mcp_stdio_subcommand(
 ) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    std.sys.Clock
+    std.sys.Dns
     std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
     std.sys.Random
     std.sys.Stdio
+    std.sys.TlsRoots
 } {
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
+    let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
     let i: u64 = 0u64
     let parse_res: Result<(), CliError> = try {
         while i < args.len {
@@ -560,8 +728,13 @@ priv fn run_mcp_stdio_subcommand(
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
             } else if a == "--ddl-dir" {
                 ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--self-telemetry-endpoint" {
+                let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
+                st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
+                    e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
+                }
             } else if a == "--help" || a == "-h" {
-                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>]")
+                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]")
                 return 0u8
             } else {
                 fail cli_err("unknown flag for mcp: ${a}")
@@ -596,8 +769,25 @@ priv fn run_mcp_stdio_subcommand(
     let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
     let eng_ref = std.sync.Shared.share(shared)
 
-    let serve_res = provide { query.Engine.Live(eng_ref) } {
-        try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
+    let serve_res: Result<(), std.sys.IoError> = match st_endpoint_opt {
+        .None => provide { query.Engine.Live(eng_ref), self_telemetry.SelfTelemetry.Disabled } {
+            try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
+        }
+        .Some(ep) => {
+            let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
+            let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
+            let otlp_ref = otlp_handle.share()
+            defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
+            defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
+            provide {
+                query.Engine.Live(eng_ref)
+                http.DnsLookup
+                http.ClientFetch(fetch_cfg)
+                self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
+            } {
+                try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
+            }
+        }
     }
 
     std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }

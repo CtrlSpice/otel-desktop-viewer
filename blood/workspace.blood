@@ -4,6 +4,7 @@ Workspace {
         "pkg/duckdb_sys"
         "pkg/ids"
         "pkg/signals"
+        "pkg/self_telemetry"
         "pkg/metrics_math"
         "pkg/redaction"
         "pkg/variant"

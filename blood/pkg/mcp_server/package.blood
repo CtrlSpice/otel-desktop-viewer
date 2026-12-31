@@ -5,6 +5,7 @@ Package {
         Dep { name: "signals" }
         Dep { name: "metrics_math" }
         Dep { name: "ingest" }
+        Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "session", allow_ffi: true }
         Dep { name: "query", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

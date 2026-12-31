@@ -1,0 +1,106 @@
+namespace self_telemetry
+
+// Benchmarks measuring:
+//   1. `SelfTelemetry.Disabled` overhead (0 heap allocs, near-zero ns/op)
+//   2. Zero-alloc W3C `traceparent` parsing
+//   3. `TelemetryRecorder` span + cumulative histogram recording (`Enabled`)
+//   4. OTLP Protobuf `ExportTraceServiceRequest` and `ExportMetricsServiceRequest` encoding
+
+pub fn bench_disabled_ingest_and_rpc(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    provide { SelfTelemetry.Disabled } {
+        while b.step() {
+            let t = SelfTelemetry.begin_ingest(.Traces, 16i64)
+            SelfTelemetry.end_ingest(t, .None)
+            let r = SelfTelemetry.begin_rpc(.None)
+            let e = SelfTelemetry.begin_rpc_encode(r)
+            SelfTelemetry.end_rpc_encode(e, .None)
+            SelfTelemetry.end_rpc(r, "tools/call", 512i64, .None)
+            if !t.is_active() {
+                acc = acc.wrapping_add(1u64)
+            }
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_parse_traceparent(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-0123456789abcdeffedcba9876543210-1122334455667788-00",
+        "00-deadbeefcafebabe0102030405060708-0f1e2d3c4b5a6978-01",
+        "00-13579bdf2468ace00eca8642fdb97531-a1b2c3d4e5f60718-01",
+    ]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let s: view str = inputs[std.u64.black_box(iter & 3u64)]
+        if parse_traceparent(s) is .Some(ctx) {
+            acc = acc.wrapping_add(ctx.parent_span_id.to_u64())
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_memory_record_span_and_histogram(mut b: std.perf.Bencher) -> u64 {
+    let ts = ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+    let .Ok(tid) = try ids.TraceId.from_parts(0x1122_3344u64, 0x5566_7788u64) else { return 0u64 }
+    let .Ok(sid) = try ids.SpanId.from_u64(0x99aa_bbccu64) else { return 0u64 }
+    let rec = TelemetryRecorder.with_limits(.Enabled, ts, 64u64, 16u64)
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        rec.record_histogram(.IngestDuration, true, "signal", "traces", 12.5, ts)
+        rec.push_span(RecordedSpan {
+            trace_id: tid
+            span_id: sid
+            parent_span_id: .None
+            name: SPAN_INGEST
+            kind: .Internal
+            start_time_unix_nano: ts
+            end_time_unix_nano: ts
+            attributes: [KeyValue.string("signal", "traces"), KeyValue.int("items", 16i64)]
+            events: []
+            status: .Unset
+        })
+        if (iter & 63u64) == 63u64 {
+            let drained = rec.drain_export_batch(ts)
+            acc = acc.wrapping_add(drained.spans.len())
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_encode_otlp_batch(mut b: std.perf.Bencher) -> u64 {
+    let ts = ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+    let .Ok(tid) = try ids.TraceId.from_parts(0x1122_3344u64, 0x5566_7788u64) else { return 0u64 }
+    let .Ok(sid) = try ids.SpanId.from_u64(0x99aa_bbccu64) else { return 0u64 }
+    let rec = TelemetryRecorder.new(.Enabled, ts)
+    for i in 0u64..16u64 {
+        rec.record_histogram(.IngestDuration, true, "signal", "traces", (i + 1u64).to_f64() * 2.5, ts)
+        rec.record_histogram(.RpcDuration, true, "method", "tools/call", (i + 1u64).to_f64() * 1.5, ts)
+        rec.record_histogram(.RpcResponseBytes, true, "method", "tools/call", 1024.0, ts)
+        rec.push_span(RecordedSpan {
+            trace_id: tid
+            span_id: sid
+            parent_span_id: .None
+            name: SPAN_INGEST
+            kind: .Internal
+            start_time_unix_nano: ts
+            end_time_unix_nano: ts
+            attributes: [KeyValue.string("signal", "traces"), KeyValue.int("items", 16i64)]
+            events: []
+            status: .Unset
+        })
+    }
+    let batch = rec.snapshot(ts)
+    let acc: u64 = 0u64
+    while b.step() {
+        let t_bytes = encode_export_trace_request(batch.spans.view_of())
+        let m_bytes = encode_export_metrics_request(batch.histograms.view_of())
+        acc = acc.wrapping_add(t_bytes.len() + m_bytes.len())
+    }
+    acc.black_box()
+}

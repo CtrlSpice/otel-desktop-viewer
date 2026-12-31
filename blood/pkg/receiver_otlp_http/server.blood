@@ -31,6 +31,91 @@ pub layer McpEndpoint.None: McpEndpoint {
     }
 }
 
+/// Wrapping `ingest.TelemetrySink` middleware layer that instruments every OTLP batch write
+/// with canonical `desktopexporter.ingest` spans and `desktopexporter.ingest.duration` histograms.
+///
+/// Stack this directly after the base sink inside `provide { base_sink, InstrumentedTelemetrySink }`.
+/// Under `SelfTelemetry.Disabled` and `SelfTelemetry.SelfExport`, `mode().instruments_ingest()` is
+/// false so this layer skips item counting and allocates zero heap bytes.
+pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
+    ingest.TelemetrySink
+    self_telemetry.SelfTelemetry
+} {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
+            self_telemetry.SelfTelemetry.begin_ingest(.Traces, batch.item_count().to_i64())
+        } else {
+            self_telemetry.SpanToken.inactive()
+        }
+        let res = try { ingest.TelemetrySink.submit_traces(move batch)? }
+        match res {
+            .Ok(rep) => {
+                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
+                rep
+            }
+            .Err(e) => {
+                if tok.is_active() {
+                    let msg = "${e}"
+                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
+                }
+                fail e
+            }
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
+            self_telemetry.SelfTelemetry.begin_ingest(.Logs, batch.item_count().to_i64())
+        } else {
+            self_telemetry.SpanToken.inactive()
+        }
+        let res = try { ingest.TelemetrySink.submit_logs(move batch)? }
+        match res {
+            .Ok(rep) => {
+                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
+                rep
+            }
+            .Err(e) => {
+                if tok.is_active() {
+                    let msg = "${e}"
+                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
+                }
+                fail e
+            }
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
+            self_telemetry.SelfTelemetry.begin_ingest(.Metrics, batch.item_count().to_i64())
+        } else {
+            self_telemetry.SpanToken.inactive()
+        }
+        let res = try { ingest.TelemetrySink.submit_metrics(move batch)? }
+        match res {
+            .Ok(rep) => {
+                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
+                rep
+            }
+            .Err(e) => {
+                if tok.is_active() {
+                    let msg = "${e}"
+                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
+                }
+                fail e
+            }
+        }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        ingest.TelemetrySink.record_rejection(sample)
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        ingest.TelemetrySink.record_rejections(sample, count)
+    }
+}
+
 priv const ROUTE_HEALTHZ: u32 = 1u32
 priv const ROUTE_TRACES: u32 = 2u32
 priv const ROUTE_LOGS: u32 = 3u32

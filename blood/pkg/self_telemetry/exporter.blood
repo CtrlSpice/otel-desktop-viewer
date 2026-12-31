@@ -1,0 +1,266 @@
+namespace self_telemetry
+
+// OTLP/HTTP Protobuf exporter layer (`SelfTelemetry.OtlpHttp`).
+//
+// Recording hooks (`end_ingest`, `end_rpc`, `end_retention`) only append to the
+// bounded in-memory `TelemetryRecorder` so user requests never wait on outbound
+// network I/O. Calling `SelfTelemetry.flush()` (from a background flush task
+// or right before shutdown) drains the batch and POSTs protobuf payloads to
+// `<base>/v1/traces` and `<base>/v1/metrics` with bounded timeouts. Export errors
+// are counted and isolated so collector outages can never fail user operations.
+
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1_500u64
+pub const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 2_000u64
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 3_000u64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 1_500u64
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 65_536u64
+
+/// Configuration for `SelfTelemetry.OtlpHttp` export timeouts and recorder bounds.
+@derive(Eq, Show)
+pub struct OtlpHttpConfig {
+    pub endpoint: ValidatedEndpoint
+    pub mode: TelemetryMode
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub headers_timeout_ms: u64 = DEFAULT_HEADERS_TIMEOUT_MS
+    pub total_timeout_ms: u64 = DEFAULT_TOTAL_TIMEOUT_MS
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+    pub max_spans: u64 = DEFAULT_MAX_SPANS
+    pub max_series: u64 = DEFAULT_MAX_HISTOGRAM_SERIES
+}
+
+pub fn OtlpHttpConfig.new(endpoint: ValidatedEndpoint, mode: TelemetryMode) -> OtlpHttpConfig {
+    OtlpHttpConfig { endpoint: endpoint.clone(), mode: mode }
+}
+
+/// Builds the matching `http.ClientFetchConfig` for an operator-configured OTLP endpoint.
+///
+/// Cleartext HTTP is enabled only when the validated endpoint explicitly uses `http://`
+/// (never downgrading `https://`), while private/loopback IPs are allowed because
+/// self-telemetry targets are commonly localhost collectors (`127.0.0.1`, `::1`).
+pub fn client_fetch_config_for(endpoint: ValidatedEndpoint) -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: endpoint.scheme() == .Http
+        allow_private_ips: true
+    }
+}
+
+/// Read-only operational counters for observability and testing of `SelfTelemetry.OtlpHttp`.
+@derive(Copy, Eq, Show)
+pub struct ExportStats {
+    pub exported_trace_batches: u64
+    pub exported_metric_batches: u64
+    pub export_errors: u64
+    pub dropped_spans: u64
+    pub dropped_metric_points: u64
+}
+
+@derive(Copy)
+priv struct ExportCounters {
+    exported_trace_batches: u64
+    exported_metric_batches: u64
+    export_errors: u64
+}
+
+/// Shareable handle backing `SelfTelemetry.OtlpHttp`.
+pub struct OtlpHttpHandle {
+    priv mode: TelemetryMode
+    priv traces_url: str
+    priv metrics_url: str
+    priv timeout: http.ClientTimeout
+    priv state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+    priv counters: std.sync.Shared<std.sync.Mutex<ExportCounters>>
+}
+
+pub fn OtlpHttpHandle.new(config: OtlpHttpConfig) -> OtlpHttpHandle needs { std.sys.Clock } {
+    let start_ts = ids.TimestampNs.from_u64(current_wall_ns())
+    let rec = TelemetryRecorder.with_limits(config.mode, start_ts, config.max_spans, config.max_series)
+    let timeout = http.ClientTimeout {
+        connect_ms: config.connect_timeout_ms
+        headers_ms: config.headers_timeout_ms
+        total_ms: config.total_timeout_ms
+        idle_ms: config.idle_timeout_ms
+    }
+    OtlpHttpHandle {
+        mode: config.mode
+        traces_url: config.endpoint.traces_url()
+        metrics_url: config.endpoint.metrics_url()
+        timeout: timeout
+        state: std.sync.Shared.new_mutex(RecorderState { recorder: move rec, next_seq: 0u64 })
+        counters: std.sync.Shared.new_mutex(ExportCounters {
+            exported_trace_batches: 0u64
+            exported_metric_batches: 0u64
+            export_errors: 0u64
+        })
+    }
+}
+
+pub fn OtlpHttpHandle.share(h: OtlpHttpHandle) -> OtlpHttpHandle {
+    OtlpHttpHandle {
+        mode: h.mode
+        traces_url: h.traces_url.clone()
+        metrics_url: h.metrics_url.clone()
+        timeout: h.timeout
+        state: std.sync.Shared.share(h.state)
+        counters: std.sync.Shared.share(h.counters)
+    }
+}
+
+pub fn OtlpHttpHandle.release(move h: OtlpHttpHandle) {
+    let OtlpHttpHandle { mode: _, traces_url: _, metrics_url: _, timeout: _, state, counters } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move counters)
+}
+
+pub fn OtlpHttpHandle.mode(h: OtlpHttpHandle) -> TelemetryMode { h.mode }
+
+pub fn OtlpHttpHandle.has_pending_export(h: OtlpHttpHandle) -> bool {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.has_pending_export() }
+}
+
+pub fn OtlpHttpHandle.stats(h: OtlpHttpHandle) -> ExportStats {
+    let (dropped_spans, dropped_metric_points) = std.sync.Shared.with_mutex(h.state) { mut st =>
+        (st.recorder.dropped_spans(), st.recorder.dropped_metric_points())
+    }
+    std.sync.Shared.with_mutex(h.counters) { mut c =>
+        ExportStats {
+            exported_trace_batches: c.exported_trace_batches
+            exported_metric_batches: c.exported_metric_batches
+            export_errors: c.export_errors
+            dropped_spans: dropped_spans
+            dropped_metric_points: dropped_metric_points
+        }
+    }
+}
+
+priv fn post_protobuf_best_effort(
+    url: str
+    move body: Vec<u8>
+    timeout: http.ClientTimeout
+) -> bool needs { http.Client } {
+    if body.is_empty() {
+        return true
+    }
+    let req_res = try {
+        http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/x-protobuf")?
+            .with_bytes_body(move body)
+            .with_timeout(timeout)
+            .with_max_response_bytes(DEFAULT_MAX_RESPONSE_BYTES)
+    }
+    let req = match req_res {
+        .Ok(r) => move r
+        .Err(_) => return false
+    }
+    match try { http.Client.execute(req)? } {
+        .Ok(resp) => resp.is_ok()
+        .Err(_) => false
+    }
+}
+
+priv fn flush_otlp_handle(h: OtlpHttpHandle) needs { std.sys.Clock, http.Client } {
+    if !h.mode.is_active() {
+        return
+    }
+    let now = ids.TimestampNs.from_u64(current_wall_ns())
+    let batch = std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.drain_export_batch(now)
+    }
+    if batch.is_empty() {
+        return
+    }
+
+    if !batch.spans.is_empty() {
+        let trace_bytes = encode_export_trace_request(batch.spans.view_of())
+        let ok = post_protobuf_best_effort(h.traces_url, move trace_bytes, h.timeout)
+        std.sync.Shared.with_mutex(h.counters) { mut c =>
+            if ok {
+                c.exported_trace_batches = saturating_inc(c.exported_trace_batches)
+            } else {
+                c.export_errors = saturating_inc(c.export_errors)
+            }
+        }
+    }
+
+    if !batch.histograms.is_empty() {
+        let metric_bytes = encode_export_metrics_request(batch.histograms.view_of())
+        let ok = post_protobuf_best_effort(h.metrics_url, move metric_bytes, h.timeout)
+        std.sync.Shared.with_mutex(h.counters) { mut c =>
+            if ok {
+                c.exported_metric_batches = saturating_inc(c.exported_metric_batches)
+            } else {
+                c.export_errors = saturating_inc(c.export_errors)
+            }
+        }
+    }
+}
+
+/// Live OTLP/HTTP Protobuf `SelfTelemetry` layer composing cleanly with `http.Client`.
+///
+/// Provide it alongside `http.ClientFetch` (production) or `http.Client.Stub` (unit tests):
+///
+/// ```blood
+/// provide {
+///     http.DnsLookup
+///     http.ClientFetch(self_telemetry.client_fetch_config_for(endpoint))
+///     self_telemetry.SelfTelemetry.OtlpHttp(handle)
+/// } {
+///     ...
+/// }
+/// ```
+pub layer SelfTelemetry.OtlpHttp(
+    handle: OtlpHttpHandle
+): SelfTelemetry needs { std.sys.Clock, std.sys.Random, http.Client } {
+    fn mode() -> TelemetryMode { handle.mode }
+
+    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken {
+        if !handle.mode.instruments_ingest() {
+            return SpanToken.inactive()
+        }
+        begin_span_common(handle.state, .None, .None, signal, items)
+    }
+
+    fn end_ingest(token: SpanToken, error_msg: Option<view str>) {
+        finish_ingest_common(handle.state, token, error_msg)
+    }
+
+    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken {
+        if !handle.mode.is_active() {
+            return SpanToken.inactive()
+        }
+        let (pt, ps): (Option<ids.TraceId>, Option<ids.SpanId>) = match parent {
+            .Some(ctx) => (.Some(ctx.trace_id), .Some(ctx.parent_span_id))
+            .None => (.None, .None)
+        }
+        begin_span_common(handle.state, pt, ps, .Traces, 0i64)
+    }
+
+    fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        finish_rpc_common(handle.state, token, method, response_bytes, error_msg)
+    }
+
+    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken {
+        if !handle.mode.is_active() || !rpc_token.active {
+            return SpanToken.inactive()
+        }
+        begin_span_common(handle.state, rpc_token.trace_id, rpc_token.span_id, .Traces, 0i64)
+    }
+
+    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) {
+        finish_rpc_encode_common(handle.state, token, error_msg)
+    }
+
+    fn begin_retention() -> SpanToken {
+        if !handle.mode.is_active() {
+            return SpanToken.inactive()
+        }
+        begin_span_common(handle.state, .None, .None, .Traces, 0i64)
+    }
+
+    fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>) {
+        finish_retention_common(handle.state, token, bytes_before, bytes_after, error_msg)
+    }
+
+    fn flush() {
+        flush_otlp_handle(handle)
+    }
+}
