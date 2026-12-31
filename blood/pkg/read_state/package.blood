@@ -1,0 +1,10 @@
+Package {
+    name: "read_state"
+    caps: []
+    deps: [
+        Dep { name: "ingest" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -73,6 +73,15 @@ fi
 if [ -d "$ROOT/pkg/receiver_otlp_http" ]; then
   copy_pkg "pkg/receiver_otlp_http"
 fi
+if [ -d "$ROOT/pkg/read_state" ]; then
+  copy_pkg "pkg/read_state"
+fi
+if [ -d "$ROOT/pkg/query_ast" ]; then
+  copy_pkg "pkg/query_ast"
+fi
+if [ -d "$ROOT/pkg/shell_state" ]; then
+  copy_pkg "pkg/shell_state"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
@@ -98,16 +107,16 @@ FAIL=0
 write_probe() {
   local deps="$1"
   local body="$2"
+  local manifest_extra="${3:-}"
   rm -rf "$WS/probe"
   mkdir -p "$WS/probe"
-  cat > "$WS/probe/package.blood" <<EOF
-Package {
-    name: "probe"
-    deps: [
-$deps
-    ]
-}
-EOF
+  {
+    printf 'Package {\n    name: "probe"\n'
+    if [ -n "$manifest_extra" ]; then
+      printf '%s\n' "$manifest_extra"
+    fi
+    printf '    deps: [\n%s\n    ]\n}\n' "$deps"
+  } > "$WS/probe/package.blood"
   printf "%s\n" "$body" > "$WS/probe/lib.blood"
 }
 
@@ -115,7 +124,8 @@ run_positive() {
   local label="$1"
   local deps="$2"
   local body="$3"
-  write_probe "$deps" "$body"
+  local manifest_extra="${4:-}"
+  write_probe "$deps" "$body" "$manifest_extra"
   if out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1); then
     echo "PASS [positive control] $label"
     PASS=$((PASS + 1))
@@ -131,7 +141,8 @@ run_negative() {
   local expect_re="$2"
   local deps="$3"
   local body="$4"
-  write_probe "$deps" "$body"
+  local manifest_extra="${5:-}"
+  write_probe "$deps" "$body" "$manifest_extra"
   set +e
   out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1)
   rc=$?
@@ -332,6 +343,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_b4.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_b4.sh"
+fi
+
+# Slice C1 compile-fail proofs for read_state, query_ast, and shell_state boundaries and caps: [].
+if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_slice_c1.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"
