@@ -45,9 +45,10 @@ pub fn bench_query_completion_logical(mut b: std.perf.Bencher) -> u64 {
     let iter: u64 = 0u64
     while b.step() {
         let s: view str = inputs[std.u64.black_box(iter & 3u64)]
-        let ctx = completion_context(s, s.len())
-        acc = acc.wrapping_add(ctx.replace_span.end)
-        acc = acc.wrapping_add(ctx.unclosed_parens)
+        let ctx = completion_context(s, s.len(), false)
+        if ctx.replace_span() is .Some(sp) {
+            acc = acc.wrapping_add(sp.end)
+        }
         iter = iter.wrapping_add(1u64)
     }
     acc.black_box()
@@ -57,8 +58,10 @@ pub fn bench_query_completion_limit(mut b: std.perf.Bencher) -> u64 {
     let query = "span.attributes[\"http.method\"]::VARCHAR = \"POST\" AND duration > 250ms LIMIT 2"
     let acc: u64 = 0u64
     while b.step() {
-        let ctx = completion_context(query, query.len())
-        acc = acc.wrapping_add(ctx.replace_span.end)
+        let ctx = completion_context(query, query.len(), false)
+        if ctx.replace_span() is .Some(sp) {
+            acc = acc.wrapping_add(sp.end)
+        }
     }
     acc.black_box()
 }
@@ -74,8 +77,37 @@ pub fn bench_query_completion_value(mut b: std.perf.Bencher) -> u64 {
     let iter: u64 = 0u64
     while b.step() {
         let s: view str = inputs[std.u64.black_box(iter & 3u64)]
-        let ctx = completion_context(s, s.len())
-        acc = acc.wrapping_add(ctx.replace_span.end)
+        let ctx = completion_context(s, s.len(), false)
+        if ctx.replace_span() is .Some(sp) {
+            acc = acc.wrapping_add(sp.end)
+        }
+        iter = iter.wrapping_add(1u64)
+    }
+    acc.black_box()
+}
+
+pub fn bench_query_completion_field_rank(mut b: std.perf.Bencher) -> u64 {
+    let catalog: Vec<FieldCandidate> = [
+        FieldCandidate.native_primary("name", "span")
+        FieldCandidate.native_primary("kind", "span")
+        FieldCandidate.native_primary("duration", "span")
+        FieldCandidate.native_primary("statusCode", "span")
+        FieldCandidate.native_secondary("serviceIdentity", "resource")
+        FieldCandidate.native_secondary("scope.name", "scope")
+        FieldCandidate.native_secondary("droppedAttributesCount", "span")
+        FieldCandidate.attribute_flat("service.name", "resource.attributes[\"service.name\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("service.version", "resource.attributes[\"service.version\"]::VARCHAR", "resource")
+        FieldCandidate.attribute_flat("http.route", "span.attributes[\"http.route\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("http.request.method", "span.attributes[\"http.request.method\"]::VARCHAR", "span")
+        FieldCandidate.attribute_flat("payment.timeout_ms", "span.attributes[\"payment.timeout_ms\"]::BIGINT", "span")
+        FieldCandidate.attribute_flat("[\"service\",\"name\"]", "span.attributes[\"service\"][\"name\"]::VARCHAR", "span").with_nested_path("service.name")
+    ]
+    let prefixes: Vec<str> = ["http.r", "service", "", "notafield"]
+    let acc: u64 = 0u64
+    let iter: u64 = 0u64
+    while b.step() {
+        let ranked = rank_field_candidates(catalog.view_of(), prefixes[std.u64.black_box(iter & 3u64)], COMPLETION_DISPLAY_CAP)
+        acc = acc.wrapping_add(ranked.len())
         iter = iter.wrapping_add(1u64)
     }
     acc.black_box()
