@@ -35,7 +35,7 @@ function mountEvidence() {
     options: {
       startTime: '1000000000',
       endTime: '2000000000',
-      queries: homeQueries(parseQuery("search('A')", [])),
+      queries: homeQueries(parseQuery("'A'", [])),
     },
     revision: 0,
   }
@@ -199,7 +199,7 @@ it.each(['page-first', 'replacement-first'] as const)(
         options: {
           startTime: '3000000000',
           endTime: '4000000000',
-          queries: homeQueries(parseQuery("search('B')", [])),
+          queries: homeQueries(parseQuery("'B'", [])),
         },
         revision: 1,
       },

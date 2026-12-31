@@ -1182,3 +1182,230 @@ describe('built-in boolean, int64, float64, and dotted duration validation', () 
     }
   })
 })
+
+describe('streamlined one-form-per-concept grammar', () => {
+  it('rejects <> with a targeted inequality diagnostic while keeping !=', () => {
+    const valid = expectCondition(
+      parseQuery('statusCode != Error', contractFields)
+    )
+    expect(valid.query.operator.symbol).toBe('!=')
+
+    for (const input of ['statusCode <> Error', 'statusCode<>Error']) {
+      expect(() => parseQuery(input, contractFields)).toThrow(
+        'Use != for inequality'
+      )
+      const errors = validateQuery(input, contractFields)
+      expect(errors).toEqual([
+        {
+          from: input.indexOf('<>'),
+          to: input.indexOf('<>') + 2,
+          message: 'Use != for inequality',
+        },
+      ])
+    }
+
+    // <> inside a quoted value remains ordinary literal text.
+    expect(
+      expectCondition(parseQuery('body = "a<>b"', contractFields)).query.value
+    ).toBe('a<>b')
+  })
+
+  it('keeps IS NULL / IS NOT NULL and rejects EXISTS(...) with a clear diagnostic', () => {
+    for (const input of [
+      'EXISTS(statusCode)',
+      'exists(body)',
+      'NOT EXISTS(statusCode)',
+      'not exists(body)',
+      'EXISTS(resource.attributes["env"]::VARCHAR)',
+      'EXISTS("body")',
+      'EXISTS(body) AND statusCode = Error',
+    ]) {
+      expect(() => parseQuery(input, contractFields, 'traces')).toThrow(
+        'Use IS NOT NULL or IS NULL instead of EXISTS(...)'
+      )
+      expect(validateQuery(input, contractFields, 'traces')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            message: 'Use IS NOT NULL or IS NULL instead of EXISTS(...)',
+          }),
+        ])
+      )
+    }
+
+    // Non-keyword function-shaped snippets stay free text.
+    const free = expectText(parseQuery('connect(127.0.0.1)', contractFields))
+    expect(free.query.value).toBe('connect(127.0.0.1)')
+    expect(validateQuery('connect(127.0.0.1)', contractFields)).toEqual([])
+    expect(validateQuery('not found', contractFields)).toEqual([])
+    expect(
+      expectText(parseQuery('not found', contractFields)).query.value
+    ).toBe('not found')
+  })
+
+  it('rejects LIKE and NOT LIKE with a targeted diagnostic while keeping CONTAINS and REGEXP', () => {
+    for (const [input, token] of [
+      ["body LIKE 'GET %'", 'LIKE'],
+      ['body like "GET %"', 'like'],
+      ["body NOT LIKE 'GET %'", 'NOT LIKE'],
+      ['body not like "GET %"', 'not like'],
+      ['span.attributes["k"] LIKE "%x%"', 'LIKE'],
+    ] as const) {
+      expect(() => parseQuery(input, contractFields, 'traces')).toThrow(
+        'Use CONTAINS for substrings or REGEXP for patterns'
+      )
+      const errors = validateQuery(input, contractFields, 'traces')
+      expect(errors).toEqual([
+        {
+          from: input.indexOf(token),
+          to: input.indexOf(token) + token.length,
+          message: 'Use CONTAINS for substrings or REGEXP for patterns',
+        },
+      ])
+    }
+
+    // The word "like" remains usable as a literal value or standalone free text.
+    expect(
+      expectCondition(parseQuery('body = like', contractFields)).query.value
+    ).toBe('like')
+    expect(expectText(parseQuery('like', contractFields)).query.value).toBe(
+      'like'
+    )
+    expect(validateQuery('like', contractFields)).toEqual([])
+  })
+
+  it('allows unstructured free text starting with where and rejects leading WHERE on structured queries', () => {
+    for (const input of [
+      'where did connection fail',
+      'where',
+      'where (error) happened',
+      'where "timeout" occurred',
+    ]) {
+      expect(expectText(parseQuery(input, contractFields)).query.value).toBe(
+        input
+      )
+      expect(validateQuery(input, contractFields)).toEqual([])
+    }
+
+    const withLimit = parseSearchRequest(
+      'where did connection fail LIMIT 10',
+      contractFields
+    )
+    expect(expectText(withLimit?.predicate).query.value).toBe(
+      'where did connection fail'
+    )
+    expect(withLimit?.limit).toBe(10)
+    expect(
+      validateQuery('where did connection fail LIMIT 10', contractFields)
+    ).toEqual([])
+
+    const whereField: FieldDefinition = {
+      name: 'where',
+      type: 'string',
+      owner: 'span',
+      path: ['attributes', 'where'],
+      operators: [OPERATORS.EQUALS, OPERATORS.CONTAINS],
+    }
+    expect(
+      expectCondition(parseQuery('where = prod', [whereField])).query.value
+    ).toBe('prod')
+    expect(
+      expectCondition(parseQuery('body = where', contractFields)).query.value
+    ).toBe('where')
+
+    for (const input of [
+      'WHERE statusCode = Error',
+      'where body contains "disk" and statusCode = Error',
+      'WHERE "checkout"',
+      'WHERE "checkout" AND statusCode = Error',
+      'WHERE (body = a OR body = b)',
+      '  WHERE statusCode = Error',
+    ]) {
+      expect(() => parseSearchRequest(input, contractFields)).toThrow(
+        'Omit leading WHERE in search queries'
+      )
+      const trimmedOffset = input.length - input.trimStart().length
+      expect(validateQuery(input, contractFields)).toEqual([
+        {
+          from: trimmedOffset,
+          to: trimmedOffset + 5,
+          message: 'Omit leading WHERE in search queries',
+        },
+      ])
+    }
+
+    expect(() =>
+      parseSearchRequest('WHERE statusCode = Error LIMIT 5', contractFields)
+    ).toThrow('Omit leading WHERE in search queries')
+  })
+
+  it('rejects search("...") and supports direct quoted strings standalone and inside AND/OR/groups', () => {
+    for (const input of [
+      'search("checkout")',
+      "search('checkout')",
+      'SEARCH("checkout")',
+      'search("checkout") AND statusCode = Error',
+    ]) {
+      expect(() => parseQuery(input, contractFields)).toThrow(
+        'Use a quoted string "..." directly instead of search("...")'
+      )
+      expect(validateQuery(input, contractFields)).toEqual([
+        expect.objectContaining({
+          from: 0,
+          message:
+            'Use a quoted string "..." directly instead of search("...")',
+        }),
+      ])
+    }
+
+    expect(
+      expectText(parseQuery('"checkout service"', contractFields)).query.value
+    ).toBe('checkout service')
+    expect(
+      expectText(parseQuery("'disk full'", contractFields)).query.value
+    ).toBe('disk full')
+    expect(
+      expectText(parseQuery('("checkout service")', contractFields)).query.value
+    ).toBe('checkout service')
+    expect(validateQuery('"checkout service"', contractFields)).toEqual([])
+
+    const withLimit = parseSearchRequest('"checkout" limit 50', contractFields)
+    expect(expectText(withLimit?.predicate).query.value).toBe('checkout')
+    expect(withLimit?.limit).toBe(50)
+    expect(validateQuery('"checkout" limit 50', contractFields)).toEqual([])
+
+    const combined = expectGroup(
+      parseQuery('"checkout" and statusCode = Error', contractFields)
+    )
+    expect(combined.group.operator).toBe('AND')
+    expect(expectText(combined.group.children[0]).query.value).toBe('checkout')
+    expect(expectCondition(combined.group.children[1]).query.value).toBe(
+      'Error'
+    )
+    expect(
+      validateQuery('"checkout" and statusCode = Error', contractFields)
+    ).toEqual([])
+
+    const grouped = expectGroup(
+      parseQuery(
+        '("timeout" or "deadline") and duration > 100ms',
+        durationFields
+      )
+    )
+    expect(grouped.group.operator).toBe('AND')
+    const orGroup = expectGroup(grouped.group.children[0])
+    expect(orGroup.group.operator).toBe('OR')
+    expect(expectText(orGroup.group.children[0]).query.value).toBe('timeout')
+    expect(expectText(orGroup.group.children[1]).query.value).toBe('deadline')
+    expect(expectCondition(grouped.group.children[1]).query.value).toBe(
+      '100000000'
+    )
+
+    // Unstructured snippets containing quotes remain plain free-text search.
+    for (const input of ['error: "timeout"', '"foo" "bar"', 'search failed']) {
+      expect(expectText(parseQuery(input, contractFields)).query.value).toBe(
+        input
+      )
+      expect(validateQuery(input, contractFields)).toEqual([])
+    }
+  })
+})

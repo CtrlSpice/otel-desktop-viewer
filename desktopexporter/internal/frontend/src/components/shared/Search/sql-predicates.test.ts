@@ -9,7 +9,7 @@ const fields = getStaticFieldsForSearch('traces')
 describe('SQL-shaped telemetry predicates', () => {
   it('lowers inclusive duration ranges into the existing Boolean tree', () => {
     const parsed = parseSearchRequest(
-      "WHERE duration BETWEEN 500ms AND 2s OR name LIKE 'GET %' LIMIT 7",
+      "duration BETWEEN 500ms AND 2s OR name CONTAINS 'GET ' LIMIT 7",
       fields,
       'traces'
     )
@@ -29,7 +29,7 @@ describe('SQL-shaped telemetry predicates', () => {
               ],
             },
           },
-          { query: { operator: { symbol: 'LIKE' }, value: 'GET %' } },
+          { query: { operator: { symbol: 'CONTAINS' }, value: 'GET ' } },
         ],
       },
     })
@@ -83,9 +83,10 @@ describe('SQL-shaped telemetry predicates', () => {
 
   it.each([
     'name = (a, b)',
-    'WHERE name IS 42',
-    'WHERE duration BETWEEN 1s AND bad',
-    "WHERE name = 'x'; DROP TABLE spans",
+    'name IS 42',
+    'duration BETWEEN 1s AND bad',
+    "name = 'x'; DROP TABLE spans",
+    "WHERE name = 'x'",
   ])('rejects invalid predicates: %s', text => {
     expect(() => parseSearchRequest(text, fields)).toThrow()
     expect(validateQuery(text, fields).length).toBeGreaterThan(0)

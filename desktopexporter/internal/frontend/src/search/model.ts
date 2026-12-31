@@ -44,8 +44,6 @@ export const OPERATORS = {
   REGEX: { label: 'matches regex', symbol: 'REGEXP' },
   CONTAINS: { label: 'contains', symbol: 'CONTAINS' },
   NOT_CONTAINS: { label: 'does not contain', symbol: 'NOT CONTAINS' },
-  LIKE: { label: 'matches pattern', symbol: 'LIKE' },
-  NOT_LIKE: { label: 'does not match pattern', symbol: 'NOT LIKE' },
 
   // Set Operations
   IN: { label: 'is one of', symbol: 'IN' },
@@ -122,8 +120,6 @@ export function getOperatorsForFieldType(fieldType: FieldType): Operator[] {
         OPERATORS.NOT_EQUALS,
         OPERATORS.CONTAINS,
         OPERATORS.NOT_CONTAINS,
-        OPERATORS.LIKE,
-        OPERATORS.NOT_LIKE,
         OPERATORS.REGEX,
         OPERATORS.IN,
         OPERATORS.NOT_IN,

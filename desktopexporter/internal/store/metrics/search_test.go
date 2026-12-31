@@ -727,7 +727,7 @@ func TestMetricSearch_DatapointAndExemplarLabels(t *testing.T) {
 		}
 	})
 
-	t.Run("LIKE on a datapoint label", func(t *testing.T) {
+	t.Run("CONTAINS on a datapoint label", func(t *testing.T) {
 		got := search(t, "datapoint", "memory.type", "CONTAINS", "hea")
 		require.Len(t, got, 1)
 		assert.Equal(t, "gauge_metric", got[0]["name"])

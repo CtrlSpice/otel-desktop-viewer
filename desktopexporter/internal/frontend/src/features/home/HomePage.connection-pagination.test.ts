@@ -28,7 +28,7 @@ it.each([
     if (change === 'query') {
       await fireEvent.input(
         view.getByRole('searchbox', { name: 'Search telemetry' }),
-        { target: { value: 'search("new")' } }
+        { target: { value: '"new"' } }
       )
       await refresh()
     } else navigate('/?start=3000&end=4000')

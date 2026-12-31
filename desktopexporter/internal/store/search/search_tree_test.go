@@ -182,20 +182,25 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expectedParams: []NamedParam{{"value_2", []any{"test1", "test2", "test3"}}},
 		},
 		{
-			name:           "LIKE renders lowercase without changing pattern case",
-			expression:     "Name",
-			operator:       "LIKE",
-			value:          "SELECT%",
-			expectedSQL:    "Name like $3",
-			expectedParams: []NamedParam{{"value_2", "SELECT%"}},
+			name:       "<> operator is rejected with != hint",
+			expression: "Name",
+			operator:   "<>",
+			value:      "test",
+			wantErr:    true,
 		},
 		{
-			name:           "NOT LIKE renders lowercase without changing pattern case",
-			expression:     "Name",
-			operator:       "NOT LIKE",
-			value:          "SELECT%",
-			expectedSQL:    "Name not like $3",
-			expectedParams: []NamedParam{{"value_2", "SELECT%"}},
+			name:       "LIKE operator is rejected",
+			expression: "Name",
+			operator:   "LIKE",
+			value:      "SELECT%",
+			wantErr:    true,
+		},
+		{
+			name:       "NOT LIKE operator is rejected",
+			expression: "Name",
+			operator:   "NOT LIKE",
+			value:      "SELECT%",
+			wantErr:    true,
 		},
 		{
 			// Null checks use dedicated operators rather than a sentinel value.
@@ -1011,8 +1016,6 @@ func TestBuildOperatorCondition_EscapesLikeMetacharacters(t *testing.T) {
 		{"NOT CONTAINS", `Name not like $1 escape '\'`, `%a\_b\%c\\d%`},
 		{"^", `Name like $1 escape '\'`, `a\_b\%c\\d%`},
 		{"$", `Name like $1 escape '\'`, `%a\_b\%c\\d`},
-		{"LIKE", "Name like $1", `a_b%c\d`},
-		{"NOT LIKE", "Name not like $1", `a_b%c\d`},
 	} {
 		t.Run(tc.operator, func(t *testing.T) {
 			params := []NamedParam{}
