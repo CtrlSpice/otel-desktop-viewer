@@ -1,0 +1,192 @@
+namespace hostguard
+
+priv fn draw_biased_u16(mut t: std.Tape) -> u16 {
+    match t.pick(6u64) {
+        0u64 => 0u16
+        1u64 => 1u16
+        2u64 => 0xffffu16
+        3u64 => 0x2001u16
+        4u64 => 0x0db8u16
+        _ => (std.Draw.draw<u64>(mut t) & 0xffffu64).to_u16()
+    }
+}
+
+priv fn check_ipv4_roundtrip(a: u8, b: u8, c: u8, d: u8) -> bool {
+    let ip = Ipv4.from_octets(a, b, c, d)
+    let text = ip.to_canonical_str()
+    let .Some(parsed) = Ipv4.parse(text) else {
+        return false
+    }
+    if parsed != ip {
+        return false
+    }
+    if ip.is_unspecified() {
+        return parse_host_port(text) is .None && parse_origin("http://${text}") is .None
+    }
+    let .Some(hp) = parse_host_port(text) else {
+        return false
+    }
+    hp.host == .Ipv4 { addr: ip } && hp.port is .None
+}
+
+priv fn format_u16_hex(v: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    push_u16_hex_minimal(v, mut out)
+    out.into_str_lossy()
+}
+
+priv fn check_ipv6_roundtrip(segs: [u16; 8]) -> bool {
+    let ip = Ipv6.from_segments(segs)
+    if ip.is_4_in_6() {
+        // 4-in-6 literals must parse via raw IPv6 parsing (proving valid hex syntax),
+        // yet always be rejected by canonical IPv6 and Host parsing.
+        let s_hex = "0:0:0:0:0:ffff:${format_u16_hex(segs[6])}:${format_u16_hex(segs[7])}"
+        return Ipv6.parse_bytes_raw(s_hex) == .Some(ip)
+            && Ipv6.parse_canonical(s_hex) is .None
+            && parse_host_port("[${s_hex}]") is .None
+    }
+    let text = ip.to_canonical_str()
+    let .Some(parsed) = Ipv6.parse_canonical(text) else {
+        return false
+    }
+    if parsed != ip {
+        return false
+    }
+    // Formatting must be idempotent.
+    if parsed.to_canonical_str() != text {
+        return false
+    }
+    // Unspecified :: must always be rejected by ParseHostPort / ParseOrigin.
+    if ip.is_unspecified() {
+        return parse_host_port("[${text}]") is .None
+            && parse_origin("http://[${text}]") is .None
+    }
+    let .Some(hp) = parse_host_port("[${text}]:8080") else {
+        return false
+    }
+    hp.host == .Ipv6 { addr: ip }
+        && hp.port == .Some(8080u16)
+        && is_same_origin("http://[${text}]:8080", "[${text}]:8080")
+}
+
+priv fn check_uninitialized_always_fails_closed(s1: str, s2: str, s3: str) -> bool {
+    let zero = HostMatcher.uninitialized()
+    !zero.matches_host(s1)
+        && !zero.allow_cors_origin(s1)
+        && !zero.allow_origin(s1, s2, s3)
+}
+
+priv fn check_parsers_crash_free_and_safe(s1: str, s2: str, s3: str) -> bool {
+    let _p = parse_host_port(s1)
+    let _o = parse_origin(s1)
+    let _b = parse_explicit_bind_host(s1)
+    let _port = is_valid_port(s1)
+    let _lh = is_loopback_host(s1)
+    let _lo = is_loopback_origin(s1)
+    let _so = is_same_origin(s1, s2)
+
+    let single: [str] = [s1.clone()]
+    let ah = match try parse_allowed_hosts(single) {
+        .Ok(parsed) => {
+            // Unspecified addresses must never enter AllowedHosts.
+            if parsed.matches_host("0.0.0.0") || parsed.matches_host("::") {
+                return false
+            }
+            move parsed
+        }
+        .Err(_) => AllowedHosts.empty()
+    }
+
+    let m = HostMatcher.new(s2, move ah)
+    // Unspecified hosts must always be denied regardless of bind or allowed config.
+    if m.matches_host("0.0.0.0") || m.matches_host("0.0.0.0:8000") || m.matches_host("[::]") || m.matches_host("[::]:8000") {
+        return false
+    }
+    let _mh = m.matches_host(s3)
+    let _ac = m.allow_cors_origin(s1)
+    let _ao = m.allow_origin(s1, s2, s3)
+
+    // Wildcard bind without AllowedHosts must NEVER allow non-loopback CORS origins.
+    let wild = HostMatcher.new("0.0.0.0:8000", AllowedHosts.empty())
+    if wild.allow_cors_origin(s1) && !is_loopback_origin(s1) {
+        return false
+    }
+    check_uninitialized_always_fails_closed(s1, s2, s3)
+}
+
+// --- Property tests ---
+
+test "property: Ipv4 canonical round-trip and unspecified rejection" {
+    assert check_ipv4_roundtrip(0u8, 0u8, 0u8, 0u8)
+    assert check_ipv4_roundtrip(127u8, 0u8, 0u8, 1u8)
+    assert check_ipv4_roundtrip(255u8, 255u8, 255u8, 255u8)
+    verify.property(.{ name: "hostguard_ipv4_roundtrip", seed: 401u64, trials: 256u64 }) { mut t =>
+        let a = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+        let b = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+        let c = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+        let d = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+        check_ipv4_roundtrip(a, b, c, d)
+    }
+}
+
+test "property: Ipv6 RFC 5952 round-trip, idempotency, and 4-in-6 / unspecified rejection" {
+    assert check_ipv6_roundtrip([0u16; 8])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0u16, 0u16])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0x7f00u16, 1u16])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0xffffu16, 0xffffu16])
+    verify.property(.{ name: "hostguard_ipv6_roundtrip", seed: 402u64, trials: 256u64 }) { mut t =>
+        let segs: [u16; 8] = [
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+            draw_biased_u16(mut t)
+        ]
+        let mapped: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, segs[6], segs[7]]
+        check_ipv6_roundtrip(segs) && check_ipv6_roundtrip(mapped)
+    }
+}
+
+test "property: arbitrary inputs never crash parsers, violate unspecified guard, or bypass wildcard CORS" {
+    verify.property(.{ name: "hostguard_crash_free_and_safe", seed: 403u64, trials: 256u64 }) { mut t =>
+        let s1 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        let s2 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        let s3 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        check_parsers_crash_free_and_safe(s1, s2, s3)
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: IPv4 and IPv6 canonical round-trip" (_seed: u64, mut t: std.Tape) {
+    let a = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+    let b = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+    let c = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+    let d = (std.Draw.draw<u64>(mut t) & 0xffu64).to_u8()
+    assert check_ipv4_roundtrip(a, b, c, d)
+
+    let segs: [u16; 8] = [
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+        draw_biased_u16(mut t)
+    ]
+    let mapped: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, segs[6], segs[7]]
+    assert check_ipv6_roundtrip(segs)
+    assert check_ipv6_roundtrip(mapped)
+}
+
+test "fuzz: hostguard parsers and matchers on arbitrary strings" (_seed: u64, mut t: std.Tape) {
+    let s1 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    let s2 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    let s3 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    assert check_parsers_crash_free_and_safe(s1, s2, s3)
+}

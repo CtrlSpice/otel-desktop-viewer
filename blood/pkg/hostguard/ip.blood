@@ -1,0 +1,383 @@
+namespace hostguard
+
+/// Canonical IPv4 address packed in big-endian octet order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Ipv4 {
+    priv bits: u32
+}
+
+/// Canonical 128-bit IPv6 address stored as two big-endian 64-bit halves.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Ipv6 {
+    priv hi: u64
+    priv lo: u64
+}
+
+// --- Ipv4 ---
+
+pub fn Ipv4.from_octets(a: u8, b: u8, c: u8, d: u8) -> Ipv4 {
+    let bits: u32 = (a.to_u32() << 24u32)
+        | (b.to_u32() << 16u32)
+        | (c.to_u32() << 8u32)
+        | d.to_u32()
+    Ipv4 { bits }
+}
+
+pub fn Ipv4.unspecified() -> Ipv4 {
+    Ipv4 { bits: 0u32 }
+}
+
+pub fn Ipv4.loopback() -> Ipv4 {
+    Ipv4.from_octets(127u8, 0u8, 0u8, 1u8)
+}
+
+pub fn Ipv4.bits(ip: Ipv4) -> u32 { ip.bits }
+
+pub fn Ipv4.octets(ip: Ipv4) -> [u8; 4] {
+    [
+        ((ip.bits >> 24u32) & 0xffu32).to_u8()
+        ((ip.bits >> 16u32) & 0xffu32).to_u8()
+        ((ip.bits >> 8u32) & 0xffu32).to_u8()
+        (ip.bits & 0xffu32).to_u8()
+    ]
+}
+
+pub fn Ipv4.is_unspecified(ip: Ipv4) -> bool {
+    ip.bits == 0u32
+}
+
+/// Reports whether `ip` is the exact `127.0.0.1` loopback literal (matching Go `hostguard`).
+pub fn Ipv4.is_loopback_exact(ip: Ipv4) -> bool {
+    ip.bits == 0x7f00_0001u32
+}
+
+/// Strictly parses a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`)
+/// with no leading zeros, matching Go `netip.ParseAddr` for IPv4 with zero heap allocations.
+pub fn Ipv4.parse_bytes(b: [u8]) -> Option<Ipv4> {
+    if b.len < 7u64 || b.len > 15u64 {
+        return .None
+    }
+    let octets: [u8; 4] = [0u8; 4]
+    let part: u64 = 0u64
+    let i: u64 = 0u64
+    while part < 4u64 {
+        if i >= b.len {
+            return .None
+        }
+        let first = b[i]
+        if first < '0' || first > '9' {
+            return .None
+        }
+        let val: u32 = (first - '0').to_u32()
+        i += 1u64
+        let digits: u64 = 1u64
+        while i < b.len && b[i] != '.' {
+            // Leading zeros like "00" or "01" are rejected to match Go netip.ParseAddr.
+            if first == '0' {
+                return .None
+            }
+            let c = b[i]
+            if c < '0' || c > '9' || digits == 3u64 {
+                return .None
+            }
+            val = val * 10u32 + (c - '0').to_u32()
+            digits += 1u64
+            i += 1u64
+        }
+        if val > 255u32 {
+            return .None
+        }
+        octets[part] = val.to_u8()
+        if part < 3u64 {
+            if i >= b.len || b[i] != '.' {
+                return .None
+            }
+            i += 1u64
+        } else if i != b.len {
+            return .None
+        }
+        part += 1u64
+    }
+    .Some(Ipv4.from_octets(octets[0], octets[1], octets[2], octets[3]))
+}
+
+pub fn Ipv4.parse(s: str) -> Option<Ipv4> {
+    let b: [u8] = s
+    Ipv4.parse_bytes(b)
+}
+
+pub fn Ipv4.push_canonical_into(ip: Ipv4, mut out: std.bytes.Bytes) {
+    let oct = ip.octets()
+    out.push_u64(oct[0].to_u64())
+    out.push_byte('.')
+    out.push_u64(oct[1].to_u64())
+    out.push_byte('.')
+    out.push_u64(oct[2].to_u64())
+    out.push_byte('.')
+    out.push_u64(oct[3].to_u64())
+}
+
+pub fn Ipv4.to_canonical_str(ip: Ipv4) -> str {
+    let out = std.bytes.Bytes.new()
+    ip.push_canonical_into(mut out)
+    out.into_str_lossy()
+}
+
+// --- Ipv6 ---
+
+pub fn Ipv6.from_parts(hi: u64, lo: u64) -> Ipv6 {
+    Ipv6 { hi, lo }
+}
+
+pub fn Ipv6.from_segments(s: [u16; 8]) -> Ipv6 {
+    let hi: u64 = (s[0].to_u64() << 48u64)
+        | (s[1].to_u64() << 32u64)
+        | (s[2].to_u64() << 16u64)
+        | s[3].to_u64()
+    let lo: u64 = (s[4].to_u64() << 48u64)
+        | (s[5].to_u64() << 32u64)
+        | (s[6].to_u64() << 16u64)
+        | s[7].to_u64()
+    Ipv6 { hi, lo }
+}
+
+pub fn Ipv6.unspecified() -> Ipv6 {
+    Ipv6 { hi: 0u64, lo: 0u64 }
+}
+
+pub fn Ipv6.loopback() -> Ipv6 {
+    Ipv6 { hi: 0u64, lo: 1u64 }
+}
+
+pub fn Ipv6.hi(ip: Ipv6) -> u64 { ip.hi }
+
+pub fn Ipv6.lo(ip: Ipv6) -> u64 { ip.lo }
+
+pub fn Ipv6.segments(ip: Ipv6) -> [u16; 8] {
+    [
+        ((ip.hi >> 48u64) & 0xffffu64).to_u16()
+        ((ip.hi >> 32u64) & 0xffffu64).to_u16()
+        ((ip.hi >> 16u64) & 0xffffu64).to_u16()
+        (ip.hi & 0xffffu64).to_u16()
+        ((ip.lo >> 48u64) & 0xffffu64).to_u16()
+        ((ip.lo >> 32u64) & 0xffffu64).to_u16()
+        ((ip.lo >> 16u64) & 0xffffu64).to_u16()
+        (ip.lo & 0xffffu64).to_u16()
+    ]
+}
+
+pub fn Ipv6.is_unspecified(ip: Ipv6) -> bool {
+    ip.hi == 0u64 && ip.lo == 0u64
+}
+
+pub fn Ipv6.is_loopback(ip: Ipv6) -> bool {
+    ip.hi == 0u64 && ip.lo == 1u64
+}
+
+/// Reports whether `ip` falls in the IPv4-mapped IPv6 prefix `::ffff:0:0/96`,
+/// matching Go `netip.Addr.Is4In6()`.
+pub fn Ipv6.is_4_in_6(ip: Ipv6) -> bool {
+    ip.hi == 0u64 && (ip.lo >> 32u64) == 0xffffu64
+}
+
+/// Parses an RFC 4291 IPv6 literal without a `%zone` suffix (including trailing
+/// IPv4 dotted-quad notation such as `::192.0.2.1` or `::ffff:127.0.0.1`),
+/// matching Go `netip.ParseAddr` with zero heap allocations.
+pub fn Ipv6.parse_bytes_raw(b: [u8]) -> Option<Ipv6> {
+    // Shortest valid IPv6 is "::" (2 bytes); longest without zone is
+    // "0000:0000:0000:0000:0000:0000:255.255.255.255" (45 bytes).
+    if b.len < 2u64 || b.len > 45u64 {
+        return .None
+    }
+
+    let segs: [u16; 8] = [0u16; 8]
+    let count: u64 = 0u64
+    let ellipsis: Option<u64> = .None
+    let i: u64 = 0u64
+
+    if b[0] == ':' {
+        if b[1] != ':' {
+            return .None
+        }
+        ellipsis = .Some(0u64)
+        i = 2u64
+        if i == b.len {
+            return .Some(Ipv6.unspecified())
+        }
+    }
+
+    while i < b.len {
+        if count == 8u64 {
+            return .None
+        }
+
+        // Detect an embedded IPv4 dotted-quad suffix before the next colon.
+        let start = i
+        let has_dot: bool = false
+        let scan: u64 = i
+        while scan < b.len && b[scan] != ':' {
+            if b[scan] == '.' {
+                has_dot = true
+                break
+            }
+            scan += 1u64
+        }
+        if has_dot {
+            if count > 6u64 {
+                return .None
+            }
+            let .Some(v4) = Ipv4.parse_bytes(b[start..b.len]) else {
+                return .None
+            }
+            let oct = v4.octets()
+            segs[count] = (oct[0].to_u16() << 8u16) | oct[1].to_u16()
+            segs[count + 1u64] = (oct[2].to_u16() << 8u16) | oct[3].to_u16()
+            count += 2u64
+            i = b.len
+            break
+        }
+
+        let val: u16 = 0u16
+        let digits: u64 = 0u64
+        while i < b.len && b[i] != ':' {
+            let .Some(nib) = std.enc.hex_nibble(b[i]) else {
+                return .None
+            }
+            if digits == 4u64 {
+                return .None
+            }
+            val = (val << 4u16) | nib.to_u16()
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 {
+            return .None
+        }
+        segs[count] = val
+        count += 1u64
+
+        if i == b.len {
+            break
+        }
+        // Consume ':' separator.
+        i += 1u64
+        if i == b.len {
+            return .None
+        }
+        if b[i] == ':' {
+            if ellipsis is .Some(_) {
+                return .None
+            }
+            ellipsis = .Some(count)
+            i += 1u64
+            if i == b.len {
+                break
+            }
+        }
+    }
+
+    match ellipsis {
+        .None => {
+            if count != 8u64 {
+                return .None
+            }
+            .Some(Ipv6.from_segments(segs))
+        }
+        .Some(pos) => {
+            // "::" must compress at least one zero 16-bit group (RFC 4291 / Go netip).
+            if count >= 8u64 {
+                return .None
+            }
+            let zeros = 8u64 - count
+            let out: [u16; 8] = [0u16; 8]
+            for k in 0u64..pos {
+                out[k] = segs[k]
+            }
+            for k in pos..count {
+                out[k + zeros] = segs[k]
+            }
+            .Some(Ipv6.from_segments(out))
+        }
+    }
+}
+
+/// Parses a canonical non-zoned, non-4-in-6 IPv6 address (matching Go `netip.ParseAddr`
+/// combined with `isCanonicalIPv6`), with zero heap allocations.
+pub fn Ipv6.parse_canonical_bytes(b: [u8]) -> Option<Ipv6> {
+    let .Some(ip) = Ipv6.parse_bytes_raw(b) else {
+        return .None
+    }
+    if ip.is_4_in_6() {
+        return .None
+    }
+    .Some(ip)
+}
+
+pub fn Ipv6.parse_canonical(s: str) -> Option<Ipv6> {
+    let b: [u8] = s
+    Ipv6.parse_canonical_bytes(b)
+}
+
+priv fn push_u16_hex_minimal(v: u16, mut out: std.bytes.Bytes) {
+    if v == 0u16 {
+        out.push_byte('0')
+        return
+    }
+    let started: bool = false
+    let shift: u64 = 12u64
+    loop {
+        let nib = ((v.to_u64() >> shift) & 0xfu64)
+        if nib != 0u64 || started {
+            started = true
+            out.push_byte(std.enc.hex_digit_lower(nib))
+        }
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+/// Appends the RFC 5952 canonical lowercase representation of a non-4-in-6 IPv6 address,
+/// matching Go `netip.Addr.String()`.
+pub fn Ipv6.push_canonical_into(ip: Ipv6, mut out: std.bytes.Bytes) {
+    let segs = ip.segments()
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if segs[i] == 0u16 {
+            let run_start = i
+            while i < 8u64 && segs[i] == 0u16 {
+                i += 1u64
+            }
+            let run_len = i - run_start
+            if run_len >= 2u64 && run_len > best_len {
+                best_start = run_start
+                best_len = run_len
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        if best_len >= 2u64 && idx == best_start {
+            out.push_str("::")
+            idx += best_len
+            continue
+        }
+        if idx > 0u64 && !(best_len >= 2u64 && idx == best_start + best_len) {
+            out.push_byte(':')
+        }
+        push_u16_hex_minimal(segs[idx], mut out)
+        idx += 1u64
+    }
+}
+
+pub fn Ipv6.to_canonical_str(ip: Ipv6) -> str {
+    let out = std.bytes.Bytes.new()
+    ip.push_canonical_into(mut out)
+    out.into_str_lossy()
+}

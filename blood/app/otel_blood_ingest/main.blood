@@ -631,6 +631,9 @@ priv fn run_cli() -> u8 needs {
         for i in 1u64..args.len() { rest.push(args[i].clone()) }
         return run_mcp_stdio_subcommand(rest.view_of())
     }
+    if first == "hostguard-eval" {
+        return run_hostguard_eval_subcommand()
+    }
     if is_read_or_session_subcommand(first) {
         let rest: Vec<str> = []
         for i in 1u64..args.len() { rest.push(args[i].clone()) }
