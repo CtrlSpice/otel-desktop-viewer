@@ -1,5 +1,6 @@
 const VALUE_FLAGS = new Set([
   '--host',
+  '--allowed-host',
   '--http',
   '--grpc',
   '--browser-port',

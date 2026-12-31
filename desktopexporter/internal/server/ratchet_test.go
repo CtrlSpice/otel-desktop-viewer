@@ -178,7 +178,9 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		s.server.Handler.ServeHTTP(w, req)
 		require.Equal(t, http.StatusForbidden, w.Code)
 		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
 		assert.Contains(t, w.Body.String(), "disallowed Host header")
+		assert.Contains(t, w.Body.String(), "--allowed-host")
 
 		evalReq := httptest.NewRequest(http.MethodPost, "http://evil.example:8000/api/evals/import", strings.NewReader(`{}`))
 		evalReq.Host = "evil.example:8000"
@@ -187,6 +189,7 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		s.server.Handler.ServeHTTP(evalW, evalReq)
 		require.Equal(t, http.StatusForbidden, evalW.Code)
 		assert.Equal(t, "no-store", evalW.Header().Get("Cache-Control"))
+		assert.Equal(t, "nosniff", evalW.Header().Get("X-Content-Type-Options"))
 		assert.Contains(t, evalW.Header().Get("Content-Type"), "application/json")
 		var evalBody map[string]string
 		require.NoError(t, json.Unmarshal(evalW.Body.Bytes(), &evalBody))

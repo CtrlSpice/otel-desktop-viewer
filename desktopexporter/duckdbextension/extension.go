@@ -29,6 +29,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
@@ -200,12 +201,19 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		return err
 	}
 
+	allowedHosts, err := hostguard.ParseAllowedHosts(e.cfg.AllowedHosts)
+	if err != nil {
+		_ = str.Close()
+		return err
+	}
+
 	serverOpts := []server.Option{
 		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
 		server.WithDatabaseManager(dbMgr),
 		server.WithStorageID(storageID),
 		server.WithRedactorProvider(e.Redactor),
 		server.WithVersion(e.version),
+		server.WithAllowedHosts(allowedHosts),
 	}
 	if settingsMgr != nil {
 		serverOpts = append(serverOpts, server.WithSettingsManager(settingsMgr))

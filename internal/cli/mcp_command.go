@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/hostguard"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
@@ -13,12 +14,13 @@ import (
 
 func newMCPCommand(client *http.Client, version string) *cobra.Command {
 	var (
-		endpoint    string
-		dbPath      string
-		host        string
-		browserPort int
-		httpPort    int
-		grpcPort    int
+		endpoint     string
+		dbPath       string
+		host         string
+		allowedHosts []string
+		browserPort  int
+		httpPort     int
+		grpcPort     int
 	)
 	cmd := &cobra.Command{
 		Use:   "mcp",
@@ -32,6 +34,11 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
+			if cmd.Flags().Changed("allowed-host") {
+				if _, err := hostguard.ParseAllowedHosts(allowedHosts); err != nil {
+					return fmt.Errorf("--allowed-host: %w", err)
+				}
+			}
 			target := endpoint
 			if cmd.Flags().Changed("endpoint") {
 				if strings.TrimSpace(endpoint) == "" {
@@ -41,7 +48,7 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 				var err error
 				target, err = ensureMCPViewer(
 					cmd.Context(),
-					mcpAutostartOptionsFromCommand(cmd, dbPath, host, browserPort, httpPort, grpcPort),
+					mcpAutostartOptionsFromCommand(cmd, dbPath, host, allowedHosts, browserPort, httpPort, grpcPort),
 				)
 				if err != nil {
 					return err
@@ -53,6 +60,7 @@ func newMCPCommand(client *http.Client, version string) *cobra.Command {
 	cmd.Flags().StringVar(&endpoint, "endpoint", "", "Viewer HTTP endpoint (disables autostart when set)")
 	cmd.Flags().StringVar(&dbPath, "db", "", "DuckDB file path for autostarted or matched viewer (omit for managed sessions)")
 	cmd.Flags().StringVar(&host, "host", "", "Address used when autostarting a local viewer")
+	cmd.Flags().StringArrayVar(&allowedHosts, "allowed-host", nil, "Additional hostname, .domain suffix, or IP allowed when autostarting a local viewer (repeatable)")
 	cmd.Flags().IntVar(&browserPort, "browser-port", 0, "Viewer HTTP port when autostarting a local viewer")
 	cmd.Flags().IntVar(&httpPort, "http", 0, "OTLP HTTP port when autostarting a local viewer")
 	cmd.Flags().IntVar(&grpcPort, "grpc", 0, "OTLP gRPC port when autostarting a local viewer")

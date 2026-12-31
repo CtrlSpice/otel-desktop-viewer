@@ -9,12 +9,13 @@ EXAMPLES
   otel-desktop-viewer mcp --endpoint http://localhost:8000
 
 FLAGS
-      --browser-port int   Viewer HTTP port when autostarting a local viewer
-      --db string          DuckDB file path for autostarted or matched viewer (omit for managed sessions)
-      --endpoint string    Viewer HTTP endpoint (disables autostart when set)
-      --grpc int           OTLP gRPC port when autostarting a local viewer
-      --host string        Address used when autostarting a local viewer
-      --http int           OTLP HTTP port when autostarting a local viewer
+      --allowed-host stringArray   Additional hostname, .domain suffix, or IP allowed when autostarting a local viewer (repeatable)
+      --browser-port int           Viewer HTTP port when autostarting a local viewer
+      --db string                  DuckDB file path for autostarted or matched viewer (omit for managed sessions)
+      --endpoint string            Viewer HTTP endpoint (disables autostart when set)
+      --grpc int                   OTLP gRPC port when autostarting a local viewer
+      --host string                Address used when autostarting a local viewer
+      --http int                   OTLP HTTP port when autostarting a local viewer
 
 GLOBAL FLAGS
   -h, --help   Help for this command

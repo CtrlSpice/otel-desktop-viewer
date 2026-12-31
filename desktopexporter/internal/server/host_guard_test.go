@@ -127,6 +127,13 @@ func TestParseHostHeaderAndValidPort(t *testing.T) {
 			"[::ffff:127.0.0.1]:8000",
 			"[::1%lo0]:8000",
 			"[::1%25lo0]:8000",
+			"0:8000",
+			"0.0:8000",
+			"0x0:8000",
+			"0000.0.0.0:8000",
+			"127.1:8000",
+			"0177.0.0.1:8000",
+			"0x7f000001:8000",
 			"l\xc3\xb6calhost:8000",
 		} {
 			got, ok := parseHostHeader(raw)
@@ -149,6 +156,10 @@ func TestIsAllowedHost(t *testing.T) {
 				"localhost",
 				"localhost:8000",
 				"LOCALHOST:8000",
+				"otel.localhost",
+				"otel.localhost:8000",
+				"dev.otel.localhost:8000",
+				"sub.localhost:8000",
 				"127.0.0.1",
 				"127.0.0.1:8000",
 				"127.0.0.1:9000",
@@ -165,11 +176,19 @@ func TestIsAllowedHost(t *testing.T) {
 				"evil.example",
 				"evil.example:8000",
 				"localhost.evil.example:8000",
-				"sub.localhost:8000",
+				"-sub.localhost:8000",
+				"sub-.localhost:8000",
+				"sub_x.localhost:8000",
+				"192.168.1.50:8000",
 				"127.0.0.1.evil.example:8000",
 				"127.0.0.2:8000",
 				"127.1:8000",
 				"0177.0.0.1:8000",
+				"0x7f000001:8000",
+				"0:8000",
+				"0.0:8000",
+				"0x0:8000",
+				"0000.0.0.0:8000",
 				"localhost.:8000",
 				" localhost:8000",
 				"user@localhost:8000",
@@ -178,21 +197,37 @@ func TestIsAllowedHost(t *testing.T) {
 			},
 		},
 		{
+			// Threat-model invariant: DNS rebinding sends a domain name in Host,
+			// never a raw IP literal. Wildcard binds allow direct non-unspecified
+			// IP literals for Kubernetes httpGet probes and LAN/Tailscale Docker
+			// access while continuing to block unspecified addresses and all
+			// unconfigured domain names.
 			name:     "docker ipv4 wildcard bind",
 			bindAddr: "0.0.0.0:8000",
 			allowed: []string{
 				"localhost",
 				"localhost:8000",
 				"localhost:8001",
+				"otel.localhost:8000",
 				"127.0.0.1:8000",
 				"[::1]:8000",
+				"10.244.0.15:8000",
+				"192.168.1.50:8000",
+				"100.64.1.2:8000",
+				"[fd00::1]:8000",
 			},
 			denied: []string{
 				"0.0.0.0",
 				"0.0.0.0:8000",
 				"[::]:8000",
+				"[::ffff:0.0.0.0]:8000",
+				"[::ffff:192.168.1.50]:8000",
+				"0:8000",
+				"0x0:8000",
+				"127.1:8000",
+				"0x7f000001:8000",
 				"evil.example:8000",
-				"192.168.1.50:8000",
+				"otel.internal:8000",
 			},
 		},
 		{
@@ -200,13 +235,17 @@ func TestIsAllowedHost(t *testing.T) {
 			bindAddr: "[::]:8000",
 			allowed: []string{
 				"localhost:8000",
+				"otel.localhost:8000",
 				"127.0.0.1:8000",
 				"[::1]:8000",
+				"10.244.0.15:8000",
+				"[fd00::1]:8000",
 			},
 			denied: []string{
 				"[::]",
 				"[::]:8000",
 				"[0:0:0:0:0:0:0:0]:8000",
+				"[::ffff:0.0.0.0]:8000",
 				"0.0.0.0:8000",
 				"evil.example:8000",
 			},
@@ -216,8 +255,11 @@ func TestIsAllowedHost(t *testing.T) {
 			bindAddr: ":8000",
 			allowed: []string{
 				"localhost:8000",
+				"otel.localhost:8000",
 				"127.0.0.1:8000",
 				"[::1]:8000",
+				"10.244.0.15:8000",
+				"[fd00::1]:8000",
 			},
 			denied: []string{
 				":8000",
@@ -308,6 +350,8 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 	for _, allowed := range []string{
 		"http://localhost",
 		"http://localhost:5173",
+		"http://otel.localhost",
+		"http://dev.otel.localhost:5173",
 		"http://127.0.0.1",
 		"http://127.0.0.1:3001",
 		"http://[::1]",
@@ -320,8 +364,11 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"",
 		"null",
 		"https://localhost:5173",
+		"https://otel.localhost:5173",
 		"http://evil.example",
 		"http://localhost.evil.example:5173",
+		"http://-bad.localhost:5173",
+		"http://bad_sub.localhost:5173",
 		"http://[localhost]:5173",
 		"http://[127.0.0.1]:5173",
 		"http://localhost.:5173",
@@ -331,8 +378,11 @@ func TestIsLoopbackOriginEdgeCases(t *testing.T) {
 		"http://localhost:+8000",
 		"http://localhost:65536",
 		"http://localhost:5173?",
+		"http://localhost:5173#",
+		"http://localhost:5173#frag",
 		"http://localhost:5173/path",
 		"http://user@localhost:5173",
+		"http://0x7f000001:5173",
 	} {
 		assert.False(t, isLoopbackOrigin(blocked), blocked)
 	}
@@ -428,6 +478,7 @@ func TestHostGuardBlocksDNSRebindingAcrossAllRoutesAndMethods(t *testing.T) {
 
 				assert.Equal(t, http.StatusForbidden, w.Code)
 				assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+				assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
 				assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 				assert.Empty(t, w.Header().Get("Access-Control-Allow-Methods"))
 				if rt.path == "/api/evals/import" {
@@ -438,6 +489,10 @@ func TestHostGuardBlocksDNSRebindingAcrossAllRoutesAndMethods(t *testing.T) {
 				} else {
 					assert.Contains(t, w.Header().Get("Content-Type"), "text/plain")
 					assert.Contains(t, w.Body.String(), "disallowed Host header")
+					assert.Contains(t, w.Body.String(), "--allowed-host")
+					if attack.host != "" {
+						assert.NotContains(t, w.Body.String(), attack.host)
+					}
 				}
 			})
 		}
@@ -513,7 +568,7 @@ func TestHostGuardBindModesAndLegitimateAccess(t *testing.T) {
 		s, err := NewServer("0.0.0.0:8000", 0, str, zap.NewNop(), nil, WithSettingsManager(settingsMgr))
 		require.NoError(t, err)
 
-		for _, host := range []string{"localhost:8000", "localhost:8001", "127.0.0.1:8000", "[::1]:8000"} {
+		for _, host := range []string{"localhost:8000", "localhost:8001", "otel.localhost:8000", "127.0.0.1:8000", "[::1]:8000", "10.244.0.15:8000", "192.168.1.50:8000", "[fd00::1]:8000"} {
 			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/", host, "", nil).Code, host)
 			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/databases", host, "", nil).Code, host)
 			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/api/settings", host, "", nil).Code, host)
@@ -521,7 +576,10 @@ func TestHostGuardBindModesAndLegitimateAccess(t *testing.T) {
 			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/mcp", host, mcpInitBody, nil).Code, host)
 		}
 
-		for _, badHost := range []string{"0.0.0.0:8000", "[::]:8000", "evil.example:8000"} {
+		// Cross-origin request from a LAN IP to localhost is still blocked unless explicitly configured in --allowed-host.
+		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "127.0.0.1:8000", rpcBody, map[string]string{"Origin": "http://192.168.1.50:8000"}).Code)
+
+		for _, badHost := range []string{"0.0.0.0:8000", "[::]:8000", "evil.example:8000", "otel.internal:8000"} {
 			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", badHost, "", nil).Code, badHost)
 			assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/api/databases", badHost, "", nil).Code, badHost)
 			assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", badHost, rpcBody, map[string]string{"Origin": "http://" + badHost}).Code, badHost)
@@ -554,9 +612,69 @@ func TestHostGuardBindModesAndLegitimateAccess(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/", "[fd00::1]:8000", "", nil).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:8000"}).Code)
+		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00:0:0:0:0:0:0:1]:8000"}).Code)
 		assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", "[::1]:8000", rpcBody, map[string]string{"Origin": "http://[::1]:5173"}).Code)
+		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:8000#"}).Code)
+		assert.Equal(t, http.StatusForbidden, send(s, http.MethodPost, "/rpc", "[fd00::1]:8000", rpcBody, map[string]string{"Origin": "http://[fd00::1]:9000"}).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", "[fd00::2]:8000", "", nil).Code)
 		assert.Equal(t, http.StatusForbidden, send(s, http.MethodGet, "/", "fd00::1", "", nil).Code)
+	})
+
+	t.Run("configured --allowed-host supports exact, suffix, IP, and TLS reverse-proxy Origin/CORS", func(t *testing.T) {
+		allowed, err := ParseAllowedHosts([]string{"otel.example.com", ".ts.net", "192.168.1.50", "[2001:db8::1]"})
+		require.NoError(t, err)
+		s, err := NewServer("127.0.0.1:8000", 0, str, zap.NewNop(), nil, WithSettingsManager(settingsMgr), WithAllowedHosts(allowed))
+		require.NoError(t, err)
+
+		// Direct Host access via configured patterns.
+		for _, host := range []string{
+			"otel.example.com",
+			"otel.example.com:8443",
+			"ts.net",
+			"viewer.tail123.ts.net:443",
+			"192.168.1.50:8000",
+			"[2001:db8::1]:8000",
+		} {
+			assert.Equal(t, http.StatusOK, send(s, http.MethodGet, "/", host, "", nil).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/rpc", host, rpcBody, map[string]string{"Origin": "https://" + host}).Code, host)
+			assert.Equal(t, http.StatusOK, send(s, http.MethodPost, "/mcp", host, mcpInitBody, map[string]string{"Origin": "https://" + host}).Code, host)
+		}
+
+		// TLS reverse proxy rewrites Host to 127.0.0.1:8000 while forwarding browser Origin: https://otel.example.com.
+		for _, origin := range []string{
+			"https://otel.example.com",
+			"https://viewer.tail123.ts.net",
+			"https://ts.net:8443",
+			"https://192.168.1.50:8443",
+			"https://[2001:db8::1]:8443",
+		} {
+			preflight := send(s, http.MethodOptions, "/rpc", "127.0.0.1:8000", "", map[string]string{
+				"Origin":                         origin,
+				"Access-Control-Request-Method":  http.MethodPost,
+				"Access-Control-Request-Headers": "Content-Type",
+			})
+			assert.Equal(t, http.StatusNoContent, preflight.Code, origin)
+			assert.Equal(t, origin, preflight.Header().Get("Access-Control-Allow-Origin"), origin)
+
+			rpcResp := send(s, http.MethodPost, "/rpc", "127.0.0.1:8000", rpcBody, map[string]string{"Origin": origin})
+			assert.Equal(t, http.StatusOK, rpcResp.Code, origin)
+			assert.Equal(t, origin, rpcResp.Header().Get("Access-Control-Allow-Origin"), origin)
+
+			mcpResp := send(s, http.MethodPost, "/mcp", "127.0.0.1:8000", mcpInitBody, map[string]string{"Origin": origin})
+			assert.Equal(t, http.StatusOK, mcpResp.Code, origin)
+		}
+
+		// Unconfigured hosts and origins remain blocked.
+		for _, badHost := range []string{"evil.example:8000", "evilts.net:8000", "192.168.1.51:8000"} {
+			w := send(s, http.MethodGet, "/", badHost, "", nil)
+			assert.Equal(t, http.StatusForbidden, w.Code, badHost)
+			assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), badHost)
+		}
+		for _, badOrigin := range []string{"https://evil.example", "https://evilts.net", "https://localhost:5173", "https://otel.example.com#"} {
+			w := send(s, http.MethodPost, "/rpc", "127.0.0.1:8000", rpcBody, map[string]string{"Origin": badOrigin})
+			assert.Equal(t, http.StatusForbidden, w.Code, badOrigin)
+			assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"), badOrigin)
+		}
 	})
 }
 

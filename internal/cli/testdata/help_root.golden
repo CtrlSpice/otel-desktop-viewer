@@ -29,6 +29,7 @@ AGENT GUIDE
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
+      --allowed-host stringArray            Additional hostname, .domain suffix, or IP allowed in Host/Origin headers (repeatable)
       --http int                            OTLP HTTP port (default 4318)
       --grpc int                            OTLP gRPC port (default 4317)
       --browser-port int                    Viewer HTTP port (default 8000)
