@@ -138,6 +138,7 @@ test "IPv6 RFC 4291 / RFC 5952 parsing, canonicalization, and 4-in-6 rejection" 
     assert Ipv6.parse_canonical("64:ff9b::192.0.2.1").get()?.to_canonical_str() == "64:ff9b::c000:201"
     assert Ipv6.parse_canonical("1:2:3:4:5:6:192.0.2.1").get()?.to_canonical_str() == "1:2:3:4:5:6:c000:201"
     assert Ipv6.parse_canonical("::ffff:0:192.0.2.1").get()?.to_canonical_str() == "::ffff:0:c000:201"
+    assert Ipv6.parse_canonical("0000:0000:0000:0000:0000:0000:255.255.255.255").get()?.to_canonical_str() == "::ffff:ffff"
 
     // 4-in-6 (::ffff:0:0/96) parsed by raw, rejected by canonical.
     assert Ipv6.parse_bytes_raw("::ffff:127.0.0.1").get()?.is_4_in_6()
@@ -167,6 +168,7 @@ test "IPv6 RFC 4291 / RFC 5952 parsing, canonicalization, and 4-in-6 rejection" 
         "fe80::1%"
         "192.0.2.1"
         "1:2:3:4:5:6::192.0.2.1"
+        "1:2:3:4:5:192.0.2.1"
         "1:2:3:4:5:6:7:192.0.2.1"
         "::192.0.02.1"
         "::192.0.2.1:1"
@@ -404,7 +406,7 @@ test "shorthand IPv4 rejected across bind, host, and origin while hex-letter hos
         assert parse_origin("http://${lit}:8000") is .None
 
         let m = HostMatcher.new("${lit}:8000", AllowedHosts.empty())
-        assert m.bind_classification() == .LoopbackOnly
+        assert m.bind_classification() == .LoopbackFallback
         assert !m.matches_host("${lit}:8000")
         assert !m.matches_host("192.168.1.50:8000")
         assert m.matches_host("localhost:8000")
@@ -436,9 +438,13 @@ test "shorthand IPv4 rejected across bind, host, and origin while hex-letter hos
     }
 
     let bad_bind = HostMatcher.new("[dev-box.local:9999]:8000", AllowedHosts.empty())
-    assert bad_bind.bind_classification() == .LoopbackOnly
+    assert bad_bind.bind_classification() == .LoopbackFallback
     assert !bad_bind.matches_host("dev-box.local:8000")
     assert bad_bind.matches_host("localhost:8000")
+
+    let localhost_bind = HostMatcher.new("localhost:8000", AllowedHosts.empty())
+    assert localhost_bind.bind_classification() == .ExplicitHostname
+    assert parse_explicit_bind_host("localhost:8000") == .Some("localhost")
 }
 
 test "parse_origin and is_same_origin canonical IPv6 and strict rejection" {
@@ -591,6 +597,12 @@ test "wildcard bind and allowed hosts policy" {
     assert !m.allow_origin("", "cross-site", "127.0.0.1:8000")
     assert !m.allow_origin("", "  CROSS-SITE \t", "127.0.0.1:8000")
     assert !m.allow_origin("", "\u{00a0}Cross-Site\u{3000}", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}s-site", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}\u{017f}-site", "127.0.0.1:8000")
+    assert !m.allow_origin("", "CRO\u{017f}S-SITE", "127.0.0.1:8000")
+    assert !m.allow_origin("", "\u{2003}cro\u{017f}s-site\u{3000}", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}\u{017f}-\u{017f}ite", "127.0.0.1:8000")
+    assert m.allow_origin("", "cro\u{017f}-site", "127.0.0.1:8000")
     assert m.allow_origin("", "same-origin", "127.0.0.1:8000")
     assert m.allow_origin("", "", "127.0.0.1:8000")
 }
@@ -654,6 +666,9 @@ test "hot-path host, origin, CORS, and IP checks perform zero heap allocations" 
     assert zero_alloc_matcher_allow_origin(m_explicit, "http://[FD00:0::1]:8000", "", "[fd00::1]:8000")
     assert !zero_alloc_matcher_allow_origin(m_explicit, "https://evil.example", "", "127.0.0.1:8000")
     assert !zero_alloc_matcher_allow_origin(m_explicit, "", " \u{00a0}Cross-Site\t ", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "", "\u{2003}cro\u{017f}s-site\u{3000}", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "", "cro\u{017f}\u{017f}-\u{017f}ite", "127.0.0.1:8000")
+    assert zero_alloc_matcher_allow_origin(m_explicit, "", "cro\u{017f}-site", "127.0.0.1:8000")
     assert zero_alloc_matcher_allow_origin(m_explicit, "", "same-origin", "127.0.0.1:8000")
     assert !zero_alloc_matcher_allow_origin(m_zero, "", "", "127.0.0.1:8000")
 }

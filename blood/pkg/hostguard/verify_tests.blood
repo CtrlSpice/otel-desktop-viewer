@@ -29,12 +29,20 @@ priv fn check_ipv4_roundtrip(a: u8, b: u8, c: u8, d: u8) -> bool {
     hp.host == .Ipv4 { addr: ip } && hp.port is .None
 }
 
+priv fn format_u16_hex(v: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    push_u16_hex_minimal(v, mut out)
+    out.into_str_lossy()
+}
+
 priv fn check_ipv6_roundtrip(segs: [u16; 8]) -> bool {
     let ip = Ipv6.from_segments(segs)
     if ip.is_4_in_6() {
-        // 4-in-6 literals must always be rejected by canonical parsing and Host parsing.
-        let s_hex = "0:0:0:0:0:ffff:${segs[6]}:${segs[7]}"
-        return Ipv6.parse_canonical(s_hex) is .None
+        // 4-in-6 literals must parse via raw IPv6 parsing (proving valid hex syntax),
+        // yet always be rejected by canonical IPv6 and Host parsing.
+        let s_hex = "0:0:0:0:0:ffff:${format_u16_hex(segs[6])}:${format_u16_hex(segs[7])}"
+        return Ipv6.parse_bytes_raw(s_hex) == .Some(ip)
+            && Ipv6.parse_canonical(s_hex) is .None
             && parse_host_port("[${s_hex}]") is .None
     }
     let text = ip.to_canonical_str()
@@ -124,7 +132,9 @@ test "property: Ipv4 canonical round-trip and unspecified rejection" {
 test "property: Ipv6 RFC 5952 round-trip, idempotency, and 4-in-6 / unspecified rejection" {
     assert check_ipv6_roundtrip([0u16; 8])
     assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0u16, 0u16])
     assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0x7f00u16, 1u16])
+    assert check_ipv6_roundtrip([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0xffffu16, 0xffffu16])
     verify.property(.{ name: "hostguard_ipv6_roundtrip", seed: 402u64, trials: 256u64 }) { mut t =>
         let segs: [u16; 8] = [
             draw_biased_u16(mut t)
@@ -136,7 +146,8 @@ test "property: Ipv6 RFC 5952 round-trip, idempotency, and 4-in-6 / unspecified 
             draw_biased_u16(mut t)
             draw_biased_u16(mut t)
         ]
-        check_ipv6_roundtrip(segs)
+        let mapped: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, segs[6], segs[7]]
+        check_ipv6_roundtrip(segs) && check_ipv6_roundtrip(mapped)
     }
 }
 
@@ -168,7 +179,9 @@ test "fuzz: IPv4 and IPv6 canonical round-trip" (_seed: u64, mut t: std.Tape) {
         draw_biased_u16(mut t)
         draw_biased_u16(mut t)
     ]
+    let mapped: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, segs[6], segs[7]]
     assert check_ipv6_roundtrip(segs)
+    assert check_ipv6_roundtrip(mapped)
 }
 
 test "fuzz: hostguard parsers and matchers on arbitrary strings" (_seed: u64, mut t: std.Tape) {

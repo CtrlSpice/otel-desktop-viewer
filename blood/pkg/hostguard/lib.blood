@@ -23,7 +23,7 @@ pub fn OriginScheme.as_str(s: OriginScheme) -> str {
 @derive(Copy, Eq, Hash, Show)
 pub enum BindClassification {
     Uninitialized
-    LoopbackOnly
+    LoopbackFallback
     WildcardAnyIp
     ExplicitIpv4 { addr: Ipv4 }
     ExplicitIpv6 { addr: Ipv6 }
@@ -135,7 +135,7 @@ pub struct AllowedHosts {
 }
 
 priv enum BindTarget {
-    LoopbackOnly
+    LoopbackFallback
     WildcardAnyIp
     ExplicitIpv4 { addr: Ipv4 }
     ExplicitIpv6 { addr: Ipv6 }
@@ -237,6 +237,32 @@ priv fn eq_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
         }
     }
     true
+}
+
+/// Matches `b` against `"cross-site"` using Go `strings.EqualFold` Unicode
+/// case-folding (`'s'` / `'S'` / `U+017F` `ſ` = `0xc5 0xbf` at `'s'` positions),
+/// with zero heap allocations.
+priv fn eq_fold_cross_site_bytes(b: [u8]) -> bool {
+    let target: [u8] = "cross-site"
+    if b.len < target.len || b.len > target.len + 3u64 {
+        return false
+    }
+    let bi: u64 = 0u64
+    for ti in 0u64..target.len {
+        if bi >= b.len {
+            return false
+        }
+        let tc = target[ti]
+        if tc == 's' && bi + 1u64 < b.len && b[bi] == 0xc5u8 && b[bi + 1u64] == 0xbfu8 {
+            bi += 2u64
+            continue
+        }
+        if ascii_lower_byte(b[bi]) != tc {
+            return false
+        }
+        bi += 1u64
+    }
+    bi == b.len
 }
 
 priv fn has_suffix_ascii_case(b: [u8], suffix: [u8]) -> bool {
@@ -559,6 +585,19 @@ priv fn split_host_port_bytes(b: [u8]) -> Option<([u8], [u8])> {
     .Some((host, port))
 }
 
+priv fn is_valid_host_header_hostname(host: [u8]) -> bool {
+    if host.len == 0u64 || host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) {
+        return false
+    }
+    for i in 0u64..host.len {
+        let c = host[i]
+        if !is_ascii_alnum_ci(c) && c != '-' && c != '.' && c != '_' {
+            return false
+        }
+    }
+    !ends_in_numeric_or_hex_label(host)
+}
+
 /// Validates a bare host (without brackets or port) matching Go `normalizeHost`.
 /// Bracketed hosts must be canonical non-unspecified IPv6 literals; unbracketed
 /// hosts must be canonical non-unspecified IPv4 literals or ASCII hostnames
@@ -582,16 +621,7 @@ priv fn normalize_host_view(host: [u8], bracketed: bool) -> Option<ParsedHostVie
         }
         return .Some(.Ipv4 { addr: ip })
     }
-    if host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) {
-        return .None
-    }
-    for i in 0u64..host.len {
-        let c = host[i]
-        if !is_ascii_alnum_ci(c) && c != '-' && c != '.' && c != '_' {
-            return .None
-        }
-    }
-    if ends_in_numeric_or_hex_label(host) {
+    if !is_valid_host_header_hostname(host) {
         return .None
     }
     .Some(.Hostname { raw: host })
@@ -884,39 +914,42 @@ priv enum ParsedEntry {
     Suffix { domain: str }
 }
 
-priv fn parse_allowed_host_entry(entry_bytes: [u8]) -> ParsedEntry fails { AllowedHostError } {
-    let entry_str = std.bytes.to_str(entry_bytes) catch {
+priv fn owned_entry_str(entry_bytes: [u8]) -> str fails { AllowedHostError } {
+    std.bytes.to_str(entry_bytes) catch {
         _ => fail .WhitespaceOrControl { entry: "" }
     }
+}
+
+priv fn parse_allowed_host_entry(entry_bytes: [u8]) -> ParsedEntry fails { AllowedHostError } {
     if !is_visible_ascii_bytes(entry_bytes) {
-        fail .WhitespaceOrControl { entry: entry_str }
+        fail .WhitespaceOrControl { entry: owned_entry_str(entry_bytes)? }
     }
     if contains_scheme_sep(entry_bytes) {
-        fail .SchemeNotAllowed { entry: entry_str }
+        fail .SchemeNotAllowed { entry: owned_entry_str(entry_bytes)? }
     }
     if contains_byte(entry_bytes, '*') {
-        fail .WildcardNotAllowed { entry: entry_str }
+        fail .WildcardNotAllowed { entry: owned_entry_str(entry_bytes)? }
     }
     if contains_any_entry_forbidden(entry_bytes) {
-        fail .ForbiddenCharacters { entry: entry_str }
+        fail .ForbiddenCharacters { entry: owned_entry_str(entry_bytes)? }
     }
 
     if contains_byte(entry_bytes, '[') || contains_byte(entry_bytes, ']') {
         if contains_close_bracket_colon(entry_bytes) {
-            fail .PortNotAllowed { entry: entry_str }
+            fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
         }
         if entry_bytes[0] != '[' || entry_bytes[entry_bytes.len - 1u64] != ']' {
-            fail .MalformedBracketedIpv6 { entry: entry_str }
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
         }
         let raw_ip = entry_bytes[1u64..(entry_bytes.len - 1u64)]
         if contains_byte(raw_ip, '[') || contains_byte(raw_ip, ']') {
-            fail .MalformedBracketedIpv6 { entry: entry_str }
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
         }
         let .Some(ip) = Ipv6.parse_canonical_bytes(raw_ip) else {
-            fail .InvalidIpv6 { entry: entry_str }
+            fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
         }
         if ip.is_unspecified() {
-            fail .UnspecifiedAddress { entry: entry_str }
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
         }
         return .ExactIpv6 { addr: ip }
     }
@@ -924,46 +957,46 @@ priv fn parse_allowed_host_entry(entry_bytes: [u8]) -> ParsedEntry fails { Allow
     if contains_byte(entry_bytes, ':') {
         if Ipv6.parse_bytes_raw(entry_bytes) is .Some(ip) {
             if ip.is_4_in_6() {
-                fail .InvalidIpv6 { entry: entry_str }
+                fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
             }
             if ip.is_unspecified() {
-                fail .UnspecifiedAddress { entry: entry_str }
+                fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
             }
             return .ExactIpv6 { addr: ip }
         }
-        fail .PortNotAllowed { entry: entry_str }
+        fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
     }
 
     if entry_bytes[0] == '.' {
         let domain_bytes = entry_bytes[1u64..entry_bytes.len]
         if domain_bytes.len == 0u64 {
-            fail .EmptySuffix { entry: entry_str }
+            fail .EmptySuffix { entry: owned_entry_str(entry_bytes)? }
         }
         if domain_bytes[0] == '.'
             || domain_bytes[domain_bytes.len - 1u64] == '.'
             || contains_double_dot(domain_bytes)
         {
-            fail .MalformedSuffix { entry: entry_str }
+            fail .MalformedSuffix { entry: owned_entry_str(entry_bytes)? }
         }
         if !is_valid_hostname_bytes_ci(domain_bytes) {
-            fail .InvalidSuffix { entry: entry_str }
+            fail .InvalidSuffix { entry: owned_entry_str(entry_bytes)? }
         }
         return .Suffix { domain: lowercase_ascii_owned(domain_bytes) }
     }
 
     if entry_bytes[entry_bytes.len - 1u64] == '.' || contains_double_dot(entry_bytes) {
-        fail .MalformedDots { entry: entry_str }
+        fail .MalformedDots { entry: owned_entry_str(entry_bytes)? }
     }
 
     if Ipv4.parse_bytes(entry_bytes) is .Some(ip) {
         if ip.is_unspecified() {
-            fail .UnspecifiedAddress { entry: entry_str }
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
         }
         return .ExactIpv4 { addr: ip }
     }
 
     if !is_valid_hostname_bytes_ci(entry_bytes) {
-        fail .InvalidHost { entry: entry_str }
+        fail .InvalidHost { entry: owned_entry_str(entry_bytes)? }
     }
     .ExactHost { host: lowercase_ascii_owned(entry_bytes) }
 }
@@ -1046,13 +1079,13 @@ pub fn AllowedHosts.parse(raw: [str]) -> AllowedHosts fails { AllowedHostError }
 priv fn parse_bind_target(bind_addr: str) -> BindTarget {
     let b: [u8] = bind_addr
     if b.len == 0u64 {
-        return .LoopbackOnly
+        return .LoopbackFallback
     }
     let .Some((bind_host, bind_port)) = split_host_port_bytes(b) else {
-        return .LoopbackOnly
+        return .LoopbackFallback
     }
     if !bytes_eq(bind_port, "0") && parse_valid_port_bytes(bind_port) is .None {
-        return .LoopbackOnly
+        return .LoopbackFallback
     }
     let bracketed = b[0] == '['
     if !bracketed && bind_host.len == 0u64 {
@@ -1060,7 +1093,7 @@ priv fn parse_bind_target(bind_addr: str) -> BindTarget {
     }
     if bracketed {
         let .Some(ip) = Ipv6.parse_canonical_bytes(bind_host) else {
-            return .LoopbackOnly
+            return .LoopbackFallback
         }
         if ip.is_unspecified() {
             return .WildcardAnyIp
@@ -1073,12 +1106,10 @@ priv fn parse_bind_target(bind_addr: str) -> BindTarget {
         }
         return .ExplicitIpv4 { addr: ip }
     }
-    match normalize_host_view(bind_host, false) {
-        .Some(.Hostname { raw }) => .ExplicitHostname { host: lowercase_ascii_owned(raw) }
-        .Some(.Ipv4 { addr }) => .ExplicitIpv4 { addr }
-        .Some(.Ipv6 { addr }) => .ExplicitIpv6 { addr }
-        .None => .LoopbackOnly
+    if is_valid_host_header_hostname(bind_host) {
+        return .ExplicitHostname { host: lowercase_ascii_owned(bind_host) }
     }
+    .LoopbackFallback
 }
 
 /// Extracts a canonical non-wildcard bind host from `bind_addr` (`host:port`),
@@ -1086,7 +1117,7 @@ priv fn parse_bind_target(bind_addr: str) -> BindTarget {
 /// bind addresses.
 pub fn parse_explicit_bind_host(bind_addr: str) -> Option<str> {
     match parse_bind_target(bind_addr) {
-        .LoopbackOnly => .None
+        .LoopbackFallback => .None
         .WildcardAnyIp => .None
         .ExplicitIpv4 { addr } => .Some(addr.to_canonical_str())
         .ExplicitIpv6 { addr } => .Some(addr.to_canonical_str())
@@ -1119,7 +1150,7 @@ pub fn HostMatcher.bind_classification(m: HostMatcher) -> BindClassification {
     match m.state {
         .Uninitialized => .Uninitialized
         .Active { bind } => match bind {
-            .LoopbackOnly => .LoopbackOnly
+            .LoopbackFallback => .LoopbackFallback
             .WildcardAnyIp => .WildcardAnyIp
             .ExplicitIpv4 { addr } => .ExplicitIpv4 { addr }
             .ExplicitIpv6 { addr } => .ExplicitIpv6 { addr }
@@ -1142,7 +1173,7 @@ pub fn HostMatcher.matches_host(m: HostMatcher, raw_host: str) -> bool {
         return true
     }
     let bind_matched = match bind {
-        .LoopbackOnly => false
+        .LoopbackFallback => false
         .WildcardAnyIp => host is .Ipv4 { .. } || host is .Ipv6 { .. }
         .ExplicitIpv4 { addr } => host is .Ipv4 { addr: h } && h == addr
         .ExplicitIpv6 { addr } => host is .Ipv6 { addr: h } && h == addr
@@ -1178,7 +1209,7 @@ pub fn HostMatcher.allow_cors_origin(m: HostMatcher, origin: str) -> bool {
 /// Evaluates cross-origin request policy matching Go `HostMatcher.AllowOrigin`,
 /// with zero heap allocations:
 /// - If `origin` is non-empty, permits `allow_cors_origin(origin)` or `is_same_origin(origin, request_host)`.
-/// - Otherwise rejects trimmed case-insensitive `sec_fetch_site == "cross-site"`.
+/// - Otherwise rejects trimmed case-folded `sec_fetch_site == "cross-site"` (including `U+017F` `ſ`).
 pub fn HostMatcher.allow_origin(
     m: HostMatcher
     origin: str
@@ -1197,5 +1228,5 @@ pub fn HostMatcher.allow_origin(
     }
     let sfs: [u8] = sec_fetch_site
     let trimmed = trim_unicode_space_bytes(sfs)
-    !eq_ascii_case_bytes(trimmed, "cross-site")
+    !eq_fold_cross_site_bytes(trimmed)
 }
