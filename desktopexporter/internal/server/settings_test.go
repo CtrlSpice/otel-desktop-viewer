@@ -27,7 +27,7 @@ func TestSettingsEndpoints(t *testing.T) {
 	require.NoError(t, err)
 
 	doReq := func(method, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "/api/settings", strings.NewReader(body))
+		req := httptest.NewRequest(method, "http://127.0.0.1:8000/api/settings", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(w, req)
@@ -79,7 +79,7 @@ func TestSettingsEndpoints(t *testing.T) {
 	)
 	liveSrv, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithSettingsManager(liveMgr))
 	require.NoError(t, err)
-	liveReq := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"blockedKeyPatterns":["(?i)^customer_id$"],"blockedValues":["/Users/moya"]}`))
+	liveReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8000/api/settings", strings.NewReader(`{"blockedKeyPatterns":["(?i)^customer_id$"],"blockedValues":["/Users/moya"]}`))
 	liveReq.Header.Set("Content-Type", "application/json")
 	liveW := httptest.NewRecorder()
 	liveSrv.server.Handler.ServeHTTP(liveW, liveReq)
@@ -97,7 +97,7 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, method := range []string{http.MethodGet, http.MethodPut} {
-		req := httptest.NewRequest(method, "/api/settings", strings.NewReader(`{}`))
+		req := httptest.NewRequest(method, "http://127.0.0.1:8000/api/settings", strings.NewReader(`{}`))
 		w := httptest.NewRecorder()
 		unconfigured.server.Handler.ServeHTTP(w, req)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code, method)
@@ -110,7 +110,7 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	doPut := func(body []byte) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8000/api/settings", bytes.NewReader(body))
 		w := httptest.NewRecorder()
 		srv.server.Handler.ServeHTTP(w, req)
 		return w
@@ -151,7 +151,7 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, method := range []string{http.MethodGet, http.MethodPut} {
-		req := httptest.NewRequest(method, "/api/settings", strings.NewReader(`{}`)).WithContext(canceledCtx)
+		req := httptest.NewRequest(method, "http://127.0.0.1:8000/api/settings", strings.NewReader(`{}`)).WithContext(canceledCtx)
 		w := httptest.NewRecorder()
 		srv.server.Handler.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusRequestTimeout, w.Code, method)
@@ -167,7 +167,7 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
-	corruptSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	corruptSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/api/settings", nil))
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.NotContains(t, w.Body.String(), corruptRoot)
 
@@ -180,7 +180,7 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	w = httptest.NewRecorder()
-	badDirSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"browserPort":8081}`)))
+	badDirSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8000/api/settings", strings.NewReader(`{"browserPort":8081}`)))
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.NotContains(t, w.Body.String(), fileAsParent)
 }

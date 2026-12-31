@@ -170,7 +170,7 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		})
 	}
 
-	t.Run("mcp checks Host before Origin", func(t *testing.T) {
+	t.Run("all routes check Host before CORS and Origin", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://evil.example:8000/mcp", strings.NewReader(`{}`))
 		req.Host = "evil.example:8000"
 		req.Header.Set("Origin", "https://evil.example")
@@ -178,7 +178,19 @@ func TestAllMutatingRoutesEnforceOrigin(t *testing.T) {
 		s.server.Handler.ServeHTTP(w, req)
 		require.Equal(t, http.StatusForbidden, w.Code)
 		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
-		assert.Contains(t, w.Body.String(), "disallowed Host header for MCP request")
+		assert.Contains(t, w.Body.String(), "disallowed Host header")
+
+		evalReq := httptest.NewRequest(http.MethodPost, "http://evil.example:8000/api/evals/import", strings.NewReader(`{}`))
+		evalReq.Host = "evil.example:8000"
+		evalReq.Header.Set("Origin", "http://evil.example:8000")
+		evalW := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(evalW, evalReq)
+		require.Equal(t, http.StatusForbidden, evalW.Code)
+		assert.Equal(t, "no-store", evalW.Header().Get("Cache-Control"))
+		assert.Contains(t, evalW.Header().Get("Content-Type"), "application/json")
+		var evalBody map[string]string
+		require.NoError(t, json.Unmarshal(evalW.Body.Bytes(), &evalBody))
+		assert.Equal(t, "Disallowed Host header", evalBody["message"])
 	})
 
 	t.Run("evals SPA routes fall back to index and api routes 404", func(t *testing.T) {

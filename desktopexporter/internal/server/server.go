@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -277,29 +278,45 @@ func (s *HTTPServer) initHandler() error {
 	mux.HandleFunc("/", s.serveFrontend)
 	s.registerEvals(mux)
 
-	// CORS restricted to loopback origins (e.g. the local Vite dev server).
+	// Enforce Host-header DNS-rebinding protection before CORS and routing so
+	// even OPTIONS preflights with spoofed Host headers are rejected without
+	// emitting CORS headers. CORS stays restricted to loopback origins (e.g.
+	// the local Vite dev server).
 	c := cors.New(cors.Options{
 		AllowOriginFunc: isLoopbackOrigin,
 		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"*"},
 		ExposedHeaders:  []string{"X-Arrow-Rows"},
 	})
-	s.server.Handler = c.Handler(s.originGuard(mux))
+	s.server.Handler = s.hostGuard(c.Handler(s.originGuard(mux)))
 	return nil
 }
 
-// originGuard enforces default-deny Host/Origin checks on /mcp and Origin
-// checks on all non-GET/HEAD requests reaching the router (after rs/cors
-// handles loopback preflight OPTIONS requests).
+// hostGuard enforces default-deny Host validation on every route and HTTP
+// method (including GET, HEAD, and OPTIONS preflights) to block DNS-rebinding
+// attacks before CORS headers or route handlers run.
+func (s *HTTPServer) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHost(r.Host, s.server.Addr) {
+			w.Header().Set("Cache-Control", "no-store")
+			if path.Clean(r.URL.Path) == "/api/evals/import" {
+				writeEvalImportError(w, http.StatusForbidden, "Disallowed Host header")
+				return
+			}
+			http.Error(w, "Forbidden: disallowed Host header", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// originGuard enforces default-deny Origin checks on /mcp and on all
+// non-GET/HEAD requests reaching the router (after hostGuard validates Host
+// and rs/cors handles loopback preflight OPTIONS requests).
 func (s *HTTPServer) originGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := path.Clean(r.URL.Path)
 		if cleanPath == "/mcp" {
-			if !isAllowedMCPHost(r.Host, s.server.Addr) {
-				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, "Forbidden: disallowed Host header for MCP request", http.StatusForbidden)
-				return
-			}
 			if !isAllowedOrigin(r) {
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "Forbidden: cross-origin MCP request", http.StatusForbidden)
@@ -320,6 +337,119 @@ func (s *HTTPServer) originGuard(next http.Handler) http.Handler {
 	})
 }
 
+// isAllowedHost allows loopback Host headers (localhost, 127.0.0.1, [::1]) and
+// the server's explicit non-wildcard bind host (rejecting unspecified addresses
+// such as 0.0.0.0 or ::) to prevent DNS-rebinding attacks across all routes.
+func isAllowedHost(rawHost, bindAddr string) bool {
+	host, ok := parseHostHeader(rawHost)
+	if !ok {
+		return false
+	}
+	switch host {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	bindHost, ok := parseBindHost(bindAddr)
+	if !ok {
+		return false
+	}
+	return host == bindHost
+}
+
+func parseBindHost(bindAddr string) (string, bool) {
+	if bindAddr == "" {
+		return "", false
+	}
+	bindHost, _, err := net.SplitHostPort(bindAddr)
+	if err != nil {
+		return "", false
+	}
+	bindHost = strings.ToLower(strings.TrimSpace(bindHost))
+	if bindHost == "" {
+		return "", false
+	}
+	if addr, err := netip.ParseAddr(bindHost); err == nil {
+		if addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if strings.HasPrefix(bindHost, ".") || strings.HasSuffix(bindHost, ".") || strings.Contains(bindHost, "..") {
+		return "", false
+	}
+	return bindHost, true
+}
+
+func parseHostHeader(rawHost string) (string, bool) {
+	if rawHost == "" {
+		return "", false
+	}
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c >= 0x7f {
+			return "", false
+		}
+	}
+	if strings.ContainsAny(rawHost, `/\@?#%,;`) {
+		return "", false
+	}
+	if strings.HasPrefix(rawHost, "[") {
+		var rawIP string
+		if strings.HasSuffix(rawHost, "]") {
+			rawIP = rawHost[1 : len(rawHost)-1]
+		} else {
+			host, port, err := net.SplitHostPort(rawHost)
+			if err != nil || !isValidPort(port) {
+				return "", false
+			}
+			rawIP = host
+		}
+		addr, err := netip.ParseAddr(rawIP)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if strings.ContainsAny(rawHost, "[]") {
+		return "", false
+	}
+	host := rawHost
+	if strings.Contains(rawHost, ":") {
+		var port string
+		var err error
+		host, port, err = net.SplitHostPort(rawHost)
+		if err != nil || !isValidPort(port) {
+			return "", false
+		}
+	}
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return "", false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isUpper && !isDigit && c != '-' && c != '.' && c != '_' {
+			return "", false
+		}
+	}
+	return strings.ToLower(host), true
+}
+
+func isValidPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 || port[0] < '1' || port[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(port)
+	return err == nil && p >= 1 && p <= 65535
+}
+
 // isLoopbackOrigin reports whether origin is an HTTP loopback origin
 // (http://localhost, http://127.0.0.1, or http://[::1], with an optional port).
 func isLoopbackOrigin(origin string) bool {
@@ -330,19 +460,14 @@ func isLoopbackOrigin(origin string) bool {
 	if !strings.EqualFold(u.Scheme, "http") {
 		return false
 	}
-	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return false
 	}
-	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+	host, ok := parseHostHeader(u.Host)
+	if !ok {
 		return false
 	}
-	if port := u.Port(); port != "" {
-		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
-			return false
-		}
-	}
-	switch strings.ToLower(u.Hostname()) {
+	switch host {
 	case "localhost", "127.0.0.1", "::1":
 		return true
 	default:
@@ -383,7 +508,10 @@ func isSameOrigin(origin, requestHost string) bool {
 	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
-	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if _, ok := parseHostHeader(u.Host); !ok {
 		return false
 	}
 	return strings.EqualFold(u.Host, requestHost)
