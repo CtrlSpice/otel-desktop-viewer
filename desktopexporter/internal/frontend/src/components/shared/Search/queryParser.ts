@@ -219,11 +219,6 @@ const ACTIVE_COMPARISON_OPERATOR_NODES = new Set([
   'Between',
 ])
 
-const REMOVED_KEYWORD_COMPARISON_NODES = new Set([
-  'RemovedKeywordOperator',
-  'RemovedPostfixOperator',
-])
-
 type LegacyCallKind = 'search' | 'exists'
 
 type RemovedDiagnostic = {
@@ -251,12 +246,27 @@ function findComparisonOperator(comparison: SyntaxNode): SyntaxNode | null {
   for (let child = comparison.firstChild; child; child = child.nextSibling) {
     if (
       ACTIVE_COMPARISON_OPERATOR_NODES.has(child.name) ||
-      REMOVED_KEYWORD_COMPARISON_NODES.has(child.name)
+      child.name === 'RemovedKeywordOperator'
     ) {
       return child
     }
   }
   return null
+}
+
+function isActiveComparisonOperator(op: SyntaxNode): boolean {
+  if (!ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) return false
+  // Error-recovered keyword operators (e.g. "file does not exists") only signal
+  // structured syntax when the field name itself parsed cleanly.
+  if (op.name === 'KeywordOperator' && hasSyntaxError(op)) {
+    const comparison = op.parent
+    const field =
+      comparison?.name === 'Comparison'
+        ? comparison.getChild('FieldName')
+        : null
+    if (!field || hasSyntaxError(field)) return false
+  }
+  return true
 }
 
 function isCleanRemovedKeywordComparison(
@@ -275,14 +285,6 @@ function isCleanRemovedKeywordComparison(
   ) {
     return false
   }
-  // Treat mid-phrase calls like "file exists(x)" or "file exists (x)" as plain
-  // text rather than postfix "file EXISTS" followed by a parenthesized group.
-  if (
-    op.name === 'RemovedPostfixOperator' &&
-    input.slice(op.to).trimStart().startsWith('(')
-  ) {
-    return false
-  }
   return true
 }
 
@@ -292,7 +294,9 @@ function isStructuredComparison(
 ): boolean {
   const op = findComparisonOperator(comparison)
   if (!op) return false
-  if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) return true
+  if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) {
+    return isActiveComparisonOperator(op)
+  }
   return isCleanRemovedKeywordComparison(input, comparison, op)
 }
 
@@ -318,6 +322,57 @@ function legacyCallKind(
   return null
 }
 
+function groupHasStructuredContent(input: string, group: SyntaxNode): boolean {
+  const inner = unwrapGroups(group)
+  if (!inner) return false
+  if (inner.name === 'GlobalText') {
+    return inner.getChild('QuotedString') !== null && !hasSyntaxError(group)
+  }
+  return expressionHasStructuredContent(input, inner)
+}
+
+function expressionHasStructuredContent(
+  input: string,
+  node: SyntaxNode
+): boolean {
+  switch (node.name) {
+    case 'Group':
+      return groupHasStructuredContent(input, node)
+    case 'GlobalText':
+      return node.getChild('QuotedString') !== null && !hasSyntaxError(node)
+    case 'AndExpression':
+    case 'OrExpression': {
+      if (hasRealLogicalKeyword(node)) return true
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (expressionHasStructuredContent(input, child)) return true
+      }
+      return false
+    }
+    case 'Comparison': {
+      if (isStructuredComparison(input, node)) return true
+      const field = node.getChild('FieldName')
+      return field !== null && field.getChild('AttributeReference') !== null
+    }
+    case 'LegacyCall':
+      return legacyCallKind(input, node) !== null
+    case 'RemovedPrefixNot':
+      return prefixNotDiagnosticMessage(input, node) !== null
+    default: {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (
+          child.name === 'AttributeReference' ||
+          child.name === 'RemovedOperator' ||
+          isActiveComparisonOperator(child) ||
+          expressionHasStructuredContent(input, child)
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+  }
+}
+
 function prefixNotDiagnosticMessage(
   input: string,
   node: SyntaxNode
@@ -340,7 +395,10 @@ function prefixNotDiagnosticMessage(
     return target.getChild('QuotedString') ? MSG_NEGATE_WITH_OPERATORS : null
   }
   if (target.name === 'Group') {
-    return input[target.from] === '(' ? MSG_NEGATE_WITH_OPERATORS : null
+    return input[target.from] === '(' &&
+      groupHasStructuredContent(input, target)
+      ? MSG_NEGATE_WITH_OPERATORS
+      : null
   }
   if (target.name === 'LegacyCall') {
     const kind = legacyCallKind(input, target)
@@ -396,7 +454,7 @@ function isLeadingWhereUsedAsField(
     op !== null &&
     !hasSyntaxError(op) &&
     input.slice(field.to, op.from).trim() === '' &&
-    (!REMOVED_KEYWORD_COMPARISON_NODES.has(op.name) ||
+    (op.name !== 'RemovedKeywordOperator' ||
       isCleanRemovedKeywordComparison(input, comparison, op))
   )
 }
@@ -484,7 +542,7 @@ function analyzeTree(
       }
 
       if (
-        ACTIVE_COMPARISON_OPERATOR_NODES.has(n.name) ||
+        isActiveComparisonOperator(n.node) ||
         n.name === 'AttributeReference'
       ) {
         structured = true
@@ -502,7 +560,9 @@ function analyzeTree(
         const op = findComparisonOperator(n.node)
         if (!op) return
         if (ACTIVE_COMPARISON_OPERATOR_NODES.has(op.name)) {
-          structured = true
+          if (isActiveComparisonOperator(op)) {
+            structured = true
+          }
           return
         }
         if (isCleanRemovedKeywordComparison(input, n.node, op)) {
@@ -511,10 +571,7 @@ function analyzeTree(
             removedDiagnostics.push({
               from: op.from,
               to: op.to,
-              message:
-                op.name === 'RemovedPostfixOperator'
-                  ? MSG_USE_IS_NULL
-                  : MSG_USE_CONTAINS_OR_REGEXP,
+              message: MSG_USE_CONTAINS_OR_REGEXP,
               kind: 'syntax',
             })
           }
@@ -666,8 +723,18 @@ function walkExpression(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
       )
       return null
     }
-    case 'RemovedPrefixNot':
+    case 'RemovedPrefixNot': {
+      if (prefixNotDiagnosticMessage(ctx.input, node) !== null) return null
+      if (!hasSyntaxError(node)) {
+        fail(
+          ctx,
+          node.from,
+          node.to,
+          `Unexpected "${text(ctx, node)}" — conditions take the form field operator value`
+        )
+      }
       return null
+    }
     case 'AndExpression':
     case 'OrExpression': {
       const operator = node.name === 'AndExpression' ? 'AND' : 'OR'
@@ -745,7 +812,7 @@ function walkComparison(ctx: WalkContext, node: SyntaxNode): QueryNode | null {
   if (
     opNode &&
     (opNode.name === 'RemovedOperator' ||
-      REMOVED_KEYWORD_COMPARISON_NODES.has(opNode.name))
+      opNode.name === 'RemovedKeywordOperator')
   ) {
     return null
   }

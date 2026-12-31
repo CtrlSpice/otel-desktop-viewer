@@ -248,7 +248,7 @@
       return
     }
     let disposed = false
-    const app = new App({ name: 'otel-desktop-viewer', version: '0.11.1' }, {})
+    const app = new App({ name: 'otel-desktop-viewer', version: '0.11.2' }, {})
     mcpApp = app
 
     app.ontoolinput = () => {

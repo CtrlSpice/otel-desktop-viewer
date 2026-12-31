@@ -1220,25 +1220,21 @@ describe('streamlined one-form-per-concept grammar', () => {
     expect(validateQuery('"a<>b"', contractFields)).toEqual([])
   })
 
-  it('keeps IS NULL / IS NOT NULL and rejects prefix and postfix EXISTS with a unified diagnostic', () => {
+  it('keeps IS NULL / IS NOT NULL and rejects prefix EXISTS calls with a unified diagnostic', () => {
     const expectedMessage =
       'Use IS NOT NULL or IS NULL to check whether a field is present'
 
     for (const input of [
       'EXISTS(statusCode)',
+      'EXISTS(user.id)',
       'exists(body)',
       'NOT EXISTS(statusCode)',
+      'NOT EXISTS(user.id)',
       'not exists(body)',
       'EXISTS(resource.attributes["env"]::VARCHAR)',
       'EXISTS("body")',
       'EXISTS(body) AND statusCode = Error',
-      'body EXISTS',
-      'body exists',
-      'body NOT EXISTS',
-      'body not exists',
-      'span.attributes["k"] EXISTS',
-      'span.attributes["k"] NOT EXISTS',
-      'body EXISTS AND statusCode = Error',
+      'statusCode = Error AND EXISTS(user.id)',
     ]) {
       expect(() => parseQuery(input, contractFields, 'traces')).toThrow(
         expectedMessage
@@ -1257,6 +1253,10 @@ describe('streamlined one-form-per-concept grammar', () => {
       'connect(127.0.0.1)',
       'not found',
       'not ready yet',
+      'file exists',
+      'record exists',
+      'not file exists',
+      'file exists now',
       'file already exists',
       'file does not exists',
       'file exists(x)',
@@ -1325,33 +1325,89 @@ describe('streamlined one-form-per-concept grammar', () => {
     }
   })
 
-  it('rejects unary prefix NOT before groups, quoted text, and search calls while keeping plain English free text', () => {
+  it('rejects unary prefix NOT before structured groups, quoted text, and search calls while keeping plain English free text', () => {
     const expectedMessage =
       'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL'
 
     for (const input of [
       'NOT "healthcheck"',
       'not "healthcheck"',
+      'NOT ("healthcheck")',
+      'NOT (("healthcheck"))',
       'NOT (statusCode = Error)',
-      'NOT search("x")',
+      'NOT (body = a OR body = b)',
+      'NOT ("a" OR "b")',
+      'NOT search("timeout")',
       "not search('x')",
       'NOT statusCode = Error',
       'statusCode = Error AND NOT "healthcheck"',
       'statusCode = Error AND NOT (body = a)',
+      'service.name = api AND NOT (statusCode = Error)',
+      'NOT (span.attributes["k"] = "v")',
     ]) {
-      expect(() => parseQuery(input, contractFields)).toThrow(expectedMessage)
-      const errors = validateQuery(input, contractFields)
+      expect(() => parseQuery(input, contractFields, 'traces')).toThrow(
+        expectedMessage
+      )
+      const errors = validateQuery(input, contractFields, 'traces')
       expect(errors).toEqual([
         expect.objectContaining({ message: expectedMessage }),
       ])
     }
 
-    for (const input of ['not found', 'not ready yet', 'not']) {
+    for (const input of [
+      'NOT (span.attributes["k"])',
+      'NOT (search("timeout"))',
+      'NOT (EXISTS(user.id))',
+      'NOT (body LIKE "x")',
+      'NOT (body <> Error)',
+      'NOT (NOT "healthcheck")',
+    ]) {
+      expect(() => parseQuery(input, contractFields, 'traces')).toThrow()
+      expect(validateQuery(input, contractFields, 'traces')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ message: expectedMessage }),
+        ])
+      )
+    }
+
+    // Unstructured NOT (...) inside a structured query still reports an error.
+    expect(() =>
+      parseQuery('service.name = api AND NOT (yet)', contractFields)
+    ).toThrow(/conditions take the form field operator value/)
+    expect(
+      validateQuery('service.name = api AND NOT (yet)', contractFields)
+    ).toEqual([
+      expect.objectContaining({
+        message: expect.stringMatching(
+          /conditions take the form field operator value/
+        ),
+      }),
+    ])
+
+    for (const input of [
+      'not found',
+      'not ready yet',
+      'not',
+      'not (yet)',
+      'not (found)',
+      'not (404) error',
+      'not (yet) ready',
+      'not ((yet))',
+      'not (404 error)',
+      'not (connect(127.0.0.1))',
+      'not ("foo" "bar")',
+      'not ()',
+    ]) {
       expect(expectText(parseQuery(input, contractFields)).query.value).toBe(
         input
       )
       expect(validateQuery(input, contractFields)).toEqual([])
     }
+
+    const withLimit = parseSearchRequest('not (yet) LIMIT 10', contractFields)
+    expect(expectText(withLimit?.predicate).query.value).toBe('not (yet)')
+    expect(withLimit?.limit).toBe(10)
+    expect(validateQuery('not (yet) LIMIT 10', contractFields)).toEqual([])
   })
 
   it('allows unstructured free text starting with where and rejects leading WHERE on structured queries', () => {
@@ -1402,17 +1458,10 @@ describe('streamlined one-form-per-concept grammar', () => {
     expect(whereNotContains.query.operator.symbol).toBe('NOT CONTAINS')
     expect(whereNotContains.query.value).toBe('x')
     expect(validateQuery('where NOT CONTAINS "x"', [whereField])).toEqual([])
-    expect(() => parseQuery('where EXISTS', [whereField])).toThrow(
-      'Use IS NOT NULL or IS NULL to check whether a field is present'
-    )
-    expect(validateQuery('where EXISTS', [whereField])).toEqual([
-      {
-        from: 6,
-        to: 12,
-        message:
-          'Use IS NOT NULL or IS NULL to check whether a field is present',
-      },
-    ])
+    expect(
+      expectText(parseQuery('where EXISTS', [whereField])).query.value
+    ).toBe('where EXISTS')
+    expect(validateQuery('where EXISTS', [whereField])).toEqual([])
     expect(() => parseQuery('where LIKE "x"', [whereField])).toThrow(
       'Use CONTAINS for substrings or REGEXP for patterns'
     )
@@ -1480,16 +1529,20 @@ describe('streamlined one-form-per-concept grammar', () => {
         'Use IS NOT NULL or IS NULL to check whether a field is present',
       ],
       [
+        'WHERE EXISTS(user.id)',
+        'Use IS NOT NULL or IS NULL to check whether a field is present',
+      ],
+      [
         'WHERE NOT EXISTS(body)',
+        'Use IS NOT NULL or IS NULL to check whether a field is present',
+      ],
+      [
+        'WHERE NOT EXISTS(user.id)',
         'Use IS NOT NULL or IS NULL to check whether a field is present',
       ],
       [
         'WHERE EXISTS(body) AND statusCode = Error',
         'Use IS NOT NULL or IS NULL to check whether a field is present',
-      ],
-      [
-        'WHERE NOT body EXISTS',
-        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
       ],
       [
         'WHERE NOT body LIKE "x"',
