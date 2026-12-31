@@ -49,21 +49,25 @@ type recordedSpan struct {
 }
 
 type recordedHistogram struct {
-	ServiceName    string
-	SDKLanguage    string
-	ScopeName      string
-	Name           string
-	Description    string
-	Unit           string
-	Temporality    pmetric.AggregationTemporality
-	Count          uint64
-	Sum            float64
-	HasSum         bool
-	HasMin         bool
-	HasMax         bool
-	ExplicitBounds []float64
-	BucketCounts   []uint64
-	Attrs          map[string]any
+	ServiceName       string
+	SDKLanguage       string
+	ScopeName         string
+	Name              string
+	Description       string
+	Unit              string
+	Temporality       pmetric.AggregationTemporality
+	StartTimeUnixNano uint64
+	TimeUnixNano      uint64
+	Count             uint64
+	Sum               float64
+	Min               float64
+	Max               float64
+	HasSum            bool
+	HasMin            bool
+	HasMax            bool
+	ExplicitBounds    []float64
+	BucketCounts      []uint64
+	Attrs             map[string]any
 }
 
 type otlpCollectorStub struct {
@@ -217,21 +221,25 @@ func (s *otlpCollectorStub) recordMetrics(md pmetric.Metrics) {
 					bounds := append([]float64(nil), dp.ExplicitBounds().AsRaw()...)
 					counts := append([]uint64(nil), dp.BucketCounts().AsRaw()...)
 					s.histograms = append(s.histograms, recordedHistogram{
-						ServiceName:    svc,
-						SDKLanguage:    lang,
-						ScopeName:      scopeName,
-						Name:           m.Name(),
-						Description:    m.Description(),
-						Unit:           m.Unit(),
-						Temporality:    h.AggregationTemporality(),
-						Count:          dp.Count(),
-						Sum:            dp.Sum(),
-						HasSum:         dp.HasSum(),
-						HasMin:         dp.HasMin(),
-						HasMax:         dp.HasMax(),
-						ExplicitBounds: bounds,
-						BucketCounts:   counts,
-						Attrs:          attrsToMap(dp.Attributes()),
+						ServiceName:       svc,
+						SDKLanguage:       lang,
+						ScopeName:         scopeName,
+						Name:              m.Name(),
+						Description:       m.Description(),
+						Unit:              m.Unit(),
+						Temporality:       h.AggregationTemporality(),
+						StartTimeUnixNano: uint64(dp.StartTimestamp()),
+						TimeUnixNano:      uint64(dp.Timestamp()),
+						Count:             dp.Count(),
+						Sum:               dp.Sum(),
+						Min:               dp.Min(),
+						Max:               dp.Max(),
+						HasSum:            dp.HasSum(),
+						HasMin:            dp.HasMin(),
+						HasMax:            dp.HasMax(),
+						ExplicitBounds:    bounds,
+						BucketCounts:      counts,
+						Attrs:             attrsToMap(dp.Attributes()),
 					})
 				}
 			}
@@ -446,7 +454,7 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			t.Fatalf("expected clean exit code 0 on SIGTERM shutdown, got %v", cmd.ProcessState)
 		}
 
-		// 6. Run a real retention pass with --self-telemetry-endpoint.
+		// 6. Run real CLI retention, db, and clear subcommands with --self-telemetry-endpoint.
 		retCmd := exec.CommandContext(ctx, bloodBin,
 			"retention",
 			"--db", dbPath,
@@ -468,6 +476,26 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 		}
 		if retJSON.SizeBeforeBytes <= 0 {
 			t.Fatalf("expected positive sizeBeforeBytes, got %+v", retJSON)
+		}
+
+		dbCmd := exec.CommandContext(ctx, bloodBin,
+			"db", "list",
+			"--db", dbPath,
+			"--ddl-dir", ddlDir,
+			"--self-telemetry-endpoint", stub.server.URL,
+		)
+		if dbOut, err := dbCmd.CombinedOutput(); err != nil {
+			t.Fatalf("CLI db list failed: %v\n%s", err, string(dbOut))
+		}
+
+		clrCmd := exec.CommandContext(ctx, bloodBin,
+			"clear", "--signal", "logs",
+			"--db", dbPath,
+			"--ddl-dir", ddlDir,
+			"--self-telemetry-endpoint", stub.server.URL,
+		)
+		if clrOut, err := clrCmd.CombinedOutput(); err != nil {
+			t.Fatalf("CLI clear failed: %v\n%s", err, string(clrOut))
 		}
 
 		reqs, errs, spans, hists := stub.snapshot()
@@ -500,6 +528,22 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			if h.Temporality != pmetric.AggregationTemporalityCumulative {
 				t.Errorf("metric %q temporality = %v, want Cumulative", h.Name, h.Temporality)
 			}
+			if h.StartTimeUnixNano == 0 || h.TimeUnixNano == 0 || h.StartTimeUnixNano > h.TimeUnixNano {
+				t.Errorf("metric %q invalid timestamps: start=%d time=%d (want 0 < start <= time)",
+					h.Name, h.StartTimeUnixNano, h.TimeUnixNano)
+			}
+			if h.Count > 0 {
+				if !h.HasSum || !h.HasMin || !h.HasMax {
+					t.Errorf("metric %q missing sum/min/max presence flags: sum=%v min=%v max=%v", h.Name, h.HasSum, h.HasMin, h.HasMax)
+				}
+				if h.Min < 0 || h.Max < h.Min || h.Sum < h.Min {
+					t.Errorf("metric %q invalid min/max/sum: min=%v max=%v sum=%v count=%d",
+						h.Name, h.Min, h.Max, h.Sum, h.Count)
+				}
+				if h.Name == "desktopexporter.rpc.response_bytes" && h.Min <= 0 {
+					t.Errorf("metric %q expected positive response_bytes min, got %v", h.Name, h.Min)
+				}
+			}
 			if len(h.BucketCounts) != len(h.ExplicitBounds)+1 {
 				t.Errorf("metric %q bucket_counts len %d != explicit_bounds len %d + 1", h.Name, len(h.BucketCounts), len(h.ExplicitBounds))
 			}
@@ -514,7 +558,7 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 
 		// Check canonical spans.
 		ingestSignals := map[string]int64{}
-		var initSpan, errRPCSpan, fallbackRPCSpan, retSpan *recordedSpan
+		var initSpan, errRPCSpan, fallbackRPCSpan, retSpan, clearSpan, dbSpan *recordedSpan
 		encodeParents := map[string]bool{}
 		for i := range spans {
 			sp := &spans[i]
@@ -533,6 +577,10 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 				initSpan = sp
 			case "viewer.rpc no/such":
 				errRPCSpan = sp
+			case "viewer.rpc cli.clear":
+				clearSpan = sp
+			case "viewer.rpc cli.db":
+				dbSpan = sp
 			case "desktopexporter.rpc":
 				fallbackRPCSpan = sp
 			case "desktopexporter.rpc.encode":
@@ -594,6 +642,12 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 		if before <= 0 || reclaimed != before-after {
 			t.Errorf("invalid retention attrs: before=%d after=%d reclaimed=%d", before, after, reclaimed)
 		}
+		if clearSpan == nil || clearSpan.StatusCode != ptrace.StatusCodeUnset {
+			t.Errorf("expected viewer.rpc cli.clear span with Unset status, got %+v", clearSpan)
+		}
+		if dbSpan == nil || dbSpan.StatusCode != ptrace.StatusCodeUnset {
+			t.Errorf("expected viewer.rpc cli.db span with Unset status, got %+v", dbSpan)
+		}
 
 		// Verify all 4 canonical histograms were exported with positive counts & expected units.
 		wantUnits := map[string]string{
@@ -604,6 +658,7 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 		}
 		seenHist := map[string]uint64{}
 		ingestMetricSignals := map[string]bool{}
+		sawUnknownRPCMetric := false
 		for _, h := range hists {
 			if wantUnit, ok := wantUnits[h.Name]; ok {
 				if h.Unit != wantUnit {
@@ -620,7 +675,20 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 						ingestMetricSignals[sig] = true
 					}
 				}
+				if h.Name == "desktopexporter.rpc.duration" || h.Name == "desktopexporter.rpc.response_bytes" {
+					if method, ok := h.Attrs["method"].(string); ok {
+						if method == "no/such" {
+							t.Errorf("metric %q leaked unrecognized method %q into histogram attributes", h.Name, method)
+						}
+						if method == "<unknown>" {
+							sawUnknownRPCMetric = true
+						}
+					}
+				}
 			}
+		}
+		if !sawUnknownRPCMetric {
+			t.Errorf("expected unrecognized method no/such to map to <unknown> in RPC histogram attributes")
 		}
 		for name := range wantUnits {
 			if seenHist[name] == 0 {
@@ -687,8 +755,40 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			t.Fatalf("MCP discover_telemetry failed: status=%d err=%v body=%s", st, err, string(body))
 		}
 
-		// Allow periodic background flush + retention tick to fire, then pause to confirm convergence.
-		time.Sleep(700 * time.Millisecond)
+		// Deterministically poll until periodic background flush + retention tick commit
+		// self-telemetry spans and histograms into Blood's own DuckDB (no fixed sleep).
+		pollDeadline := time.Now().Add(10 * time.Second)
+		pollID := 10
+		committed := false
+		for time.Now().Before(pollDeadline) {
+			pollBody := fmt.Sprintf(
+				`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"query_telemetry","arguments":{"sql":"select (select count(*) from spans where name = 'desktopexporter.retention') as ret_spans, (select count(*) from spans where name = 'viewer.rpc initialize') as init_spans, (select count(*) from metric_records where name = 'desktopexporter.retention.duration') as ret_metrics"}}}`,
+				pollID,
+			)
+			pollID++
+			pst, _, pbody, perr := postMCP(ctx, client, baseURL, sid, "", pollBody)
+			if perr == nil && pst == http.StatusOK {
+				var rpcResp struct {
+					Result struct {
+						StructuredContent struct {
+							Rows [][]any `json:"rows"`
+						} `json:"structuredContent"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(pbody, &rpcResp) == nil && len(rpcResp.Result.StructuredContent.Rows) == 1 && len(rpcResp.Result.StructuredContent.Rows[0]) == 3 {
+					r := rpcResp.Result.StructuredContent.Rows[0]
+					if fmt.Sprint(r[0]) != "0" && fmt.Sprint(r[1]) != "0" && fmt.Sprint(r[2]) != "0" {
+						committed = true
+						break
+					}
+				}
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !committed {
+			cleanup()
+			t.Fatalf("timed out waiting for self-export retention and RPC telemetry to commit")
+		}
 		cleanup()
 
 		// Open Blood's DuckDB with unmodified Go otel-desktop-viewer and inspect stored self-telemetry!

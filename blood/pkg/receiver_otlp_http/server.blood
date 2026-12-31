@@ -31,6 +31,25 @@ pub layer McpEndpoint.None: McpEndpoint {
     }
 }
 
+priv fn finish_ingest_submit(
+    tok: self_telemetry.SpanToken
+    move res: Result<ingest.SubmitReport, ingest.SinkError>
+) -> ingest.SubmitReport needs { self_telemetry.SelfTelemetry } fails { ingest.SinkError } {
+    match move res {
+        .Ok(rep) => {
+            self_telemetry.SelfTelemetry.end_ingest(tok, .None)
+            rep
+        }
+        .Err(e) => {
+            if tok.is_active() {
+                let msg = "${e}"
+                self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
+            }
+            fail e
+        }
+    }
+}
+
 /// Wrapping `ingest.TelemetrySink` middleware layer that instruments every OTLP batch write
 /// with canonical `desktopexporter.ingest` spans and `desktopexporter.ingest.duration` histograms.
 ///
@@ -47,20 +66,7 @@ pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
         } else {
             self_telemetry.SpanToken.inactive()
         }
-        let res = try { ingest.TelemetrySink.submit_traces(move batch)? }
-        match res {
-            .Ok(rep) => {
-                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
-                rep
-            }
-            .Err(e) => {
-                if tok.is_active() {
-                    let msg = "${e}"
-                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
-                }
-                fail e
-            }
-        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_traces(move batch)? })?
     }
 
     fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
@@ -69,20 +75,7 @@ pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
         } else {
             self_telemetry.SpanToken.inactive()
         }
-        let res = try { ingest.TelemetrySink.submit_logs(move batch)? }
-        match res {
-            .Ok(rep) => {
-                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
-                rep
-            }
-            .Err(e) => {
-                if tok.is_active() {
-                    let msg = "${e}"
-                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
-                }
-                fail e
-            }
-        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_logs(move batch)? })?
     }
 
     fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
@@ -91,20 +84,7 @@ pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
         } else {
             self_telemetry.SpanToken.inactive()
         }
-        let res = try { ingest.TelemetrySink.submit_metrics(move batch)? }
-        match res {
-            .Ok(rep) => {
-                self_telemetry.SelfTelemetry.end_ingest(tok, .None)
-                rep
-            }
-            .Err(e) => {
-                if tok.is_active() {
-                    let msg = "${e}"
-                    self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
-                }
-                fail e
-            }
-        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_metrics(move batch)? })?
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {

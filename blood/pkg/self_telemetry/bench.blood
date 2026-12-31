@@ -51,7 +51,7 @@ pub fn bench_memory_record_span_and_histogram(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     let iter: u64 = 0u64
     while b.step() {
-        rec.record_histogram(.IngestDuration, true, "signal", "traces", 12.5, ts)
+        rec.record_ingest_duration(.Traces, 12.5, ts)
         rec.push_span(RecordedSpan {
             trace_id: tid
             span_id: sid
@@ -79,9 +79,9 @@ pub fn bench_encode_otlp_batch(mut b: std.perf.Bencher) -> u64 {
     let .Ok(sid) = try ids.SpanId.from_u64(0x99aa_bbccu64) else { return 0u64 }
     let rec = TelemetryRecorder.new(.Enabled, ts)
     for i in 0u64..16u64 {
-        rec.record_histogram(.IngestDuration, true, "signal", "traces", (i + 1u64).to_f64() * 2.5, ts)
-        rec.record_histogram(.RpcDuration, true, "method", "tools/call", (i + 1u64).to_f64() * 1.5, ts)
-        rec.record_histogram(.RpcResponseBytes, true, "method", "tools/call", 1024.0, ts)
+        rec.record_ingest_duration(.Traces, (i + 1u64).to_f64() * 2.5, ts)
+        rec.record_rpc_duration("tools/call", (i + 1u64).to_f64() * 1.5, ts)
+        rec.record_rpc_response_bytes("tools/call", 1024.0, ts)
         rec.push_span(RecordedSpan {
             trace_id: tid
             span_id: sid

@@ -599,27 +599,11 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db})")
     }
 
-    let serve_err: Option<str> = match opts.self_telemetry_endpoint {
-        .None => provide { self_telemetry.SelfTelemetry.Disabled } {
-            coalescer.with_coordinator(coord, queue_cfg) { client =>
-                supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg, opts.db_max_size, .Disabled)
-            }
-        }
-        .Some(ep) => {
-            let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
-            let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, st_mode))
-            let otlp_ref = otlp_handle.share()
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
-            provide {
-                http.DnsLookup
-                http.ClientFetch(fetch_cfg)
-                self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
-            } {
-                coalescer.with_coordinator(coord, queue_cfg) { client =>
-                    supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg, opts.db_max_size, st_mode)
-                }
-            }
+    let serve_err: Option<str> = provide {
+        self_telemetry.SelfTelemetry.Configured(opts.self_telemetry_endpoint, st_mode)
+    } {
+        coalescer.with_coordinator(coord, queue_cfg) { client =>
+            supervise_unified_receiver(listener, signals, policy, client, coord, server_cfg, opts.db_max_size, st_mode)
         }
     }
 

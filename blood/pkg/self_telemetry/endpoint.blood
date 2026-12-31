@@ -71,9 +71,10 @@ pub fn ValidatedEndpoint.metrics_url(ep: ValidatedEndpoint) -> str {
     "${ep.base_url}/v1/metrics"
 }
 
-/// Zero-alloc strict ASCII decimal port parser accepting `1..=65535` with digits only.
+/// Zero-alloc strict ASCII decimal port parser accepting `1..=65535` with digits only,
+/// including arbitrary leading zeros (e.g. `"000080"` -> `80`) to match Go's `parseStrictPort`.
 pub fn parse_strict_port_bytes(bs: [u8]) -> Option<u16> {
-    if bs.len == 0u64 || bs.len > 5u64 {
+    if bs.len == 0u64 {
         return .None
     }
     let acc: u64 = 0u64
@@ -82,7 +83,10 @@ pub fn parse_strict_port_bytes(bs: [u8]) -> Option<u16> {
         if c < '0' || c > '9' {
             return .None
         }
-        acc = acc * 10u64 + (c - '0').to_u64()
+        // Stop accumulating once out of range while still validating remaining digits.
+        if acc <= 65_535u64 {
+            acc = acc * 10u64 + (c - '0').to_u64()
+        }
     }
     if acc < 1u64 || acc > 65_535u64 {
         return .None
@@ -92,6 +96,61 @@ pub fn parse_strict_port_bytes(bs: [u8]) -> Option<u16> {
 
 priv fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+/// Returns the UTF-8 byte length of a Go `unicode.IsSpace` code point starting at `bs[i]`,
+/// or `0` if `bs[i..]` does not begin with one of the 25 Unicode whitespace code points.
+priv fn leading_unicode_space_len(bs: [u8], i: u64) -> u64 {
+    if i >= bs.len {
+        return 0u64
+    }
+    let b0 = bs[i]
+    if is_ascii_ws(b0) {
+        return 1u64
+    }
+    if b0 == 0xc2u8 && i + 2u64 <= bs.len {
+        let b1 = bs[i + 1u64]
+        if b1 == 0x85u8 || b1 == 0xa0u8 {
+            return 2u64
+        }
+        return 0u64
+    }
+    if i + 3u64 <= bs.len {
+        let b1 = bs[i + 1u64]
+        let b2 = bs[i + 2u64]
+        if b0 == 0xe1u8 && b1 == 0x9au8 && b2 == 0x80u8 {
+            return 3u64
+        }
+        if b0 == 0xe2u8 && b1 == 0x80u8 {
+            if (b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8 {
+                return 3u64
+            }
+            return 0u64
+        }
+        if b0 == 0xe2u8 && b1 == 0x81u8 && b2 == 0x9fu8 {
+            return 3u64
+        }
+        if b0 == 0xe3u8 && b1 == 0x80u8 && b2 == 0x80u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+priv fn trailing_unicode_space_len(bs: [u8], start: u64, end: u64) -> u64 {
+    let rem = end - start
+    if rem >= 1u64 && is_ascii_ws(bs[end - 1u64]) {
+        return 1u64
+    }
+    // UTF-8 leading bytes (`0xC2`, `0xE1`, `0xE2`, `0xE3`) never appear as continuation
+    // bytes, so checking fixed 2- and 3-byte suffixes is exact on valid UTF-8.
+    if rem >= 2u64 && leading_unicode_space_len(bs, end - 2u64) == 2u64 {
+        return 2u64
+    }
+    if rem >= 3u64 && leading_unicode_space_len(bs, end - 3u64) == 3u64 {
+        return 3u64
+    }
+    0u64
 }
 
 priv fn is_unicode_ws_or_ctrl(cp: u32) -> bool {
@@ -108,15 +167,24 @@ priv fn is_unicode_ws_or_ctrl(cp: u32) -> bool {
         || cp == 0x3000u32
 }
 
-priv fn trim_ascii_ws(s: view str) -> view str {
+/// Zero-alloc trimmer matching Go's `strings.TrimSpace` across all 25 `unicode.IsSpace` code points.
+priv fn trim_unicode_space(s: view str) -> view str {
     let bs: [u8] = s
     let start: u64 = 0u64
     let end: u64 = bs.len
-    while start < end && is_ascii_ws(bs[start]) {
-        start += 1u64
+    while start < end {
+        let n = leading_unicode_space_len(bs, start)
+        if n == 0u64 {
+            break
+        }
+        start += n
     }
-    while end > start && is_ascii_ws(bs[end - 1u64]) {
-        end -= 1u64
+    while end > start {
+        let n = trailing_unicode_space_len(bs, start, end)
+        if n == 0u64 {
+            break
+        }
+        end -= n
     }
     s[start..end]
 }
@@ -280,7 +348,7 @@ priv fn format_authority(host: view str, port: u16, has_explicit_port: bool, is_
 /// Accepts `http://host[:port][/]`, `https://host[:port][/]`, or bare `host:port`
 /// (including bracketed IPv6 `[::1]:4318`), matching `internal/settings/settings.go`.
 pub fn ValidatedEndpoint.parse(raw: view str) -> ValidatedEndpoint fails { EndpointError } {
-    let trimmed = trim_ascii_ws(raw)
+    let trimmed = trim_unicode_space(raw)
     if trimmed.is_empty() {
         fail .Empty
     }
@@ -380,79 +448,245 @@ pub fn ValidatedEndpoint.parse(raw: view str) -> ValidatedEndpoint fails { Endpo
 
 /// Parses an optional `--self-telemetry-endpoint` value: empty/whitespace returns `.None`.
 pub fn parse_optional_endpoint(raw: view str) -> Option<ValidatedEndpoint> fails { EndpointError } {
-    let trimmed = trim_ascii_ws(raw)
+    let trimmed = trim_unicode_space(raw)
     if trimmed.is_empty() {
         return .None
     }
     .Some(ValidatedEndpoint.parse(trimmed)?)
 }
 
-/// Zero-alloc check for whether `host` refers to the local host (loopback or wildcard bind).
-pub fn is_loopback_or_wildcard_host(host: view str) -> bool {
-    let bs: [u8] = host
+priv fn strip_optional_brackets(s: view str) -> view str {
+    let bs: [u8] = s
+    if bs.len >= 2u64 && bs[0u64] == '[' && bs[bs.len - 1u64] == ']' {
+        s[1u64..(bs.len - 1u64)]
+    } else {
+        s
+    }
+}
+
+priv fn strip_single_trailing_dot(bs: [u8]) -> [u8] {
+    if bs.len > 0u64 && bs[bs.len - 1u64] == '.' {
+        bs[0u64..(bs.len - 1u64)]
+    } else {
+        bs
+    }
+}
+
+priv fn is_dns_label_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+/// Validates dot-separated RFC 1123 DNS labels (`1..=63` chars each, no leading/trailing `-`,
+/// no empty labels). Zero allocations.
+priv fn is_valid_dns_labels(bs: [u8]) -> bool {
+    if bs.len == 0u64 || bs.len > 253u64 {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let prev: u8 = 0u8
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b == '.' {
+            if label_len == 0u64 || prev == '-' {
+                return false
+            }
+            label_len = 0u64
+            prev = b
+        } else {
+            if !is_dns_label_char(b) {
+                return false
+            }
+            if label_len == 0u64 && b == '-' {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+            prev = b
+        }
+    }
+    label_len > 0u64 && prev != '-'
+}
+
+/// Zero-alloc RFC 6761 localhost check matching `localhost`, `localhost.`,
+/// `*.localhost`, and `*.localhost.` (case-insensitive, valid DNS labels).
+pub fn is_localhost_name(host: view str) -> bool {
+    let raw: [u8] = host
+    if raw.len == 0u64 {
+        return false
+    }
+    let bs = strip_single_trailing_dot(raw)
     if bs.len == 0u64 {
         return false
     }
     if std.bytes.eq_ignore_ascii_case(bs, 0u64, bs.len, "localhost") {
         return true
     }
+    if bs.len > 10u64 && std.bytes.eq_ignore_ascii_case(bs, bs.len - 10u64, bs.len, ".localhost") {
+        return is_valid_dns_labels(bs[0u64..(bs.len - 10u64)])
+    }
+    false
+}
+
+priv fn extract_v4_mapped(ip6: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    let o = ip6.octets()
+    let is_mapped = o[0u64] == 0u8 && o[1u64] == 0u8 && o[2u64] == 0u8
+        && o[3u64] == 0u8 && o[4u64] == 0u8 && o[5u64] == 0u8
+        && o[6u64] == 0u8 && o[7u64] == 0u8 && o[8u64] == 0u8
+        && o[9u64] == 0u8 && o[10u64] == 0xffu8 && o[11u64] == 0xffu8
+    if !is_mapped {
+        return .None
+    }
+    .Some(std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]]))
+}
+
+priv fn is_ipv4_unspecified(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    o[0u64] == 0u8 && o[1u64] == 0u8 && o[2u64] == 0u8 && o[3u64] == 0u8
+}
+
+priv fn is_ipv4_default_loopback(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    o[0u64] == 127u8 && o[1u64] == 0u8 && o[2u64] == 0u8 && o[3u64] == 1u8
+}
+
+@derive(Copy, Eq)
+priv enum HostClass {
+    Empty
+    WildcardV4
+    WildcardV6
+    LocalhostName
+    Ipv4 { ip: std.sys.Ipv4Addr }
+    Ipv6 { ip: std.sys.Ipv6Addr }
+    Hostname
+}
+
+priv fn classify_host(host: view str) -> HostClass {
+    let bare = strip_optional_brackets(trim_unicode_space(host))
+    let bs: [u8] = bare
+    if bs.len == 0u64 {
+        return .Empty
+    }
+    if is_localhost_name(bare) {
+        return .LocalhostName
+    }
     match try { std.sys.Ipv4Addr.parse_bytes(bs)? } {
         .Ok(ip4) => {
-            let octs = ip4.octets()
-            return octs[0u64] == 127u8
-                || (octs[0u64] == 0u8 && octs[1u64] == 0u8 && octs[2u64] == 0u8 && octs[3u64] == 0u8)
+            if is_ipv4_unspecified(ip4) {
+                return .WildcardV4
+            }
+            return .Ipv4 { ip: ip4 }
         }
         .Err(_) => {}
     }
     match try { std.sys.Ipv6Addr.parse_bytes(bs)? } {
         .Ok(ip6) => {
-            let octs = ip6.octets()
-            if ip6 == std.sys.Ipv6Addr.LOCALHOST || ip6 == std.sys.Ipv6Addr.UNSPECIFIED {
-                return true
+            if ip6 == std.sys.Ipv6Addr.UNSPECIFIED {
+                return .WildcardV6
             }
-            // IPv4-mapped IPv6 `::ffff:127.x.y.z` or `::ffff:0.0.0.0`
-            let is_v4_mapped = octs[0u64] == 0u8 && octs[1u64] == 0u8 && octs[2u64] == 0u8
-                && octs[3u64] == 0u8 && octs[4u64] == 0u8 && octs[5u64] == 0u8
-                && octs[6u64] == 0u8 && octs[7u64] == 0u8 && octs[8u64] == 0u8
-                && octs[9u64] == 0u8 && octs[10u64] == 0xffu8 && octs[11u64] == 0xffu8
-            if is_v4_mapped {
-                return octs[12u64] == 127u8
-                    || (octs[12u64] == 0u8 && octs[13u64] == 0u8 && octs[14u64] == 0u8 && octs[15u64] == 0u8)
+            if extract_v4_mapped(ip6) is .Some(mapped4) {
+                if is_ipv4_unspecified(mapped4) {
+                    return .WildcardV4
+                }
+                return .Ipv4 { ip: mapped4 }
             }
-            return false
+            return .Ipv6 { ip: ip6 }
         }
         .Err(_) => {}
     }
-    false
+    .Hostname
+}
+
+/// Zero-alloc check for whether `host` refers to a loopback address, RFC 6761 localhost
+/// domain (`localhost`, `localhost.`, `*.localhost`), or wildcard bind address.
+pub fn is_loopback_or_wildcard_host(host: view str) -> bool {
+    match classify_host(host) {
+        .WildcardV4 | .WildcardV6 | .LocalhostName => true
+        .Ipv4 { ip } => ip.octets()[0u64] == 127u8
+        .Ipv6 { ip } => ip == std.sys.Ipv6Addr.LOCALHOST
+        .Empty | .Hostname => false
+    }
+}
+
+priv fn hostnames_equal_ci(a: view str, b: view str) -> bool {
+    let ab = strip_single_trailing_dot(strip_optional_brackets(trim_unicode_space(a)))
+    let bb = strip_single_trailing_dot(strip_optional_brackets(trim_unicode_space(b)))
+    if ab.len != bb.len || ab.len == 0u64 {
+        return false
+    }
+    for i in 0u64..ab.len {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
 }
 
 priv fn hosts_refer_to_same_target(ep_host: view str, bind_host: view str) -> bool {
-    let eb: [u8] = ep_host
-    let bb: [u8] = bind_host
-    if eb.len == bb.len && std.bytes.eq_ignore_ascii_case(eb, 0u64, eb.len, bind_host) {
-        return true
-    }
-    if is_loopback_or_wildcard_host(ep_host) {
-        if bb.len == 0u64 || is_loopback_or_wildcard_host(bind_host) {
-            return true
+    let ep_cls = classify_host(ep_host)
+    let bind_cls = classify_host(bind_host)
+
+    match bind_cls {
+        // Dual-stack wildcard (`:<port>` or `[::]:<port>`): conservatively treats any
+        // same-port target (IPv6, IPv4/IPv4-mapped, localhost/*.localhost, or hostname)
+        // as self-export because a pure classifier cannot query local interfaces or DNS.
+        .Empty | .WildcardV6 => match ep_cls {
+            .Empty => false
+            _ => true
+        }
+        // IPv4 wildcard (`0.0.0.0:<port>`): receives any IPv4 target (including LAN IPs,
+        // loopback IPs, `0.0.0.0`, and IPv4-mapped IPv6), `localhost`/`*.localhost`, and
+        // conservatively any hostname that could resolve to a local IPv4 A record on this
+        // port, while excluding pure IPv6 literals (`[::1]`, `[::]`, `[2001:db8::1]`).
+        .WildcardV4 => match ep_cls {
+            .Ipv4 { .. } | .WildcardV4 | .LocalhostName | .Hostname => true
+            .Ipv6 { .. } | .WildcardV6 | .Empty => false
+        }
+        // `localhost` / `*.localhost` listener may bind `127.0.0.1` or `::1`.
+        .LocalhostName => match ep_cls {
+            .LocalhostName | .WildcardV4 | .WildcardV6 => true
+            .Ipv4 { ip } => is_ipv4_default_loopback(ip)
+            .Ipv6 { ip } => ip == std.sys.Ipv6Addr.LOCALHOST
+            .Empty | .Hostname => false
+        }
+        // Concrete IPv4 listener (e.g. `127.0.0.1` or `127.0.0.2` or LAN IP):
+        // - `127.0.0.1` matches `127.0.0.1`, `0.0.0.0` (POSIX loopback connect), and
+        //   `localhost`/`*.localhost`, but NOT `[::1]` or distinct `127.0.0.2`.
+        // - Any other concrete IPv4 matches only itself.
+        .Ipv4 { ip: bind_ip } => match ep_cls {
+            .Ipv4 { ip: ep_ip } => bind_ip == ep_ip
+            .LocalhostName | .WildcardV4 => is_ipv4_default_loopback(bind_ip)
+            .Ipv6 { .. } | .WildcardV6 | .Hostname | .Empty => false
+        }
+        // Concrete IPv6 listener (e.g. `[::1]`):
+        // - `::1` matches `::1`, `::`, and `localhost`/`*.localhost`, but NOT `127.0.0.1`.
+        // - Any other concrete IPv6 matches only itself.
+        .Ipv6 { ip: bind_ip } => match ep_cls {
+            .Ipv6 { ip: ep_ip } => bind_ip == ep_ip
+            .LocalhostName | .WildcardV6 => bind_ip == std.sys.Ipv6Addr.LOCALHOST
+            .Ipv4 { .. } | .WildcardV4 | .Hostname | .Empty => false
+        }
+        // Concrete non-loopback hostname listener: exact case-insensitive hostname match.
+        .Hostname => match ep_cls {
+            .Hostname => hostnames_equal_ci(ep_host, bind_host)
+            _ => false
         }
     }
-    match (try { std.sys.Ipv4Addr.parse_bytes(eb)? }, try { std.sys.Ipv4Addr.parse_bytes(bb)? }) {
-        (.Ok(a), .Ok(b)) => return a == b
-        _ => {}
-    }
-    match (try { std.sys.Ipv6Addr.parse_bytes(eb)? }, try { std.sys.Ipv6Addr.parse_bytes(bb)? }) {
-        (.Ok(a), .Ok(b)) => return a == b
-        _ => {}
-    }
-    false
 }
 
 /// Pure classifier selecting `Disabled`, `Enabled`, or `SelfExport`.
 ///
-/// When the export endpoint targets any active local listener port on loopback or the
-/// process's own bind host, returns `SelfExport` so `desktopexporter.ingest` spans and
-/// histograms are suppressed and self-export never enters a measurement feedback loop.
+/// Suppresses `desktopexporter.ingest` instrumentation (`SelfExport`) when the export
+/// endpoint targets an active local listener port that can receive packets for `ep.host()`:
+/// - Explicit `127.0.0.1` matches `127.0.0.1`, `0.0.0.0`, and `localhost`/`*.localhost`
+///   (RFC 6761), but NOT `[::1]` or distinct `127.0.0.2`.
+/// - Explicit `[::1]` matches `[::1]`, `[::]`, and `localhost`/`*.localhost`, but NOT `127.0.0.1`.
+/// - Wildcard `0.0.0.0` conservatively matches any same-port IPv4 target (including LAN IPs),
+///   `localhost`/`*.localhost`, and hostnames, while excluding pure IPv6 literals.
+/// - Dual-stack wildcard `[::]` or `""` (`:<port>`) conservatively matches any same-port target.
 pub fn classify_mode(
     endpoint: Option<ValidatedEndpoint>
     own_bind_host: view str

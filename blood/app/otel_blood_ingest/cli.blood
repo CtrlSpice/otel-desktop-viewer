@@ -247,130 +247,131 @@ pub fn run_subcommand_capture(
         e => return (1u8, "", "error: ${e.message}")
     }
 
-    // Handle write/catalog/retention subcommands (`retention`, `clear`, `db`).
-    if subcmd == "retention" {
-        let max_bytes = max_bytes_opt ?? 0u64
-        let out_ret: (u8, str, str) = match st_endpoint_opt {
-            .None => provide { self_telemetry.SelfTelemetry.Disabled } {
-                run_cli_retention_body(coord, max_bytes)
-            }
-            .Some(ep) => {
-                let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
-                let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
-                let otlp_ref = otlp_handle.share()
-                defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
-                defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
-                provide {
-                    http.DnsLookup
-                    http.ClientFetch(fetch_cfg)
-                    self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
-                } {
-                    let r = run_cli_retention_body(coord, max_bytes)
-                    self_telemetry.SelfTelemetry.flush()
-                    r
-                }
-            }
-        }
-        session.Coordinator.close(move coord)
-        return out_ret
-    }
-
-    if subcmd == "clear" {
-        let sig = signal_opt ?? "all"
-        let clr_res: Result<(store.ClearReport, session.CommitGen), session.Error> = if sig == "all" {
-            try { coord.clear_all()? }
-        } else if sig == "traces" {
-            try { coord.clear_traces()? }
-        } else if sig == "logs" {
-            try { coord.clear_logs()? }
-        } else if sig == "metrics" {
-            try { coord.clear_metrics()? }
-        } else if sig == "evals" {
-            try { coord.clear_evals()? }
+    let out_tuple: (u8, str, str) = provide {
+        self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
+    } {
+        defer self_telemetry.SelfTelemetry.flush()
+        if subcmd == "retention" {
+            let max_bytes = max_bytes_opt ?? 0u64
+            run_cli_retention_body(coord, max_bytes)
+        } else if subcmd == "clear" {
+            run_cli_clear_traced(coord, signal_opt)
+        } else if subcmd == "db" {
+            run_cli_db_traced(coord, is_managed, managed_dir, positionals)
         } else {
-            session.Coordinator.close(move coord)
-            return (1u8, "", "error: unknown --signal '${sig}' (expected all, traces, logs, metrics, or evals)")
-        }
-        session.Coordinator.close(move coord)
-        return match clr_res {
-            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"${sig}\",\"commitGen\":${gen.value()}}", "")
-            .Err(e) => (1u8, "", "error: clear failed: ${e}")
-        }
-    }
-
-    if subcmd == "db" {
-        let action = if positionals.is_empty() { "list" } else { positionals[0u64].clone() }
-        let arg_name = if positionals.len() >= 2u64 { positionals[1u64].clone() } else { "" }
-        let db_res: Result<session.DatabaseList, session.Error> = if is_managed {
-            provide { session.Catalog.Managed(coord, managed_dir) } {
-                run_db_catalog_action(action, arg_name)
+            // Read subcommands strictly execute via `query.Engine.Live`!
+            let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+            let eng_ref = std.sync.Shared.share(shared)
+            let read_args = CliReadArgs {
+                service_opt: move service_opt
+                name_opt: move name_opt
+                status_opt: move status_opt
+                trace_id_opt: move trace_id_opt
+                span_id_opt: move span_id_opt
+                log_id_opt: move log_id_opt
+                metric_id_opt: move metric_id_opt
+                series_id_opt: move series_id_opt
+                run_id_opt: move run_id_opt
+                case_id_opt: move case_id_opt
+                step_id_opt: move step_id_opt
+                severity_min_opt: move severity_min_opt
+                body_opt: move body_opt
+                mode_opt: move mode_opt
+                kind_opt: move kind_opt
+                sql_opt: move sql_opt
+                format_opt: move format_opt
+                limit_opt: limit_opt
+                count_only: count_only
+                detail_flag: detail_flag
+                positionals: move positionals
             }
-        } else {
-            provide { session.Catalog.Pinned(coord) } {
-                run_db_catalog_action(action, arg_name)
+            let r = provide { query.Engine.Live(eng_ref) } {
+                run_cli_read_traced(subcmd, move read_args)
             }
-        }
-        session.Coordinator.close(move coord)
-        return match db_res {
-            .Ok(list) => (0u8, format_database_list_json(list), "")
-            .Err(e) => (1u8, "", "error: db ${action} failed: ${e}")
+            std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+            std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+            r
         }
     }
 
-    // Read subcommands strictly execute via `query.Engine.Live`!
-    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
-    let eng_ref = std.sync.Shared.share(shared)
-    let read_args = CliReadArgs {
-        service_opt: move service_opt
-        name_opt: move name_opt
-        status_opt: move status_opt
-        trace_id_opt: move trace_id_opt
-        span_id_opt: move span_id_opt
-        log_id_opt: move log_id_opt
-        metric_id_opt: move metric_id_opt
-        series_id_opt: move series_id_opt
-        run_id_opt: move run_id_opt
-        case_id_opt: move case_id_opt
-        step_id_opt: move step_id_opt
-        severity_min_opt: move severity_min_opt
-        body_opt: move body_opt
-        mode_opt: move mode_opt
-        kind_opt: move kind_opt
-        sql_opt: move sql_opt
-        format_opt: move format_opt
-        limit_opt: limit_opt
-        count_only: count_only
-        detail_flag: detail_flag
-        positionals: move positionals
-    }
-
-    let out_tuple: (u8, str, str) = match st_endpoint_opt {
-        .None => provide { query.Engine.Live(eng_ref), self_telemetry.SelfTelemetry.Disabled } {
-            run_cli_read_traced(subcmd, move read_args)
-        }
-        .Some(ep) => {
-            let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
-            let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
-            let otlp_ref = otlp_handle.share()
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
-            provide {
-                query.Engine.Live(eng_ref)
-                http.DnsLookup
-                http.ClientFetch(fetch_cfg)
-                self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
-            } {
-                let r = run_cli_read_traced(subcmd, move read_args)
-                self_telemetry.SelfTelemetry.flush()
-                r
-            }
-        }
-    }
-
-    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
-    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
     session.Coordinator.close(move coord)
     out_tuple
+}
+
+priv fn finish_cli_rpc_outcome(
+    rpc_tok: self_telemetry.SpanToken
+    method: view str
+    move out_tuple: (u8, str, str)
+) -> (u8, str, str) needs { self_telemetry.SelfTelemetry } {
+    let resp_bytes = out_tuple.1.len().to_i64()
+    if out_tuple.0 == 0u8 {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+    } else {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(out_tuple.2))
+    }
+    out_tuple
+}
+
+priv fn run_cli_clear_traced(
+    coord: session.Coordinator
+    signal_opt: Option<str>
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, self_telemetry.SelfTelemetry } {
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let sig = signal_opt ?? "all"
+    let out_tuple: (u8, str, str) = if sig == "all" {
+        match try { coord.clear_all()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"all\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+    } else if sig == "traces" {
+        match try { coord.clear_traces()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"traces\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+    } else if sig == "logs" {
+        match try { coord.clear_logs()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"logs\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+    } else if sig == "metrics" {
+        match try { coord.clear_metrics()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"metrics\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+    } else if sig == "evals" {
+        match try { coord.clear_evals()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"evals\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+    } else {
+        (1u8, "", "error: unknown --signal '${sig}' (expected all, traces, logs, metrics, or evals)")
+    }
+    finish_cli_rpc_outcome(rpc_tok, "cli.clear", move out_tuple)
+}
+
+priv fn run_cli_db_traced(
+    coord: session.Coordinator
+    is_managed: bool
+    managed_dir: str
+    positionals: Vec<str>
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random, self_telemetry.SelfTelemetry } {
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let action = if positionals.is_empty() { "list" } else { positionals[0u64].clone() }
+    let arg_name = if positionals.len() >= 2u64 { positionals[1u64].clone() } else { "" }
+    let db_res: Result<session.DatabaseList, session.Error> = if is_managed {
+        provide { session.Catalog.Managed(coord, managed_dir) } {
+            run_db_catalog_action(action, arg_name)
+        }
+    } else {
+        provide { session.Catalog.Pinned(coord) } {
+            run_db_catalog_action(action, arg_name)
+        }
+    }
+    let out_tuple: (u8, str, str) = match db_res {
+        .Ok(list) => (0u8, format_database_list_json(list), "")
+        .Err(e) => (1u8, "", "error: db ${action} failed: ${e}")
+    }
+    finish_cli_rpc_outcome(rpc_tok, "cli.db", move out_tuple)
 }
 
 priv fn run_cli_retention_body(
@@ -665,13 +666,7 @@ priv fn run_cli_read_traced(
             (1u8, "", "error: unknown subcommand '${subcmd}'")
         }
     let method = "cli.${subcmd}"
-    let resp_bytes = out_tuple.1.len().to_i64()
-    if out_tuple.0 == 0u8 {
-        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
-    } else {
-        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(out_tuple.2))
-    }
-    out_tuple
+    finish_cli_rpc_outcome(rpc_tok, method, move out_tuple)
 }
 
 priv fn run_db_catalog_action(
@@ -769,25 +764,11 @@ priv fn run_mcp_stdio_subcommand(
     let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
     let eng_ref = std.sync.Shared.share(shared)
 
-    let serve_res: Result<(), std.sys.IoError> = match st_endpoint_opt {
-        .None => provide { query.Engine.Live(eng_ref), self_telemetry.SelfTelemetry.Disabled } {
-            try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
-        }
-        .Some(ep) => {
-            let fetch_cfg = self_telemetry.client_fetch_config_for(ep)
-            let otlp_handle = self_telemetry.OtlpHttpHandle.new(self_telemetry.OtlpHttpConfig.new(ep, .Enabled))
-            let otlp_ref = otlp_handle.share()
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_handle)
-            defer self_telemetry.OtlpHttpHandle.release(move otlp_ref)
-            provide {
-                query.Engine.Live(eng_ref)
-                http.DnsLookup
-                http.ClientFetch(fetch_cfg)
-                self_telemetry.SelfTelemetry.OtlpHttp(otlp_ref)
-            } {
-                try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
-            }
-        }
+    let serve_res: Result<(), std.sys.IoError> = provide {
+        query.Engine.Live(eng_ref)
+        self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
+    } {
+        try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
     }
 
     std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }

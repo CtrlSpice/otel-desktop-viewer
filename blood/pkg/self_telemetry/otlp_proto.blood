@@ -27,7 +27,7 @@ priv fn write_key_value(mut w: proto.Writer, field: proto.FieldNumber, kv: KeyVa
     w.end_message(field, pos)
 }
 
-priv fn write_key_value_str(mut w: proto.Writer, field: proto.FieldNumber, key: str, value: str) {
+priv fn write_key_value_str(mut w: proto.Writer, field: proto.FieldNumber, key: view str, value: view str) {
     let pos = w.begin_message(field)
     w.string(1u32, key)
     let vpos = w.begin_message(2u32)
@@ -129,9 +129,14 @@ priv fn write_histogram_data_point(mut w: proto.Writer, pt: HistogramSnapshot) {
     w.present_fixed64(4u32, pt.count)
     w.present_double(5u32, pt.sum)
     w.packed_fixed64(6u32, pt.bucket_counts.view_of())
-    w.packed_double(7u32, pt.explicit_bounds.view_of())
-    for i in 0u64..pt.attributes.len() {
-        write_key_value(mut w, 9u32, pt.attributes[i])
+    match pt.instrument {
+        .IngestDuration | .RpcDuration | .RetentionDuration => w.packed_double(7u32, DURATION_MS_BOUNDS)
+        .RpcResponseBytes => w.packed_double(7u32, RESPONSE_BYTES_BOUNDS)
+    }
+    match pt.attr {
+        .None => {}
+        .Signal { sig } => write_key_value_str(mut w, 9u32, "signal", sig.as_str())
+        .Method { name } => write_key_value_str(mut w, 9u32, "method", name)
     }
     if pt.count > 0u64 {
         w.present_double(11u32, pt.min)

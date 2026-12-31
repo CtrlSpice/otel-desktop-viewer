@@ -64,13 +64,18 @@ test "property: explicit-bucket histogram count equals sum of bucket counts and 
             let v = raw_u.to_f64() / 100.0
             if v < expected_min { expected_min = v }
             if v > expected_max { expected_max = v }
-            rec.record_histogram(inst, false, "", "", v, ts)
+            match inst {
+                .IngestDuration => rec.record_ingest_duration(.Traces, v, ts)
+                .RpcDuration => rec.record_rpc_duration("ping", v, ts)
+                .RpcResponseBytes => rec.record_rpc_response_bytes("ping", v, ts)
+                .RetentionDuration => rec.record_retention_duration(v, ts)
+            }
         }
         let snap = rec.snapshot(ts)
         if snap.histograms.len() != 1u64 { return false }
         let h = snap.histograms[0u64]
         if h.count != n { return false }
-        if h.bucket_counts.len() != h.explicit_bounds.len() + 1u64 { return false }
+        if h.bucket_counts.len() != h.explicit_bounds_len() + 1u64 { return false }
         let bucket_sum: u64 = 0u64
         for i in 0u64..h.bucket_counts.len() {
             bucket_sum += h.bucket_counts[i]
@@ -108,7 +113,7 @@ test "fuzz: TelemetryRecorder and OTLP protobuf encoders preserve invariants on 
     let n = t.uint_span(0u64, 16u64)
     for i in 0u64..n {
         let v = t.uint_span(0u64, 100_000u64).to_f64() / 10.0
-        rec.record_histogram(.RpcDuration, true, "method", if (i & 1u64) == 0u64 { "ping" } else { "tools/call" }, v, ts)
+        rec.record_rpc_duration(if (i & 1u64) == 0u64 { "ping" } else { "tools/call" }, v, ts)
         if (try ids.TraceId.from_parts(1u64, i + 1u64)) is .Ok(tid) {
             if (try ids.SpanId.from_u64(i + 1u64)) is .Ok(sid) {
                 rec.push_span(RecordedSpan {

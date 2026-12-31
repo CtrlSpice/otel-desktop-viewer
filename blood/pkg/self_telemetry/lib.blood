@@ -29,6 +29,56 @@ pub const UNIT_BYTES: str = "By"
 
 pub const DEFAULT_MAX_SPANS: u64 = 1_024u64
 pub const DEFAULT_MAX_HISTOGRAM_SERIES: u64 = 256u64
+pub const MAX_METHOD_BYTES: u64 = 128u64
+pub const MAX_ERROR_MSG_BYTES: u64 = 1_024u64
+pub const UNKNOWN_RPC_METHOD: str = "<unknown>"
+
+/// Returns a prefix of `s` of at most `max_bytes` bytes, backed up to a clean UTF-8
+/// character boundary with zero heap allocations.
+pub fn truncate_utf8_view(s: view str, max_bytes: u64) -> view str {
+    let bs: [u8] = s
+    if bs.len <= max_bytes {
+        return s
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (bs[cut] & 0xc0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    s[0u64..cut]
+}
+
+/// Reports whether `method` is an empty decode-failure marker or a recognized canonical
+/// MCP JSON-RPC / CLI subcommand name safe to record as a histogram `method` attribute.
+pub fn is_canonical_rpc_metric_method(method: view str) -> bool {
+    method.is_empty()
+        || method == "initialize"
+        || method == "notifications/initialized"
+        || method == "notifications/cancelled"
+        || method == "ping"
+        || method == "tools/list"
+        || method == "tools/call"
+        || method == "cli.status"
+        || method == "cli.query"
+        || method == "cli.traces"
+        || method == "cli.logs"
+        || method == "cli.metrics"
+        || method == "cli.evals"
+        || method == "cli.clear"
+        || method == "cli.db"
+        || method == "cli.retention"
+}
+
+/// Closed attribute sum type for self-telemetry histogram series.
+///
+/// Replaces parallel `(has_attr, attr_key, attr_val)` fields so illegal states
+/// (such as mismatched attribute keys or attributed retention histograms) are
+/// unrepresentable by construction.
+@derive(Eq, Show)
+pub enum SeriesAttr {
+    None
+    Signal { sig: IngestSignal }
+    Method { name: str }
+}
 
 /// Closed three-mode state for self-telemetry (no parallel enabled/self booleans).
 ///

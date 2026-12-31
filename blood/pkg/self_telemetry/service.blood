@@ -61,9 +61,14 @@ pub shareable service SelfTelemetry default SelfTelemetry.Disabled {
     /// Starts a server RPC/MCP span, optionally parented to an incoming W3C `traceparent`.
     fn begin_rpc(parent: Option<TraceContext>) -> SpanToken
 
-    /// Ends a server RPC/MCP span (`viewer.rpc <method>` or `desktopexporter.rpc`) and
-    /// records `desktopexporter.rpc.duration` (ms) plus `desktopexporter.rpc.response_bytes` (By).
+    /// Ends a dispatched server RPC/MCP/CLI span (`viewer.rpc <method>` or `desktopexporter.rpc`)
+    /// and records `desktopexporter.rpc.duration` (ms) plus `desktopexporter.rpc.response_bytes` (By)
+    /// under the canonicalized method name (unknown caller methods map to `"<unknown>"`).
     fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>)
+
+    /// Ends a pre-session rejected RPC span, keeping the length-capped method on the span
+    /// while unconditionally mapping histogram series attributes to `"<unknown>"`.
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>)
 
     /// Starts a child `desktopexporter.rpc.encode` span linked to `rpc_token`.
     fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken
@@ -88,6 +93,7 @@ pub layer SelfTelemetry.Disabled: SelfTelemetry {
     fn end_ingest(_token: SpanToken, _error_msg: Option<view str>) {}
     fn begin_rpc(_parent: Option<TraceContext>) -> SpanToken { SpanToken.inactive() }
     fn end_rpc(_token: SpanToken, _method: view str, _response_bytes: i64, _error_msg: Option<view str>) {}
+    fn end_rpc_pre_session(_token: SpanToken, _method: view str, _response_bytes: i64, _error_msg: Option<view str>) {}
     fn begin_rpc_encode(_rpc_token: SpanToken) -> SpanToken { SpanToken.inactive() }
     fn end_rpc_encode(_token: SpanToken, _error_msg: Option<view str>) {}
     fn begin_retention() -> SpanToken { SpanToken.inactive() }
@@ -220,8 +226,99 @@ priv fn begin_span_common(
     }
 }
 
-priv fn finish_ingest_common(
-    state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+priv fn saturating_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0i64 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+// --- Shared MemoryHandle & Recording Dispatch ---
+
+/// Thread-safe handle backing `SelfTelemetry.Memory` (and embedded inside `OtlpHttpHandle`).
+pub struct MemoryHandle {
+    priv mode: TelemetryMode
+    priv state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+}
+
+pub fn MemoryHandle.new(mode: TelemetryMode) -> MemoryHandle needs { std.sys.Clock } {
+    MemoryHandle.with_limits(mode, DEFAULT_MAX_SPANS, DEFAULT_MAX_HISTOGRAM_SERIES)
+}
+
+pub fn MemoryHandle.with_limits(
+    mode: TelemetryMode
+    max_spans: u64
+    max_rpc_series: u64
+) -> MemoryHandle needs { std.sys.Clock } {
+    let start_ts = ids.TimestampNs.from_u64(current_wall_ns())
+    let rec = TelemetryRecorder.with_limits(mode, start_ts, max_spans, max_rpc_series)
+    MemoryHandle {
+        mode: mode
+        state: std.sync.Shared.new_mutex(RecorderState { recorder: move rec, next_seq: 0u64 })
+    }
+}
+
+pub fn MemoryHandle.mode(h: MemoryHandle) -> TelemetryMode { h.mode }
+
+pub fn MemoryHandle.share(h: MemoryHandle) -> MemoryHandle {
+    MemoryHandle {
+        mode: h.mode
+        state: std.sync.Shared.share(h.state)
+    }
+}
+
+pub fn MemoryHandle.release(move h: MemoryHandle) {
+    let MemoryHandle { mode: _, state } = move h
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn MemoryHandle.snapshot(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
+    let now = ids.TimestampNs.from_u64(current_wall_ns())
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.snapshot(now) }
+}
+
+pub fn MemoryHandle.drain_export_batch(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
+    let now = ids.TimestampNs.from_u64(current_wall_ns())
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.drain_export_batch(now) }
+}
+
+// Package-private helpers shared between `SelfTelemetry.Memory` and `SelfTelemetry.OtlpHttp`
+// so both layers stay 1-line delegators with zero duplicated instrumentation logic.
+
+priv fn rec_has_pending_export(h: MemoryHandle) -> bool {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.has_pending_export() }
+}
+
+priv fn rec_drop_counts(h: MemoryHandle) -> (u64, u64) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        (st.recorder.dropped_spans(), st.recorder.dropped_metric_points())
+    }
+}
+
+priv fn rec_add_dropped_spans(h: MemoryHandle, count: u64) {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.add_dropped_spans(count) }
+}
+
+priv fn rec_mark_series_dirty(h: MemoryHandle, snapshots: [HistogramSnapshot]) {
+    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.mark_series_dirty(snapshots) }
+}
+
+priv fn rec_begin_ingest(
+    h: MemoryHandle
+    signal: IngestSignal
+    items: i64
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.instruments_ingest() {
+        return SpanToken.inactive()
+    }
+    begin_span_common(h.state, .None, .None, signal, items)
+}
+
+priv fn rec_end_ingest(
+    h: MemoryHandle
     token: SpanToken
     error_msg: Option<view str>
 ) needs { std.sys.Clock } {
@@ -250,16 +347,37 @@ priv fn finish_ingest_common(
         events: move events
         status: move status
     }
-    std.sync.Shared.with_mutex(state) { mut st =>
-        st.recorder.record_histogram(.IngestDuration, true, "signal", sig_str, duration_ms, end_ts)
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.record_ingest_duration(token.signal, duration_ms, end_ts)
         st.recorder.push_span(move span)
     }
 }
 
-priv fn finish_rpc_common(
-    state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+priv fn rec_begin_rpc(
+    h: MemoryHandle
+    parent: Option<TraceContext>
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() {
+        return SpanToken.inactive()
+    }
+    let (pt, ps): (Option<ids.TraceId>, Option<ids.SpanId>) = match parent {
+        .Some(ctx) => (.Some(ctx.trace_id), .Some(ctx.parent_span_id))
+        .None => (.None, .None)
+    }
+    begin_span_common(h.state, pt, ps, .Traces, 0i64)
+}
+
+@derive(Copy, Eq)
+priv enum RpcMetricPolicy {
+    Canonicalize
+    ForceUnknown
+}
+
+priv fn rec_end_rpc(
+    h: MemoryHandle
     token: SpanToken
     method: view str
+    metric_policy: RpcMetricPolicy
     response_bytes: i64
     error_msg: Option<view str>
 ) needs { std.sys.Clock } {
@@ -271,9 +389,14 @@ priv fn finish_rpc_common(
     }
     let (start_ts, end_ts, duration_ms) = compute_span_timing(token)
     let (events, status) = build_span_outcome(end_ts, error_msg)
+    let capped_method = truncate_utf8_view(method, MAX_METHOD_BYTES)
+    let use_method_for_metric = match metric_policy {
+        .Canonicalize => is_canonical_rpc_metric_method(capped_method)
+        .ForceUnknown => false
+    }
     let attrs: Vec<KeyValue> = []
-    if !method.is_empty() {
-        attrs.push(KeyValue.string("method", method.to_owned()))
+    if !capped_method.is_empty() {
+        attrs.push(KeyValue.string("method", capped_method.to_owned()))
     }
     if response_bytes > 0i64 {
         attrs.push(KeyValue.int("response_bytes", response_bytes))
@@ -282,7 +405,7 @@ priv fn finish_rpc_common(
         trace_id: tid
         span_id: sid
         parent_span_id: token.parent_span_id
-        name: format_rpc_span_name(method)
+        name: format_rpc_span_name(capped_method)
         kind: .Server
         start_time_unix_nano: start_ts
         end_time_unix_nano: end_ts
@@ -290,24 +413,34 @@ priv fn finish_rpc_common(
         events: move events
         status: move status
     }
-    std.sync.Shared.with_mutex(state) { mut st =>
-        st.recorder.record_histogram(.RpcDuration, true, "method", method, duration_ms, end_ts)
-        if response_bytes > 0i64 {
-            st.recorder.record_histogram(
-                .RpcResponseBytes
-                true
-                "method"
-                method
-                response_bytes.to_f64()
-                end_ts
-            )
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        if use_method_for_metric {
+            st.recorder.record_rpc_duration(capped_method, duration_ms, end_ts)
+            if response_bytes > 0i64 {
+                st.recorder.record_rpc_response_bytes(capped_method, response_bytes.to_f64(), end_ts)
+            }
+        } else {
+            st.recorder.record_rpc_duration(UNKNOWN_RPC_METHOD, duration_ms, end_ts)
+            if response_bytes > 0i64 {
+                st.recorder.record_rpc_response_bytes(UNKNOWN_RPC_METHOD, response_bytes.to_f64(), end_ts)
+            }
         }
         st.recorder.push_span(move span)
     }
 }
 
-priv fn finish_rpc_encode_common(
-    state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+priv fn rec_begin_rpc_encode(
+    h: MemoryHandle
+    rpc_token: SpanToken
+) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() || !rpc_token.active {
+        return SpanToken.inactive()
+    }
+    begin_span_common(h.state, rpc_token.trace_id, rpc_token.span_id, .Traces, 0i64)
+}
+
+priv fn rec_end_rpc_encode(
+    h: MemoryHandle
     token: SpanToken
     error_msg: Option<view str>
 ) needs { std.sys.Clock } {
@@ -331,23 +464,20 @@ priv fn finish_rpc_encode_common(
         events: move events
         status: move status
     }
-    std.sync.Shared.with_mutex(state) { mut st =>
+    std.sync.Shared.with_mutex(h.state) { mut st =>
         st.recorder.push_span(move span)
     }
 }
 
-priv fn saturating_sub_i64(a: i64, b: i64) -> i64 {
-    if b < 0i64 && a > std.i64.MAX + b {
-        std.i64.MAX
-    } else if b > 0i64 && a < std.i64.MIN + b {
-        std.i64.MIN
-    } else {
-        a - b
+priv fn rec_begin_retention(h: MemoryHandle) -> SpanToken needs { std.sys.Clock, std.sys.Random } {
+    if !h.mode.is_active() {
+        return SpanToken.inactive()
     }
+    begin_span_common(h.state, .None, .None, .Traces, 0i64)
 }
 
-priv fn finish_retention_common(
-    state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+priv fn rec_end_retention(
+    h: MemoryHandle
     token: SpanToken
     bytes_before: i64
     bytes_after: i64
@@ -379,57 +509,10 @@ priv fn finish_retention_common(
         events: move events
         status: move status
     }
-    std.sync.Shared.with_mutex(state) { mut st =>
-        st.recorder.record_histogram(.RetentionDuration, false, "", "", duration_ms, end_ts)
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.recorder.record_retention_duration(duration_ms, end_ts)
         st.recorder.push_span(move span)
     }
-}
-
-// --- In-Memory Inspection Layer (`SelfTelemetry.Memory`) ---
-
-/// Thread-safe handle backing `SelfTelemetry.Memory` for unit tests and benchmarks.
-pub struct MemoryHandle {
-    priv mode: TelemetryMode
-    priv state: std.sync.Shared<std.sync.Mutex<RecorderState>>
-}
-
-pub fn MemoryHandle.new(mode: TelemetryMode) -> MemoryHandle needs { std.sys.Clock } {
-    MemoryHandle.with_limits(mode, DEFAULT_MAX_SPANS, DEFAULT_MAX_HISTOGRAM_SERIES)
-}
-
-pub fn MemoryHandle.with_limits(
-    mode: TelemetryMode
-    max_spans: u64
-    max_series: u64
-) -> MemoryHandle needs { std.sys.Clock } {
-    let start_ts = ids.TimestampNs.from_u64(current_wall_ns())
-    let rec = TelemetryRecorder.with_limits(mode, start_ts, max_spans, max_series)
-    MemoryHandle {
-        mode: mode
-        state: std.sync.Shared.new_mutex(RecorderState { recorder: move rec, next_seq: 0u64 })
-    }
-}
-
-pub fn MemoryHandle.share(h: MemoryHandle) -> MemoryHandle {
-    MemoryHandle {
-        mode: h.mode
-        state: std.sync.Shared.share(h.state)
-    }
-}
-
-pub fn MemoryHandle.release(move h: MemoryHandle) {
-    let MemoryHandle { mode: _, state } = move h
-    std.sync.Shared.release_mutex(move state)
-}
-
-pub fn MemoryHandle.snapshot(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
-    let now = ids.TimestampNs.from_u64(current_wall_ns())
-    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.snapshot(now) }
-}
-
-pub fn MemoryHandle.drain_export_batch(h: MemoryHandle) -> ExportBatch needs { std.sys.Clock } {
-    let now = ids.TimestampNs.from_u64(current_wall_ns())
-    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.drain_export_batch(now) }
 }
 
 /// In-memory `SelfTelemetry` layer recording spans and cumulative histograms without network I/O.
@@ -439,55 +522,21 @@ pub fn MemoryHandle.drain_export_batch(h: MemoryHandle) -> ExportBatch needs { s
 pub layer SelfTelemetry.Memory(
     handle: MemoryHandle
 ): SelfTelemetry needs { std.sys.Clock, std.sys.Random } {
-    fn mode() -> TelemetryMode { handle.mode }
-
-    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken {
-        if !handle.mode.instruments_ingest() {
-            return SpanToken.inactive()
-        }
-        begin_span_common(handle.state, .None, .None, signal, items)
-    }
-
-    fn end_ingest(token: SpanToken, error_msg: Option<view str>) {
-        finish_ingest_common(handle.state, token, error_msg)
-    }
-
-    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken {
-        if !handle.mode.is_active() {
-            return SpanToken.inactive()
-        }
-        let (pt, ps): (Option<ids.TraceId>, Option<ids.SpanId>) = match parent {
-            .Some(ctx) => (.Some(ctx.trace_id), .Some(ctx.parent_span_id))
-            .None => (.None, .None)
-        }
-        begin_span_common(handle.state, pt, ps, .Traces, 0i64)
-    }
-
+    fn mode() -> TelemetryMode { handle.mode() }
+    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken { rec_begin_ingest(handle, signal, items) }
+    fn end_ingest(token: SpanToken, error_msg: Option<view str>) { rec_end_ingest(handle, token, error_msg) }
+    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken { rec_begin_rpc(handle, parent) }
     fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
-        finish_rpc_common(handle.state, token, method, response_bytes, error_msg)
+        rec_end_rpc(handle, token, method, .Canonicalize, response_bytes, error_msg)
     }
-
-    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken {
-        if !handle.mode.is_active() || !rpc_token.active {
-            return SpanToken.inactive()
-        }
-        begin_span_common(handle.state, rpc_token.trace_id, rpc_token.span_id, .Traces, 0i64)
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        rec_end_rpc(handle, token, method, .ForceUnknown, response_bytes, error_msg)
     }
-
-    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) {
-        finish_rpc_encode_common(handle.state, token, error_msg)
-    }
-
-    fn begin_retention() -> SpanToken {
-        if !handle.mode.is_active() {
-            return SpanToken.inactive()
-        }
-        begin_span_common(handle.state, .None, .None, .Traces, 0i64)
-    }
-
+    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken { rec_begin_rpc_encode(handle, rpc_token) }
+    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) { rec_end_rpc_encode(handle, token, error_msg) }
+    fn begin_retention() -> SpanToken { rec_begin_retention(handle) }
     fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>) {
-        finish_retention_common(handle.state, token, bytes_before, bytes_after, error_msg)
+        rec_end_retention(handle, token, bytes_before, bytes_after, error_msg)
     }
-
     fn flush() {}
 }

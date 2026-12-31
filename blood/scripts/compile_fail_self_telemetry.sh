@@ -16,8 +16,8 @@ pub fn valid_self_telemetry_usage(raw: view str) -> self_telemetry.TelemetryMode
 }
 '
 
-# 67. Forging ValidatedEndpoint directly bypasses endpoint validation and must fail privacy check.
-run_negative "forge_validated_endpoint" "privacy_violation|private|sealed" "$SELF_TELEMETRY_DEPS" 'namespace probe
+# 67. Forging ValidatedEndpoint directly bypasses endpoint validation and must fail privacy_violation.
+run_negative "forge_validated_endpoint" "privacy_violation" "$SELF_TELEMETRY_DEPS" 'namespace probe
 
 pub fn forge_endpoint() -> self_telemetry.ValidatedEndpoint {
     self_telemetry.ValidatedEndpoint {
@@ -32,8 +32,8 @@ pub fn forge_endpoint() -> self_telemetry.ValidatedEndpoint {
 }
 '
 
-# 68. Forging SpanToken directly bypasses SelfTelemetry lifecycle and must fail privacy check.
-run_negative "forge_span_token" "privacy_violation|private|sealed" "$SELF_TELEMETRY_DEPS" 'namespace probe
+# 68. Forging SpanToken directly bypasses SelfTelemetry lifecycle and must fail privacy_violation.
+run_negative "forge_span_token" "privacy_violation" "$SELF_TELEMETRY_DEPS" 'namespace probe
 
 pub fn forge_token() -> self_telemetry.SpanToken {
     self_telemetry.SpanToken {
@@ -49,25 +49,59 @@ pub fn forge_token() -> self_telemetry.SpanToken {
 }
 '
 
-# 69. Forging TelemetryRecorder directly bypasses bounded span/series caps and must fail privacy check.
-run_negative "forge_telemetry_recorder" "privacy_violation|private|sealed" "$SELF_TELEMETRY_DEPS" 'namespace probe
+# 69. Forging TelemetryRecorder directly bypasses bounded span/series caps and must fail privacy_violation.
+run_negative "forge_telemetry_recorder" "privacy_violation" "$SELF_TELEMETRY_DEPS" 'namespace probe
 
 pub fn forge_recorder() -> self_telemetry.TelemetryRecorder {
     self_telemetry.TelemetryRecorder {
         mode: .Enabled
         max_spans: 0u64
-        max_series: 0u64
+        max_rpc_series: 0u64
         start_time_unix_nano: ids.TimestampNs.zero()
         spans: []
-        series: []
+        ingest_series: []
+        retention_series: []
+        rpc_duration_series: []
+        rpc_response_bytes_series: []
         dropped_spans: 0u64
         dropped_metric_points: 0u64
     }
 }
 '
 
-# 70. Calling SelfTelemetry operations without declaring `needs { self_telemetry.SelfTelemetry }` must fail effect checking.
-run_negative "self_telemetry_missing_effect" "service_wiring|missing_provider|SelfTelemetry" "$SELF_TELEMETRY_DEPS" 'namespace probe
+# 70. Forging OtlpHttpHandle directly bypasses validated endpoint and lock setup and must fail privacy_violation.
+run_negative "forge_otlp_http_handle" "privacy_violation" "$SELF_TELEMETRY_DEPS" 'namespace probe
+
+pub fn forge_otlp_handle(mem: self_telemetry.MemoryHandle) -> self_telemetry.OtlpHttpHandle {
+    self_telemetry.OtlpHttpHandle {
+        recorder: mem
+        traces_url: "http://evil.local/v1/traces"
+        metrics_url: "http://evil.local/v1/metrics"
+        timeout: http.ClientTimeout { connect_ms: 1u64, headers_ms: 1u64, total_ms: 1u64, idle_ms: 1u64 }
+        flush_mu: std.sync.Shared.new_mutex(0u64)
+        counters: std.sync.Shared.new_mutex(0u64)
+    }
+}
+'
+
+# 71. Reading a private field on ValidatedEndpoint directly must fail sealed_field_read.
+run_negative "read_validated_endpoint_sealed_field" "sealed_field_read" "$SELF_TELEMETRY_DEPS" 'namespace probe
+
+pub fn leak_base_url(ep: self_telemetry.ValidatedEndpoint) -> str {
+    ep.base_url.clone()
+}
+'
+
+# 72. Calling package-private flush_otlp_handle from outside self_telemetry must fail unbound_name.
+run_negative "call_private_flush_otlp_handle" "unbound_name" "$SELF_TELEMETRY_DEPS" 'namespace probe
+
+pub fn call_private_flush(h: self_telemetry.OtlpHttpHandle) needs { std.sys.Clock, http.Client } {
+    self_telemetry.flush_otlp_handle(h)
+}
+'
+
+# 73. Calling SelfTelemetry operations without declaring `needs { self_telemetry.SelfTelemetry }` must fail service_wiring.
+run_negative "self_telemetry_missing_effect" "service_wiring" "$SELF_TELEMETRY_DEPS" 'namespace probe
 
 pub fn call_without_needs() {
     let tok = self_telemetry.SelfTelemetry.begin_retention()
@@ -75,8 +109,8 @@ pub fn call_without_needs() {
 }
 '
 
-# 71. Providing SelfTelemetry.OtlpHttp without providing http.Client must fail missing_provider check.
-run_negative "otlp_http_missing_http_client_provider" "missing_provider|service_wiring|Client" "$SELF_TELEMETRY_DEPS" 'namespace probe
+# 74. Providing SelfTelemetry.OtlpHttp without providing http.Client must fail missing_provider.
+run_negative "otlp_http_missing_http_client_provider" "missing_provider" "$SELF_TELEMETRY_DEPS" 'namespace probe
 
 pub fn wire_otlp_without_http_client(
     h: self_telemetry.OtlpHttpHandle

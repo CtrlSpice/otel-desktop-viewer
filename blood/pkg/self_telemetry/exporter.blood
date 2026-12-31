@@ -4,15 +4,17 @@ namespace self_telemetry
 //
 // Recording hooks (`end_ingest`, `end_rpc`, `end_retention`) only append to the
 // bounded in-memory `TelemetryRecorder` so user requests never wait on outbound
-// network I/O. Calling `SelfTelemetry.flush()` (from a background flush task
-// or right before shutdown) drains the batch and POSTs protobuf payloads to
-// `<base>/v1/traces` and `<base>/v1/metrics` with bounded timeouts. Export errors
-// are counted and isolated so collector outages can never fail user operations.
+// network I/O. Calling `SelfTelemetry.flush()` drains the batch under `flush_mu`
+// (serialized so cumulative histograms never arrive out of order) and POSTs
+// protobuf payloads to `<base>/v1/traces` and `<base>/v1/metrics` with bounded
+// timeouts (worst-case dual POST <= 3s). Export failures are counted, failed trace
+// spans are added to `dropped_spans`, and failed histogram series are re-marked
+// dirty so cumulative snapshots re-export on the next flush.
 
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1_500u64
-pub const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 2_000u64
-pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 3_000u64
-pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 1_500u64
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 750u64
+pub const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 1_000u64
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 1_500u64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 1_000u64
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 65_536u64
 
 /// Configuration for `SelfTelemetry.OtlpHttp` export timeouts and recorder bounds.
@@ -62,18 +64,21 @@ priv struct ExportCounters {
 }
 
 /// Shareable handle backing `SelfTelemetry.OtlpHttp`.
+///
+/// Lock order invariant: `flush_mu` is acquired only in `flush_otlp_handle` (outer);
+/// `recorder` state and `counters` are acquired briefly one at a time and never nested
+/// with each other or held across network I/O.
 pub struct OtlpHttpHandle {
-    priv mode: TelemetryMode
+    priv recorder: MemoryHandle
     priv traces_url: str
     priv metrics_url: str
     priv timeout: http.ClientTimeout
-    priv state: std.sync.Shared<std.sync.Mutex<RecorderState>>
+    priv flush_mu: std.sync.Shared<std.sync.Mutex<u64>>
     priv counters: std.sync.Shared<std.sync.Mutex<ExportCounters>>
 }
 
 pub fn OtlpHttpHandle.new(config: OtlpHttpConfig) -> OtlpHttpHandle needs { std.sys.Clock } {
-    let start_ts = ids.TimestampNs.from_u64(current_wall_ns())
-    let rec = TelemetryRecorder.with_limits(config.mode, start_ts, config.max_spans, config.max_series)
+    let recorder = MemoryHandle.with_limits(config.mode, config.max_spans, config.max_series)
     let timeout = http.ClientTimeout {
         connect_ms: config.connect_timeout_ms
         headers_ms: config.headers_timeout_ms
@@ -81,11 +86,11 @@ pub fn OtlpHttpHandle.new(config: OtlpHttpConfig) -> OtlpHttpHandle needs { std.
         idle_ms: config.idle_timeout_ms
     }
     OtlpHttpHandle {
-        mode: config.mode
+        recorder: move recorder
         traces_url: config.endpoint.traces_url()
         metrics_url: config.endpoint.metrics_url()
         timeout: timeout
-        state: std.sync.Shared.new_mutex(RecorderState { recorder: move rec, next_seq: 0u64 })
+        flush_mu: std.sync.Shared.new_mutex(0u64)
         counters: std.sync.Shared.new_mutex(ExportCounters {
             exported_trace_batches: 0u64
             exported_metric_batches: 0u64
@@ -96,31 +101,30 @@ pub fn OtlpHttpHandle.new(config: OtlpHttpConfig) -> OtlpHttpHandle needs { std.
 
 pub fn OtlpHttpHandle.share(h: OtlpHttpHandle) -> OtlpHttpHandle {
     OtlpHttpHandle {
-        mode: h.mode
+        recorder: h.recorder.share()
         traces_url: h.traces_url.clone()
         metrics_url: h.metrics_url.clone()
         timeout: h.timeout
-        state: std.sync.Shared.share(h.state)
+        flush_mu: std.sync.Shared.share(h.flush_mu)
         counters: std.sync.Shared.share(h.counters)
     }
 }
 
 pub fn OtlpHttpHandle.release(move h: OtlpHttpHandle) {
-    let OtlpHttpHandle { mode: _, traces_url: _, metrics_url: _, timeout: _, state, counters } = move h
-    std.sync.Shared.release_mutex(move state)
+    let OtlpHttpHandle { recorder, traces_url: _, metrics_url: _, timeout: _, flush_mu, counters } = move h
+    MemoryHandle.release(move recorder)
+    std.sync.Shared.release_mutex(move flush_mu)
     std.sync.Shared.release_mutex(move counters)
 }
 
-pub fn OtlpHttpHandle.mode(h: OtlpHttpHandle) -> TelemetryMode { h.mode }
+pub fn OtlpHttpHandle.mode(h: OtlpHttpHandle) -> TelemetryMode { h.recorder.mode() }
 
 pub fn OtlpHttpHandle.has_pending_export(h: OtlpHttpHandle) -> bool {
-    std.sync.Shared.with_mutex(h.state) { mut st => st.recorder.has_pending_export() }
+    rec_has_pending_export(h.recorder)
 }
 
 pub fn OtlpHttpHandle.stats(h: OtlpHttpHandle) -> ExportStats {
-    let (dropped_spans, dropped_metric_points) = std.sync.Shared.with_mutex(h.state) { mut st =>
-        (st.recorder.dropped_spans(), st.recorder.dropped_metric_points())
-    }
+    let (dropped_spans, dropped_metric_points) = rec_drop_counts(h.recorder)
     std.sync.Shared.with_mutex(h.counters) { mut c =>
         ExportStats {
             exported_trace_batches: c.exported_trace_batches
@@ -158,37 +162,46 @@ priv fn post_protobuf_best_effort(
 }
 
 priv fn flush_otlp_handle(h: OtlpHttpHandle) needs { std.sys.Clock, http.Client } {
-    if !h.mode.is_active() {
+    if !h.recorder.mode().is_active() {
         return
     }
-    let now = ids.TimestampNs.from_u64(current_wall_ns())
-    let batch = std.sync.Shared.with_mutex(h.state) { mut st =>
-        st.recorder.drain_export_batch(now)
-    }
-    if batch.is_empty() {
-        return
-    }
+    // Serialize flushes so cumulative histogram snapshots cannot be delivered out of order.
+    // `recorder` state and `counters` are acquired only briefly inside and never across I/O.
+    std.sync.Shared.with_mutex(h.flush_mu) { mut flush_seq =>
+        let batch = h.recorder.drain_export_batch()
+        if batch.is_empty() {
+            return
+        }
+        flush_seq = saturating_inc(flush_seq)
 
-    if !batch.spans.is_empty() {
-        let trace_bytes = encode_export_trace_request(batch.spans.view_of())
-        let ok = post_protobuf_best_effort(h.traces_url, move trace_bytes, h.timeout)
-        std.sync.Shared.with_mutex(h.counters) { mut c =>
+        if !batch.spans.is_empty() {
+            let span_count = batch.spans.len()
+            let trace_bytes = encode_export_trace_request(batch.spans.view_of())
+            let ok = post_protobuf_best_effort(h.traces_url, move trace_bytes, h.timeout)
             if ok {
-                c.exported_trace_batches = saturating_inc(c.exported_trace_batches)
+                std.sync.Shared.with_mutex(h.counters) { mut c =>
+                    c.exported_trace_batches = saturating_inc(c.exported_trace_batches)
+                }
             } else {
-                c.export_errors = saturating_inc(c.export_errors)
+                std.sync.Shared.with_mutex(h.counters) { mut c =>
+                    c.export_errors = saturating_inc(c.export_errors)
+                }
+                rec_add_dropped_spans(h.recorder, span_count)
             }
         }
-    }
 
-    if !batch.histograms.is_empty() {
-        let metric_bytes = encode_export_metrics_request(batch.histograms.view_of())
-        let ok = post_protobuf_best_effort(h.metrics_url, move metric_bytes, h.timeout)
-        std.sync.Shared.with_mutex(h.counters) { mut c =>
+        if !batch.histograms.is_empty() {
+            let metric_bytes = encode_export_metrics_request(batch.histograms.view_of())
+            let ok = post_protobuf_best_effort(h.metrics_url, move metric_bytes, h.timeout)
             if ok {
-                c.exported_metric_batches = saturating_inc(c.exported_metric_batches)
+                std.sync.Shared.with_mutex(h.counters) { mut c =>
+                    c.exported_metric_batches = saturating_inc(c.exported_metric_batches)
+                }
             } else {
-                c.export_errors = saturating_inc(c.export_errors)
+                std.sync.Shared.with_mutex(h.counters) { mut c =>
+                    c.export_errors = saturating_inc(c.export_errors)
+                }
+                rec_mark_series_dirty(h.recorder, batch.histograms.view_of())
             }
         }
     }
@@ -210,57 +223,153 @@ priv fn flush_otlp_handle(h: OtlpHttpHandle) needs { std.sys.Clock, http.Client 
 pub layer SelfTelemetry.OtlpHttp(
     handle: OtlpHttpHandle
 ): SelfTelemetry needs { std.sys.Clock, std.sys.Random, http.Client } {
-    fn mode() -> TelemetryMode { handle.mode }
+    fn mode() -> TelemetryMode { handle.mode() }
+    fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken { rec_begin_ingest(handle.recorder, signal, items) }
+    fn end_ingest(token: SpanToken, error_msg: Option<view str>) { rec_end_ingest(handle.recorder, token, error_msg) }
+    fn begin_rpc(parent: Option<TraceContext>) -> SpanToken { rec_begin_rpc(handle.recorder, parent) }
+    fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        rec_end_rpc(handle.recorder, token, method, .Canonicalize, response_bytes, error_msg)
+    }
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        rec_end_rpc(handle.recorder, token, method, .ForceUnknown, response_bytes, error_msg)
+    }
+    fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken { rec_begin_rpc_encode(handle.recorder, rpc_token) }
+    fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) { rec_end_rpc_encode(handle.recorder, token, error_msg) }
+    fn begin_retention() -> SpanToken { rec_begin_retention(handle.recorder) }
+    fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>) {
+        rec_end_retention(handle.recorder, token, bytes_before, bytes_after, error_msg)
+    }
+    fn flush() { flush_otlp_handle(handle) }
+}
+
+priv struct ConfiguredOtlpState {
+    handle: Option<OtlpHttpHandle>
+    fetch_cfg: http.ClientFetchConfig
+}
+
+priv fn open_configured_otlp(
+    endpoint: Option<ValidatedEndpoint>
+    mode: TelemetryMode
+) -> ConfiguredOtlpState needs { std.sys.Clock } {
+    match endpoint {
+        .Some(ep) if mode.is_active() => {
+            let fetch_cfg = client_fetch_config_for(ep)
+            let h = OtlpHttpHandle.new(OtlpHttpConfig.new(ep, mode))
+            ConfiguredOtlpState { handle: .Some(move h), fetch_cfg: fetch_cfg }
+        }
+        _ => ConfiguredOtlpState {
+            handle: .None
+            fetch_cfg: http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+        }
+    }
+}
+
+priv fn close_configured_otlp(move state: ConfiguredOtlpState) {
+    let ConfiguredOtlpState { handle, fetch_cfg: _ } = move state
+    if move handle is .Some(h) {
+        OtlpHttpHandle.release(move h)
+    }
+}
+
+/// Self-contained stateful `SelfTelemetry` layer managing `OtlpHttpHandle` ownership and
+/// `http.ClientFetch` composition automatically.
+///
+/// - When `endpoint` is `.None` (or `mode` is `.Disabled`), allocates zero heap memory,
+///   never constructs an `OtlpHttpHandle` or `http.ClientFetch`, and makes every hook an
+///   immediate no-op.
+/// - When `endpoint` is `.Some(ep)` and `mode.is_active()`, owns the `OtlpHttpHandle` for
+///   the lifetime of the `provide` block (releasing it automatically via `defer`) and
+///   exports pending protobuf batches via `http.DnsLookup` + `http.ClientFetch` on `flush()`.
+pub layer SelfTelemetry.Configured(
+    endpoint: Option<ValidatedEndpoint>
+    mode: TelemetryMode
+): SelfTelemetry needs {
+    std.sys.Clock
+    std.sys.Dns
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Random
+    std.sys.TlsRoots
+} {
+    let state: ConfiguredOtlpState = open_configured_otlp(endpoint, mode)
+    defer close_configured_otlp(move state)
+
+    fn mode() -> TelemetryMode {
+        match state.handle {
+            .Some(h) => h.mode()
+            .None => .Disabled
+        }
+    }
 
     fn begin_ingest(signal: IngestSignal, items: i64) -> SpanToken {
-        if !handle.mode.instruments_ingest() {
-            return SpanToken.inactive()
+        match state.handle {
+            .Some(h) => rec_begin_ingest(h.recorder, signal, items)
+            .None => SpanToken.inactive()
         }
-        begin_span_common(handle.state, .None, .None, signal, items)
     }
 
     fn end_ingest(token: SpanToken, error_msg: Option<view str>) {
-        finish_ingest_common(handle.state, token, error_msg)
+        if state.handle is .Some(h) {
+            rec_end_ingest(h.recorder, token, error_msg)
+        }
     }
 
     fn begin_rpc(parent: Option<TraceContext>) -> SpanToken {
-        if !handle.mode.is_active() {
-            return SpanToken.inactive()
+        match state.handle {
+            .Some(h) => rec_begin_rpc(h.recorder, parent)
+            .None => SpanToken.inactive()
         }
-        let (pt, ps): (Option<ids.TraceId>, Option<ids.SpanId>) = match parent {
-            .Some(ctx) => (.Some(ctx.trace_id), .Some(ctx.parent_span_id))
-            .None => (.None, .None)
-        }
-        begin_span_common(handle.state, pt, ps, .Traces, 0i64)
     }
 
     fn end_rpc(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
-        finish_rpc_common(handle.state, token, method, response_bytes, error_msg)
+        if state.handle is .Some(h) {
+            rec_end_rpc(h.recorder, token, method, .Canonicalize, response_bytes, error_msg)
+        }
+    }
+
+    fn end_rpc_pre_session(token: SpanToken, method: view str, response_bytes: i64, error_msg: Option<view str>) {
+        if state.handle is .Some(h) {
+            rec_end_rpc(h.recorder, token, method, .ForceUnknown, response_bytes, error_msg)
+        }
     }
 
     fn begin_rpc_encode(rpc_token: SpanToken) -> SpanToken {
-        if !handle.mode.is_active() || !rpc_token.active {
-            return SpanToken.inactive()
+        match state.handle {
+            .Some(h) => rec_begin_rpc_encode(h.recorder, rpc_token)
+            .None => SpanToken.inactive()
         }
-        begin_span_common(handle.state, rpc_token.trace_id, rpc_token.span_id, .Traces, 0i64)
     }
 
     fn end_rpc_encode(token: SpanToken, error_msg: Option<view str>) {
-        finish_rpc_encode_common(handle.state, token, error_msg)
+        if state.handle is .Some(h) {
+            rec_end_rpc_encode(h.recorder, token, error_msg)
+        }
     }
 
     fn begin_retention() -> SpanToken {
-        if !handle.mode.is_active() {
-            return SpanToken.inactive()
+        match state.handle {
+            .Some(h) => rec_begin_retention(h.recorder)
+            .None => SpanToken.inactive()
         }
-        begin_span_common(handle.state, .None, .None, .Traces, 0i64)
     }
 
     fn end_retention(token: SpanToken, bytes_before: i64, bytes_after: i64, error_msg: Option<view str>) {
-        finish_retention_common(handle.state, token, bytes_before, bytes_after, error_msg)
+        if state.handle is .Some(h) {
+            rec_end_retention(h.recorder, token, bytes_before, bytes_after, error_msg)
+        }
     }
 
     fn flush() {
-        flush_otlp_handle(handle)
+        if state.handle is .Some(h) {
+            if !h.has_pending_export() {
+                return
+            }
+            provide {
+                http.DnsLookup
+                http.ClientFetch(state.fetch_cfg)
+            } {
+                flush_otlp_handle(h)
+            }
+        }
     }
 }

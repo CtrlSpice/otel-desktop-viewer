@@ -433,49 +433,59 @@ priv fn finalize_tool_payload(
 // Tool Call Dispatcher (strictly requires `needs { query.Engine }`)
 // ============================================================================
 
+priv struct ToolCallOutcome {
+    result_json: str
+    error_msg: Option<str>
+}
+
+priv fn tool_ok(move result_json: str) -> ToolCallOutcome {
+    ToolCallOutcome { result_json: move result_json, error_msg: .None }
+}
+
+priv fn tool_error(msg: str, notice: Option<str>) -> ToolCallOutcome {
+    ToolCallOutcome {
+        result_json: mcp_tool_result_json(msg, .None, true, .None, notice)
+        error_msg: .Some(msg.clone())
+    }
+}
+
 priv fn execute_tool_call(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id_opt: Option<str>
     is_http: bool
     tool_name: str
     args: Option<std.json.DocNode>
-) -> str needs { query.Engine } {
+) -> ToolCallOutcome needs { query.Engine } {
     // Step 1: Observe current session epoch before tool execution so any DB switch
     // invalidates stale cache entries and generates the 1-line switch notice.
     let snap = query.Engine.epoch_state() catch {
-        e => return mcp_tool_result_json("Query error (${e.code}): ${e.message}", .None, true, .None, .None)
+        e => return tool_error("Query error (${e.code}): ${e.message}", .None)
     }
     let notice = check_and_record_epoch(shared, session_id_opt, is_http, snap.epoch, snap.commit_gen)
 
     if tool_name == "fetch_cached_frame" {
         let .Some(handle) = arg_opt_str(args, "handle") else {
-            return mcp_tool_result_json("invalid arguments: 'handle' is required", .None, true, .None, notice)
+            return tool_error("invalid arguments: 'handle' is required", notice)
         }
         return match lookup_cached_frame(shared, session_id_opt, is_http, handle, snap.epoch, snap.commit_gen) {
-            .Hit { payload } => mcp_tool_result_json(payload, .None, false, .Some(handle), notice)
+            .Hit { payload } => tool_ok(mcp_tool_result_json(payload, .None, false, .Some(handle), notice))
             .StaleEpoch { token_epoch, current_epoch, current_db } => {
-                mcp_tool_result_json(
+                tool_error(
                     "stale session epoch: handle '${handle}' belongs to epoch ${token_epoch}, but active database is '${current_db}' (epoch ${current_epoch}). Re-run the query to obtain a fresh handle."
-                    .None
-                    true
-                    .None
                     notice
                 )
             }
             .StaleGeneration { token_gen, current_gen } => {
-                mcp_tool_result_json(
+                tool_error(
                     "stale session cache generation: handle '${handle}' belongs to commit generation ${token_gen}, but current generation is ${current_gen}. Re-run the query."
-                    .None
-                    true
-                    .None
                     notice
                 )
             }
             .NotFound => {
-                mcp_tool_result_json("cached frame handle '${handle}' not found or evicted", .None, true, .None, notice)
+                tool_error("cached frame handle '${handle}' not found or evicted", notice)
             }
             .Malformed => {
-                mcp_tool_result_json("malformed cached frame handle '${handle}'", .None, true, .None, notice)
+                tool_error("malformed cached frame handle '${handle}'", notice)
             }
         }
     }
@@ -490,7 +500,7 @@ priv fn execute_tool_call(
                 else if k == "attributeKeys" { .AttributeKeys }
                 else if k == "attributeValues" { .AttributeValues }
                 else {
-                    return mcp_tool_result_json("invalid discover kind '${k}'", .None, true, .None, notice)
+                    return tool_error("invalid discover kind '${k}'", notice)
                 }
             }
         }
@@ -507,12 +517,12 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? 50u64
         }
         let res = query.Engine.discover_telemetry(req) catch {
-            e => return mcp_tool_result_json("discover_telemetry failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("discover_telemetry failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_discover_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "search_traces" {
@@ -524,13 +534,13 @@ priv fn execute_tool_call(
                 else if up == "OK" { .Some(.Ok) }
                 else if up == "ERROR" { .Some(.Error) }
                 else {
-                    return mcp_tool_result_json("invalid status filter '${s}'", .None, true, .None, notice)
+                    return tool_error("invalid status filter '${s}'", notice)
                 }
             }
         }
         let where_clauses = match parse_where_clauses(args) {
             .Ok(ws) => move ws
-            .Err(msg) => return mcp_tool_result_json(msg, .None, true, .None, notice)
+            .Err(msg) => return tool_error(msg, notice)
         }
         let req = query.TraceSearchRequest {
             service_name: arg_opt_str(args, "serviceName")
@@ -543,19 +553,19 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
         }
         let res = query.Engine.search_traces(req) catch {
-            e => return mcp_tool_result_json("search_traces failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("search_traces failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_trace_search_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "get_trace" {
         let tid_opt: Option<ids.TraceId> = match arg_opt_str(args, "traceId") {
             .Some(raw) => {
                 let t = ids.TraceId.from_hex(raw) catch {
-                    e => return mcp_tool_result_json("invalid traceId '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid traceId '${raw}': ${e}", notice)
                 }
                 .Some(t)
             }
@@ -564,7 +574,7 @@ priv fn execute_tool_call(
         let sid_opt: Option<ids.SpanId> = match arg_opt_str(args, "spanId") {
             .Some(raw) => {
                 let s = ids.SpanId.from_hex(raw) catch {
-                    e => return mcp_tool_result_json("invalid spanId '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid spanId '${raw}': ${e}", notice)
                 }
                 .Some(s)
             }
@@ -576,26 +586,26 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? 100u64
         }
         let res = query.Engine.get_trace(req) catch {
-            e => return mcp_tool_result_json("get_trace failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("get_trace failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_trace_detail_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "search_logs" {
         let sev_min: Option<signals.Severity> = match arg_opt_str(args, "severityMin") {
             .Some(s) => match parse_severity_min(s) {
                 .Some(v) => .Some(v)
-                .None => return mcp_tool_result_json("invalid severityMin '${s}'", .None, true, .None, notice)
+                .None => return tool_error("invalid severityMin '${s}'", notice)
             }
             .None => .None
         }
         let tid_opt: Option<ids.TraceId> = match arg_opt_str(args, "traceId") {
             .Some(raw) => {
                 let t = ids.TraceId.from_hex(raw) catch {
-                    e => return mcp_tool_result_json("invalid traceId '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid traceId '${raw}': ${e}", notice)
                 }
                 .Some(t)
             }
@@ -604,7 +614,7 @@ priv fn execute_tool_call(
         let sid_opt: Option<ids.SpanId> = match arg_opt_str(args, "spanId") {
             .Some(raw) => {
                 let s = ids.SpanId.from_hex(raw) catch {
-                    e => return mcp_tool_result_json("invalid spanId '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid spanId '${raw}': ${e}", notice)
                 }
                 .Some(s)
             }
@@ -612,7 +622,7 @@ priv fn execute_tool_call(
         }
         let where_clauses = match parse_where_clauses(args) {
             .Ok(ws) => move ws
-            .Err(msg) => return mcp_tool_result_json(msg, .None, true, .None, notice)
+            .Err(msg) => return tool_error(msg, notice)
         }
         let req = query.LogSearchRequest {
             service_name: arg_opt_str(args, "serviceName")
@@ -628,12 +638,12 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
         }
         let res = query.Engine.search_logs(req) catch {
-            e => return mcp_tool_result_json("search_logs failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("search_logs failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_log_search_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "get_log" {
@@ -642,18 +652,18 @@ priv fn execute_tool_call(
             .None => arg_opt_str(args, "logId")
         }
         let .Some(raw_id) = raw_opt else {
-            return mcp_tool_result_json("get_log requires logRef or logId (UUID)", .None, true, .None, notice)
+            return tool_error("get_log requires logRef or logId (UUID)", notice)
         }
         let log_id = ids.EntityUuid.from_uuid(raw_id) catch {
-            e => return mcp_tool_result_json("invalid log UUID '${raw_id}': ${e}", .None, true, .None, notice)
+            e => return tool_error("invalid log UUID '${raw_id}': ${e}", notice)
         }
         let res = query.Engine.get_log(log_id) catch {
-            e => return mcp_tool_result_json("get_log failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("get_log failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_log_detail_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "search_metrics" {
@@ -665,12 +675,12 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
         }
         let res = query.Engine.search_metrics(req) catch {
-            e => return mcp_tool_result_json("search_metrics failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("search_metrics failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_metric_search_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "get_metric" {
@@ -681,7 +691,7 @@ priv fn execute_tool_call(
         let mid_opt: Option<ids.EntityUuid> = match mid_raw {
             .Some(raw) => {
                 let u = ids.EntityUuid.from_uuid(raw) catch {
-                    e => return mcp_tool_result_json("invalid metricId UUID '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid metricId UUID '${raw}': ${e}", notice)
                 }
                 .Some(u)
             }
@@ -694,7 +704,7 @@ priv fn execute_tool_call(
         let sid_opt: Option<ids.EntityUuid> = match sid_raw {
             .Some(raw) => {
                 let u = ids.EntityUuid.from_uuid(raw) catch {
-                    e => return mcp_tool_result_json("invalid seriesId UUID '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid seriesId UUID '${raw}': ${e}", notice)
                 }
                 .Some(u)
             }
@@ -707,7 +717,7 @@ priv fn execute_tool_call(
                 else if m == "metadata" { .Metadata }
                 else if m == "datapoints" { .Datapoints }
                 else {
-                    return mcp_tool_result_json("invalid metric mode '${m}'", .None, true, .None, notice)
+                    return tool_error("invalid metric mode '${m}'", notice)
                 }
             }
         }
@@ -725,12 +735,12 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? 50u64
         }
         let res = query.Engine.get_metric(req) catch {
-            e => return mcp_tool_result_json("get_metric failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("get_metric failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_metric_detail_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "search_evals" {
@@ -742,7 +752,7 @@ priv fn execute_tool_call(
                 else if k == "errors" { .Errors }
                 else if k == "tags" { .Tags }
                 else {
-                    return mcp_tool_result_json("invalid evals kind '${k}'", .None, true, .None, notice)
+                    return tool_error("invalid evals kind '${k}'", notice)
                 }
             }
         }
@@ -750,7 +760,7 @@ priv fn execute_tool_call(
         let run_ids: Vec<ids.EntityUuid> = []
         for i in 0u64..raw_rids.len() {
             let u = ids.EntityUuid.from_uuid(raw_rids[i]) catch {
-                e => return mcp_tool_result_json("invalid runId UUID '${raw_rids[i]}': ${e}", .None, true, .None, notice)
+                e => return tool_error("invalid runId UUID '${raw_rids[i]}': ${e}", notice)
             }
             run_ids.push(u)
         }
@@ -762,12 +772,12 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
         }
         let res = query.Engine.search_evals(req) catch {
-            e => return mcp_tool_result_json("search_evals failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("search_evals failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_eval_search_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "get_eval" {
@@ -778,14 +788,14 @@ priv fn execute_tool_call(
         let run_ids: Vec<ids.EntityUuid> = []
         for i in 0u64..raw_rids.len() {
             let u = ids.EntityUuid.from_uuid(raw_rids[i]) catch {
-                e => return mcp_tool_result_json("invalid runId UUID '${raw_rids[i]}': ${e}", .None, true, .None, notice)
+                e => return tool_error("invalid runId UUID '${raw_rids[i]}': ${e}", notice)
             }
             run_ids.push(u)
         }
         let case_opt: Option<ids.EntityUuid> = match arg_opt_str(args, "caseId") {
             .Some(raw) => {
                 let u = ids.EntityUuid.from_uuid(raw) catch {
-                    e => return mcp_tool_result_json("invalid caseId UUID '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid caseId UUID '${raw}': ${e}", notice)
                 }
                 .Some(u)
             }
@@ -794,7 +804,7 @@ priv fn execute_tool_call(
         let step_opt: Option<ids.EntityUuid> = match arg_opt_str(args, "stepId") {
             .Some(raw) => {
                 let u = ids.EntityUuid.from_uuid(raw) catch {
-                    e => return mcp_tool_result_json("invalid stepId UUID '${raw}': ${e}", .None, true, .None, notice)
+                    e => return tool_error("invalid stepId UUID '${raw}': ${e}", notice)
                 }
                 .Some(u)
             }
@@ -807,29 +817,29 @@ priv fn execute_tool_call(
             limit: arg_opt_u64(args, "limit") ?? 50u64
         }
         let res = query.Engine.get_eval(req) catch {
-            e => return mcp_tool_result_json("get_eval failed (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("get_eval failed (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_eval_detail_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
     if tool_name == "query_telemetry" {
         let .Some(sql) = arg_opt_raw_str(args, "sql") else {
-            return mcp_tool_result_json("query_telemetry requires 'sql'", .None, true, .None, notice)
+            return tool_error("query_telemetry requires 'sql'", notice)
         }
         let lim = arg_opt_u64(args, "limit") ?? query.DEFAULT_QUERY_LIMIT
         let res = query.Engine.query_telemetry(sql, lim) catch {
-            e => return mcp_tool_result_json("query_telemetry rejected (${e.code}): ${e.message}", .None, true, .None, notice)
+            e => return tool_error("query_telemetry rejected (${e.code}): ${e.message}", notice)
         }
         let late_notice = check_and_record_epoch(shared, session_id_opt, is_http, res.epoch, res.commit_gen)
         let eff_notice: Option<str> = match late_notice { .Some(n) => Option.Some(n), .None => notice }
         let body = format_sql_query_json(res)
-        return finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice)
+        return tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, res.epoch, res.commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
     }
 
-    mcp_tool_result_json("unknown tool '${tool_name}'", .None, true, .None, notice)
+    tool_error("unknown tool '${tool_name}'", notice)
 }
 
 // ============================================================================
@@ -869,27 +879,10 @@ priv fn extract_meta_traceparent(root: std.json.DocNode) -> Option<self_telemetr
     self_telemetry.parse_traceparent(tp_str)
 }
 
-priv fn extract_tool_error_message(result_raw: str) -> Option<str> {
-    if !result_raw.contains(",\"isError\":true") {
-        return .None
-    }
-    let doc = std.json.Doc.parse(result_raw) catch {
-        std.json.Bad { .. } => return .Some("MCP tool call failed")
-    }
-    let root = doc.root()
-    if root.get("content") is .Some(content) {
-        if content.is_array() {
-            let it = content.elems()
-            if it.next(content) is .Some(first) {
-                if first.get("text") is .Some(txt_node) {
-                    if txt_node.as_str() is .Some(msg) {
-                        return .Some(msg)
-                    }
-                }
-            }
-        }
-    }
-    .Some("MCP tool call failed")
+@derive(Copy, Eq)
+priv enum DispatchTrust {
+    Dispatched
+    PreSessionRejected
 }
 
 priv fn encode_jsonrpc_ok_traced(
@@ -921,7 +914,7 @@ priv fn dispatch_jsonrpc_inner(
     is_http: bool
     root: std.json.DocNode
     rpc_tok: self_telemetry.SpanToken
-) -> (DispatchOutcome, str, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
+) -> (DispatchOutcome, str, DispatchTrust, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
     if !root.is_object() {
         let err_msg = "Invalid Request: expected JSON object"
         return (
@@ -931,6 +924,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             "",
+            .Dispatched,
             .Some(err_msg),
         )
     }
@@ -946,6 +940,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 "",
+                .Dispatched,
                 .Some(msg),
             )
         }
@@ -964,6 +959,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             "",
+            .Dispatched,
             .Some(err_msg),
         )
     }
@@ -977,6 +973,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             "",
+            .Dispatched,
             .Some(err_msg),
         )
     }
@@ -989,6 +986,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             "",
+            .Dispatched,
             .Some(err_msg),
         )
     }
@@ -1022,6 +1020,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             method,
+            .Dispatched,
             .None,
         )
     }
@@ -1039,6 +1038,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .PreSessionRejected,
                 .Some(err_msg),
             )
         }
@@ -1052,6 +1052,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .PreSessionRejected,
                 .Some(err_msg),
             )
         }
@@ -1068,6 +1069,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .PreSessionRejected,
                 .Some(err_msg),
             )
         }
@@ -1093,6 +1095,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: true
             },
             method,
+            .Dispatched,
             .None,
         )
     }
@@ -1106,6 +1109,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: true
             },
             method,
+            .Dispatched,
             .None,
         )
     }
@@ -1118,6 +1122,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             method,
+            .Dispatched,
             .None,
         )
     }
@@ -1130,6 +1135,7 @@ priv fn dispatch_jsonrpc_inner(
                 is_notification: false
             },
             method,
+            .Dispatched,
             .None,
         )
     }
@@ -1144,6 +1150,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .Dispatched,
                 .Some(err_msg),
             )
         }
@@ -1156,6 +1163,7 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .Dispatched,
                 .Some(err_msg),
             )
         }
@@ -1168,24 +1176,27 @@ priv fn dispatch_jsonrpc_inner(
                     is_notification: false
                 },
                 method,
+                .Dispatched,
                 .Some(err_msg),
             )
         }
         let args_opt = params.get("arguments")
-        let result_raw = execute_tool_call(shared, session_id_opt, is_http, tool_name, args_opt)
-        let tool_err: Option<str> = if rpc_tok.is_active() {
-            extract_tool_error_message(result_raw)
-        } else {
-            .None
-        }
+        let ToolCallOutcome { result_json, error_msg: tool_err } = execute_tool_call(
+            shared
+            session_id_opt
+            is_http
+            tool_name
+            args_opt
+        )
         return (
             DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, result_raw))
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, result_json))
                 session_id: session_id_opt.clone()
                 is_notification: false
             },
             method,
-            tool_err,
+            .Dispatched,
+            move tool_err,
         )
     }
 
@@ -1197,6 +1208,7 @@ priv fn dispatch_jsonrpc_inner(
             is_notification: false
         },
         method,
+        .Dispatched,
         .Some(err_msg),
     )
 }
@@ -1205,7 +1217,8 @@ priv fn dispatch_jsonrpc_inner(
 /// emits `viewer.rpc <method>` (or `desktopexporter.rpc` on decode failure), child
 /// `desktopexporter.rpc.encode` span, `desktopexporter.rpc.duration` (ms), and
 /// `desktopexporter.rpc.response_bytes` (By), propagating optional W3C `traceparent`
-/// from either the HTTP header or `params._meta.traceparent`.
+/// from either the HTTP header or (when no HTTP `traceparent` header was supplied)
+/// `params._meta.traceparent`.
 pub fn dispatch_jsonrpc_traced(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id_opt: Option<str>
@@ -1236,13 +1249,15 @@ pub fn dispatch_jsonrpc_traced(
     }
 
     let root = doc.root()
-    let parent_ctx: Option<self_telemetry.TraceContext> = match header_parent {
-        .Some(ctx) => .Some(ctx)
+    // When an explicit HTTP `traceparent` header is present but malformed, do not fall
+    // back to `params._meta.traceparent`; start a fresh root trace instead.
+    let parent_ctx: Option<self_telemetry.TraceContext> = match traceparent_opt {
+        .Some(_) => header_parent
         .None => extract_meta_traceparent(root)
     }
 
     let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(parent_ctx)
-    let (outcome, method, err_opt) = dispatch_jsonrpc_inner(
+    let (outcome, method, trust, err_opt) = dispatch_jsonrpc_inner(
         shared
         session_id_opt
         allocate_http_session
@@ -1253,9 +1268,11 @@ pub fn dispatch_jsonrpc_traced(
         .Some(resp) => resp.len().to_i64()
         .None => 0i64
     }
-    match err_opt {
-        .Some(msg) => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(msg))
-        .None => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+    match (trust, err_opt) {
+        (.Dispatched, .Some(msg)) => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(msg))
+        (.Dispatched, .None) => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+        (.PreSessionRejected, .Some(msg)) => self_telemetry.SelfTelemetry.end_rpc_pre_session(rpc_tok, method, resp_bytes, .Some(msg))
+        (.PreSessionRejected, .None) => self_telemetry.SelfTelemetry.end_rpc_pre_session(rpc_tok, method, resp_bytes, .None)
     }
     outcome
 }
@@ -1386,15 +1403,27 @@ pub layer McpEndpointLive(
 // Stdio JSON-RPC 2.0 MCP Transport (zero stray stdout output)
 // ============================================================================
 
+pub const STDIO_FLUSH_REQUEST_INTERVAL: u64 = 64u64
+pub const STDIO_FLUSH_INTERVAL_NS: u64 = 2_000_000_000u64
+
 /// Serves newline-delimited JSON-RPC 2.0 MCP messages over stdin/stdout until EOF.
+///
+/// Flushes active self-telemetry periodically (every `STDIO_FLUSH_REQUEST_INTERVAL`
+/// requests or when `STDIO_FLUSH_INTERVAL_NS` elapses on the monotonic clock) and
+/// unconditionally on exit (including early `?` stdout write/flush errors) via `defer`.
 pub fn serve_stdio(
     config: ServerConfig
-) needs { query.Engine, std.sys.Stdio, std.sys.Random, self_telemetry.SelfTelemetry } fails { std.sys.IoError } {
+) needs { query.Engine, std.sys.Clock, std.sys.Stdio, std.sys.Random, self_telemetry.SelfTelemetry } fails { std.sys.IoError } {
+    defer self_telemetry.SelfTelemetry.flush()
+
     let state = std.sync.Shared.new_mutex(McpState.new(config))
     defer std.sync.Shared.release_mutex(move state)
 
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(4_194_304u64))
     let writer = std.io.StdoutWriter.new()
+    let telemetry_active = self_telemetry.SelfTelemetry.mode().is_active()
+    let requests_since_flush: u64 = 0u64
+    let last_flush_ns: u64 = if telemetry_active { std.sys.Clock.now() } else { 0u64 }
     let running = true
     while running {
         let next_res: Result<Option<str>, str> = match (reader.next_line() catch {
@@ -1436,8 +1465,18 @@ pub fn serve_stdio(
                     writer.write_byte('\n')?
                     writer.flush()?
                 }
+                if telemetry_active {
+                    requests_since_flush += 1u64
+                    let now_mono = std.sys.Clock.now()
+                    let elapsed_due = now_mono >= last_flush_ns
+                        && (now_mono - last_flush_ns) >= STDIO_FLUSH_INTERVAL_NS
+                    if requests_since_flush >= STDIO_FLUSH_REQUEST_INTERVAL || elapsed_due {
+                        self_telemetry.SelfTelemetry.flush()
+                        requests_since_flush = 0u64
+                        last_flush_ns = now_mono
+                    }
+                }
             }
         }
     }
-    self_telemetry.SelfTelemetry.flush()
 }
