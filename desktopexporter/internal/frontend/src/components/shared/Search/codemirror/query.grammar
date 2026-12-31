@@ -14,18 +14,26 @@ expression { condition | AndExpression | OrExpression }
 AndExpression { expression !and And expression }
 OrExpression { expression !or Or expression }
 
-condition { Group | Comparison | GlobalText | LegacyCall | FreeText }
+condition { Group | Comparison | GlobalText | LegacyCall | RemovedPrefixNot | FreeText }
 
 GlobalText { QuotedString }
 
-LegacyCall { Not? Word "(" commaSep<callArg> ")" }
+LegacyCall { Word "(" commaSep<callArg> ")" }
 callArg { FieldName | QuotedString }
+
+RemovedPrefixNot { Not (Group | GlobalText | LegacyCall | Comparison) }
 
 FreeText { Word | Null }
 
 Group { "(" expression ")" }
 
-Comparison { FieldName (operator value | Between value And value) }
+Comparison {
+  FieldName (
+    operator value |
+    Between value And value |
+    RemovedPostfixOperator
+  )
+}
 
 FieldName { AttributeReference | Word }
 
@@ -45,12 +53,17 @@ RemovedKeywordOperator {
   Like | NotLike { Not Like }
 }
 
+RemovedPostfixOperator {
+  Exists | NotExists { Not Exists }
+}
+
 And { @specialize<Word, "AND"> | @specialize<Word, "and"> }
 Or  { @specialize<Word, "OR">  | @specialize<Word, "or"> }
 
 Contains { @specialize<Word, "CONTAINS"> | @specialize<Word, "contains"> }
 Regexp   { @specialize<Word, "REGEXP">   | @specialize<Word, "regexp"> }
 Like     { @extend<Word, "LIKE">         | @extend<Word, "like"> }
+Exists   { @extend<Word, "EXISTS">       | @extend<Word, "exists"> }
 Is       { @specialize<Word, "IS">       | @specialize<Word, "is"> }
 Between  { @specialize<Word, "BETWEEN">  | @specialize<Word, "between"> }
 In       { @specialize<Word, "IN">       | @specialize<Word, "in"> }

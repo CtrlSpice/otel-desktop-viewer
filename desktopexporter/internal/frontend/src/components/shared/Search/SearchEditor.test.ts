@@ -322,7 +322,10 @@ it('shows streamlined grammar help copy and surfaces targeted diagnostics on sub
       'search("checkout")',
       'Use a quoted string "..." directly instead of search("...")',
     ],
-    ['EXISTS(statusCode)', 'Use IS NOT NULL or IS NULL instead of EXISTS(...)'],
+    [
+      'EXISTS(statusCode)',
+      'Use IS NOT NULL or IS NULL to check whether a field is present',
+    ],
   ] as const) {
     editor.dispatch({
       changes: { from: 0, to: editor.state.doc.length, insert: query },

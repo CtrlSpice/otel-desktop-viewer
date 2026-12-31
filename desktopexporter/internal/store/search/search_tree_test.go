@@ -1157,6 +1157,30 @@ func TestBuildOperatorCondition_NegativeZeroTimestampEqualityAndIN(t *testing.T)
 	}
 }
 
+func TestBuildOperatorCondition_RemovedOperatorsCaseInsensitive(t *testing.T) {
+	for _, tc := range []struct {
+		operator string
+		wantMsg  string
+	}{
+		{"<>", "use != for inequality"},
+		{"LIKE", "use CONTAINS for substrings or REGEXP for patterns"},
+		{"like", "use CONTAINS for substrings or REGEXP for patterns"},
+		{"Like", "use CONTAINS for substrings or REGEXP for patterns"},
+		{"NOT LIKE", "use CONTAINS for substrings or REGEXP for patterns"},
+		{"not like", "use CONTAINS for substrings or REGEXP for patterns"},
+		{"Not Like", "use CONTAINS for substrings or REGEXP for patterns"},
+	} {
+		t.Run(tc.operator, func(t *testing.T) {
+			_, err := BuildOperatorCondition(Text("Name"), &Query{
+				FieldOperator: tc.operator,
+				Value:         "SELECT%",
+			}, new([]NamedParam))
+			require.ErrorIs(t, err, ErrInvalidQuery)
+			assert.Contains(t, err.Error(), tc.wantMsg)
+		})
+	}
+}
+
 func TestBuildOperatorCondition_PredicateTemplateWithRegexp(t *testing.T) {
 	resolved := ResolvedExpression{
 		SQL:               "sr.service_ref",
