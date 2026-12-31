@@ -1,0 +1,110 @@
+namespace metrics_math
+
+priv fn build_bench_cumulative_exp_series() -> Vec<RawExpBuckets> {
+    let base_scale: i32 = 3i32
+    let base_pos_off: i64 = -8i64
+    let base_neg_off: i64 = -8i64
+    let base_pos: Vec<Count128> = Vec.with_capacity<Count128>(48u64)
+    for i in 0u64..48u64 {
+        base_pos.push(Count128.from_u64((i % 7u64) + 1u64))
+    }
+    let base_neg: Vec<Count128> = Vec.with_capacity<Count128>(24u64)
+    for i in 0u64..24u64 {
+        base_neg.push(Count128.from_u64((i % 5u64) + 1u64))
+    }
+    let base_zero: u64 = 10u64
+    let series: Vec<RawExpBuckets> = Vec.with_capacity<RawExpBuckets>(16u64)
+
+    for step in 0u64..16u64 {
+        base_zero += 2u64
+        for i in 0u64..base_pos.len() {
+            base_pos[i] = Count128.saturating_add(base_pos[i], Count128.from_u64((i + step) % 4u64))
+        }
+        for i in 0u64..base_neg.len() {
+            base_neg[i] = Count128.saturating_add(base_neg[i], Count128.from_u64((i + step) % 3u64))
+        }
+
+        let (emit_scale, thresh): (i32, f64) = if step < 4u64 {
+            (3i32, 0.0)
+        } else if step < 8u64 {
+            (2i32, 0.5)
+        } else if step < 12u64 {
+            (1i32, 1.25)
+        } else {
+            (0i32, 2.0)
+        }
+
+        let cut = exp_zero_cutoff(thresh, base_scale)
+        let (fpo, fpv, p_fold) = fold_below_cutoff(base_pos.view_of(), base_pos_off, cut)
+        let (fno, fnv, n_fold) = fold_below_cutoff(base_neg.view_of(), base_neg_off, cut)
+        let z_tot = Count128.saturating_add(
+            Count128.saturating_add(Count128.from_u64(base_zero), p_fold)
+            n_fold
+        )
+        let lev = scale_diff_clamped(base_scale, emit_scale)
+        let (dpo, dpv) = downscale_exp_buckets(fpv.view_of(), fpo, lev)
+        let (dno, dnv) = downscale_exp_buckets(fnv.view_of(), fno, lev)
+
+        let pos_u64: Vec<u64> = Vec.with_capacity<u64>(dpv.len())
+        let total = z_tot
+        for i in 0u64..dpv.len() {
+            total = Count128.saturating_add(total, dpv[i])
+            pos_u64.push(dpv[i].to_u64_saturating())
+        }
+        let neg_u64: Vec<u64> = Vec.with_capacity<u64>(dnv.len())
+        for i in 0u64..dnv.len() {
+            total = Count128.saturating_add(total, dnv[i])
+            neg_u64.push(dnv[i].to_u64_saturating())
+        }
+
+        series.push(RawExpBuckets.new(
+            .Cumulative
+            ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64 + step * 10_000_000_000u64)
+            ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+            emit_scale
+            total.to_u64_saturating()
+            .Some(total.to_f64() * 1.5)
+            z_tot.to_u64_saturating()
+            thresh
+            dpo.to_i32()
+            pos_u64.view_of()
+            dno.to_i32()
+            neg_u64.view_of()
+        ))
+    }
+    series
+}
+
+pub fn bench_align_cumulative_exp(mut b: std.perf.Bencher) -> u64 {
+    let series = build_bench_cumulative_exp_series()
+    let acc: u64 = 0u64
+    while b.step() {
+        match try align_cumulative_scales(series.view_of()) {
+            .Ok(aligned) => {
+                let diffs = diff_cumulative(move aligned)
+                for i in 0u64..diffs.len() {
+                    acc = acc.wrapping_add(diffs[i].count().lo()).wrapping_add(diffs[i].zero_count().lo())
+                }
+            }
+            .Err(_) => return 0u64
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_align_exp_pair(mut b: std.perf.Bencher) -> u64 {
+    let series = build_bench_cumulative_exp_series()
+    let prev = series[0u64].clone()
+    let curr = series[10u64].clone()
+    let acc: u64 = 0u64
+    while b.step() {
+        match try align_exp_pair(prev, curr) {
+            .Ok((ap, ac)) => {
+                let d = diff_cumulative_pair(move ap, move ac)
+                acc = acc.wrapping_add(d.count().lo()).wrapping_add(d.zero_count().lo())
+            }
+            .Err(_) => return 0u64
+        }
+    }
+    acc.black_box()
+}
