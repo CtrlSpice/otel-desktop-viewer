@@ -1260,6 +1260,8 @@ describe('streamlined one-form-per-concept grammar', () => {
       'file already exists',
       'file does not exists',
       'file exists(x)',
+      'file exists (x)',
+      'not file exists (x)',
       'a b exists(x)',
       'exists',
     ]) {
@@ -1382,7 +1384,7 @@ describe('streamlined one-form-per-concept grammar', () => {
       type: 'string',
       owner: 'span',
       path: ['attributes', 'where'],
-      operators: [OPERATORS.EQUALS, OPERATORS.CONTAINS],
+      operators: [OPERATORS.EQUALS, OPERATORS.CONTAINS, OPERATORS.NOT_CONTAINS],
     }
     const whereAttrField: FieldDefinition = {
       name: 'where ["k"]',
@@ -1394,6 +1396,33 @@ describe('streamlined one-form-per-concept grammar', () => {
     expect(
       expectCondition(parseQuery('where = prod', [whereField])).query.value
     ).toBe('prod')
+    const whereNotContains = expectCondition(
+      parseQuery('where NOT CONTAINS "x"', [whereField])
+    )
+    expect(whereNotContains.query.operator.symbol).toBe('NOT CONTAINS')
+    expect(whereNotContains.query.value).toBe('x')
+    expect(validateQuery('where NOT CONTAINS "x"', [whereField])).toEqual([])
+    expect(() => parseQuery('where EXISTS', [whereField])).toThrow(
+      'Use IS NOT NULL or IS NULL to check whether a field is present'
+    )
+    expect(validateQuery('where EXISTS', [whereField])).toEqual([
+      {
+        from: 6,
+        to: 12,
+        message:
+          'Use IS NOT NULL or IS NULL to check whether a field is present',
+      },
+    ])
+    expect(() => parseQuery('where LIKE "x"', [whereField])).toThrow(
+      'Use CONTAINS for substrings or REGEXP for patterns'
+    )
+    expect(validateQuery('where LIKE "x"', [whereField])).toEqual([
+      {
+        from: 6,
+        to: 10,
+        message: 'Use CONTAINS for substrings or REGEXP for patterns',
+      },
+    ])
     expect(
       expectCondition(parseQuery('where ["k"] = prod', [whereAttrField])).query
         .value
@@ -1443,6 +1472,55 @@ describe('streamlined one-form-per-concept grammar', () => {
           },
         ])
       )
+    }
+
+    for (const [input, secondMessage] of [
+      [
+        'WHERE EXISTS(body)',
+        'Use IS NOT NULL or IS NULL to check whether a field is present',
+      ],
+      [
+        'WHERE NOT EXISTS(body)',
+        'Use IS NOT NULL or IS NULL to check whether a field is present',
+      ],
+      [
+        'WHERE EXISTS(body) AND statusCode = Error',
+        'Use IS NOT NULL or IS NULL to check whether a field is present',
+      ],
+      [
+        'WHERE NOT body EXISTS',
+        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
+      ],
+      [
+        'WHERE NOT body LIKE "x"',
+        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
+      ],
+      [
+        'WHERE NOT (statusCode = Error)',
+        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
+      ],
+      [
+        'WHERE NOT statusCode = Error',
+        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
+      ],
+      [
+        'WHERE NOT "healthcheck"',
+        'Negate conditions with !=, NOT CONTAINS, NOT REGEXP, NOT IN, or IS NULL',
+      ],
+    ] as const) {
+      expect(() => parseSearchRequest(input, contractFields)).toThrow(
+        'Omit leading WHERE in search queries'
+      )
+      expect(validateQuery(input, contractFields)).toEqual([
+        {
+          from: 0,
+          to: 5,
+          message: 'Omit leading WHERE in search queries',
+        },
+        expect.objectContaining({
+          message: secondMessage,
+        }),
+      ])
     }
 
     expect(() =>

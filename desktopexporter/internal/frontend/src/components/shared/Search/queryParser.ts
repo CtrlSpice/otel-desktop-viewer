@@ -275,9 +275,12 @@ function isCleanRemovedKeywordComparison(
   ) {
     return false
   }
-  // Treat mid-phrase calls like "file exists(x)" as plain text rather than
-  // postfix "file EXISTS" followed by a parenthesized group.
-  if (op.name === 'RemovedPostfixOperator' && input[op.to] === '(') {
+  // Treat mid-phrase calls like "file exists(x)" or "file exists (x)" as plain
+  // text rather than postfix "file EXISTS" followed by a parenthesized group.
+  if (
+    op.name === 'RemovedPostfixOperator' &&
+    input.slice(op.to).trimStart().startsWith('(')
+  ) {
     return false
   }
   return true
@@ -389,7 +392,13 @@ function isLeadingWhereUsedAsField(
     firstChild.firstChild.to === whereTo
   if (!isBareWhere && !isWhereAttribute) return false
   const op = findComparisonOperator(comparison)
-  return op !== null && input.slice(field.to, op.from).trim() === ''
+  return (
+    op !== null &&
+    !hasSyntaxError(op) &&
+    input.slice(field.to, op.from).trim() === '' &&
+    (!REMOVED_KEYWORD_COMPARISON_NODES.has(op.name) ||
+      isCleanRemovedKeywordComparison(input, comparison, op))
+  )
 }
 
 function searchRequestNode(tree: ReturnType<typeof parser.parse>): SyntaxNode {
