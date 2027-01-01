@@ -46,17 +46,17 @@ priv struct ConnProto {
     priv state: ConnState = .Open
 }
 
-priv struct ConnEntry {
-    priv fd: i32
+priv linear struct ConnEntry {
+    priv fd: std.os.Fd
     priv interest: std.sys.Interest
     priv rx: std.bytes.Bytes
     priv rx_at: u64 = 0
     priv proto: ConnProto
 }
 
-priv struct Reactor {
+priv linear struct Reactor {
     priv poll: std.sys.Poller
-    priv slots: Vec<Option<ConnEntry>> = []
+    priv slots: Vec<Option<ConnEntry>> = Vec.new_linear<Option<ConnEntry>>()
     priv gens: Vec<u32> = []
     priv free_slots: Vec<u64> = []
     priv open_conns: u64 = 0
@@ -278,20 +278,16 @@ priv enum IoStep {
     Failed
 }
 
-priv fn fd_recv_nonblocking(raw_fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move f) }
-    let res = try { std.sys.Net.recv_upto(f, mut dst, max_bytes)? }
+priv fn fd_recv_nonblocking(fd: std.os.Fd, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.recv_upto(fd, mut dst, max_bytes)? }
     match res {
         .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
         .Err(e) => if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { IoStep.Blocked } else { IoStep.Failed }
     }
 }
 
-priv fn fd_send_nonblocking(raw_fd: i32, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move f) }
-    let res = try { std.sys.Net.send_from(f, src, from)? }
+priv fn fd_send_nonblocking(fd: std.os.Fd, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.send_from(fd, src, from)? }
     match res {
         .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
         .Err(e) => if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { IoStep.Blocked } else { IoStep.Failed }
@@ -351,10 +347,6 @@ priv fn desired_interest(c: ConnEntry, r: Reactor) -> std.sys.Interest {
     }
 }
 
-priv fn poll_deregister_quiet(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
-    (try { std.sys.Poll.deregister(mut poll, fd)?; true }) is .Ok(true)
-}
-
 priv fn poll_deregister_fd_quiet(mut poll: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
     (try { std.sys.Poll.deregister_fd(mut poll, fd)?; true }) is .Ok(true)
 }
@@ -374,15 +366,15 @@ priv fn sync_conn_interest(mut r: Reactor, mut c: ConnEntry, slot: u64, gen: u32
         return
     }
     if want == std.sys.Interest.empty() {
-        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+        let _dereg = poll_deregister_fd_quiet(mut r.poll, c.fd.borrow())
         c.interest = want
         return
     }
     let tok = slot_token(slot, gen)
     let res = if c.interest == std.sys.Interest.empty() {
-        try { std.sys.Poll.register(mut r.poll, c.fd, tok, want)? }
+        try { std.sys.Poll.register_fd(mut r.poll, c.fd.borrow(), tok, want)? }
     } else {
-        try { std.sys.Poll.modify(mut r.poll, c.fd, tok, want)? }
+        try { std.sys.Poll.modify_fd(mut r.poll, c.fd.borrow(), tok, want)? }
     }
     if res is .Ok(_) { c.interest = want } else { c.proto.state = ConnState.Dead }
 }

@@ -2027,14 +2027,11 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
                 } else {
                     .Some(to_cstr(table_name)?)
                 }
-                let name_cstrs: Vec<std.ffi.CStr> = Vec.with_capacity<std.ffi.CStr>(col_names.len())
                 let name_ptrs: Vec<u64> = Vec.with_capacity<u64>(col_names.len())
                 for name in col_names {
                     let cs = to_cstr(name)?
                     name_ptrs.push(cs.as_ptr())
-                    name_cstrs.push(cs)
                 }
-                defer keep(name_cstrs)
                 let types_opt: Option<[RawLogicalType]> = if types.is_empty() {
                     .None
                 } else {

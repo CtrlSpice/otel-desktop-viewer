@@ -4,10 +4,10 @@ namespace receiver_otlp_grpc
 
 priv fn alloc_slot(mut r: Reactor) -> u64 {
     if !r.free_slots.is_empty() {
-        r.free_slots.pop() catch { std.NotFound { .. } => r.slots.len() }
+        r.free_slots.pop() catch { std.NotFound { .. } => r.slots.len_linear() }
     } else {
-        let s = r.slots.len()
-        r.slots.push(.None)
+        let s = r.slots.len_linear()
+        r.slots.push_linear(.None)
         r.gens.push(1)
         s
     }
@@ -17,13 +17,37 @@ priv fn take_slot(mut r: Reactor, slot: u64) -> Option<ConnEntry> {
     std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .None)
 }
 
+priv fn put_slot(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.Net, std.sys.Poll } {
+    let prev = std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .Some(move c))
+    if move prev is .Some(old) {
+        close_entry(mut r, slot, move old)
+    }
+}
+
+priv fn close_reactor(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
+    let Reactor { poll, slots, .. } = move r
+    slots.drain_with { move entry_opt =>
+        if move entry_opt is .Some(c) {
+            let ConnEntry { fd, interest, rx, rx_at: _, proto } = move c
+            if interest != std.sys.Interest.empty() {
+                let _dereg = poll_deregister_fd_quiet(mut poll, fd.borrow())
+            }
+            rx.zeroize()
+            proto.tx.zeroize()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    let _closed = poll_close_quiet(mut poll)
+}
+
 priv fn close_entry(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.Net, std.sys.Poll } {
     clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
-    if c.interest != std.sys.Interest.empty() {
-        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+    let ConnEntry { fd, interest, rx: _, rx_at: _, proto } = move c
+    if interest != std.sys.Interest.empty() {
+        let _dereg = poll_deregister_fd_quiet(mut r.poll, fd.borrow())
     }
-    c.proto.tx.zeroize()
-    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    proto.tx.zeroize()
+    std.sys.Net.close_quiet(move fd)
     r.gens[slot] = next_gen(r.gens[slot])
     r.free_slots.push(slot)
     if r.open_conns > 0 {
@@ -62,7 +86,7 @@ priv fn finish_slot(
     if force_close || should_close_conn(c, draining) {
         close_entry(mut r, slot, move c)
     } else {
-        r.slots[slot] = .Some(move c)
+        put_slot(mut r, slot, move c)
     }
 }
 
@@ -71,7 +95,7 @@ priv fn resume_backpressured_conns(mut r: Reactor, draining: bool) needs { std.s
         return
     }
     r.rx_backpressured = false
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else { continue }
         finish_slot(mut r, slot, move c, draining, false)
     }
@@ -84,19 +108,19 @@ priv fn prepare_accepted_conn(
     gen: u32,
     now_ns: u64,
 ) -> ConnEntry needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let raw_fd = std.os.into_raw(move fd)
     let tx = std.bytes.Bytes.new()
     let h2 = http.H2Conn.open_with_key(http.H2Role.Server, r.h2_cfg, r.sip_key, mut tx)
     let entry = ConnEntry {
-        fd: raw_fd
+        fd: move fd
         interest: std.sys.Interest.empty()
         rx: std.bytes.Bytes.new()
         proto: ConnProto { h2: move h2, tx: move tx, opened_ns: now_ns, last_meaningful_ns: now_ns }
     }
     errdefer {
-        entry.rx.zeroize()
-        entry.proto.tx.zeroize()
-        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+        let ConnEntry { fd: err_fd, rx, proto, .. } = move entry
+        rx.zeroize()
+        proto.tx.zeroize()
+        std.sys.Net.close_quiet(move err_fd)
     }
     flush_conn_tx(mut entry, now_ns)
     if entry.proto.state is .Dead {
@@ -104,7 +128,7 @@ priv fn prepare_accepted_conn(
     }
     let init_interest = desired_interest(entry, r)
     if init_interest != std.sys.Interest.empty() {
-        std.sys.Poll.register(mut r.poll, raw_fd, slot_token(slot, gen), init_interest)?
+        std.sys.Poll.register_fd(mut r.poll, entry.fd.borrow(), slot_token(slot, gen), init_interest)?
     } else if entry.proto.state is .Open
         && conn_total_rx_bytes(entry.proto) < r.conn_buf_cap
         && r.global_rx_bytes >= r.total_rx_cap {
@@ -128,7 +152,7 @@ priv fn accept_connections(listener: std.os.Fd, mut r: Reactor, now_ns: u64) nee
                 let prep = try { prepare_accepted_conn(mut r, move fd, slot, gen, now_ns)? }
                 match move prep {
                     .Ok(entry) => {
-                        r.slots[slot] = .Some(move entry)
+                        put_slot(mut r, slot, move entry)
                         r.open_conns += 1
                     }
                     .Err(_) => {
@@ -169,7 +193,7 @@ priv fn drain_completions(
         }
         match move comp {
             .Unary { conn_slot, conn_gen, stream_id, outcome } => {
-                if conn_slot >= r.slots.len() || r.gens[conn_slot] != conn_gen { continue }
+                if conn_slot >= r.slots.len_linear() || r.gens[conn_slot] != conn_gen { continue }
                 let .Some(c) = take_slot(mut r, conn_slot) else { continue }
                 if remove_in_flight(mut c.proto, stream_id) && c.proto.state is .Open | .HalfClosed {
                     c.proto.last_meaningful_ns = now_ns
@@ -185,7 +209,7 @@ priv fn drain_completions(
                 finish_slot(mut r, conn_slot, move c, draining, false)
             }
             .Otap { conn_slot, conn_gen, stream_id, session, framed_status, fatal_err } => {
-                if conn_slot >= r.slots.len() || r.gens[conn_slot] != conn_gen { continue }
+                if conn_slot >= r.slots.len_linear() || r.gens[conn_slot] != conn_gen { continue }
                 let .Some(c) = take_slot(mut r, conn_slot) else { continue }
                 if c.proto.state is .Open | .HalfClosed {
                     c.proto.last_meaningful_ns = now_ns
@@ -213,8 +237,8 @@ priv fn drain_unparsed_rx_all(
     now_ns: u64,
 ) -> bool needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
     let any_remaining = false
-    for slot in 0..r.slots.len() {
-        let needs_parse = match r.slots[slot] {
+    for slot in 0..r.slots.len_linear() {
+        let needs_parse = match r.slots.view_linear()[slot] {
             .None => false
             .Some(c) => entry_has_unparsed_rx(c)
         }
@@ -281,7 +305,7 @@ priv fn sweep_deadlines(mut r: Reactor, draining: bool, now_ns: u64) needs { std
     let read_ns = ms_to_ns(r.config.read_progress_ms)
     let read_body_ns = ms_to_ns(r.config.read_body_ms)
     let write_ns = ms_to_ns(r.config.write_ms)
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else { continue }
         if expire_pending_streams(mut c.proto, mut r.global_rx_bytes, read_ns, read_body_ns, now_ns)
             && !(c.proto.state is .Dead)
@@ -304,7 +328,7 @@ priv fn sweep_deadlines(mut r: Reactor, draining: bool, now_ns: u64) needs { std
 }
 
 priv fn begin_drain_all(mut r: Reactor, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else { continue }
         c.proto.h2.drain(mut c.proto.tx)
         flush_conn_tx(mut c, now_ns)
@@ -322,7 +346,7 @@ priv fn handle_conn_event(
 ) needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
     let slot = slot_of_token(ev.token.raw)
     let gen = gen_of_token(ev.token.raw)
-    if slot >= r.slots.len() || r.gens[slot] != gen { return }
+    if slot >= r.slots.len_linear() || r.gens[slot] != gen { return }
     let .Some(c) = take_slot(mut r, slot) else { return }
     if ev.error { c.proto.state = ConnState.Dead }
     if !(c.proto.state is .Dead) && ev.writable && conn_has_tx(c.proto) {
@@ -429,7 +453,7 @@ pub fn serve(
         sip_key
         config: config.clone()
     }
-    defer { let _closed = poll_close_quiet(mut r.poll) }
+    defer close_reactor(move r)
 
     let waker = r.poll.waker(std.sys.WAKE_TOKEN)?
     defer std.sys.Waker.release(move waker)
@@ -522,8 +546,8 @@ pub fn serve(
         if listener_registered {
             let _dereg = poll_deregister_fd_quiet(mut r.poll, listener.borrow())
         }
-        for slot in 0..r.slots.len() {
-            if r.slots[slot] is .Some { .. } { close_slot(mut r, slot) }
+        for slot in 0..r.slots.len_linear() {
+            close_slot(mut r, slot)
         }
 
         work_ch.close()

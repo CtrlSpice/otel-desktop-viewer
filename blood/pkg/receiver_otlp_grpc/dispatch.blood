@@ -40,7 +40,7 @@ priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHe
             }
         } else if std.bytes.eq(name, b"content-type") {
             ct_count += 1
-            ct_valid = http.h2.grpc_content_type(val, http.h2.GrpcContentTypeMode.AllowBaseSemiOws).is_grpc()
+            ct_valid = http.h2.grpc_content_type(val).is_grpc()
         } else if std.bytes.eq(name, b"grpc-encoding") {
             enc_count += 1
             match (try { std.bytes.to_str(val)? }) {
