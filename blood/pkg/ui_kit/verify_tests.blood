@@ -1,0 +1,64 @@
+/// Property and fuzz verification tests for `ui_kit` (`make verify` fuzz target).
+namespace ui_kit
+
+priv fn check_formatting_invariants(mut t: std.Tape) -> bool {
+    let n = t.uint_span(0u64, 100_000_000u64)
+    let count_s = format_bracket_count(n)
+    if count_s.len() < 3u64 || count_s.byte(0u64) != '[' || count_s.byte(count_s.len() - 1u64) != ']' {
+        return false
+    }
+
+    let ns = t.uint_span(0u64, 1_000_000_000_000u64)
+    let dur_s = format_duration_ns(ns)
+    if dur_s.len() < 4u64 || dur_s.byte(dur_s.len() - 1u64) != 's' {
+        return false
+    }
+
+    let inner = t.uint_span(0u64, 100u64).to_f32()
+    let pad = t.uint_span(0u64, 50u64).to_f32()
+    let outer = concentric_outer_radius(inner, pad)
+    if outer != inner + pad || concentric_inner_radius(outer, pad) != inner {
+        return false
+    }
+
+    let sev = t.uint_span(0u64, 24u64).to_u8()
+    let dot = severity_status_dot(sev)
+    let expected: StatusDotKind = if sev <= 4u8 {
+        .Unset
+    } else if sev <= 8u8 {
+        .Ok
+    } else if sev <= 12u8 {
+        .Info
+    } else if sev <= 16u8 {
+        .Warning
+    } else {
+        .Error
+    }
+    if dot != expected {
+        return false
+    }
+
+    // Search completion never yields SQL boilerplate keywords under arbitrary cursor prefixes.
+    let schema = sample_schema()
+    let probes: [str; 6] = ["", "http.", "status = ", "status = ERR", "service.name = \"ch", "AND "]
+    let raw = probes[t.uint_span(0u64, 5u64)]
+    let cursor = t.uint_span(0u64, raw.len())
+    let explicit = t.uint_span(0u64, 1u64) == 1u64
+    let s = SearchState.with_draft(raw, cursor, explicit, schema)
+    for item in s.items {
+        if item.label == "AND" || item.label == "OR" || item.label == "CONTAINS" || item.label == "BETWEEN" {
+            return false
+        }
+    }
+    true
+}
+
+test "property: formatters, concentric radii, severity mapping, and data-only completions hold" {
+    verify.property(.{ name: "ui_kit_pure_invariants", seed: 701u64, trials: 256u64 }) { mut t =>
+        check_formatting_invariants(mut t)
+    }
+}
+
+test "fuzz: ui_kit formatters, concentric radii, and search completion invariants" (_seed: u64, mut t: std.Tape) {
+    assert check_formatting_invariants(mut t)
+}

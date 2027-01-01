@@ -1,0 +1,509 @@
+/// Headless layout, hit-testing, keyboard search ergonomics, Displayed<T> retention,
+/// WCAG contrast, and warm-frame zero-allocation proofs for `ui_kit`.
+namespace ui_kit
+
+// --- Palette & sRGB Blending Proofs ---
+
+test "Madoromi Dark and Light tokens match madoromi.json and pass WCAG AA contrast" {
+    let dark = MadoromiPalette.dark()
+    assert dark.rgb.canvas == 0x211f1du32
+    assert dark.rgb.panel == 0x1a1816u32
+    assert dark.rgb.chrome == 0x131110u32
+    assert dark.rgb.text == 0xe8d3c1u32
+    assert dark.rgb.subtle == 0xd4c0aeu32
+    assert dark.rgb.primary == 0xcaace5u32
+    assert dark.rgb.error == 0xed7d93u32
+    assert dark.rgb.success == 0x8bd3b3u32
+    assert dark.rgb.warning == 0xedb667u32
+    assert dark.rgb.highlight_low == 0x353230u32
+    assert dark.rgb.highlight_med == 0x383634u32
+
+    let light = MadoromiPalette.light()
+    assert light.rgb.canvas == 0xf3f1f0u32
+    assert light.rgb.panel == 0xe9e7e6u32
+    assert light.rgb.text == 0x5d4c3cu32
+    assert light.rgb.subtle == 0x715f4fu32
+    assert light.rgb.primary == 0x694d80u32
+    assert light.rgb.error == 0x9b334eu32
+    assert light.rgb.success == 0x18644au32
+    assert light.rgb.warning == 0x7a5000u32
+    assert light.rgb.highlight_low == 0xd4d0cdu32
+    assert light.rgb.highlight_med == 0xd1ceccu32
+
+    // Primary and subtle text pass WCAG AA (>= 4.5:1) across all 4 Madoromi seasons in Dark & Light.
+    let seasons: [MadoromiSeason; 4] = [.Aki, .Haru, .Natsu, .Fuyu]
+    for s in seasons {
+        let d = MadoromiPalette.for_season(s, .Dark)
+        let l = MadoromiPalette.for_season(s, .Light)
+        assert d.text_on_canvas_contrast() >= 4.5
+        assert d.subtle_on_canvas_contrast() >= 4.5
+        assert d.text_on_panel_contrast() >= 4.5
+        assert l.text_on_canvas_contrast() >= 4.5
+        assert l.subtle_on_canvas_contrast() >= 4.5
+        assert l.text_on_panel_contrast() >= 4.5
+    }
+
+    // sRGB-correct over_srgb differs from naive linear interpolation (no mid-tone wash-out).
+    let blended = blend_over_srgb(dark.canvas, dark.text, 0.5)
+    let r_srgb = ui.linear_to_srgb_u8(blended.r)
+    let g_srgb = ui.linear_to_srgb_u8(blended.g)
+    let b_srgb = ui.linear_to_srgb_u8(blended.b)
+    // Midpoint in encoded sRGB between (0x21=33, 0x1f=31, 0x1d=29) and (0xe8=232, 0xd3=211, 0xc1=193)
+    // is (133, 121, 111), whereas linear midpoint would wash out to ~174.
+    assert r_srgb >= 131u8 && r_srgb <= 134u8
+    assert g_srgb >= 120u8 && g_srgb <= 122u8
+    assert b_srgb >= 110u8 && b_srgb <= 112u8
+
+    // Concentric radius invariant: popover outer = item inner + popover pad.
+    assert concentric_outer_radius(RADIUS_ITEM, POPOVER_PAD) == RADIUS_PANEL
+    assert concentric_inner_radius(RADIUS_PANEL, POPOVER_PAD) == RADIUS_ITEM
+}
+
+// --- Pure Formatting Kernel Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_push_formatters_zero_alloc(mut buf: str) {
+    buf.clear()
+    push_bracket_count(mut buf, 248u64)
+    assert buf == "[248]"
+
+    buf.clear()
+    push_bracket_count(mut buf, 1_248_900u64)
+    assert buf == "[1,248,900]"
+
+    buf.clear()
+    push_duration_pair(mut buf, 14_200_000u64, "duration")
+    assert buf == "14.2 ms (duration)"
+
+    buf.clear()
+    push_value_pair(mut buf, "200", "http.response.status_code")
+    assert buf == "200 (http.response.status_code)"
+
+    buf.clear()
+    push_trace_summary(mut buf, 14u64, 2u64)
+    assert buf == "[2 err | 14 spans]"
+
+    buf.clear()
+    push_trace_summary(mut buf, 1u64, 0u64)
+    assert buf == "[1 span]"
+
+    buf.clear()
+    push_time_window_label(mut buf, shell_state.TimeWindow.relative(.H1, true))
+    assert buf == "Last 1 hr"
+}
+
+test "pure formatters produce viewer conventions with zero allocations on pre-reserved buffers" {
+    let buf = std.text.with_capacity(64u64)
+    exercise_push_formatters_zero_alloc(mut buf)
+
+    assert format_bracket_count(0u64) == "[0]"
+    assert format_bracket_count(1420u64) == "[1,420]"
+    assert format_duration_ns(0u64) == "0 ns"
+    assert format_duration_ns(840u64) == "840 ns"
+    assert format_duration_ns(12_400u64) == "12.4 µs"
+    assert format_duration_ns(14_200_000u64) == "14.2 ms"
+    assert format_duration_ns(1_250_000_000u64) == "1.25 s"
+    assert format_duration_pair(14_200_000u64, "duration") == "14.2 ms (duration)"
+    assert format_value_pair("200", "http.response.status_code") == "200 (http.response.status_code)"
+    assert format_value_pair("200", "") == "200"
+    assert format_time_window_label(shell_state.TimeWindow.all(true)) == "All time"
+    assert format_time_window_label(shell_state.TimeWindow.latest(.M15)) == "Latest 15 min"
+    assert severity_status_dot(0u8) == .Unset
+    assert severity_status_dot(5u8) == .Ok
+    assert severity_status_dot(9u8) == .Info
+    assert severity_status_dot(13u8) == .Warning
+    assert severity_status_dot(17u8) == .Error
+}
+
+// --- Test Harness Fixtures ---
+
+priv fn sample_schema() -> SearchSchema {
+    let fields: Vec<query_ast.FieldCandidate> = [
+        query_ast.FieldCandidate.native_primary("service.name", "resource"),
+        query_ast.FieldCandidate.native_primary("status", "span"),
+        query_ast.FieldCandidate.native_primary("duration", "span"),
+        query_ast.FieldCandidate.attribute_flat(
+            "http.response.status_code"
+            "span.attributes[\"http.response.status_code\"]"
+            "span"
+        ),
+        query_ast.FieldCandidate.attribute_flat(
+            "http.request.method"
+            "span.attributes[\"http.request.method\"]"
+            "span"
+        ),
+        query_ast.FieldCandidate.attribute_flat(
+            "http.route"
+            "span.attributes[\"http.route\"]"
+            "span"
+        ),
+    ]
+    let value_sets: Vec<FieldValueSet> = [
+        FieldValueSet { field_name: "status", values: ["ERROR", "OK", "UNSET"] },
+        FieldValueSet { field_name: "service.name", values: ["checkout-service", "cart-service", "payment-gateway"] },
+        FieldValueSet { field_name: "http.request.method", values: ["GET", "POST", "PUT"] },
+    ]
+    SearchSchema { fields, value_sets }
+}
+
+@derive(Copy, Eq, Show)
+priv struct DemoRecord {
+    id: u64
+    rev: u64
+}
+
+priv enum DemoMsg {
+    RouteTo(shell_state.Route)
+    ToggleLive
+    Refresh
+    Search(SearchMsg)
+    SelectRow(u64)
+    CopyRecord { req_id: u64, record_id: u64, rev: u64 }
+    DownloadRecord { req_id: u64, record_id: u64, rev: u64 }
+}
+
+priv struct DemoApp {
+    palette: MadoromiPalette
+    fonts: FontSet
+    route: shell_state.Route
+    window: shell_state.TimeWindow
+    window_label: str
+    counts: RouteCountLabels
+    schema: SearchSchema
+    search: SearchState
+    selected_row: u64
+    read: read_state.Read<DemoRecord>
+    last_copied: Option<(u64, u64, u64)>
+    last_downloaded: Option<(u64, u64, u64)>
+    refresh_clicks: u64
+}
+
+priv fn make_demo_app(theme: ui.tokens.Theme) -> (DemoApp, read_state.ReqAlloc, ingest.SessionEpoch) {
+    let ep = ingest.SessionEpoch.initial()
+    let alloc = read_state.ReqAlloc.new()
+    let req1 = alloc.next()
+    let r = read_state.Read.idle<DemoRecord>().begin_load(req1, ep)
+    let (r_ready, ok) = r.apply_ok(req1, ep, ep, DemoRecord { id: 42u64, rev: 1u64 })
+    assert ok
+
+    let schema = sample_schema()
+    let search = SearchState.with_draft("http.", 5u64, false, schema)
+    let win = shell_state.TimeWindow.relative(.H1, true)
+    let app = DemoApp {
+        palette: MadoromiPalette.for_theme(theme)
+        fonts: FontSet.system()
+        route: .Traces
+        window: win
+        window_label: format_time_window_label(win)
+        counts: RouteCountLabels {
+            home: ""
+            traces: "[248]"
+            metrics: "[32]"
+            logs: "[1,420]"
+            evals: "[12]"
+        }
+        schema: move schema
+        search: move search
+        selected_row: 0u64
+        read: move r_ready
+        last_copied: .None
+        last_downloaded: .None
+        refresh_clicks: 0u64
+    }
+    (move app, move alloc, ep)
+}
+
+priv fn draw_demo(s: DemoApp, mut v: ui.View<DemoMsg>) {
+    let p = s.palette
+    let f = s.fonts
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.all(16.0), transition: .Snap })
+    let compact = v.vp().w < 900.0
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        shell_top_bar(
+            mut v
+            "topbar"
+            s.route
+            s.window
+            s.window_label
+            s.counts
+            compact
+            p
+            f
+            |r| .RouteTo(r)
+            .ToggleLive
+            .Refresh
+        )
+        pane_header(
+            mut v
+            "traces_hdr"
+            PaneHeaderContent {
+                title: "Traces"
+                count_text: "[248]"
+                leading_dot: .Some(p.signal_color(.Traces))
+                pill: true
+            }
+            p
+            f
+            |mut _v| {}
+        )
+        search_bar(
+            mut v
+            "search"
+            "search traces..."
+            s.search
+            p
+            f
+            |move m| .Search(move m)
+        )
+        completion_dropdown(
+            mut v
+            "completions"
+            s.search
+            p
+            f
+            |move m| .Search(move m)
+        )
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            signal_row(
+                mut v
+                "row_0"
+                SignalRowData {
+                    dot_kind: .Error
+                    title: "POST /api/v1/checkout"
+                    subtitle: "checkout-service"
+                    badge_text: "[2 err | 14 spans]"
+                    value_pair: "14.2 ms (duration)"
+                    error_dot_in_badge: true
+                }
+                s.selected_row == 0u64
+                p
+                f
+                .SelectRow(0u64)
+            )
+            signal_row(
+                mut v
+                "row_1"
+                SignalRowData {
+                    dot_kind: .Ok
+                    title: "GET /api/v1/cart"
+                    subtitle: "cart-service"
+                    badge_text: "[6 spans]"
+                    value_pair: "4.8 ms (duration)"
+                }
+                s.selected_row == 1u64
+                p
+                f
+                .SelectRow(1u64)
+            )
+        }
+        displayed_action_bar(
+            mut v
+            "actions"
+            s.read
+            "Bound to displayed record"
+            "Refreshing · actions stay bound to displayed"
+            p
+            f
+            |d| .CopyRecord { req_id: d.req_id().as_u64(), record_id: d.value().id, rev: d.value().rev }
+            |d| .DownloadRecord { req_id: d.req_id().as_u64(), record_id: d.value().id, rev: d.value().rev }
+        )
+        detail_bubble(mut v, "attrs", "Attributes", "[2]", p, f) { mut v =>
+            detail_property(
+                mut v
+                "status_code"
+                DetailPropertyRow {
+                    field_name: "http.response.status_code"
+                    field_type: "int64"
+                    origin: "span"
+                    value: "200 (http.response.status_code)"
+                }
+                p
+                f
+            )
+            detail_property(
+                mut v
+                "dur"
+                DetailPropertyRow {
+                    field_name: "duration"
+                    field_type: "float64"
+                    origin: "computed"
+                    value: "14.2 ms (duration)"
+                    monospace: true
+                }
+                p
+                f
+            )
+        }
+    }
+}
+
+priv fn on_demo(mut s: DemoApp, move msg: DemoMsg, move cmds: ui.Cmds<DemoMsg>) -> ui.Cmds<DemoMsg> {
+    match move msg {
+        .RouteTo(r) => s.route = r
+        .ToggleLive => {
+            s.window = s.window.with_live(!s.window.is_live(), .H1)
+            s.window_label = format_time_window_label(s.window)
+        }
+        .Refresh => s.refresh_clicks += 1u64
+        .Search(m) => {
+            let _ = s.search.step(move m, s.schema)
+        }
+        .SelectRow(i) => s.selected_row = i
+        .CopyRecord { req_id, record_id, rev } => s.last_copied = .Some((req_id, record_id, rev))
+        .DownloadRecord { req_id, record_id, rev } => s.last_downloaded = .Some((req_id, record_id, rev))
+    }
+    move cmds
+}
+
+// --- Headless Layout, Hover, Keyboard Search, Displayed<T>, and Zero-Alloc Warm-Frame Tests ---
+
+test "headless dark and light layout hit-tests single-target hover without lighting outer section" {
+    let (app, _, _) = make_demo_app(.Dark)
+    let w = ui.Scene.open<DemoMsg>(256u64, 1280.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+
+    let root = ui.key("root")
+    let rows_id = root.child("rows")
+    let row0_id = rows_id.child("row_0")
+    let row1_id = rows_id.child("row_1")
+    let .Some(r0) = w.rect_of(row0_id) else { assert false; return }
+    let .Some(r1) = w.rect_of(row1_id) else { assert false; return }
+    assert r0.w > 200.0 && r0.h >= 40.0
+    assert r1.y >= r0.bottom()
+
+    // Move pointer into row_1: ONLY row_1 is hovered (never rows container or row_0).
+    w.input_with(mut app, .Move { x: r1.x + 24.0, y: r1.y + r1.h * 0.5 }, draw_demo, on_demo)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert w.hovered() == row1_id
+    assert w.hovered() != rows_id
+    assert w.hovered() != row0_id
+
+    // Click row_1 updates selection through MVU.
+    w.input_with(mut app, .Down { x: r1.x + 24.0, y: r1.y + r1.h * 0.5 }, draw_demo, on_demo)
+    w.input_with(mut app, .Up { x: r1.x + 24.0, y: r1.y + r1.h * 0.5 }, draw_demo, on_demo)
+    assert app.selected_row == 1u64
+
+    // Light theme builds cleanly with valid layout geometry as well.
+    let (light_app, _, _) = make_demo_app(.Light)
+    let wl = ui.Scene.open<DemoMsg>(256u64, 760.0, 860.0)
+    wl.prefer(.Instant)
+    let shl = ui.Window.headless(.Light)
+    let _ = wl.step_with(light_app, mut shl, ui.OutlineText {}, draw_demo)
+    let .Some(hdr_r) = wl.rect_of(root.child("traces_hdr")) else { assert false; return }
+    assert hdr_r.h == PANE_HEADER_H
+    assert hdr_r.w <= 760.0
+}
+
+test "search bar keyboard ergonomics: ArrowDown, Tab accepts completion, Enter submits without hijacking" {
+    let (app, _, _) = make_demo_app(.Dark)
+    let w = ui.Scene.open<DemoMsg>(256u64, 1280.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+
+    // Initially draft is "http.", dropdown is open with 3 matching http.* attributes (zero SQL keywords!).
+    assert app.search.dropdown_open
+    assert app.search.items.len() == 3u64
+    assert app.search.highlighted == 0u64
+    for item in app.search.items {
+        assert item.label != "AND" && item.label != "OR" && item.label != "CONTAINS"
+    }
+
+    // Focus the search text field.
+    let input_id = ui.key("root").child("search").child("surface").child("input")
+    w.input_with(mut app, .Focus { id: input_id }, draw_demo, on_demo)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert w.focused() == input_id
+
+    // ArrowDown moves highlighted index from 0 -> 1.
+    w.input_with(mut app, .Key { key: .Down, mods: ui.Mods {} }, draw_demo, on_demo)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert app.search.highlighted == 1u64
+    let expected_apply = app.search.items[1u64].apply.clone()
+
+    // Tab accepts the highlighted attribute and splices it cleanly without submitting.
+    w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods {} }, draw_demo, on_demo)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert app.search.field.value == expected_apply
+    assert app.search.submit_count == 0u64
+
+    // Now test Enter with an open dropdown: Enter MUST close dropdown and submit directly without accepting!
+    let _ = app.search.step(.SetDraft { text: "status = ERR", cursor: 12u64, explicit: false }, app.schema)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert app.search.dropdown_open
+    assert app.search.items.len() == 1u64 && app.search.items[0u64].label == "ERROR"
+
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, draw_demo, on_demo)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    assert !app.search.dropdown_open
+    assert app.search.field.value == "status = ERR"
+    assert app.search.applied == "status = ERR"
+    assert app.search.submit_count == 1u64
+
+    // Invalid query surfaces diagnostic error and refuses to overwrite applied query.
+    let _ = app.search.step(.SetDraft { text: "status ==", cursor: 9u64, explicit: false }, app.schema)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, draw_demo, on_demo)
+    assert app.search.has_visible_error()
+    assert app.search.applied == "status = ERR"
+    assert app.search.submit_count == 1u64
+}
+
+test "Displayed<T> action bar keeps Copy and Download bound to displayed record during refresh" {
+    let (app, alloc, ep) = make_demo_app(.Dark)
+    let w = ui.Scene.open<DemoMsg>(256u64, 1280.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+
+    // Start a same-epoch refresh (req2) while req1 (record 42, rev 1) is displayed.
+    let req2 = alloc.next()
+    let prev_read = std.mem.replace(mut app.read, read_state.Read.idle<DemoRecord>())
+    app.read = prev_read.begin_refresh(req2, ep)
+    assert app.read.is_refreshing()
+
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    let actions = ui.key("root").child("actions")
+    let copy_id = actions.child("copy")
+    let download_id = actions.child("download")
+
+    // Clicking Copy and Download while refreshing operates on the pinned Displayed<DemoRecord> (req #1, rev 1).
+    w.input_with(mut app, .Activate { id: copy_id }, draw_demo, on_demo)
+    w.input_with(mut app, .Activate { id: download_id }, draw_demo, on_demo)
+    assert app.last_copied == .Some((1u64, 42u64, 1u64))
+    assert app.last_downloaded == .Some((1u64, 42u64, 1u64))
+
+    // Once req2 resolves, invalidate the scene (state changed outside `on`), step, and verify Copy advances to req #2.
+    let prev_read2 = std.mem.replace(mut app.read, read_state.Read.idle<DemoRecord>())
+    let (next_read, ok) = prev_read2.apply_ok(req2, ep, ep, DemoRecord { id: 42u64, rev: 2u64 })
+    assert ok
+    app.read = move next_read
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_demo)
+    w.input_with(mut app, .Activate { id: copy_id }, draw_demo, on_demo)
+    assert app.last_copied == .Some((2u64, 42u64, 2u64))
+}
+
+test "warm frame rebuild after double warmup allocates zero heap memory" {
+    let (app, _, _) = make_demo_app(.Dark)
+    let w = ui.Scene.open<DemoMsg>(256u64, 1280.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    // Warm twice per `blood guide ui` so slab, buffers, and caches reach steady-state capacity.
+    let _ = w.step_outline_with(app, mut sh, text, draw_demo)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, text, draw_demo)
+
+    // Measure full invalidated rebuild + layout + commit + GPU encode on a warm frame.
+    w.invalidate()
+    let before = std.perf.heap_allocs()
+    let kind = w.step_outline_with(app, mut sh, text, draw_demo)
+    let after = std.perf.heap_allocs()
+
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert after == before
+}

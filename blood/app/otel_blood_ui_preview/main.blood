@@ -1,0 +1,121 @@
+/// Interactive native gallery and headless Metal/CoreText PNG exporter for `ui_kit`.
+///
+/// Usage:
+/// - `otel-blood-ui-preview` — opens an interactive Madoromi Dark window.
+/// - `otel-blood-ui-preview --export-gallery <dir> [--ui-font <ttf>] [--mono-font <ttf>]`
+///   renders all 4 visual-checkpoint PNGs offscreen without opening a window or stealing focus:
+///   `gallery-dark-wide.png`, `gallery-dark-narrow.png`, `gallery-light-wide.png`, `gallery-light-narrow.png`.
+namespace otel_blood_ui_preview
+
+priv fn export_single_png(
+    path: str
+    theme: ui.tokens.Theme
+    width: f32
+    height: f32
+    font_cfg: ui_kit.FontConfig
+) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(
+        width
+        height
+        "Madoromi UI Kit Gallery"
+        theme
+        ui.SurfaceMode.Headless { scale: .Retina2x }
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("error: failed to open offscreen headless surface for ${path}")
+        return false
+    }
+    defer sh.close()
+
+    let fonts = ui_kit.register_madoromi_fonts(mut sh, font_cfg)
+    let state = GalleryState.new(theme, fonts)
+    let w = ui.Scene.open<GalleryMsg>(512u64, width, height)
+    w.prefer(.Instant)
+
+    // Step once to lay out real CoreText glyph metrics.
+    let _ = w.step_host_with(state, mut sh, draw_gallery)
+
+    // Hover row_2 (`grpc.Inventory/Reserve`) via a real pointer Move so row_0 (selected),
+    // row_1 (resting transparent), and row_2 (hovered single target) read distinctly side by side.
+    let root = ui.key("root")
+    let body = if width < 960.0 {
+        root.child("body_narrow")
+    } else {
+        root.child("body_wide").child("left_col")
+    }
+    let row2_id = body.child("list_pane").child("rows").child("row_2")
+    if w.rect_of(row2_id) is .Some(r2) {
+        w.input_with(mut state, .Move { x: r2.x + 28.0, y: r2.y + r2.h * 0.5 }, draw_gallery, on_gallery)
+    }
+
+    // Step again with settled hover state, flush offscreen through native Metal + CoreText, and capture PNG.
+    let kind = w.step_host_with(state, mut sh, draw_gallery)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    let ok = sh.screenshot(path)
+    if !ok {
+        std.sys.Stdio.eprintln("error: screenshot failed for ${path}")
+    }
+    ok
+}
+
+priv fn run_export_gallery(out_dir: str, font_cfg: ui_kit.FontConfig) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: mkdir_all(${out_dir}) failed: ${e}")
+            return 1u8
+        }
+    }
+    let ok1 = export_single_png("${out_dir}/gallery-dark-wide.png", .Dark, 1280.0, 860.0, font_cfg)
+    let ok2 = export_single_png("${out_dir}/gallery-dark-narrow.png", .Dark, 760.0, 860.0, font_cfg)
+    let ok3 = export_single_png("${out_dir}/gallery-light-wide.png", .Light, 1280.0, 860.0, font_cfg)
+    let ok4 = export_single_png("${out_dir}/gallery-light-narrow.png", .Light, 760.0, 860.0, font_cfg)
+    if ok1 && ok2 && ok3 && ok4 { 0u8 } else { 1u8 }
+}
+
+priv fn run_interactive(theme: ui.tokens.Theme, font_cfg: ui_kit.FontConfig) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(1280.0, 860.0, "OTel Desktop Viewer — Madoromi UI Kit", theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+    let fonts = ui_kit.register_madoromi_fonts(mut sh, font_cfg)
+    let state = GalleryState.new(theme, fonts)
+    let w = ui.Scene.open<GalleryMsg>(512u64, 1280.0, 860.0)
+    w.prefer(.Reduced)
+    sh.run_with(mut w, mut state, 16u64, draw_gallery, on_gallery)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let export_dir: Option<str> = .None
+        let ui_font_path: str = ""
+        let mono_font_path: str = ""
+        let theme: ui.tokens.Theme = .Dark
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--export-gallery" && i + 1u64 < args.len() {
+                i += 1u64
+                export_dir = .Some(args[i].clone())
+            } else if a == "--ui-font" && i + 1u64 < args.len() {
+                i += 1u64
+                ui_font_path = args[i].clone()
+            } else if a == "--mono-font" && i + 1u64 < args.len() {
+                i += 1u64
+                mono_font_path = args[i].clone()
+            } else if a == "--light" {
+                theme = .Light
+            }
+            i += 1u64
+        }
+
+        let font_cfg = ui_kit.FontConfig { ui_font_path, mono_font_path }
+        match export_dir {
+            .Some(dir) => run_export_gallery(dir, font_cfg)
+            .None => run_interactive(theme, font_cfg)
+        }
+    }
+}

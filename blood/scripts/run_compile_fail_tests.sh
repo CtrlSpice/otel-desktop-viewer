@@ -91,8 +91,14 @@ fi
 if [ -d "$ROOT/pkg/shell_state" ]; then
   copy_pkg "pkg/shell_state"
 fi
+if [ -d "$ROOT/pkg/ui_kit" ]; then
+  copy_pkg "pkg/ui_kit"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
+fi
+if [ -d "$ROOT/app/otel_blood_ui_preview" ]; then
+  copy_pkg "app/otel_blood_ui_preview"
 fi
 
 cat > "$WS/workspace.blood" <<EOF
@@ -376,6 +382,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_c1.sh"
+fi
+
+# State 7a compile-fail proofs for pkg/ui_kit caps: [] purity and Displayed<T> action boundaries.
+if [ -f "$ROOT/scripts/compile_fail_ui_kit.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_ui_kit.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

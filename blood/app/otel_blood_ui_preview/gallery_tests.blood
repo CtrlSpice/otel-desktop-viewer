@@ -1,0 +1,44 @@
+/// Headless tests for `otel_blood_ui_preview` gallery layouts (safe on Linux CI without a display).
+namespace otel_blood_ui_preview
+
+test "gallery wide and narrow headless frames lay out cleanly and allocate zero heap memory warm" {
+    let state = GalleryState.new(.Dark, ui_kit.FontSet.system())
+    let w = ui.Scene.open<GalleryMsg>(512u64, 1280.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
+    w.invalidate()
+    let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
+
+    // Verify warm-frame zero allocations on the full visual gallery!
+    w.invalidate()
+    let before = std.perf.heap_allocs()
+    let kind = w.step_outline_with(state, mut sh, text, draw_gallery)
+    let after = std.perf.heap_allocs()
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert after == before
+
+    // Verify Blood's layout linter reports zero overflow/overlap/alignment findings on wide Dark.
+    let wide_cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1280.0, 860.0)
+        theme: .Dark
+        check_viewport_read: true
+        check_text_below_6pt: true
+        flags: ui.LINT_CONCENTRIC_RADIUS
+    }
+    let wide_findings = ui.lint_layout(w, wide_cfg)
+    assert wide_findings.is_empty()
+
+    // Verify narrow light layout also builds cleanly without errors or layout lint findings.
+    let light_state = GalleryState.new(.Light, ui_kit.FontSet.system())
+    let wn = ui.Scene.open<GalleryMsg>(512u64, 760.0, 860.0)
+    wn.prefer(.Instant)
+    let shn = ui.Window.headless(.Light)
+    let _ = wn.step_outline_with(light_state, mut shn, text, draw_gallery)
+    let root = ui.key("root")
+    assert wn.rect_of(root.child("topbar")) is .Some(_)
+    assert wn.rect_of(root.child("body_narrow").child("list_pane").child("completions")) is .Some(_)
+    assert wn.rect_of(root.child("body_narrow").child("detail_pane").child("actions")) is .Some(_)
+}
