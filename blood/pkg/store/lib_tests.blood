@@ -1081,35 +1081,10 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
 }
 
 priv fn total_session_temp_rows(sess: WriterSession) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
-    let tables: [str; 21] = [
-        "stage_resources",
-        "stage_scopes",
-        "stage_span_keys",
-        "stage_spans",
-        "stage_events",
-        "stage_links",
-        "stage_logs",
-        "stage_metric_records",
-        "stage_metric_points",
-        "stage_exemplars",
-        "stream_owners",
-        "stream_new_refs",
-        "stream_added_owners",
-        "stream_paths",
-        "stream_values",
-        "stream_links",
-        "stream_tokens",
-        "stream_root_tokens_raw",
-        "stream_root_tokens",
-        "stream_existing_root_tokens",
-        "stream_services",
-    ]
-    let total: u64 = 0u64
-    for i in 0..tables.len {
-        let n = conn_query_u64(sess.conn, "select count(*) from ${tables[i]}")? ?? 0u64
-        total += n
-    }
-    total
+    conn_query_u64(
+        sess.conn
+        "select count(*) from duckdb_tables() where temporary = true"
+    )? ?? 0u64
 }
 
 test "WriterSession clears touched TEMP tables after commit_batch and rollback and records typed rejections" {

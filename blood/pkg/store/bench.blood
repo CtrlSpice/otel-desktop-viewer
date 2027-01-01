@@ -1,6 +1,6 @@
 namespace store
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct StoreBenchStats {
     pub accepted: u64
     pub elapsed_ns: u64
@@ -16,14 +16,14 @@ pub struct StoreBenchStats {
     pub peak_rss_bytes: u64
 }
 
-priv fn bench_ddl_dir() -> str needs { std.sys.Fs } fails { Error } {
+priv fn bench_ddl_dir() -> str needs { std.sys.Fs } {
     let p1 = "../desktopexporter/internal/store/queries/ddl"
     let p2 = "../../../desktopexporter/internal/store/queries/ddl"
-    let e1 = std.sys.Fs.exists("${p1}/tables/_order") catch { _ => false }
+    let e1 = std.sys.Fs.exists("${p1}/tables/_order") catch { std.sys.IoError { .. } => false }
     if e1 {
         return p1
     }
-    let e2 = std.sys.Fs.exists("${p2}/tables/_order") catch { _ => false }
+    let e2 = std.sys.Fs.exists("${p2}/tables/_order") catch { std.sys.IoError { .. } => false }
     if e2 {
         return p2
     }
@@ -174,7 +174,7 @@ pub fn bench_store_write_logs_64(
     warmup: u64
     iters: u64
 ) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
-    let ddl = bench_ddl_dir()?
+    let ddl = bench_ddl_dir()
     let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
     let s = Store.open_memory(ddl)?
     defer Store.close(move s)
@@ -231,7 +231,7 @@ pub fn bench_store_write_spans_64(
     warmup: u64
     iters: u64
 ) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
-    let ddl = bench_ddl_dir()?
+    let ddl = bench_ddl_dir()
     let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
     let s = Store.open_memory(ddl)?
     defer Store.close(move s)
@@ -288,7 +288,7 @@ pub fn bench_store_write_metrics_64(
     warmup: u64
     iters: u64
 ) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
-    let ddl = bench_ddl_dir()?
+    let ddl = bench_ddl_dir()
     let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
     let s = Store.open_memory(ddl)?
     defer Store.close(move s)

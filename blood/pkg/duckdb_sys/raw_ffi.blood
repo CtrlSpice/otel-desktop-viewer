@@ -328,8 +328,12 @@ priv shareable extern service RawDuckDb {
     fn decimal_scale(lt: RawLogicalType) -> u8 = "duckdb_decimal_scale"
     fn decimal_internal_type(lt: RawLogicalType) -> u32 = "duckdb_decimal_internal_type"
     fn destroy_logical_type(mut lt: Option<RawLogicalType>) = "duckdb_destroy_logical_type"
+    fn create_bool(val: bool) -> Option<RawValue> = "duckdb_create_bool"
+    fn create_uint32(val: u32) -> Option<RawValue> = "duckdb_create_uint32"
     fn create_uint64(val: u64) -> Option<RawValue> = "duckdb_create_uint64"
     fn create_double(val: f64) -> Option<RawValue> = "duckdb_create_double"
+    fn create_varchar_length(@ptr text: [u8], len: u64) -> Option<RawValue> = "duckdb_create_varchar_length"
+    fn create_blob(@ptr data: [u8], len: u64) -> Option<RawValue> = "duckdb_create_blob"
     fn create_list_value(elem_type: RawLogicalType, @ptr vals: [RawValue], count: u64) -> Option<RawValue> = "duckdb_create_list_value"
     fn destroy_value(mut val: Option<RawValue>) = "duckdb_destroy_value"
 
