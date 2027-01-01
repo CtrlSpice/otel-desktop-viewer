@@ -21,9 +21,13 @@ test "opens in-memory v2 database and checks static extensions" {
         let pq = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'parquet' and loaded")?
         assert pq == .Some(1)
 
-        // icu extension
+        // icu extension (required by tz_offset_ns_at / bucket_start_utc AT TIME ZONE macros)
         let icu = conn.query_i64("select count(*) from duckdb_extensions() where extension_name = 'icu' and loaded")?
         assert icu == .Some(1)
+
+        // unused extensions omitted from slim static linking
+        let unused = conn.query_i64("select count(*) from duckdb_extensions() where extension_name in ('tpcds', 'tpch', 'autocomplete') and loaded")?
+        assert unused == .Some(0)
 
         // built-in VARIANT decoding from raw bytes
         let empty_obj = conn.query_str("select to_json(variant_bytes_to_variant('\\x01\\x00\\x00\\x02\\x00\\x00'::blob))")?
