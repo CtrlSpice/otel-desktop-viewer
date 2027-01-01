@@ -123,6 +123,225 @@ priv fn stream_exemplars_to_appender(
     }
 }
 
+priv fn write_one_metric(
+    m: redaction.RedactedMetric
+    m_kind: redaction.RedactedMetricKind
+    res_row: view StagedResource
+    sc_row: view StagedScope
+    res_id: ids.EntityUuid
+    res_payload_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    svc_name: str
+    mapp: duckdb_sys.Appender
+    papp: duckdb_sys.Appender
+    eapp: duckdb_sys.Appender
+    sip_key: std.crypto.SipKey
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut variant_encode_ns: u64
+    mut signal_write_ns: u64
+    mut search_plan_ns: u64
+) -> u64 needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let accepted: u64 = 0
+    let m_type = metric_type_name(m_kind)
+    let temporality = m.aggregation_temporality()
+    let is_mono = m.is_monotonic()
+    let m_id = searchindex.metric_id(res_payload_id, sc_id, m.name(), m.unit(), m_type, temporality, is_mono)
+    let rec_id = next_uuid(mut ugen)?
+    let m_id_str = m_id.to_uuid()
+    let rec_id_str = rec_id.to_uuid()
+    let res_id_str = res_id.to_uuid()
+
+    let tm = std.perf.now_ns()
+    enc.encode_map_into(m.metadata(), mut vbuf) catch { e => fail map_variant_err(e) }
+    variant_encode_ns += std.perf.now_ns() - tm
+
+    let twm = std.perf.now_ns()
+    mapp.begin_row() catch { e => fail map_db_err(e) }
+    mapp.append_str(m_id_str) catch { e => fail map_db_err(e) }
+    append_resource_cols(mapp, res_row)?
+    append_scope_cols(mapp, sc_row)?
+    mapp.append_str(m.name()) catch { e => fail map_db_err(e) }
+    mapp.append_str(m.description()) catch { e => fail map_db_err(e) }
+    mapp.append_str(m.unit()) catch { e => fail map_db_err(e) }
+    mapp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+    mapp.append_str(m_type) catch { e => fail map_db_err(e) }
+    mapp.append_i32(temporality) catch { e => fail map_db_err(e) }
+    mapp.append_bool(is_mono) catch { e => fail map_db_err(e) }
+    mapp.append_str(svc_name) catch { e => fail map_db_err(e) }
+    mapp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
+    mapp.end_row() catch { e => fail map_db_err(e) }
+    signal_write_ns += std.perf.now_ns() - twm
+
+    let tp_rec = std.perf.now_ns()
+    plan_builder.add_metric_record(res_id, sc_id, m_id, rec_id, m)
+    search_plan_ns += std.perf.now_ns() - tp_rec
+
+    let point_ordinal: u32 = 0
+    match m_kind {
+        .Gauge | .Sum => {
+            for pi in 0..m.number_points_len() {
+                let .Some(dp) = m.number_point_at(pi) else { continue }
+                let pt_id = next_uuid(mut ugen)?
+                let pt_id_str = pt_id.to_uuid()
+                let (dbl_opt, int_opt, vt): (Option<f64>, Option<i64>, str) = match dp.value() {
+                    .Double(v) => (.Some(v), .None, "Double")
+                    .Int(v) => (.None, .Some(v), "Int")
+                    .Empty => (.None, .None, "Empty")
+                }
+                let ta = std.perf.now_ns()
+                enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+                variant_encode_ns += std.perf.now_ns() - ta
+                let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), sip_key)
+                let ex_len = dp.exemplars_len()
+
+                let tw = std.perf.now_ns()
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
+                papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
+                append_opt_f64(papp, dbl_opt)?
+                append_opt_i64(papp, int_opt)?
+                papp.append_str(vt) catch { e => fail map_db_err(e) }
+                for _ in 0..13 {
+                    papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+                papp.append_str(attr_key) catch { e => fail map_db_err(e) }
+                papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+                signal_write_ns += std.perf.now_ns() - tw
+                point_ordinal += 1
+
+                stream_exemplars_to_appender(
+                    ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
+                    eapp, mut ugen, mut enc, mut vbuf,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
+                )?
+                let tp_pt = std.perf.now_ns()
+                plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
+                search_plan_ns += std.perf.now_ns() - tp_pt
+                accepted += 1
+            }
+        }
+        .Histogram => {
+            for pi in 0..m.histogram_points_len() {
+                let .Some(dp) = m.histogram_point_at(pi) else { continue }
+                let pt_id = next_uuid(mut ugen)?
+                let pt_id_str = pt_id.to_uuid()
+                let ta = std.perf.now_ns()
+                enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+                variant_encode_ns += std.perf.now_ns() - ta
+                let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), sip_key)
+                let ex_len = dp.exemplars_len()
+
+                let tw = std.perf.now_ns()
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
+                papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.count()) catch { e => fail map_db_err(e) }
+                append_opt_f64(papp, dp.sum())?
+                append_opt_f64(papp, dp.min())?
+                append_opt_f64(papp, dp.max())?
+                papp.append_u64_list(dp.bucket_counts()) catch { e => fail map_db_err(e) }
+                papp.append_f64_list(dp.explicit_bounds()) catch { e => fail map_db_err(e) }
+                for _ in 0..7 {
+                    papp.append_null() catch { e => fail map_db_err(e) }
+                }
+                papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+                papp.append_str(attr_key) catch { e => fail map_db_err(e) }
+                papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+                signal_write_ns += std.perf.now_ns() - tw
+                point_ordinal += 1
+
+                stream_exemplars_to_appender(
+                    ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
+                    eapp, mut ugen, mut enc, mut vbuf,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
+                )?
+                let tp_pt = std.perf.now_ns()
+                plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
+                search_plan_ns += std.perf.now_ns() - tp_pt
+                accepted += 1
+            }
+        }
+        .ExponentialHistogram => {
+            for pi in 0..m.exp_histogram_points_len() {
+                let .Some(dp) = m.exp_histogram_point_at(pi) else { continue }
+                let pt_id = next_uuid(mut ugen)?
+                let pt_id_str = pt_id.to_uuid()
+                let ta = std.perf.now_ns()
+                enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+                variant_encode_ns += std.perf.now_ns() - ta
+                let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), sip_key)
+                let ex_len = dp.exemplars_len()
+
+                let tw = std.perf.now_ns()
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
+                papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
+                papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+                papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.count()) catch { e => fail map_db_err(e) }
+                append_opt_f64(papp, dp.sum())?
+                append_opt_f64(papp, dp.min())?
+                append_opt_f64(papp, dp.max())?
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_null() catch { e => fail map_db_err(e) }
+                papp.append_i32(dp.scale()) catch { e => fail map_db_err(e) }
+                papp.append_u64(dp.zero_count()) catch { e => fail map_db_err(e) }
+                papp.append_f64(dp.zero_threshold()) catch { e => fail map_db_err(e) }
+                papp.append_i32(dp.positive_offset()) catch { e => fail map_db_err(e) }
+                papp.append_u64_list(dp.positive_buckets()) catch { e => fail map_db_err(e) }
+                papp.append_i32(dp.negative_offset()) catch { e => fail map_db_err(e) }
+                papp.append_u64_list(dp.negative_buckets()) catch { e => fail map_db_err(e) }
+                papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+                papp.append_str(attr_key) catch { e => fail map_db_err(e) }
+                papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+                signal_write_ns += std.perf.now_ns() - tw
+                point_ordinal += 1
+
+                stream_exemplars_to_appender(
+                    ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
+                    eapp, mut ugen, mut enc, mut vbuf,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
+                )?
+                let tp_pt = std.perf.now_ns()
+                plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
+                search_plan_ns += std.perf.now_ns() - tp_pt
+                accepted += 1
+            }
+        }
+        .Summary => {}
+    }
+    accepted
+}
+
 priv fn stream_metrics_to_appenders(
     metrics: redaction.RedactedMetrics
     mapp: duckdb_sys.Appender
@@ -164,14 +383,7 @@ priv fn stream_metrics_to_appenders(
                 let (res_local_id, res_id, res_payload_id) = match res_interned {
                     .Some(triple) => triple
                     .None => {
-                        let (lid, rid, pid) = intern_resource(
-                            mut ctx_stager
-                            res
-                            res_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, rid, pid) = intern_resource(mut ctx_stager, res, res_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_resource_with_schema(rid, res, res_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -182,14 +394,7 @@ priv fn stream_metrics_to_appenders(
                 let (sc_local_id, sc_id) = match sc_interned {
                     .Some(pair) => pair
                     .None => {
-                        let (lid, scid) = intern_scope(
-                            mut ctx_stager
-                            sc
-                            sc_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, scid) = intern_scope(mut ctx_stager, sc, sc_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_scope_with_schema(scid, sc, sc_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -197,203 +402,13 @@ priv fn stream_metrics_to_appenders(
                         (lid, scid)
                     }
                 }
-
-                let m_type = metric_type_name(m_kind)
-                let temporality = m.aggregation_temporality()
-                let is_mono = m.is_monotonic()
-                let m_id = searchindex.metric_id(res_payload_id, sc_id, m.name(), m.unit(), m_type, temporality, is_mono)
-                let rec_id = next_uuid(mut ugen)?
-                let m_id_str = m_id.to_uuid()
-                let rec_id_str = rec_id.to_uuid()
-                let res_id_str = res_id.to_uuid()
-
-                let tm = std.perf.now_ns()
-                enc.encode_map_into(m.metadata(), mut vbuf) catch { e => fail map_variant_err(e) }
-                variant_encode_ns += std.perf.now_ns() - tm
-
                 let res_row: view StagedResource = ctx_stager.res_rows.items.get(res_local_id.to_u64())
                 let sc_row: view StagedScope = ctx_stager.sc_rows.items.get(sc_local_id.to_u64())
-                let twm = std.perf.now_ns()
-                mapp.begin_row() catch { e => fail map_db_err(e) }
-                mapp.append_str(m_id_str) catch { e => fail map_db_err(e) }
-                append_resource_cols(mapp, res_row)?
-                append_scope_cols(mapp, sc_row)?
-                mapp.append_str(m.name().to_owned()) catch { e => fail map_db_err(e) }
-                mapp.append_str(m.description().to_owned()) catch { e => fail map_db_err(e) }
-                mapp.append_str(m.unit().to_owned()) catch { e => fail map_db_err(e) }
-                mapp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
-                mapp.append_str(m_type) catch { e => fail map_db_err(e) }
-                mapp.append_i32(temporality) catch { e => fail map_db_err(e) }
-                mapp.append_bool(is_mono) catch { e => fail map_db_err(e) }
-                mapp.append_str(svc_name) catch { e => fail map_db_err(e) }
-                mapp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
-                mapp.end_row() catch { e => fail map_db_err(e) }
-                signal_write_ns += std.perf.now_ns() - twm
-
-                let tp_rec = std.perf.now_ns()
-                plan_builder.add_metric_record(res_id, sc_id, m_id, rec_id, m)
-                search_plan_ns += std.perf.now_ns() - tp_rec
-
-                let point_ordinal: u32 = 0
-                match m_kind {
-                    .Gauge | .Sum => {
-                        for pi in 0..m.number_points_len() {
-                            let .Some(dp) = m.number_point_at(pi) else { continue }
-                            let pt_id = next_uuid(mut ugen)?
-                            let pt_id_str = pt_id.to_uuid()
-                            let (dbl_opt, int_opt, vt): (Option<f64>, Option<i64>, str) = match dp.value() {
-                                .Double(v) => (.Some(v), .None, "Double")
-                                .Int(v) => (.None, .Some(v), "Int")
-                                .Empty => (.None, .None, "Empty")
-                            }
-                            let ta = std.perf.now_ns()
-                            enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                            variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
-                            let ex_len = dp.exemplars_len()
-
-                            let tw = std.perf.now_ns()
-                            papp.begin_row() catch { e => fail map_db_err(e) }
-                            papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
-                            papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
-                            append_opt_f64(papp, dbl_opt)?
-                            append_opt_i64(papp, int_opt)?
-                            papp.append_str(vt) catch { e => fail map_db_err(e) }
-                            for _ in 0..13 {
-                                papp.append_null() catch { e => fail map_db_err(e) }
-                            }
-                            papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
-                            papp.append_str(attr_key) catch { e => fail map_db_err(e) }
-                            papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
-                            papp.end_row() catch { e => fail map_db_err(e) }
-                            signal_write_ns += std.perf.now_ns() - tw
-                            point_ordinal += 1
-
-                            stream_exemplars_to_appender(
-                                ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
-                                eapp, mut ugen, mut enc, mut vbuf,
-                                mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
-                            )?
-                            let tp_pt = std.perf.now_ns()
-                            plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
-                            search_plan_ns += std.perf.now_ns() - tp_pt
-                            accepted += 1
-                        }
-                    }
-                    .Histogram => {
-                        for pi in 0..m.histogram_points_len() {
-                            let .Some(dp) = m.histogram_point_at(pi) else { continue }
-                            let pt_id = next_uuid(mut ugen)?
-                            let pt_id_str = pt_id.to_uuid()
-                            let ta = std.perf.now_ns()
-                            enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                            variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
-                            let ex_len = dp.exemplars_len()
-
-                            let tw = std.perf.now_ns()
-                            papp.begin_row() catch { e => fail map_db_err(e) }
-                            papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
-                            papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.count()) catch { e => fail map_db_err(e) }
-                            append_opt_f64(papp, dp.sum())?
-                            append_opt_f64(papp, dp.min())?
-                            append_opt_f64(papp, dp.max())?
-                            papp.append_u64_list(dp.bucket_counts()) catch { e => fail map_db_err(e) }
-                            papp.append_f64_list(dp.explicit_bounds()) catch { e => fail map_db_err(e) }
-                            for _ in 0..7 {
-                                papp.append_null() catch { e => fail map_db_err(e) }
-                            }
-                            papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
-                            papp.append_str(attr_key) catch { e => fail map_db_err(e) }
-                            papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
-                            papp.end_row() catch { e => fail map_db_err(e) }
-                            signal_write_ns += std.perf.now_ns() - tw
-                            point_ordinal += 1
-
-                            stream_exemplars_to_appender(
-                                ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
-                                eapp, mut ugen, mut enc, mut vbuf,
-                                mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
-                            )?
-                            let tp_pt = std.perf.now_ns()
-                            plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
-                            search_plan_ns += std.perf.now_ns() - tp_pt
-                            accepted += 1
-                        }
-                    }
-                    .ExponentialHistogram => {
-                        for pi in 0..m.exp_histogram_points_len() {
-                            let .Some(dp) = m.exp_histogram_point_at(pi) else { continue }
-                            let pt_id = next_uuid(mut ugen)?
-                            let pt_id_str = pt_id.to_uuid()
-                            let ta = std.perf.now_ns()
-                            enc.encode_map_into(dp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                            variant_encode_ns += std.perf.now_ns() - ta
-                            let attr_key = searchindex.attribute_key_str_with_key(dp.attributes(), ctx_stager.sip_key)
-                            let ex_len = dp.exemplars_len()
-
-                            let tw = std.perf.now_ns()
-                            papp.begin_row() catch { e => fail map_db_err(e) }
-                            papp.append_str(pt_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(rec_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u32(point_ordinal) catch { e => fail map_db_err(e) }
-                            papp.append_str(m_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_str(res_id_str) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                            papp.append_u32(dp.flags()) catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.count()) catch { e => fail map_db_err(e) }
-                            append_opt_f64(papp, dp.sum())?
-                            append_opt_f64(papp, dp.min())?
-                            append_opt_f64(papp, dp.max())?
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_null() catch { e => fail map_db_err(e) }
-                            papp.append_i32(dp.scale()) catch { e => fail map_db_err(e) }
-                            papp.append_u64(dp.zero_count()) catch { e => fail map_db_err(e) }
-                            papp.append_f64(dp.zero_threshold()) catch { e => fail map_db_err(e) }
-                            papp.append_i32(dp.positive_offset()) catch { e => fail map_db_err(e) }
-                            papp.append_u64_list(dp.positive_buckets()) catch { e => fail map_db_err(e) }
-                            papp.append_i32(dp.negative_offset()) catch { e => fail map_db_err(e) }
-                            papp.append_u64_list(dp.negative_buckets()) catch { e => fail map_db_err(e) }
-                            papp.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
-                            papp.append_str(attr_key) catch { e => fail map_db_err(e) }
-                            papp.append_u32(ex_len.to_u32()) catch { e => fail map_db_err(e) }
-                            papp.end_row() catch { e => fail map_db_err(e) }
-                            signal_write_ns += std.perf.now_ns() - tw
-                            point_ordinal += 1
-
-                            stream_exemplars_to_appender(
-                                ex_len, m_id, m_id_str, pt_id, pt_id_str, |ei| dp.exemplar_at(ei),
-                                eapp, mut ugen, mut enc, mut vbuf,
-                                mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns, mut plan_builder,
-                            )?
-                            let tp_pt = std.perf.now_ns()
-                            plan_builder.add_metric_point_with_contexts(res_id, sc_id, m_id, rec_id, pt_id, dp.attributes())
-                            search_plan_ns += std.perf.now_ns() - tp_pt
-                            accepted += 1
-                        }
-                    }
-                    .Summary => {}
-                }
+                accepted += write_one_metric(
+                    m, m_kind, res_row, sc_row, res_id, res_payload_id, sc_id, svc_name,
+                    mapp, papp, eapp, ctx_stager.sip_key, mut enc, mut vbuf, mut ugen, mut plan_builder,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                )?
             }
         }
     }

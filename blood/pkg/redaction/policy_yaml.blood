@@ -1,0 +1,288 @@
+namespace redaction
+
+// Built-in redaction policy verbatim from internal/redaction/policy.yaml.
+pub const DEFAULT_POLICY_YAML: str = r#"# Built-in secret redaction rules embedded by internal/redaction.
+processors:
+  redaction:
+    blocked_key_patterns:
+      # Anchored key segments avoid matching gen_ai.usage.input_tokens and IDs.
+      - '(?i)(^|[._-])(authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)$'
+      - '[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)$'
+      - '(?i)^(access|refresh)$'
+    blocked_values:
+      # PEM and PGP private keys, including multiline values.
+      - '(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'
+      # Authorization credentials and credentialed connection URLs (viewer policy).
+      - '(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+'
+      - '\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}'
+      - '(?i)\b(?:proxy[_-]?)?authorization\s*[:=]\s*(?:token|api[_-]?key|oauth|digest|bot|hawk|dpop|mac|signature|aws4-hmac-sha256|scram-sha-(?:1|256)|negotiate|hoba|mutual|vapid)\s+[^\s,;&}\]"''\\]+'
+      - '(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|clickhouse|sqlserver|mssql|nats|wss?|https?)://[^\s/?#@''"`,()\[\]<>\\&;|{}]*:[^\s/?#''"`,()\[\]<>\\&;|{}]+@'
+      # Token shapes adapted from Gitleaks v8.30.1 (MIT) and viewer rules.
+      # See third_party/gitleaks/README.md for the pinned source and rule IDs.
+      # jwt
+      - '\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9/\\_-]{10,}\.(?:[A-Za-z0-9/\\_-]{10,}={0,2})?'
+      # openai-api-key (T3BlbkFJ keys plus sk-proj-, sk-svcacct-, sk-admin-, and sk-None-)
+      - '\b(?:sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}\b)'
+      # anthropic-api-key, anthropic-admin-api-key
+      - '\bsk-ant-(?:api|admin|oat|ort)[0-9]{2}-[A-Za-z0-9_-]{20,}'
+      # gcp-api-key (covers Google Cloud and Gemini API keys)
+      - '\bAIza[0-9A-Za-z_-]{35}'
+      # aws-access-token
+      - '\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b'
+      # huggingface-access-token, huggingface-organization-api-token
+      - '\b(?:hf|api_org)_[A-Za-z0-9]{34}\b'
+      # openrouter-api-key (viewer policy)
+      - '\bsk-or-v[0-9]+-[A-Za-z0-9_-]{32,}'
+      # groq-api-key (viewer policy)
+      - '\bgsk_[A-Za-z0-9]{48,56}\b'
+      # github-pat, github-oauth, github-app-token, github-refresh-token
+      - 'gh[pousr]_[0-9a-zA-Z]{36}'
+      # github-fine-grained-pat
+      - 'github_pat_\w{82}'
+      # slack-bot-token, slack-user-token, slack-app-token
+      - 'xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*'
+      - 'xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}'
+      - '(?i)xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+'
+      # Secret key assigned an array or object in a raw string: mask the whole
+      # string because a regular expression cannot balance nested brackets.
+      - >-
+        (?s)^.*(?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*[\[{].*$
+      # Scalar secret assignment in JSON text, query strings, or shell output.
+      - >-
+        (?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\"(?:\\\\\\\\|\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"|[^\s,;&}\]]+)
+"#
+
+// Failure reported when loading or validating a redaction policy.
+
+// --- Strict YAML policy parsing ---
+
+priv fn resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId fails { PolicyError } {
+    match doc.resolve(id) {
+        .Some(r) => r
+        .None => fail PolicyError.InvalidSchema { msg: "unresolvable YAML alias" }
+    }
+}
+
+priv fn read_str_seq(doc: yaml.Doc, id: yaml.NodeId, path: str) -> Vec<str> fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    let kind: yaml.NodeKind = doc.kind(resolved)
+    if kind != yaml.NodeKind.Seq {
+        if doc.is_null(resolved) {
+            return []
+        }
+        fail PolicyError.InvalidSchema { msg: "$path must be a sequence of strings" }
+    }
+    let out: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(elem_id) {
+        let elem: yaml.NodeId = resolve_node(doc, elem_id)?
+        let .Some(text) = doc.as_str(elem) else {
+            fail PolicyError.InvalidSchema { msg: "$path entries must be string scalars" }
+        }
+        out.push(move text)
+        cur_opt = doc.next_child(resolved, elem_id)
+    }
+    out
+}
+
+priv fn parse_redaction_section(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    if doc.kind(resolved) != yaml.NodeKind.Map {
+        if doc.is_null(resolved) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "processors.redaction must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(resolved, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "processors.redaction mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "processors.redaction keys must be strings" }
+        }
+        if field == "blocked_key_patterns" {
+            keys = read_str_seq(doc, val_id, "processors.redaction.blocked_key_patterns")?
+        } else if field == "blocked_values" {
+            values = read_str_seq(doc, val_id, "processors.redaction.blocked_values")?
+        } else {
+            fail PolicyError.UnknownField { path: "processors.redaction", field: move field }
+        }
+        cur_opt = doc.next_child(resolved, val_id)
+    }
+    (move keys, move values)
+}
+
+priv fn parse_processors_section(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let resolved: yaml.NodeId = resolve_node(doc, id)?
+    if doc.kind(resolved) != yaml.NodeKind.Map {
+        if doc.is_null(resolved) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "processors must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(resolved, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "processors mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "processors keys must be strings" }
+        }
+        if field == "redaction" {
+            let (rk, rv): (Vec<str>, Vec<str>) = parse_redaction_section(doc, val_id)?
+            keys = move rk
+            values = move rv
+        } else {
+            fail PolicyError.UnknownField { path: "processors", field: move field }
+        }
+        cur_opt = doc.next_child(resolved, val_id)
+    }
+    (move keys, move values)
+}
+
+priv fn parse_policy_yaml(yaml_text: str) -> (Vec<str>, Vec<str>) fails { PolicyError } {
+    let opts: yaml.Options = yaml.Options {
+        max_depth: 64,
+        max_nodes: 100_000,
+        max_alias_expansions: 1_000,
+        max_decoded_bytes: 1_048_576,
+        max_input_bytes: 1_048_576,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        hash_seed: 0,
+    }
+    let doc: yaml.Doc = yaml.Doc.parse(yaml_text, opts) catch {
+        yaml.Error { msg, .. } => fail PolicyError.YamlParse { msg: move msg }
+    }
+    if doc.doc_count() == 0 {
+        return ([], [])
+    }
+    if doc.doc_count() > 1 {
+        fail PolicyError.InvalidSchema { msg: "expected a single YAML document" }
+    }
+    let .Some(root_id) = doc.root_id() else {
+        return ([], [])
+    }
+    let root: yaml.NodeId = resolve_node(doc, root_id)?
+    if doc.kind(root) != yaml.NodeKind.Map {
+        if doc.is_null(root) {
+            return ([], [])
+        }
+        fail PolicyError.InvalidSchema { msg: "policy document root must be a mapping" }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(root)
+    while cur_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(root, key_id) else {
+            fail PolicyError.InvalidSchema { msg: "root mapping has dangling key" }
+        }
+        let k_res: yaml.NodeId = resolve_node(doc, key_id)?
+        let .Some(field) = doc.as_str(k_res) else {
+            fail PolicyError.InvalidSchema { msg: "root keys must be strings" }
+        }
+        if field == "processors" {
+            let (pk, pv): (Vec<str>, Vec<str>) = parse_processors_section(doc, val_id)?
+            keys = move pk
+            values = move pv
+        } else {
+            fail PolicyError.UnknownField { path: "", field: move field }
+        }
+        cur_opt = doc.next_child(root, val_id)
+    }
+    (move keys, move values)
+}
+
+// --- Compiled Policy (non-nil by construction) ---
+
+pub struct Policy {
+    priv key_exprs: Vec<str>
+    priv value_exprs: Vec<str>
+    priv key_patterns: Vec<regex.Matcher>
+    priv value_patterns: Vec<regex.Matcher>
+    priv builtin_key_count: u64
+    priv builtin_value_count: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+priv fn policy_from_yaml_str(yaml_text: str) -> Policy fails { PolicyError } {
+    let (raw_keys, raw_values): (Vec<str>, Vec<str>) = parse_policy_yaml(yaml_text)?
+    let key_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_key_patterns", raw_keys)?
+    let value_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_values", raw_values)?
+    Policy {
+        key_exprs: move raw_keys,
+        value_exprs: move raw_values,
+        key_patterns: move key_patterns,
+        value_patterns: move value_patterns,
+        builtin_key_count: 0,
+        builtin_value_count: 0,
+        sip_key: default_sip_key(),
+    }
+}
+
+pub fn Policy.with_sip_key(p: Policy, key: std.crypto.SipKey) -> Policy {
+    Policy {
+        key_exprs: p.key_exprs.clone(),
+        value_exprs: p.value_exprs.clone(),
+        key_patterns: p.key_patterns.clone(),
+        value_patterns: p.value_patterns.clone(),
+        builtin_key_count: p.builtin_key_count,
+        builtin_value_count: p.builtin_value_count,
+        sip_key: key,
+    }
+}
+
+pub fn Policy.default() -> Policy fails { PolicyError } {
+    let p: Policy = policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+    if p.key_patterns.len() == 3 && p.value_patterns.len() == 20 {
+        p.builtin_key_count = 3
+        p.builtin_value_count = 20
+    }
+    p
+}
+
+pub fn Policy.with_yaml_overlay(yaml_text: str) -> Policy fails { PolicyError } {
+    let (raw_keys, raw_values): (Vec<str>, Vec<str>) = parse_policy_yaml(yaml_text)?
+    let base: Policy = Policy.default()?
+    Policy.with_custom_rules(base, raw_keys, raw_values)?
+}
+
+pub fn Policy.with_custom_rules(
+    base: Policy,
+    blocked_key_patterns: Vec<str>,
+    blocked_values: Vec<str>,
+) -> Policy fails { PolicyError } {
+    let extra_key_strs: Vec<str> = validate_custom_patterns("blockedKeyPatterns", blocked_key_patterns)?
+    let extra_val_strs: Vec<str> = validate_custom_patterns("blockedValues", blocked_values)?
+    let key_exprs: Vec<str> = Vec.with_capacity<str>(base.key_exprs.len() + extra_key_strs.len())
+    key_exprs.append_cloned(base.key_exprs)
+    key_exprs.append_move(move extra_key_strs)
+    let value_exprs: Vec<str> = Vec.with_capacity<str>(base.value_exprs.len() + extra_val_strs.len())
+    value_exprs.append_cloned(base.value_exprs)
+    value_exprs.append_move(move extra_val_strs)
+    let key_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_key_patterns", key_exprs)?
+    let value_patterns: Vec<regex.Matcher> = compile_pattern_list("blocked_values", value_exprs)?
+    Policy {
+        key_exprs: move key_exprs,
+        value_exprs: move value_exprs,
+        key_patterns: move key_patterns,
+        value_patterns: move value_patterns,
+        builtin_key_count: base.builtin_key_count,
+        builtin_value_count: base.builtin_value_count,
+        sip_key: base.sip_key,
+    }
+}
+

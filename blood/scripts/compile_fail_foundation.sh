@@ -86,3 +86,28 @@ pub fn forge_profiles() -> redaction.UnredactedProfiles {
     redaction.UnredactedProfiles { records: [] }
 }
 '
+
+# F8. Forging sealed RedactProof directly outside redaction must fail privacy/sealed check.
+run_negative "forge_redact_proof" "privacy_violation|private|sealed" "$FOUNDATION_DEPS" 'namespace probe
+
+pub fn forge_proof() -> redaction.RedactProof {
+    redaction.RedactProof { records_redacted: 1u64 }
+}
+'
+
+# F9. Dropping linear RedactingLogStream without finish() must fail linearity check.
+run_negative "drop_redacting_log_stream" "linear_not_consumed|linear" "$FOUNDATION_DEPS" 'namespace probe
+
+pub fn leak_stream(p: redaction.Policy, move raw: redaction.UnredactedLogs) {
+    let _s = p.stream_logs(move raw)
+}
+'
+
+# F10. Dropping linear RedactProof without consume() must fail linearity check.
+run_negative "drop_redact_proof" "linear_not_consumed|linear" "$FOUNDATION_DEPS" 'namespace probe
+
+pub fn leak_proof(p: redaction.Policy, move raw: redaction.UnredactedLogs) {
+    let s = p.stream_logs(move raw)
+    let _pr = redaction.RedactingLogStream.finish(move s)
+}
+'

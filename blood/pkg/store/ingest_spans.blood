@@ -225,6 +225,122 @@ priv fn collect_span_candidates(
     (has_events, has_links)
 }
 
+priv fn write_one_span(
+    sp: redaction.RedactedSpan
+    tid: ids.TraceId
+    sid: ids.SpanId
+    res_row: view StagedResource
+    sc_row: view StagedScope
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    svc_name: str
+    app: duckdb_sys.Appender
+    has_events: bool
+    has_links: bool
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut list_sc: SpanListScratch
+    mut ev_ids_uuid: Vec<ids.EntityUuid>
+    mut lk_ids_uuid: Vec<ids.EntityUuid>
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut variant_encode_ns: u64
+    mut signal_write_ns: u64
+    mut search_plan_ns: u64
+) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let t_w1 = std.perf.now_ns()
+    app.begin_row() catch { e => fail map_db_err(e) }
+    app.append_str(tid.to_uuid()) catch { e => fail map_db_err(e) }
+    app.append_str(sp.trace_state()) catch { e => fail map_db_err(e) }
+    app.append_u64(sid.to_u64()) catch { e => fail map_db_err(e) }
+    match sp.parent_span_id() {
+        .Some(pid) => app.append_u64(pid.to_u64()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    app.append_u32(sp.flags()) catch { e => fail map_db_err(e) }
+    app.append_str(sp.name()) catch { e => fail map_db_err(e) }
+    app.append_i32(sp.kind()) catch { e => fail map_db_err(e) }
+    app.append_u64(sp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+    app.append_u64(sp.end_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+    append_resource_cols(app, res_row)?
+    append_scope_cols(app, sc_row)?
+    signal_write_ns += std.perf.now_ns() - t_w1
+
+    let t_enc = std.perf.now_ns()
+    enc.encode_map_into(sp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+    variant_encode_ns += std.perf.now_ns() - t_enc
+
+    let t_w2 = std.perf.now_ns()
+    app.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+    app.append_u32(sp.dropped_attributes_count()) catch { e => fail map_db_err(e) }
+    app.append_u32(sp.dropped_events_count()) catch { e => fail map_db_err(e) }
+    app.append_u32(sp.dropped_links_count()) catch { e => fail map_db_err(e) }
+    app.append_i32(sp.status_code()) catch { e => fail map_db_err(e) }
+    app.append_str(sp.status_message()) catch { e => fail map_db_err(e) }
+    app.append_str(svc_name) catch { e => fail map_db_err(e) }
+    signal_write_ns += std.perf.now_ns() - t_w2
+
+    clear_span_list_scratch(mut list_sc)
+    ev_ids_uuid.clear()
+    for ei in 0..sp.events_len() {
+        let .Some(ev) = sp.event_at(ei) else { continue }
+        let ev_id = next_uuid(mut ugen)?
+        let te = std.perf.now_ns()
+        enc.encode_map_into(ev.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+        let ev_blob: Vec<u8> = []
+        ev_blob.push_bytes(vbuf.as_blob())
+        variant_encode_ns += std.perf.now_ns() - te
+        ev_ids_uuid.push(ev_id)
+        list_sc.ev_ids.push(ev_id.to_uuid())
+        list_sc.ev_names.push(ev.name().to_owned())
+        list_sc.ev_ts.push(ev.time_unix_nano().as_u64())
+        list_sc.ev_attrs.push(move ev_blob)
+        list_sc.ev_dropped.push(ev.dropped_attributes_count())
+        list_sc.ev_ord.push(ei.to_u32())
+    }
+
+    lk_ids_uuid.clear()
+    for li in 0..sp.links_len() {
+        let .Some(lk) = sp.link_at(li) else { continue }
+        let lk_id = next_uuid(mut ugen)?
+        let tl = std.perf.now_ns()
+        enc.encode_map_into(lk.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+        let lk_blob: Vec<u8> = []
+        lk_blob.push_bytes(vbuf.as_blob())
+        variant_encode_ns += std.perf.now_ns() - tl
+        lk_ids_uuid.push(lk_id)
+        list_sc.lk_ids.push(lk_id.to_uuid())
+        match lk.trace_id() {
+            .Some(ltid) => list_sc.lk_tids.push(ltid.to_uuid())
+            .None => list_sc.lk_tids.push("")
+        }
+        match lk.span_id() {
+            .Some(lsid) => {
+                list_sc.lk_has_sids.push(true)
+                list_sc.lk_sids.push(lsid.to_u64())
+            }
+            .None => {
+                list_sc.lk_has_sids.push(false)
+                list_sc.lk_sids.push(0u64)
+            }
+        }
+        list_sc.lk_states.push(lk.trace_state().to_owned())
+        list_sc.lk_attrs.push(move lk_blob)
+        list_sc.lk_dropped.push(lk.dropped_attributes_count())
+        list_sc.lk_flags.push(lk.flags())
+        list_sc.lk_ord.push(li.to_u32())
+    }
+
+    let t_w3 = std.perf.now_ns()
+    append_span_nested_lists(app, list_sc, has_events, has_links)?
+    app.end_row() catch { e => fail map_db_err(e) }
+    signal_write_ns += std.perf.now_ns() - t_w3
+
+    let tp = std.perf.now_ns()
+    plan_builder.add_span(res_id, sc_id, sp, ev_ids_uuid.view_of(), lk_ids_uuid.view_of())
+    search_plan_ns += std.perf.now_ns() - tp
+}
+
 priv fn stream_traces_to_appender(
     traces: redaction.RedactedTraces
     app: duckdb_sys.Appender
@@ -270,11 +386,7 @@ priv fn stream_traces_to_appender(
                     rejected += 1
                     continue
                 }
-                let key = SpanKey {
-                    trace_hi: tid.hi()
-                    trace_lo: tid.lo()
-                    span_id: sid.to_u64()
-                }
+                let key = SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() }
                 if existing_keys.contains(key) || seen_keys.contains(key) {
                     rejected += 1
                     continue
@@ -284,14 +396,7 @@ priv fn stream_traces_to_appender(
                 let (res_local_id, res_id) = match res_interned {
                     .Some(pair) => pair
                     .None => {
-                        let (lid, rid, _) = intern_resource(
-                            mut ctx_stager
-                            res
-                            res_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, rid, _) = intern_resource(mut ctx_stager, res, res_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_resource_with_schema(rid, res, res_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -302,14 +407,7 @@ priv fn stream_traces_to_appender(
                 let (sc_local_id, sc_id) = match sc_interned {
                     .Some(pair) => pair
                     .None => {
-                        let (lid, scid) = intern_scope(
-                            mut ctx_stager
-                            sc
-                            sc_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, scid) = intern_scope(mut ctx_stager, sc, sc_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_scope_with_schema(scid, sc, sc_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -317,101 +415,13 @@ priv fn stream_traces_to_appender(
                         (lid, scid)
                     }
                 }
-
                 let res_row: view StagedResource = ctx_stager.res_rows.items.get(res_local_id.to_u64())
                 let sc_row: view StagedScope = ctx_stager.sc_rows.items.get(sc_local_id.to_u64())
-
-                let t_w1 = std.perf.now_ns()
-                app.begin_row() catch { e => fail map_db_err(e) }
-                app.append_str(tid.to_uuid()) catch { e => fail map_db_err(e) }
-                app.append_str(sp.trace_state().to_owned()) catch { e => fail map_db_err(e) }
-                app.append_u64(sid.to_u64()) catch { e => fail map_db_err(e) }
-                match sp.parent_span_id() {
-                    .Some(pid) => app.append_u64(pid.to_u64()) catch { e => fail map_db_err(e) }
-                    .None => app.append_null() catch { e => fail map_db_err(e) }
-                }
-                app.append_u32(sp.flags()) catch { e => fail map_db_err(e) }
-                app.append_str(sp.name().to_owned()) catch { e => fail map_db_err(e) }
-                app.append_i32(sp.kind()) catch { e => fail map_db_err(e) }
-                app.append_u64(sp.start_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                app.append_u64(sp.end_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
-                append_resource_cols(app, res_row)?
-                append_scope_cols(app, sc_row)?
-                signal_write_ns += std.perf.now_ns() - t_w1
-
-                let t_enc = std.perf.now_ns()
-                enc.encode_map_into(sp.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                variant_encode_ns += std.perf.now_ns() - t_enc
-
-                let t_w2 = std.perf.now_ns()
-                app.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
-                app.append_u32(sp.dropped_attributes_count()) catch { e => fail map_db_err(e) }
-                app.append_u32(sp.dropped_events_count()) catch { e => fail map_db_err(e) }
-                app.append_u32(sp.dropped_links_count()) catch { e => fail map_db_err(e) }
-                app.append_i32(sp.status_code()) catch { e => fail map_db_err(e) }
-                app.append_str(sp.status_message().to_owned()) catch { e => fail map_db_err(e) }
-                app.append_str(svc_name) catch { e => fail map_db_err(e) }
-                signal_write_ns += std.perf.now_ns() - t_w2
-
-                clear_span_list_scratch(mut list_sc)
-                ev_ids_uuid.clear()
-                for ei in 0..sp.events_len() {
-                    let .Some(ev) = sp.event_at(ei) else { continue }
-                    let ev_id = next_uuid(mut ugen)?
-                    let te = std.perf.now_ns()
-                    enc.encode_map_into(ev.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                    let ev_blob: Vec<u8> = []
-                    ev_blob.push_bytes(vbuf.as_blob())
-                    variant_encode_ns += std.perf.now_ns() - te
-                    ev_ids_uuid.push(ev_id)
-                    list_sc.ev_ids.push(ev_id.to_uuid())
-                    list_sc.ev_names.push(ev.name().to_owned())
-                    list_sc.ev_ts.push(ev.time_unix_nano().as_u64())
-                    list_sc.ev_attrs.push(move ev_blob)
-                    list_sc.ev_dropped.push(ev.dropped_attributes_count())
-                    list_sc.ev_ord.push(ei.to_u32())
-                }
-
-                lk_ids_uuid.clear()
-                for li in 0..sp.links_len() {
-                    let .Some(lk) = sp.link_at(li) else { continue }
-                    let lk_id = next_uuid(mut ugen)?
-                    let tl = std.perf.now_ns()
-                    enc.encode_map_into(lk.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                    let lk_blob: Vec<u8> = []
-                    lk_blob.push_bytes(vbuf.as_blob())
-                    variant_encode_ns += std.perf.now_ns() - tl
-                    lk_ids_uuid.push(lk_id)
-                    list_sc.lk_ids.push(lk_id.to_uuid())
-                    match lk.trace_id() {
-                        .Some(ltid) => list_sc.lk_tids.push(ltid.to_uuid())
-                        .None => list_sc.lk_tids.push("")
-                    }
-                    match lk.span_id() {
-                        .Some(lsid) => {
-                            list_sc.lk_has_sids.push(true)
-                            list_sc.lk_sids.push(lsid.to_u64())
-                        }
-                        .None => {
-                            list_sc.lk_has_sids.push(false)
-                            list_sc.lk_sids.push(0u64)
-                        }
-                    }
-                    list_sc.lk_states.push(lk.trace_state().to_owned())
-                    list_sc.lk_attrs.push(move lk_blob)
-                    list_sc.lk_dropped.push(lk.dropped_attributes_count())
-                    list_sc.lk_flags.push(lk.flags())
-                    list_sc.lk_ord.push(li.to_u32())
-                }
-
-                let t_w3 = std.perf.now_ns()
-                append_span_nested_lists(app, list_sc, has_events, has_links)?
-                app.end_row() catch { e => fail map_db_err(e) }
-                signal_write_ns += std.perf.now_ns() - t_w3
-
-                let tp = std.perf.now_ns()
-                plan_builder.add_span(res_id, sc_id, sp, ev_ids_uuid.view_of(), lk_ids_uuid.view_of())
-                search_plan_ns += std.perf.now_ns() - tp
+                write_one_span(
+                    sp, tid, sid, res_row, sc_row, res_id, sc_id, svc_name, app, has_events, has_links,
+                    mut enc, mut vbuf, mut list_sc, mut ev_ids_uuid, mut lk_ids_uuid, mut ugen, mut plan_builder,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                )?
                 accepted += 1
             }
         }

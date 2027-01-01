@@ -1,0 +1,194 @@
+namespace redaction
+
+// --- Log builders ---
+
+pub struct RawLogRecordBuilder {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RawValue
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub fn RawLogRecordBuilder.new() -> RawLogRecordBuilder {
+    RawLogRecordBuilder {
+        time_unix_nano: ids.TimestampNs.zero(),
+        observed_time_unix_nano: ids.TimestampNs.zero(),
+        severity_number: 0,
+        severity_text: "",
+        body: RawValue.empty(),
+        attributes: [],
+        dropped_attributes_count: 0,
+        flags: 0,
+        trace_id: .None,
+        span_id: .None,
+        event_name: "",
+    }
+}
+
+pub fn RawLogRecordBuilder.set_time(mut b: RawLogRecordBuilder, ts: ids.TimestampNs) {
+    b.time_unix_nano = ts
+}
+
+pub fn RawLogRecordBuilder.set_observed_time(mut b: RawLogRecordBuilder, ts: ids.TimestampNs) {
+    b.observed_time_unix_nano = ts
+}
+
+pub fn RawLogRecordBuilder.set_severity(mut b: RawLogRecordBuilder, number: i32, text: str) {
+    b.severity_number = number
+    b.severity_text = text.clone()
+}
+
+pub fn RawLogRecordBuilder.set_body(mut b: RawLogRecordBuilder, move body: RawValue) {
+    b.body = move body
+}
+
+pub fn RawLogRecordBuilder.with_attributes(mut b: RawLogRecordBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawLogRecordBuilder.set_dropped_attributes_count(mut b: RawLogRecordBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawLogRecordBuilder.set_flags(mut b: RawLogRecordBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawLogRecordBuilder.set_trace_context(
+    mut b: RawLogRecordBuilder,
+    trace_id: Option<ids.TraceId>,
+    span_id: Option<ids.SpanId>,
+) {
+    b.trace_id = trace_id
+    b.span_id = span_id
+}
+
+pub fn RawLogRecordBuilder.set_event_name(mut b: RawLogRecordBuilder, name: str) {
+    b.event_name = name.clone()
+}
+
+pub fn RawLogRecordBuilder.build(move b: RawLogRecordBuilder) -> RawLogRecord {
+    RawLogRecord {
+        time_unix_nano: b.time_unix_nano,
+        observed_time_unix_nano: b.observed_time_unix_nano,
+        severity_number: b.severity_number,
+        severity_text: move b.severity_text,
+        body: move b.body,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        flags: b.flags,
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        event_name: move b.event_name,
+    }
+}
+
+pub struct RawScopeLogsBuilder {
+    priv scope: RawScope
+    priv log_records: Vec<RawLogRecord>
+    priv schema_url: str
+}
+
+pub fn RawScopeLogsBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeLogsBuilder {
+    RawScopeLogsBuilder { scope: move scope, log_records: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeLogsBuilder.push_log_record(mut b: RawScopeLogsBuilder, move lr: RawLogRecord) {
+    b.log_records.push(move lr)
+}
+
+pub fn RawScopeLogsBuilder.build(move b: RawScopeLogsBuilder) -> RawScopeLogs {
+    RawScopeLogs {
+        scope: move b.scope,
+        log_records: move b.log_records,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct RawResourceLogsBuilder {
+    priv resource: RawResource
+    priv scope_logs: Vec<RawScopeLogs>
+    priv schema_url: str
+}
+
+pub fn RawResourceLogsBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceLogsBuilder {
+    RawResourceLogsBuilder {
+        resource: move resource,
+        scope_logs: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceLogsBuilder.push_scope_logs(mut b: RawResourceLogsBuilder, move sl: RawScopeLogs) {
+    b.scope_logs.push(move sl)
+}
+
+pub fn RawResourceLogsBuilder.build(move b: RawResourceLogsBuilder) -> RawResourceLogs {
+    RawResourceLogs {
+        resource: move b.resource,
+        scope_logs: move b.scope_logs,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct LogBatchBuilder {
+    priv resource_logs: Vec<RawResourceLogs>
+    priv tracker: BudgetTracker
+}
+
+pub fn LogBatchBuilder.new() -> LogBatchBuilder {
+    LogBatchBuilder { resource_logs: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn LogBatchBuilder.with_budget(budget: IngestBudget) -> LogBatchBuilder {
+    LogBatchBuilder { resource_logs: [], tracker: BudgetTracker.new(budget) }
+}
+
+pub fn LogBatchBuilder.push_resource_logs(mut b: LogBatchBuilder, move rl: RawResourceLogs) {
+    b.resource_logs.push(move rl)
+}
+
+pub fn LogBatchBuilder.try_push_resource_logs(
+    mut b: LogBatchBuilder,
+    move rl: RawResourceLogs,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rl.resource.attributes, 1u64)?
+    for si in 0..rl.scope_logs.len() {
+        b.tracker.charge_node()?
+        let sl: view RawScopeLogs = rl.scope_logs.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, sl.scope.attributes, 1u64)?
+        for li in 0..sl.log_records.len() {
+            b.tracker.charge_item()?
+            b.tracker.charge_node()?
+            let lr: view RawLogRecord = sl.log_records.items.get(li)
+            charge_raw_value_budget(mut b.tracker, lr.body, 0u64)?
+            charge_raw_entries_budget(mut b.tracker, lr.attributes, 1u64)?
+        }
+    }
+    b.resource_logs.push(move rl)
+}
+
+pub fn LogBatchBuilder.build(move b: LogBatchBuilder) -> UnredactedLogs {
+    UnredactedLogs { resource_logs: move b.resource_logs }
+}
+
+/// Returns the number of log records in this batch without exposing any unredacted content.
+pub fn UnredactedLogs.item_count(batch: UnredactedLogs) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_logs.len() {
+        let sl_len = batch.resource_logs[ri].scope_logs.len()
+        for si in 0u64..sl_len {
+            total += batch.resource_logs[ri].scope_logs[si].log_records.len()
+        }
+    }
+    total
+}
+

@@ -1,0 +1,159 @@
+namespace redaction
+
+priv fn map_str(m: RedactedMap, k: str) -> Option<str> {
+    for i in 0..m.len() {
+        if m.key_at(i) == k {
+            return match m.value_at(i).as_str() {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+test "1-pass streaming redaction matches classic redact_logs, redact_traces, and redact_metrics" {
+    let p: Policy = Policy.default()?
+
+    // 1. Logs with secrets, blocked keys, and key-collision secret rename.
+    let res_mb = RawMapBuilder.with_capacity(2)
+    res_mb.put_str("service.name", "stream-svc")
+    res_mb.put_str("api_key", "super-secret-value")
+    let sc_mb = RawMapBuilder.with_capacity(1)
+    sc_mb.put_str("otel.scope.name", "stream-scope")
+
+    let lr_mb = RawMapBuilder.with_capacity(3)
+    lr_mb.put_str("note", "Bearer tok_secret_123")
+    lr_mb.put_str("password", "hunter2")
+    lr_mb.put_str("k=Bearer abc123", "v1")
+    let lr_b = RawLogRecordBuilder.new()
+    lr_b.set_severity(9, "INFO")
+    lr_b.set_body(RawValue.str_val("db=postgres://u:pw@host:5432/db"))
+    lr_b.with_attributes(lr_mb.into_raw())
+    let sl_b = RawScopeLogsBuilder.new(RawScope.new("sc", "1.0", sc_mb.into_raw()), "https://sc")
+    sl_b.push_log_record(lr_b.build())
+    let rl_b = RawResourceLogsBuilder.new(RawResource.new(res_mb.into_raw()), "https://res")
+    rl_b.push_scope_logs(sl_b.build())
+    let lb = LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let stream = p.stream_logs(lb.build())
+    let seen_logs: u64 = 0
+    while stream.next_resource() {
+        assert stream.resource_schema_url() == "https://res"
+        stream.redact_current_resource(p)
+        let r = stream.current_resource()
+        assert map_str(r.attributes(), "api_key") == .Some(MASK)
+        assert map_str(r.attributes(), "service.name") == .Some("stream-svc")
+        while stream.next_scope() {
+            assert stream.scope_schema_url() == "https://sc"
+            stream.redact_current_scope(p)
+            while stream.next_log(p) {
+                let lr = stream.current_log()
+                let .Some(body_v) = lr.body().as_str() else { assert false; return }
+                assert body_v == "db=${MASK}host:5432/db"
+                assert map_str(lr.attributes(), "note") == .Some(MASK)
+                assert map_str(lr.attributes(), "password") == .Some(MASK)
+                assert map_str(lr.attributes(), "k=${MASK}") == .Some("v1")
+                seen_logs += 1
+            }
+        }
+    }
+    let proof = RedactingLogStream.finish(move stream)
+    assert RedactProof.consume(move proof) == 1
+    assert seen_logs == 1
+
+    // 2. Traces with duplicate span skipping + event/link secret masking.
+    let tid = ids.TraceId.from_parts(1u64, 2u64)?
+    let sid1 = ids.SpanId.from_u64(10u64)?
+    let sid2 = ids.SpanId.from_u64(20u64)?
+    let sp1 = RawSpanBuilder.new("span-1")
+    sp1.set_trace_id(.Some(tid))
+    sp1.set_span_id(.Some(sid1))
+    sp1.set_status(2, "Bearer err_secret")
+    let sp2 = RawSpanBuilder.new("span-2")
+    sp2.set_trace_id(.Some(tid))
+    sp2.set_span_id(.Some(sid2))
+    let sa2 = RawMapBuilder.with_capacity(1)
+    sa2.put_str("authorization", "secret")
+    sp2.with_attributes(sa2.into_raw())
+    let ss_b = RawScopeSpansBuilder.new(RawScope.empty())
+    ss_b.push_span(sp1.build())
+    ss_b.push_span(sp2.build())
+    let rs_b = RawResourceSpansBuilder.new(RawResource.empty())
+    rs_b.push_scope_spans(ss_b.build())
+    let tb = TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+
+    let tstream = p.stream_traces(tb.build())
+    let tids: Vec<ids.TraceId> = []
+    let sids: Vec<ids.SpanId> = []
+    let (he, hl) = tstream.collect_span_ids(mut tids, mut sids)
+    assert !he && !hl && tids.len() == 2 && sids.len() == 2
+    let accepted_spans: u64 = 0
+    while tstream.next_resource() {
+        tstream.redact_current_resource(p)
+        while tstream.next_scope() {
+            tstream.redact_current_scope(p)
+            while tstream.has_next_span() {
+                let .Some((_, sid)) = tstream.peek_span_id() else { tstream.skip_span(); continue }
+                if sid == sid1 {
+                    // Skip span 1 without redacting it
+                    tstream.skip_span()
+                    continue
+                }
+                assert tstream.redact_next_span(p)
+                let sp = tstream.current_span()
+                assert sp.name() == "span-2"
+                assert map_str(sp.attributes(), "authorization") == .Some(MASK)
+                accepted_spans += 1
+            }
+        }
+    }
+    let tproof = RedactingTraceStream.finish(move tstream)
+    assert RedactProof.consume(move tproof) == 1
+    assert accepted_spans == 1
+
+    // 3. Metrics with Summary skipping + Gauge redaction.
+    let gp = RawNumberPointBuilder.new(ids.TimestampNs.from_u64(100u64), .Double(42.0))
+    let g_attr = RawMapBuilder.with_capacity(1)
+    g_attr.put_str("token", "my-tok")
+    gp.with_attributes(g_attr.into_raw())
+    let gm = RawMetricBuilder.new("req.lat", "desc", "ms").build_gauge([gp.build()])
+    let sp_m = RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(100u64), 1u64, 1.0).build()
+    let sm_m = RawMetricBuilder.new("legacy.sum", "", "").build_summary([sp_m])
+    let sm_b = RawScopeMetricsBuilder.new(RawScope.empty())
+    sm_b.push_metric(move sm_m)
+    sm_b.push_metric(move gm)
+    let rm_b = RawResourceMetricsBuilder.new(RawResource.empty())
+    rm_b.push_scope_metrics(sm_b.build())
+    let mb_batch = MetricBatchBuilder.new()
+    mb_batch.push_resource_metrics(rm_b.build())
+
+    let mstream = p.stream_metrics(mb_batch.build())
+    let skipped_summary: u64 = 0
+    let red_metrics: u64 = 0
+    while mstream.next_resource() {
+        mstream.redact_current_resource(p)
+        while mstream.next_scope() {
+            mstream.redact_current_scope(p)
+            while mstream.has_next_metric() {
+                let (k, spts) = mstream.peek_metric_kind()
+                if k == .Summary {
+                    skipped_summary += spts
+                    mstream.skip_metric()
+                    continue
+                }
+                assert mstream.redact_next_metric(p)
+                let m = mstream.current_metric()
+                assert m.name() == "req.lat"
+                let .Some(pt) = m.number_point_at(0) else { assert false; return }
+                assert map_str(pt.attributes(), "token") == .Some(MASK)
+                red_metrics += 1
+            }
+        }
+    }
+    let mproof = RedactingMetricStream.finish(move mstream)
+    assert RedactProof.consume(move mproof) == 1
+    assert skipped_summary == 1 && red_metrics == 1
+}

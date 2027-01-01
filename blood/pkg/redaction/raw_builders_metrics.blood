@@ -1,0 +1,296 @@
+namespace redaction
+
+pub struct RawSummaryPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+pub fn RawSummaryPointBuilder.new(time_unix_nano: ids.TimestampNs, count: u64, sum: f64) -> RawSummaryPointBuilder {
+    RawSummaryPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum,
+        quantile_values: [],
+        flags: 0,
+    }
+}
+
+pub fn RawSummaryPointBuilder.set_start_time(mut b: RawSummaryPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawSummaryPointBuilder.with_attributes(mut b: RawSummaryPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawSummaryPointBuilder.push_quantile(mut b: RawSummaryPointBuilder, q: QuantileValue) {
+    b.quantile_values.push(q)
+}
+
+pub fn RawSummaryPointBuilder.set_flags(mut b: RawSummaryPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawSummaryPointBuilder.build(move b: RawSummaryPointBuilder) -> RawSummaryPoint {
+    RawSummaryPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        quantile_values: move b.quantile_values,
+        flags: b.flags,
+    }
+}
+
+pub struct RawMetricBuilder {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: Vec<RawEntry>
+}
+
+pub fn RawMetricBuilder.new(name: str, description: str = "", unit: str = "") -> RawMetricBuilder {
+    RawMetricBuilder {
+        name: name.clone(),
+        description: description.clone(),
+        unit: unit.clone(),
+        metadata: [],
+    }
+}
+
+pub fn RawMetricBuilder.with_metadata(mut b: RawMetricBuilder, move metadata: RawMap) {
+    b.metadata = move metadata.entries
+}
+
+pub fn RawMetricBuilder.build_gauge(move b: RawMetricBuilder, move data_points: Vec<RawNumberPoint>) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Gauge { data_points: move data_points },
+    }
+}
+
+pub fn RawMetricBuilder.build_sum(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawNumberPoint>,
+    aggregation_temporality: i32,
+    is_monotonic: bool,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Sum {
+            data_points: move data_points,
+            aggregation_temporality,
+            is_monotonic,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_histogram(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawHistogramPoint>,
+    aggregation_temporality: i32,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Histogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_exponential_histogram(
+    move b: RawMetricBuilder,
+    move data_points: Vec<RawExpHistogramPoint>,
+    aggregation_temporality: i32,
+) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.ExponentialHistogram {
+            data_points: move data_points,
+            aggregation_temporality,
+        },
+    }
+}
+
+pub fn RawMetricBuilder.build_summary(move b: RawMetricBuilder, move data_points: Vec<RawSummaryPoint>) -> RawMetric {
+    RawMetric {
+        name: move b.name,
+        description: move b.description,
+        unit: move b.unit,
+        metadata: move b.metadata,
+        data: RawMetricData.Summary { data_points: move data_points },
+    }
+}
+
+pub struct RawScopeMetricsBuilder {
+    priv scope: RawScope
+    priv metrics: Vec<RawMetric>
+    priv schema_url: str
+}
+
+pub fn RawScopeMetricsBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeMetricsBuilder {
+    RawScopeMetricsBuilder { scope: move scope, metrics: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeMetricsBuilder.push_metric(mut b: RawScopeMetricsBuilder, move metric: RawMetric) {
+    b.metrics.push(move metric)
+}
+
+pub fn RawScopeMetricsBuilder.build(move b: RawScopeMetricsBuilder) -> RawScopeMetrics {
+    RawScopeMetrics {
+        scope: move b.scope,
+        metrics: move b.metrics,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct RawResourceMetricsBuilder {
+    priv resource: RawResource
+    priv scope_metrics: Vec<RawScopeMetrics>
+    priv schema_url: str
+}
+
+pub fn RawResourceMetricsBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceMetricsBuilder {
+    RawResourceMetricsBuilder {
+        resource: move resource,
+        scope_metrics: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceMetricsBuilder.push_scope_metrics(mut b: RawResourceMetricsBuilder, move sm: RawScopeMetrics) {
+    b.scope_metrics.push(move sm)
+}
+
+pub fn RawResourceMetricsBuilder.build(move b: RawResourceMetricsBuilder) -> RawResourceMetrics {
+    RawResourceMetrics {
+        resource: move b.resource,
+        scope_metrics: move b.scope_metrics,
+        schema_url: move b.schema_url,
+    }
+}
+
+pub struct MetricBatchBuilder {
+    priv resource_metrics: Vec<RawResourceMetrics>
+    priv tracker: BudgetTracker
+}
+
+pub fn MetricBatchBuilder.new() -> MetricBatchBuilder {
+    MetricBatchBuilder { resource_metrics: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn MetricBatchBuilder.with_budget(budget: IngestBudget) -> MetricBatchBuilder {
+    MetricBatchBuilder { resource_metrics: [], tracker: BudgetTracker.new(budget) }
+}
+
+pub fn MetricBatchBuilder.push_resource_metrics(mut b: MetricBatchBuilder, move rm: RawResourceMetrics) {
+    b.resource_metrics.push(move rm)
+}
+
+pub fn MetricBatchBuilder.try_push_resource_metrics(
+    mut b: MetricBatchBuilder,
+    move rm: RawResourceMetrics,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rm.resource.attributes, 1u64)?
+    for si in 0..rm.scope_metrics.len() {
+        b.tracker.charge_node()?
+        let sm: view RawScopeMetrics = rm.scope_metrics.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, sm.scope.attributes, 1u64)?
+        for mi in 0..sm.metrics.len() {
+            b.tracker.charge_node()?
+            let m: view RawMetric = sm.metrics.items.get(mi)
+            charge_raw_entries_budget(mut b.tracker, m.metadata, 1u64)?
+            match m.data {
+                RawMetricData.Gauge { data_points } | RawMetricData.Sum { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawNumberPoint = data_points.items.get(pi)
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.Histogram { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawHistogramPoint = data_points.items.get(pi)
+                        b.tracker.check_buckets(dp.bucket_counts.len())?
+                        b.tracker.check_buckets(dp.explicit_bounds.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.ExponentialHistogram { data_points, .. } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawExpHistogramPoint = data_points.items.get(pi)
+                        b.tracker.check_buckets(dp.positive_buckets.len())?
+                        b.tracker.check_buckets(dp.negative_buckets.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                        charge_raw_exemplars_budget(mut b.tracker, dp.exemplars)?
+                    }
+                }
+                RawMetricData.Summary { data_points } => {
+                    for pi in 0..data_points.len() {
+                        b.tracker.charge_item()?
+                        b.tracker.charge_node()?
+                        let dp: view RawSummaryPoint = data_points.items.get(pi)
+                        b.tracker.charge_nodes(dp.quantile_values.len())?
+                        charge_raw_entries_budget(mut b.tracker, dp.attributes, 1u64)?
+                    }
+                }
+            }
+        }
+    }
+    b.resource_metrics.push(move rm)
+}
+
+pub fn MetricBatchBuilder.build(move b: MetricBatchBuilder) -> UnredactedMetrics {
+    UnredactedMetrics { resource_metrics: move b.resource_metrics }
+}
+
+/// Returns the number of metric data points in this batch without exposing any unredacted content.
+pub fn UnredactedMetrics.item_count(batch: UnredactedMetrics) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_metrics.len() {
+        let sm_len = batch.resource_metrics[ri].scope_metrics.len()
+        for si in 0u64..sm_len {
+            let m_len = batch.resource_metrics[ri].scope_metrics[si].metrics.len()
+            for mi in 0u64..m_len {
+                match batch.resource_metrics[ri].scope_metrics[si].metrics[mi].data {
+                    .Gauge { data_points } => total += data_points.len()
+                    .Sum { data_points, .. } => total += data_points.len()
+                    .Histogram { data_points, .. } => total += data_points.len()
+                    .ExponentialHistogram { data_points, .. } => total += data_points.len()
+                    .Summary { data_points } => total += data_points.len()
+                }
+            }
+        }
+    }
+    total
+}
+

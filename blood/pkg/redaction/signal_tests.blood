@@ -1,0 +1,380 @@
+namespace redaction
+
+test "Full Traces, Logs, and Metrics recursive redaction" {
+    let p: Policy = Policy.default()?
+    let tid: ids.TraceId = ids.TraceId.from_hex("0123456789abcdeffedcba9876543210")?
+    let sid: ids.SpanId = ids.SpanId.from_hex("0011223344556677")?
+    let psid: ids.SpanId = ids.SpanId.from_hex("8899aabbccddeeff")?
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000123456789)
+
+    // --- Traces ---
+    let res_attrs: RawMapBuilder = RawMapBuilder.new()
+    res_attrs.put_str("service.name", "svc")
+    res_attrs.put_str("api_key", "res-secret")
+    let scope_attrs: RawMapBuilder = RawMapBuilder.new()
+    scope_attrs.put_str("token", "scope-secret")
+    let span_attrs: RawMapBuilder = RawMapBuilder.new()
+    span_attrs.put_str("note", "Bearer span-secret")
+    let ev_attrs: RawMapBuilder = RawMapBuilder.new()
+    ev_attrs.put_str("password", "ev-secret")
+    let lk_attrs: RawMapBuilder = RawMapBuilder.new()
+    lk_attrs.put_str("secret", "lk-secret")
+
+    let ev_b: RawEventBuilder = RawEventBuilder.new("ev", ts)
+    ev_b.with_attributes(ev_attrs.into_raw())
+    let lk_b: RawLinkBuilder = RawLinkBuilder.new(.Some(tid), .Some(psid))
+    lk_b.with_attributes(lk_attrs.into_raw())
+    let span_b: RawSpanBuilder = RawSpanBuilder.new("op")
+    span_b.set_trace_id(.Some(tid))
+    span_b.set_span_id(.Some(sid))
+    span_b.set_parent_span_id(.Some(psid))
+    span_b.set_times(ts, ts)
+    span_b.with_attributes(span_attrs.into_raw())
+    span_b.push_event(ev_b.build())
+    span_b.push_link(lk_b.build())
+    span_b.set_status(2, "failed with Bearer status-secret")
+
+    let ss_b: RawScopeSpansBuilder = RawScopeSpansBuilder.new(
+        RawScope.new("tracer", "1.0", scope_attrs.into_raw()),
+    )
+    ss_b.push_span(span_b.build())
+    let rs_b: RawResourceSpansBuilder = RawResourceSpansBuilder.new(
+        RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+
+    let rt: RedactedTraces = p.redact_traces(tb.build())
+    let .Some(r_rs) = rt.resource_spans_at(0) else { assert false; return }
+    assert r_rs.resource().attributes().last_str("service.name") == Option<view str>.Some { value: "svc" }
+    assert r_rs.resource().attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(r_ss) = r_rs.scope_spans_at(0) else { assert false; return }
+    assert r_ss.scope().attributes().last_str("token") == Option<view str>.Some { value: MASK }
+    let .Some(r_sp) = r_ss.span_at(0) else { assert false; return }
+    assert r_sp.attributes().last_str("note") == Option<view str>.Some { value: MASK }
+    assert r_sp.status_message() == "failed with ****"
+    let .Some(r_ev) = r_sp.event_at(0) else { assert false; return }
+    assert r_ev.attributes().last_str("password") == Option<view str>.Some { value: MASK }
+    let .Some(r_lk) = r_sp.link_at(0) else { assert false; return }
+    assert r_lk.attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+
+    // --- Logs ---
+    let lres_attrs: RawMapBuilder = RawMapBuilder.new()
+    lres_attrs.put_str("api_key", "lres-secret")
+    let lscope_attrs: RawMapBuilder = RawMapBuilder.new()
+    lscope_attrs.put_str("secret", "lscope-secret")
+    let lrec_attrs: RawMapBuilder = RawMapBuilder.new()
+    lrec_attrs.put_str("dbPassword", "lrec-secret")
+    let lr_b: RawLogRecordBuilder = RawLogRecordBuilder.new()
+    lr_b.set_time(ts)
+    lr_b.set_severity(9, "INFO")
+    lr_b.set_body(RawValue.str_val("connected to postgres://admin:pw@db.local:5432/app"))
+    lr_b.with_attributes(lrec_attrs.into_raw())
+    let sl_b: RawScopeLogsBuilder = RawScopeLogsBuilder.new(
+        RawScope.new("logger", "1.0", lscope_attrs.into_raw()),
+    )
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: RawResourceLogsBuilder = RawResourceLogsBuilder.new(
+        RawResource.new(lres_attrs.into_raw()),
+    )
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: LogBatchBuilder = LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let rl: RedactedLogs = p.redact_logs(lb.build())
+    let .Some(r_rl) = rl.resource_logs_at(0) else { assert false; return }
+    assert r_rl.resource().attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(r_sl) = r_rl.scope_logs_at(0) else { assert false; return }
+    assert r_sl.scope().attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+    let .Some(r_lr) = r_sl.log_record_at(0) else { assert false; return }
+    assert r_lr.attributes().last_str("dbPassword") == Option<view str>.Some { value: MASK }
+    assert r_lr.body().as_str() == Option<view str>.Some { value: "connected to ****db.local:5432/app" }
+
+    // --- Metrics (all 5 kinds + metadata + exemplars) ---
+    let mres_attrs: RawMapBuilder = RawMapBuilder.new()
+    mres_attrs.put_str("token", "mres-secret")
+    let mscope_attrs: RawMapBuilder = RawMapBuilder.new()
+    mscope_attrs.put_str("secret", "mscope-secret")
+
+    let gauge_meta: RawMapBuilder = RawMapBuilder.new()
+    gauge_meta.put_str("api_key", "meta-secret")
+    let gdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    gdp_attrs.put_str("api_key", "gauge-secret")
+    let gex_attrs: RawMapBuilder = RawMapBuilder.new()
+    gex_attrs.put_str("token", "gauge-ex-secret")
+    let gex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(1.0))
+    gex_b.with_filtered_attributes(gex_attrs.into_raw())
+    let gdp_b: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Double(2.0))
+    gdp_b.with_attributes(gdp_attrs.into_raw())
+    gdp_b.push_exemplar(gex_b.build())
+    let gm_b: RawMetricBuilder = RawMetricBuilder.new("m.gauge")
+    gm_b.with_metadata(gauge_meta.into_raw())
+
+    let sdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    sdp_attrs.put_str("api_key", "sum-secret")
+    let sex_attrs: RawMapBuilder = RawMapBuilder.new()
+    sex_attrs.put_str("token", "sum-ex-secret")
+    let sex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Int(5))
+    sex_b.with_filtered_attributes(sex_attrs.into_raw())
+    let sdp_b: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Int(5))
+    sdp_b.with_attributes(sdp_attrs.into_raw())
+    sdp_b.push_exemplar(sex_b.build())
+    let sm_b: RawMetricBuilder = RawMetricBuilder.new("m.sum")
+
+    let hdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    hdp_attrs.put_str("api_key", "hist-secret")
+    let hex_attrs: RawMapBuilder = RawMapBuilder.new()
+    hex_attrs.put_str("token", "hist-ex-secret")
+    let hex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(3.0))
+    hex_b.with_filtered_attributes(hex_attrs.into_raw())
+    let hdp_b: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ts, 1)
+    hdp_b.with_attributes(hdp_attrs.into_raw())
+    hdp_b.push_exemplar(hex_b.build())
+    let hm_b: RawMetricBuilder = RawMetricBuilder.new("m.hist")
+
+    let ehdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    ehdp_attrs.put_str("api_key", "exphist-secret")
+    let ehex_attrs: RawMapBuilder = RawMapBuilder.new()
+    ehex_attrs.put_str("token", "exphist-ex-secret")
+    let ehex_b: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(4.0))
+    ehex_b.with_filtered_attributes(ehex_attrs.into_raw())
+    let ehdp_b: RawExpHistogramPointBuilder = RawExpHistogramPointBuilder.new(ts, 1, 2)
+    ehdp_b.with_attributes(ehdp_attrs.into_raw())
+    ehdp_b.push_exemplar(ehex_b.build())
+    let ehm_b: RawMetricBuilder = RawMetricBuilder.new("m.exphist")
+
+    let sumdp_attrs: RawMapBuilder = RawMapBuilder.new()
+    sumdp_attrs.put_str("api_key", "summary-secret")
+    let sumdp_b: RawSummaryPointBuilder = RawSummaryPointBuilder.new(ts, 1, 10.0)
+    sumdp_b.with_attributes(sumdp_attrs.into_raw())
+    sumdp_b.push_quantile(QuantileValue.new(0.99, 10.0))
+    let summ_b: RawMetricBuilder = RawMetricBuilder.new("m.summary")
+
+    let smetrics_b: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(
+        RawScope.new("meter", "1.0", mscope_attrs.into_raw()),
+    )
+    smetrics_b.push_metric(gm_b.build_gauge([gdp_b.build()]))
+    smetrics_b.push_metric(sm_b.build_sum([sdp_b.build()], 2, true))
+    smetrics_b.push_metric(hm_b.build_histogram([hdp_b.build()], 2))
+    smetrics_b.push_metric(ehm_b.build_exponential_histogram([ehdp_b.build()], 2))
+    smetrics_b.push_metric(summ_b.build_summary([sumdp_b.build()]))
+
+    let rm_b: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(
+        RawResource.new(mres_attrs.into_raw()),
+    )
+    rm_b.push_scope_metrics(smetrics_b.build())
+    let mb_batch: MetricBatchBuilder = MetricBatchBuilder.new()
+    mb_batch.push_resource_metrics(rm_b.build())
+
+    let rmet: RedactedMetrics = p.redact_metrics(mb_batch.build())
+    let .Some(r_rm) = rmet.resource_metrics_at(0) else { assert false; return }
+    assert r_rm.resource().attributes().last_str("token") == Option<view str>.Some { value: MASK }
+    let .Some(r_sm) = r_rm.scope_metrics_at(0) else { assert false; return }
+    assert r_sm.scope().attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+
+    let .Some(mg) = r_sm.metric_at(0) else { assert false; return }
+    assert mg.kind() == RedactedMetricKind.Gauge
+    assert mg.metadata().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mg_dp) = mg.number_point_at(0) else { assert false; return }
+    assert mg_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mg_ex) = mg_dp.exemplar_at(0) else { assert false; return }
+    assert mg_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(ms) = r_sm.metric_at(1) else { assert false; return }
+    assert ms.kind() == RedactedMetricKind.Sum
+    let .Some(ms_dp) = ms.number_point_at(0) else { assert false; return }
+    assert ms_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(ms_ex) = ms_dp.exemplar_at(0) else { assert false; return }
+    assert ms_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(mh) = r_sm.metric_at(2) else { assert false; return }
+    assert mh.kind() == RedactedMetricKind.Histogram
+    let .Some(mh_dp) = mh.histogram_point_at(0) else { assert false; return }
+    assert mh_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(mh_ex) = mh_dp.exemplar_at(0) else { assert false; return }
+    assert mh_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(meh) = r_sm.metric_at(3) else { assert false; return }
+    assert meh.kind() == RedactedMetricKind.ExponentialHistogram
+    let .Some(meh_dp) = meh.exp_histogram_point_at(0) else { assert false; return }
+    assert meh_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    let .Some(meh_ex) = meh_dp.exemplar_at(0) else { assert false; return }
+    assert meh_ex.filtered_attributes().last_str("token") == Option<view str>.Some { value: MASK }
+
+    let .Some(msum) = r_sm.metric_at(4) else { assert false; return }
+    assert msum.kind() == RedactedMetricKind.Summary
+    let .Some(msum_dp) = msum.summary_point_at(0) else { assert false; return }
+    assert msum_dp.attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+}
+
+test "Strict YAML parser rejects unknown fields and duplicate keys" {
+    let e_root = try policy_from_yaml_str("unknown_root: 1\n")
+    assert e_root is .Err(PolicyError.UnknownField { .. })
+
+    let e_proc = try policy_from_yaml_str("processors:\n  batch: {}\n")
+    assert e_proc is .Err(PolicyError.UnknownField { .. })
+
+    let e_red = try policy_from_yaml_str("processors:\n  redaction:\n    extra_key: []\n")
+    assert e_red is .Err(PolicyError.UnknownField { .. })
+
+    let e_bad_regex = try policy_from_yaml_str("processors:\n  redaction:\n    blocked_values:\n      - '[unclosed'\n")
+    assert e_bad_regex is .Err(PolicyError.InvalidPattern { .. })
+
+    let e_dup = try policy_from_yaml_str("processors:\n  redaction:\n    blocked_values: []\n    blocked_values: []\n")
+    assert e_dup is .Err(PolicyError.YamlParse { .. })
+}
+
+test "Policy.with_yaml_overlay preserves built-in rules and layers custom YAML rules" {
+    let p_empty: Policy = Policy.with_yaml_overlay("")?
+    assert redact_str(p_empty, "Bearer top-secret-token") == MASK
+    assert p_empty.is_blocked_key("api_key")
+
+    let p_obj: Policy = Policy.with_yaml_overlay("{}")?
+    assert redact_str(p_obj, "Bearer top-secret-token") == MASK
+    assert p_obj.is_blocked_key("openaiApiKey")
+
+    let overlay: str = "processors:\n  redaction:\n    blocked_key_patterns:\n      - '(?i)^tenant_secret$'\n    blocked_values:\n      - 'acme_live_[A-Za-z0-9]{8,}'\n"
+    let p_over: Policy = Policy.with_yaml_overlay(overlay)?
+    assert redact_str(p_over, "Bearer top-secret-token") == MASK
+    assert p_over.is_blocked_key("api_key")
+    assert p_over.is_blocked_key("tenant_secret")
+    assert redact_str(p_over, "id=acme_live_AbCd1234EfGh") == "id=****"
+
+    let e_bad_schema = try Policy.with_yaml_overlay("unknown_root: 1\n")
+    assert e_bad_schema is .Err(PolicyError.UnknownField { .. })
+
+    let e_empty_match = try Policy.with_yaml_overlay("processors:\n  redaction:\n    blocked_values:\n      - '.*'\n")
+    assert e_empty_match is .Err(PolicyError.InvalidPattern { .. })
+}
+
+test "Map key collision disambiguation preserves unchanged rk == k keys" {
+    let base: Policy = Policy.default()?
+    let p: Policy = Policy.with_custom_rules(base, [], [r"\*\*\*\*", r"secret_[a-z]+"])?
+
+    // Single unchanged key whose mask text equals itself must stay unchanged.
+    let solo: RawMapBuilder = RawMapBuilder.new()
+    solo.put_int("****", 7)
+    let r_solo: RedactedMap = p.redact_map(solo.build())
+    assert r_solo.len() == 1
+    assert r_solo.key_at(0) == "****"
+    assert r_solo.value_at(0).as_int() == .Some(7)
+
+    // Existing "**** (1)" matches "\*\*\*\*" with rk == k; colliding keys must skip to (2) and (3).
+    let mb: RawMapBuilder = RawMapBuilder.new()
+    mb.put_int("**** (1)", 100)
+    mb.put_int("secret_alpha", 200)
+    mb.put_int("secret_beta", 300)
+    let rm: RedactedMap = p.redact_map(mb.build())
+    assert rm.len() == 3
+    let found_1: bool = false
+    let found_2: bool = false
+    let found_3: bool = false
+    for i in 0..rm.len() {
+        let k: view str = rm.key_at(i)
+        let v: view RedactedValue = rm.value_at(i)
+        if k == "**** (1)" {
+            assert v.as_int() == .Some(100)
+            found_1 = true
+        } else if k == "**** (2)" {
+            assert v.as_int() == .Some(200)
+            found_2 = true
+        } else if k == "**** (3)" {
+            assert v.as_int() == .Some(300)
+            found_3 = true
+        }
+    }
+    assert found_1
+    assert found_2
+    assert found_3
+}
+
+test "Custom rule validation matches Go limits and edge cases" {
+    let base: Policy = Policy.default()?
+
+    // Note: Blood pkg/regex does not support \Q...\E literal quoting.
+    let good: Vec<str> = [
+        r"Bearer\s+\S+",
+        r"(?P<id>secret_[0-9]+)",
+        r"(?<id>secret_[0-9]+)",
+        r"(?U:BEGIN.+END)",
+        r"(?i)(?m)secret",
+        r"prefix_(?i)secret",
+        r"\x{41}+",
+        r"token_end\z",
+    ]
+    let p_good: Policy = Policy.with_custom_rules(base, [], good)?
+    assert redact_str(p_good, "Bearer abc") == MASK
+    assert redact_str(p_good, "prefix_SECRET") == MASK
+    assert redact_str(p_good, "AAA") == MASK
+    assert redact_str(p_good, "token_end") == MASK
+    let e_quote = try Policy.with_custom_rules(base, [], [r"\QC:\Users\moya\E"])
+    assert e_quote is .Err(PolicyError.InvalidPattern { .. })
+
+    let custom: Policy = Policy.with_custom_rules(
+        base,
+        [r"(?i)^customer_id$"],
+        [r"/Users/moya", r"\bacme_live_[A-Za-z0-9]{8,}"],
+    )?
+    let mb: RawMapBuilder = RawMapBuilder.new()
+    mb.put_str("customer_id", "48219")
+    mb.put_str("api_key", "built-in-still-active")
+    mb.put_str("note", "path=/Users/moya/db id=acme_live_AbCd1234EfGh")
+    let rm: RedactedMap = custom.redact_map(mb.build())
+    assert rm.last_str("customer_id") == Option<view str>.Some { value: MASK }
+    assert rm.last_str("api_key") == Option<view str>.Some { value: MASK }
+    assert rm.last_str("note") == Option<view str>.Some { value: "path=****/db id=****" }
+
+    let bad_cases: Vec<str> = [
+        "   ",
+        "foo\nbar",
+        repeat_str("a", MAX_CUSTOM_PATTERN_LENGTH + 1),
+        ".*",
+        "^",
+        "(foo)?",
+        r"\b",
+        r"^\b$",
+        r"secret|\b",
+        r"a|(b)?",
+        r"\Q\E",
+        r"(?i)",
+        r"\z",
+        r"C:\Users\moya",
+        "(abc",
+    ]
+    for i in 0..bad_cases.len() {
+        let expr: str = bad_cases.items.get(i).clone()
+        let r = try Policy.with_custom_rules(base, [], [move expr])
+        assert r is .Err(PolicyError.InvalidPattern { .. })
+    }
+
+    let too_many: Vec<str> = Vec.with_capacity<str>(MAX_CUSTOM_PATTERNS + 1)
+    for _i in 0..(MAX_CUSTOM_PATTERNS + 1) {
+        too_many.push("rule")
+    }
+    let e_many = try Policy.with_custom_rules(base, [], too_many)
+    assert e_many is .Err(PolicyError.TooManyPatterns { .. })
+}
+
+test "Show on sealed redacted types emits fixed sentinels" {
+    let p: Policy = Policy.default()?
+    let rt: RedactedText = p.redact_text(UnredactedText.from_str("hello world"))
+    assert "$rt" == "[redacted-text]"
+    assert std.text.show(rt) == "[redacted-text]"
+
+    let rv: RedactedValue = p.redact_value(RawValue.into_unredacted(RawValue.str_val("hello")))
+    assert "$rv" == "[redacted-value]"
+
+    let rm: RedactedMap = p.redact_map(RawMapBuilder.new().build())
+    assert "$rm" == "[redacted-map]"
+
+    let rtr: RedactedTraces = p.redact_traces(TraceBatchBuilder.new().build())
+    assert "$rtr" == "[redacted-traces]"
+
+    let rlg: RedactedLogs = p.redact_logs(LogBatchBuilder.new().build())
+    assert "$rlg" == "[redacted-logs]"
+
+    let rmt: RedactedMetrics = p.redact_metrics(MetricBatchBuilder.new().build())
+    assert "$rmt" == "[redacted-metrics]"
+}
+

@@ -9,6 +9,7 @@ pub struct Error {
 
 @derive(Copy, Eq, Show)
 pub struct StageTimings {
+    pub redact_ns: u64 = 0
     pub variant_encode_ns: u64
     pub signal_write_ns: u64
     pub search_plan_ns: u64
@@ -18,6 +19,7 @@ pub struct StageTimings {
 
 pub fn StageTimings.zero() -> StageTimings {
     StageTimings {
+        redact_ns: 0
         variant_encode_ns: 0
         signal_write_ns: 0
         search_plan_ns: 0
@@ -643,6 +645,7 @@ pub fn SignalWrittenTx.write_search_index(
             rejected: rejected
             caller_outcomes: move caller_outcomes
             timings: StageTimings {
+                redact_ns: timings.redact_ns
                 variant_encode_ns: timings.variant_encode_ns
                 signal_write_ns: timings.signal_write_ns
                 search_plan_ns: timings.search_plan_ns
@@ -671,6 +674,7 @@ pub fn IndexedTx.commit(
                 accepted: accepted
                 rejected: rejected
                 timings: StageTimings {
+                    redact_ns: timings.redact_ns
                     variant_encode_ns: timings.variant_encode_ns
                     signal_write_ns: timings.signal_write_ns
                     search_plan_ns: timings.search_plan_ns
@@ -701,6 +705,7 @@ pub fn IndexedTx.commit_batch(
                 accepted: accepted
                 rejected: rejected
                 timings: StageTimings {
+                    redact_ns: timings.redact_ns
                     variant_encode_ns: timings.variant_encode_ns
                     signal_write_ns: timings.signal_write_ns
                     search_plan_ns: timings.search_plan_ns

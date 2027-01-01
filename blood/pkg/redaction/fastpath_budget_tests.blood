@@ -1,0 +1,363 @@
+namespace redaction
+
+test "Built-in fast-path matches unconditional slow-path across all patterns, boundaries, and custom rules" {
+    let fast: Policy = Policy.default()?
+    let slow: Policy = policy_from_yaml_str(DEFAULT_POLICY_YAML)?
+    assert fast.builtin_key_count == 3
+    assert fast.builtin_value_count == 20
+    assert slow.builtin_key_count == 0
+    assert slow.builtin_value_count == 0
+
+    let openai_proj: str = "sk-proj-"
+    openai_proj.push(repeat_str("xK9_", 6))
+    let openai_classic: str = "sk-"
+    openai_classic.push(repeat_str("a", 20))
+    openai_classic.push("T3BlbkFJ")
+    openai_classic.push(repeat_str("b", 20))
+    let ant_api: str = "sk-ant-api04-"
+    ant_api.push(repeat_str("kM9_", 5))
+    let gcp: str = "AIza"
+    gcp.push(repeat_str("B7-x_", 7))
+    let hf: str = "hf_"
+    hf.push(repeat_str("aB3", 11))
+    hf.push("z")
+    let openrouter: str = "sk-or-v1-"
+    openrouter.push(repeat_str("ab12cd34", 4))
+    let groq: str = "gsk_"
+    groq.push(repeat_str("Qp8w", 12))
+    let ghp: str = "ghp_"
+    ghp.push(repeat_str("A1b2C3", 6))
+    let gh_fg: str = "github_pat_"
+    gh_fg.push(repeat_str("aB", 41))
+    let xoxp: str = "xoxp-1234567890-1234567890-1234567890-"
+    xoxp.push(repeat_str("b", 28))
+
+    let value_cases: Vec<str> = [
+        "",
+        "a",
+        "ok",
+        "GET",
+        "POST",
+        "200",
+        "high",
+        "123456",
+        "token=",
+        "token=x",
+        "token:[",
+        "token:{",
+        "ws://:a@",
+        "ws://:a",
+        "ws://a@",
+        "Bearer ",
+        "Bearer x",
+        "Basic ABCDEFG",
+        "Basic ABCDEFGH",
+        "xapp-0-a-0-",
+        "xapp-0-a-0-a",
+        "authorization:bot x",
+        "-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----",
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.sig1234567890",
+        "eyaaaaaaaaaa.eybbbbbbbbbb.",
+        "eyaaaaaaaaa.eybbbbbbbbbb.",
+        move openai_proj,
+        move openai_classic,
+        move ant_api,
+        move gcp,
+        "AKIAIOSFODNN7EXAMPLE",
+        "AKIAIOSFODNN7EXAMPL",
+        move hf,
+        move openrouter,
+        move groq,
+        move ghp,
+        move gh_fg,
+        "xoxb-1234567890-1234567890",
+        move xoxp,
+        r#"{"signing_key":["k1"]}"#,
+        r#"{"openaiApiKey":"opaque_value","inputTokens":512}"#,
+        "http://127.0.0.1:4318/v1/traces",
+        "postgres://readonly@localhost:5432/analytics",
+        "endpoints=http://127.0.0.1:4318,ops@example.com",
+        "gen_ai.usage.input_tokens",
+        "non_ascii_\u{00a0}Bearer secret",
+        "run a basic check before retrying",
+    ]
+    for i in 0..value_cases.len() {
+        let s: view str = value_cases.items.get(i)
+        let got_fast: str = redact_str(fast, s)
+        let got_slow: str = redact_str(slow, s)
+        assert got_fast == got_slow
+    }
+
+    let key_cases: Vec<str> = [
+        "",
+        "x",
+        "tok",
+        "toke",
+        "token",
+        "TOKEN",
+        "api_key",
+        "API_KEY",
+        "openaiApiKey",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+        "access",
+        "refresh",
+        "ACCESS",
+        "REFRESH",
+        "acces\u{017f}",
+        "api_\u{212a}ey",
+        "token1",
+        "secret_",
+        "key!",
+        "gen_ai.system",
+        "service.version",
+        "http.request.method",
+        "url.path",
+        "server.address",
+        "server.port",
+        "http.response.status_code",
+        "gen_ai.usage.input_tokens",
+        "public_key",
+        "notapikey",
+    ]
+    for i in 0..key_cases.len() {
+        let k: view str = key_cases.items.get(i)
+        assert fast.is_blocked_key(k) == slow.is_blocked_key(k)
+    }
+
+    // Custom rules at index >= builtin_*_count must NEVER be skipped on short inputs.
+    let fast_custom: Policy = Policy.with_custom_rules(fast, ["^x$"], ["hi"])?
+    let slow_custom: Policy = Policy.with_custom_rules(slow, ["^x$"], ["hi"])?
+    assert fast_custom.builtin_key_count == 3
+    assert fast_custom.builtin_value_count == 20
+    assert fast_custom.is_blocked_key("x")
+    assert slow_custom.is_blocked_key("x")
+    assert redact_str(fast_custom, "hi") == MASK
+    assert redact_str(slow_custom, "hi") == MASK
+    assert redact_str(fast_custom, "ok") == "ok"
+    assert redact_str(fast_custom, "Bearer secret-val") == MASK
+    assert redact_str(slow_custom, "Bearer secret-val") == MASK
+}
+
+test "saturating u64 helpers never wrap or trap on overflow" {
+    assert saturating_add_u64(0u64, 0u64) == 0u64
+    assert saturating_add_u64(10u64, 20u64) == 30u64
+    assert saturating_add_u64(std.u64.MAX, 1u64) == std.u64.MAX
+    assert saturating_add_u64(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+    assert saturating_add_u64(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+
+    assert saturating_mul_u64(0u64, std.u64.MAX) == 0u64
+    assert saturating_mul_u64(std.u64.MAX, 0u64) == 0u64
+    assert saturating_mul_u64(12u64, 8u64) == 96u64
+    assert saturating_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX
+    assert saturating_mul_u64(std.u64.MAX / 8u64 + 1u64, 8u64) == std.u64.MAX
+}
+
+test "approx_bytes covers traces, logs, and all metric kinds monotonically" {
+    let p: Policy = Policy.default()?
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000123456789)
+    let tid: ids.TraceId = ids.TraceId.from_hex("0123456789abcdeffedcba9876543210")?
+    let sid: ids.SpanId = ids.SpanId.from_hex("0011223344556677")?
+
+    // Empty batches still account a non-zero base size (>= 64 bytes).
+    let empty_tr: RedactedTraces = p.redact_traces(TraceBatchBuilder.new().build())
+    let empty_lg: RedactedLogs = p.redact_logs(LogBatchBuilder.new().build())
+    let empty_mt: RedactedMetrics = p.redact_metrics(MetricBatchBuilder.new().build())
+    assert empty_tr.approx_bytes() >= 64u64
+    assert empty_lg.approx_bytes() >= 64u64
+    assert empty_mt.approx_bytes() >= 64u64
+
+    // Traces: base < simple span < span with attrs/events/links/status/schema_url.
+    let sp_small: RawSpanBuilder = RawSpanBuilder.new("op")
+    sp_small.set_trace_id(.Some(tid))
+    sp_small.set_span_id(.Some(sid))
+    let ss_small: RawScopeSpansBuilder = RawScopeSpansBuilder.new(RawScope.empty())
+    ss_small.push_span(sp_small.build())
+    let rs_small: RawResourceSpansBuilder = RawResourceSpansBuilder.new(RawResource.empty())
+    rs_small.push_scope_spans(ss_small.build())
+    let tb_small: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb_small.push_resource_spans(rs_small.build())
+    let tr_small: RedactedTraces = p.redact_traces(tb_small.build())
+    let tr_small_bytes: u64 = tr_small.approx_bytes()
+    assert tr_small_bytes > empty_tr.approx_bytes()
+
+    let big_str: str = repeat_str("x", 1024)
+    let sp_attrs: RawMapBuilder = RawMapBuilder.new()
+    sp_attrs.put_str("payload", big_str)
+    let ev_attrs: RawMapBuilder = RawMapBuilder.new()
+    ev_attrs.put_str("detail", repeat_str("e", 256))
+    let ev_b: RawEventBuilder = RawEventBuilder.new("event.big", ts)
+    ev_b.with_attributes(ev_attrs.into_raw())
+    let lk_attrs: RawMapBuilder = RawMapBuilder.new()
+    lk_attrs.put_str("link.note", repeat_str("l", 128))
+    let lk_b: RawLinkBuilder = RawLinkBuilder.new(.Some(tid), .Some(sid))
+    lk_b.set_trace_state("vendor=val")
+    lk_b.with_attributes(lk_attrs.into_raw())
+
+    let sp_big: RawSpanBuilder = RawSpanBuilder.new("op-big")
+    sp_big.set_trace_id(.Some(tid))
+    sp_big.set_span_id(.Some(sid))
+    sp_big.set_trace_state("congo=t61rcWkgMzE")
+    sp_big.set_status(2, repeat_str("s", 64))
+    sp_big.with_attributes(sp_attrs.into_raw())
+    sp_big.push_event(ev_b.build())
+    sp_big.push_link(lk_b.build())
+    let ss_big: RawScopeSpansBuilder = RawScopeSpansBuilder.new(
+        RawScope.new("tracer.name", "2.0.0", RawMap.empty()),
+        "https://opentelemetry.io/schemas/1.24.0",
+    )
+    ss_big.push_span(sp_big.build())
+    let rs_big: RawResourceSpansBuilder = RawResourceSpansBuilder.new(
+        RawResource.empty(),
+        "https://opentelemetry.io/schemas/1.24.0",
+    )
+    rs_big.push_scope_spans(ss_big.build())
+    let tb_big: TraceBatchBuilder = TraceBatchBuilder.new()
+    tb_big.push_resource_spans(rs_big.build())
+    let tr_big: RedactedTraces = p.redact_traces(tb_big.build())
+    let tr_big_bytes: u64 = tr_big.approx_bytes()
+    assert tr_big_bytes > tr_small_bytes + 1400u64
+
+    // Logs: nested map, array, and raw bytes bodies grow approx_bytes proportionally.
+    let lr_small: RawLogRecordBuilder = RawLogRecordBuilder.new()
+    lr_small.set_body(RawValue.str_val("hi"))
+    let sl_small: RawScopeLogsBuilder = RawScopeLogsBuilder.new(RawScope.empty())
+    sl_small.push_log_record(lr_small.build())
+    let rl_small: RawResourceLogsBuilder = RawResourceLogsBuilder.new(RawResource.empty())
+    rl_small.push_scope_logs(sl_small.build())
+    let lb_small: LogBatchBuilder = LogBatchBuilder.new()
+    lb_small.push_resource_logs(rl_small.build())
+    let lg_small_bytes: u64 = p.redact_logs(lb_small.build()).approx_bytes()
+    assert lg_small_bytes > empty_lg.approx_bytes()
+
+    let nested_map: RawMapBuilder = RawMapBuilder.new()
+    nested_map.put_bytes("blob", std.bytes.of_str(repeat_str("b", 512)))
+    let arr_items: Vec<RawValue> = [
+        RawValue.str_val(repeat_str("a", 256)),
+        RawValue.int_val(42),
+        RawValue.bool_val(true),
+        RawValue.double_val(3.5),
+    ]
+    nested_map.put("items", RawValue.array(move arr_items))
+    let lr_big: RawLogRecordBuilder = RawLogRecordBuilder.new()
+    lr_big.set_severity(17, "ERROR")
+    lr_big.set_event_name("log.big")
+    lr_big.set_body(RawValue.map(nested_map.into_raw()))
+    let sl_big: RawScopeLogsBuilder = RawScopeLogsBuilder.new(RawScope.empty(), "https://schema.test/l")
+    sl_big.push_log_record(lr_big.build())
+    let rl_big: RawResourceLogsBuilder = RawResourceLogsBuilder.new(RawResource.empty(), "https://schema.test/r")
+    rl_big.push_scope_logs(sl_big.build())
+    let lb_big: LogBatchBuilder = LogBatchBuilder.new()
+    lb_big.push_resource_logs(rl_big.build())
+    let lg_big_bytes: u64 = p.redact_logs(lb_big.build()).approx_bytes()
+    assert lg_big_bytes > lg_small_bytes + 750u64
+
+    // Metrics: Gauge, Sum, Histogram (buckets/bounds), ExpHistogram (pos/neg buckets), Summary, exemplars.
+    let ex_attrs: RawMapBuilder = RawMapBuilder.new()
+    ex_attrs.put_str("trace.tag", repeat_str("t", 128))
+    let g_ex: RawExemplarBuilder = RawExemplarBuilder.new(ts, NumberValue.Double(1.0))
+    g_ex.with_filtered_attributes(ex_attrs.into_raw())
+    let g_dp: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Double(2.0))
+    g_dp.push_exemplar(g_ex.build())
+    let g_meta: RawMapBuilder = RawMapBuilder.new()
+    g_meta.put_str("meta.key", repeat_str("m", 64))
+    let gm: RawMetricBuilder = RawMetricBuilder.new("m.gauge", "gauge desc", "ms")
+    gm.with_metadata(g_meta.into_raw())
+
+    let s_dp: RawNumberPointBuilder = RawNumberPointBuilder.new(ts, NumberValue.Int(10))
+    let sm_b: RawMetricBuilder = RawMetricBuilder.new("m.sum", "sum desc", "1")
+
+    let h_dp_empty: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ts, 1)
+    let h_dp_full: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ts, 50)
+    let h_counts: Vec<u64> = Vec.filled<u64>(64, 1u64)
+    let h_bounds: Vec<f64> = Vec.filled<f64>(63, 1.0)
+    h_dp_full.set_buckets(move h_counts, move h_bounds)
+
+    let eh_dp: RawExpHistogramPointBuilder = RawExpHistogramPointBuilder.new(ts, 20, 3)
+    eh_dp.set_positive(0, Vec.filled<u64>(32, 2u64))
+    eh_dp.set_negative(0, Vec.filled<u64>(16, 1u64))
+
+    let sum_dp: RawSummaryPointBuilder = RawSummaryPointBuilder.new(ts, 10, 55.0)
+    for _i in 0..8 {
+        sum_dp.push_quantile(QuantileValue.new(0.95, 5.0))
+    }
+
+    let sm_empty_hist: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(RawScope.empty())
+    sm_empty_hist.push_metric(RawMetricBuilder.new("m.hist").build_histogram([h_dp_empty.build()], 2))
+    let rm_empty_hist: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(RawResource.empty())
+    rm_empty_hist.push_scope_metrics(sm_empty_hist.build())
+    let mb_empty_hist: MetricBatchBuilder = MetricBatchBuilder.new()
+    mb_empty_hist.push_resource_metrics(rm_empty_hist.build())
+    let hist_empty_bytes: u64 = p.redact_metrics(mb_empty_hist.build()).approx_bytes()
+
+    let sm_all: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(RawScope.empty())
+    sm_all.push_metric(RawMetricBuilder.new("m.hist").build_histogram([h_dp_full.build()], 2))
+    let rm_hist_full: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(RawResource.empty())
+    rm_hist_full.push_scope_metrics(sm_all.build())
+    let mb_hist_full: MetricBatchBuilder = MetricBatchBuilder.new()
+    mb_hist_full.push_resource_metrics(rm_hist_full.build())
+    let hist_full_bytes: u64 = p.redact_metrics(mb_hist_full.build()).approx_bytes()
+    // 64 * 8 + 63 * 8 = 1016 bytes added for buckets and explicit bounds.
+    assert hist_full_bytes == hist_empty_bytes + 1016u64
+
+    let sm_mix: RawScopeMetricsBuilder = RawScopeMetricsBuilder.new(RawScope.empty())
+    sm_mix.push_metric(gm.build_gauge([g_dp.build()]))
+    sm_mix.push_metric(sm_b.build_sum([s_dp.build()], 2, true))
+    sm_mix.push_metric(RawMetricBuilder.new("m.exphist").build_exponential_histogram([eh_dp.build()], 2))
+    sm_mix.push_metric(RawMetricBuilder.new("m.summary").build_summary([sum_dp.build()]))
+    let rm_mix: RawResourceMetricsBuilder = RawResourceMetricsBuilder.new(RawResource.empty())
+    rm_mix.push_scope_metrics(sm_mix.build())
+    let mb_mix: MetricBatchBuilder = MetricBatchBuilder.new()
+    mb_mix.push_resource_metrics(rm_mix.build())
+    let mix_bytes: u64 = p.redact_metrics(mb_mix.build()).approx_bytes()
+    assert mix_bytes > empty_mt.approx_bytes() + 512u64
+}
+
+test "IngestBudget validates bounds and enforces builder item, node, depth, and bucket caps" {
+    let def: IngestBudget = IngestBudget.default()
+    assert def.max_items() == DEFAULT_MAX_ITEMS
+    assert def.max_nodes() == DEFAULT_MAX_NODES
+    assert def.max_depth() == MAX_VALUE_DEPTH
+    assert def.max_buckets() == DEFAULT_MAX_BUCKETS
+    assert def.max_tokens_per_owner() == DEFAULT_MAX_TOKENS_PER_OWNER
+
+    assert (try IngestBudget.new(0, 10, 4, 10, 10)) == .Err(.ZeroMaxItems)
+    assert (try IngestBudget.new(10, 0, 4, 10, 10)) == .Err(.ZeroMaxNodes)
+    assert (try IngestBudget.new(10, 10, 0, 10, 10)) == .Err(.ZeroMaxDepth)
+    assert (try IngestBudget.new(10, 10, MAX_VALUE_DEPTH + 1, 10, 10)) == .Err(.DepthExceedsHardLimit { max: MAX_VALUE_DEPTH })
+    assert (try IngestBudget.new(10, 10, 4, 0, 10)) == .Err(.ZeroMaxBuckets)
+    assert (try IngestBudget.new(10, 10, 4, DEFAULT_MAX_BUCKETS + 1, 10)) == .Err(.BucketsExceedHardLimit { max: DEFAULT_MAX_BUCKETS })
+    assert (try IngestBudget.new(10, 10, 4, 10, 0)) == .Err(.ZeroMaxTokensPerOwner)
+
+    let tight: IngestBudget = IngestBudget.new(2, 50, 4, 3, 16)?
+
+    // Item cap enforced by TraceBatchBuilder.try_push_resource_spans.
+    let ss: RawScopeSpansBuilder = RawScopeSpansBuilder.new(RawScope.empty())
+    ss.push_span(RawSpanBuilder.new("s1").build())
+    ss.push_span(RawSpanBuilder.new("s2").build())
+    ss.push_span(RawSpanBuilder.new("s3").build())
+    let rs: RawResourceSpansBuilder = RawResourceSpansBuilder.new(RawResource.empty())
+    rs.push_scope_spans(ss.build())
+    let tb: TraceBatchBuilder = TraceBatchBuilder.with_budget(tight)
+    assert (try tb.try_push_resource_spans(rs.build())) == .Err(.MaxItemsExceeded { limit: 2 })
+
+    // Bucket cap enforced by RawHistogramPointBuilder.try_set_buckets and RawExpHistogramPointBuilder.
+    let tr: BudgetTracker = BudgetTracker.new(tight)
+    let hp: RawHistogramPointBuilder = RawHistogramPointBuilder.new(ids.TimestampNs.zero(), 1)
+    assert (try hp.try_set_buckets(mut tr, [1u64, 2u64, 3u64, 4u64], [])) == .Err(.MaxBucketsExceeded { limit: 3 })
+    let ehp: RawExpHistogramPointBuilder = RawExpHistogramPointBuilder.new(ids.TimestampNs.zero(), 1, 0)
+    assert (try ehp.try_set_positive(mut tr, 0, [1u64, 2u64, 3u64, 4u64])) == .Err(.MaxBucketsExceeded { limit: 3 })
+
+    // Depth > MAX_VALUE_DEPTH in redact_value and approx_bytes terminates cleanly without stack overflow.
+    let deep: RawValue = RawValue.str_val("Bearer secret_token_value")
+    for _ in 0..40 {
+        let items: Vec<RawValue> = [move deep]
+        deep = RawValue.array(move items)
+    }
+    let p: Policy = Policy.default()?
+    let red: RedactedValue = p.redact_value(RawValue.into_unredacted(move deep))
+    assert red.approx_bytes() > 0u64
+}

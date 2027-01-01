@@ -181,8 +181,7 @@ pub fn bench_store_write_logs_64(
 
     for w in 0u64..warmup {
         let raw = make_bench_logs(64u64, w)
-        let red = policy.redact_logs(move raw)
-        let _ = s.ingest_logs(red)?
+        let _ = s.ingest_unredacted_logs(policy, move raw)?
     }
 
     let a0 = std.perf.heap_allocs()
@@ -199,11 +198,9 @@ pub fn bench_store_write_logs_64(
 
     for i in 0u64..iters {
         let raw = make_bench_logs(64u64, warmup + i)
-        let tr = std.perf.now_ns()
-        let red = policy.redact_logs(move raw)
-        redact_ns += std.perf.now_ns() - tr
-        let rep = s.ingest_logs(red)?
+        let rep = s.ingest_unredacted_logs(policy, move raw)?
         acc += rep.accepted
+        redact_ns += rep.timings.redact_ns
         variant_encode_ns += rep.timings.variant_encode_ns
         signal_write_ns += rep.timings.signal_write_ns
         search_plan_ns += rep.timings.search_plan_ns
@@ -238,8 +235,7 @@ pub fn bench_store_write_spans_64(
 
     for w in 0u64..warmup {
         let raw = make_bench_spans(64u64, w)
-        let red = policy.redact_traces(move raw)
-        let _ = s.ingest_traces(red)?
+        let _ = s.ingest_unredacted_traces(policy, move raw)?
     }
 
     let a0 = std.perf.heap_allocs()
@@ -256,11 +252,9 @@ pub fn bench_store_write_spans_64(
 
     for i in 0u64..iters {
         let raw = make_bench_spans(64u64, warmup + i)
-        let tr = std.perf.now_ns()
-        let red = policy.redact_traces(move raw)
-        redact_ns += std.perf.now_ns() - tr
-        let rep = s.ingest_traces(red)?
+        let rep = s.ingest_unredacted_traces(policy, move raw)?
         acc += rep.accepted
+        redact_ns += rep.timings.redact_ns
         variant_encode_ns += rep.timings.variant_encode_ns
         signal_write_ns += rep.timings.signal_write_ns
         search_plan_ns += rep.timings.search_plan_ns
@@ -295,8 +289,7 @@ pub fn bench_store_write_metrics_64(
 
     for w in 0u64..warmup {
         let raw = make_bench_metrics(64u64, w)
-        let red = policy.redact_metrics(move raw)
-        let _ = s.ingest_metrics(red)?
+        let _ = s.ingest_unredacted_metrics(policy, move raw)?
     }
 
     let a0 = std.perf.heap_allocs()
@@ -313,11 +306,9 @@ pub fn bench_store_write_metrics_64(
 
     for i in 0u64..iters {
         let raw = make_bench_metrics(64u64, warmup + i)
-        let tr = std.perf.now_ns()
-        let red = policy.redact_metrics(move raw)
-        redact_ns += std.perf.now_ns() - tr
-        let rep = s.ingest_metrics(red)?
+        let rep = s.ingest_unredacted_metrics(policy, move raw)?
         acc += rep.accepted
+        redact_ns += rep.timings.redact_ns
         variant_encode_ns += rep.timings.variant_encode_ns
         signal_write_ns += rep.timings.signal_write_ns
         search_plan_ns += rep.timings.search_plan_ns
