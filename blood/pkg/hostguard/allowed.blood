@@ -1,0 +1,263 @@
+namespace hostguard
+
+// ============================================================================
+// Sealed `AllowedHosts` Set, Parser, and Zero-Alloc Matcher
+// ============================================================================
+
+/// Validated, immutable set of additional hostnames, leading-dot domain suffixes,
+/// and non-unspecified IP literals allowed in incoming `Host` and `Origin` headers.
+/// Private fields prevent external callers from forging unvalidated entries.
+pub struct AllowedHosts {
+    priv exact_hosts: Set<str>
+    priv exact_ipv4: Set<Ipv4>
+    priv exact_ipv6: Set<Ipv6>
+    priv suffixes: Set<str>
+    priv patterns: Vec<str>
+}
+
+impl std.Default for AllowedHosts {
+    fn default() -> AllowedHosts {
+        AllowedHosts.empty()
+    }
+}
+
+pub fn AllowedHosts.empty() -> AllowedHosts {
+    AllowedHosts {
+        exact_hosts: Set.new<str>()
+        exact_ipv4: Set.new<Ipv4>()
+        exact_ipv6: Set.new<Ipv6>()
+        suffixes: Set.new<str>()
+        patterns: []
+    }
+}
+
+pub fn AllowedHosts.is_empty(a: AllowedHosts) -> bool {
+    a.exact_hosts.is_empty()
+        && a.exact_ipv4.is_empty()
+        && a.exact_ipv6.is_empty()
+        && a.suffixes.is_empty()
+}
+
+/// Returns a fresh defensive copy of the canonical configured patterns.
+pub fn AllowedHosts.patterns(a: AllowedHosts) -> Vec<str> {
+    [p.clone() for p in a.patterns]
+}
+
+/// Returns a deep copy of this `AllowedHosts` set for reuse across matchers.
+pub fn AllowedHosts.duplicate(a: AllowedHosts) -> AllowedHosts {
+    let exact_hosts = Set.with_capacity<str>(a.exact_hosts.len())
+    for h in a.exact_hosts.items_view() {
+        let _ = exact_hosts.insert(h.clone())
+    }
+    let exact_ipv4 = Set.with_capacity<Ipv4>(a.exact_ipv4.len())
+    for ip in a.exact_ipv4.items_view() {
+        let _ = exact_ipv4.insert(ip)
+    }
+    let exact_ipv6 = Set.with_capacity<Ipv6>(a.exact_ipv6.len())
+    for ip in a.exact_ipv6.items_view() {
+        let _ = exact_ipv6.insert(ip)
+    }
+    let suffixes = Set.with_capacity<str>(a.suffixes.len())
+    for s in a.suffixes.items_view() {
+        let _ = suffixes.insert(s.clone())
+    }
+    let patterns = [p.clone() for p in a.patterns]
+    AllowedHosts { exact_hosts, exact_ipv4, exact_ipv6, suffixes, patterns }
+}
+
+priv fn matches_hostname_in_allowed(a: AllowedHosts, raw: [u8]) -> bool {
+    if raw.len == 0u64 || raw.len > MAX_HOSTNAME_LEN { return false }
+    let buf: [u8; 253] = [0u8; 253]
+    for i in 0u64..raw.len {
+        buf[i] = ascii_lower_byte(raw[i])
+    }
+    let lower = buf[0u64..raw.len]
+    if a.exact_hosts.contains_bytes(lower) { return true }
+    if a.suffixes.is_empty() || !is_valid_hostname_bytes_ci(lower) { return false }
+    if a.suffixes.contains_bytes(lower) { return true }
+    for i in 0u64..lower.len {
+        if lower[i] == '.' && i + 1u64 < lower.len {
+            if a.suffixes.contains_bytes(lower[(i + 1u64)..lower.len]) { return true }
+        }
+    }
+    false
+}
+
+priv fn matches_parsed_in_allowed(a: AllowedHosts, host: ParsedHostView) -> bool {
+    if a.is_empty() { return false }
+    match host {
+        .Ipv4 { addr } => !addr.is_unspecified() && a.exact_ipv4.contains(addr)
+        .Ipv6 { addr } => !addr.is_unspecified() && a.exact_ipv6.contains(addr)
+        .Hostname { raw } => matches_hostname_in_allowed(a, raw)
+    }
+}
+
+/// Reports whether a bare host (without brackets or port) matches any configured
+/// exact entry or leading-dot domain suffix, with zero heap allocations.
+pub fn AllowedHosts.matches_host(a: AllowedHosts, bare_host: str) -> bool {
+    let b: [u8] = bare_host
+    if b.len == 0u64 || a.is_empty() || !is_visible_ascii_bytes(b) { return false }
+    if contains_byte(b, ':') {
+        let .Some(ip) = Ipv6.parse_canonical_bytes(b) else { return false }
+        return !ip.is_unspecified() && a.exact_ipv6.contains(ip)
+    }
+    if Ipv4.parse_bytes(b) is .Some(ip) {
+        return !ip.is_unspecified() && a.exact_ipv4.contains(ip)
+    }
+    matches_hostname_in_allowed(a, b)
+}
+
+priv enum ParsedEntry {
+    ExactHost { host: str }
+    ExactIpv4 { addr: Ipv4 }
+    ExactIpv6 { addr: Ipv6 }
+    Suffix { domain: str }
+}
+
+priv fn owned_entry_str(entry_bytes: [u8]) -> str fails { AllowedHostError } {
+    std.bytes.to_str(entry_bytes) catch { _ => fail .WhitespaceOrControl { entry: "" } }
+}
+
+priv fn parse_allowed_host_entry(entry_bytes: [u8]) -> ParsedEntry fails { AllowedHostError } {
+    if !is_visible_ascii_bytes(entry_bytes) {
+        fail .WhitespaceOrControl { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_scheme_sep(entry_bytes) {
+        fail .SchemeNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_byte(entry_bytes, '*') {
+        fail .WildcardNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+    if contains_any_entry_forbidden(entry_bytes) {
+        fail .ForbiddenCharacters { entry: owned_entry_str(entry_bytes)? }
+    }
+
+    if contains_byte(entry_bytes, '[') || contains_byte(entry_bytes, ']') {
+        if contains_close_bracket_colon(entry_bytes) {
+            fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
+        }
+        if entry_bytes[0] != '[' || entry_bytes[entry_bytes.len - 1u64] != ']' {
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        let raw_ip = entry_bytes[1u64..(entry_bytes.len - 1u64)]
+        if contains_byte(raw_ip, '[') || contains_byte(raw_ip, ']') {
+            fail .MalformedBracketedIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        let .Some(ip) = Ipv6.parse_canonical_bytes(raw_ip) else {
+            fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
+        }
+        if ip.is_unspecified() {
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .ExactIpv6 { addr: ip }
+    }
+
+    if contains_byte(entry_bytes, ':') {
+        if Ipv6.parse_bytes_raw(entry_bytes) is .Some(ip) {
+            if ip.is_4_in_6() {
+                fail .InvalidIpv6 { entry: owned_entry_str(entry_bytes)? }
+            }
+            if ip.is_unspecified() {
+                fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+            }
+            return .ExactIpv6 { addr: ip }
+        }
+        fail .PortNotAllowed { entry: owned_entry_str(entry_bytes)? }
+    }
+
+    if entry_bytes[0] == '.' {
+        let domain_bytes = entry_bytes[1u64..entry_bytes.len]
+        if domain_bytes.len == 0u64 {
+            fail .EmptySuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        if domain_bytes[0] == '.'
+            || domain_bytes[domain_bytes.len - 1u64] == '.'
+            || contains_double_dot(domain_bytes)
+        {
+            fail .MalformedSuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        if !is_valid_hostname_bytes_ci(domain_bytes) {
+            fail .InvalidSuffix { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .Suffix { domain: lowercase_ascii_owned(domain_bytes) }
+    }
+
+    if entry_bytes[entry_bytes.len - 1u64] == '.' || contains_double_dot(entry_bytes) {
+        fail .MalformedDots { entry: owned_entry_str(entry_bytes)? }
+    }
+    if Ipv4.parse_bytes(entry_bytes) is .Some(ip) {
+        if ip.is_unspecified() {
+            fail .UnspecifiedAddress { entry: owned_entry_str(entry_bytes)? }
+        }
+        return .ExactIpv4 { addr: ip }
+    }
+    if !is_valid_hostname_bytes_ci(entry_bytes) {
+        fail .InvalidHost { entry: owned_entry_str(entry_bytes)? }
+    }
+    .ExactHost { host: lowercase_ascii_owned(entry_bytes) }
+}
+
+/// Splits, validates, normalizes, and deduplicates repeatable and comma-separated
+/// `--allowed-host` entries.
+pub fn parse_allowed_hosts(raw: [str]) -> AllowedHosts fails { AllowedHostError } {
+    if raw.len == 0u64 { return AllowedHosts.empty() }
+
+    let exact_hosts = Set.new<str>()
+    let exact_ipv4 = Set.new<Ipv4>()
+    let exact_ipv6 = Set.new<Ipv6>()
+    let suffixes = Set.new<str>()
+    let patterns: Vec<str> = []
+
+    for idx in 0u64..raw.len {
+        let item = raw[idx]
+        let item_bytes: [u8] = item
+        if has_forbidden_control_or_non_ascii_bytes(item_bytes) {
+            fail .ForbiddenControlOrNonAscii { raw: item.clone() }
+        }
+
+        let part_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= item_bytes.len {
+            if i == item_bytes.len || item_bytes[i] == ',' {
+                let entry = trim_space_tab_bytes(item_bytes[part_start..i])
+                if entry.len == 0u64 {
+                    fail .EmptyEntry { raw: item.clone() }
+                }
+                match parse_allowed_host_entry(entry)? {
+                    .ExactHost { host } => {
+                        if !exact_hosts.contains(host) {
+                            patterns.push(host.clone())
+                            let _ = exact_hosts.insert(move host)
+                        }
+                    }
+                    .ExactIpv4 { addr } => {
+                        if !exact_ipv4.contains(addr) {
+                            patterns.push(addr.to_canonical_str())
+                            let _ = exact_ipv4.insert(addr)
+                        }
+                    }
+                    .ExactIpv6 { addr } => {
+                        if !exact_ipv6.contains(addr) {
+                            patterns.push(addr.to_canonical_str())
+                            let _ = exact_ipv6.insert(addr)
+                        }
+                    }
+                    .Suffix { domain } => {
+                        if !suffixes.contains(domain) {
+                            patterns.push(".${domain}")
+                            let _ = suffixes.insert(move domain)
+                        }
+                    }
+                }
+                part_start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    AllowedHosts { exact_hosts, exact_ipv4, exact_ipv6, suffixes, patterns }
+}
+
+pub fn AllowedHosts.parse(raw: [str]) -> AllowedHosts fails { AllowedHostError } {
+    parse_allowed_hosts(raw)?
+}

@@ -1,0 +1,261 @@
+namespace otel_blood_ingest
+
+// ============================================================================
+// CLI Options, Argument Parsing, Validation, and Startup Asset Loaders
+// ============================================================================
+
+priv const DEFAULT_LISTEN: str = "127.0.0.1:4318"
+priv const DEFAULT_DDL_DIR: str = "../desktopexporter/internal/store/queries/ddl"
+priv const FALLBACK_DDL_DIR: str = "desktopexporter/internal/store/queries/ddl"
+priv const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432u64
+priv const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+priv const DEFAULT_WORKERS: u64 = 16u64
+
+@derive(Eq, Show)
+priv struct CliError {
+    message: str
+}
+
+priv struct CliOptions {
+    db_path: str
+    sessions_dir: str
+    policy_path: Option<str>
+    listen: str
+    grpc_listen: Option<str>
+    ddl_dir: Option<str>
+    assets_dir: Option<str>
+    allowed_hosts: hostguard.AllowedHosts
+    max_body_bytes: u64
+    max_queued_items: u64
+    max_batch_items: u64
+    max_queued_bytes: u64
+    max_batch_bytes: u64
+    admit_timeout_ms: u64
+    workers: u64
+    profile: bool
+    db_max_size: u64
+    self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint>
+    help: bool
+}
+
+priv fn cli_err(msg: str) -> CliError {
+    CliError { message: msg.clone() }
+}
+
+priv fn usage_text() -> str {
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--allowed-host <pattern>] [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
+}
+
+priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
+    let bytes: [u8] = s
+    if bytes.len == 0 { fail cli_err("invalid integer for ${flag}") }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c < '0' || c > '9' { fail cli_err("invalid integer for ${flag}: ${s}") }
+    }
+    let at: u64 = 0
+    let val = std.bytes.parse_u64(bytes, 10u8, mut at) catch {
+        _ => fail cli_err("invalid integer for ${flag}: ${s}")
+    }
+    if at != bytes.len { fail cli_err("invalid integer for ${flag}: ${s}") }
+    val
+}
+
+priv fn parse_listen_addr_for(raw: str, flag: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    let bytes: [u8] = raw
+    let colon: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == ':' { colon = .Some(i) }
+    }
+    let .Some(idx) = colon else {
+        fail cli_err("invalid ${flag} address (expected host:port): ${raw}")
+    }
+    let host_bytes: [u8] = bytes[0..idx]
+    let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
+    let port_str = std.bytes.to_str(port_bytes) catch {
+        _ => fail cli_err("invalid port in ${flag}: ${raw}")
+    }
+    let port_u64 = parse_u64_strict(port_str, flag)?
+    if port_u64 > 65_535u64 { fail cli_err("port out of range in ${flag}: ${raw}") }
+    let port = port_u64.to_u16()
+
+    if host_bytes.len == 0 {
+        let ip = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+        return ("0.0.0.0", std.sys.SocketAddr.v4(ip, port))
+    }
+    if std.bytes.eq_ignore_ascii_case(host_bytes, 0, host_bytes.len, "localhost") {
+        let ip = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+        return ("127.0.0.1", std.sys.SocketAddr.v4(ip, port))
+    }
+    let host_str = std.bytes.to_str(host_bytes) catch {
+        _ => fail cli_err("invalid host in ${flag}: ${raw}")
+    }
+    let ip = std.sys.Ipv4Addr.parse(host_str) catch {
+        _ => fail cli_err("invalid IPv4 host in ${flag}: ${raw}")
+    }
+    (ip.text(), std.sys.SocketAddr.v4(ip, port))
+}
+
+priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    parse_listen_addr_for(raw, "--listen")?
+}
+
+priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    if i + 1 >= args.len { fail cli_err("missing value for ${flag}") }
+    i += 1
+    args[i].clone()
+}
+
+priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let policy_path: Option<str> = .None
+    let listen: str = DEFAULT_LISTEN
+    let grpc_listen: Option<str> = .None
+    let ddl_dir: Option<str> = .None
+    let assets_dir: Option<str> = .None
+    let raw_allowed_hosts: Vec<str> = []
+    let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
+    let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
+    let max_queued_bytes: u64 = coalescer.DEFAULT_MAX_QUEUED_BYTES
+    let max_batch_bytes: u64 = coalescer.DEFAULT_MAX_BATCH_BYTES
+    let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
+    let workers: u64 = DEFAULT_WORKERS
+    let profile: bool = false
+    let db_max_size: u64 = 0u64
+    let self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint> = .None
+    let help: bool = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--db" {
+            db_path = next_flag_value(args, mut i, "--db")?
+        } else if arg == "--sessions-dir" {
+            sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+        } else if arg == "--policy" {
+            policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
+        } else if arg == "--listen" {
+            listen = next_flag_value(args, mut i, "--listen")?
+        } else if arg == "--grpc-listen" {
+            grpc_listen = .Some(next_flag_value(args, mut i, "--grpc-listen")?)
+        } else if arg == "--ddl-dir" {
+            ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+        } else if arg == "--assets-dir" {
+            assets_dir = .Some(next_flag_value(args, mut i, "--assets-dir")?)
+        } else if arg == "--allowed-host" {
+            raw_allowed_hosts.push(next_flag_value(args, mut i, "--allowed-host")?)
+        } else if arg.starts_with("--allowed-host=") {
+            let bs: [u8] = arg
+            let val_str = std.bytes.to_str(bs[15u64..bs.len]) catch {
+                _ => fail cli_err("invalid UTF-8 in --allowed-host")
+            }
+            raw_allowed_hosts.push(move val_str)
+        } else if arg == "--self-telemetry-endpoint" {
+            let v = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
+            self_telemetry_endpoint = self_telemetry.parse_optional_endpoint(v) catch {
+                e => fail cli_err("invalid --self-telemetry-endpoint '${v}': ${e}")
+            }
+        } else if arg == "--db-max-size" {
+            db_max_size = parse_u64_strict(next_flag_value(args, mut i, "--db-max-size")?, "--db-max-size")?
+        } else if arg == "--max-body-bytes" {
+            max_body_bytes = parse_u64_strict(next_flag_value(args, mut i, "--max-body-bytes")?, "--max-body-bytes")?
+            if max_body_bytes == 0 { fail cli_err("--max-body-bytes must be greater than zero") }
+        } else if arg == "--max-queued-items" {
+            max_queued_items = parse_u64_strict(next_flag_value(args, mut i, "--max-queued-items")?, "--max-queued-items")?
+        } else if arg == "--max-batch-items" {
+            max_batch_items = parse_u64_strict(next_flag_value(args, mut i, "--max-batch-items")?, "--max-batch-items")?
+        } else if arg == "--max-queued-bytes" {
+            max_queued_bytes = parse_u64_strict(next_flag_value(args, mut i, "--max-queued-bytes")?, "--max-queued-bytes")?
+        } else if arg == "--max-batch-bytes" {
+            max_batch_bytes = parse_u64_strict(next_flag_value(args, mut i, "--max-batch-bytes")?, "--max-batch-bytes")?
+        } else if arg == "--admit-timeout-ms" {
+            admit_timeout_ms = parse_u64_strict(next_flag_value(args, mut i, "--admit-timeout-ms")?, "--admit-timeout-ms")?
+        } else if arg == "--workers" {
+            workers = parse_u64_strict(next_flag_value(args, mut i, "--workers")?, "--workers")?
+            if workers == 0 { fail cli_err("--workers must be greater than zero") }
+        } else if arg == "--profile" {
+            profile = true
+        } else {
+            fail cli_err("unknown argument: ${arg}")
+        }
+        i += 1
+    }
+
+    let allowed_hosts = if help {
+        hostguard.AllowedHosts.empty()
+    } else {
+        let _ = resolve_db_target(db_path, sessions_dir)?
+        hostguard.parse_allowed_hosts(raw_allowed_hosts.view_of()) catch {
+            e => fail cli_err("--allowed-host: ${e.message()}")
+        }
+    }
+
+    CliOptions {
+        db_path: move db_path
+        sessions_dir: move sessions_dir
+        policy_path: move policy_path
+        listen: move listen
+        grpc_listen: move grpc_listen
+        ddl_dir: move ddl_dir
+        assets_dir: move assets_dir
+        allowed_hosts: move allowed_hosts
+        max_body_bytes: max_body_bytes
+        max_queued_items: max_queued_items
+        max_batch_items: max_batch_items
+        max_queued_bytes: max_queued_bytes
+        max_batch_bytes: max_batch_bytes
+        admit_timeout_ms: admit_timeout_ms
+        workers: workers
+        profile: profile
+        db_max_size: db_max_size
+        self_telemetry_endpoint: move self_telemetry_endpoint
+        help: help
+    }
+}
+
+priv fn validate_queue_config(opts: CliOptions) -> coalescer.QueueConfig fails { CliError } {
+    coalescer.QueueConfig.new(
+        opts.max_queued_items, opts.max_batch_items,
+        opts.max_queued_bytes, opts.max_batch_bytes, opts.admit_timeout_ms
+    ) catch {
+        coalescer.ConfigError.ZeroMaxQueued => fail cli_err("--max-queued-items must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatch => fail cli_err("--max-batch-items must be greater than zero")
+        coalescer.ConfigError.MaxBatchExceedsQueue => fail cli_err("--max-batch-items cannot exceed --max-queued-items")
+        coalescer.ConfigError.ZeroMaxQueuedBytes => fail cli_err("--max-queued-bytes must be greater than zero")
+        coalescer.ConfigError.ZeroMaxBatchBytes => fail cli_err("--max-batch-bytes must be greater than zero")
+        coalescer.ConfigError.MaxBatchBytesExceedsQueue => fail cli_err("--max-batch-bytes cannot exceed --max-queued-bytes")
+    }
+}
+
+priv fn resolve_ddl_dir(explicit: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if explicit is .Some(p) {
+        if p.is_empty() { fail cli_err("--ddl-dir cannot be empty") }
+        return p.clone()
+    }
+    let has_default = std.sys.Fs.exists("${DEFAULT_DDL_DIR}/tables/_order") catch { std.sys.IoError { .. } => false }
+    if has_default { return DEFAULT_DDL_DIR }
+    let has_fallback = std.sys.Fs.exists("${FALLBACK_DDL_DIR}/tables/_order") catch { std.sys.IoError { .. } => false }
+    if has_fallback { return FALLBACK_DDL_DIR }
+    DEFAULT_DDL_DIR
+}
+
+priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sys.Fs } fails { CliError } {
+    match policy_path {
+        .None => redaction.Policy.default() catch {
+            e => fail cli_err("failed to load built-in redaction policy: ${e}")
+        }
+        .Some(path) => {
+            let yaml = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, path: err_path } => fail cli_err("failed to read policy file ${err_path}: ${kind}")
+                std.Malformed { at } => fail cli_err("invalid UTF-8 in policy file ${path} at byte ${at}")
+            }
+            redaction.Policy.with_yaml_overlay(yaml) catch {
+                e => fail cli_err("invalid policy overlay ${path}: ${e}")
+            }
+        }
+    }
+}

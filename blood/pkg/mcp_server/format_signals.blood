@@ -1,0 +1,419 @@
+namespace mcp_server
+
+// ============================================================================
+// Structured Outer-Edge Formatters: Discover, Traces, and Logs
+// ============================================================================
+
+pub fn format_discover_json(r: query.DiscoverResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"schemaVersion\":")
+    jw_i64(mut w, r.schema_version)
+    jw_raw(mut w, ",\"counts\":{\"traces\":")
+    jw_u64(mut w, r.counts.traces)
+    jw_raw(mut w, ",\"spans\":")
+    jw_u64(mut w, r.counts.spans)
+    jw_raw(mut w, ",\"logs\":")
+    jw_u64(mut w, r.counts.logs)
+    jw_raw(mut w, ",\"metrics\":")
+    jw_u64(mut w, r.counts.metrics)
+    jw_raw(mut w, ",\"metricSeries\":")
+    jw_u64(mut w, r.counts.metric_series)
+    jw_raw(mut w, ",\"metricPoints\":")
+    jw_u64(mut w, r.counts.metric_points)
+    jw_raw(mut w, ",\"evalRuns\":")
+    jw_u64(mut w, r.counts.eval_runs)
+    jw_raw(mut w, ",\"evalCases\":")
+    jw_u64(mut w, r.counts.eval_cases)
+    jw_raw(mut w, ",\"evalSteps\":")
+    jw_u64(mut w, r.counts.eval_steps)
+    jw_raw(mut w, "},\"timeBounds\":{\"traces\":")
+    time_bound_json(mut w, r.time_bounds.traces)
+    jw_raw(mut w, ",\"logs\":")
+    time_bound_json(mut w, r.time_bounds.logs)
+    jw_raw(mut w, ",\"metrics\":")
+    time_bound_json(mut w, r.time_bounds.metrics)
+    jw_raw(mut w, ",\"evals\":")
+    time_bound_json(mut w, r.time_bounds.evals)
+    jw_raw(mut w, "},\"services\":[")
+    for i in 0u64..r.services.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let s = r.services[i]
+        jw_raw(mut w, "{\"name\":")
+        jw_str(mut w, s.name)
+        jw_raw(mut w, ",\"spans\":")
+        jw_u64(mut w, s.span_count)
+        jw_raw(mut w, ",\"errorSpans\":")
+        jw_u64(mut w, s.error_span_count)
+        jw_raw(mut w, ",\"logs\":")
+        jw_u64(mut w, s.log_count)
+        jw_raw(mut w, ",\"metrics\":")
+        jw_u64(mut w, s.metric_count)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"connections\":[")
+    for i in 0u64..r.connections.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let c = r.connections[i]
+        jw_raw(mut w, "{\"source\":")
+        jw_str(mut w, c.source_service)
+        jw_raw(mut w, ",\"target\":")
+        jw_str(mut w, c.target_service)
+        jw_raw(mut w, ",\"spans\":")
+        jw_u64(mut w, c.span_count)
+        jw_raw(mut w, ",\"errors\":")
+        jw_u64(mut w, c.error_count)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"topAttributeKeys\":[")
+    for i in 0u64..r.top_attribute_keys.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let k = r.top_attribute_keys[i]
+        jw_raw(mut w, "{\"key\":")
+        jw_str(mut w, k.key)
+        jw_raw(mut w, ",\"scope\":")
+        jw_str(mut w, k.scope)
+        jw_raw(mut w, ",\"ownerCount\":")
+        jw_u64(mut w, k.owner_count)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"attributeValues\":[")
+    for i in 0u64..r.attribute_values.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        jw_str(mut w, r.attribute_values[i])
+    }
+    jw_raw(mut w, "],\"topMetrics\":[")
+    for i in 0u64..r.top_metric_names.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let m = r.top_metric_names[i]
+        jw_raw(mut w, "{\"name\":")
+        jw_str(mut w, m.name)
+        jw_raw(mut w, ",\"metricType\":")
+        jw_str(mut w, m.metric_type)
+        jw_raw(mut w, ",\"unit\":")
+        jw_str(mut w, m.unit)
+        jw_raw(mut w, ",\"serviceName\":")
+        jw_str(mut w, m.service_name)
+        jw_raw(mut w, ",\"datapointCount\":")
+        jw_u64(mut w, m.datapoint_count)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"rejections\":{\"totalRejected\":")
+    jw_u64(mut w, r.rejections.total_rejected)
+    jw_raw(mut w, ",\"duplicateSpan\":")
+    jw_u64(mut w, r.rejections.counts.duplicate_span)
+    jw_raw(mut w, ",\"oversizedVariant\":")
+    jw_u64(mut w, r.rejections.counts.oversized_variant)
+    jw_raw(mut w, ",\"unsupportedSummary\":")
+    jw_u64(mut w, r.rejections.counts.unsupported_summary)
+    jw_raw(mut w, ",\"invalidUtf8\":")
+    jw_u64(mut w, r.rejections.counts.invalid_utf8)
+    jw_raw(mut w, ",\"budgetExceeded\":")
+    jw_u64(mut w, r.rejections.counts.budget_exceeded)
+    jw_raw(mut w, ",\"malformedWire\":")
+    jw_u64(mut w, r.rejections.counts.malformed_wire)
+    jw_raw(mut w, "}}")
+    jw_finish(move w)
+}
+
+pub fn format_trace_search_json(r: query.TraceSearchResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"traces\":[")
+    for i in 0u64..r.traces.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let t = r.traces[i]
+        jw_raw(mut w, "{\"traceId\":")
+        jw_str(mut w, t.trace_id.to_hex())
+        jw_raw(mut w, ",\"rootService\":")
+        jw_str(mut w, t.root_service)
+        jw_raw(mut w, ",\"rootSpanName\":")
+        jw_str(mut w, t.root_span_name)
+        jw_raw(mut w, ",\"startTimeNs\":")
+        jw_ts_ns(mut w, t.start_time)
+        jw_raw(mut w, ",\"endTimeNs\":")
+        jw_ts_ns(mut w, t.end_time)
+        jw_raw(mut w, ",\"durationNs\":\"")
+        jw_u64(mut w, t.duration_ns)
+        jw_raw(mut w, "\",\"spanCount\":")
+        jw_u64(mut w, t.span_count)
+        jw_raw(mut w, ",\"errorCount\":")
+        jw_u64(mut w, t.error_count)
+        jw_raw(mut w, ",\"errorServices\":[")
+        for j in 0u64..t.error_services.len() {
+            if j > 0u64 { jw_byte(mut w, ',') }
+            jw_str(mut w, t.error_services[j])
+        }
+        jw_raw(mut w, "]}")
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+pub fn format_trace_detail_json(r: query.TraceDetail) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"traceId\":")
+    jw_str(mut w, r.trace_id.to_hex())
+    jw_raw(mut w, ",\"focusedSpanId\":")
+    match r.focused_span_id {
+        .Some(sid) => jw_str(mut w, sid.to_hex())
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"startTimeNs\":")
+    jw_opt_ts_ns(mut w, r.trace_start)
+    jw_raw(mut w, ",\"endTimeNs\":")
+    jw_opt_ts_ns(mut w, r.trace_end)
+    jw_raw(mut w, ",\"totalSpans\":")
+    jw_u64(mut w, r.total_spans)
+    jw_raw(mut w, ",\"errorCount\":")
+    jw_u64(mut w, r.error_count)
+    jw_raw(mut w, ",\"salvagedCount\":")
+    jw_u64(mut w, r.salvaged_count)
+    jw_raw(mut w, ",\"cycleCutCount\":")
+    jw_u64(mut w, r.cycle_cut_count)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"spans\":[")
+    for i in 0u64..r.spans.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let sp = r.spans[i]
+        jw_raw(mut w, "{\"spanId\":")
+        jw_str(mut w, sp.span_id.to_hex())
+        jw_raw(mut w, ",\"parentLink\":")
+        match sp.parent_link {
+            .Root => jw_raw(mut w, "{\"kind\":\"root\"}")
+            .Attached { parent_ix } => {
+                jw_raw(mut w, "{\"kind\":\"attached\",\"parentIndex\":")
+                jw_u64(mut w, parent_ix.to_u64())
+                if sp.parent_span_id is .Some(psid) {
+                    jw_raw(mut w, ",\"parentSpanId\":")
+                    jw_str(mut w, psid.to_hex())
+                }
+                jw_byte(mut w, '}')
+            }
+            .MissingParent { parent_id } => {
+                jw_raw(mut w, "{\"kind\":\"missing_parent\",\"parentSpanId\":")
+                jw_str(mut w, parent_id.to_hex())
+                jw_byte(mut w, '}')
+            }
+            .CycleCut { parent_id } => {
+                jw_raw(mut w, "{\"kind\":\"cycle_cut\",\"parentSpanId\":")
+                jw_str(mut w, parent_id.to_hex())
+                jw_byte(mut w, '}')
+            }
+        }
+        jw_raw(mut w, ",\"depth\":")
+        jw_u64(mut w, sp.depth.to_u64())
+        jw_raw(mut w, ",\"salvaged\":")
+        jw_bool(mut w, sp.salvaged)
+        jw_raw(mut w, ",\"name\":")
+        jw_str(mut w, sp.name)
+        jw_raw(mut w, ",\"serviceName\":")
+        jw_str(mut w, sp.service_name)
+        jw_raw(mut w, ",\"kind\":")
+        jw_i64(mut w, sp.kind.to_i64())
+        jw_raw(mut w, ",\"startTimeNs\":")
+        jw_ts_ns(mut w, sp.interval.start())
+        jw_raw(mut w, ",\"endTimeNs\":")
+        jw_ts_ns(mut w, sp.interval.end())
+        jw_raw(mut w, ",\"durationNs\":\"")
+        jw_u64(mut w, sp.interval.duration_ns())
+        jw_raw(mut w, "\",\"selfDurationNs\":\"")
+        jw_u64(mut w, sp.self_duration_ns)
+        jw_raw(mut w, "\",\"status\":")
+        jw_str(mut w, status_label(sp.status))
+        let smsg = status_message(sp.status)
+        if !smsg.is_empty() {
+            jw_raw(mut w, ",\"statusMessage\":")
+            jw_str(mut w, smsg)
+        }
+        jw_raw(mut w, ",\"attributes\":")
+        jw_variant_edge(mut w, sp.attributes)
+        jw_raw(mut w, ",\"resourceAttributes\":")
+        jw_variant_edge(mut w, sp.resource_attributes)
+        jw_raw(mut w, ",\"scope\":{\"name\":")
+        jw_str(mut w, sp.scope_name)
+        jw_raw(mut w, ",\"version\":")
+        jw_str(mut w, sp.scope_version)
+        jw_raw(mut w, "},\"events\":[")
+        for ei in 0u64..sp.events.len() {
+            if ei > 0u64 { jw_byte(mut w, ',') }
+            let ev = sp.events[ei]
+            jw_raw(mut w, "{\"name\":")
+            jw_str(mut w, ev.name)
+            jw_raw(mut w, ",\"timestampNs\":")
+            jw_ts_ns(mut w, ev.timestamp)
+            jw_raw(mut w, ",\"attributes\":")
+            jw_variant_edge(mut w, ev.attributes)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, "],\"links\":[")
+        for li in 0u64..sp.links.len() {
+            if li > 0u64 { jw_byte(mut w, ',') }
+            let lk = sp.links[li]
+            jw_raw(mut w, "{\"traceId\":")
+            match lk.linked_trace_id {
+                .Some(tid) => jw_str(mut w, tid.to_hex())
+                .None => jw_raw(mut w, "null")
+            }
+            jw_raw(mut w, ",\"spanId\":")
+            match lk.linked_span_id {
+                .Some(sid) => jw_str(mut w, sid.to_hex())
+                .None => jw_raw(mut w, "null")
+            }
+            jw_raw(mut w, ",\"attributes\":")
+            jw_variant_edge(mut w, lk.attributes)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, "]}")
+    }
+    jw_raw(mut w, "],\"linkedLogs\":[")
+    for i in 0u64..r.linked_logs.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_log_summary_json(mut w, r.linked_logs[i])
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+priv fn write_log_summary_json(mut w: JsonWriter, lg: query.LogSummary) {
+    jw_raw(mut w, "{\"logId\":")
+    jw_str(mut w, lg.log_id.to_uuid())
+    jw_raw(mut w, ",\"timestampNs\":")
+    jw_ts_ns(mut w, lg.timestamp)
+    jw_raw(mut w, ",\"observedTimestampNs\":")
+    jw_ts_ns(mut w, lg.observed_timestamp)
+    jw_raw(mut w, ",\"severity\":")
+    jw_str(mut w, severity_label(lg.severity))
+    jw_raw(mut w, ",\"severityNumber\":")
+    jw_u64(mut w, lg.severity.number().to_u64())
+    jw_raw(mut w, ",\"severityText\":")
+    jw_str(mut w, lg.severity_text)
+    jw_raw(mut w, ",\"serviceName\":")
+    jw_str(mut w, lg.service_name)
+    jw_raw(mut w, ",\"eventName\":")
+    jw_str(mut w, lg.event_name)
+    jw_raw(mut w, ",\"traceId\":")
+    match lg.span_link {
+        .Some(sl) => jw_str(mut w, sl.trace_id.to_hex())
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"spanId\":")
+    match lg.span_link {
+        .Some(sl) => match sl.span_id {
+            .Some(sid) => jw_str(mut w, sid.to_hex())
+            .None => jw_raw(mut w, "null")
+        }
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"body\":")
+    jw_variant_edge(mut w, lg.body)
+    jw_raw(mut w, ",\"bodyText\":")
+    jw_str(mut w, lg.body.to_text_edge())
+    jw_raw(mut w, ",\"attributes\":")
+    jw_variant_edge(mut w, lg.attributes)
+    jw_byte(mut w, '}')
+}
+
+priv fn format_log_summaries_array_json(logs: [query.LogSummary]) -> str {
+    let w = jw_new()
+    jw_byte(mut w, '[')
+    for i in 0u64..logs.len {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_log_summary_json(mut w, logs[i])
+    }
+    jw_byte(mut w, ']')
+    jw_finish(move w)
+}
+
+pub fn format_log_search_json(r: query.LogSearchResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"totalMatching\":")
+    jw_u64(mut w, r.total_matching)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"severityHistogram\":{\"unspecified\":")
+    jw_u64(mut w, r.severity_histogram.unspecified)
+    jw_raw(mut w, ",\"trace\":")
+    jw_u64(mut w, r.severity_histogram.trace)
+    jw_raw(mut w, ",\"debug\":")
+    jw_u64(mut w, r.severity_histogram.debug)
+    jw_raw(mut w, ",\"info\":")
+    jw_u64(mut w, r.severity_histogram.info)
+    jw_raw(mut w, ",\"warn\":")
+    jw_u64(mut w, r.severity_histogram.warn)
+    jw_raw(mut w, ",\"error\":")
+    jw_u64(mut w, r.severity_histogram.error)
+    jw_raw(mut w, ",\"fatal\":")
+    jw_u64(mut w, r.severity_histogram.fatal)
+    jw_raw(mut w, "},\"logs\":[")
+    for i in 0u64..r.logs.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_log_summary_json(mut w, r.logs[i])
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+pub fn format_log_detail_json(r: query.LogDetail) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"logId\":")
+    jw_str(mut w, r.log_id.to_uuid())
+    jw_raw(mut w, ",\"timestampNs\":")
+    jw_ts_ns(mut w, r.timestamp)
+    jw_raw(mut w, ",\"observedTimestampNs\":")
+    jw_ts_ns(mut w, r.observed_timestamp)
+    jw_raw(mut w, ",\"severity\":")
+    jw_str(mut w, severity_label(r.severity))
+    jw_raw(mut w, ",\"severityNumber\":")
+    jw_u64(mut w, r.severity.number().to_u64())
+    jw_raw(mut w, ",\"severityText\":")
+    jw_str(mut w, r.severity_text)
+    jw_raw(mut w, ",\"serviceName\":")
+    jw_str(mut w, r.service_name)
+    jw_raw(mut w, ",\"eventName\":")
+    jw_str(mut w, r.event_name)
+    jw_raw(mut w, ",\"flags\":")
+    jw_u64(mut w, r.flags.to_u64())
+    jw_raw(mut w, ",\"droppedAttributesCount\":")
+    jw_u64(mut w, r.dropped_attributes_count.to_u64())
+    jw_raw(mut w, ",\"traceId\":")
+    match r.span_link {
+        .Some(sl) => jw_str(mut w, sl.trace_id.to_hex())
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"spanId\":")
+    match r.span_link {
+        .Some(sl) => match sl.span_id {
+            .Some(sid) => jw_str(mut w, sid.to_hex())
+            .None => jw_raw(mut w, "null")
+        }
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"body\":")
+    jw_variant_edge(mut w, r.body)
+    jw_raw(mut w, ",\"bodyText\":")
+    jw_str(mut w, r.body.to_text_edge())
+    jw_raw(mut w, ",\"attributes\":")
+    jw_variant_edge(mut w, r.attributes)
+    jw_raw(mut w, ",\"resourceAttributes\":")
+    jw_variant_edge(mut w, r.resource_attributes)
+    jw_raw(mut w, ",\"scope\":{\"name\":")
+    jw_str(mut w, r.scope_name)
+    jw_raw(mut w, ",\"version\":")
+    jw_str(mut w, r.scope_version)
+    jw_raw(mut w, ",\"attributes\":")
+    jw_variant_edge(mut w, r.scope_attributes)
+    jw_raw(mut w, "}}")
+    jw_finish(move w)
+}

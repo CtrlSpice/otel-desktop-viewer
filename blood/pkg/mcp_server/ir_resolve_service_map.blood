@@ -1,0 +1,219 @@
+namespace mcp_server
+
+// ============================================================================
+// Service Map Block Resolver (deterministic ranking & scoped dependency pruning)
+// ============================================================================
+
+priv fn service_map_node_zero(identity: str, ns: str, name: str) -> ResolvedServiceMapNode {
+    ResolvedServiceMapNode { service_identity: identity.clone(), service_namespace: ns.clone(), service_name: name.clone() }
+}
+
+priv fn service_map_node_from_record(rec: query.ServiceMapNodeRecord) -> ResolvedServiceMapNode {
+    ResolvedServiceMapNode {
+        service_identity: rec.service_identity.clone()
+        service_namespace: rec.service_namespace.clone()
+        service_name: rec.service_name.clone()
+        service_name_kind: rec.service_name_kind.clone()
+        service_namespace_kind: rec.service_namespace_kind.clone()
+        trace_count: rec.trace_count
+        span_count: rec.span_count
+        error_span_count: rec.error_span_count
+        log_count: rec.log_count
+        error_log_count: rec.error_log_count
+        log_severity_counts: rec.log_severity_counts
+        metric_count: rec.metric_count
+        datapoint_count: rec.datapoint_count
+        exemplar_count: rec.exemplar_count
+        last_seen: rec.last_seen
+    }
+}
+
+priv fn service_node_less(a: ResolvedServiceMapNode, b: ResolvedServiceMapNode) -> bool {
+    let err_a = a.error_span_count + a.error_log_count
+    let err_b = b.error_span_count + b.error_log_count
+    if err_a != err_b { return err_a > err_b }
+    let tot_a = a.span_count + a.log_count + a.datapoint_count
+    let tot_b = b.span_count + b.log_count + b.datapoint_count
+    if tot_a != tot_b { return tot_a > tot_b }
+    a.service_name < b.service_name
+}
+
+priv fn service_edge_less(a: ResolvedServiceMapEdge, b: ResolvedServiceMapEdge) -> bool {
+    if a.error_span_count != b.error_span_count { return a.error_span_count > b.error_span_count }
+    if a.span_count != b.span_count { return a.span_count > b.span_count }
+    if a.source.service_name != b.source.service_name { return a.source.service_name < b.source.service_name }
+    if a.source.service_identity != b.source.service_identity { return a.source.service_identity < b.source.service_identity }
+    if a.target.service_name != b.target.service_name { return a.target.service_name < b.target.service_name }
+    a.target.service_identity < b.target.service_identity
+}
+
+priv fn eq_ignore_ascii_case_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    ab.len == bb.len && std.bytes.eq_ignore_ascii_case(ab, 0u64, ab.len, b)
+}
+
+priv fn find_service_node_by_id(nodes: [ResolvedServiceMapNode], sid: str) -> Option<ResolvedServiceMapNode> {
+    for i in 0u64..nodes.len {
+        if nodes[i].service_identity == sid { return .Some(nodes[i].clone()) }
+    }
+    .None
+}
+
+priv fn resolve_service_map_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: ServiceMapRef
+    overlay: Option<ServiceMapOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .ServiceMap(ov.clone())
+        .None => .None
+    }
+    let max_nodes: u64 = match ref_data.max_nodes {
+        .Some(mn) if mn > 0i64 => mn.to_u64()
+        _ => DEFAULT_SERVICE_MAP_NODES.to_u64()
+    }
+    let (eff_start, eff_end) = if ref_data.start_ns.is_none() && ref_data.end_ns.is_none() {
+        default_overview_window_ns(mut ctx, .Home)
+    } else {
+        (ref_data.start_ns, ref_data.end_ns)
+    }
+    let sm = query.Engine.service_map(query.ServiceMapQuery { start_time_ns: eff_start, end_time_ns: eff_end }) catch {
+        e => return resolved_block_with_status(block_id, blk, .Error, move ov_wrapped, e.message, "Service map: error (${e.message})")
+    }
+    observe_resolve_snapshot(mut ctx, sm.epoch, sm.commit_gen)
+
+    let all_nodes = [service_map_node_from_record(rec) for rec in sm.services]
+    if all_nodes.is_empty() {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ov_wrapped,
+            "No services found in the requested time range. Call discover_telemetry to inspect stored time bounds.",
+            "Service map: no services"
+        )
+    }
+    for i in 1u64..all_nodes.len() {
+        let key = all_nodes[i].clone()
+        let j = i
+        while j > 0u64 && service_node_less(key, all_nodes[j - 1u64]) {
+            all_nodes[j] = all_nodes[j - 1u64].clone()
+            j -= 1u64
+        }
+        all_nodes[j] = move key
+    }
+
+    let selected: Vec<ResolvedServiceMapNode> = []
+    let selected_ids: Vec<str> = []
+    let edges: Vec<ResolvedServiceMapEdge> = []
+    let edge_keys: Vec<str> = []
+
+    if !ref_data.service_name.is_empty() {
+        let matches = [
+            n.clone()
+            for n in all_nodes
+            if eq_ignore_ascii_case_str(n.service_name, ref_data.service_name) || n.service_identity == ref_data.service_name
+        ]
+        if matches.is_empty() {
+            return resolved_block_with_status(
+                block_id, blk, .Empty, move ov_wrapped,
+                "Service \"${ref_data.service_name}\" was not found in the requested time range. Call discover_telemetry to list available services.",
+                "Service map (${ref_data.service_name}): not found"
+            )
+        }
+        for i in 0u64..matches.len() {
+            if selected.len() < max_nodes && !vec_contains_str(selected_ids.view_of(), matches[i].service_identity) {
+                selected_ids.push(matches[i].service_identity.clone())
+                selected.push(matches[i].clone())
+            }
+        }
+        for i in 0u64..sm.edges.len() {
+            let c = sm.edges[i]
+            let src_in = vec_contains_str(selected_ids.view_of(), c.source_identity)
+            let dst_in = vec_contains_str(selected_ids.view_of(), c.target_identity)
+            if !src_in && !dst_in { continue }
+            let needed: u64 = (if src_in { 0u64 } else { 1u64 }) + (if dst_in { 0u64 } else { 1u64 })
+            if selected.len() + needed > max_nodes { continue }
+            let src_node = find_service_node_by_id(all_nodes.view_of(), c.source_identity)
+                ?? service_map_node_zero(c.source_identity, "", c.source_identity)
+            let dst_node = find_service_node_by_id(all_nodes.view_of(), c.target_identity)
+                ?? service_map_node_zero(c.target_identity, "", c.target_identity)
+            if !src_in {
+                selected_ids.push(src_node.service_identity.clone())
+                selected.push(src_node.clone())
+            }
+            if !dst_in && !vec_contains_str(selected_ids.view_of(), dst_node.service_identity) {
+                selected_ids.push(dst_node.service_identity.clone())
+                selected.push(dst_node.clone())
+            }
+            let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
+            if !vec_contains_str(edge_keys.view_of(), ekey) {
+                edge_keys.push(move ekey)
+                edges.push(ResolvedServiceMapEdge {
+                    source: move src_node, target: move dst_node,
+                    span_count: c.span_count, trace_count: c.trace_count, error_span_count: c.error_span_count
+                })
+            }
+        }
+    } else {
+        for i in 0u64..all_nodes.len() {
+            if selected.len() >= max_nodes { break }
+            selected_ids.push(all_nodes[i].service_identity.clone())
+            selected.push(all_nodes[i].clone())
+        }
+        for i in 0u64..sm.edges.len() {
+            let c = sm.edges[i]
+            if !vec_contains_str(selected_ids.view_of(), c.source_identity)
+                || !vec_contains_str(selected_ids.view_of(), c.target_identity)
+            {
+                continue
+            }
+            let .Some(src_node) = find_service_node_by_id(all_nodes.view_of(), c.source_identity) else { continue }
+            let .Some(dst_node) = find_service_node_by_id(all_nodes.view_of(), c.target_identity) else { continue }
+            let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
+            if !vec_contains_str(edge_keys.view_of(), ekey) {
+                edge_keys.push(move ekey)
+                edges.push(ResolvedServiceMapEdge {
+                    source: move src_node, target: move dst_node,
+                    span_count: c.span_count, trace_count: c.trace_count, error_span_count: c.error_span_count
+                })
+            }
+        }
+    }
+
+    for i in 1u64..edges.len() {
+        let key = edges[i].clone()
+        let j = i
+        while j > 0u64 && service_edge_less(key, edges[j - 1u64]) {
+            edges[j] = edges[j - 1u64].clone()
+            j -= 1u64
+        }
+        edges[j] = move key
+    }
+
+    let total_services = sm.total_services
+    let truncated = total_services > selected.len()
+    let summary = if truncated {
+        "Service map: showing ${selected.len()} of ${total_services} observed services, ${edges.len()} dependencies"
+    } else {
+        "Service map: ${selected.len()} observed services, ${edges.len()} dependencies"
+    }
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .ServiceMap
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: ""
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .ServiceMap(ResolvedServiceMapData {
+            services: move selected
+            connections: move edges
+            total_services: total_services
+            truncated: truncated
+            scoped_service: ref_data.service_name.clone()
+        })
+    }
+}

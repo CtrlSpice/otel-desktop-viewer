@@ -13,7 +13,6 @@ pub const TOOL_DRAW: str = "draw_telemetry"
 pub const TOOL_INSPECT_SPAN: str = "inspect_span"
 pub const TOOL_INSPECT_EVAL_CASE: str = "inspect_eval_case"
 pub const TOOL_INSPECT_EVAL_STEP: str = "inspect_eval_step"
-pub const TOOL_FETCH_ARROW_FRAME: str = "fetch_arrow_frame"
 
 priv const REL_APP_HTML_PATH: str = "internal/mcpserver/assets/mcp-app.html"
 priv const REL_SQL_GUIDE_PATH: str = "plugins/otel-desktop-viewer/skills/otel/references/sql-guide.md"
@@ -30,7 +29,6 @@ pub fn is_ui_only_tool(name: view str) -> bool {
         || name == TOOL_INSPECT_SPAN
         || name == TOOL_INSPECT_EVAL_CASE
         || name == TOOL_INSPECT_EVAL_STEP
-        || name == TOOL_FETCH_ARROW_FRAME
 }
 
 /// Reports whether `uri` is an MCP Apps UI-only resource hidden from headless clients.

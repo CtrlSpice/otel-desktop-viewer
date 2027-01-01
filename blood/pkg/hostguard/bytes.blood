@@ -1,0 +1,256 @@
+namespace hostguard
+
+// ============================================================================
+// Zero-Allocation Byte-Slice, Unicode Whitespace, and RFC 1123 DNS Helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn is_ascii_alnum_ci(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_visible_ascii_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn has_forbidden_control_or_non_ascii_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if (c < 0x20u8 && c != '\t') || c >= 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn contains_byte(b: [u8], needle: u8) -> bool {
+    for i in 0u64..b.len {
+        if b[i] == needle { return true }
+    }
+    false
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn eq_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// Matches `b` against `"cross-site"` using Go `strings.EqualFold` Unicode
+/// case-folding (`'s'` / `'S'` / `U+017F` `ſ` = `0xc5 0xbf` at `'s'` positions),
+/// with zero heap allocations.
+priv fn eq_fold_cross_site_bytes(b: [u8]) -> bool {
+    let target: [u8] = "cross-site"
+    if b.len < target.len || b.len > target.len + 3u64 { return false }
+    let bi: u64 = 0u64
+    for ti in 0u64..target.len {
+        if bi >= b.len { return false }
+        let tc = target[ti]
+        if tc == 's' && bi + 1u64 < b.len && b[bi] == 0xc5u8 && b[bi + 1u64] == 0xbfu8 {
+            bi += 2u64
+            continue
+        }
+        if ascii_lower_byte(b[bi]) != tc { return false }
+        bi += 1u64
+    }
+    bi == b.len
+}
+
+priv fn has_suffix_ascii_case(b: [u8], suffix: [u8]) -> bool {
+    if b.len < suffix.len { return false }
+    let off = b.len - suffix.len
+    eq_ascii_case_bytes(b[off..b.len], suffix)
+}
+
+priv fn contains_scheme_sep(b: [u8]) -> bool {
+    if b.len < 3u64 { return false }
+    for i in 0u64..(b.len - 2u64) {
+        if b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' { return true }
+    }
+    false
+}
+
+priv fn contains_close_bracket_colon(b: [u8]) -> bool {
+    if b.len < 2u64 { return false }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == ']' && b[i + 1u64] == ':' { return true }
+    }
+    false
+}
+
+priv fn contains_double_dot(b: [u8]) -> bool {
+    if b.len < 2u64 { return false }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == '.' && b[i + 1u64] == '.' { return true }
+    }
+    false
+}
+
+priv fn is_forbidden_uri_byte(c: u8) -> bool {
+    c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '%' || c == ';'
+}
+
+priv fn contains_any_host_port_forbidden(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == ',' || is_forbidden_uri_byte(c) { return true }
+    }
+    false
+}
+
+priv fn contains_any_entry_forbidden(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        if is_forbidden_uri_byte(b[i]) { return true }
+    }
+    false
+}
+
+priv fn trim_space_tab_bytes(b: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == ' ' || b[start] == '\t') { start += 1u64 }
+    while end > start && (b[end - 1u64] == ' ' || b[end - 1u64] == '\t') { end -= 1u64 }
+    b[start..end]
+}
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == 0x0bu8 || c == 0x0cu8 || c == '\r'
+}
+
+priv fn is_utf8_2byte_space(c0: u8, c1: u8) -> bool {
+    c0 == 0xc2u8 && (c1 == 0x85u8 || c1 == 0xa0u8)
+}
+
+priv fn is_utf8_3byte_space(c0: u8, c1: u8, c2: u8) -> bool {
+    if c0 == 0xe1u8 && c1 == 0x9au8 && c2 == 0x80u8 { return true }
+    if c0 == 0xe2u8 && c1 == 0x80u8 {
+        return (c2 >= 0x80u8 && c2 <= 0x8au8) || c2 == 0xa8u8 || c2 == 0xa9u8 || c2 == 0xafu8
+    }
+    if c0 == 0xe2u8 && c1 == 0x81u8 && c2 == 0x9fu8 { return true }
+    c0 == 0xe3u8 && c1 == 0x80u8 && c2 == 0x80u8
+}
+
+priv fn leading_unicode_space_len(b: [u8]) -> u64 {
+    if b.len == 0u64 { return 0u64 }
+    if is_ascii_space(b[0]) { return 1u64 }
+    if b.len >= 2u64 && is_utf8_2byte_space(b[0], b[1]) { return 2u64 }
+    if b.len >= 3u64 && is_utf8_3byte_space(b[0], b[1], b[2]) { return 3u64 }
+    0u64
+}
+
+priv fn trailing_unicode_space_len(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 { return 0u64 }
+    if is_ascii_space(b[n - 1u64]) { return 1u64 }
+    if n >= 2u64 && is_utf8_2byte_space(b[n - 2u64], b[n - 1u64]) { return 2u64 }
+    if n >= 3u64 && is_utf8_3byte_space(b[n - 3u64], b[n - 2u64], b[n - 1u64]) { return 3u64 }
+    0u64
+}
+
+/// Zero-allocation UTF-8 whitespace trimmer matching Go `strings.TrimSpace`.
+priv fn trim_unicode_space_bytes(b: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    loop {
+        let step = leading_unicode_space_len(b[start..end])
+        if step == 0u64 { break }
+        start += step
+    }
+    loop {
+        let step = trailing_unicode_space_len(b[start..end])
+        if step == 0u64 { break }
+        end -= step
+    }
+    b[start..end]
+}
+
+/// Mirrors the WHATWG IPv4 "ends in a number" rule so shorthand or non-canonical
+/// numeric/hex IPv4 literals (`0`, `0.0`, `0x0`, `127.1`, `0177.0.0.1`, `0x7f000001`)
+/// are never accepted as hostnames.
+priv fn is_numeric_or_hex_label(label: [u8]) -> bool {
+    if label.len == 0u64 { return false }
+    let all_digits = for i in 0u64..label.len {
+        let c = label[i]
+        if c < '0' || c > '9' { break false }
+    } else {
+        true
+    }
+    if all_digits { return true }
+    if label.len >= 2u64 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+        for i in 2u64..label.len {
+            let c = label[i]
+            let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !ok { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ends_in_numeric_or_hex_label(host: [u8]) -> bool {
+    let last_start: u64 = 0u64
+    for i in 0u64..host.len {
+        if host[i] == '.' { last_start = i + 1u64 }
+    }
+    is_numeric_or_hex_label(host[last_start..host.len])
+}
+
+priv fn is_valid_dns_label_ci(label: [u8]) -> bool {
+    if label.len == 0u64 || label.len > MAX_DNS_LABEL_LEN { return false }
+    if !is_ascii_alnum_ci(label[0]) || !is_ascii_alnum_ci(label[label.len - 1u64]) { return false }
+    for i in 1u64..(label.len - 1u64) {
+        let c = label[i]
+        if !is_ascii_alnum_ci(c) && c != '-' { return false }
+    }
+    true
+}
+
+priv fn is_valid_hostname_bytes_ci(host: [u8]) -> bool {
+    if host.len == 0u64 || host.len > MAX_HOSTNAME_LEN { return false }
+    if host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) { return false }
+    if ends_in_numeric_or_hex_label(host) { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= host.len {
+        if i == host.len || host[i] == '.' {
+            if !is_valid_dns_label_ci(host[start..i]) { return false }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lowercase_ascii_owned(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.grow(b.len)
+    for i in 0u64..b.len {
+        out.push_byte(ascii_lower_byte(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+/// Reports whether `method` is permitted by the server's CORS policy
+/// (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`), with zero heap allocations.
+pub fn is_cors_allowed_method(method: [u8]) -> bool {
+    bytes_eq(method, "GET")
+        || bytes_eq(method, "POST")
+        || bytes_eq(method, "PUT")
+        || bytes_eq(method, "DELETE")
+        || bytes_eq(method, "OPTIONS")
+}

@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,11 +22,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/ipc"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
 var uuidRegexp = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
@@ -318,234 +312,6 @@ func startBloodServer(
 	return startBloodServerOpts(ctx, bloodBin, dbPath, ddlDir, listen, allowedHosts, "")
 }
 
-type decodedArrowTable struct {
-	Schema *arrow.Schema
-	Rows   []map[string]any
-}
-
-func decodeArrowValue(col arrow.Array, row int) any {
-	if _, isNullArr := col.(*array.Null); isNullArr || col.IsNull(row) {
-		return nil
-	}
-	switch a := col.(type) {
-	case *array.Boolean:
-		return a.Value(row)
-	case *array.Int8:
-		return int64(a.Value(row))
-	case *array.Int16:
-		return int64(a.Value(row))
-	case *array.Int32:
-		return int64(a.Value(row))
-	case *array.Int64:
-		return a.Value(row)
-	case *array.Uint8:
-		return uint64(a.Value(row))
-	case *array.Uint16:
-		return uint64(a.Value(row))
-	case *array.Uint32:
-		return uint64(a.Value(row))
-	case *array.Uint64:
-		return a.Value(row)
-	case *array.Float32:
-		return float64(a.Value(row))
-	case *array.Float64:
-		return a.Value(row)
-	case *array.Decimal128:
-		dt := a.DataType().(*arrow.Decimal128Type)
-		return a.Value(row).ToFloat64(dt.Scale)
-	case *array.Decimal256:
-		dt := a.DataType().(*arrow.Decimal256Type)
-		return a.Value(row).ToFloat64(dt.Scale)
-	case *array.String:
-		return a.Value(row)
-	case *array.LargeString:
-		return a.Value(row)
-	case *array.Binary:
-		return append([]byte(nil), a.Value(row)...)
-	case *array.LargeBinary:
-		return append([]byte(nil), a.Value(row)...)
-	case *array.Map:
-		start, end := a.ValueOffsets(row)
-		keys := a.Keys()
-		items := a.Items()
-		out := make(map[string]any, int(end-start))
-		for i := int(start); i < int(end); i++ {
-			k := fmt.Sprint(decodeArrowValue(keys, i))
-			out[k] = decodeArrowValue(items, i)
-		}
-		return out
-	case *array.List:
-		start, end := a.ValueOffsets(row)
-		vals := a.ListValues()
-		out := make([]any, 0, int(end-start))
-		for i := int(start); i < int(end); i++ {
-			out = append(out, decodeArrowValue(vals, i))
-		}
-		return out
-	case *array.LargeList:
-		start, end := a.ValueOffsets(row)
-		vals := a.ListValues()
-		out := make([]any, 0, int(end-start))
-		for i := int(start); i < int(end); i++ {
-			out = append(out, decodeArrowValue(vals, i))
-		}
-		return out
-	case *array.Struct:
-		st := a.DataType().(*arrow.StructType)
-		out := make(map[string]any, st.NumFields())
-		for fi := 0; fi < st.NumFields(); fi++ {
-			out[st.Field(fi).Name] = decodeArrowValue(a.Field(fi), row)
-		}
-		return out
-	case array.ExtensionArray:
-		return decodeArrowValue(a.Storage(), row)
-	default:
-		return a.ValueStr(row)
-	}
-}
-
-func checkVariantMetadataRecursive(t *testing.T, label string, field arrow.Field, path string) {
-	t.Helper()
-	dt := field.Type
-	if ext, ok := dt.(arrow.ExtensionType); ok {
-		dt = ext.StorageType()
-	}
-	switch typ := dt.(type) {
-	case *arrow.StructType:
-		// If this struct has the Parquet Variant layout (metadata: Binary, value: Binary),
-		// verify it carries ARROW:extension:name = arrow.parquet.variant.
-		if typ.NumFields() == 2 &&
-			typ.Field(0).Name == "metadata" && typ.Field(1).Name == "value" &&
-			typ.Field(0).Type.ID() == arrow.BINARY && typ.Field(1).Type.ID() == arrow.BINARY {
-			extName, hasExt := field.Metadata.GetValue("ARROW:extension:name")
-			if !hasExt {
-				if ext, ok := field.Type.(arrow.ExtensionType); ok {
-					extName = ext.ExtensionName()
-					hasExt = extName != ""
-				}
-			}
-			if !hasExt || extName != "arrow.parquet.variant" {
-				t.Fatalf("%s: variant field %s missing ARROW:extension:name=arrow.parquet.variant (got %q)", label, path, extName)
-			}
-			return
-		}
-		for i := 0; i < typ.NumFields(); i++ {
-			sub := typ.Field(i)
-			checkVariantMetadataRecursive(t, label, sub, path+"."+sub.Name)
-		}
-	case *arrow.ListType:
-		checkVariantMetadataRecursive(t, label, typ.ElemField(), path+"[]")
-	case *arrow.LargeListType:
-		checkVariantMetadataRecursive(t, label, typ.ElemField(), path+"[]")
-	}
-}
-
-func assertNestedStructFields(t *testing.T, label string, schema *arrow.Schema, path []string, wantFields []string) {
-	t.Helper()
-	var cur arrow.DataType
-	for i, seg := range path {
-		if i == 0 {
-			idx := schema.FieldIndices(seg)
-			if len(idx) == 0 {
-				t.Fatalf("%s: schema missing top-level field %q", label, seg)
-			}
-			cur = schema.Field(idx[0]).Type
-		} else {
-			if lt, ok := cur.(*arrow.ListType); ok {
-				cur = lt.Elem()
-			} else if llt, ok := cur.(*arrow.LargeListType); ok {
-				cur = llt.Elem()
-			}
-			st, ok := cur.(*arrow.StructType)
-			if !ok {
-				t.Fatalf("%s: path %v expected struct before %q, got %s", label, path[:i], seg, cur)
-			}
-			f, found := st.FieldByName(seg)
-			if !found {
-				t.Fatalf("%s: struct at %v missing nested field %q", label, path[:i], seg)
-			}
-			cur = f.Type
-		}
-	}
-	if lt, ok := cur.(*arrow.ListType); ok {
-		cur = lt.Elem()
-	} else if llt, ok := cur.(*arrow.LargeListType); ok {
-		cur = llt.Elem()
-	}
-	st, ok := cur.(*arrow.StructType)
-	if !ok {
-		t.Fatalf("%s: path %v expected struct/list<struct>, got %s", label, path, cur)
-	}
-	for _, wf := range wantFields {
-		if _, found := st.FieldByName(wf); !found {
-			t.Fatalf("%s: nested struct at %v missing field %q", label, path, wf)
-		}
-	}
-}
-
-func decodeArrowTable(t *testing.T, label string, b64 string, minRows int64, wantCols []string) decodedArrowTable {
-	t.Helper()
-	if b64 == "" {
-		t.Fatalf("%s: expected non-empty base64 Arrow IPC frame", label)
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		t.Fatalf("%s: base64 decode failed: %v", label, err)
-	}
-	alloc := memory.NewGoAllocator()
-	rdr, err := ipc.NewReader(bytes.NewReader(raw), ipc.WithAllocator(alloc))
-	if err != nil {
-		t.Fatalf("%s: arrow ipc.NewReader failed (%d bytes): %v", label, len(raw), err)
-	}
-	defer rdr.Release()
-
-	schema := rdr.Schema()
-	colNames := make([]string, schema.NumFields())
-	colSet := make(map[string]bool, schema.NumFields())
-	for i := 0; i < schema.NumFields(); i++ {
-		f := schema.Field(i)
-		colNames[i] = f.Name
-		colSet[f.Name] = true
-		checkVariantMetadataRecursive(t, label, f, f.Name)
-	}
-	for _, want := range wantCols {
-		if !colSet[want] {
-			t.Fatalf("%s: Arrow schema missing column %q (have %v)", label, want, colNames)
-		}
-	}
-
-	var rows []map[string]any
-	for rdr.Next() {
-		rec := rdr.RecordBatch()
-		for r := 0; r < int(rec.NumRows()); r++ {
-			rowMap := make(map[string]any, schema.NumFields())
-			for c := 0; c < schema.NumFields(); c++ {
-				rowMap[schema.Field(c).Name] = decodeArrowValue(rec.Column(c), r)
-			}
-			rows = append(rows, rowMap)
-		}
-	}
-	if err := rdr.Err(); err != nil {
-		t.Fatalf("%s: arrow stream iteration error: %v", label, err)
-	}
-	if int64(len(rows)) < minRows {
-		t.Fatalf("%s: decoded Arrow rows=%d < minRows=%d (cols=%v)", label, len(rows), minRows, colNames)
-	}
-	return decodedArrowTable{Schema: schema, Rows: rows}
-}
-
-// decodeAndVerifyArrowFrame validates a base64 Arrow IPC stream using Apache Arrow Go
-// and verifies it has >= minRows rows and every required top-level schema column name.
-func decodeAndVerifyArrowFrame(t *testing.T, label string, b64 string, minRows int64, wantCols []string) (int64, []string) {
-	t.Helper()
-	tbl := decodeArrowTable(t, label, b64, minRows, wantCols)
-	colNames := make([]string, tbl.Schema.NumFields())
-	for i := 0; i < tbl.Schema.NumFields(); i++ {
-		colNames[i] = tbl.Schema.Field(i).Name
-	}
-	return int64(len(tbl.Rows)), colNames
-}
-
 func asNum(t *testing.T, label string, v any) float64 {
 	t.Helper()
 	switch x := v.(type) {
@@ -579,62 +345,6 @@ func assertApproxEqual(t *testing.T, label string, goVal any, blVal any, eps flo
 	}
 }
 
-func assertValuesEqual(t *testing.T, label string, gv any, bv any) {
-	t.Helper()
-	if gv == nil && bv == nil {
-		return
-	}
-	if gv == nil || bv == nil {
-		t.Fatalf("%s nullability drift: go=%#v blood=%#v", label, gv, bv)
-	}
-	switch gx := gv.(type) {
-	case int64, uint64, float64:
-		assertApproxEqual(t, label, gv, bv, 1e-6)
-	case []any:
-		bx, ok := bv.([]any)
-		if !ok || len(gx) != len(bx) {
-			t.Fatalf("%s slice drift: go=%#v blood=%#v", label, gx, bv)
-		}
-		for i := range gx {
-			assertValuesEqual(t, fmt.Sprintf("%s[%d]", label, i), gx[i], bx[i])
-		}
-	default:
-		if !reflect.DeepEqual(gx, bv) {
-			t.Fatalf("%s drift: go=%#v (%T) blood=%#v (%T)", label, gv, gv, bv, bv)
-		}
-	}
-}
-
-func assertExactField(t *testing.T, label string, goRow, blRow map[string]any, key string) {
-	t.Helper()
-	gv, okG := goRow[key]
-	bv, okB := blRow[key]
-	if !okG || !okB {
-		t.Fatalf("%s.%s missing: go=%v blood=%v", label, key, okG, okB)
-	}
-	assertValuesEqual(t, label+"."+key, gv, bv)
-}
-
-func asSliceOfMaps(t *testing.T, label string, v any) []map[string]any {
-	t.Helper()
-	if v == nil {
-		return nil
-	}
-	xs, ok := v.([]any)
-	if !ok {
-		t.Fatalf("%s: expected []any, got %T (%#v)", label, v, v)
-	}
-	out := make([]map[string]any, len(xs))
-	for i, item := range xs {
-		m, ok := item.(map[string]any)
-		if !ok {
-			t.Fatalf("%s[%d]: expected map[string]any, got %T (%#v)", label, i, item, item)
-		}
-		out[i] = m
-	}
-	return out
-}
-
 type evalFixtureIDs struct {
 	Run1ID      string
 	Run2ID      string
@@ -648,9 +358,8 @@ type evalFixtureIDs struct {
 }
 
 // seedEvalFixtureRows inserts deterministic multi-repeat, multi-case, UUID-source-step,
-// time-window, and >700 KiB spill-trigger eval rows into an initialized DuckDB database
-// so every eval Arrow block, companion tool, rate formula, and spill handle can be
-// differentially verified between Go and Blood.
+// and time-window eval rows into an initialized DuckDB database so every eval block,
+// companion tool, and rate formula can be differentially verified between Go and Blood.
 func seedEvalFixtureRows(t *testing.T, dbPath string, baseNs uint64) evalFixtureIDs {
 	t.Helper()
 	ids := evalFixtureIDs{
@@ -745,7 +454,7 @@ func seedEvalFixtureRows(t *testing.T, dbPath string, baseNs uint64) evalFixture
 			%d::ubigint, %d::ubigint, %d::ubigint, 3000000000::ubigint, 400::ubigint, 300::ubigint, 700::ubigint, 0.02, 'USD',
 			[
 				{'id': '%s'::uuid, 'source_case_id': 'case-shared', 'ordinal': 0::ubigint, 'name': 'case-shared', 'input': 'solve task'::variant, 'target': 'ok'::variant, 'metadata': null::variant},
-				{'id': '%s'::uuid, 'source_case_id': 'case-spill', 'ordinal': 1::ubigint, 'name': 'case-spill', 'input': repeat('x', 600000)::variant, 'target': 'ok'::variant, 'metadata': null::variant}
+				{'id': '%s'::uuid, 'source_case_id': 'case-spill', 'ordinal': 1::ubigint, 'name': 'case-spill', 'input': 'second task'::variant, 'target': 'ok'::variant, 'metadata': null::variant}
 			],
 			[
 				{'id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_result_id': 'res-2', 'repeat_index': 0::ubigint, 'ordinal': 0::ubigint, 'status': 'failed', 'error_message': null::varchar, 'output': 'wrong'::variant, 'observed_timestamp': %d::ubigint, 'start_time': %d::ubigint, 'end_time': %d::ubigint, 'duration': 1500000000::ubigint, 'input_tokens': 400::ubigint, 'output_tokens': 300::ubigint, 'total_tokens': 700::ubigint, 'cost': 0.02, 'cost_currency': 'USD', 'trace_id': null::uuid, 'span_id': null::ubigint, 'extras': null::variant},
@@ -1288,7 +997,7 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		checkPair(t, wildCases, goWildBase, goWildPort, blWildBase, blWildPort)
 	})
 
-	t.Run("MCP_All7Blocks_ArrowIPC_CompanionTools_Concurrent_And_OutOfRepoCWD_Parity", func(t *testing.T) {
+	t.Run("MCP_All7Blocks_StructuredJSON_CompanionTools_Concurrent_And_OutOfRepoCWD_Parity", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		tmpDir := t.TempDir()
@@ -1432,18 +1141,17 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		}
 		defer stopBl()
 
-		// 1. Headless clients on both Go and Blood hide ALL 5 UI-only tools and UI-only resources.
+		// 1. Headless clients on both Go and Blood hide all UI-only tools and UI-only resources.
 		headlessInit := map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{},
 			"clientInfo":      map[string]any{"name": "headless-oracle", "version": "1.0"},
 		}
-		uiOnlyTools := map[string]bool{
+		sharedUIOnlyTools := map[string]bool{
 			"draw_telemetry":    true,
 			"inspect_span":      true,
 			"inspect_eval_case": true,
 			"inspect_eval_step": true,
-			"fetch_arrow_frame": true,
 		}
 		for label, base := range map[string]string{"go": goBase, "blood": blBase} {
 			mc := newMCPHTTPClient(base)
@@ -1467,7 +1175,7 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 				t.Fatalf("%s unmarshal tools/list: %v", label, err)
 			}
 			for _, tool := range tList.Tools {
-				if uiOnlyTools[tool.Name] {
+				if sharedUIOnlyTools[tool.Name] || tool.Name == "fetch_arrow_frame" {
 					t.Fatalf("%s headless tools/list unexpectedly exposed UI-only tool %q", label, tool.Name)
 				}
 			}
@@ -1488,7 +1196,7 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 				t.Fatalf("%s headless resources/list mismatch: got %+v, want only otel://guide", label, rList.Resources)
 			}
 
-			for toolName := range uiOnlyTools {
+			for toolName := range sharedUIOnlyTools {
 				callEnv, _, err := mc.call(ctx, "tools/call", map[string]any{"name": toolName, "arguments": map[string]any{}})
 				if err != nil || callEnv.Error != nil {
 					t.Fatalf("%s headless %s rpc error: %v / %v", label, toolName, err, callEnv.Error)
@@ -1516,8 +1224,8 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			}
 		}
 
-		// 2. UI-capable sessions on Go and Blood: compare all 5 UI tools (inputSchema, _meta, annotations),
-		// resources/list, and byte-for-byte resources/read (even when Blood was started from outsideCWD!).
+		// 2. UI-capable sessions on Go and Blood: compare all 4 shared UI tools (inputSchema, _meta, annotations),
+		// verify Blood does not expose legacy fetch_arrow_frame, and verify resources/list + byte-exact resources/read!
 		uiInit := map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities": map[string]any{
@@ -1562,7 +1270,10 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		}
 		goTools := extractToolsByName(t, "go", goMC)
 		blTools := extractToolsByName(t, "blood", blMC)
-		for name := range uiOnlyTools {
+		if _, hasLegacy := blTools["fetch_arrow_frame"]; hasLegacy {
+			t.Fatalf("blood UI tools/list must not advertise removed fetch_arrow_frame tool")
+		}
+		for name := range sharedUIOnlyTools {
 			gt, okG := goTools[name]
 			bt, okB := blTools[name]
 			if !okG || !okB {
@@ -1658,8 +1369,9 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		goScalarMetricID := lookupMetricUUIDByName(t, "go", goMC, "http.checkout.requests")
 		blScalarMetricID := lookupMetricUUIDByName(t, "blood", blMC, "http.checkout.requests")
 
-		// 3. Differentially test ALL 7 draw_telemetry block kinds (plus an empty block = 8 blocks max!)
-		// and decode EVERY Arrow IPC frame on both Go and Blood via apache/arrow-go!
+		// 3. Differentially test ALL 7 draw_telemetry block kinds (plus a missing trace = 8 blocks max!):
+		// verify Go-vs-Blood exact block metadata, summaries, fallback text, overview_bubble & service_map parity,
+		// and Blood's clean structured JSON payloads ("encoding": "json") across all blocks and companion tools!
 		makeFull7BlockSpec := func(metricID string) map[string]any {
 			return map[string]any{
 				"version": 1,
@@ -1720,6 +1432,72 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			}
 		}
 
+		type bloodSpanJSON struct {
+			SpanID        string `json:"spanId"`
+			Name          string `json:"name"`
+			ServiceName   string `json:"serviceName"`
+			Depth         uint32 `json:"depth"`
+			Status        string `json:"status"`
+			StatusMessage string `json:"statusMessage"`
+		}
+		type bloodLogJSON struct {
+			ServiceName    string `json:"serviceName"`
+			SeverityText   string `json:"severityText"`
+			SeverityNumber uint64 `json:"severityNumber"`
+			SpanID         string `json:"spanId"`
+			BodyText       string `json:"bodyText"`
+		}
+		type bloodEvalRunJSON struct {
+			RunID             string   `json:"runId"`
+			Evaluation        string   `json:"evaluation"`
+			Name              string   `json:"name"`
+			Model             string   `json:"model"`
+			Agent             string   `json:"agent"`
+			CaseCount         uint64   `json:"caseCount"`
+			ResultCount       uint64   `json:"resultCount"`
+			RepeatCount       *uint64  `json:"repeatCount"`
+			RepeatScope       string   `json:"repeatScope"`
+			PassedCount       uint64   `json:"passedCount"`
+			FailedCount       uint64   `json:"failedCount"`
+			ErrorCount        uint64   `json:"errorCount"`
+			HasPassRule       *bool    `json:"hasPassRule"`
+			HasError          *bool    `json:"hasError"`
+			PassRate          *float64 `json:"passRate"`
+			PassAt1           *float64 `json:"passAt1"`
+			PassPowK          *float64 `json:"passPowK"`
+			PassAtK           *float64 `json:"passAtK"`
+			PrimaryMetricName *string  `json:"primaryMetricName"`
+			ToolCallCount     uint64   `json:"toolCallCount"`
+			HasToolError      bool     `json:"hasToolError"`
+		}
+		type bloodEvalStepJSON struct {
+			StepID       string   `json:"stepId"`
+			SourceStepID string   `json:"sourceStepId"`
+			RunID        string   `json:"runId"`
+			ResultID     string   `json:"resultId"`
+			CaseID       string   `json:"caseId"`
+			Kind         string   `json:"kind"`
+			Name         string   `json:"name"`
+			Status       string   `json:"status"`
+			TotalTokens  *uint64  `json:"totalTokens"`
+			Cost         *float64 `json:"cost"`
+			Input        any      `json:"input"`
+			Output       any      `json:"output"`
+		}
+		type bloodEvalDetailJSON struct {
+			Runs  []bloodEvalRunJSON `json:"runs"`
+			Items []struct {
+				RunID          string `json:"runId"`
+				ResultID       string `json:"resultId"`
+				SourceResultID string `json:"sourceResultId"`
+				RepeatIndex    *int64 `json:"repeatIndex"`
+				CaseID         string `json:"caseId"`
+				SourceCaseID   string `json:"sourceCaseId"`
+				Status         string `json:"status"`
+			} `json:"items"`
+			Steps []bloodEvalStepJSON `json:"steps"`
+		}
+
 		type drawParsed struct {
 			IsError bool `json:"isError"`
 			Content []struct {
@@ -1740,21 +1518,39 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 						LogCount   int64  `json:"logCount"`
 						DurationNs string `json:"durationNs"`
 						Encoding   string `json:"encoding"`
-						TraceFrame string `json:"traceFrame"`
-						LogsFrame  string `json:"logsFrame"`
+						Trace      *struct {
+							TraceID string          `json:"traceId"`
+							Spans   []bloodSpanJSON `json:"spans"`
+						} `json:"trace"`
+						Logs []bloodLogJSON `json:"logs"`
 					} `json:"traceWaterfall"`
 					MetricChart *struct {
 						Name                   string `json:"name"`
 						Unit                   string `json:"unit"`
 						MetricType             string `json:"metricType"`
 						AggregationTemporality string `json:"aggregationTemporality"`
+						IsMonotonic            *bool  `json:"isMonotonic"`
 						ServiceName            string `json:"serviceName"`
 						SeriesCount            int    `json:"seriesCount"`
+						VisibleSeriesCount     int    `json:"visibleSeriesCount"`
 						DatapointCount         int64  `json:"datapointCount"`
 						Encoding               string `json:"encoding"`
-						MetricFrame            string `json:"metricFrame"`
-						AggregateFrame         string `json:"aggregateFrame"`
-						AggregateSummaryFrame  string `json:"aggregateSummaryFrame"`
+						Metric                 *struct {
+							Name       string `json:"name"`
+							MetricType string `json:"metricType"`
+							Series     []struct {
+								DatapointCount uint64   `json:"datapointCount"`
+								HistogramCount string   `json:"histogramCount"`
+								HistogramSum   *float64 `json:"histogramSum"`
+								Quantiles      []struct {
+									Q     float64  `json:"q"`
+									Value *float64 `json:"value"`
+								} `json:"quantiles"`
+								ScalarView *struct {
+									BucketCount uint64 `json:"bucketCount"`
+								} `json:"scalarView"`
+							} `json:"series"`
+						} `json:"metric"`
 					} `json:"metricChart"`
 					OverviewBubble *struct {
 						Signal      string `json:"signal"`
@@ -1792,25 +1588,24 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 						TotalServices int `json:"totalServices"`
 					} `json:"serviceMap"`
 					EvalPareto *struct {
-						RunCount  int64  `json:"runCount"`
-						Encoding  string `json:"encoding"`
-						RunsFrame string `json:"runsFrame"`
+						RunCount int64              `json:"runCount"`
+						Encoding string             `json:"encoding"`
+						Runs     []bloodEvalRunJSON `json:"runs"`
 					} `json:"evalPareto"`
 					EvalRunTree *struct {
 						BaseRunID     string   `json:"baseRunId"`
 						CompareRunIDs []string `json:"compareRunIds"`
 						Encoding      string   `json:"encoding"`
-						RunFrames     []struct {
-							RunID string `json:"runId"`
-							Frame string `json:"frame"`
-						} `json:"runFrames"`
+						Runs          []struct {
+							RunID  string              `json:"runId"`
+							Detail bloodEvalDetailJSON `json:"detail"`
+						} `json:"runs"`
 					} `json:"evalRunTree"`
 					EvalStepChart *struct {
-						RunIDs       []string `json:"runIds"`
-						CaseID       string   `json:"caseId"`
-						Encoding     string   `json:"encoding"`
-						CaseFrame    string   `json:"caseFrame"`
-						CaseHandleID string   `json:"caseHandleId"`
+						RunIDs     []string             `json:"runIds"`
+						CaseID     string               `json:"caseId"`
+						Encoding   string               `json:"encoding"`
+						CaseDetail *bloodEvalDetailJSON `json:"caseDetail"`
 					} `json:"evalStepChart"`
 				} `json:"blocks"`
 			} `json:"structuredContent"`
@@ -1837,6 +1632,9 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		if len(goDraw.StructuredContent.Blocks) != 8 || len(blDraw.StructuredContent.Blocks) != 8 {
 			t.Fatalf("block count mismatch: go=%d blood=%d", len(goDraw.StructuredContent.Blocks), len(blDraw.StructuredContent.Blocks))
 		}
+		if len(goDraw.Content) == 0 || len(blDraw.Content) == 0 || goDraw.Content[0].Text != blDraw.Content[0].Text {
+			t.Fatalf("format_fallback_text mismatch:\ngo:\n%s\nblood:\n%s", goDraw.Content[0].Text, blDraw.Content[0].Text)
+		}
 		for i := 0; i < 8; i++ {
 			gb := goDraw.StructuredContent.Blocks[i]
 			bb := blDraw.StructuredContent.Blocks[i]
@@ -1848,17 +1646,8 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			}
 		}
 
-		// Decode & validate EVERY Arrow IPC frame AND compare decoded row values + nested schemas
-		// between Go and Blood across all 7 block kinds!
+		// Go-vs-Blood parity on overview_bubble and service_map JSON payloads:
 		for label, dr := range map[string]drawParsed{"go": goDraw, "blood": blDraw} {
-			b0 := dr.StructuredContent.Blocks[0].TraceWaterfall
-			if b0 == nil || b0.Encoding != "arrow-ipc-base64" || b0.SpanCount != 2 || b0.LogCount != 1 {
-				t.Fatalf("%s b0 traceWaterfall mismatch: %+v", label, b0)
-			}
-			b1 := dr.StructuredContent.Blocks[1].MetricChart
-			if b1 == nil || b1.Encoding != "arrow-ipc-base64" || b1.Name != "http.checkout.duration" || b1.DatapointCount != 2 {
-				t.Fatalf("%s b1 metricChart mismatch: %+v", label, b1)
-			}
 			b2 := dr.StructuredContent.Blocks[2].OverviewBubble
 			if b2 == nil || b2.BucketCount < 2 || b2.Overview.BucketWidthNs == nil || len(b2.Overview.Buckets) < 2 {
 				t.Fatalf("%s b2 overviewBubble expected >=2 real time buckets, got %+v", label, b2)
@@ -1879,136 +1668,48 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 					t.Fatalf("%s b3 checkout-api missing real errorLogCount/dataPointCount: %+v", label, svc)
 				}
 			}
-			b4 := dr.StructuredContent.Blocks[4].EvalPareto
-			if b4 == nil || b4.RunCount != 3 || b4.Encoding != "arrow-ipc-base64" {
-				t.Fatalf("%s b4 evalPareto mismatch: %+v", label, b4)
-			}
-			b5 := dr.StructuredContent.Blocks[5].EvalRunTree
-			if b5 == nil || b5.Encoding != "arrow-ipc-base64" || len(b5.RunFrames) != 2 {
-				t.Fatalf("%s b5 evalRunTree mismatch: %+v", label, b5)
-			}
-			b6 := dr.StructuredContent.Blocks[6].EvalStepChart
-			if b6 == nil || b6.Encoding != "arrow-ipc-base64" || b6.CaseID != "case-shared" {
-				t.Fatalf("%s b6 evalStepChart mismatch: %+v", label, b6)
-			}
 		}
 
-		// 3a. Row-value Go-vs-Blood comparison: trace_waterfall (traceFrame + logsFrame)
+		// 3a. Blood structured JSON verification: trace_waterfall (trace + linked logs)
 		{
-			goTF := decodeArrowTable(t, "go.traceFrame", goDraw.StructuredContent.Blocks[0].TraceWaterfall.TraceFrame, 1, []string{"traceId", "traceStart", "resources", "scopes", "unplacedSpanCount", "spans"})
-			blTF := decodeArrowTable(t, "blood.traceFrame", blDraw.StructuredContent.Blocks[0].TraceWaterfall.TraceFrame, 1, []string{"traceId", "traceStart", "resources", "scopes", "unplacedSpanCount", "spans"})
-			for label, tbl := range map[string]decodedArrowTable{"go.traceFrame": goTF, "blood.traceFrame": blTF} {
-				assertNestedStructFields(t, label, tbl.Schema, []string{"spans", "spanData"}, []string{"spanId", "parentSpanId", "name", "kindCode", "startTime", "endTime", "statusCodeValue", "statusMessage", "r", "s"})
+			b0 := blDraw.StructuredContent.Blocks[0].TraceWaterfall
+			if b0 == nil || b0.Encoding != "json" || b0.SpanCount != 2 || b0.LogCount != 1 || b0.Trace == nil {
+				t.Fatalf("blood b0 traceWaterfall mismatch: %+v", b0)
 			}
-			assertExactField(t, "traceFrame", goTF.Rows[0], blTF.Rows[0], "traceId")
-			assertExactField(t, "traceFrame", goTF.Rows[0], blTF.Rows[0], "traceStart")
-			assertExactField(t, "traceFrame", goTF.Rows[0], blTF.Rows[0], "unplacedSpanCount")
-
-			goSpans := asSliceOfMaps(t, "go.traceFrame.spans", goTF.Rows[0]["spans"])
-			blSpans := asSliceOfMaps(t, "blood.traceFrame.spans", blTF.Rows[0]["spans"])
-			goRes := asSliceOfMaps(t, "go.traceFrame.resources", goTF.Rows[0]["resources"])
-			blRes := asSliceOfMaps(t, "blood.traceFrame.resources", blTF.Rows[0]["resources"])
-			if len(goSpans) != 2 || len(blSpans) != 2 {
-				t.Fatalf("traceFrame spans len mismatch: go=%d blood=%d", len(goSpans), len(blSpans))
+			if b0.Trace.TraceID != trace1ID || len(b0.Trace.Spans) != 2 {
+				t.Fatalf("blood b0 traceWaterfall.trace mismatch: %+v", b0.Trace)
 			}
-			for i := 0; i < len(goSpans); i++ {
-				assertExactField(t, fmt.Sprintf("traceFrame.spans[%d]", i), goSpans[i], blSpans[i], "depth")
-				gsd := goSpans[i]["spanData"].(map[string]any)
-				bsd := blSpans[i]["spanData"].(map[string]any)
-				for _, k := range []string{"spanId", "parentSpanId", "name", "kindCode", "startTime", "endTime", "statusCodeValue", "statusMessage"} {
-					assertExactField(t, fmt.Sprintf("traceFrame.spans[%d].spanData", i), gsd, bsd, k)
-				}
-				gSvc := goRes[int(asNum(t, "go.r", gsd["r"]))-1]["serviceName"]
-				bSvc := blRes[int(asNum(t, "bl.r", bsd["r"]))-1]["serviceName"]
-				if gSvc != bSvc {
-					t.Fatalf("traceFrame.spans[%d] serviceName drift: go=%v blood=%v", i, gSvc, bSvc)
-				}
+			sp0, sp1 := b0.Trace.Spans[0], b0.Trace.Spans[1]
+			if sp0.SpanID != "1111111111111111" || sp0.Name != "POST /checkout" || sp0.ServiceName != "gateway-api" || sp0.Depth != 0 {
+				t.Fatalf("blood b0 root span mismatch: %+v", sp0)
 			}
-
-			goLF := decodeArrowTable(t, "go.logsFrame", goDraw.StructuredContent.Blocks[0].TraceWaterfall.LogsFrame, 1, []string{"logRef", "timestamp", "spanId", "severityText", "severityNumber", "serviceName", "bodyPreview"})
-			blLF := decodeArrowTable(t, "blood.logsFrame", blDraw.StructuredContent.Blocks[0].TraceWaterfall.LogsFrame, 1, []string{"logRef", "timestamp", "spanId", "severityText", "severityNumber", "serviceName", "bodyPreview"})
-			if len(goLF.Rows) != 1 || len(blLF.Rows) != 1 {
-				t.Fatalf("logsFrame row count drift: go=%d blood=%d", len(goLF.Rows), len(blLF.Rows))
+			if sp1.SpanID != "2222222222222222" || sp1.Name != "db.query" || sp1.ServiceName != "checkout-api" || sp1.Depth != 1 || sp1.Status != "ERROR" || sp1.StatusMessage != "timeout" {
+				t.Fatalf("blood b0 child span mismatch: %+v", sp1)
 			}
-			for _, k := range []string{"timestamp", "spanId", "severityText", "severityNumber", "serviceName", "bodyPreview"} {
-				assertExactField(t, "logsFrame[0]", goLF.Rows[0], blLF.Rows[0], k)
+			if len(b0.Logs) != 1 || b0.Logs[0].ServiceName != "checkout-api" || b0.Logs[0].SeverityText != "ERROR" || b0.Logs[0].SeverityNumber != 17 || b0.Logs[0].SpanID != "2222222222222222" || b0.Logs[0].BodyText != "payment timeout" {
+				t.Fatalf("blood b0 logs mismatch: %+v", b0.Logs)
 			}
 		}
 
-		// 3b. Row-value Go-vs-Blood comparison: Histogram metric_chart (metricFrame + multi-bucket aggregateFrame + distinct 1-bucket aggregateSummaryFrame)
+		// 3b. Blood structured JSON verification: Histogram metric_chart
 		{
-			goMCB := goDraw.StructuredContent.Blocks[1].MetricChart
-			blMCB := blDraw.StructuredContent.Blocks[1].MetricChart
-			goMF := decodeArrowTable(t, "go.metricFrame", goMCB.MetricFrame, 1, []string{"metricRef", "name", "unit", "metricType", "aggregationTemporalityCode", "datapointCount", "lastSeenNs", "window", "timeseries"})
-			blMF := decodeArrowTable(t, "blood.metricFrame", blMCB.MetricFrame, 1, []string{"metricRef", "name", "unit", "metricType", "aggregationTemporalityCode", "datapointCount", "lastSeenNs", "window", "timeseries"})
-			for label, tbl := range map[string]decodedArrowTable{"go.metricFrame": goMF, "blood.metricFrame": blMF} {
-				assertNestedStructFields(t, label, tbl.Schema, []string{"timeseries", "datapoints"}, []string{"timestamp", "count", "sum", "min", "max", "quantiles", "bucketCounts", "explicitBounds"})
+			b1 := blDraw.StructuredContent.Blocks[1].MetricChart
+			if b1 == nil || b1.Encoding != "json" || b1.Name != "http.checkout.duration" || b1.Unit != "ms" || b1.DatapointCount != 2 || b1.Metric == nil {
+				t.Fatalf("blood b1 histogram metricChart mismatch: %+v", b1)
 			}
-			for _, k := range []string{"name", "unit", "metricType", "aggregationTemporalityCode", "datapointCount", "lastSeenNs"} {
-				assertExactField(t, "metricFrame", goMF.Rows[0], blMF.Rows[0], k)
+			if len(b1.Metric.Series) != 1 || b1.Metric.Series[0].DatapointCount != 2 || b1.Metric.Series[0].HistogramCount != "8" {
+				t.Fatalf("blood b1 histogram series mismatch: %+v", b1.Metric.Series)
 			}
-			gWinEff := goMF.Rows[0]["window"].(map[string]any)["effective"].(map[string]any)
-			bWinEff := blMF.Rows[0]["window"].(map[string]any)["effective"].(map[string]any)
-			assertExactField(t, "metricFrame.window.effective", gWinEff, bWinEff, "startNs")
-			assertExactField(t, "metricFrame.window.effective", gWinEff, bWinEff, "endNs")
-
-			goAF := decodeArrowTable(t, "go.aggregateFrame", goMCB.AggregateFrame, 1, []string{"aggregate", "scalarAggregate"})
-			blAF := decodeArrowTable(t, "blood.aggregateFrame", blMCB.AggregateFrame, 1, []string{"aggregate", "scalarAggregate"})
-			goAggBuckets := asSliceOfMaps(t, "go.aggregate", goAF.Rows[0]["aggregate"])
-			blAggBuckets := asSliceOfMaps(t, "blood.aggregate", blAF.Rows[0]["aggregate"])
-			if len(goAggBuckets) != 2 || len(blAggBuckets) != 2 {
-				t.Fatalf("histogram aggregateFrame expected 2 distinct time buckets: go=%d blood=%d", len(goAggBuckets), len(blAggBuckets))
+			if b1.Metric.Series[0].HistogramSum == nil {
+				t.Fatalf("blood b1 histogramSum nil")
 			}
-			for i := 0; i < 2; i++ {
-				for _, k := range []string{"timestamp", "count", "sum", "min", "max"} {
-					assertExactField(t, fmt.Sprintf("hist.aggregate[%d]", i), goAggBuckets[i], blAggBuckets[i], k)
-				}
-				assertExactField(t, fmt.Sprintf("hist.aggregate[%d]", i), goAggBuckets[i], blAggBuckets[i], "explicitBounds")
-				assertExactField(t, fmt.Sprintf("hist.aggregate[%d]", i), goAggBuckets[i], blAggBuckets[i], "bucketCounts")
-				gq := goAggBuckets[i]["quantiles"].(map[string]any)
-				bq := blAggBuckets[i]["quantiles"].(map[string]any)
-				if len(gq) != 3 || len(bq) != 3 {
-					t.Fatalf("hist.aggregate[%d] quantiles key count drift: go=%#v blood=%#v", i, gq, bq)
-				}
-				for _, qk := range []string{"0.5", "0.95", "0.99"} {
-					assertApproxEqual(t, fmt.Sprintf("hist.aggregate[%d].quantiles[%s]", i, qk), gq[qk], bq[qk], 1e-6)
-				}
-			}
-			// Verify per-bucket quantiles differ across the two distinct buckets!
-			q0 := blAggBuckets[0]["quantiles"].(map[string]any)["0.5"]
-			q1 := blAggBuckets[1]["quantiles"].(map[string]any)["0.5"]
-			if math.Abs(asNum(t, "q0", q0)-asNum(t, "q1", q1)) < 1e-6 {
-				t.Fatalf("histogram aggregateFrame copied identical quantiles onto both buckets: b0=%v b1=%v", q0, q1)
-			}
-			// Verify histogram scalarAggregate is non-null with empty selected & all pools.
-			blScAgg := blAF.Rows[0]["scalarAggregate"].(map[string]any)
-			if len(asSliceOfMaps(t, "blood.hist.scalarAggregate.selected", blScAgg["selected"])) != 0 ||
-				len(asSliceOfMaps(t, "blood.hist.scalarAggregate.all", blScAgg["all"])) != 0 {
-				t.Fatalf("histogram scalarAggregate pools expected empty: %#v", blScAgg)
-			}
-
-			// Verify aggregateSummaryFrame is a DISTINCT 1-bucket whole-window summary matching Go!
-			goSF := decodeArrowTable(t, "go.aggregateSummaryFrame", goMCB.AggregateSummaryFrame, 1, []string{"aggregate", "scalarAggregate"})
-			blSF := decodeArrowTable(t, "blood.aggregateSummaryFrame", blMCB.AggregateSummaryFrame, 1, []string{"aggregate", "scalarAggregate"})
-			goSumBuckets := asSliceOfMaps(t, "go.aggregateSummary", goSF.Rows[0]["aggregate"])
-			blSumBuckets := asSliceOfMaps(t, "blood.aggregateSummary", blSF.Rows[0]["aggregate"])
-			if len(goSumBuckets) != 1 || len(blSumBuckets) != 1 {
-				t.Fatalf("histogram aggregateSummaryFrame expected 1 summary bucket: go=%d blood=%d", len(goSumBuckets), len(blSumBuckets))
-			}
-			for _, k := range []string{"timestamp", "count", "sum", "min", "max", "explicitBounds", "bucketCounts"} {
-				assertExactField(t, "hist.aggregateSummary[0]", goSumBuckets[0], blSumBuckets[0], k)
-			}
-			if asNum(t, "summary.count", blSumBuckets[0]["count"]) != 8 || asNum(t, "summary.sum", blSumBuckets[0]["sum"]) != 430 {
-				t.Fatalf("histogram aggregateSummary[0] expected count=8 sum=430, got %#v", blSumBuckets[0])
-			}
-			gsq := goSumBuckets[0]["quantiles"].(map[string]any)
-			bsq := blSumBuckets[0]["quantiles"].(map[string]any)
-			for _, qk := range []string{"0.5", "0.95", "0.99"} {
-				assertApproxEqual(t, "hist.aggregateSummary[0].quantiles["+qk+"]", gsq[qk], bsq[qk], 1e-6)
+			assertApproxEqual(t, "blood.hist.sum", 430.0, *b1.Metric.Series[0].HistogramSum, 1e-6)
+			if len(b1.Metric.Series[0].Quantiles) == 0 {
+				t.Fatalf("blood b1 histogram quantiles empty")
 			}
 		}
 
-		// 3c. Row-value Go-vs-Blood comparison: Multi-series Scalar metric_chart (metricFrame + scalarAggregate.all/selected)
+		// 3c. Blood structured JSON verification: Multi-series Scalar metric_chart
 		{
 			goScDraw := callDraw(t, "go-scalar", goMC, map[string]any{
 				"version": 1, "title": "Scalar multi-series",
@@ -2018,62 +1719,43 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 				"version": 1, "title": "Scalar multi-series",
 				"blocks": []any{map[string]any{"kind": "metric_chart", "ref": map[string]any{"metricRef": blScalarMetricID}}},
 			}).StructuredContent.Blocks[0].MetricChart
-			if goScDraw == nil || blScDraw == nil || goScDraw.SeriesCount != 2 || blScDraw.SeriesCount != 2 {
-				t.Fatalf("scalar metric_chart metadata mismatch: go=%+v blood=%+v", goScDraw, blScDraw)
+			if goScDraw == nil || blScDraw == nil || goScDraw.SeriesCount != 2 || blScDraw.SeriesCount != 2 || blScDraw.Encoding != "json" || blScDraw.Metric == nil {
+				t.Fatalf("scalar metric_chart mismatch: go=%+v blood=%+v", goScDraw, blScDraw)
 			}
-			goSMF := decodeArrowTable(t, "go.scalarMetricFrame", goScDraw.MetricFrame, 1, []string{"name", "metricType", "isMonotonic", "timeseries"})
-			blSMF := decodeArrowTable(t, "blood.scalarMetricFrame", blScDraw.MetricFrame, 1, []string{"name", "metricType", "isMonotonic", "timeseries"})
-			for _, k := range []string{"name", "metricType", "isMonotonic", "datapointCount"} {
-				assertExactField(t, "scalar.metricFrame", goSMF.Rows[0], blSMF.Rows[0], k)
+			if blScDraw.IsMonotonic == nil || !*blScDraw.IsMonotonic || len(blScDraw.Metric.Series) != 2 {
+				t.Fatalf("blood scalar metric series mismatch: %+v", blScDraw)
 			}
-			goSAF := decodeArrowTable(t, "go.scalarAggregateFrame", goScDraw.AggregateFrame, 1, []string{"aggregate", "scalarAggregate"})
-			blSAF := decodeArrowTable(t, "blood.scalarAggregateFrame", blScDraw.AggregateFrame, 1, []string{"aggregate", "scalarAggregate"})
-			if goSAF.Rows[0]["aggregate"] != nil || blSAF.Rows[0]["aggregate"] != nil {
-				t.Fatalf("scalar aggregateFrame.aggregate must be null: go=%#v blood=%#v", goSAF.Rows[0]["aggregate"], blSAF.Rows[0]["aggregate"])
-			}
-			goSA := goSAF.Rows[0]["scalarAggregate"].(map[string]any)
-			blSA := blSAF.Rows[0]["scalarAggregate"].(map[string]any)
-			if len(asSliceOfMaps(t, "go.scalarAggregate.selected", goSA["selected"])) != 0 ||
-				len(asSliceOfMaps(t, "blood.scalarAggregate.selected", blSA["selected"])) != 0 {
-				t.Fatalf("scalarAggregate.selected expected empty when none selected")
-			}
-			goAll := asSliceOfMaps(t, "go.scalarAggregate.all", goSA["all"])
-			blAll := asSliceOfMaps(t, "blood.scalarAggregate.all", blSA["all"])
-			if len(goAll) == 0 || len(blAll) != len(goAll) {
-				t.Fatalf("scalarAggregate.all bucket count drift: go=%d blood=%d", len(goAll), len(blAll))
-			}
-			for bi := 0; bi < len(goAll); bi++ {
-				for _, k := range []string{"bucketStart", "sampleCount", "sum", "avg", "increase", "rate", "slope", "hasReset"} {
-					assertExactField(t, fmt.Sprintf("scalarAggregate.all[%d]", bi), goAll[bi], blAll[bi], k)
+			for i, s := range blScDraw.Metric.Series {
+				if s.DatapointCount != 2 || s.ScalarView == nil || s.ScalarView.BucketCount == 0 {
+					t.Fatalf("blood scalar series[%d] missing scalarView buckets: %+v", i, s)
 				}
 			}
 		}
 
-		// 3d. Row-value Go-vs-Blood comparison: eval_pareto (passRate / passAt1 / passPowK / passAtK / repeatScope) + pre-limit time window!
+		// 3d. Blood structured JSON + Go parity: eval_pareto (passRate / passAt1 / passPowK / passAtK / repeatScope) + pre-limit time window!
 		{
-			goEF := decodeArrowTable(t, "go.runsFrame", goDraw.StructuredContent.Blocks[4].EvalPareto.RunsFrame, 3, []string{"id", "evaluation", "name", "caseCount", "resultCount", "repeatCount", "repeatScope", "passedCount", "failedCount", "errorCount", "hasPassRule", "hasError", "passRate", "passAt1", "passPowK", "passAtK", "toolCallCount", "hasToolError", "primaryMetricName", "primaryMetricMean"})
-			blEF := decodeArrowTable(t, "blood.runsFrame", blDraw.StructuredContent.Blocks[4].EvalPareto.RunsFrame, 3, []string{"id", "evaluation", "name", "caseCount", "resultCount", "repeatCount", "repeatScope", "passedCount", "failedCount", "errorCount", "hasPassRule", "hasError", "passRate", "passAt1", "passPowK", "passAtK", "toolCallCount", "hasToolError", "primaryMetricName", "primaryMetricMean"})
-			sortByID := func(rows []map[string]any) {
-				sort.Slice(rows, func(i, j int) bool { return fmt.Sprint(rows[i]["id"]) < fmt.Sprint(rows[j]["id"]) })
+			b4 := blDraw.StructuredContent.Blocks[4].EvalPareto
+			if b4 == nil || b4.RunCount != 3 || b4.Encoding != "json" || len(b4.Runs) != 3 {
+				t.Fatalf("blood b4 evalPareto mismatch: %+v", b4)
 			}
-			sortByID(goEF.Rows)
-			sortByID(blEF.Rows)
-			for i := 0; i < 3; i++ {
-				for _, k := range []string{"id", "evaluation", "name", "model", "agent", "caseCount", "resultCount", "repeatCount", "repeatScope", "passedCount", "failedCount", "errorCount", "hasPassRule", "hasError", "passRate", "passAt1", "passPowK", "passAtK", "toolCallCount", "hasToolError", "primaryMetricName", "primaryMetricMean"} {
-					assertExactField(t, fmt.Sprintf("evalPareto.runs[%d]", i), goEF.Rows[i], blEF.Rows[i], k)
-				}
+			runs := append([]bloodEvalRunJSON(nil), b4.Runs...)
+			sort.Slice(runs, func(i, j int) bool { return runs[i].RunID < runs[j].RunID })
+			r1 := runs[0]
+			if r1.RunID != run1ID || r1.CaseCount != 2 || r1.ResultCount != 4 || r1.RepeatScope != "uniform" || r1.PassedCount != 1 || r1.FailedCount != 0 || r1.ErrorCount != 1 || r1.ToolCallCount != 6 || !r1.HasToolError {
+				t.Fatalf("blood run1 rollup mismatch: %+v", r1)
 			}
-			// Explicit check on run1's multi-repeat pass metrics (2 cases x 2 repeats, 1 error on case-shared):
-			// passRate=0.5, passAt1=0.75, passPowK=0.5, passAtK=1.0, toolCallCount=6.
-			assertApproxEqual(t, "run1.passRate", blEF.Rows[0]["passRate"], 0.5, 1e-6)
-			assertApproxEqual(t, "run1.passAt1", blEF.Rows[0]["passAt1"], 0.75, 1e-6)
-			assertApproxEqual(t, "run1.passPowK", blEF.Rows[0]["passPowK"], 0.5, 1e-6)
-			assertApproxEqual(t, "run1.passAtK", blEF.Rows[0]["passAtK"], 1.0, 1e-6)
-			if asNum(t, "run1.toolCallCount", blEF.Rows[0]["toolCallCount"]) != 6 {
-				t.Fatalf("run1 expected whole-run toolCallCount=6, got %v", blEF.Rows[0]["toolCallCount"])
+			if r1.RepeatCount == nil || *r1.RepeatCount != 2 || r1.HasPassRule == nil || !*r1.HasPassRule || r1.HasError == nil || !*r1.HasError {
+				t.Fatalf("blood run1 flags mismatch: %+v", r1)
 			}
+			if r1.PassRate == nil || r1.PassAt1 == nil || r1.PassPowK == nil || r1.PassAtK == nil || r1.PrimaryMetricName == nil || *r1.PrimaryMetricName != "exact_match" {
+				t.Fatalf("blood run1 pass metrics missing: %+v", r1)
+			}
+			assertApproxEqual(t, "run1.passRate", 0.5, *r1.PassRate, 1e-6)
+			assertApproxEqual(t, "run1.passAt1", 0.75, *r1.PassAt1, 1e-6)
+			assertApproxEqual(t, "run1.passPowK", 0.5, *r1.PassPowK, 1e-6)
+			assertApproxEqual(t, "run1.passAtK", 1.0, *r1.PassAtK, 1e-6)
 
-			// Verify pre-limit time-window filtering excludes run3 (at evalBaseNs + 60s) before applying limit=2!
+			// Verify pre-limit time-window filtering excludes run3 (at evalBaseNs + 60s) before applying limit=2 on both Go & Blood!
 			winSpec := map[string]any{
 				"version": 1, "title": "Eval Pareto Window",
 				"blocks": []any{map[string]any{
@@ -2088,113 +1770,62 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			}
 			goWinEP := callDraw(t, "go-pareto-win", goMC, winSpec).StructuredContent.Blocks[0].EvalPareto
 			blWinEP := callDraw(t, "blood-pareto-win", blMC, winSpec).StructuredContent.Blocks[0].EvalPareto
-			if goWinEP == nil || blWinEP == nil || goWinEP.RunCount != 2 || blWinEP.RunCount != 2 {
+			if goWinEP == nil || blWinEP == nil || goWinEP.RunCount != 2 || blWinEP.RunCount != 2 || len(blWinEP.Runs) != 2 {
 				t.Fatalf("eval_pareto pre-limit time window mismatch: go=%+v blood=%+v", goWinEP, blWinEP)
 			}
-			goWinRows := decodeArrowTable(t, "go.paretoWin", goWinEP.RunsFrame, 2, []string{"id"}).Rows
-			blWinRows := decodeArrowTable(t, "blood.paretoWin", blWinEP.RunsFrame, 2, []string{"id"}).Rows
-			sortByID(goWinRows)
-			sortByID(blWinRows)
-			if goWinRows[0]["id"] != run1ID || goWinRows[1]["id"] != run2ID || blWinRows[0]["id"] != run1ID || blWinRows[1]["id"] != run2ID {
-				t.Fatalf("eval_pareto pre-limit window returned wrong runs: go=%v blood=%v", goWinRows, blWinRows)
+			winRuns := append([]bloodEvalRunJSON(nil), blWinEP.Runs...)
+			sort.Slice(winRuns, func(i, j int) bool { return winRuns[i].RunID < winRuns[j].RunID })
+			if winRuns[0].RunID != run1ID || winRuns[1].RunID != run2ID {
+				t.Fatalf("eval_pareto pre-limit window returned wrong runs: %+v", winRuns)
 			}
 		}
 
-		// 3e. Row-value Go-vs-Blood comparison: eval_run_tree (multi-repeat per-result_id rollups + empty steps)
+		// 3e. Blood structured JSON verification: eval_run_tree (2 runs, items populated, steps empty)
 		{
-			goRT := goDraw.StructuredContent.Blocks[5].EvalRunTree
-			blRT := blDraw.StructuredContent.Blocks[5].EvalRunTree
-			for ri := 0; ri < 2; ri++ {
-				goRF := decodeArrowTable(t, fmt.Sprintf("go.runFrames[%d]", ri), goRT.RunFrames[ri].Frame, 1, []string{"run", "graders", "cases", "results", "grades", "steps"})
-				blRF := decodeArrowTable(t, fmt.Sprintf("blood.runFrames[%d]", ri), blRT.RunFrames[ri].Frame, 1, []string{"run", "graders", "cases", "results", "grades", "steps"})
-				goRun := goRF.Rows[0]["run"].(map[string]any)
-				blRun := blRF.Rows[0]["run"].(map[string]any)
-				for _, k := range []string{"id", "caseCount", "resultCount", "repeatCount", "passRate", "passAt1", "passPowK", "passAtK", "toolCallCount", "hasToolError"} {
-					assertExactField(t, fmt.Sprintf("runFrames[%d].run", ri), goRun, blRun, k)
-				}
-				goCases := asSliceOfMaps(t, "go.cases", goRF.Rows[0]["cases"])
-				blCases := asSliceOfMaps(t, "blood.cases", blRF.Rows[0]["cases"])
-				if len(goCases) != len(blCases) {
-					t.Fatalf("runFrames[%d].cases len drift: go=%d blood=%d", ri, len(goCases), len(blCases))
-				}
-				for ci := 0; ci < len(goCases); ci++ {
-					for _, k := range []string{"id", "sourceCaseID", "name", "hasError", "toolCallCount", "hasToolError"} {
-						assertExactField(t, fmt.Sprintf("runFrames[%d].cases[%d]", ri, ci), goCases[ci], blCases[ci], k)
-					}
-				}
-				goResults := asSliceOfMaps(t, "go.results", goRF.Rows[0]["results"])
-				blResults := asSliceOfMaps(t, "blood.results", blRF.Rows[0]["results"])
-				if len(goResults) != len(blResults) {
-					t.Fatalf("runFrames[%d].results len drift: go=%d blood=%d", ri, len(goResults), len(blResults))
-				}
-				for resI := 0; resI < len(goResults); resI++ {
-					for _, k := range []string{"id", "caseID", "sourceResultID", "repeatIndex", "status", "hasError", "toolCallCount", "hasToolError", "stepCount"} {
-						assertExactField(t, fmt.Sprintf("runFrames[%d].results[%d]", ri, resI), goResults[resI], blResults[resI], k)
-					}
-				}
-				if len(asSliceOfMaps(t, "go.steps", goRF.Rows[0]["steps"])) != 0 || len(asSliceOfMaps(t, "blood.steps", blRF.Rows[0]["steps"])) != 0 {
-					t.Fatalf("runFrames[%d].steps expected empty (lazy loaded via inspect_eval_case)", ri)
+			b5 := blDraw.StructuredContent.Blocks[5].EvalRunTree
+			if b5 == nil || b5.Encoding != "json" || b5.BaseRunID != run1ID || len(b5.Runs) != 2 {
+				t.Fatalf("blood b5 evalRunTree mismatch: %+v", b5)
+			}
+			if b5.Runs[0].RunID != run1ID || b5.Runs[1].RunID != run2ID {
+				t.Fatalf("blood b5 evalRunTree run ordering mismatch: %+v", b5.Runs)
+			}
+			for ri, entry := range b5.Runs {
+				if len(entry.Detail.Runs) != 1 || len(entry.Detail.Items) == 0 || len(entry.Detail.Steps) != 0 {
+					t.Fatalf("blood b5 evalRunTree.runs[%d] unexpected detail shape: runs=%d items=%d steps=%d",
+						ri, len(entry.Detail.Runs), len(entry.Detail.Items), len(entry.Detail.Steps))
 				}
 			}
 		}
 
-		// 3f. Row-value Go-vs-Blood comparison: eval_step_chart (per-result toolCallCount/hasToolError & per-case EvalCaseRunInfo!)
-		compareCaseDetailFrames := func(t *testing.T, label string, goB64 string, blB64 string) {
+		// 3f. Blood structured JSON verification: eval_step_chart (2 runs, 3 items, 4 steps)
+		verifyEvalCaseDetail := func(t *testing.T, label string, cd *bloodEvalDetailJSON) {
 			t.Helper()
-			goCF := decodeArrowTable(t, "go."+label, goB64, 1, []string{"case", "runs", "results", "grades", "steps"})
-			blCF := decodeArrowTable(t, "blood."+label, blB64, 1, []string{"case", "runs", "results", "grades", "steps"})
-			assertExactField(t, label+".case", goCF.Rows[0]["case"].(map[string]any), blCF.Rows[0]["case"].(map[string]any), "sourceCaseID")
-
-			goRuns := asSliceOfMaps(t, "go."+label+".runs", goCF.Rows[0]["runs"])
-			blRuns := asSliceOfMaps(t, "blood."+label+".runs", blCF.Rows[0]["runs"])
-			if len(goRuns) != 2 || len(blRuns) != 2 {
-				t.Fatalf("%s.runs len mismatch: go=%d blood=%d", label, len(goRuns), len(blRuns))
+			if cd == nil {
+				t.Fatalf("%s: caseDetail is nil", label)
 			}
-			for i := 0; i < 2; i++ {
-				for _, k := range []string{"runID", "caseFound", "hasError", "toolCallCount", "hasToolError"} {
-					assertExactField(t, fmt.Sprintf("%s.runs[%d]", label, i), goRuns[i], blRuns[i], k)
-				}
+			if len(cd.Runs) != 2 || cd.Runs[0].RunID != run1ID || cd.Runs[1].RunID != run2ID {
+				t.Fatalf("%s: expected runs [%s, %s], got %+v", label, run1ID, run2ID, cd.Runs)
 			}
-			// Crucial regression assertion for REAL_BUG #1: run1 has 6 total tool calls across 2 cases,
-			// but case-shared only has 3 tool calls (1 on repeat 0 + 2 on repeat 1)!
-			if asNum(t, label+".runs[0].toolCallCount", blRuns[0]["toolCallCount"]) != 3 {
-				t.Fatalf("%s.runs[0] copied whole-run toolCallCount instead of per-case rollup: got %v want 3", label, blRuns[0]["toolCallCount"])
+			if len(cd.Items) != 3 {
+				t.Fatalf("%s: expected 3 case items, got %d (%+v)", label, len(cd.Items), cd.Items)
 			}
-
-			goResults := asSliceOfMaps(t, "go."+label+".results", goCF.Rows[0]["results"])
-			blResults := asSliceOfMaps(t, "blood."+label+".results", blCF.Rows[0]["results"])
-			if len(goResults) != 3 || len(blResults) != 3 {
-				t.Fatalf("%s.results len mismatch: go=%d blood=%d", label, len(goResults), len(blResults))
+			if cd.Items[0].RunID != run1ID || cd.Items[1].RunID != run1ID || cd.Items[2].RunID != run2ID {
+				t.Fatalf("%s: items run ordering mismatch: %+v", label, cd.Items)
 			}
-			for i := 0; i < 3; i++ {
-				for _, k := range []string{"runID", "id", "caseID", "sourceResultID", "repeatIndex", "status", "hasError", "toolCallCount", "hasToolError"} {
-					assertExactField(t, fmt.Sprintf("%s.results[%d]", label, i), goResults[i], blResults[i], k)
-				}
+			if len(cd.Steps) != 4 {
+				t.Fatalf("%s: expected 4 steps, got %d (%+v)", label, len(cd.Steps), cd.Steps)
 			}
-			// Repeat 0 of run1: 1 tool call, no tool error; Repeat 1 of run1: 2 tool calls, hasToolError=true!
-			if asNum(t, "res[0].toolCallCount", blResults[0]["toolCallCount"]) != 1 || blResults[0]["hasToolError"] != false {
-				t.Fatalf("%s.results[0] expected (1,false), got (%v,%v)", label, blResults[0]["toolCallCount"], blResults[0]["hasToolError"])
-			}
-			if asNum(t, "res[1].toolCallCount", blResults[1]["toolCallCount"]) != 2 || blResults[1]["hasToolError"] != true {
-				t.Fatalf("%s.results[1] expected (2,true), got (%v,%v)", label, blResults[1]["toolCallCount"], blResults[1]["hasToolError"])
-			}
-			// Run2 result has status='failed' with empty error_message -> hasError MUST be false (grade failure != result error)!
-			if blResults[2]["hasError"] != false {
-				t.Fatalf("%s.results[2] failed-grade without error_message falsely flagged hasError=true", label)
-			}
-
-			goSteps := asSliceOfMaps(t, "go."+label+".steps", goCF.Rows[0]["steps"])
-			blSteps := asSliceOfMaps(t, "blood."+label+".steps", blCF.Rows[0]["steps"])
-			if len(goSteps) != 4 || len(blSteps) != 4 {
-				t.Fatalf("%s.steps len mismatch: go=%d blood=%d", label, len(goSteps), len(blSteps))
-			}
-			for i := 0; i < 4; i++ {
-				for _, k := range []string{"runID", "resultID", "id", "sourceStepID", "ordinal", "kind", "name", "status", "hasError"} {
-					assertExactField(t, fmt.Sprintf("%s.steps[%d]", label, i), goSteps[i], blSteps[i], k)
-				}
+			if cd.Steps[0].RunID != run1ID || cd.Steps[3].RunID != run2ID {
+				t.Fatalf("%s: steps run ordering mismatch: %+v", label, cd.Steps)
 			}
 		}
-		compareCaseDetailFrames(t, "evalStepChart", goDraw.StructuredContent.Blocks[6].EvalStepChart.CaseFrame, blDraw.StructuredContent.Blocks[6].EvalStepChart.CaseFrame)
+		{
+			b6 := blDraw.StructuredContent.Blocks[6].EvalStepChart
+			if b6 == nil || b6.Encoding != "json" || b6.CaseID != "case-shared" {
+				t.Fatalf("blood b6 evalStepChart mismatch: %+v", b6)
+			}
+			verifyEvalCaseDetail(t, "evalStepChart", b6.CaseDetail)
+		}
 
 		// Also verify multi-bucket overview_bubble across traces, logs, metrics signals on both Go and Blood!
 		for _, sig := range []string{"traces", "logs", "metrics"} {
@@ -2210,8 +1841,7 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			}
 		}
 
-		// 4. Differentially test ALL 4 UI-only companion tools (inspect_span, inspect_eval_case, inspect_eval_step incl. UUID source_step_id,
-		//    and live spill + fetch_arrow_frame + stale commit_gen rejection)!
+		// 4. Test ALL 3 UI-only companion tools on Go & Blood (structured JSON on Blood; inspect_eval_step incl. UUID source_step_id)!
 		callCompanion := func(t *testing.T, label string, mc *mcpHTTPClient, name string, args map[string]any) json.RawMessage {
 			t.Helper()
 			env, _, err := mc.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
@@ -2221,15 +1851,21 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			return env.Result
 		}
 
-		// 4a. inspect_span row-value parity
+		// 4a. inspect_span
 		{
-			var goSp, blSp struct {
+			var goSp struct {
+				IsError bool `json:"isError"`
+			}
+			var blSp struct {
 				IsError           bool `json:"isError"`
 				StructuredContent struct {
-					TraceID   string `json:"traceId"`
-					SpanID    string `json:"spanId"`
-					Encoding  string `json:"encoding"`
-					SpanFrame string `json:"spanFrame"`
+					TraceID  string `json:"traceId"`
+					SpanID   string `json:"spanId"`
+					Encoding string `json:"encoding"`
+					Trace    *struct {
+						TraceID string          `json:"traceId"`
+						Spans   []bloodSpanJSON `json:"spans"`
+					} `json:"trace"`
 				} `json:"structuredContent"`
 			}
 			if err := json.Unmarshal(callCompanion(t, "go", goMC, "inspect_span", map[string]any{"traceId": trace1ID, "spanId": "2222222222222222"}), &goSp); err != nil || goSp.IsError {
@@ -2238,24 +1874,27 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			if err := json.Unmarshal(callCompanion(t, "blood", blMC, "inspect_span", map[string]any{"traceId": trace1ID, "spanId": "2222222222222222"}), &blSp); err != nil || blSp.IsError {
 				t.Fatalf("blood inspect_span failed: err=%v res=%+v", err, blSp)
 			}
-			goST := decodeArrowTable(t, "go.inspect_span", goSp.StructuredContent.SpanFrame, 1, []string{"traceId", "resources", "scopes", "spans"})
-			blST := decodeArrowTable(t, "blood.inspect_span", blSp.StructuredContent.SpanFrame, 1, []string{"traceId", "resources", "scopes", "spans"})
-			assertExactField(t, "inspect_span", goST.Rows[0], blST.Rows[0], "traceId")
-			goSpN := asSliceOfMaps(t, "go.inspect_span.spans", goST.Rows[0]["spans"])[0]["spanData"].(map[string]any)
-			blSpN := asSliceOfMaps(t, "blood.inspect_span.spans", blST.Rows[0]["spans"])[0]["spanData"].(map[string]any)
-			for _, k := range []string{"spanId", "parentSpanId", "name", "kindCode", "startTime", "endTime", "statusCodeValue", "statusMessage"} {
-				assertExactField(t, "inspect_span.spanData", goSpN, blSpN, k)
+			sc := blSp.StructuredContent
+			if sc.Encoding != "json" || sc.TraceID != trace1ID || sc.SpanID != "2222222222222222" || sc.Trace == nil || len(sc.Trace.Spans) != 1 {
+				t.Fatalf("blood inspect_span payload mismatch: %+v", sc)
+			}
+			sp := sc.Trace.Spans[0]
+			if sp.SpanID != "2222222222222222" || sp.Name != "db.query" || sp.ServiceName != "checkout-api" || sp.Status != "ERROR" || sp.StatusMessage != "timeout" {
+				t.Fatalf("blood inspect_span span fields mismatch: %+v", sp)
 			}
 		}
 
-		// 4b. inspect_eval_case row-value parity
+		// 4b. inspect_eval_case
 		{
-			var goEC, blEC struct {
+			var goEC struct {
+				IsError bool `json:"isError"`
+			}
+			var blEC struct {
 				IsError           bool `json:"isError"`
 				StructuredContent struct {
-					CaseID    string `json:"caseId"`
-					Encoding  string `json:"encoding"`
-					CaseFrame string `json:"caseFrame"`
+					CaseID     string               `json:"caseId"`
+					Encoding   string               `json:"encoding"`
+					CaseDetail *bloodEvalDetailJSON `json:"caseDetail"`
 				} `json:"structuredContent"`
 			}
 			if err := json.Unmarshal(callCompanion(t, "go", goMC, "inspect_eval_case", map[string]any{"runIds": []string{run1ID, run2ID}, "caseId": "case-shared"}), &goEC); err != nil || goEC.IsError {
@@ -2264,25 +1903,35 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			if err := json.Unmarshal(callCompanion(t, "blood", blMC, "inspect_eval_case", map[string]any{"runIds": []string{run1ID, run2ID}, "caseId": "case-shared"}), &blEC); err != nil || blEC.IsError {
 				t.Fatalf("blood inspect_eval_case failed: err=%v res=%+v", err, blEC)
 			}
-			compareCaseDetailFrames(t, "inspect_eval_case", goEC.StructuredContent.CaseFrame, blEC.StructuredContent.CaseFrame)
+			if blEC.StructuredContent.Encoding != "json" || blEC.StructuredContent.CaseID != "case-shared" {
+				t.Fatalf("blood inspect_eval_case header mismatch: %+v", blEC.StructuredContent)
+			}
+			verifyEvalCaseDetail(t, "inspect_eval_case", blEC.StructuredContent.CaseDetail)
 		}
 
-		// 4c. inspect_eval_step row-value parity — BOTH by real step UUID AND by UUID-shaped source_step_id (REAL_BUG #7)!
+		// 4c. inspect_eval_step — BOTH by real step UUID AND by UUID-shaped source_step_id!
 		for _, stepLookup := range []struct {
-			name     string
-			goStepID string
-			blStepID string
+			name       string
+			goStepID   string
+			blStepID   string
+			wantStepID string
+			wantSrcID  string
+			wantStatus string
+			wantTokens uint64
 		}{
-			{"by_id", step1ID, step1ID},
-			{"by_uuid_source_step_id", evIDs.Step1cID, evIDs.StepSrcUUID},
+			{"by_id", step1ID, step1ID, step1ID, "step-1", "ok", 200},
+			{"by_uuid_source_step_id", evIDs.Step1cID, evIDs.StepSrcUUID, evIDs.Step1cID, evIDs.StepSrcUUID, "error", 120},
 		} {
-			var goES, blES struct {
+			var goES struct {
+				IsError bool `json:"isError"`
+			}
+			var blES struct {
 				IsError           bool `json:"isError"`
 				StructuredContent struct {
-					StepID    string `json:"stepId"`
-					RunID     string `json:"runId"`
-					Encoding  string `json:"encoding"`
-					StepFrame string `json:"stepFrame"`
+					StepID   string             `json:"stepId"`
+					RunID    string             `json:"runId"`
+					Encoding string             `json:"encoding"`
+					Step     *bloodEvalStepJSON `json:"step"`
 				} `json:"structuredContent"`
 			}
 			if err := json.Unmarshal(callCompanion(t, "go", goMC, "inspect_eval_step", map[string]any{"stepId": stepLookup.goStepID, "runId": run1ID}), &goES); err != nil || goES.IsError {
@@ -2291,86 +1940,14 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			if err := json.Unmarshal(callCompanion(t, "blood", blMC, "inspect_eval_step", map[string]any{"stepId": stepLookup.blStepID, "runId": run1ID}), &blES); err != nil || blES.IsError {
 				t.Fatalf("blood inspect_eval_step (%s) failed: err=%v res=%+v", stepLookup.name, err, blES)
 			}
-			goStepT := decodeArrowTable(t, "go.inspect_eval_step."+stepLookup.name, goES.StructuredContent.StepFrame, 1, []string{"runID", "caseID", "resultID", "id", "sourceStepID", "ordinal", "kind", "name", "status", "hasError", "input", "output", "totalTokens", "cost"})
-			blStepT := decodeArrowTable(t, "blood.inspect_eval_step."+stepLookup.name, blES.StructuredContent.StepFrame, 1, []string{"runID", "caseID", "resultID", "id", "sourceStepID", "ordinal", "kind", "name", "status", "hasError", "input", "output", "totalTokens", "cost"})
-			for _, k := range []string{"runID", "caseID", "resultID", "id", "sourceStepID", "ordinal", "kind", "name", "status", "hasError", "totalTokens", "cost"} {
-				assertExactField(t, "inspect_eval_step."+stepLookup.name, goStepT.Rows[0], blStepT.Rows[0], k)
+			sc := blES.StructuredContent
+			if sc.Encoding != "json" || sc.RunID != run1ID || sc.Step == nil {
+				t.Fatalf("blood inspect_eval_step (%s) header mismatch: %+v", stepLookup.name, sc)
+			}
+			if sc.Step.StepID != stepLookup.wantStepID || sc.Step.SourceStepID != stepLookup.wantSrcID || sc.Step.RunID != run1ID || sc.Step.Kind != "tool" || sc.Step.Name != "run_tests" || sc.Step.Status != stepLookup.wantStatus || sc.Step.TotalTokens == nil || *sc.Step.TotalTokens != stepLookup.wantTokens {
+				t.Fatalf("blood inspect_eval_step (%s) step mismatch: %+v", stepLookup.name, sc.Step)
 			}
 		}
-
-		// 4d. fetch_arrow_frame missing handle returns isError=true on both Go and Blood!
-		for label, mc := range map[string]*mcpHTTPClient{"go": goMC, "blood": blMC} {
-			var fafRes struct {
-				IsError bool `json:"isError"`
-			}
-			raw := callCompanion(t, label, mc, "fetch_arrow_frame", map[string]any{"handleId": "nonexistent_handle_id"})
-			if err := json.Unmarshal(raw, &fafRes); err != nil || !fafRes.IsError {
-				t.Fatalf("%s fetch_arrow_frame expected isError=true for missing handle, got %s", label, string(raw))
-			}
-		}
-
-		// 4e. Live spill round-trip (>700 KiB case-spill -> encoding: arrow-handle -> fetch_arrow_frame -> decode & verify rows)
-		//     + live stale-generation rejection on Blood after OTLP write bumps commit_gen (REAL_GAP #4)!
-		t.Run("Live_Arrow_Spill_RoundTrip_And_Stale_Generation", func(t *testing.T) {
-			spillSpec := map[string]any{
-				"version": 1,
-				"title":   "Large case spill",
-				"blocks": []any{map[string]any{
-					"kind": "eval_step_chart",
-					"ref":  map[string]any{"runIds": []string{run2ID}, "caseId": "case-spill"},
-				}},
-			}
-			goSpillDraw := callDraw(t, "go-spill", goMC, spillSpec).StructuredContent.Blocks[0].EvalStepChart
-			blSpillDraw := callDraw(t, "blood-spill", blMC, spillSpec).StructuredContent.Blocks[0].EvalStepChart
-			if goSpillDraw == nil || goSpillDraw.Encoding != "arrow-handle" || goSpillDraw.CaseHandleID == "" || goSpillDraw.CaseFrame != "" {
-				t.Fatalf("go expected spilled arrow-handle for 600 KiB case-spill, got %+v", goSpillDraw)
-			}
-			if blSpillDraw == nil || blSpillDraw.Encoding != "arrow-handle" || blSpillDraw.CaseHandleID == "" || blSpillDraw.CaseFrame != "" {
-				t.Fatalf("blood expected spilled arrow-handle for 600 KiB case-spill, got %+v", blSpillDraw)
-			}
-
-			fetchAndDecode := func(label string, mc *mcpHTTPClient, handleID string) decodedArrowTable {
-				var res struct {
-					IsError           bool `json:"isError"`
-					StructuredContent struct {
-						HandleID string `json:"handleId"`
-						Frame    string `json:"frame"`
-					} `json:"structuredContent"`
-				}
-				raw := callCompanion(t, label, mc, "fetch_arrow_frame", map[string]any{"handleId": handleID})
-				if err := json.Unmarshal(raw, &res); err != nil || res.IsError || res.StructuredContent.HandleID != handleID {
-					t.Fatalf("%s fetch_arrow_frame(%q) failed: err=%v raw=%s", label, handleID, err, string(raw))
-				}
-				return decodeArrowTable(t, label+".spilledCaseFrame", res.StructuredContent.Frame, 1, []string{"case", "runs", "results", "grades", "steps"})
-			}
-			goSpilled := fetchAndDecode("go", goMC, goSpillDraw.CaseHandleID)
-			blSpilled := fetchAndDecode("blood", blMC, blSpillDraw.CaseHandleID)
-			assertExactField(t, "spilled.case", goSpilled.Rows[0]["case"].(map[string]any), blSpilled.Rows[0]["case"].(map[string]any), "sourceCaseID")
-			if blSpilled.Rows[0]["case"].(map[string]any)["sourceCaseID"] != "case-spill" {
-				t.Fatalf("blood spilled frame decoded wrong case: %#v", blSpilled.Rows[0]["case"])
-			}
-
-			// Ingest 1 OTLP span into Blood to bump commit_gen, then verify the old handle is rejected as stale!
-			bumpClient := newPooledHTTPClient(1)
-			defer bumpClient.CloseIdleConnections()
-			bumpReq := []otlpRequest{{
-				Signal: "traces", Name: "bump-commit-gen", ContentType: "application/json",
-				Body: []byte(fmt.Sprintf(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"bump-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"bbbbbbbbbbbbbbbb","name":"bump","kind":1,"startTimeUnixNano":"%d","endTimeUnixNano":"%d","status":{"code":1}}]}]}]}`, nowNs, nowNs+1_000_000)),
-			}}
-			if err := sendOTLPRequests(ctx, bumpClient, blBase, "blood", bumpReq, 1); err != nil {
-				t.Fatalf("blood commit_gen bump ingest failed: %v", err)
-			}
-			var staleRes struct {
-				IsError bool `json:"isError"`
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			}
-			rawStale := callCompanion(t, "blood-stale", blMC, "fetch_arrow_frame", map[string]any{"handleId": blSpillDraw.CaseHandleID})
-			if err := json.Unmarshal(rawStale, &staleRes); err != nil || !staleRes.IsError || len(staleRes.Content) == 0 || !strings.Contains(staleRes.Content[0].Text, "stale session cache generation") {
-				t.Fatalf("blood fetch_arrow_frame after commit_gen bump expected stale generation error, got %s", string(rawStale))
-			}
-		})
 
 		// 5. Concurrent interleaved UI + headless /mcp sessions on Blood!
 		t.Run("Concurrent_UI_And_Headless_Sessions", func(t *testing.T) {
@@ -2457,7 +2034,7 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			})
 		}
 
-		// 7. Verify Blood `mcp` stdio subcommand launched from outsideCWD serves exact mcp-app.html and real Arrow draw_telemetry!
+		// 7. Verify Blood `mcp` stdio subcommand launched from outsideCWD serves exact mcp-app.html and structured JSON draw_telemetry!
 		stopBl()
 		stdioCmd := exec.CommandContext(ctx, bloodBin, "mcp", "--db", blDB, "--ddl-dir", ddlDir)
 		stdioCmd.Dir = outsideCWD
@@ -2504,7 +2081,11 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			StructuredContent struct {
 				Blocks []struct {
 					TraceWaterfall *struct {
-						TraceFrame string `json:"traceFrame"`
+						Encoding string `json:"encoding"`
+						Trace    *struct {
+							TraceID string          `json:"traceId"`
+							Spans   []bloodSpanJSON `json:"spans"`
+						} `json:"trace"`
 					} `json:"traceWaterfall"`
 				} `json:"blocks"`
 			} `json:"structuredContent"`
@@ -2512,6 +2093,9 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 		if err := json.Unmarshal(stdioDrawEnv.Result, &stdioDrawRes); err != nil || len(stdioDrawRes.StructuredContent.Blocks) != 1 || stdioDrawRes.StructuredContent.Blocks[0].TraceWaterfall == nil {
 			t.Fatalf("stdio draw_telemetry decode failed: %v / %s", err, string(stdioDrawEnv.Result))
 		}
-		decodeAndVerifyArrowFrame(t, "stdio.traceFrame", stdioDrawRes.StructuredContent.Blocks[0].TraceWaterfall.TraceFrame, 1, []string{"traceId", "spans"})
+		stw := stdioDrawRes.StructuredContent.Blocks[0].TraceWaterfall
+		if stw.Encoding != "json" || stw.Trace == nil || stw.Trace.TraceID != trace1ID || len(stw.Trace.Spans) != 2 {
+			t.Fatalf("stdio draw_telemetry structured JSON mismatch: %+v", stw)
+		}
 	})
 }

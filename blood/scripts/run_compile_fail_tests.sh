@@ -36,9 +36,6 @@ if [ -d "$ROOT/pkg/metrics_math" ]; then
 fi
 copy_pkg "pkg/redaction"
 copy_pkg "pkg/variant"
-if [ -d "$ROOT/pkg/arrow_ipc" ]; then
-  copy_pkg "pkg/arrow_ipc"
-fi
 if [ -d "$ROOT/pkg/duckdb_sys" ]; then
   copy_pkg "pkg/duckdb_sys"
   if [ -d "$ROOT/pkg/duckdb_sys/vendor" ]; then

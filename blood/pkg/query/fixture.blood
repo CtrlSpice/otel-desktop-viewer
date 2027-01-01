@@ -1,0 +1,478 @@
+namespace query
+
+// Pure In-Memory Engine.Fixture Layer (zero DuckDB/Fs/Net for fast tests).
+
+/// Mutable in-memory fixture backing `Engine.Fixture` for deterministic MCP/CLI tests.
+pub struct FixtureData {
+    pub snapshot: SessionSnapshot
+    pub discover: DiscoverResult
+    pub traces: Vec<TraceSummary>
+    pub trace_details: Vec<TraceDetail>
+    pub logs: Vec<LogSummary>
+    pub log_details: Vec<LogDetail>
+    pub severity_histogram: SeverityHistogram
+    pub metrics: Vec<MetricSummary>
+    pub metric_details: Vec<MetricDetail>
+    pub eval_runs: Vec<EvalRunSummary>
+    pub eval_error_facets: Vec<EvalErrorFacet>
+    pub eval_tags: Vec<EvalTagRecord>
+    pub eval_details: Vec<EvalDetail>
+    pub sql_result: SqlQueryResult
+}
+
+pub fn FixtureData.empty(epoch: session.Epoch, commit_gen: session.CommitGen) -> FixtureData {
+    let rej = ingest.RejectionRing.new(ingest.SessionEpoch.initial()).snapshot()
+    FixtureData {
+        snapshot: SessionSnapshot {
+            epoch: epoch.clone()
+            commit_gen: commit_gen
+            schema_version: store.SCHEMA_VERSION
+            db_path: ":fixture:"
+            mode: session.CatalogMode.Managed
+            rejections: rej.clone()
+        }
+        discover: DiscoverResult {
+            epoch: epoch.clone()
+            commit_gen: commit_gen
+            schema_version: store.SCHEMA_VERSION
+            counts: SignalCounts {}
+            time_bounds: SignalTimeBounds {}
+            services: []
+            connections: []
+            top_attribute_keys: []
+            attribute_values: []
+            top_metric_names: []
+            rejections: move rej
+        }
+        traces: []
+        trace_details: []
+        logs: []
+        log_details: []
+        severity_histogram: SeverityHistogram {}
+        metrics: []
+        metric_details: []
+        eval_runs: []
+        eval_error_facets: []
+        eval_tags: []
+        eval_details: []
+        sql_result: SqlQueryResult {
+            epoch: epoch.clone()
+            commit_gen: commit_gen
+            columns: []
+            rows: []
+            truncated: false
+        }
+    }
+}
+
+priv fn fixture_overview_buckets(
+    f: FixtureData
+    req: OverviewBubbleQuery
+) -> (Option<u64>, Option<u64>, Option<u64>, Vec<OverviewBubbleBucket>) {
+    let width_ns: u64 = 60_000_000_000u64
+    let has_data = match req.signal {
+        .Home => f.discover.counts.spans + f.discover.counts.logs + f.discover.counts.metric_points > 0u64
+        .Traces => f.discover.counts.spans > 0u64
+        .Logs => f.discover.counts.logs > 0u64
+        .Metrics => f.discover.counts.metric_points > 0u64
+    }
+    if !has_data {
+        return (req.start_time_ns, req.end_time_ns, .None, [])
+    }
+    let eff_start: u64 = match req.start_time_ns {
+        .Some(s) => s
+        .None => match f.discover.time_bounds.traces {
+            .Some(tb) => tb.min_ns.as_u64()
+            .None => 1_000_000_000u64
+        }
+    }
+    let eff_end: u64 = match req.end_time_ns {
+        .Some(e) => e
+        .None => match f.discover.time_bounds.traces {
+            .Some(tb) => tb.max_ns.as_u64()
+            .None => eff_start + width_ns
+        }
+    }
+    let b_start = (eff_start / width_ns) * width_ns
+    let buckets: Vec<OverviewBubbleBucket> = []
+    let y_max: Option<u64> = .None
+    for i in 0u64..f.discover.services.len() {
+        let s = f.discover.services[i]
+        if req.service_name is .Some(want) && !want.is_empty() && s.name != want {
+            continue
+        }
+        match req.signal {
+            .Home => {
+                let tot = s.span_count + s.log_count + s.metric_count
+                if tot > 0u64 {
+                    let tc = if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        trace_count: tc
+                        metric_datapoint_count: s.metric_count
+                        log_count: s.log_count
+                        total_count: tc + s.metric_count + s.log_count
+                        error_span_count: s.error_span_count
+                        error_log_count: 0u64
+                        error_count: s.error_span_count
+                    })
+                }
+            }
+            .Traces => {
+                if s.span_count > 0u64 {
+                    let dur = if eff_end >= eff_start { eff_end - eff_start } else { 0u64 }
+                    y_max = .Some(dur)
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        trace_count: 1u64
+                        error_count: if s.error_span_count > 0u64 { 1u64 } else { 0u64 }
+                        median_duration_ns: .Some(dur)
+                        max_duration_ns: .Some(dur)
+                    })
+                }
+            }
+            .Logs => {
+                if s.log_count > 0u64 {
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        severity_category: "INFO"
+                        log_count: s.log_count
+                        error_count: 0u64
+                    })
+                }
+            }
+            .Metrics => {
+                if s.metric_count > 0u64 {
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        metric_count: s.metric_count
+                        datapoint_count: f.discover.counts.metric_points
+                    })
+                }
+            }
+        }
+    }
+    (.Some(eff_start), .Some(eff_end), y_max, move buckets)
+}
+
+pub layer Engine.Fixture(
+    state: std.sync.Shared<std.sync.Mutex<FixtureData>>
+): Engine {
+    fn epoch_state() -> SessionSnapshot fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f => f.snapshot.clone() }
+    }
+
+    fn discover_telemetry(_req: DiscoverRequest) -> DiscoverResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let d = f.discover.clone()
+            DiscoverResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                ..d
+            }
+        }
+    }
+
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let (start_t, end_t, y_max, buckets) = fixture_overview_buckets(f, req)
+            let width_ns: u64 = 60_000_000_000u64
+            OverviewBubbleResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: if buckets.is_empty() { .None } else { .Some(width_ns) }
+                y_min_ns: if y_max.is_some() { .Some(0u64) } else { .None }
+                y_max_ns: y_max
+                buckets: move buckets
+            }
+        }
+    }
+
+    fn service_map(_req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let services: Vec<ServiceMapNodeRecord> = []
+            for i in 0u64..f.discover.services.len() {
+                let s = f.discover.services[i]
+                services.push(ServiceMapNodeRecord {
+                    service_identity: s.name.clone()
+                    service_namespace: ""
+                    service_name: s.name.clone()
+                    trace_count: if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                    span_count: s.span_count
+                    error_span_count: s.error_span_count
+                    log_count: s.log_count
+                    metric_count: s.metric_count
+                })
+            }
+            let edges: Vec<ServiceMapEdgeRecord> = []
+            for i in 0u64..f.discover.connections.len() {
+                let c = f.discover.connections[i]
+                edges.push(ServiceMapEdgeRecord {
+                    source_identity: c.source_service.clone()
+                    target_identity: c.target_service.clone()
+                    span_count: c.span_count
+                    trace_count: if c.span_count > 0u64 { 1u64 } else { 0u64 }
+                    error_span_count: c.error_count
+                })
+            }
+            let total_services = services.len()
+            ServiceMapResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                services: move services
+                edges: move edges
+                total_services: total_services
+            }
+        }
+    }
+
+    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<TraceSummary> = []
+            let truncated = for i in 0u64..f.traces.len() {
+                let t = f.traces[i]
+                if req.service_name is .Some(svc) && !svc.is_empty() && t.root_service != svc {
+                    continue
+                }
+                if req.span_name is .Some(nm) && !nm.is_empty() && t.root_span_name != nm {
+                    continue
+                }
+                if out.len() >= lim {
+                    break true
+                }
+                out.push(t.clone())
+            } else {
+                false
+            }
+            TraceSearchResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                traces: move out
+                truncated: truncated
+            }
+        }
+    }
+
+    fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error } {
+        let res: Result<TraceDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
+            for i in 0u64..f.trace_details.len() {
+                let td = f.trace_details[i]
+                let match_tid = match req.trace_id {
+                    .Some(tid) => td.trace_id == tid
+                    .None => true
+                }
+                if match_tid {
+                    let copied = td.clone()
+                    return Result.Ok(TraceDetail {
+                        epoch: f.snapshot.epoch.clone()
+                        commit_gen: f.snapshot.commit_gen
+                        ..copied
+                    })
+                }
+            }
+            Result.Err(Error.not_found("trace not found in fixture"))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<LogSummary> = []
+            let truncated = if req.count_only {
+                false
+            } else {
+                for i in 0u64..f.logs.len() {
+                    let l = f.logs[i]
+                    if req.service_name is .Some(svc) && !svc.is_empty() && l.service_name != svc {
+                        continue
+                    }
+                    if out.len() >= lim {
+                        break true
+                    }
+                    out.push(l.clone())
+                } else {
+                    false
+                }
+            }
+            LogSearchResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                total_matching: f.severity_histogram.total()
+                severity_histogram: f.severity_histogram
+                logs: move out
+                truncated: truncated
+            }
+        }
+    }
+
+    fn get_log(log_id: ids.EntityUuid) -> LogDetail fails { Error } {
+        let res: Result<LogDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
+            for i in 0u64..f.log_details.len() {
+                if f.log_details[i].log_id == log_id {
+                    let copied = f.log_details[i].clone()
+                    return Result.Ok(LogDetail {
+                        epoch: f.snapshot.epoch.clone()
+                        commit_gen: f.snapshot.commit_gen
+                        ..copied
+                    })
+                }
+            }
+            Result.Err(Error.not_found("log not found in fixture"))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn search_metrics(req: MetricSearchRequest) -> MetricSearchResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<MetricSummary> = []
+            let truncated = for i in 0u64..f.metrics.len() {
+                let m = f.metrics[i]
+                if req.name is .Some(nm) && !nm.is_empty() && m.name != nm {
+                    continue
+                }
+                if req.service_name is .Some(svc) && !svc.is_empty() && m.service_name != svc {
+                    continue
+                }
+                if out.len() >= lim {
+                    break true
+                }
+                out.push(m.clone())
+            } else {
+                false
+            }
+            MetricSearchResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                metrics: move out
+                truncated: truncated
+            }
+        }
+    }
+
+    fn get_metric(req: GetMetricRequest) -> MetricDetail fails { Error } {
+        let res: Result<MetricDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
+            for i in 0u64..f.metric_details.len() {
+                let md = f.metric_details[i]
+                let match_name = match req.name {
+                    .Some(nm) => md.name == nm
+                    .None => true
+                }
+                if match_name {
+                    let copied = md.clone()
+                    return Result.Ok(MetricDetail {
+                        epoch: f.snapshot.epoch.clone()
+                        commit_gen: f.snapshot.commit_gen
+                        ..copied
+                    })
+                }
+            }
+            Result.Err(Error.not_found("metric not found in fixture"))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<EvalRunSummary> = []
+            let truncated = for i in 0u64..f.eval_runs.len() {
+                let r = f.eval_runs[i]
+                let ts = r.observed_timestamp.as_u64()
+                if req.start_time_ns is .Some(s) && ts < s { continue }
+                if req.end_time_ns is .Some(e) && ts > e { continue }
+                if !req.datasets.is_empty() {
+                    let match_ds = for j in 0u64..req.datasets.len() {
+                        if req.datasets[j] == r.evaluation { break true }
+                    } else {
+                        false
+                    }
+                    if !match_ds { continue }
+                }
+                if !req.run_ids.is_empty() {
+                    let match_id = for j in 0u64..req.run_ids.len() {
+                        if req.run_ids[j] == r.run_id { break true }
+                    } else {
+                        false
+                    }
+                    if !match_id { continue }
+                }
+                if out.len() >= lim {
+                    break true
+                }
+                out.push(r.clone())
+            } else {
+                false
+            }
+            EvalSearchResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                kind: req.kind
+                runs: move out
+                error_facets: f.eval_error_facets.clone()
+                tags: f.eval_tags.clone()
+                truncated: truncated
+            }
+        }
+    }
+
+    fn get_eval(_req: GetEvalRequest) -> EvalDetail fails { Error } {
+        let res: Result<EvalDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
+            if !f.eval_details.is_empty() {
+                let copied = f.eval_details[0u64].clone()
+                return Result.Ok(EvalDetail {
+                    epoch: f.snapshot.epoch.clone()
+                    commit_gen: f.snapshot.commit_gen
+                    ..copied
+                })
+            }
+            Result.Err(Error.not_found("eval not found in fixture"))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn query_telemetry(sql: str, limit: u64) -> SqlQueryResult fails { Error } {
+        if limit == 0u64 || limit > MAX_QUERY_LIMIT {
+            fail Error.invalid("limit must be between 1 and ${MAX_QUERY_LIMIT}")
+        }
+        if sql.trim().is_empty() {
+            fail Error.read_only("SQL must be non-empty")
+        }
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let copied = f.sql_result.clone()
+            SqlQueryResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                ..copied
+            }
+        }
+    }
+}

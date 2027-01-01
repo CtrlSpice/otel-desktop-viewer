@@ -1133,7 +1133,7 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             let u_tools_raw = dispatch_jsonrpc_traced(state_ref, .Some(u_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\"}", .None).response_json ?? ""
             let u_tools_doc = std.json.Doc.parse(u_tools_raw)?
             let u_tools = u_tools_doc.root().get("result").get()?.get("tools").get()?
-            assert u_tools.len() == 16u64
+            assert u_tools.len() == 15u64
             let draw_tool = u_tools.at(11u64).get()?
             assert draw_tool.get("name").get()?.as_str() == .Some(TOOL_DRAW)
             assert draw_tool.get("_meta").get()?.get("ui").get()?.get("resourceUri").get()?.as_str() == .Some(APP_RESOURCE_URI)
@@ -1142,7 +1142,6 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             assert inspect_span_tool.get("_meta").get()?.get("ui").get()?.get("visibility").get()?.at(0u64).get()?.as_str() == .Some("app")
             assert u_tools.at(13u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_CASE)
             assert u_tools.at(14u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_STEP)
-            assert u_tools.at(15u64).get()?.get("name").get()?.as_str() == .Some(TOOL_FETCH_ARROW_FRAME)
 
             // Headless session also rejects companion UI-only tools.
             let h_inspect = dispatch_jsonrpc_traced(state_ref, .Some(h_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"1111111111111111\"}}}", .None)
@@ -1191,32 +1190,32 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             assert sc_blocks.at(0u64).get()?.get("status").get()?.as_str() == .Some("ok")
             assert sc_blocks.at(6u64).get()?.get("status").get()?.as_str() == .Some("empty")
 
-            // Verify real non-empty base64 Arrow IPC frames on every Arrow-backed block!
+            // Verify clean structured JSON payloads on every block!
             let b0_tw = sc_blocks.at(0u64).get()?.get("traceWaterfall").get()?
-            assert b0_tw.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
-            assert (b0_tw.get("traceFrame").get()?.as_str() ?? "").len() > 32u64
+            assert b0_tw.get("encoding").get()?.as_str() == .Some("json")
+            assert b0_tw.get("trace").get()?.get("spans").get()?.len() == 2u64
             let b1_mc = sc_blocks.at(1u64).get()?.get("metricChart").get()?
-            assert b1_mc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
-            assert (b1_mc.get("metricFrame").get()?.as_str() ?? "").len() > 32u64
-            assert (b1_mc.get("aggregateFrame").get()?.as_str() ?? "").len() > 32u64
-            assert (b1_mc.get("aggregateSummaryFrame").get()?.as_str() ?? "").len() > 32u64
+            assert b1_mc.get("encoding").get()?.as_str() == .Some("json")
+            assert b1_mc.get("metric").get()?.get("series").get()?.len() == 1u64
             let b2_ob = sc_blocks.at(2u64).get()?.get("overviewBubble").get()?.get("overview").get()?
             assert b2_ob.get("bucketWidthNs").is_some()
             assert b2_ob.get("buckets").get()?.at(0u64).get()?.get("bucketStart").is_some()
             let b3_sm = sc_blocks.at(3u64).get()?.get("serviceMap").get()?.get("services").get()?.at(0u64).get()?
             assert b3_sm.get("traceCount").get()?.as_u64() == .Some(1u64)
             let b4_ep = sc_blocks.at(4u64).get()?.get("evalPareto").get()?
-            assert (b4_ep.get("runsFrame").get()?.as_str() ?? "").len() > 32u64
+            assert b4_ep.get("encoding").get()?.as_str() == .Some("json")
+            assert b4_ep.get("runs").get()?.len() == 1u64
             let b5_ert = sc_blocks.at(5u64).get()?.get("evalRunTree").get()?
-            assert b5_ert.get("runFrames").get()?.len() == 1u64
-            assert (b5_ert.get("runFrames").get()?.at(0u64).get()?.get("frame").get()?.as_str() ?? "").len() > 32u64
+            assert b5_ert.get("encoding").get()?.as_str() == .Some("json")
+            assert b5_ert.get("runs").get()?.len() == 1u64
+            assert b5_ert.get("runs").get()?.at(0u64).get()?.get("detail").get()?.get("runs").get()?.len() == 1u64
         }
         }
     }
     assert res.is_some()
 }
 
-test "UI companion tools (inspect_span, inspect_eval_case, inspect_eval_step, fetch_arrow_frame) and Arrow spill cache round-trip" {
+test "UI companion tools (inspect_span, inspect_eval_case, inspect_eval_step) return structured JSON" {
     let seq = session.EpochSequence.new("default.duckdb")
     let (data, tid, rsid, _log_id, eval_run_id) = build_rich_fixture(seq)?
     let case_uuid = ids.EntityUuid.from_parts(0xbbbb_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
@@ -1262,63 +1261,34 @@ test "UI companion tools (inspect_span, inspect_eval_case, inspect_eval_step, fe
 
     let f_shared = std.sync.Shared.new_mutex(move data)
     let f_ref = std.sync.Shared.share(f_shared)
-    // Inline state (default 700 KiB cap) + tiny-inline state (16 bytes cap) to force spilling!
     let inline_state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {}))
     let inline_ref = std.sync.Shared.share(inline_state)
-    let spill_state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_inline_arrow_bytes: 16u64 }))
-    let spill_ref = std.sync.Shared.share(spill_state)
     defer std.sync.Shared.release_mutex(move f_ref)
     defer std.sync.Shared.release_mutex(move f_shared)
     defer std.sync.Shared.release_mutex(move inline_ref)
     defer std.sync.Shared.release_mutex(move inline_state)
-    defer std.sync.Shared.release_mutex(move spill_ref)
-    defer std.sync.Shared.release_mutex(move spill_state)
 
     let ui_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}}}}"
     let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live } {
         try {
-            // 1. Inline companion tool calls.
             let sid_in = dispatch_jsonrpc(inline_ref, .None, true, ui_init).session_id.get()?
 
             let sp_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"${rsid.to_hex()}\"}}}").response_json ?? ""
             let sp_sc = std.json.Doc.parse(sp_raw)?.root().get("result").get()?.get("structuredContent").get()?
-            assert sp_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
-            let inline_span_frame = sp_sc.get("spanFrame").get()?.as_str() ?? ""
-            assert inline_span_frame.len() > 32u64
+            assert sp_sc.get("encoding").get()?.as_str() == .Some("json")
+            assert sp_sc.get("trace").get()?.get("spans").get()?.at(0u64).get()?.get("spanId").get()?.as_str() == .Some(rsid.to_hex())
 
             let ec_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_eval_case\",\"arguments\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"],\"caseId\":\"case-shared\"}}}").response_json ?? ""
             let ec_sc = std.json.Doc.parse(ec_raw)?.root().get("result").get()?.get("structuredContent").get()?
-            assert ec_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
-            assert (ec_sc.get("caseFrame").get()?.as_str() ?? "").len() > 32u64
+            assert ec_sc.get("encoding").get()?.as_str() == .Some("json")
+            assert ec_sc.get("caseDetail").get()?.get("items").get()?.at(0u64).get()?.get("caseName").get()?.as_str() == .Some("case-shared")
+            assert ec_sc.get("caseDetail").get()?.get("steps").get()?.at(0u64).get()?.get("name").get()?.as_str() == .Some("run_tests")
 
             let es_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_eval_step\",\"arguments\":{\"stepId\":\"${step_uuid.to_uuid()}\",\"runId\":\"${eval_run_id.to_uuid()}\"}}}").response_json ?? ""
             let es_sc = std.json.Doc.parse(es_raw)?.root().get("result").get()?.get("structuredContent").get()?
-            assert es_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
-            assert (es_sc.get("stepFrame").get()?.as_str() ?? "").len() > 32u64
-
-            // 2. Forced-spill session: inspect_span spills to handle and fetch_arrow_frame returns exact frame!
-            let sid_sp = dispatch_jsonrpc(spill_ref, .None, true, ui_init).session_id.get()?
-            let sp2_raw = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"${rsid.to_hex()}\"}}}").response_json ?? ""
-            let sp2_sc = std.json.Doc.parse(sp2_raw)?.root().get("result").get()?.get("structuredContent").get()?
-            assert sp2_sc.get("encoding").get()?.as_str() == .Some("arrow-handle")
-            let handle_id = sp2_sc.get("spanHandleId").get()?.as_str().get()?
-            assert handle_id.starts_with("ep1_g0_")
-
-            let fetch_raw = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_arrow_frame\",\"arguments\":{\"handleId\":\"${handle_id}\"}}}").response_json ?? ""
-            let fetch_sc = std.json.Doc.parse(fetch_raw)?.root().get("result").get()?.get("structuredContent").get()?
-            assert fetch_sc.get("handleId").get()?.as_str() == .Some(handle_id.clone())
-            assert fetch_sc.get("frame").get()?.as_str() == .Some(inline_span_frame)
-
-            // 3. Advancing DB epoch rejects the old Arrow handle cleanly!
-            let ep2 = seq.advance_db("next.duckdb")
-            let gen2 = seq.commit_gen()
-            std.sync.Shared.with_mutex(f_shared) { mut f =>
-                f.snapshot.epoch = ep2
-                f.snapshot.commit_gen = gen2
-            }
-            let stale_fetch = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_arrow_frame\",\"arguments\":{\"handleId\":\"${handle_id}\"}}}").response_json ?? ""
-            assert stale_fetch.contains("\"isError\":true")
-            assert stale_fetch.contains("stale session epoch")
+            assert es_sc.get("encoding").get()?.as_str() == .Some("json")
+            assert es_sc.get("step").get()?.get("stepId").get()?.as_str() == .Some(step_uuid.to_uuid())
+            assert es_sc.get("step").get()?.get("name").get()?.as_str() == .Some("run_tests")
         }
     }
     assert res.is_some()
@@ -1615,185 +1585,17 @@ priv layer GenDriftingEngine(
     }
 }
 
-test "Arrow frame parity: quantile keys, distinct 1-bucket histogram summary, scalar pools, and commit_gen spill fencing" {
-    // 1. Quantile key formatting preserves 0.999 distinctly (never truncating to duplicate "p99").
-    assert format_quantile_key(0.5) == "0.5"
-    assert format_quantile_key(0.95) == "0.95"
-    assert format_quantile_key(0.99) == "0.99"
-    assert format_quantile_key(0.999) == "0.999"
-    assert format_quantile_key(0.0) == "0.0"
-    assert format_quantile_key(1.0) == "1.0"
-
+test "Multi-block commit_gen fencing retries once cleanly and aborts on double drift" {
     let seq = session.EpochSequence.new("gen_fence.duckdb")
     let (data, tid, _rsid, _log_id, eval_run_id) = build_rich_fixture(seq)?
-    let mid = data.metrics[0u64].metric_id
-    let sid_a = data.metric_details[0u64].series[0u64].series_id
-    let sid_b = ids.EntityUuid.from_parts(0x4444_0000_0000_4000u64, 0x8000_0000_0000_0009u64)
 
-    // 2. Histogram aggregate (target_buckets=100) vs 1-bucket summary (target_buckets=1) produce distinct frames!
-    let dp1 = ids.EntityUuid.from_parts(0x5555_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
-    let dp2 = ids.EntityUuid.from_parts(0x5555_0000_0000_4000u64, 0x8000_0000_0000_0002u64)
-    let hist_detail = query.MetricDetail {
-        epoch: seq.epoch()
-        commit_gen: seq.commit_gen()
-        metric_id: .Some(mid)
-        name: "http.latency"
-        description: "latency"
-        unit: "ms"
-        service_name: "api"
-        metric_type_raw: "Histogram"
-        temporality_code: 1i32
-        is_monotonic: false
-        mode: .Summary
-        series: [query.MetricSeriesSummary {
-            series_id: sid_a
-            metric_id: mid
-            service_name: "api"
-            attribute_key: "route=/a"
-            attributes: query.VariantBlob.empty()
-            datapoint_count: 2u64
-            latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_060_000_000_000u64))
-            latest_scalar: .None
-            scalar_view: .None
-            gauge_buckets: []
-            histogram_count: .Some(metrics_math.Count128.from_u64(20u64))
-            histogram_sum: .Some(1200.0)
-            histogram_extents: .None
-            quantiles: []
-            density_cells: []
-            reset_count: 0u64
-        }]
-        datapoints: [
-            query.MetricDatapointSummary {
-                point_id: dp1
-                series_id: sid_a
-                timestamp: ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
-                start_time: ids.TimestampNs.from_u64(1_699_999_999_000_000_000u64)
-                value_scalar: .None
-                count: .Some(10u64)
-                sum: .Some(200.0)
-                min: .None
-                max: .None
-                explicit_bounds: [50.0, 100.0]
-                bucket_counts: [10u64, 0u64, 0u64]
-                attributes: query.VariantBlob.empty()
-            }
-            query.MetricDatapointSummary {
-                point_id: dp2
-                series_id: sid_a
-                timestamp: ids.TimestampNs.from_u64(1_700_000_060_000_000_000u64)
-                start_time: ids.TimestampNs.from_u64(1_700_000_059_000_000_000u64)
-                value_scalar: .None
-                count: .Some(10u64)
-                sum: .Some(1000.0)
-                min: .None
-                max: .None
-                explicit_bounds: [50.0, 100.0]
-                bucket_counts: [0u64, 0u64, 10u64]
-                attributes: query.VariantBlob.empty()
-            }
-        ]
-        truncated: false
-    }
-    let agg_multi = encode_metric_aggregate_arrow(hist_detail, [sid_a.to_uuid()], [], 100i64, [0.5, 0.99, 0.999], .None, .None)?
-    let agg_summary = encode_metric_aggregate_arrow(hist_detail, [sid_a.to_uuid()], [], 1i64, [0.5, 0.99, 0.999], .None, .None)?
-    assert agg_multi.len() > 0u64
-    assert agg_summary.len() > 0u64
-    assert agg_multi != agg_summary
-
-    // 3. Scalar aggregate computes distinct `selected` vs `all` pools using merge_scalar_pool_buckets.
-    let bucket_a = metrics_math.ScalarViewBucket {
-        bucket_start_ns: 1_700_000_000_000_000_000i64
-        sample_count: 2u64
-        sum: .Some(10.0)
-        avg: .Some(5.0)
-        increase: .Some(10.0)
-        rate: .Some(1.0)
-        slope: .Some(0.5)
-        has_reset: false
-    }
-    let bucket_b = metrics_math.ScalarViewBucket {
-        bucket_start_ns: 1_700_000_000_000_000_000i64
-        sample_count: 3u64
-        sum: .Some(30.0)
-        avg: .Some(10.0)
-        increase: .Some(30.0)
-        rate: .Some(3.0)
-        slope: .Some(1.5)
-        has_reset: false
-    }
-    let scalar_detail = query.MetricDetail {
-        epoch: seq.epoch()
-        commit_gen: seq.commit_gen()
-        metric_id: .Some(mid)
-        name: "http.requests"
-        description: "requests"
-        unit: "1"
-        service_name: "api"
-        metric_type_raw: "Sum"
-        temporality_code: 1i32
-        is_monotonic: true
-        mode: .Summary
-        series: [
-            query.MetricSeriesSummary {
-                series_id: sid_a
-                metric_id: mid
-                service_name: "api"
-                attribute_key: "route=/a"
-                attributes: query.VariantBlob.empty()
-                datapoint_count: 2u64
-                latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
-                latest_scalar: .Some(.Int(10i64))
-                scalar_view: .Some(metrics_math.ScalarViewResult { width_ns: 10_000_000_000u64, buckets: [bucket_a], rate_stats: .None })
-                gauge_buckets: []
-                histogram_count: .None
-                histogram_sum: .None
-                histogram_extents: .None
-                quantiles: []
-                density_cells: []
-                reset_count: 0u64
-            }
-            query.MetricSeriesSummary {
-                series_id: sid_b
-                metric_id: mid
-                service_name: "api"
-                attribute_key: "route=/b"
-                attributes: query.VariantBlob.empty()
-                datapoint_count: 3u64
-                latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
-                latest_scalar: .Some(.Int(30i64))
-                scalar_view: .Some(metrics_math.ScalarViewResult { width_ns: 10_000_000_000u64, buckets: [bucket_b], rate_stats: .None })
-                gauge_buckets: []
-                histogram_count: .None
-                histogram_sum: .None
-                histogram_extents: .None
-                quantiles: []
-                density_cells: []
-                reset_count: 0u64
-            }
-        ]
-        datapoints: []
-        truncated: false
-    }
-    let sc_no_sel = encode_metric_aggregate_arrow(scalar_detail, [sid_a.to_uuid(), sid_b.to_uuid()], [], 100i64, [], .None, .None)?
-    let sc_with_sel = encode_metric_aggregate_arrow(scalar_detail, [sid_a.to_uuid(), sid_b.to_uuid()], [sid_a.to_uuid()], 100i64, [], .None, .None)?
-    assert sc_no_sel != sc_with_sel
-
-    // 4. Multi-block commit_gen spill consistency: single commit_gen bump retries cleanly and BOTH
-    //    spilled handles resolve via FrameCache; double bump aborts cleanly instead of returning
-    //    status: ok with an evicted handle!
     let f_shared = std.sync.Shared.new_mutex(move data)
     let f_ref = std.sync.Shared.share(f_shared)
     defer std.sync.Shared.release_mutex(move f_ref)
     defer std.sync.Shared.release_mutex(move f_shared)
 
-    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_inline_arrow_bytes: 16u64 }))
-    let state_ref = std.sync.Shared.share(state)
-    defer std.sync.Shared.release_mutex(move state_ref)
-    defer std.sync.Shared.release_mutex(move state)
-
     let spec_two = decode_and_validate_spec(
-        "{\"version\":1,\"title\":\"TwoSpill\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}},{\"kind\":\"eval_pareto\",\"ref\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"]}}]}"
+        "{\"version\":1,\"title\":\"TwoBlocks\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}},{\"kind\":\"eval_pareto\",\"ref\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"]}}]}"
     )?
     let gd1 = std.sync.Shared.new_mutex(GenDriftState { calls: 0u64, max_bumps: 1u64, seq: seq.clone() })
     let gd1_ref = std.sync.Shared.share(gd1)
@@ -1802,16 +1604,13 @@ test "Arrow frame parity: quantile keys, distinct 1-bucket histogram summary, sc
 
     provide { query.Engine.Fixture(f_ref) } {
         provide { GenDriftingEngine(f_ref, gd1_ref) } {
-            let (r1, snap1_opt) = resolve_illustration_for_session(spec_two, state_ref, .None, false, 16u64)
+            let (r1, snap1_opt) = resolve_illustration_fenced(spec_two)
+            assert snap1_opt.is_some()
             assert r1.blocks[0u64].status == .Ok
             assert r1.blocks[1u64].status == .Ok
-            let .Some(snap1) = snap1_opt else { assert false }
-            let h1 = match r1.blocks[0u64].data { .TraceWaterfall(tw) => tw.trace_handle_id.clone(), _ => "" }
-            let h2 = match r1.blocks[1u64].data { .EvalPareto(ep) => ep.runs_handle_id.clone(), _ => "" }
-            assert !h1.is_empty()
-            assert !h2.is_empty()
-            assert lookup_cached_frame(state_ref, .None, false, h1, snap1.epoch, snap1.commit_gen) is .Hit { .. }
-            assert lookup_cached_frame(state_ref, .None, false, h2, snap1.epoch, snap1.commit_gen) is .Hit { .. }
+            let json1 = format_resolved_illustration_json(r1)
+            assert (try { std.json.Doc.parse(json1)? }).is_ok()
+            assert json1.contains("\"encoding\":\"json\"")
         }
     }
 
@@ -1829,7 +1628,7 @@ test "Arrow frame parity: quantile keys, distinct 1-bucket histogram summary, sc
 
     provide { query.Engine.Fixture(f_ref) } {
         provide { GenDriftingEngine(f_ref, gd2_ref) } {
-            let (r2, _) = resolve_illustration_for_session(spec_two, state_ref, .None, false, 16u64)
+            let (r2, _) = resolve_illustration_fenced(spec_two)
             assert r2.blocks[0u64].status == .Error
             assert r2.blocks[0u64].notice.contains("telemetry updated")
             assert r2.blocks[1u64].status == .Error

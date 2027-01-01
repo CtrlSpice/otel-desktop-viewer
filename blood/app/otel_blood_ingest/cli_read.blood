@@ -1,0 +1,256 @@
+namespace otel_blood_ingest
+
+// ============================================================================
+// CLI Read Subcommands (`status`, `query`, `traces`, `logs`, `metrics`, `evals`)
+// and Stdio MCP Subcommand
+// ============================================================================
+
+priv fn parse_opt_uuid_cli(raw_opt: Option<str>, flag: str) -> Result<Option<ids.EntityUuid>, CliError> {
+    match raw_opt {
+        .Some(raw) => match try { ids.EntityUuid.from_uuid(raw)? } {
+            .Ok(u) => .Ok(.Some(u))
+            .Err(_) => .Err(cli_err("invalid ${flag} '${raw}'"))
+        }
+        .None => .Ok(.None)
+    }
+}
+
+priv fn run_cli_read_traced(
+    subcmd: str
+    move a: CliReadArgs
+) -> (u8, str, str) needs { query.Engine, self_telemetry.SelfTelemetry } {
+    let CliReadArgs {
+        service_opt, name_opt, status_opt, trace_id_opt, span_id_opt, log_id_opt,
+        metric_id_opt, series_id_opt, run_id_opt, case_id_opt, step_id_opt,
+        severity_min_opt, body_opt, mode_opt, kind_opt, sql_opt, format_opt,
+        limit_opt, count_only, detail_flag, positionals,
+    } = move a
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let out_tuple: (u8, str, str) = match subcmd {
+        "status" => {
+            let req = query.DiscoverRequest { kind: .Overview, service_name: service_opt, limit: limit_opt ?? 50u64 }
+            match try { query.Engine.discover_telemetry(req)? } {
+                .Ok(r) => (0u8, mcp_server.format_discover_json(r), "")
+                .Err(e) => (1u8, "", "error: status failed (${e.code}): ${e.message}")
+            }
+        }
+        "query" => {
+            let sql = match sql_opt {
+                .Some(s) => s
+                .None => if !positionals.is_empty() { positionals[0u64].clone() } else { "" }
+            }
+            if sql.trim().is_empty() {
+                (1u8, "", "error: query requires SQL argument or --sql <sql>")
+            } else {
+                match try { query.Engine.query_telemetry(sql, limit_opt ?? query.DEFAULT_QUERY_LIMIT)? } {
+                    .Ok(r) => {
+                        let txt = if format_opt == "table" { mcp_server.format_sql_query_table(r) } else { mcp_server.format_sql_query_json(r) }
+                        (0u8, move txt, "")
+                    }
+                    .Err(e) => (1u8, "", "error: query rejected (${e.code}): ${e.message}")
+                }
+            }
+        }
+        "traces" => {
+            if trace_id_opt.is_some() || span_id_opt.is_some() {
+                let tid_res: Result<Option<ids.TraceId>, CliError> = match trace_id_opt {
+                    .Some(raw) => match try { ids.TraceId.from_hex(raw)? } {
+                        .Ok(t) => .Ok(.Some(t))
+                        .Err(_) => .Err(cli_err("invalid --trace-id '${raw}'"))
+                    }
+                    .None => .Ok(.None)
+                }
+                let sid_res: Result<Option<ids.SpanId>, CliError> = match span_id_opt {
+                    .Some(raw) => match try { ids.SpanId.from_hex(raw)? } {
+                        .Ok(s) => .Ok(.Some(s))
+                        .Err(_) => .Err(cli_err("invalid --span-id '${raw}'"))
+                    }
+                    .None => .Ok(.None)
+                }
+                match (tid_res, sid_res) {
+                    (.Err(e), _) => (1u8, "", "error: ${e.message}")
+                    (_, .Err(e)) => (1u8, "", "error: ${e.message}")
+                    (.Ok(tid), .Ok(sid)) => match try { query.Engine.get_trace(query.GetTraceRequest { trace_id: tid, span_id: sid, limit: limit_opt ?? 100u64 })? } {
+                        .Ok(r) => (0u8, mcp_server.format_trace_detail_json(r), "")
+                        .Err(e) => (1u8, "", "error: get_trace failed (${e.code}): ${e.message}")
+                    }
+                }
+            } else {
+                let st_res: Result<Option<query.StatusFilter>, CliError> = match status_opt {
+                    .Some(raw) => match try { parse_cli_status_filter(raw)? } { .Ok(st) => .Ok(.Some(st)), .Err(e) => .Err(e) }
+                    .None => .Ok(.None)
+                }
+                match st_res {
+                    .Err(e) => (1u8, "", "error: ${e.message}")
+                    .Ok(st_filter) => match try { query.Engine.search_traces(query.TraceSearchRequest { service_name: service_opt, span_name: name_opt, status: st_filter, limit: limit_opt ?? query.DEFAULT_SEARCH_LIMIT })? } {
+                        .Ok(r) => (0u8, mcp_server.format_trace_search_json(r), "")
+                        .Err(e) => (1u8, "", "error: traces failed (${e.code}): ${e.message}")
+                    }
+                }
+            }
+        }
+        "logs" => {
+            if log_id_opt is .Some(raw_lid) {
+                match try { ids.EntityUuid.from_uuid(raw_lid)? } {
+                    .Err(_) => (1u8, "", "error: invalid --log-id UUID '${raw_lid}'")
+                    .Ok(lid) => match try { query.Engine.get_log(lid)? } {
+                        .Ok(r) => (0u8, mcp_server.format_log_detail_json(r), "")
+                        .Err(e) => (1u8, "", "error: get_log failed (${e.code}): ${e.message}")
+                    }
+                }
+            } else {
+                let sev_res: Result<Option<signals.Severity>, CliError> = match severity_min_opt {
+                    .Some(raw) => match try { parse_cli_severity_min(raw)? } { .Ok(sv) => .Ok(.Some(sv)), .Err(e) => .Err(e) }
+                    .None => .Ok(.None)
+                }
+                let tid_res: Result<Option<ids.TraceId>, CliError> = match trace_id_opt {
+                    .Some(raw) => match try { ids.TraceId.from_hex(raw)? } { .Ok(t) => .Ok(.Some(t)), .Err(_) => .Err(cli_err("invalid --trace-id '${raw}'")) }
+                    .None => .Ok(.None)
+                }
+                match (sev_res, tid_res) {
+                    (.Err(e), _) => (1u8, "", "error: ${e.message}")
+                    (_, .Err(e)) => (1u8, "", "error: ${e.message}")
+                    (.Ok(sev), .Ok(tid)) => match try { query.Engine.search_logs(query.LogSearchRequest { service_name: service_opt, severity_min: sev, body_contains: body_opt, trace_id: tid, count_only: count_only, limit: limit_opt ?? query.DEFAULT_SEARCH_LIMIT })? } {
+                        .Ok(r) => (0u8, mcp_server.format_log_search_json(r), "")
+                        .Err(e) => (1u8, "", "error: logs failed (${e.code}): ${e.message}")
+                    }
+                }
+            }
+        }
+        "metrics" => {
+            if detail_flag || metric_id_opt.is_some() || series_id_opt.is_some() || mode_opt.is_some() {
+                let mode: query.MetricReadMode = match mode_opt {
+                    .Some("metadata") => .Metadata
+                    .Some("datapoints") => .Datapoints
+                    _ => .Summary
+                }
+                match (parse_opt_uuid_cli(metric_id_opt, "--metric-id"), parse_opt_uuid_cli(series_id_opt, "--series-id")) {
+                    (.Err(e), _) => (1u8, "", "error: ${e.message}")
+                    (_, .Err(e)) => (1u8, "", "error: ${e.message}")
+                    (.Ok(mid), .Ok(sid)) => match try { query.Engine.get_metric(query.GetMetricRequest { name: name_opt, metric_id: mid, series_id: sid, service_name: service_opt, mode: mode, limit: limit_opt ?? 50u64 })? } {
+                        .Ok(r) => (0u8, mcp_server.format_metric_detail_json(r), "")
+                        .Err(e) => (1u8, "", "error: get_metric failed (${e.code}): ${e.message}")
+                    }
+                }
+            } else {
+                match try { query.Engine.search_metrics(query.MetricSearchRequest { service_name: service_opt, name: name_opt, limit: limit_opt ?? query.DEFAULT_SEARCH_LIMIT })? } {
+                    .Ok(r) => (0u8, mcp_server.format_metric_search_json(r), "")
+                    .Err(e) => (1u8, "", "error: metrics failed (${e.code}): ${e.message}")
+                }
+            }
+        }
+        "evals" => {
+            if run_id_opt.is_some() || case_id_opt.is_some() || step_id_opt.is_some() {
+                let rid_res = parse_opt_uuid_cli(run_id_opt, "--run-id")
+                let cid_res = parse_opt_uuid_cli(case_id_opt, "--case-id")
+                let stid_res = parse_opt_uuid_cli(step_id_opt, "--step-id")
+                match move rid_res {
+                    .Err(e) => (1u8, "", "error: ${e.message}")
+                    .Ok(rid_opt) => match move cid_res {
+                        .Err(e) => (1u8, "", "error: ${e.message}")
+                        .Ok(cid_opt) => match move stid_res {
+                            .Err(e) => (1u8, "", "error: ${e.message}")
+                            .Ok(stid_opt) => {
+                                let rids: Vec<ids.EntityUuid> = match rid_opt { .Some(u) => [u], .None => [] }
+                                match try { query.Engine.get_eval(query.GetEvalRequest { run_ids: move rids, case_id: cid_opt, step_id: stid_opt, limit: limit_opt ?? 50u64 })? } {
+                                    .Ok(r) => (0u8, mcp_server.format_eval_detail_json(r), "")
+                                    .Err(e) => (1u8, "", "error: get_eval failed (${e.code}): ${e.message}")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let kind: query.EvalSearchKind = match kind_opt {
+                    .Some("overview") => .Overview
+                    .Some("errors") => .Errors
+                    .Some("tags") => .Tags
+                    _ => .Runs
+                }
+                match try { query.Engine.search_evals(query.EvalSearchRequest { kind: kind, limit: limit_opt ?? query.DEFAULT_SEARCH_LIMIT })? } {
+                    .Ok(r) => (0u8, mcp_server.format_eval_search_json(r), "")
+                    .Err(e) => (1u8, "", "error: evals failed (${e.code}): ${e.message}")
+                }
+            }
+        }
+        _ => (1u8, "", "error: unknown subcommand '${subcmd}'")
+    }
+    let method = "cli.${subcmd}"
+    finish_cli_rpc_outcome(rpc_tok, method, move out_tuple)
+}
+
+priv fn run_mcp_stdio_subcommand(
+    args: [str]
+) -> u8 needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    std.sys.Clock
+    std.sys.Dns
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Process
+    std.sys.Random
+    std.sys.Stdio
+    std.sys.TlsRoots
+} {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let assets_dir_opt: Option<str> = .None
+    let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
+    let i: u64 = 0u64
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" { db_path = next_flag_value(args, mut i, "--db")? }
+            else if a == "--sessions-dir" { sessions_dir = next_flag_value(args, mut i, "--sessions-dir")? }
+            else if a == "--ddl-dir" { ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?) }
+            else if a == "--assets-dir" { assets_dir_opt = .Some(next_flag_value(args, mut i, "--assets-dir")?) }
+            else if a == "--self-telemetry-endpoint" {
+                let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
+                st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
+                    e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
+                }
+            }
+            else if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>]")
+                return 0u8
+            }
+            else { fail cli_err("unknown flag for mcp: ${a}") }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
+
+    let target = resolve_db_target(db_path, sessions_dir) catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 } }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 } }
+    let coord = open_target_coordinator(target, ddl_dir) catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 } }
+
+    let exe_path: Option<str> = match try { std.sys.Process.self_path()? } { .Ok(p) => .Some(move p), .Err(_) => .None }
+    let resource_paths = mcp_server.resolve_resource_paths_anchored(assets_dir_opt, ddl_dir, exe_path)
+    let res_cache = mcp_server.ResourceCacheHandle.new(resource_paths)
+    let res_cache_ref = res_cache.share()
+    defer mcp_server.ResourceCacheHandle.release(move res_cache)
+    defer mcp_server.ResourceCacheHandle.release(move res_cache_ref)
+
+    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    let eng_ref = std.sync.Shared.share(shared)
+
+    let serve_res: Result<(), std.sys.IoError> = provide {
+        query.Engine.Live(eng_ref)
+        mcp_server.ResourceStore.CachedFs(res_cache_ref)
+        self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
+    } {
+        try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
+    }
+
+    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+    session.Coordinator.close(move coord)
+
+    match serve_res {
+        .Ok(_) => 0u8
+        .Err(e) => { std.sys.Stdio.eprintln("error: mcp stdio failed: ${e}"); 1u8 }
+    }
+}

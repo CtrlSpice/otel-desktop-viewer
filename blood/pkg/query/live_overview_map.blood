@@ -1,0 +1,335 @@
+namespace query
+
+// Overview bubble & service map pure-columnar DuckDB queries (zero SQL JSON construction).
+
+priv fn append_overview_window_ctes(
+    mut qb: SqlBuilder
+    ts_cte: str
+    start_ns: Option<u64>
+    end_ns: Option<u64>
+    target_buckets: u64
+) {
+    let clamped = if target_buckets == 0u64 {
+        48u64
+    } else if target_buckets > 200u64 {
+        200u64
+    } else {
+        target_buckets
+    }
+    sb_push(mut qb, ", overview_bounds as (select ")
+    match start_ns {
+        .Some(s) => {
+            sb_push(mut qb, "coalesce(")
+            sb_bind_u64(mut qb, s)
+            sb_push(mut qb, "::ubigint, min(ts))")
+        }
+        .None => sb_push(mut qb, "min(ts)")
+    }
+    sb_push(mut qb, " as start_ns, ")
+    match end_ns {
+        .Some(e) => {
+            sb_push(mut qb, "coalesce(")
+            sb_bind_u64(mut qb, e)
+            sb_push(mut qb, "::ubigint, max(ts))")
+        }
+        .None => sb_push(mut qb, "max(ts)")
+    }
+    sb_push(mut qb, " as end_ns from ")
+    sb_push(mut qb, ts_cte)
+    sb_push(mut qb, "), overview_span as (select start_ns, end_ns, case when start_ns is not null and end_ns is not null and end_ns >= start_ns then least(end_ns::hugeint - start_ns::hugeint + 1, 9223372036854775807::hugeint)::bigint end as span_ns from overview_bounds), overview_width as (select start_ns, end_ns, case when span_ns is not null then bucket_width_ns(span_ns, ")
+    sb_push_u64_lit(mut qb, clamped)
+    sb_push(mut qb, "::bigint) end as width_ns from overview_span)")
+}
+
+priv fn append_svc_name_filter(mut qb: SqlBuilder, alias: str, svc_opt: Option<str>) {
+    if svc_opt is .Some(svc) && !svc.is_empty() {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".name = ")
+        sb_bind_str(mut qb, svc)
+    }
+}
+
+/// Pure-columnar multi-bucket overview query matching Go `internal/discovery/overview.go`
+/// across all four signals (`home`, `traces`, `logs`, `metrics`) with zero SQL JSON construction.
+priv fn live_overview_bubble(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: OverviewBubbleQuery
+) -> OverviewBubbleResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = sb_new()
+    match req.signal {
+        .Home => {
+            sb_push(mut qb, "with overview_spans as (select sp.start_time as ts, sv.ref as service_identity, sp.trace_id, sp.status_code from spans sp join search_service_resources sr on sr.resource_id = sp.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "sp.start_time", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            sb_push(mut qb, "), overview_logs as (select coalesce(nullif(lg.timestamp, 0), lg.observed_timestamp) as ts, sv.ref as service_identity, lg.severity_number from logs lg join search_service_resources sr on sr.resource_id = lg.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_log_time_cond(mut qb, "lg", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            sb_push(mut qb, "), overview_metrics as (select mp.timestamp as ts, sv.ref as service_identity from metric_points mp join search_service_resources sr on sr.resource_id = mp.resource_id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "mp.timestamp", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            sb_push(mut qb, "), overview_timestamps as (select ts from overview_spans union all select ts from overview_logs union all select ts from overview_metrics)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            sb_push(
+                mut qb
+                ", overview_span_buckets as (select (((os.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, os.service_identity, count(distinct os.trace_id)::ubigint as trace_count, count(*) filter (where os.status_code = 2)::ubigint as error_span_count from overview_spans os cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_log_buckets as (select (((ol.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ol.service_identity, count(*)::ubigint as log_count, count(*) filter (where ol.severity_number between 17 and 24)::ubigint as error_log_count from overview_logs ol cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_metric_buckets as (select (((om.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, om.service_identity, count(*)::ubigint as metric_datapoint_count from overview_metrics om cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_keys as (select bucket_start, service_identity from overview_span_buckets union select bucket_start, service_identity from overview_log_buckets union select bucket_start, service_identity from overview_metric_buckets) select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, k.bucket_start, k.service_identity, sv.name, sv.namespace, coalesce(sb.trace_count, 0)::ubigint, coalesce(mb.metric_datapoint_count, 0)::ubigint, coalesce(lb.log_count, 0)::ubigint, coalesce(sb.error_span_count, 0)::ubigint, coalesce(lb.error_log_count, 0)::ubigint from overview_keys k join search_services sv on sv.ref = k.service_identity cross join overview_width ow left join overview_span_buckets sb on sb.bucket_start = k.bucket_start and sb.service_identity = k.service_identity left join overview_log_buckets lb on lb.bucket_start = k.bucket_start and lb.service_identity = k.service_identity left join overview_metric_buckets mb on mb.bucket_start = k.bucket_start and mb.service_identity = k.service_identity order by k.bucket_start, sv.namespace, sv.name, k.service_identity"
+            )
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                let tc = rs.get_u64(7u64, r)
+                let mc = rs.get_u64(8u64, r)
+                let lc = rs.get_u64(9u64, r)
+                let es = rs.get_u64(10u64, r)
+                let el = rs.get_u64(11u64, r)
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    trace_count: tc
+                    metric_datapoint_count: mc
+                    log_count: lc
+                    total_count: tc + mc + lc
+                    error_span_count: es
+                    error_log_count: el
+                    error_count: es + el
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+        .Traces => {
+            sb_push(mut qb, "with overview_trace_ids as (select distinct sp.trace_id from spans sp where 1 = 1")
+            append_time_cond(mut qb, "sp.start_time", req.start_time_ns, req.end_time_ns)
+            if req.service_name is .Some(svc) && !svc.is_empty() {
+                sb_push(mut qb, " and sp.service_name = ")
+                sb_bind_str(mut qb, svc)
+            }
+            sb_push(mut qb, "), overview_trace_spans as (select sp.trace_id, sp.span_id, sp.parent_span_id, sp.start_time, sp.end_time, sp.status_code, sp.resource from spans sp join overview_trace_ids ti on ti.trace_id = sp.trace_id), overview_trace_bounds as (select sp.trace_id, min(sp.start_time) as min_start_time, max(sp.end_time) as max_end_time, bool_or(sp.status_code = 2) as has_error from overview_trace_spans sp group by sp.trace_id), overview_trace_roots as (select distinct on (sp.trace_id) sp.trace_id, sp.start_time as root_start_time, sv.ref as service_identity from overview_trace_spans sp join search_service_resources sr on sr.resource_id = sp.resource.id join search_services sv on sv.ref = sr.service_ref order by sp.trace_id, case when sp.parent_span_id is null then 0 else 1 end, sp.start_time asc nulls last, sp.span_id asc), overview_traces as (select tb.trace_id, coalesce(tr.root_start_time, tb.min_start_time) as ts, tr.service_identity, coalesce(tb.has_error, false) as has_error, case when tb.min_start_time is not null and tb.max_end_time is not null and tb.max_end_time >= tb.min_start_time then (tb.max_end_time - tb.min_start_time)::ubigint end as duration_ns from overview_trace_bounds tb join overview_trace_roots tr on tr.trace_id = tb.trace_id), overview_timestamps as (select ts from overview_traces where ts is not null)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            sb_push(
+                mut qb
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((ot.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ot.service_identity, sv.name, sv.namespace, count(*)::ubigint as trace_count, count(*) filter (where ot.has_error)::ubigint as error_count, round(median(ot.duration_ns))::ubigint as median_duration_ns, max(ot.duration_ns)::ubigint as max_duration_ns from overview_traces ot join search_services sv on sv.ref = ot.service_identity cross join overview_width ow where ow.width_ns is not null and ot.ts is not null and ot.ts >= ow.start_ns and ot.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7 order by bucket_start, sv.namespace, sv.name, ot.service_identity"
+            )
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let y_max: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                let med = rs_opt_u64(rs, 9u64, r)
+                let maxd = rs_opt_u64(rs, 10u64, r)
+                if med is .Some(m) {
+                    y_max = match y_max {
+                        .None => .Some(m)
+                        .Some(cur) => .Some(if m > cur { m } else { cur })
+                    }
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    trace_count: rs.get_u64(7u64, r)
+                    error_count: rs.get_u64(8u64, r)
+                    median_duration_ns: med
+                    max_duration_ns: maxd
+                })
+            }
+            let y_min: Option<u64> = if y_max.is_some() { .Some(0u64) } else { .None }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                y_min_ns: y_min
+                y_max_ns: y_max
+                buckets: move buckets
+            }
+        }
+        .Logs => {
+            sb_push(mut qb, "with overview_logs as (select coalesce(nullif(lg.timestamp, 0), lg.observed_timestamp) as ts, sv.ref as service_identity, case when lg.severity_number >= 21 then 'FATAL' when lg.severity_number between 17 and 20 then 'ERROR' when lg.severity_number between 13 and 16 then 'WARN' when lg.severity_number between 9 and 12 then 'INFO' when lg.severity_number between 5 and 8 then 'DEBUG' else 'TRACE' end as severity_category from logs lg join search_service_resources sr on sr.resource_id = lg.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_log_time_cond(mut qb, "lg", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            sb_push(mut qb, "), overview_timestamps as (select ts from overview_logs)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            sb_push(
+                mut qb
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((ol.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ol.service_identity, sv.name, sv.namespace, ol.severity_category, count(*)::ubigint as log_count, count(*) filter (where ol.severity_category in ('ERROR', 'FATAL'))::ubigint as error_count from overview_logs ol join search_services sv on sv.ref = ol.service_identity cross join overview_width ow where ow.width_ns is not null and ol.ts >= ow.start_ns and ol.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7, 8 order by bucket_start, sv.namespace, sv.name, ol.service_identity, ol.severity_category"
+            )
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    severity_category: rs_str_or_empty(rs, 7u64, r)
+                    log_count: rs.get_u64(8u64, r)
+                    error_count: rs.get_u64(9u64, r)
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+        .Metrics => {
+            sb_push(mut qb, "with overview_metrics as (select mp.timestamp as ts, mp.metric_id, sv.ref as service_identity from metric_points mp join search_service_resources sr on sr.resource_id = mp.resource_id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "mp.timestamp", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            sb_push(mut qb, "), overview_timestamps as (select ts from overview_metrics)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            sb_push(
+                mut qb
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((om.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, om.service_identity, sv.name, sv.namespace, count(distinct om.metric_id)::ubigint as metric_count, count(*)::ubigint as datapoint_count from overview_metrics om join search_services sv on sv.ref = om.service_identity cross join overview_width ow where ow.width_ns is not null and om.ts >= ow.start_ns and om.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7 order by bucket_start, sv.namespace, sv.name, om.service_identity"
+            )
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    metric_count: rs.get_u64(7u64, r)
+                    datapoint_count: rs.get_u64(8u64, r)
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+    }
+}
+
+/// Pure-columnar full service map query (unbounded service list + real trace/log/metric/exemplar/lastSeen
+/// counts and real parent->child edge trace/span/error counts, matching Go `internal/discovery`).
+priv fn live_service_map(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: ServiceMapQuery
+) -> ServiceMapResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = sb_new()
+    sb_push(mut qb, "with resource_counts as materialized (select s.resource_id, list(distinct trace_id) as trace_ids, count(*)::ubigint as span_count, count(*) filter (where status_code = 2)::ubigint as error_span_count, max(time_ns) as last_seen from (select resource.id as resource_id, trace_id, start_time as time_ns, status_code from spans) s where 1 = 1")
+    append_time_cond(mut qb, "s.time_ns", req.start_time_ns, req.end_time_ns)
+    sb_push(mut qb, " group by s.resource_id union all by name select s.resource_id, count(*)::ubigint as log_count, count(*) filter (where severity_number between 17 and 24)::ubigint as error_log_count, count(*) filter (where severity_number between 1 and 4)::ubigint as trace_log_count, count(*) filter (where severity_number between 5 and 8)::ubigint as debug_log_count, count(*) filter (where severity_number between 9 and 12)::ubigint as info_log_count, count(*) filter (where severity_number between 13 and 16)::ubigint as warn_log_count, count(*) filter (where severity_number between 17 and 20)::ubigint as error_sev_log_count, count(*) filter (where severity_number between 21 and 24)::ubigint as fatal_log_count, count(*) filter (where severity_number is null or severity_number not between 1 and 24)::ubigint as other_log_count, max(time_ns) as last_seen from (select resource.id as resource_id, timestamp, observed_timestamp, coalesce(nullif(timestamp, 0), observed_timestamp) as time_ns, severity_number from logs) s where 1 = 1")
+    append_log_time_cond(mut qb, "s", req.start_time_ns, req.end_time_ns)
+    sb_push(mut qb, " group by s.resource_id union all by name select d.resource_id, list(distinct d.metric_id) as metric_ids, count(*)::ubigint as data_point_count, coalesce(sum(d.exemplar_count), 0)::ubigint as exemplar_count, max(d.timestamp) as last_seen from metric_points d where 1 = 1")
+    append_time_cond(mut qb, "d.timestamp", req.start_time_ns, req.end_time_ns)
+    sb_push(mut qb, " group by d.resource_id), service_counts as (select c.* exclude(resource_id), s.ref as service_identity, s.name as service_name, s.namespace as service_namespace, s.name_kind, s.namespace_kind from resource_counts c join search_service_resources r using(resource_id) join search_services s on s.ref = r.service_ref) select c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind, len(list_distinct(flatten(list(coalesce(c.trace_ids, []::uuid[])))))::ubigint, coalesce(sum(c.span_count), 0)::ubigint, coalesce(sum(c.error_span_count), 0)::ubigint, coalesce(sum(c.log_count), 0)::ubigint, coalesce(sum(c.error_log_count), 0)::ubigint, coalesce(sum(c.trace_log_count), 0)::ubigint, coalesce(sum(c.debug_log_count), 0)::ubigint, coalesce(sum(c.info_log_count), 0)::ubigint, coalesce(sum(c.warn_log_count), 0)::ubigint, coalesce(sum(c.error_sev_log_count), 0)::ubigint, coalesce(sum(c.fatal_log_count), 0)::ubigint, coalesce(sum(c.other_log_count), 0)::ubigint, len(list_distinct(flatten(list(coalesce(c.metric_ids, []::uuid[])))))::ubigint, coalesce(sum(c.data_point_count), 0)::ubigint, coalesce(sum(c.exemplar_count), 0)::ubigint, max(c.last_seen) from service_counts c group by c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind order by c.service_namespace, c.service_name, c.service_identity")
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let services: Vec<ServiceMapNodeRecord> = Vec.with_capacity<ServiceMapNodeRecord>(rs.row_count())
+    for r in 0u64..rs.row_count() {
+        services.push(ServiceMapNodeRecord {
+            service_identity: rs_str_or_empty(rs, 0u64, r)
+            service_namespace: rs_str_or_empty(rs, 1u64, r)
+            service_name: rs_str_or_empty(rs, 2u64, r)
+            service_name_kind: rs_str_or_empty(rs, 3u64, r)
+            service_namespace_kind: rs_str_or_empty(rs, 4u64, r)
+            trace_count: rs.get_u64(5u64, r)
+            span_count: rs.get_u64(6u64, r)
+            error_span_count: rs.get_u64(7u64, r)
+            log_count: rs.get_u64(8u64, r)
+            error_log_count: rs.get_u64(9u64, r)
+            log_severity_counts: ServiceMapSeverityCounts {
+                trace: rs.get_u64(10u64, r)
+                debug: rs.get_u64(11u64, r)
+                info: rs.get_u64(12u64, r)
+                warn: rs.get_u64(13u64, r)
+                error: rs.get_u64(14u64, r)
+                fatal: rs.get_u64(15u64, r)
+                other: rs.get_u64(16u64, r)
+            }
+            metric_count: rs.get_u64(17u64, r)
+            datapoint_count: rs.get_u64(18u64, r)
+            exemplar_count: rs.get_u64(19u64, r)
+            last_seen: rs_opt_u64(rs, 20u64, r)
+        })
+    }
+
+    let cqb = sb_new()
+    sb_push(mut cqb, "with selected_spans as (select s.trace_id, s.span_id, s.parent_span_id, s.status_code, sr.service_ref as identity from spans s join search_service_resources sr on sr.resource_id = s.resource.id where 1 = 1")
+    append_time_cond(mut cqb, "s.start_time", req.start_time_ns, req.end_time_ns)
+    sb_push(mut cqb, ") select p.identity, c.identity, count(*)::ubigint, count(distinct c.trace_id)::ubigint, count(*) filter (where c.status_code = 2)::ubigint from selected_spans c join selected_spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.identity <> c.identity group by p.identity, c.identity order by p.identity, c.identity")
+
+    let crs = sb_query(cqb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move crs)
+    let edges: Vec<ServiceMapEdgeRecord> = Vec.with_capacity<ServiceMapEdgeRecord>(crs.row_count())
+    for r in 0u64..crs.row_count() {
+        edges.push(ServiceMapEdgeRecord {
+            source_identity: rs_str_or_empty(crs, 0u64, r)
+            target_identity: rs_str_or_empty(crs, 1u64, r)
+            span_count: crs.get_u64(2u64, r)
+            trace_count: crs.get_u64(3u64, r)
+            error_span_count: crs.get_u64(4u64, r)
+        })
+    }
+
+    let total_services = services.len()
+    ServiceMapResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        services: move services
+        edges: move edges
+        total_services: total_services
+    }
+}

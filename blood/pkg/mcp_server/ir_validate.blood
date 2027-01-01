@@ -1,0 +1,354 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure Pre-Capped Authoring IR Spec Validator (signals + root entry points)
+// ============================================================================
+
+priv fn parse_tone(raw: str) -> Option<Tone> {
+    match raw {
+        "" => .Some(.Unspecified)
+        "neutral" => .Some(.Neutral)
+        "positive" => .Some(.Positive)
+        "warning" => .Some(.Warning)
+        "danger" => .Some(.Danger)
+        "accent" => .Some(.Accent)
+        _ => .None
+    }
+}
+
+priv fn hint_for_kind_raw(raw_kind: str) -> str {
+    match raw_kind {
+        "trace_waterfall" => TRACE_WATERFALL_HINT
+        "metric_chart" => METRIC_CHART_HINT
+        "overview_bubble" => OVERVIEW_BUBBLE_HINT
+        "service_map" => SERVICE_MAP_HINT
+        "eval_pareto" => EVAL_PARETO_HINT
+        "eval_run_tree" => EVAL_RUN_TREE_HINT
+        "eval_step_chart" => EVAL_STEP_CHART_HINT
+        _ => ROOT_HINT
+    }
+}
+
+priv fn validate_trace_waterfall_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["traceId", "includeLogs"], ref_field, TRACE_WATERFALL_HINT)?
+    let raw_tid = read_opt_str_field(ref_node, "traceId", ref_field, TRACE_WATERFALL_HINT)?
+    let include_logs = read_opt_bool_field(ref_node, "includeLogs", ref_field, TRACE_WATERFALL_HINT)?
+    let trace_id = match normalize_hex_id(raw_tid, 32u64) {
+        .Ok(v) => move v
+        .Err(msg) => fail ir_err("${prefix}.ref.traceId", msg, TRACE_WATERFALL_HINT)
+    }
+
+    let overlay_out: Option<TraceWaterfallOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["focusSpanId", "highlightSpanIds", "fields"], ov_field, TRACE_WATERFALL_HINT)?
+            let raw_focus = read_opt_str_field(ov, "focusSpanId", ov_field, TRACE_WATERFALL_HINT)?
+            let focus_span_id = if !raw_focus.trim().is_empty() {
+                match normalize_hex_id(raw_focus, 16u64) {
+                    .Ok(v) => move v
+                    .Err(msg) => fail ir_err("${prefix}.overlay.focusSpanId", msg, TRACE_WATERFALL_HINT)
+                }
+            } else {
+                ""
+            }
+            let raw_hl = read_opt_str_array_field(
+                ov, "highlightSpanIds", ov_field, MAX_HIGHLIGHT_SPANS,
+                "${prefix}.overlay.highlightSpanIds", TRACE_WATERFALL_HINT, TRACE_WATERFALL_HINT
+            )?
+            let cleaned_hl: Vec<str> = []
+            for j in 0u64..raw_hl.len() {
+                let sid = match normalize_hex_id(raw_hl[j], 16u64) {
+                    .Ok(v) => move v
+                    .Err(msg) => fail ir_err("${prefix}.overlay.highlightSpanIds[${j}]", msg, TRACE_WATERFALL_HINT)
+                }
+                if !vec_contains_str(cleaned_hl.view_of(), sid) {
+                    cleaned_hl.push(move sid)
+                }
+            }
+            let raw_fields = read_opt_str_array_field(
+                ov, "fields", ov_field, MAX_OVERLAY_FIELDS,
+                "${prefix}.overlay.fields",
+                "pick at most 6 span or attribute keys that directly support your explanation",
+                TRACE_WATERFALL_HINT
+            )?
+            let cleaned_fields: Vec<str> = []
+            for j in 0u64..raw_fields.len() {
+                let key = raw_fields[j].trim().clone()
+                if key.is_empty() || key.len() > MAX_FIELD_NAME_LENGTH {
+                    fail ir_err(
+                        "${prefix}.overlay.fields[${j}]",
+                        "must be a non-empty attribute or field key up to ${MAX_FIELD_NAME_LENGTH} characters",
+                        TRACE_WATERFALL_HINT
+                    )
+                }
+                if !vec_contains_str(cleaned_fields.view_of(), key) {
+                    cleaned_fields.push(move key)
+                }
+            }
+            .Some(TraceWaterfallOverlay {
+                focus_span_id: move focus_span_id
+                highlight_span_ids: move cleaned_hl
+                fields: move cleaned_fields
+            })
+        }
+    }
+
+    .TraceWaterfall {
+        ref_data: TraceWaterfallRef { trace_id: move trace_id, include_logs: include_logs }
+        overlay: move overlay_out
+    }
+}
+
+priv fn validate_metric_chart_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["metricRef", "startTime", "endTime", "seriesRefs"], ref_field, METRIC_CHART_HINT)?
+    let raw_mref = read_opt_str_field(ref_node, "metricRef", ref_field, METRIC_CHART_HINT)?
+    let metric_ref = match normalize_uuid_id(raw_mref) {
+        .Ok(v) => move v
+        .Err(msg) => fail ir_err(
+            "${prefix}.ref.metricRef", msg,
+            "call discover_telemetry (or query metrics with query_telemetry) to find a valid metricRef UUID"
+        )
+    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, METRIC_CHART_HINT)?
+    let raw_series = read_opt_str_array_field(
+        ref_node, "seriesRefs", ref_field, MAX_METRIC_SERIES_REFS,
+        "${prefix}.ref.seriesRefs", METRIC_CHART_HINT, METRIC_CHART_HINT
+    )?
+    let cleaned_series = normalize_uuid_list(raw_series.view_of(), "${prefix}.ref.seriesRefs", MAX_METRIC_SERIES_REFS, METRIC_CHART_HINT)?
+
+    let overlay_out: Option<MetricChartOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["view"], ov_field, METRIC_CHART_HINT)?
+            let raw_view = read_opt_str_field(ov, "view", ov_field, METRIC_CHART_HINT)?
+            let view_mode: MetricChartViewMode = match raw_view {
+                "" => .Unspecified
+                "values" => .Values
+                "rate" => .Rate
+                "heatmap" => .Heatmap
+                "histogram" => .Histogram
+                _ => fail ir_err("${prefix}.overlay.view", "unsupported view \"${raw_view}\"", "allowed views: \"values\", \"rate\", \"heatmap\", \"histogram\"")
+            }
+            .Some(MetricChartOverlay { view: view_mode })
+        }
+    }
+
+    .MetricChart {
+        ref_data: MetricChartRef {
+            metric_ref: move metric_ref
+            start_time: move start_str
+            end_time: move end_str
+            start_ns: start_ns
+            end_ns: end_ns
+            series_refs: move cleaned_series
+        }
+        overlay: overlay_out
+    }
+}
+
+priv fn validate_overview_bubble_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["signal", "serviceName", "startTime", "endTime"], ref_field, OVERVIEW_BUBBLE_HINT)?
+    let raw_sig = read_opt_str_field(ref_node, "signal", ref_field, OVERVIEW_BUBBLE_HINT)?
+    let sig: OverviewBubbleSignal = match raw_sig {
+        "home" => .Home
+        "traces" => .Traces
+        "logs" => .Logs
+        "metrics" => .Metrics
+        _ => fail ir_err("${prefix}.ref.signal", "unsupported signal \"${raw_sig}\"", OVERVIEW_BUBBLE_HINT)
+    }
+    let service_name = read_opt_str_field(ref_node, "serviceName", ref_field, OVERVIEW_BUBBLE_HINT)?.trim().clone()
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, OVERVIEW_BUBBLE_HINT)?
+    if overlay_opt is .Some(ov) && !ov.is_null() {
+        check_allowed_object_keys(ov, [], "${prefix}.overlay", OVERVIEW_BUBBLE_HINT)?
+    }
+    .OverviewBubble {
+        ref_data: OverviewBubbleRef {
+            signal: sig
+            service_name: move service_name
+            start_time: move start_str
+            end_time: move end_str
+            start_ns: start_ns
+            end_ns: end_ns
+        }
+    }
+}
+
+priv fn validate_service_map_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["serviceName", "startTime", "endTime", "maxNodes"], ref_field, SERVICE_MAP_HINT)?
+    let service_name = read_opt_str_field(ref_node, "serviceName", ref_field, SERVICE_MAP_HINT)?.trim().clone()
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, SERVICE_MAP_HINT)?
+    let max_nodes = read_opt_i64_field(ref_node, "maxNodes", ref_field, SERVICE_MAP_HINT)?
+    if max_nodes is .Some(mn) && (mn < 1i64 || mn > MAX_SERVICE_MAP_NODES) {
+        fail ir_err("${prefix}.ref.maxNodes", "must be between 1 and ${MAX_SERVICE_MAP_NODES} (got ${mn})", SERVICE_MAP_HINT)
+    }
+    let overlay_out: Option<ServiceMapOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["focusService", "orientation"], ov_field, SERVICE_MAP_HINT)?
+            let focus_service = read_opt_str_field(ov, "focusService", ov_field, SERVICE_MAP_HINT)?.trim().clone()
+            let raw_ori = read_opt_str_field(ov, "orientation", ov_field, SERVICE_MAP_HINT)?
+            let orientation: ServiceMapOrientation = match raw_ori {
+                "" => .Unspecified
+                "lr" => .Lr
+                "tb" => .Tb
+                _ => fail ir_err("${prefix}.overlay.orientation", "unsupported orientation \"${raw_ori}\"", SERVICE_MAP_HINT)
+            }
+            .Some(ServiceMapOverlay { focus_service: move focus_service, orientation: orientation })
+        }
+    }
+    .ServiceMap {
+        ref_data: ServiceMapRef {
+            service_name: move service_name
+            start_time: move start_str
+            end_time: move end_str
+            start_ns: start_ns
+            end_ns: end_ns
+            max_nodes: max_nodes
+        }
+        overlay: move overlay_out
+    }
+}
+
+priv fn validate_block_node(index: u64, node: std.json.DocNode) -> ValidatedBlock fails { IrValidationError } {
+    let prefix = "blocks[${index}]"
+    check_allowed_object_keys(node, ["kind", "title", "note", "tone", "ref", "overlay"], "spec", ROOT_HINT)?
+    let raw_kind = read_opt_str_field(node, "kind", "spec", ROOT_HINT)?
+    let title = read_opt_str_field(node, "title", "spec", ROOT_HINT)?.trim().clone()
+    let note = read_opt_str_field(node, "note", "spec", ROOT_HINT)?.trim().clone()
+    let raw_tone = read_opt_str_field(node, "tone", "spec", ROOT_HINT)?
+
+    if title.len() > MAX_TITLE_LENGTH {
+        fail ir_err("${prefix}.title", "exceeds ${MAX_TITLE_LENGTH} characters", "")
+    }
+    if note.len() > MAX_NOTE_LENGTH {
+        fail ir_err("${prefix}.note", "exceeds ${MAX_NOTE_LENGTH} characters", "")
+    }
+    let .Some(tone) = parse_tone(raw_tone) else {
+        fail ir_err("${prefix}.tone", "unsupported tone \"${raw_tone}\"", "allowed tones: \"neutral\", \"positive\", \"warning\", \"danger\", \"accent\"")
+    }
+
+    let ref_node = match node.get("ref") {
+        .Some(r) if !r.is_null() => r
+        _ => fail ir_err("${prefix}.ref", "missing ref object", hint_for_kind_raw(raw_kind))
+    }
+    let overlay_opt = node.get("overlay")
+
+    let (kind, payload): (BlockKind, ValidatedBlockPayload) = match raw_kind {
+        "trace_waterfall" => (.TraceWaterfall, validate_trace_waterfall_block(prefix, ref_node, overlay_opt)?)
+        "metric_chart" => (.MetricChart, validate_metric_chart_block(prefix, ref_node, overlay_opt)?)
+        "overview_bubble" => (.OverviewBubble, validate_overview_bubble_block(prefix, ref_node, overlay_opt)?)
+        "service_map" => (.ServiceMap, validate_service_map_block(prefix, ref_node, overlay_opt)?)
+        "eval_pareto" => (.EvalPareto, validate_eval_pareto_block(prefix, ref_node, overlay_opt)?)
+        "eval_run_tree" => (.EvalRunTree, validate_eval_run_tree_block(prefix, ref_node, overlay_opt)?)
+        "eval_step_chart" => (.EvalStepChart, validate_eval_step_chart_block(prefix, ref_node, overlay_opt)?)
+        _ => fail ir_err(
+            "${prefix}.kind",
+            "unsupported block kind \"${raw_kind}\"",
+            "allowed kinds: \"trace_waterfall\", \"metric_chart\", \"overview_bubble\", \"service_map\", \"eval_pareto\", \"eval_run_tree\", \"eval_step_chart\". Read resource otel://ir-guide for examples"
+        )
+    }
+
+    ValidatedBlock { kind: kind, title: move title, note: move note, tone: tone, payload: move payload }
+}
+
+/// Strictly validates a parsed JSON object into a sealed `ValidatedIllustrationSpec`.
+pub fn decode_and_validate_spec_node(root: std.json.DocNode) -> ValidatedIllustrationSpec fails { IrValidationError } {
+    if root.is_null() {
+        fail ir_err("version", "unsupported version 0", "set \"version\": 1")
+    }
+    check_allowed_object_keys(root, ["version", "title", "mode", "blocks"], "spec", ROOT_HINT)?
+    let version = read_opt_i64_field(root, "version", "spec", ROOT_HINT)? ?? 0i64
+    let raw_title = read_opt_str_field(root, "title", "spec", ROOT_HINT)?
+    let raw_mode = read_opt_str_field(root, "mode", "spec", ROOT_HINT)?
+
+    // Validate `blocks` type before semantic checks, preserving exact Go decode precedence.
+    if root.get("blocks") is .Some(bcheck) && !bcheck.is_null() && !bcheck.is_array() {
+        fail ir_err("spec", "expected array for field blocks", ROOT_HINT)
+    }
+
+    if version != IR_VERSION {
+        fail ir_err("version", "unsupported version ${version}", "set \"version\": 1")
+    }
+    let title = raw_title.trim().clone()
+    if title.is_empty() || title.len() > MAX_TITLE_LENGTH {
+        fail ir_err("title", "must be 1 to ${MAX_TITLE_LENGTH} characters", "provide a concise figure title")
+    }
+    let mode: PresentationMode = match raw_mode {
+        "" | "stack" => .Stack
+        "tabs" => .Tabs
+        _ => fail ir_err("mode", "unsupported mode \"${raw_mode}\"", "use \"stack\" or \"tabs\"")
+    }
+
+    let .Some(bnode) = root.get("blocks") else {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got 0)", ROOT_HINT)
+    }
+    if bnode.is_null() {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got 0)", ROOT_HINT)
+    }
+
+    // Pre-cap `blocks` array length BEFORE inspecting element keys or cloning block strings.
+    let raw_blocks: Vec<std.json.DocNode> = []
+    let it = bnode.elems()
+    let overflow = loop {
+        let .Some(item) = it.next(bnode) else { break false }
+        if raw_blocks.len() >= MAX_BLOCKS { break true }
+        raw_blocks.push(item)
+    }
+    if overflow {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got more than ${MAX_BLOCKS})", ROOT_HINT)
+    }
+    if raw_blocks.is_empty() {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got 0)", ROOT_HINT)
+    }
+
+    let blocks: Vec<ValidatedBlock> = Vec.with_capacity<ValidatedBlock>(raw_blocks.len())
+    for i in 0u64..raw_blocks.len() {
+        blocks.push(validate_block_node(i, raw_blocks[i])?)
+    }
+    make_validated_spec(version, move title, mode, move blocks)
+}
+
+/// Strictly parses and validates raw JSON text into a sealed `ValidatedIllustrationSpec`.
+pub fn decode_and_validate_spec(raw: str) -> ValidatedIllustrationSpec fails { IrValidationError } {
+    if raw.trim().is_empty() {
+        fail ir_err("spec", "empty input", ROOT_HINT)
+    }
+    let doc = std.json.Doc.parse(raw) catch {
+        std.json.Bad { .. } => fail ir_err("spec", "invalid JSON syntax", ROOT_HINT)
+    }
+    decode_and_validate_spec_node(doc.root())?
+}
+
+/// Strictly validates optional MCP tool arguments into a sealed `ValidatedIllustrationSpec`.
+pub fn decode_and_validate_spec_opt(args: Option<std.json.DocNode>) -> ValidatedIllustrationSpec fails { IrValidationError } {
+    let .Some(node) = args else {
+        fail ir_err("spec", "empty input", ROOT_HINT)
+    }
+    decode_and_validate_spec_node(node)?
+}

@@ -1,0 +1,223 @@
+namespace mcp_server
+
+// ============================================================================
+// UI-Only MCP Tool Handlers (`draw_telemetry`, `inspect_span`,
+// `inspect_eval_case`, `inspect_eval_step`) returning structured JSON
+// ============================================================================
+
+priv fn handle_tool_draw_telemetry(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome needs { query.Engine } {
+    let spec = decode_and_validate_spec_opt(args) catch {
+        e => return tool_error(e.format(), notice)
+    }
+    let (resolved, final_snap) = resolve_illustration_fenced(spec)
+    let eff_notice: Option<str> = match final_snap {
+        .Some(s2) => merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, s2.epoch, s2.commit_gen), notice)
+        .None => notice
+    }
+    let fallback = format_fallback_text(resolved)
+    let sc = format_resolved_illustration_json(resolved)
+    tool_ok(mcp_tool_result_json(fallback, .Some(sc), false, .None, eff_notice))
+}
+
+priv fn handle_tool_inspect_span(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome needs { query.Engine } {
+    let .Some(obj) = args else {
+        return tool_error("invalid inspect_span arguments: expected JSON object", notice)
+    }
+    if (try { check_allowed_object_keys(obj, ["traceId", "spanId"], "inspect_span", "")? }) is .Err(e) {
+        return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+    }
+    let raw_tid = match try { read_opt_str_field(obj, "traceId", "traceId", "")? } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+    }
+    let raw_sid = match try { read_opt_str_field(obj, "spanId", "spanId", "")? } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+    }
+    let trace_id = match normalize_hex_id(raw_tid, 32u64) {
+        .Ok(v) => move v
+        .Err(msg) => return tool_error("traceId: ${msg}", notice)
+    }
+    let span_id = match normalize_hex_id(raw_sid, 16u64) {
+        .Ok(v) => move v
+        .Err(msg) => return tool_error("spanId: ${msg}", notice)
+    }
+    let tid = ids.TraceId.from_hex(trace_id) catch { e => return tool_error("traceId: ${e}", notice) }
+    let sid = ids.SpanId.from_hex(span_id) catch { e => return tool_error("spanId: ${e}", notice) }
+    let detail = query.Engine.get_trace(query.GetTraceRequest {
+        trace_id: .Some(tid)
+        span_id: .Some(sid)
+        limit: 1u64
+    }) catch {
+        e => return tool_error("inspect_span failed: ${e.message}", notice)
+    }
+    if detail.spans.is_empty() {
+        return tool_error("inspect_span failed: span ${short_id(span_id)} not found in trace ${short_id(trace_id)}", notice)
+    }
+    let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"traceId\":")
+    std.json.push_str(mut b, trace_id)
+    b.push_str(",\"spanId\":")
+    std.json.push_str(mut b, span_id)
+    b.push_str(",\"encoding\":\"json\",\"trace\":")
+    b.push_str(format_trace_detail_json(detail))
+    b.push_byte('}')
+    let sc = b.into_str_lossy()
+    let txt = "Loaded span ${short_id(span_id)} in trace ${short_id(trace_id)}"
+    tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+}
+
+priv fn handle_tool_inspect_eval_case(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome needs { query.Engine } {
+    let .Some(obj) = args else {
+        return tool_error("invalid inspect_eval_case arguments: expected JSON object", notice)
+    }
+    if (try { check_allowed_object_keys(obj, ["runIds", "caseId"], "inspect_eval_case", "")? }) is .Err(e) {
+        return tool_error("invalid inspect_eval_case arguments: ${e.message}", notice)
+    }
+    let raw_rids = match try {
+        read_opt_str_array_field(obj, "runIds", "runIds", MAX_EVAL_STEP_CHART_RUN_IDS, "runIds", EVAL_RUN_ID_HINT, "")?
+    } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error(e.format(), notice)
+    }
+    if raw_rids.is_empty() {
+        return tool_error("runIds: at least 1 runId is required", notice)
+    }
+    let run_ids = match try {
+        normalize_uuid_list(raw_rids.view_of(), "runIds", MAX_EVAL_STEP_CHART_RUN_IDS, EVAL_RUN_ID_HINT)?
+    } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error(e.format(), notice)
+    }
+    let raw_cid = match try { read_opt_str_field(obj, "caseId", "caseId", "")? } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error("invalid inspect_eval_case arguments: ${e.message}", notice)
+    }
+    let case_id = raw_cid.trim().clone()
+    if case_id.is_empty() || case_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+        return tool_error("caseId: must be 1 to ${MAX_EVAL_CASE_ID_LENGTH} characters", notice)
+    }
+    let parsed_rids: Vec<ids.EntityUuid> = []
+    for i in 0u64..run_ids.len() {
+        if (try { ids.EntityUuid.from_uuid(run_ids[i])? }) is .Ok(u) {
+            parsed_rids.push(u)
+        }
+    }
+    let case_uuid_opt: Option<ids.EntityUuid> = match try { ids.EntityUuid.from_uuid(case_id)? } {
+        .Ok(u) => .Some(u)
+        .Err(_) => .None
+    }
+    let detail = query.Engine.get_eval(query.GetEvalRequest {
+        run_ids: move parsed_rids
+        case_id: case_uuid_opt
+        case_key: .Some(case_id.clone())
+        include_steps: true
+        limit: 100u64
+    }) catch {
+        e => return tool_error("inspect_eval_case failed: ${e.message}", notice)
+    }
+    if detail.items.is_empty() && detail.steps.is_empty() {
+        return tool_error("inspect_eval_case failed: evaluation case ${case_id} not found", notice)
+    }
+    let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"runIds\":")
+    write_str_array(mut b, run_ids.view_of())
+    b.push_str(",\"caseId\":")
+    std.json.push_str(mut b, case_id)
+    b.push_str(",\"encoding\":\"json\",\"caseDetail\":")
+    b.push_str(format_eval_detail_json(detail))
+    b.push_byte('}')
+    let sc = b.into_str_lossy()
+    let txt = "Loaded eval case ${case_id} across ${run_ids.len()} run(s)"
+    tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+}
+
+priv fn handle_tool_inspect_eval_step(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome needs { query.Engine } {
+    let .Some(obj) = args else {
+        return tool_error("invalid inspect_eval_step arguments: expected JSON object", notice)
+    }
+    if (try { check_allowed_object_keys(obj, ["stepId", "runId"], "inspect_eval_step", "")? }) is .Err(e) {
+        return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+    }
+    let raw_step = match try { read_opt_str_field(obj, "stepId", "stepId", "")? } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+    }
+    let step_id = raw_step.trim().clone()
+    if step_id.is_empty() || step_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+        return tool_error("stepId: must be 1 to ${MAX_EVAL_CASE_ID_LENGTH} characters", notice)
+    }
+    let raw_run = match try { read_opt_str_field(obj, "runId", "runId", "")? } {
+        .Ok(v) => move v
+        .Err(e) => return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+    }
+    let run_id_norm: str = ""
+    let parsed_rids: Vec<ids.EntityUuid> = []
+    if !raw_run.trim().is_empty() {
+        match normalize_uuid_id(raw_run) {
+            .Ok(norm) => {
+                if (try { ids.EntityUuid.from_uuid(norm)? }) is .Ok(u) {
+                    parsed_rids.push(u)
+                }
+                run_id_norm = move norm
+            }
+            .Err(msg) => return tool_error("runId: ${msg} (${EVAL_RUN_ID_HINT})", notice)
+        }
+    }
+    let step_uuid_opt: Option<ids.EntityUuid> = match try { ids.EntityUuid.from_uuid(step_id)? } {
+        .Ok(u) => .Some(u)
+        .Err(_) => .None
+    }
+    let detail = query.Engine.get_eval(query.GetEvalRequest {
+        run_ids: move parsed_rids
+        step_id: step_uuid_opt
+        step_key: .Some(step_id.clone())
+        include_steps: true
+        limit: 10u64
+    }) catch {
+        e => return tool_error("inspect_eval_step failed: ${e.message}", notice)
+    }
+    if detail.steps.is_empty() {
+        return tool_error("inspect_eval_step failed: evaluation step ${step_id} not found", notice)
+    }
+    let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"stepId\":")
+    std.json.push_str(mut b, step_id)
+    if !run_id_norm.is_empty() {
+        b.push_str(",\"runId\":")
+        std.json.push_str(mut b, run_id_norm)
+    }
+    b.push_str(",\"encoding\":\"json\",\"step\":")
+    b.push_str(format_eval_step_json(detail.steps[0u64]))
+    b.push_byte('}')
+    let sc = b.into_str_lossy()
+    let txt = "Loaded eval step ${step_id}"
+    tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+}

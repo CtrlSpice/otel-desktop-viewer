@@ -9,7 +9,6 @@ Workspace {
         "pkg/metrics_math"
         "pkg/redaction"
         "pkg/variant"
-        "pkg/arrow_ipc"
         "pkg/searchindex"
         "pkg/ingest"
         "pkg/store"
