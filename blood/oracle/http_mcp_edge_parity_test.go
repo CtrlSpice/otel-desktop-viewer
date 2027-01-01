@@ -2098,4 +2098,177 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			t.Fatalf("stdio draw_telemetry structured JSON mismatch: %+v", stw)
 		}
 	})
+
+	t.Run("MCP_Session_Lifecycle_Epoch_Fencing_And_IPv6_Listen", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "edge_lifecycle.duckdb")
+
+		listenFlag := "[::1]:0"
+		ipv6Available := true
+		if ln, err := net.Listen("tcp6", "[::1]:0"); err != nil {
+			ipv6Available = false
+			listenFlag = "127.0.0.1:0"
+		} else {
+			_ = ln.Close()
+		}
+
+		// Set --max-body-bytes below the 4 MiB MCP cap to verify http.Config.max_body = max(otlp, mcp).
+		cmd := exec.CommandContext(ctx, bloodBin,
+			"--db", dbPath,
+			"--listen", listenFlag,
+			"--ddl-dir", ddlDir,
+			"--max-body-bytes", "1048576",
+		)
+		baseURL, stopSrv, err := startBloodProcess(cmd)
+		if err != nil {
+			t.Fatalf("start blood server on %s: %v", listenFlag, err)
+		}
+		defer stopSrv()
+
+		if ipv6Available && !strings.HasPrefix(baseURL, "http://[::1]:") {
+			t.Fatalf("expected bracketed IPv6 announce URL http://[::1]:<port>, got %q", baseURL)
+		}
+		if err := waitForHTTP(ctx, baseURL+"/healthz", 15*time.Second); err != nil {
+			t.Fatalf("healthz on %s failed: %v", baseURL, err)
+		}
+
+		hostHeader := strings.TrimPrefix(baseURL, "http://")
+
+		// 1. HostGuard over IPv6/IPv4 listener rejects spoofed Host header with 403.
+		spoofResp, err := doRawHostRequest(ctx, baseURL, http.MethodGet, "/healthz", "evil.example", nil, "")
+		if err != nil || spoofResp.Status != http.StatusForbidden {
+			t.Fatalf("expected 403 for spoofed Host on %s, got status=%d err=%v", baseURL, spoofResp.Status, err)
+		}
+
+		// 2. HTTP /mcp session lifecycle error codes: 400 missing sid, 404 unknown sid, 415 bad content-type, 413 oversize.
+		rMissing, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+			map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+			`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+		if err != nil || rMissing.Status != http.StatusBadRequest {
+			t.Fatalf("POST /mcp without Mcp-Session-Id: want 400, got %d (err=%v body=%q)", rMissing.Status, err, rMissing.Body)
+		}
+
+		rUnknown, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+			map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": "00000000000000000000000000000000"},
+			`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+		if err != nil || rUnknown.Status != http.StatusNotFound {
+			t.Fatalf("POST /mcp unknown Mcp-Session-Id: want 404, got %d (err=%v body=%q)", rUnknown.Status, err, rUnknown.Body)
+		}
+
+		rBadCT, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+			map[string]string{"Content-Type": "text/plain"},
+			`{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}`)
+		if err != nil || rBadCT.Status != http.StatusUnsupportedMediaType {
+			t.Fatalf("POST /mcp text/plain: want 415, got %d (err=%v body=%q)", rBadCT.Status, err, rBadCT.Body)
+		}
+
+		oversize := `{"jsonrpc":"2.0","id":4,"method":"ping","params":{"pad":"` + strings.Repeat("a", 4_300_000) + `"}}`
+		rTooBig, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+			map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+			oversize)
+		if err != nil || rTooBig.Status != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST /mcp >4MiB: want 413, got %d (err=%v)", rTooBig.Status, err)
+		}
+
+		// 3. Initialize a session + verify GET /mcp is routed (400 missing sid, 406 bad Accept with sid).
+		mc := newMCPHTTPClient(baseURL)
+		initEnv, initSt, err := mc.call(ctx, "initialize", map[string]any{
+			"protocolVersion": "2025-11-25",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "oracle", "version": "1.0"},
+		})
+		if err != nil || initSt != http.StatusOK || initEnv.Error != nil || len(mc.sessionID) < 16 {
+			t.Fatalf("initialize failed: st=%d sid=%q err=%v rpc=%v", initSt, mc.sessionID, err, initEnv.Error)
+		}
+		if err := mc.notifyInitialized(ctx); err != nil {
+			t.Fatalf("notifications/initialized failed: %v", err)
+		}
+
+		// GET /mcp is registered on the router and handled by mcp.http.Server:
+		// missing Mcp-Session-Id returns 405, wrong Accept returns 406, and valid SSE returns 200 text/event-stream.
+		rGetNoSid, err := doRawHostRequest(ctx, baseURL, http.MethodGet, "/mcp", hostHeader,
+			map[string]string{"Accept": "text/event-stream"}, "")
+		if err != nil || rGetNoSid.Status != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /mcp without Mcp-Session-Id: want 405, got %d (err=%v)", rGetNoSid.Status, err)
+		}
+		rGetBadAccept, err := doRawHostRequest(ctx, baseURL, http.MethodGet, "/mcp", hostHeader,
+			map[string]string{"Mcp-Session-Id": mc.sessionID, "Accept": "application/json"}, "")
+		if err != nil || rGetBadAccept.Status != http.StatusNotAcceptable {
+			t.Fatalf("GET /mcp with bad Accept: want 406, got %d (err=%v)", rGetBadAccept.Status, err)
+		}
+		rGetWithSid, err := doRawHostRequest(ctx, baseURL, http.MethodGet, "/mcp", hostHeader,
+			map[string]string{"Mcp-Session-Id": mc.sessionID, "Accept": "text/event-stream"}, "")
+		if err != nil || rGetWithSid.Status != http.StatusOK || !strings.Contains(rGetWithSid.Header.Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("GET /mcp with Mcp-Session-Id + text/event-stream: want 200 text/event-stream, got %d ct=%q (err=%v)", rGetWithSid.Status, rGetWithSid.Header.Get("Content-Type"), err)
+		}
+
+		// 4. Live commit_gen EpochCache fencing: cache frame, fetch hit, ingest new trace (bumps commit_gen), fetch rejects stale!
+		traceA := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"edge-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"aa112233445566778899aabbccddeeff","spanId":"1111111111111111","name":"op-a","kind":2,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000"}]}]}]}`
+		ingA, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/v1/traces", hostHeader,
+			map[string]string{"Content-Type": "application/json"}, traceA)
+		if err != nil || ingA.Status != http.StatusOK {
+			t.Fatalf("ingest trace A failed: st=%d err=%v body=%q", ingA.Status, err, ingA.Body)
+		}
+
+		gtEnv, gtSt, err := mc.call(ctx, "tools/call", map[string]any{
+			"name":      "get_trace",
+			"arguments": map[string]any{"traceId": "aa112233445566778899aabbccddeeff", "cacheFrame": true},
+		})
+		if err != nil || gtSt != http.StatusOK || gtEnv.Error != nil {
+			t.Fatalf("get_trace cacheFrame failed: st=%d err=%v rpc=%v", gtSt, err, gtEnv.Error)
+		}
+		var gtMeta struct {
+			Meta struct {
+				CachedFrameHandle string `json:"cachedFrameHandle"`
+			} `json:"_meta"`
+		}
+		if err := json.Unmarshal(gtEnv.Result, &gtMeta); err != nil || gtMeta.Meta.CachedFrameHandle == "" {
+			t.Fatalf("expected non-empty _meta.cachedFrameHandle, got %q (err=%v)", string(gtEnv.Result), err)
+		}
+		handle := gtMeta.Meta.CachedFrameHandle
+
+		hitEnv, hitSt, err := mc.call(ctx, "tools/call", map[string]any{
+			"name":      "fetch_cached_frame",
+			"arguments": map[string]any{"handle": handle},
+		})
+		if err != nil || hitSt != http.StatusOK || hitEnv.Error != nil || strings.Contains(string(hitEnv.Result), `"isError":true`) {
+			t.Fatalf("fetch_cached_frame expected live hit, got st=%d err=%v res=%s", hitSt, err, string(hitEnv.Result))
+		}
+
+		// Ingest second trace -> advances commit_gen -> prior cached handle must be fenced as stale!
+		traceB := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"edge-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"bb112233445566778899aabbccddeeff","spanId":"2222222222222222","name":"op-b","kind":2,"startTimeUnixNano":"1700000001000000000","endTimeUnixNano":"1700000001010000000"}]}]}]}`
+		ingB, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/v1/traces", hostHeader,
+			map[string]string{"Content-Type": "application/json"}, traceB)
+		if err != nil || ingB.Status != http.StatusOK {
+			t.Fatalf("ingest trace B failed: st=%d err=%v", ingB.Status, err)
+		}
+
+		staleEnv, staleSt, err := mc.call(ctx, "tools/call", map[string]any{
+			"name":      "fetch_cached_frame",
+			"arguments": map[string]any{"handle": handle},
+		})
+		if err != nil || staleSt != http.StatusOK || staleEnv.Error != nil || !strings.Contains(string(staleEnv.Result), `"isError":true`) {
+			t.Fatalf("fetch_cached_frame after commit_gen bump must fail as stale, got st=%d err=%v res=%s", staleSt, err, string(staleEnv.Result))
+		}
+
+		// 5. DELETE /mcp returns 204, repeat DELETE returns 404, subsequent POST returns 404.
+		rDel1, err := doRawHostRequest(ctx, baseURL, http.MethodDelete, "/mcp", hostHeader,
+			map[string]string{"Mcp-Session-Id": mc.sessionID}, "")
+		if err != nil || rDel1.Status != http.StatusNoContent {
+			t.Fatalf("DELETE /mcp: want 204, got %d (err=%v body=%q)", rDel1.Status, err, rDel1.Body)
+		}
+		rDel2, err := doRawHostRequest(ctx, baseURL, http.MethodDelete, "/mcp", hostHeader,
+			map[string]string{"Mcp-Session-Id": mc.sessionID}, "")
+		if err != nil || rDel2.Status != http.StatusNotFound {
+			t.Fatalf("repeat DELETE /mcp: want 404, got %d (err=%v)", rDel2.Status, err)
+		}
+		rPostDeleted, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+			map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": mc.sessionID},
+			`{"jsonrpc":"2.0","id":9,"method":"ping"}`)
+		if err != nil || rPostDeleted.Status != http.StatusNotFound {
+			t.Fatalf("POST /mcp after DELETE: want 404, got %d (err=%v)", rPostDeleted.Status, err)
+		}
+	})
 }

@@ -41,6 +41,7 @@ priv const ROUTE_LOGS: u32 = 3u32
 priv const ROUTE_METRICS: u32 = 4u32
 priv const ROUTE_MCP_POST: u32 = 5u32
 priv const ROUTE_MCP_DELETE: u32 = 6u32
+priv const ROUTE_MCP_GET: u32 = 7u32
 
 @derive(Copy, Eq)
 priv enum WireFormat {
@@ -353,7 +354,7 @@ priv fn dispatch_verified_route(
             ROUTE_TRACES => handle_ingest(req, ingest.SignalKind.Traces, config)
             ROUTE_LOGS => handle_ingest(req, ingest.SignalKind.Logs, config)
             ROUTE_METRICS => handle_ingest(req, ingest.SignalKind.Metrics, config)
-            ROUTE_MCP_POST | ROUTE_MCP_DELETE => McpEndpoint.handle(req)
+            ROUTE_MCP_POST | ROUTE_MCP_GET | ROUTE_MCP_DELETE => McpEndpoint.handle(req)
             _ => http.Response.error_json(404u16, "not_found", "route not found")
         }
     }

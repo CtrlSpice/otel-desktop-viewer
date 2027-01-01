@@ -4,6 +4,7 @@ endif
 export BLOOD_JOBS ?= 2
 DUCKDB_VENDOR := pkg/duckdb_sys/vendor/duckdb
 DUCKDB_STAMP := $(DUCKDB_VENDOR)/.stamp
+DUCKDB_LIBS := libduckdb_static.a libcore_functions_extension.a libicu_extension.a libjson_extension.a libparquet_extension.a
 
 .PHONY: vendor-duckdb check test lint bench build verify test-compile-fail test-oracle clean
 
@@ -16,7 +17,8 @@ $(DUCKDB_STAMP): ../go.mod Makefile
 	inc_mod="github.com/duckdb/duckdb-go-bindings"; \
 	lib_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$lib_mod")"; \
 	inc_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$inc_mod")"; \
-	stamp_key="$${platform}:$${lib_ver}:$${inc_ver}:slim4"; \
+	libs_key="$$(printf '%s' "$(DUCKDB_LIBS)" | tr ' ' ',')"; \
+	stamp_key="$${platform}:$${lib_ver}:$${inc_ver}:$${libs_key}"; \
 	if [ -f "$(DUCKDB_STAMP)" ] && [ "$$(cat "$(DUCKDB_STAMP)")" = "$$stamp_key" ]; then \
 		touch "$(DUCKDB_STAMP)"; \
 		exit 0; \
@@ -30,7 +32,7 @@ $(DUCKDB_STAMP): ../go.mod Makefile
 	fi; \
 	rm -rf "$(DUCKDB_VENDOR)"; \
 	mkdir -p "$(DUCKDB_VENDOR)"; \
-	for lib in libduckdb_static.a libcore_functions_extension.a libicu_extension.a libjson_extension.a libparquet_extension.a; do \
+	for lib in $(DUCKDB_LIBS); do \
 		cp -f "$${lib_src}/$${lib}" "$(DUCKDB_VENDOR)/"; \
 	done; \
 	cp -f "$${lib_src}/duckdb_static_extension.h" "$(DUCKDB_VENDOR)/"; \

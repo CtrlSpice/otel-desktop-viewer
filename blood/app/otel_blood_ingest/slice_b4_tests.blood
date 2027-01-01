@@ -92,6 +92,8 @@ priv fn mcp_post_call(
 test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pressure, enforces read-only SQL, and fences EpochCache across live DB switches" {
     provide {
         std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
         std.tasks.Tasks = std.tasks.PoolTasks
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
@@ -150,7 +152,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
             defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
             defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
 
-            let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+            let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {})?)
             let mcp_ref = std.sync.Shared.share(mcp_state)
             defer std.sync.Shared.release_mutex(move mcp_state)
             defer std.sync.Shared.release_mutex(move mcp_ref)
@@ -209,7 +211,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
                             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
                         )?
                         assert st_init == 200u16
-                        assert mcp_sid.starts_with("mcp_")
+                        assert mcp_sid.len() >= 16u64
                         assert init_body.contains(mcp_server.PROTOCOL_VERSION)
 
                         let (st_notif, _, _) = b4_http_post_raw(

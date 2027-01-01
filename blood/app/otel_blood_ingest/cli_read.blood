@@ -184,6 +184,7 @@ priv fn run_mcp_stdio_subcommand(
 ) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     std.sys.Clock
     std.sys.Dns
     std.sys.Fs

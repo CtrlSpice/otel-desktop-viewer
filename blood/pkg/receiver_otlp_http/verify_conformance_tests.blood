@@ -1,0 +1,304 @@
+namespace receiver_otlp_http
+
+priv struct ConnBufSut {
+    priv conn: http.Conn
+    priv cfg: http.Config
+    priv now: http.Now
+    priv big_req: std.bytes.Bytes
+    priv last_rx_kind: BufRx
+}
+
+priv fn conn_buf_sut_new() -> ConnBufSut {
+    let cfg = conf_http_cfg()
+    let now = conf_make_now(CONF_NOW_MS)
+    ConnBufSut {
+        conn: http.Conn.open(cfg, now.ms)
+        cfg: cfg
+        now: now
+        big_req: conf_make_big_req()
+        last_rx_kind: BufRx.Empty
+    }
+}
+
+priv fn observe_phase(p: http.Phase) -> BufPhase {
+    match p {
+        http.Phase.Reading { .. } => BufPhase.Reading
+        http.Phase.Writing { .. } => BufPhase.Writing
+        http.Phase.Closing { .. } => BufPhase.Closing
+        http.Phase.Body { .. } => BufPhase.Reading
+        http.Phase.Upgraded => BufPhase.Reading
+        http.Phase.Closed => BufPhase.Closed
+    }
+}
+
+priv fn observe_keep(p: http.Phase) -> bool {
+    match p {
+        http.Phase.Reading { .. } => true
+        http.Phase.Writing { keep, .. } => keep
+        http.Phase.Closing { .. } => false
+        http.Phase.Body { .. } => true
+        http.Phase.Upgraded => true
+        http.Phase.Closed => false
+    }
+}
+
+impl verify.Sut<ConnBufState, ConnBufAct> for ConnBufSut {
+    fn reset(mut sut: Self) {
+        sut.conn = http.Conn.open(sut.cfg, sut.now.ms)
+        sut.last_rx_kind = BufRx.Empty
+    }
+
+    fn apply(mut sut: Self, a: ConnBufAct) fails { verify.Refused } {
+        let cur = verify.Sut.observe(sut)
+        match a {
+            .ReserveOversized => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending && (!cur.rx_big || !cur.tx_big)) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.reserve(131_072u64)
+                sut.conn.tx.reserve(131_072u64)
+            }
+            .FeedPartial => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.push_str(conf_partial_req())
+                sut.last_rx_kind = BufRx.Partial
+            }
+            .FeedComplete => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.push_str(conf_health_keep())
+                sut.last_rx_kind = BufRx.Complete
+            }
+            .FeedPipelinedBig => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.push_bytes(sut.big_req.view_of())
+                sut.conn.rx.push_str(conf_health_keep())
+                sut.last_rx_kind = BufRx.Pipelined
+            }
+            .FeedCloseReq => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.push_str(conf_health_close())
+                sut.last_rx_kind = BufRx.CloseReq
+            }
+            .FeedOversize413 => {
+                if !(cur.phase is .Reading && cur.rx is .Empty && !cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                sut.conn.rx.push_str(conf_make_oversize_req())
+                sut.last_rx_kind = BufRx.Oversize413
+            }
+            .Service => {
+                if !(cur.phase is .Reading && !cur.tx_pending && !(cur.rx is .Empty)) {
+                    fail verify.Refused {}
+                }
+                let h = ConfHttpHandler {}
+                http.received_with(mut sut.conn, mut h, sut.cfg, sut.now)
+                if sut.conn.rx.len() == sut.conn.at {
+                    sut.last_rx_kind = BufRx.Empty
+                }
+            }
+            .Flush => {
+                if !(cur.phase is .Writing && cur.tx_pending) {
+                    fail verify.Refused {}
+                }
+                let n = sut.conn.tx.len() - sut.conn.sent
+                http.wrote(mut sut.conn, n, sut.cfg, sut.now.ms)
+                if sut.conn.rx.len() == sut.conn.at {
+                    sut.last_rx_kind = BufRx.Empty
+                }
+            }
+            .ShedIdle => {
+                if !((cur.phase is .Reading || cur.phase is .Closing) && (cur.rx_big || cur.tx_big)) {
+                    fail verify.Refused {}
+                }
+                reset_oversized_idle_conn(mut sut.conn)
+            }
+            .Expire => {
+                let can_expire = (cur.phase is .Reading && (cur.rx is .Empty || cur.rx is .Partial) && !cur.tx_pending)
+                    || (cur.phase is .Closing)
+                if !can_expire {
+                    fail verify.Refused {}
+                }
+                let future = conf_make_now(sut.now.ms + CONF_IDLE_MS + DEFAULT_LINGER_MS + 1_000u64)
+                http.tick(mut sut.conn, sut.cfg, future)
+            }
+            .HangUp => {
+                if cur.phase is .Closed {
+                    fail verify.Refused {}
+                }
+                sut.conn.hung_up()
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ConnBufState {
+        let raw_phase = sut.conn.phase()
+        let phase = observe_phase(raw_phase)
+        let rx_has = sut.conn.rx.len() > sut.conn.at
+        let rx_kind = if rx_has { sut.last_rx_kind } else { BufRx.Empty }
+        ConnBufState {
+            phase: phase
+            rx: rx_kind
+            rx_big: sut.conn.rx.cap() > IDLE_CONN_SCRATCH_CAP
+            tx_pending: sut.conn.tx.len() > sut.conn.sent
+            tx_big: sut.conn.tx.cap() > IDLE_CONN_SCRATCH_CAP
+            keep_after_write: observe_keep(raw_phase)
+        }
+    }
+}
+
+// ============================================================================
+// Part 1 Tests: Safety, Liveness, Mutation Gate, Real http.Conn Conformance
+// ============================================================================
+
+test "serve_one_conn model proves safety invariants and liveness under fairness" {
+    let sp = verify.spec<ConnStepModel, ConnStepState, ConnAction>(conn_step_model_sound())
+    let explored = sp.try_explore(.{ name: "serve_one_conn", deadlock: false })
+    explored.verdict.assert_proved()
+
+    let live_verdict = sp.try_liveness(explored.space, .{ name: "serve_one_conn" })
+    live_verdict.assert_proved()
+
+    // Also prove post-413 / Closing terminates purely from linger_max_bytes (no TickExpire fairness!).
+    let linger_props: Vec<verify.Property<ConnPred>> = [
+        verify.Property.LeadsTo { trigger: ConnPred.IsClosing, response: ConnPred.IsClosed }
+    ]
+    let linger_fair: Vec<verify.Fairness<ConnLaw>> = [
+        verify.Fairness.Weak { law: ConnLaw.FlushTx }
+        verify.Fairness.Weak { law: ConnLaw.PollWait }
+    ]
+    let linger_live = sp.try_liveness_of(explored.space, linger_props, linger_fair, .{ name: "serve_one_conn_linger" })
+    linger_live.assert_proved()
+
+    // Prove shutdown exits Closing promptly without waiting for linger_ms (no TickExpire fairness!).
+    let stop_props: Vec<verify.Property<ConnPred>> = [
+        verify.Property.LeadsTo { trigger: ConnPred.IsCancelledClosing, response: ConnPred.IsClosed }
+    ]
+    let stop_live = sp.try_liveness_of(explored.space, stop_props, linger_fair, .{ name: "serve_one_conn_stop" })
+    stop_live.assert_proved()
+
+    match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => {
+            assert states > 10u64
+            assert edges > states
+        }
+        _ => assert false
+    }
+}
+
+test "serve_one_conn mutation gate catches ResetWhilePipelined, UnboundedLinger, and MissingOwedNeedRead" {
+    let m_reset = verify.spec<ConnStepModel, ConnStepState, ConnAction>(
+        ConnStepModel { bug: ConnBug.ResetWhilePipelined, check_closing_bound: true }
+    ).try_explore(.{ name: "mutant_reset", deadlock: false }).verdict
+
+    let m_linger_safety = verify.spec<ConnStepModel, ConnStepState, ConnAction>(
+        ConnStepModel { bug: ConnBug.UnboundedLinger, check_closing_bound: true }
+    ).try_explore(.{ name: "mutant_linger_safety", deadlock: false }).verdict
+
+    let m_linger_spec = verify.spec<ConnStepModel, ConnStepState, ConnAction>(
+        ConnStepModel { bug: ConnBug.UnboundedLinger, check_closing_bound: false }
+    )
+    let m_linger_space = m_linger_spec.try_explore(.{ name: "mutant_linger_live", deadlock: false })
+    m_linger_space.verdict.assert_proved()
+    let m_linger_props: Vec<verify.Property<ConnPred>> = [
+        verify.Property.LeadsTo { trigger: ConnPred.IsClosing, response: ConnPred.IsClosed }
+    ]
+    let m_linger_fair: Vec<verify.Fairness<ConnLaw>> = [
+        verify.Fairness.Weak { law: ConnLaw.FlushTx }
+        verify.Fairness.Weak { law: ConnLaw.PollWait }
+    ]
+    let m_linger_live = m_linger_spec.try_liveness_of(
+        m_linger_space.space,
+        m_linger_props,
+        m_linger_fair,
+        .{ name: "mutant_linger_live" },
+    )
+
+    let m_spin = verify.spec<ConnStepModel, ConnStepState, ConnAction>(
+        ConnStepModel { bug: ConnBug.MissingOwedNeedReadSpin, check_closing_bound: true }
+    ).try_explore(.{ name: "mutant_spin", deadlock: false }).verdict
+
+    let m_pipe_poll = verify.spec<ConnStepModel, ConnStepState, ConnAction>(
+        ConnStepModel { bug: ConnBug.PollWhilePipelineReady, check_closing_bound: true }
+    ).try_explore(.{ name: "mutant_pipe_poll", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "ResetWhilePipelined",
+            m_reset,
+            op: .Some("reset_idle"),
+            kind: .Some(verify.FailureKind.Custom("dropped-pipelined")),
+        )
+        verify.breaks(
+            "UnboundedLingerSafety",
+            m_linger_safety,
+            op: .Some("linger"),
+            kind: .Some(verify.FailureKind.Custom("unbounded-closing")),
+        )
+        verify.breaks(
+            "UnboundedLingerLiveness",
+            m_linger_live,
+            kind: .Some(verify.FailureKind.Liveness),
+        )
+        verify.breaks(
+            "MissingOwedNeedReadSpin",
+            m_spin,
+            op: .Some("poll"),
+            kind: .Some(verify.FailureKind.Custom("spin-without-poll")),
+        )
+        verify.breaks(
+            "PollWhilePipelineReady",
+            m_pipe_poll,
+            op: .Some("poll"),
+            kind: .Some(verify.FailureKind.Custom("polled-ready-pipeline")),
+        )
+    ])
+}
+
+test "real http.Conn conforms to ConnBufModel across idle, partial, pipelined, and oversized states" {
+    let sp = verify.spec<ConnBufModel, ConnBufState, ConnBufAct>(ConnBufModel {})
+    let explored = sp.try_explore(.{ name: "http_conn_buf", deadlock: false })
+    explored.verdict.assert_proved()
+
+    let sut = conn_buf_sut_new()
+    sp.conform(explored.space, mut sut, .{ name: "http_conn_buf" })
+
+    // Also verify post-413 and Connection: close transitions through real OtlpApp + received_service.
+    let policy = redaction.Policy.default()?
+    let app_cfg = conf_server_cfg()
+    let cfg = conf_http_cfg()
+    let now = conf_make_now(CONF_NOW_MS)
+    provide {
+        std.sys.Stdio.Null
+        HostGuard.Loopback
+        NoopSink(policy)
+        NoopHealth
+        OtlpApp(app_cfg)
+    } {
+        let router = http.compile_app()?
+        let c413 = http.Conn.open(cfg, now.ms)
+        c413.rx.push_str(conf_make_oversize_req())
+        http.received_service(mut c413, router, cfg, now)
+        assert c413.phase() is http.Phase.Writing { keep: false, .. }
+        assert !is_conn_idle_empty(c413)
+        http.wrote(mut c413, c413.tx.len(), cfg, now.ms)
+        assert c413.phase() is http.Phase.Closing { .. }
+        assert !is_conn_idle_empty(c413)
+        c413.rx.reserve(131_072u64)
+        let cap_before = c413.rx.cap()
+        reset_oversized_idle_conn(mut c413)
+        assert c413.rx.cap() == cap_before
+        http.tick(mut c413, cfg, conf_make_now(now.ms + DEFAULT_LINGER_MS + 1u64))
+        assert c413.phase() is http.Phase.Closed
+    }
+}
+
+// ============================================================================
+// Part 2: Property & VM Tape Fuzz Tests for OTLP JSON, Protobuf, and Gzip

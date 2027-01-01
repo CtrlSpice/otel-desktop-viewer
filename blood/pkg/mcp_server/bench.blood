@@ -30,3 +30,30 @@ pub fn bench_ir_scalar_checks(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+pub fn bench_cached_fs_resource_read(mut b: std.perf.Bencher) -> u64 {
+    let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    let html_path = "/assets/mcp-app.html"
+    let payload_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    payload_buf.push_str("<!doctype html><html><body>")
+    for _ in 0u64..4_096u64 {
+        payload_buf.push_str("<div class=\"otel-row\">telemetry canvas payload chunk 0123456789</div>")
+    }
+    payload_buf.push_str("</body></html>")
+    let html_bytes = std.bytes.Bytes.into_vec(move payload_buf)
+    provide { safe_fs.SafeFs.Memory(mem) } {
+        let .Ok(_) = (try { safe_fs.write_atomic_private(html_path, html_bytes.view_of())? }) else { return 0u64 }
+        let paths = ResourcePaths.new(html_path, "", "")
+        let cache = ResourceCacheHandle.new(paths)
+        defer ResourceCacheHandle.release(move cache)
+        let acc: u64 = 0u64
+        let .Ok(_) = (try { cached_fs_read_result_json(cache, APP_RESOURCE_URI)? }) else { return 0u64 }
+        while b.step() {
+            if (try { cached_fs_read_result_json(cache, APP_RESOURCE_URI)? }) is .Ok(json_s) {
+                acc = acc.wrapping_add(json_s.len())
+            }
+        }
+        acc.black_box()
+    }
+}

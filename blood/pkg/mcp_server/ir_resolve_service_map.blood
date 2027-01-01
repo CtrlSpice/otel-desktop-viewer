@@ -28,23 +28,56 @@ priv fn service_map_node_from_record(rec: query.ServiceMapNodeRecord) -> Resolve
     }
 }
 
-priv fn service_node_less(a: ResolvedServiceMapNode, b: ResolvedServiceMapNode) -> bool {
-    let err_a = a.error_span_count + a.error_log_count
-    let err_b = b.error_span_count + b.error_log_count
-    if err_a != err_b { return err_a > err_b }
-    let tot_a = a.span_count + a.log_count + a.datapoint_count
-    let tot_b = b.span_count + b.log_count + b.datapoint_count
-    if tot_a != tot_b { return tot_a > tot_b }
-    a.service_name < b.service_name
+priv fn compare_str(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn service_edge_less(a: ResolvedServiceMapEdge, b: ResolvedServiceMapEdge) -> bool {
-    if a.error_span_count != b.error_span_count { return a.error_span_count > b.error_span_count }
-    if a.span_count != b.span_count { return a.span_count > b.span_count }
-    if a.source.service_name != b.source.service_name { return a.source.service_name < b.source.service_name }
-    if a.source.service_identity != b.source.service_identity { return a.source.service_identity < b.source.service_identity }
-    if a.target.service_name != b.target.service_name { return a.target.service_name < b.target.service_name }
-    a.target.service_identity < b.target.service_identity
+priv fn compare_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn compare_service_nodes(a: ResolvedServiceMapNode, b: ResolvedServiceMapNode) -> Ordering {
+    let err_ord = compare_u64_desc(a.error_span_count + a.error_log_count, b.error_span_count + b.error_log_count)
+    if err_ord != .Equal { return err_ord }
+    let tot_ord = compare_u64_desc(a.span_count + a.log_count + a.datapoint_count, b.span_count + b.log_count + b.datapoint_count)
+    if tot_ord != .Equal { return tot_ord }
+    let name_ord = compare_str(a.service_name, b.service_name)
+    if name_ord != .Equal { return name_ord }
+    compare_str(a.service_identity, b.service_identity)
+}
+
+priv fn compare_service_edges(a: ResolvedServiceMapEdge, b: ResolvedServiceMapEdge) -> Ordering {
+    let err_ord = compare_u64_desc(a.error_span_count, b.error_span_count)
+    if err_ord != .Equal { return err_ord }
+    let span_ord = compare_u64_desc(a.span_count, b.span_count)
+    if span_ord != .Equal { return span_ord }
+    let src_name = compare_str(a.source.service_name, b.source.service_name)
+    if src_name != .Equal { return src_name }
+    let src_id = compare_str(a.source.service_identity, b.source.service_identity)
+    if src_id != .Equal { return src_id }
+    let dst_name = compare_str(a.target.service_name, b.target.service_name)
+    if dst_name != .Equal { return dst_name }
+    compare_str(a.target.service_identity, b.target.service_identity)
+}
+
+priv fn index_sort_service_nodes(move raw: Vec<ResolvedServiceMapNode>) -> Vec<ResolvedServiceMapNode> {
+    let order = [i for i in 0u64..raw.len()]
+    order.sort_by { a, b => compare_service_nodes(raw[a], raw[b]) }
+    let out: Vec<ResolvedServiceMapNode> = Vec.with_capacity<ResolvedServiceMapNode>(raw.len())
+    for i in 0u64..order.len() {
+        out.push(raw[order[i]].clone())
+    }
+    out
+}
+
+priv fn index_sort_service_edges(move raw: Vec<ResolvedServiceMapEdge>) -> Vec<ResolvedServiceMapEdge> {
+    let order = [i for i in 0u64..raw.len()]
+    order.sort_by { a, b => compare_service_edges(raw[a], raw[b]) }
+    let out: Vec<ResolvedServiceMapEdge> = Vec.with_capacity<ResolvedServiceMapEdge>(raw.len())
+    for i in 0u64..order.len() {
+        out.push(raw[order[i]].clone())
+    }
+    out
 }
 
 priv fn eq_ignore_ascii_case_str(a: str, b: str) -> bool {
@@ -85,23 +118,15 @@ priv fn resolve_service_map_block(
     }
     observe_resolve_snapshot(mut ctx, sm.epoch, sm.commit_gen)
 
-    let all_nodes = [service_map_node_from_record(rec) for rec in sm.services]
-    if all_nodes.is_empty() {
+    let raw_nodes = [service_map_node_from_record(rec) for rec in sm.services]
+    if raw_nodes.is_empty() {
         return resolved_block_with_status(
             block_id, blk, .Empty, move ov_wrapped,
             "No services found in the requested time range. Call discover_telemetry to inspect stored time bounds.",
             "Service map: no services"
         )
     }
-    for i in 1u64..all_nodes.len() {
-        let key = all_nodes[i].clone()
-        let j = i
-        while j > 0u64 && service_node_less(key, all_nodes[j - 1u64]) {
-            all_nodes[j] = all_nodes[j - 1u64].clone()
-            j -= 1u64
-        }
-        all_nodes[j] = move key
-    }
+    let all_nodes = index_sort_service_nodes(move raw_nodes)
 
     let selected: Vec<ResolvedServiceMapNode> = []
     let selected_ids: Vec<str> = []
@@ -181,22 +206,14 @@ priv fn resolve_service_map_block(
         }
     }
 
-    for i in 1u64..edges.len() {
-        let key = edges[i].clone()
-        let j = i
-        while j > 0u64 && service_edge_less(key, edges[j - 1u64]) {
-            edges[j] = edges[j - 1u64].clone()
-            j -= 1u64
-        }
-        edges[j] = move key
-    }
+    let sorted_edges = index_sort_service_edges(move edges)
 
     let total_services = sm.total_services
     let truncated = total_services > selected.len()
     let summary = if truncated {
-        "Service map: showing ${selected.len()} of ${total_services} observed services, ${edges.len()} dependencies"
+        "Service map: showing ${selected.len()} of ${total_services} observed services, ${sorted_edges.len()} dependencies"
     } else {
-        "Service map: ${selected.len()} observed services, ${edges.len()} dependencies"
+        "Service map: ${selected.len()} observed services, ${sorted_edges.len()} dependencies"
     }
     ResolvedBlock {
         id: block_id.clone()
@@ -210,7 +227,7 @@ priv fn resolve_service_map_block(
         overlay: move ov_wrapped
         data: .ServiceMap(ResolvedServiceMapData {
             services: move selected
-            connections: move edges
+            connections: move sorted_edges
             total_services: total_services
             truncated: truncated
             scoped_service: ref_data.service_name.clone()

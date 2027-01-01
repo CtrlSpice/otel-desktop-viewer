@@ -233,7 +233,7 @@ priv fn sb_query(
     defer duckdb_sys.Statement.destroy(move stmt)
     for i in 0u64..b.params.len() {
         let idx = i + 1u64
-        match b.params.items.get(i) {
+        match b.params.items[i] {
             .Null => stmt.bind_null(idx) catch { e => fail Error.storage(e.message) }
             .I32(v) => stmt.bind_i32(idx, v) catch { e => fail Error.storage(e.message) }
             .I64(v) => stmt.bind_i64(idx, v) catch { e => fail Error.storage(e.message) }

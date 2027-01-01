@@ -382,9 +382,21 @@ pub layer Engine.Fixture(
                 }
                 if match_name {
                     let copied = md.clone()
+                    let series_out = if !req.series_ids.is_empty() {
+                        [s.clone() for s in copied.series if req.series_ids.contains(s.series_id)]
+                    } else {
+                        move copied.series
+                    }
+                    let dps_out = if !req.series_ids.is_empty() {
+                        [dp.clone() for dp in copied.datapoints if req.series_ids.contains(dp.series_id)]
+                    } else {
+                        move copied.datapoints
+                    }
                     return Result.Ok(MetricDetail {
                         epoch: f.snapshot.epoch.clone()
                         commit_gen: f.snapshot.commit_gen
+                        series: move series_out
+                        datapoints: move dps_out
                         ..copied
                     })
                 }

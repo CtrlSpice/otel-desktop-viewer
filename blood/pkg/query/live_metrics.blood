@@ -93,7 +93,7 @@ priv fn live_get_metric(
     commit_gen: session.CommitGen
     req: GetMetricRequest
 ) -> MetricDetail needs { duckdb_sys.DuckDb, metrics_math.TimeZone } fails { Error } {
-    if req.name.is_none() && req.metric_id.is_none() && req.series_id.is_none() {
+    if req.name.is_none() && req.metric_id.is_none() && req.series_id.is_none() && req.series_ids.is_empty() {
         fail Error.invalid("name, metricRef, or seriesRef is required")
     }
     let lim = clamp_limit(req.limit, 50u64, MAX_QUERY_LIMIT)
@@ -118,6 +118,14 @@ priv fn live_get_metric(
         sb_push(mut mqb, " and exists (select 1 from metric_points mp where mp.metric_id = m.id and mp.series_id = ")
         sb_bind_str(mut mqb, sid.to_uuid())
         sb_push(mut mqb, "::uuid)")
+    } else if !req.series_ids.is_empty() {
+        sb_push(mut mqb, " and exists (select 1 from metric_points mp where mp.metric_id = m.id and mp.series_id in (")
+        for si in 0u64..req.series_ids.len() {
+            if si > 0u64 { sb_push(mut mqb, ", ") }
+            sb_bind_str(mut mqb, req.series_ids[si].to_uuid())
+            sb_push(mut mqb, "::uuid")
+        }
+        sb_push(mut mqb, "))")
     }
     sb_push(mut mqb, " order by m.service_name asc, m.id asc")
 
@@ -177,6 +185,14 @@ priv fn live_get_metric(
             sb_push(mut pqb, " and p.series_id = ")
             sb_bind_str(mut pqb, sid.to_uuid())
             sb_push(mut pqb, "::uuid")
+        } else if !req.series_ids.is_empty() {
+            sb_push(mut pqb, " and p.series_id in (")
+            for si in 0u64..req.series_ids.len() {
+                if si > 0u64 { sb_push(mut pqb, ", ") }
+                sb_bind_str(mut pqb, req.series_ids[si].to_uuid())
+                sb_push(mut pqb, "::uuid")
+            }
+            sb_push(mut pqb, ")")
         }
         sb_push(mut pqb, " order by p.series_id asc, p.timestamp asc, p.id asc")
 

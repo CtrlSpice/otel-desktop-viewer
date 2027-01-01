@@ -8,7 +8,7 @@ EDGE_PARITY_DEPS='        Dep { name: "hostguard" }
         Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }'
+        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }'
 
 run_negative_edge_json() {
   local label="$1"
@@ -143,9 +143,28 @@ pub fn run_stdio_without_resources(
     query.Engine
     std.sys.Clock
     std.sys.Stdio
-    std.sys.Random
     self_telemetry.SelfTelemetry
 } fails { std.sys.IoError } {
     mcp_server.serve_stdio(cfg)?
+}
+'
+
+# E7. External callers cannot construct EpochFrameToken directly, bypassing EpochCache fencing.
+run_negative_edge_json "forge_epoch_frame_token_edge" "privacy_violation" "$EDGE_PARITY_DEPS" 'namespace probe
+
+pub fn forge_token() -> mcp_server.EpochFrameToken {
+    mcp_server.EpochFrameToken {
+        epoch_id: 42u64
+        commit_gen: 0u64
+        handle_id: "forged"
+    }
+}
+'
+
+# E8. External callers cannot invoke private make_validated_spec helper to bypass IR validation.
+run_negative_edge_json "call_priv_make_validated_spec" "unbound_name" "$EDGE_PARITY_DEPS" 'namespace probe
+
+pub fn bypass_ir_validator() -> mcp_server.ValidatedIllustrationSpec {
+    mcp_server.make_validated_spec(1i64, "forged", mcp_server.PresentationMode.Stack, [])
 }
 '

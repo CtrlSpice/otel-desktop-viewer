@@ -67,6 +67,7 @@ priv fn supervise_unified_receiver(
 ) -> Option<str> needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     self_telemetry.SelfTelemetry
     std.sys.Fs
     std.sys.Net
@@ -93,7 +94,10 @@ priv fn supervise_unified_receiver(
     defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
     defer std.sync.Shared.release_mutex_with(move bg_coord) { move c => session.Coordinator.release(move c) }
 
-    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+    let init_mcp = mcp_server.McpState.new(mcp_server.ServerConfig {}) catch {
+        e => return .Some("failed to initialize MCP server: ${e.message}")
+    }
+    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(move init_mcp)
     let mcp_ref = std.sync.Shared.share(mcp_state)
     defer std.sync.Shared.release_mutex(move mcp_state)
     defer std.sync.Shared.release_mutex(move mcp_ref)

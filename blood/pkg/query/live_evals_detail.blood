@@ -2,11 +2,15 @@ namespace query
 
 // Evals: `get_eval` (case results, grades, and step traces).
 
+priv const MAX_EVAL_STEPS_PER_QUERY: u64 = 2000u64
+
 priv fn read_eval_steps_rows(
     rs: duckdb_sys.ResultSet
+    max_rows: u64
 ) -> Vec<EvalStepRecord> needs { duckdb_sys.DuckDb } {
-    let steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(rs.row_count())
-    for r in 0u64..rs.row_count() {
+    let take = if rs.row_count() > max_rows { max_rows } else { rs.row_count() }
+    let steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(take)
+    for r in 0u64..take {
         let .Some(sid) = rs_entity_uuid(rs, 0u64, r) else { continue }
         let .Some(eid) = rs_entity_uuid(rs, 1u64, r) else { continue }
         let .Some(cid) = rs_entity_uuid(rs, 2u64, r) else { continue }
@@ -122,10 +126,11 @@ priv fn live_get_eval(
         } else {
             sb_push(mut sqb, " order by step_order asc limit ")
         }
-        sb_push_u64_lit(mut sqb, lim)
+        sb_push_u64_lit(mut sqb, lim + 1u64)
         let srs = sb_query(sqb, conn)?
         defer duckdb_sys.ResultSet.destroy(move srs)
-        steps = read_eval_steps_rows(srs)
+        truncated = srs.row_count() > lim
+        steps = read_eval_steps_rows(srs, lim)
         if steps.is_empty() {
             fail Error.not_found("eval step not found")
         }
@@ -171,47 +176,26 @@ priv fn live_get_eval(
         truncated = irs.row_count() > lim
         let take = if truncated { lim } else { irs.row_count() }
 
+        let result_index: Map<ids.EntityUuid, u64> = Map.new<ids.EntityUuid, u64>()
+        let result_ids: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(take)
+
         for r in 0u64..take {
             let .Some(eid) = rs_entity_uuid(irs, 0u64, r) else { continue }
             let .Some(cid) = rs_entity_uuid(irs, 1u64, r) else { continue }
             let res_id_opt = rs_entity_uuid(irs, 11u64, r)
-
-            let grades: Vec<EvalGradeRecord> = []
-            if res_id_opt is .Some(rid) {
-                let gqb = sb_new()
-                sb_push(mut gqb, "select coalesce(nullif(trim(name), ''), nullif(trim(grader), ''), 'score'), name, coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id, trace_id, span_id, observed_timestamp, variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob) from eval_grades where target_kind = 'result' and experiment_id = ")
-                sb_bind_str(mut gqb, eid.to_uuid())
-                sb_push(mut gqb, "::uuid and result_id = ")
-                sb_bind_str(mut gqb, rid.to_uuid())
-                sb_push(mut gqb, "::uuid order by id asc")
-                let grs = sb_query(gqb, conn)?
-                defer duckdb_sys.ResultSet.destroy(move grs)
-                for gr in 0u64..grs.row_count() {
-                    let raw_gname: Option<str> = if grs.is_null(1u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 1u64, gr)) }
-                    let sgid: Option<str> = if grs.is_null(7u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 7u64, gr)) }
-                    let gobs: Option<ids.TimestampNs> = match rs_opt_u64(grs, 10u64, gr) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
-                    grades.push(EvalGradeRecord {
-                        grade_id: rs_entity_uuid(grs, 6u64, gr)
-                        source_grade_id: move sgid
-                        name: rs_str_or_empty(grs, 0u64, gr)
-                        raw_name: move raw_gname
-                        grader: rs_str_or_empty(grs, 2u64, gr)
-                        passed: rs_opt_bool(grs, 3u64, gr)
-                        score: rs_opt_f64(grs, 4u64, gr)
-                        explanation: rs_str_or_empty(grs, 5u64, gr)
-                        trace_id: rs_trace_id(grs, 8u64, gr)
-                        span_id: rs_span_id(grs, 9u64, gr)
-                        observed_timestamp: gobs
-                        extras: rs_variant_blob(grs, 11u64, gr)
-                    })
-                }
-            }
 
             let src_cid: Option<str> = if irs.is_null(12u64, r) { .None } else { .Some(rs_str_or_empty(irs, 12u64, r)) }
             let src_rid: Option<str> = if irs.is_null(21u64, r) { .None } else { .Some(rs_str_or_empty(irs, 21u64, r)) }
             let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 15u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let item_idx = items.len()
+            if res_id_opt is .Some(rid) {
+                if !result_index.contains(rid) {
+                    result_index.insert(rid, item_idx)
+                    result_ids.push(rid)
+                }
+            }
             items.push(EvalCaseResultRecord {
                 run_id: eid
                 result_id: res_id_opt
@@ -240,8 +224,58 @@ priv fn live_get_eval(
                 metadata: rs_variant_blob(irs, 14u64, r)
                 output: rs_variant_blob(irs, 10u64, r)
                 extras: rs_variant_blob(irs, 26u64, r)
-                grades: move grades
+                grades: []
             })
+        }
+
+        // Single batched grade lookup across all fetched results (eliminates N+1 eval_grades view scans).
+        if !result_ids.is_empty() {
+            let gqb = sb_new()
+            sb_push(
+                mut gqb
+                "select experiment_id, result_id, coalesce(nullif(trim(name), ''), nullif(trim(grader), ''), 'score'), name, coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id, trace_id, span_id, observed_timestamp, variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob) from eval_grades where target_kind = 'result' and result_id in ("
+            )
+            for ri in 0u64..result_ids.len() {
+                if ri > 0u64 { sb_push(mut gqb, ", ") }
+                sb_bind_str(mut gqb, result_ids[ri].to_uuid())
+                sb_push(mut gqb, "::uuid")
+            }
+            sb_push(mut gqb, ")")
+            if !req.run_ids.is_empty() {
+                sb_push(mut gqb, " and experiment_id in (")
+                for ri in 0u64..req.run_ids.len() {
+                    if ri > 0u64 { sb_push(mut gqb, ", ") }
+                    sb_bind_str(mut gqb, req.run_ids[ri].to_uuid())
+                    sb_push(mut gqb, "::uuid")
+                }
+                sb_push(mut gqb, ")")
+            }
+            sb_push(mut gqb, " order by id asc")
+            let grs = sb_query(gqb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move grs)
+            for gr in 0u64..grs.row_count() {
+                let .Some(geid) = rs_entity_uuid(grs, 0u64, gr) else { continue }
+                let .Some(grid) = rs_entity_uuid(grs, 1u64, gr) else { continue }
+                let .Some(idx) = result_index.lookup(grid) else { continue }
+                if items[idx].run_id != geid { continue }
+                let raw_gname: Option<str> = if grs.is_null(3u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 3u64, gr)) }
+                let sgid: Option<str> = if grs.is_null(9u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 9u64, gr)) }
+                let gobs: Option<ids.TimestampNs> = match rs_opt_u64(grs, 12u64, gr) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+                items[idx].grades.push(EvalGradeRecord {
+                    grade_id: rs_entity_uuid(grs, 8u64, gr)
+                    source_grade_id: move sgid
+                    name: rs_str_or_empty(grs, 2u64, gr)
+                    raw_name: move raw_gname
+                    grader: rs_str_or_empty(grs, 4u64, gr)
+                    passed: rs_opt_bool(grs, 5u64, gr)
+                    score: rs_opt_f64(grs, 6u64, gr)
+                    explanation: rs_str_or_empty(grs, 7u64, gr)
+                    trace_id: rs_trace_id(grs, 10u64, gr)
+                    span_id: rs_span_id(grs, 11u64, gr)
+                    observed_timestamp: gobs
+                    extras: rs_variant_blob(grs, 13u64, gr)
+                })
+            }
         }
 
         if req.run_ids.len() > 1u64 && items.len() > 1u64 {
@@ -270,11 +304,17 @@ priv fn live_get_eval(
                 sb_push(mut sqb, ")")
             }
             if !items.is_empty() && (req.case_id.is_some() || req.case_key.is_some()) {
+                let seen_cases: Set<ids.EntityUuid> = Set.new<ids.EntityUuid>()
+                let first_case = true
                 sb_push(mut sqb, " and case_id in (")
                 for i in 0u64..items.len() {
-                    if i > 0u64 { sb_push(mut sqb, ", ") }
-                    sb_bind_str(mut sqb, items[i].case_id.to_uuid())
-                    sb_push(mut sqb, "::uuid")
+                    let cid = items[i].case_id
+                    if seen_cases.insert(cid) {
+                        if !first_case { sb_push(mut sqb, ", ") }
+                        first_case = false
+                        sb_bind_str(mut sqb, cid.to_uuid())
+                        sb_push(mut sqb, "::uuid")
+                    }
                 }
                 sb_push(mut sqb, ")")
             } else if req.case_id is .Some(cid) {
@@ -282,10 +322,14 @@ priv fn live_get_eval(
                 sb_bind_str(mut sqb, cid.to_uuid())
                 sb_push(mut sqb, "::uuid")
             }
-            sb_push(mut sqb, " order by experiment_id asc, result_id::varchar asc, step_order asc, ordinal asc nulls last, id::varchar asc limit 2000")
+            sb_push(mut sqb, " order by experiment_id asc, result_id::varchar asc, step_order asc, ordinal asc nulls last, id::varchar asc limit ")
+            sb_push_u64_lit(mut sqb, MAX_EVAL_STEPS_PER_QUERY + 1u64)
             let srs = sb_query(sqb, conn)?
             defer duckdb_sys.ResultSet.destroy(move srs)
-            steps = read_eval_steps_rows(srs)
+            if srs.row_count() > MAX_EVAL_STEPS_PER_QUERY {
+                truncated = true
+            }
+            steps = read_eval_steps_rows(srs, MAX_EVAL_STEPS_PER_QUERY)
             if req.run_ids.len() > 1u64 && steps.len() > 1u64 {
                 let ordered_steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(steps.len())
                 for ri in 0u64..req.run_ids.len() {

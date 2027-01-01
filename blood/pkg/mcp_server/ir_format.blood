@@ -324,6 +324,7 @@ priv fn write_block_data_json(mut b: std.bytes.Bytes, data: ResolvedBlockData) {
             b.push_u64(d.visible_series_count)
             b.push_str(",\"datapointCount\":")
             b.push_u64(d.datapoint_count)
+            if d.truncated { b.push_str(",\"truncated\":true") }
             b.push_str(",\"encoding\":\"json\",\"metric\":")
             b.push_str(d.metric_json)
             b.push_byte('}')

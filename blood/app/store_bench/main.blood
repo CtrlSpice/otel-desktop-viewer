@@ -12,8 +12,19 @@ priv fn print_stats(label: str, st: store.StoreBenchStats) needs { std.sys.Stdio
     std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
 }
 
+priv fn print_query_stats(label: str, st: query.QueryBenchStats) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let iters = if st.iters == 0u64 { 1u64 } else { st.iters }
+    let us_per_iter = st.elapsed_ns / (iters * 1_000u64)
+    let allocs_per_iter = st.heap_allocs / iters
+    let bytes_per_iter = st.heap_bytes / iters
+    let copies_per_iter = st.buffer_copies / iters
+    let rss_mb = st.peak_rss_bytes / (1024u64 * 1024u64)
+    let line = "${label}: iters=${st.iters} rows=${st.rows_read} total_ms=${st.elapsed_ns / 1_000_000u64} us/iter=${us_per_iter} allocs/iter=${allocs_per_iter} bytes/iter=${bytes_per_iter} copies/iter=${copies_per_iter} rss_mb=${rss_mb}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
 pub fn main() -> u8 {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+    provide { duckdb_sys.DuckDbLive, metrics_math.TimeZone.Utc, std.sys.Host } {
         let args = std.os.args()
         let mode: str = if args.len() > 0u64 { args[0].clone() } else { "all" }
         let iters: u64 = if args.len() > 1u64 {
@@ -35,10 +46,22 @@ pub fn main() -> u8 {
                 let st = store.bench_store_write_metrics_64(warmup, iters)?
                 print_stats("bench_store_write_metrics_64", st)?
             }
+            if mode == "eval200" || mode == "query" {
+                let st = query.run_bench_get_eval_200(1u64, iters)?
+                print_query_stats("bench_get_eval_200", st)?
+            }
+            if mode == "service_map" || mode == "query" {
+                let st = query.run_bench_service_map(2u64, iters)?
+                print_query_stats("bench_service_map_40res_2000t", st)?
+            }
             0u8
         } catch {
             store.Error { message, .. } => {
                 std.sys.Stdio.eprintln("store_bench error: ${message}")
+                1u8
+            }
+            query.Error { message, .. } => {
+                std.sys.Stdio.eprintln("store_bench query error: ${message}")
                 1u8
             }
             std.sys.IoError { .. } => {

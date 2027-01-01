@@ -31,6 +31,24 @@ pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, 
     }
 }
 
+/// Modular OTLP/HTTP + Streamable HTTP `/mcp` application layer using first-party
+/// `mcp.http.register_routes` (`POST`, `GET`, and `DELETE` on `/mcp`).
+pub layer OtlpMcpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(http.Method.Post, "/v1/traces", ROUTE_TRACES)?
+        b.add(http.Method.Post, "/v1/logs", ROUTE_LOGS)?
+        b.add(http.Method.Post, "/v1/metrics", ROUTE_METRICS)?
+        if McpEndpoint.enabled() {
+            mcp.http.register_routes(mut b, "/mcp", ROUTE_MCP_POST, ROUTE_MCP_GET, ROUTE_MCP_DELETE)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_route(req, config)
+    }
+}
+
 /// Non-blocking `http.Exchange` layer driving Blood's event-driven `http.Reactor`.
 ///
 /// Every route runs under `BodyPlan.Worker` so slow headers, trickled bodies, and idle
@@ -47,6 +65,7 @@ priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.Tele
         b.add_with_plan(http.Method.Post, "/v1/metrics", ROUTE_METRICS, ingest_plan)?
         if McpEndpoint.enabled() {
             b.add_with_plan(http.Method.Post, "/mcp", ROUTE_MCP_POST, mcp_plan)?
+            b.add_with_plan(http.Method.Get, "/mcp", ROUTE_MCP_GET, empty_plan)?
             b.add_with_plan(http.Method.Delete, "/mcp", ROUTE_MCP_DELETE, empty_plan)?
         }
     }
@@ -175,13 +194,18 @@ pub fn serve_with_mcp(
     }
     std.sys.Net.set_nonblocking(listener, true)?
 
-    let max_chunked = if config.max_body_bytes > std.u64.MAX - 65_536u64 {
+    let effective_max_body = if config.max_mcp_body_bytes > config.max_body_bytes {
+        config.max_mcp_body_bytes
+    } else {
+        config.max_body_bytes
+    }
+    let max_chunked = if effective_max_body > std.u64.MAX - 65_536u64 {
         std.u64.MAX
     } else {
-        config.max_body_bytes + 65_536u64
+        effective_max_body + 65_536u64
     }
     let http_cfg = http.Config {
-        max_body: config.max_body_bytes
+        max_body: effective_max_body
         max_chunked_wire: max_chunked
         idle_ms: config.idle_ms
         read_progress_ms: config.read_progress_ms

@@ -49,6 +49,7 @@ pub struct GetMetricRequest {
     pub name: Option<str> = .None
     pub metric_id: Option<ids.EntityUuid> = .None
     pub series_id: Option<ids.EntityUuid> = .None
+    pub series_ids: Vec<ids.EntityUuid> = []
     pub service_name: Option<str> = .None
     pub mode: MetricReadMode = .Summary
     pub include_datapoints: bool = false

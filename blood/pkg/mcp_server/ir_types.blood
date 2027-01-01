@@ -366,9 +366,7 @@ priv fn make_validated_spec(
     ValidatedIllustrationSpec { version: version, title: move title, mode: mode, blocks: move blocks }
 }
 
-priv fn validated_spec_block(s: ValidatedIllustrationSpec, idx: u64) -> ValidatedBlock {
-    s.blocks[idx].clone()
-}
+priv fn validated_spec_block(s: ValidatedIllustrationSpec, idx: u64) -> ValidatedBlock { s.blocks[idx].clone() }
 
 pub fn ValidatedIllustrationSpec.version(s: ValidatedIllustrationSpec) -> i64 { s.version }
 pub fn ValidatedIllustrationSpec.title(s: ValidatedIllustrationSpec) -> view str { s.title }
@@ -406,6 +404,7 @@ pub struct ResolvedMetricChartData {
     pub series_count: u64
     pub visible_series_count: u64
     pub datapoint_count: u64
+    pub truncated: bool = false
     pub metric_json: str
 }
 

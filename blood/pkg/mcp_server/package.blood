@@ -1,7 +1,9 @@
 Package {
     name: "mcp_server"
+    ffi: Ffi {}
     deps: [
         Dep { name: "ids" }
+        Dep { name: "safe_fs", allow_ffi: true }
         Dep { name: "signals" }
         Dep { name: "metrics_math" }
         Dep { name: "ingest" }
@@ -10,6 +12,10 @@ Package {
         Dep { name: "query", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "jsonrpc", source: .Blood }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

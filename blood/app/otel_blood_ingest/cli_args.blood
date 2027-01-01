@@ -61,23 +61,55 @@ priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
     val
 }
 
-priv fn parse_listen_addr_for(raw: str, flag: str) -> (str, std.sys.SocketAddr) fails { CliError } {
-    let bytes: [u8] = raw
-    let colon: Option<u64> = .None
-    for i in 0..bytes.len {
-        if bytes[i] == ':' { colon = .Some(i) }
-    }
-    let .Some(idx) = colon else {
-        fail cli_err("invalid ${flag} address (expected host:port): ${raw}")
-    }
-    let host_bytes: [u8] = bytes[0..idx]
-    let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
+priv fn parse_listen_port(port_bytes: [u8], flag: str, raw: str) -> u16 fails { CliError } {
     let port_str = std.bytes.to_str(port_bytes) catch {
         _ => fail cli_err("invalid port in ${flag}: ${raw}")
     }
     let port_u64 = parse_u64_strict(port_str, flag)?
     if port_u64 > 65_535u64 { fail cli_err("port out of range in ${flag}: ${raw}") }
-    let port = port_u64.to_u16()
+    port_u64.to_u16()
+}
+
+priv fn parse_listen_addr_for(raw: str, flag: str) -> (str, std.sys.SocketAddr) fails { CliError } {
+    let bytes: [u8] = raw
+    if bytes.len > 0u64 && bytes[0u64] == '[' {
+        let close_opt: Option<u64> = for i in 1u64..bytes.len {
+            if bytes[i] == ']' { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(close_idx) = close_opt else {
+            fail cli_err("invalid IPv6 ${flag} address (missing ']'): ${raw}")
+        }
+        if close_idx + 1u64 >= bytes.len || bytes[close_idx + 1u64] != ':' {
+            fail cli_err("invalid IPv6 ${flag} address (expected [ipv6]:port): ${raw}")
+        }
+        let port = parse_listen_port(bytes[(close_idx + 2u64)..bytes.len], flag, raw)?
+        let host_str = std.bytes.to_str(bytes[1u64..close_idx]) catch {
+            _ => fail cli_err("invalid IPv6 host in ${flag}: ${raw}")
+        }
+        let ip6 = std.sys.Ipv6Addr.parse(host_str) catch {
+            _ => fail cli_err("invalid IPv6 host in ${flag}: ${raw}")
+        }
+        return ("[${ip6.text()}]", std.sys.SocketAddr.v6(ip6, port))
+    }
+
+    let colon_count: u64 = 0u64
+    let colon: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == ':' {
+            colon = .Some(i)
+            colon_count += 1u64
+        }
+    }
+    if colon_count > 1u64 {
+        fail cli_err("invalid ${flag} address (bracket IPv6 as [::1]:port): ${raw}")
+    }
+    let .Some(idx) = colon else {
+        fail cli_err("invalid ${flag} address (expected host:port): ${raw}")
+    }
+    let host_bytes: [u8] = bytes[0..idx]
+    let port = parse_listen_port(bytes[(idx + 1)..bytes.len], flag, raw)?
 
     if host_bytes.len == 0 {
         let ip = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])

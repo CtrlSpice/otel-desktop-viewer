@@ -7,6 +7,7 @@ namespace otel_blood_ingest
 priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     std.sys.Dns
     std.sys.Fs
     std.sys.Net
@@ -201,6 +202,7 @@ priv fn is_read_or_session_subcommand(s: str) -> bool {
 priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     std.sys.Dns
     std.sys.Fs
     std.sys.Net
@@ -230,6 +232,8 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
         tls.awslc.Sys
         tls.awslc.Live
         duckdb_sys.DuckDbLive

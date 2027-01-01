@@ -144,16 +144,15 @@ priv fn resolve_metric_chart_block(
             )
         }
     }
-    let default_quantiles: Vec<f64> = [0.5, 0.95, 0.99]
-    let detail = query.Engine.get_metric(query.GetMetricRequest {
+    // Step 1: lightweight metadata query resolves total_series and validates requested seriesRefs
+    // before datapoint fetching so unselected series never exhaust the datapoint cap.
+    let meta = query.Engine.get_metric(query.GetMetricRequest {
         metric_id: .Some(mid)
-        mode: .Summary
+        mode: .Metadata
         start_time_ns: ref_data.start_ns
         end_time_ns: ref_data.end_ns
-        buckets: 120u64
-        quantiles: move default_quantiles
-        limit: 500u64
-        include_datapoints: true
+        limit: query.MAX_QUERY_LIMIT
+        include_datapoints: false
     }) catch {
         e => {
             if e.code == "not_found" {
@@ -169,41 +168,45 @@ priv fn resolve_metric_chart_block(
             )
         }
     }
-    observe_resolve_snapshot(mut ctx, detail.epoch, detail.commit_gen)
+    observe_resolve_snapshot(mut ctx, meta.epoch, meta.commit_gen)
 
-    let total_series = detail.series.len()
-    let is_hist = detail.metric_type_raw == "Histogram" || detail.metric_type_raw == "ExponentialHistogram"
+    let total_series = meta.series.len()
+    let is_hist = meta.metric_type_raw == "Histogram" || meta.metric_type_raw == "ExponentialHistogram"
     let visible_refs: Vec<str> = []
+    let visible_uuids: Vec<ids.EntityUuid> = []
     let total_dps: u64 = 0u64
     let svc_name: str = ""
+    let pushdown_series = false
 
     if !ref_data.series_refs.is_empty() {
-        for i in 0u64..detail.series.len() {
-            let s = detail.series[i]
+        pushdown_series = true
+        for i in 0u64..meta.series.len() {
+            let s = meta.series[i]
             let sid = s.series_id.to_uuid()
             if vec_contains_str(ref_data.series_refs.view_of(), sid) {
                 if svc_name.is_empty() && !s.service_name.is_empty() {
                     svc_name = s.service_name.clone()
                 }
                 visible_refs.push(move sid)
+                visible_uuids.push(s.series_id)
                 total_dps += s.datapoint_count
             }
         }
         if visible_refs.is_empty() {
             return resolved_block_with_status(
                 block_id, blk, .Empty, move ov_wrapped,
-                "None of the requested seriesRefs were found on metric ${detail.name}. Omit seriesRefs or inspect metric_series via query_telemetry.",
-                "${detail.name}: requested series not found"
+                "None of the requested seriesRefs were found on metric ${meta.name}. Omit seriesRefs or inspect metric_series via query_telemetry.",
+                "${meta.name}: requested series not found"
             )
         }
         if svc_name.is_empty() {
-            svc_name = detail.service_name.clone()
+            svc_name = meta.service_name.clone()
         }
     } else {
-        svc_name = if !detail.service_name.is_empty() {
-            detail.service_name.clone()
-        } else if !detail.series.is_empty() {
-            detail.series[0u64].service_name.clone()
+        svc_name = if !meta.service_name.is_empty() {
+            meta.service_name.clone()
+        } else if !meta.series.is_empty() {
+            meta.series[0u64].service_name.clone()
         } else {
             ""
         }
@@ -212,15 +215,40 @@ priv fn resolve_metric_chart_block(
         } else {
             DEFAULT_VISIBLE_TIMESERIES
         }
-        for i in 0u64..detail.series.len() {
-            total_dps += detail.series[i].datapoint_count
+        pushdown_series = total_series > max_vis && max_vis > 0u64
+        for i in 0u64..meta.series.len() {
+            total_dps += meta.series[i].datapoint_count
             if visible_refs.len() < max_vis {
-                visible_refs.push(detail.series[i].series_id.to_uuid())
+                visible_refs.push(meta.series[i].series_id.to_uuid())
+                visible_uuids.push(meta.series[i].series_id)
             }
         }
     }
 
-    let filtered = filter_metric_detail_to_series(move detail, visible_refs.view_of())
+    let series_lim = if visible_refs.len() > 50u64 { visible_refs.len() } else { 50u64 }
+    let default_quantiles: Vec<f64> = [0.5, 0.95, 0.99]
+    let detail = query.Engine.get_metric(query.GetMetricRequest {
+        metric_id: .Some(mid)
+        series_ids: if pushdown_series { move visible_uuids } else { [] }
+        mode: .Summary
+        start_time_ns: ref_data.start_ns
+        end_time_ns: ref_data.end_ns
+        buckets: 120u64
+        quantiles: move default_quantiles
+        limit: series_lim
+        include_datapoints: true
+    }) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Metric ${short_id(ref_data.metric_ref)}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, detail.epoch, detail.commit_gen)
+
+    let was_truncated = detail.truncated || meta.truncated
+    let filtered = if pushdown_series { move detail } else { filter_metric_detail_to_series(move detail, visible_refs.view_of()) }
     let metric_json = format_metric_detail_json(filtered)
     let temp = ir_temporality_label(filtered.metric_type_raw, filtered.temporality_code)
     let is_mono_opt: Option<bool> = if filtered.metric_type_raw == "Sum" { .Some(filtered.is_monotonic) } else { .None }
@@ -236,9 +264,15 @@ priv fn resolve_metric_chart_block(
         series_count: total_series
         visible_series_count: visible_refs.len()
         datapoint_count: total_dps
+        truncated: was_truncated
         metric_json: move metric_json
     }
     let summary = format_metric_summary(data, overlay)
+    let notice = if was_truncated {
+        "Metric datapoints were truncated at the server budget; narrow startTime/endTime or filter seriesRefs."
+    } else {
+        ""
+    }
     ResolvedBlock {
         id: block_id.clone()
         kind: .MetricChart
@@ -246,7 +280,7 @@ priv fn resolve_metric_chart_block(
         note: blk.note.clone()
         tone: blk.tone
         status: .Ok
-        notice: ""
+        notice: move notice
         summary: move summary
         overlay: move ov_wrapped
         data: .MetricChart(move data)

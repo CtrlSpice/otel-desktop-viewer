@@ -1,0 +1,18 @@
+namespace self_telemetry
+
+test "client_fetch_config_for enforces HTTPS without cleartext downgrade on loopback 127.0.0.1 and ::1" {
+    let https_v4 = ValidatedEndpoint.parse("https://127.0.0.1:4318")?
+    let cfg_https_v4 = client_fetch_config_for(https_v4)
+    assert !cfg_https_v4.allow_http
+    assert cfg_https_v4.allow_private_ips
+
+    let https_v6 = ValidatedEndpoint.parse("https://[::1]:4318")?
+    let cfg_https_v6 = client_fetch_config_for(https_v6)
+    assert !cfg_https_v6.allow_http
+    assert cfg_https_v6.allow_private_ips
+
+    let http_v4 = ValidatedEndpoint.parse("http://127.0.0.1:4318")?
+    let cfg_http_v4 = client_fetch_config_for(http_v4)
+    assert cfg_http_v4.allow_http
+    assert cfg_http_v4.allow_private_ips
+}
